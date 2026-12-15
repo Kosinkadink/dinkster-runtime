@@ -965,6 +965,7 @@ pub struct SharedCheckpointKey {
 pub struct CachedCheckpointEntry {
     pub host: Arc<SharedHostWeights>,
     pub block_ops: Vec<Vec<(usize, usize, bool)>>,
+    pub linear_scratch_shapes: Vec<(u32, u32, u8)>,
     pub specs_any: Arc<dyn Any + Send + Sync>,
 }
 

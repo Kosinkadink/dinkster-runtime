@@ -2081,39 +2081,6 @@ fn run_hoisted_token_refiner(
         act_buf: ws.ptr_offset(off_act),
     };
 
-    dinkster_nn::note_linear_row_tile_scratch(backend, &cond_proj, text_len);
-    for (_, _, _, _, qkv, out_p, fc1, fc2) in &ref_blocks {
-        for sp in [qkv, out_p, fc1, fc2] {
-            dinkster_nn::note_linear_row_tile_scratch(backend, sp, text_len);
-        }
-    }
-    let mut probed_int8: Vec<(usize, usize)> = Vec::new();
-    for sp in std::iter::once(&cond_proj).chain(
-        ref_blocks
-            .iter()
-            .flat_map(|(_, _, _, _, qkv, out_p, fc1, fc2)| [qkv, out_p, fc1, fc2]),
-    ) {
-        if matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. }) {
-            let key = (sp.in_features, sp.out_features);
-            if probed_int8.contains(&key) {
-                continue;
-            }
-            probed_int8.push(key);
-        }
-        let ref_epi = if hook_rt.is_some() {
-            EpilogueMode::AddBeforeRound
-        } else {
-            EpilogueMode::None
-        };
-        dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
-            backend,
-            sp,
-            text_len,
-            DType::BF16,
-            ref_epi,
-        )?;
-    }
-
     weights.run_all(None, |_, blob_ptr, _| {
         unsafe {
             let h = ws.ptr_offset(off_h);
@@ -2696,8 +2663,6 @@ pub struct MiniMaxH3Model {
     lora_strength: f32,
     inv_freq: Vec<f32>,
     adaln: AdalnBackend,
-    /// The first and last layers' weights, one block of a weight arena of their own.
-    head: BlockStreamer,
     parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: Option<LinearSpec>,
@@ -3017,6 +2982,7 @@ impl MiniMaxH3Model {
 
         let ext_in_ev = GpuEvent::new_on(backend)?;
         let ext_out_ev = GpuEvent::new_on(backend)?;
+        streamer.attach_stem(head);
 
         backend.sync_all()?;
         let load_s = t_load0.elapsed().as_secs_f64();
@@ -3028,7 +2994,6 @@ impl MiniMaxH3Model {
             lora_strength,
             inv_freq,
             adaln,
-            head,
             parked: false,
             v_patch_spec,
             a_patch_spec,
@@ -3198,7 +3163,7 @@ impl MiniMaxH3Model {
             })
         }
 
-        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
+        let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,
             &ckpt_path,
             "minimax_h3.dit_blocks",
@@ -3209,6 +3174,7 @@ impl MiniMaxH3Model {
             |st_file, i, sw| pack_dit_range_sink(st_file, i, sw),
         )
         .context("Failed to stream-build block-sharded MiniMax H3 DiT blocks")?;
+        streamer.attach_stem(head);
 
         let ext_in_ev = GpuEvent::new_on(backend)?;
         let ext_out_ev = GpuEvent::new_on(backend)?;
@@ -3222,7 +3188,6 @@ impl MiniMaxH3Model {
             lora_strength: 1.0,
             inv_freq,
             adaln,
-            head,
             parked: false,
             v_patch_spec,
             a_patch_spec,
@@ -3251,16 +3216,11 @@ impl MiniMaxH3Model {
         })
     }
 
-    /// The address of the first and last layers' weights, kept on the device until the
-    /// returned value is dropped.
+    /// The address of the first and last layers' weights, attached as `self.streamer`'s stem.
     fn head_weights(&self) -> Result<ResidentPtrs> {
-        if self.head.in_weight_arena() {
-            self.head.hold_resident()
-        } else {
-            self.head
-                .all_resident_ptrs()
-                .context("the MiniMax H3 first and last layers are not on the device")
-        }
+        self.streamer
+            .hold_stem()?
+            .context("the MiniMax H3 first and last layers are not on the device")
     }
 
     pub fn is_image_model(&self) -> bool {
@@ -3350,8 +3310,7 @@ impl MiniMaxH3Model {
             .as_ref()
             .map(|h| h.exact_footprint(0).fixed_resident_bytes)
             .unwrap_or(0);
-        self.head.mapped_vmm_bytes()
-            + self.streamer.mapped_vmm_bytes()
+        self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
             + win_bytes
             + hook_bytes
@@ -3365,7 +3324,7 @@ impl MiniMaxH3Model {
             .unwrap_or(0);
         ExactFootprint::new(
             "minimax_h3_engine",
-            self.head.block_caps_bytes().iter().sum::<usize>() + hook_bytes,
+            self.streamer.stem_caps_bytes() + hook_bytes,
             scratch_override_bytes.unwrap_or(self.wsl.total_ws),
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -3609,82 +3568,6 @@ impl MiniMaxH3Model {
         Ok(())
     }
 
-    fn reserve_all_linear_scratch(
-        &self,
-        be: &CudaBackend,
-        s_len: usize,
-        mlp_tile_m: usize,
-        max_embed_rows: usize,
-    ) -> Result<()> {
-        let tile_m = mlp_tile_m.min(s_len);
-        let rem_m = s_len % mlp_tile_m.max(1);
-        let blk_epi = if self.hook_rt.is_some() {
-            EpilogueMode::AddBeforeRound
-        } else {
-            EpilogueMode::None
-        };
-        let mut probed_int8: Vec<(usize, usize)> = Vec::new();
-        for b in &self.specs {
-            for (sp, m) in [
-                (&b.qkv_proj, s_len),
-                (&b.out_proj, s_len),
-                (&b.fc1, tile_m),
-                (&b.fc2, tile_m),
-            ] {
-                dinkster_nn::note_linear_row_tile_scratch(be, sp, m);
-                if matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. }) {
-                    let key = (sp.in_features, sp.out_features);
-                    if probed_int8.contains(&key) {
-                        continue;
-                    }
-                    probed_int8.push(key);
-                }
-                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
-                    be,
-                    sp,
-                    s_len,
-                    DType::BF16,
-                    blk_epi,
-                )?;
-                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
-                    be,
-                    sp,
-                    tile_m,
-                    DType::BF16,
-                    blk_epi,
-                )?;
-                if rem_m > 0 {
-                    dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
-                        be,
-                        sp,
-                        rem_m,
-                        DType::BF16,
-                        blk_epi,
-                    )?;
-                }
-            }
-        }
-        let head_rows = s_len.max(max_embed_rows).max(1);
-        for sp_opt in [
-            Some(&self.v_patch_spec),
-            self.a_patch_spec.as_ref(),
-            Some(&self.v_out_spec),
-            self.a_out_spec.as_ref(),
-        ] {
-            if let Some(sp) = sp_opt {
-                dinkster_nn::note_linear_row_tile_scratch(be, sp, head_rows);
-                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
-                    be,
-                    sp,
-                    head_rows,
-                    DType::F32,
-                    EpilogueMode::None,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     fn ensure_prewarmed(&mut self, geo: &PackedGeometry, attn_cfg: &AttentionConfig) -> Result<()> {
         let s_len = geo.seq_len;
         if self.prewarmed_s_lens.contains(&s_len) {
@@ -3696,14 +3579,6 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
-        // Reserve row-tile and kernel scratch across all 48 DiT blocks (mixed-precision
-        // checkpoints may keep specific non-zero blocks in BF16 Dense while block 0 is int8)
-        // and head projections before locking or governing the WeightArena.
-        let max_embed = geo
-            .total_video_embed_rows
-            .max(geo.total_audio_embed_rows)
-            .max(geo.target_video_rows);
-        self.reserve_all_linear_scratch(&self.backend, s_len, self.wsl.mlp_tile_m, max_embed)?;
         let _ = self.streamer.govern_wddm_spillover(64 << 20)?;
         let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
@@ -5489,10 +5364,6 @@ impl MiniMaxH3Model {
             has_non_int8_attn,
         );
 
-        let be_pre = Arc::clone(ctx.backend());
-        self.reserve_all_linear_scratch(&be_pre, seq_len, wsl.mlp_tile_m, max_embed)?;
-        let _head_held = self.head_weights()?;
-
         let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
         let cur_ws_ptr = guard.ws_ptr();
         let be_lane = Arc::clone(ctx.backend());
@@ -5869,10 +5740,6 @@ impl MiniMaxH3Model {
             has_non_int8_attn,
         );
 
-        let be_pre = Arc::clone(ctx.backend());
-        self.reserve_all_linear_scratch(&be_pre, total_rows, wsl.mlp_tile_m, max_embed)?;
-        let _head_held = self.head_weights()?;
-
         let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
         let _ = ctx.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - 17);
         let be_lane = Arc::clone(ctx.backend());
@@ -6221,11 +6088,6 @@ impl MiniMaxH3Model {
             }
 
             let (m_cur, ctx_cur) = &mut stages[s_idx];
-            {
-                let be_pre = Arc::clone(ctx_cur.backend());
-                m_cur.reserve_all_linear_scratch(&be_pre, seq_len, wsl.mlp_tile_m, max_embed)?;
-            }
-            let _head_held = m_cur.head_weights()?;
             let guard = m_cur.streamer.enter_context_pass(ctx_cur, wsl.total_ws)?;
             let cur_ws_ptr = guard.ws_ptr();
             let be_lane = Arc::clone(ctx_cur.backend());
@@ -6578,16 +6440,6 @@ impl MiniMaxH3Model {
                         off_h_full
                     };
 
-                    {
-                        let be_pre = Arc::clone(ctx_cur.backend());
-                        m_cur.reserve_all_linear_scratch(
-                            &be_pre,
-                            s_local,
-                            wsl.mlp_tile_m,
-                            max_embed,
-                        )?;
-                    }
-                    let _head_held = m_cur.head_weights()?;
                     let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
                     let be_lane = Arc::clone(ctx_cur.backend());
                     let stream = be_lane.compute_stream();
@@ -7808,7 +7660,6 @@ impl ParkableStage for MiniMaxH3Model {
             freed += buf.mapped_bytes();
         }
         freed += self.ws.release()?;
-        freed += self.head.park_to_pinned_host()?;
         if let Some(hooks) = self.hook_rt.as_mut() {
             freed += hooks.park()?;
         }
@@ -7822,7 +7673,6 @@ impl ParkableStage for MiniMaxH3Model {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.head.resume_from_pinned_host(0)?;
         if let Some(hooks) = self.hook_rt.as_mut() {
             mapped += hooks.resume()?;
         }

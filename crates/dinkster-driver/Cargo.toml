@@ -1,0 +1,20 @@
+[package]
+name = "dinkster-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["cuda"]
+cuda = ["dinkster-hal/cuda", "dinkster-kernels/cuda"]
+rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
+metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]
+xpu = ["dinkster-hal/xpu", "dinkster-kernels/xpu"]
+vulkan = ["dinkster-hal/vulkan", "dinkster-kernels/vulkan"]
+
+[dependencies]
+dinkster-hal = { path = "../dinkster-hal", default-features = false }
+dinkster-kernels = { path = "../dinkster-kernels", default-features = false }

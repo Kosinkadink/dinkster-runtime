@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dinkster-hal",
     "crates/dinkster-kernels",
+    "crates/dinkster-driver",
     "crates/dinkster-safetensors",
     "crates/dinkster-nn",
     "crates/dinkster-samplers",

@@ -218,6 +218,20 @@ pub static CUDA_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     dequant_gguf_tile: cuda_dequant_gguf,
 };
 
+pub static DYNAMIC_CUDA_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
+    backend_name: "cuda",
+    tiers: KernelTierSupport {
+        tier1_functional_complete: true,
+        tier2_native_lowbit_matrix: true,
+        tier3_block_sparse_spark: true,
+    },
+    set_attention_workspace: cuda_set_ws,
+    flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,
+    flash_attn_f16_strided: crate::flash_attn_f16_strided_out_checked,
+    dequant_fp8_tile: cuda_dequant_fp8,
+    dequant_gguf_tile: cuda_dequant_gguf,
+};
+
 /// AMD ROCm / HIP kernel dispatch descriptor.
 #[cfg(feature = "rocm")]
 pub static ROCM_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
@@ -286,6 +300,9 @@ pub fn register_kernel_dispatch(table: &'static KernelDispatch) {
 
 /// Looks up the registered `KernelDispatch` table for `backend_name` (case-insensitive).
 pub fn kernel_dispatch_for(backend_name: &str) -> Option<&'static KernelDispatch> {
+    if backend_name.trim().eq_ignore_ascii_case("cuda") {
+        let _ = crate::vtable::has_loaded_kernel_vtable(dinkster_hal::BackendKind::Cuda);
+    }
     let list = registered_dispatches().read().ok()?;
     list.iter()
         .copied()

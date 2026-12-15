@@ -52,39 +52,21 @@ pub unsafe fn cutlass_int8_selected_config(m: i64, n: i64, k: i64) -> i32 {
 /// the workspace set with `dk_set_cutlass_workspace` was missing or too small. Device
 /// memory taken this way does not come from the device's memory pool.
 pub fn cutlass_fallback_workspace_bytes() -> u64 {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cutlass_fallback_workspace_bytes() -> u64;
-        }
-        unsafe { dk_cutlass_fallback_workspace_bytes() }
-    }
-    #[cfg(not(dk_has_cuda_kernels))]
-    {
-        0
-    }
+    unsafe { (kernel_vtable_for(dinkster_hal::BackendKind::Cuda).dk_cutlass_fallback_workspace_bytes)() }
 }
 
 /// The largest workspace the CUTLASS launches made by `launches` would ask for, in bytes.
 /// Nothing is launched: each call in `launches` returns `true` without queueing work. `0`
 /// without CUDA kernels.
 pub fn cutlass_workspace_bytes(launches: impl FnOnce()) -> usize {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cutlass_workspace_probe_begin();
-            fn dk_cutlass_workspace_probe_end() -> usize;
-        }
-        unsafe {
-            dk_cutlass_workspace_probe_begin();
-            launches();
-            dk_cutlass_workspace_probe_end()
-        }
+    let vt = active_kernel_vtable();
+    if vt.kind != dinkster_hal::BackendKind::Cuda {
+        return 0;
     }
-    #[cfg(not(dk_has_cuda_kernels))]
-    {
-        let _ = launches;
-        0
+    unsafe {
+        (vt.dk_cutlass_workspace_probe_begin)();
+        launches();
+        (vt.dk_cutlass_workspace_probe_end)()
     }
 }
 
@@ -556,36 +538,16 @@ pub unsafe fn dk_dequant_convrot_i8_to_bf16(
     group_size: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_dequant_convrot_i8_to_bf16(
-                q_weight: *const i8,
-                w_scales: *const f32,
-                w_scale_is_scalar: i32,
-                out_bf16: *mut c_void,
-                n: i64,
-                k: i64,
-                group_size: i32,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_dequant_convrot_i8_to_bf16(
-                q_weight,
-                w_scales,
-                w_scale_is_scalar,
-                out_bf16,
-                n,
-                k,
-                group_size,
-                stream,
-            );
-            return;
-        }
-    }
-    let _ = (q_weight, w_scales, w_scale_is_scalar, out_bf16, n, k, group_size, stream);
-    panic!("dk_dequant_convrot_i8_to_bf16 requires CUDA backend");
+    (active_kernel_vtable().dk_dequant_convrot_i8_to_bf16)(
+        q_weight,
+        w_scales,
+        w_scale_is_scalar,
+        out_bf16,
+        n,
+        k,
+        group_size,
+        stream,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,36 +562,16 @@ pub unsafe fn dk_rotate_quant_bf16_to_i8(
     sr_seed: u64,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_rotate_quant_bf16_to_i8(
-                w_bf16: *const c_void,
-                q_out: *mut i8,
-                w_scales: *mut f32,
-                n: i64,
-                k: i64,
-                group_size: i32,
-                sr_seed: u64,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_rotate_quant_bf16_to_i8(
-                w_bf16,
-                q_out,
-                w_scales,
-                n,
-                k,
-                group_size,
-                sr_seed,
-                stream,
-            );
-            return;
-        }
-    }
-    let _ = (w_bf16, q_out, w_scales, n, k, group_size, sr_seed, stream);
-    panic!("dk_rotate_quant_bf16_to_i8 requires CUDA backend");
+    (active_kernel_vtable().dk_rotate_quant_bf16_to_i8)(
+        w_bf16,
+        q_out,
+        w_scales,
+        n,
+        k,
+        group_size,
+        sr_seed,
+        stream,
+    );
 }
 
 #[repr(C)]
@@ -656,26 +598,9 @@ pub unsafe fn dk_vit_vae_post_quant_f16(
     hw: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_vit_vae_post_quant_f16(
-                latent: *const f32,
-                pq_params: *const f32,
-                z_pq_f16: *mut c_void,
-                t_lat: i32,
-                z_t_padded: i32,
-                hw: i32,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_vit_vae_post_quant_f16(latent, pq_params, z_pq_f16, t_lat, z_t_padded, hw, stream);
-            return;
-        }
-    }
-    let _ = (latent, pq_params, z_pq_f16, t_lat, z_t_padded, hw, stream);
-    panic!("dk_vit_vae_post_quant_f16 requires CUDA backend");
+    (active_kernel_vtable().dk_vit_vae_post_quant_f16)(
+        latent, pq_params, z_pq_f16, t_lat, z_t_padded, hw, stream,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,41 +618,7 @@ pub unsafe fn dk_vit_vae_gather_tiles_f16(
     w_lat: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_vit_vae_gather_tiles_f16(
-                z_pq_f16: *const c_void,
-                tile_coords: *const i32,
-                chunk_in_f16: *mut c_void,
-                total_tiles: i32,
-                ts: i32,
-                clip_t: i32,
-                tile_h_lat: i32,
-                tile_w_lat: i32,
-                h_lat: i32,
-                w_lat: i32,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_vit_vae_gather_tiles_f16(
-                z_pq_f16,
-                tile_coords,
-                chunk_in_f16,
-                total_tiles,
-                ts,
-                clip_t,
-                tile_h_lat,
-                tile_w_lat,
-                h_lat,
-                w_lat,
-                stream,
-            );
-            return;
-        }
-    }
-    let _ = (
+    (active_kernel_vtable().dk_vit_vae_gather_tiles_f16)(
         z_pq_f16,
         tile_coords,
         chunk_in_f16,
@@ -740,7 +631,6 @@ pub unsafe fn dk_vit_vae_gather_tiles_f16(
         w_lat,
         stream,
     );
-    panic!("dk_vit_vae_gather_tiles_f16 requires CUDA backend");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,38 +646,17 @@ pub unsafe fn dk_vit_vae_pack_embed_tokens_f16(
     dim: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_vit_vae_pack_embed_tokens_f16(
-                embed_patches: *const c_void,
-                reg_tokens: *const c_void,
-                dst_h: *mut c_void,
-                b_tiles: i32,
-                patches_per_tile: i32,
-                num_reg: i32,
-                s_tok: i32,
-                dim: i32,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_vit_vae_pack_embed_tokens_f16(
-                embed_patches,
-                reg_tokens,
-                dst_h,
-                b_tiles,
-                patches_per_tile,
-                num_reg,
-                s_tok,
-                dim,
-                stream,
-            );
-            return;
-        }
-    }
-    let _ = (embed_patches, reg_tokens, dst_h, b_tiles, patches_per_tile, num_reg, s_tok, dim, stream);
-    panic!("dk_vit_vae_pack_embed_tokens_f16 requires CUDA backend");
+    (active_kernel_vtable().dk_vit_vae_pack_embed_tokens_f16)(
+        embed_patches,
+        reg_tokens,
+        dst_h,
+        b_tiles,
+        patches_per_tile,
+        num_reg,
+        s_tok,
+        dim,
+        stream,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,81 +694,7 @@ pub unsafe fn dk_vit_vae_unpatch_blend_tile_f16(
     num_active_frames: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(dk_has_cuda_kernels)]
-    {
-        extern "C" {
-            fn dk_cuda_vit_vae_unpatch_blend_tile_f16(
-                proj_tile: *const c_void,
-                pt_ratio: i32,
-                proj_out_d: i32,
-                zhl: i32,
-                zwl: i32,
-                tile_i: i32,
-                tile_j: i32,
-                n_y: i32,
-                n_x: i32,
-                x0: i32,
-                out_y: i32,
-                out_x: i32,
-                out_h: i32,
-                out_w: i32,
-                prev_ov_h: i32,
-                next_ov_h: i32,
-                prev_ov_w: i32,
-                next_ov_w: i32,
-                max_th: i32,
-                max_y_ov: i32,
-                max_x_ov: i32,
-                strip_prev: *const f32,
-                strip_curr: *mut f32,
-                left_prev: *const f32,
-                left_curr: *mut f32,
-                prev_temporal_ov: *const f32,
-                chunk_final_out: *mut f32,
-                next_temporal_ov: *mut f32,
-                tasks: *const c_void,
-                num_active_frames: i32,
-                stream: *mut c_void,
-            );
-        }
-        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
-            dk_cuda_vit_vae_unpatch_blend_tile_f16(
-                proj_tile,
-                pt_ratio,
-                proj_out_d,
-                zhl,
-                zwl,
-                tile_i,
-                tile_j,
-                n_y,
-                n_x,
-                x0,
-                out_y,
-                out_x,
-                out_h,
-                out_w,
-                prev_ov_h,
-                next_ov_h,
-                prev_ov_w,
-                next_ov_w,
-                max_th,
-                max_y_ov,
-                max_x_ov,
-                strip_prev,
-                strip_curr,
-                left_prev,
-                left_curr,
-                prev_temporal_ov,
-                chunk_final_out,
-                next_temporal_ov,
-                tasks as *const c_void,
-                num_active_frames,
-                stream,
-            );
-            return;
-        }
-    }
-    let _ = (
+    (active_kernel_vtable().dk_vit_vae_unpatch_blend_tile_f16)(
         proj_tile,
         pt_ratio,
         proj_out_d,
@@ -928,11 +723,10 @@ pub unsafe fn dk_vit_vae_unpatch_blend_tile_f16(
         prev_temporal_ov,
         chunk_final_out,
         next_temporal_ov,
-        tasks,
+        tasks as *const c_void,
         num_active_frames,
         stream,
     );
-    panic!("dk_vit_vae_unpatch_blend_tile_f16 requires CUDA backend");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3217,81 +3011,40 @@ pub unsafe fn flash_attn_bf16_lse_strided_out_checked(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_fa2_fwd_lse(
-                q: *const c_void,
-                q_stride_b: i64,
-                q_stride_s: i64,
-                q_stride_h: i64,
-                k: *const c_void,
-                k_stride_b: i64,
-                k_stride_s: i64,
-                k_stride_h: i64,
-                v: *const c_void,
-                v_stride_b: i64,
-                v_stride_s: i64,
-                v_stride_h: i64,
-                out: *mut c_void,
-                o_stride_b: i64,
-                o_stride_s: i64,
-                o_stride_h: i64,
-                out_lse: *mut f32,
-                b: i32,
-                sq: i32,
-                skv: i32,
-                hq: i32,
-                hkv: i32,
-                head_dim: i32,
-                is_bf16: i32,
-                is_causal: i32,
-                stream: *mut c_void,
-            ) -> bool;
-        }
-        let ok = dk_fa2_fwd_lse(
-            q,
-            q_stride_b as i64,
-            q_stride_s as i64,
-            head_dim as i64,
-            k,
-            k_stride_b as i64,
-            k_stride_s as i64,
-            head_dim as i64,
-            v,
-            v_stride_b as i64,
-            v_stride_s as i64,
-            head_dim as i64,
-            out,
-            o_stride_b as i64,
-            o_stride_s as i64,
-            head_dim as i64,
-            out_lse_f32,
-            b as i32,
-            sq as i32,
-            skv as i32,
-            hq as i32,
-            hkv as i32,
-            head_dim as i32,
-            1,
-            i32::from(is_causal),
-            stream,
+    let ok = (active_kernel_vtable().dk_fa2_fwd_lse)(
+        q,
+        q_stride_b as i64,
+        q_stride_s as i64,
+        head_dim as i64,
+        k,
+        k_stride_b as i64,
+        k_stride_s as i64,
+        head_dim as i64,
+        v,
+        v_stride_b as i64,
+        v_stride_s as i64,
+        head_dim as i64,
+        out,
+        o_stride_b as i64,
+        o_stride_s as i64,
+        head_dim as i64,
+        out_lse_f32,
+        b as i32,
+        sq as i32,
+        skv as i32,
+        hq as i32,
+        hkv as i32,
+        head_dim as i32,
+        1,
+        i32::from(is_causal),
+        stream,
+    );
+    if !ok {
+        anyhow::bail!(
+            "dk_fa2_fwd_lse failed (b={b}, sq={sq}, skv={skv}, hq={hq}, hkv={hkv}, head_dim={head_dim})"
         );
-        if !ok {
-            anyhow::bail!(
-                "dk_fa2_fwd_lse failed (b={b}, sq={sq}, skv={skv}, hq={hq}, hkv={hkv}, head_dim={head_dim})"
-            );
-        }
-        Ok(())
     }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (
-            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
-            o_stride_b, o_stride_s, out_lse_f32, b, sq, skv, hq, hkv, head_dim, is_causal, stream,
-        );
-        anyhow::bail!("flash_attn_bf16_lse_strided_out_checked requires CUDA")
-    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3312,49 +3065,21 @@ pub unsafe fn dk_lse_ring_update_bf16_checked(
     ring_step: usize,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_lse_ring_update_bf16(
-                acc_o_f32: *mut f32,
-                acc_lse_f32: *mut f32,
-                step_o_bf16: *const c_void,
-                step_o_stride_b: i64,
-                step_o_stride_s: i64,
-                step_lse_f32: *const f32,
-                finalize_out_bf16: *mut c_void,
-                out_stride_b: i64,
-                out_stride_s: i64,
-                b_count: i32,
-                sq: i32,
-                hq: i32,
-                head_dim: i32,
-                ring_step: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_lse_ring_update_bf16(
-            acc_o_f32,
-            acc_lse_f32,
-            step_o_bf16,
-            step_o_stride_b as i64,
-            step_o_stride_s as i64,
-            step_lse_f32,
-            finalize_out_bf16,
-            out_stride_b as i64,
-            out_stride_s as i64,
-            b_count as i32,
-            sq as i32,
-            hq as i32,
-            head_dim as i32,
-            ring_step as i32,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        acc_o_f32, acc_lse_f32, step_o_bf16, step_o_stride_b, step_o_stride_s, step_lse_f32,
-        finalize_out_bf16, out_stride_b, out_stride_s, b_count, sq, hq, head_dim, ring_step,
+    (active_kernel_vtable().dk_lse_ring_update_bf16)(
+        acc_o_f32,
+        acc_lse_f32,
+        step_o_bf16,
+        step_o_stride_b as i64,
+        step_o_stride_s as i64,
+        step_lse_f32,
+        finalize_out_bf16,
+        out_stride_b as i64,
+        out_stride_s as i64,
+        b_count as i32,
+        sq as i32,
+        hq as i32,
+        head_dim as i32,
+        ring_step as i32,
         stream,
     );
 }
@@ -3371,36 +3096,15 @@ pub unsafe fn dk_p2p_pack_bf16_to_fp8_checked(
     head_dim: usize,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_p2p_pack_bf16_to_fp8(
-                src_bf16: *const c_void,
-                src_b_stride: i64,
-                src_s_stride: i64,
-                dst_packed_fp8: *mut c_void,
-                b_count: i32,
-                s_len: i32,
-                h_count: i32,
-                head_dim: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_p2p_pack_bf16_to_fp8(
-            src_bf16,
-            src_b_stride as i64,
-            src_s_stride as i64,
-            dst_packed_fp8,
-            b_count as i32,
-            s_len as i32,
-            h_count as i32,
-            head_dim as i32,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        src_bf16, src_b_stride, src_s_stride, dst_packed_fp8, b_count, s_len, h_count, head_dim,
+    (active_kernel_vtable().dk_p2p_pack_bf16_to_fp8)(
+        src_bf16,
+        src_b_stride as i64,
+        src_s_stride as i64,
+        dst_packed_fp8,
+        b_count as i32,
+        s_len as i32,
+        h_count as i32,
+        head_dim as i32,
         stream,
     );
 }
@@ -3417,36 +3121,15 @@ pub unsafe fn dk_p2p_unpack_fp8_to_bf16_checked(
     head_dim: usize,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_p2p_unpack_fp8_to_bf16(
-                src_packed_fp8: *const c_void,
-                dst_bf16: *mut c_void,
-                dst_b_stride: i64,
-                dst_s_stride: i64,
-                b_count: i32,
-                s_len: i32,
-                h_count: i32,
-                head_dim: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_p2p_unpack_fp8_to_bf16(
-            src_packed_fp8,
-            dst_bf16,
-            dst_b_stride as i64,
-            dst_s_stride as i64,
-            b_count as i32,
-            s_len as i32,
-            h_count as i32,
-            head_dim as i32,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        src_packed_fp8, dst_bf16, dst_b_stride, dst_s_stride, b_count, s_len, h_count, head_dim,
+    (active_kernel_vtable().dk_p2p_unpack_fp8_to_bf16)(
+        src_packed_fp8,
+        dst_bf16,
+        dst_b_stride as i64,
+        dst_s_stride as i64,
+        b_count as i32,
+        s_len as i32,
+        h_count as i32,
+        head_dim as i32,
         stream,
     );
 }
@@ -3465,41 +3148,18 @@ pub unsafe fn dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
     head_dim: usize,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_ulysses_scatter_seq_to_heads_p2p_fp8(
-                src_bf16: *const c_void,
-                src_b_stride: i64,
-                src_s_stride: i64,
-                peer_recv_bufs_host: *const *mut c_void,
-                rank: i32,
-                world_size: i32,
-                b_count: i32,
-                s_local: i32,
-                h_local: i32,
-                head_dim: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_ulysses_scatter_seq_to_heads_p2p_fp8(
-            src_bf16,
-            src_b_stride as i64,
-            src_s_stride as i64,
-            peer_recv_bufs_host,
-            rank as i32,
-            world_size as i32,
-            b_count as i32,
-            s_local as i32,
-            h_local as i32,
-            head_dim as i32,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        src_bf16, src_b_stride, src_s_stride, peer_recv_bufs_host, rank, world_size, b_count,
-        s_local, h_local, head_dim, stream,
+    (active_kernel_vtable().dk_ulysses_scatter_seq_to_heads_p2p_fp8)(
+        src_bf16,
+        src_b_stride as i64,
+        src_s_stride as i64,
+        peer_recv_bufs_host,
+        rank as i32,
+        world_size as i32,
+        b_count as i32,
+        s_local as i32,
+        h_local as i32,
+        head_dim as i32,
+        stream,
     );
 }
 
@@ -3515,37 +3175,16 @@ pub unsafe fn dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked(
     head_dim: usize,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_ulysses_scatter_heads_to_seq_p2p_fp8(
-                local_attn_bf16: *const c_void,
-                peer_out_bufs_host: *const *mut c_void,
-                rank: i32,
-                world_size: i32,
-                b_count: i32,
-                s_local: i32,
-                h_local: i32,
-                head_dim: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_ulysses_scatter_heads_to_seq_p2p_fp8(
-            local_attn_bf16,
-            peer_out_bufs_host,
-            rank as i32,
-            world_size as i32,
-            b_count as i32,
-            s_local as i32,
-            h_local as i32,
-            head_dim as i32,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        local_attn_bf16, peer_out_bufs_host, rank, world_size, b_count, s_local, h_local,
-        head_dim, stream,
+    (active_kernel_vtable().dk_ulysses_scatter_heads_to_seq_p2p_fp8)(
+        local_attn_bf16,
+        peer_out_bufs_host,
+        rank as i32,
+        world_size as i32,
+        b_count as i32,
+        s_local as i32,
+        h_local as i32,
+        head_dim as i32,
+        stream,
     );
 }
 
@@ -3564,43 +3203,19 @@ pub unsafe fn dk_mgpu_allreduce_1cta_f32_to_bf16_checked(
     count: i32,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_mgpu_allreduce_1cta_f32_to_bf16(
-                local_src_f32: *const f32,
-                residual_bf16: *const c_void,
-                out_bf16: *mut c_void,
-                ring_bases_host: *const *mut c_void,
-                local_seq_dev: *mut u64,
-                ready_flags_dev: *mut u64,
-                ack_flags_dev: *mut u64,
-                rank: i32,
-                world_size: i32,
-                slot_stride_f32_elems: i32,
-                count: i32,
-                stream: *mut c_void,
-            );
-        }
-        dk_mgpu_allreduce_1cta_f32_to_bf16(
-            local_src_f32,
-            residual_bf16,
-            out_bf16,
-            ring_bases_host,
-            local_seq_dev,
-            ready_flags_dev,
-            ack_flags_dev,
-            rank,
-            world_size,
-            slot_stride_f32_elems,
-            count,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (
-        local_src_f32, residual_bf16, out_bf16, ring_bases_host, local_seq_dev, ready_flags_dev,
-        ack_flags_dev, rank, world_size, slot_stride_f32_elems, count, stream,
+    (active_kernel_vtable().dk_mgpu_allreduce_1cta_f32_to_bf16)(
+        local_src_f32,
+        residual_bf16,
+        out_bf16,
+        ring_bases_host,
+        local_seq_dev,
+        ready_flags_dev,
+        ack_flags_dev,
+        rank,
+        world_size,
+        slot_stride_f32_elems,
+        count,
+        stream,
     );
 }
 
@@ -3613,29 +3228,14 @@ pub unsafe fn dk_mgpu_reduce_peers_f32_to_bf16_checked(
     count: i64,
     stream: *mut c_void,
 ) {
-    #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            fn dk_mgpu_reduce_peers_f32_to_bf16(
-                peer_srcs_f32_host: *const *mut c_void,
-                residual_bf16: *const c_void,
-                out_bf16: *mut c_void,
-                world_size: i32,
-                count: i64,
-                stream: *mut c_void,
-            );
-        }
-        dk_mgpu_reduce_peers_f32_to_bf16(
-            peer_srcs_f32_host,
-            residual_bf16,
-            out_bf16,
-            world_size,
-            count,
-            stream,
-        );
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (peer_srcs_f32_host, residual_bf16, out_bf16, world_size, count, stream);
+    (active_kernel_vtable().dk_mgpu_reduce_peers_f32_to_bf16)(
+        peer_srcs_f32_host,
+        residual_bf16,
+        out_bf16,
+        world_size,
+        count,
+        stream,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

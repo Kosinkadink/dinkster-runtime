@@ -344,14 +344,22 @@ impl PhysicalVmmPool {
     }
 
     /// True when a discrete Windows/WSL2 WDDM adapter has involuntary `NonLocal` spillover
-    /// (`nonlocal_spill_bytes > 0`) or physical free VRAM clamped below the `Local` safety
-    /// trigger (`vram_pressure_deficit(0) > 0`), where unsigned free VRAM clamps at 0 under
-    /// external overcommit until idle/active holders unmap handles.
+    /// (`nonlocal_spill_bytes > 0`) on existing handles. Signed own-usage WDDM budget deficits
+    /// (`(our_usage + safety) - loc.Budget`) are returned directly by `pressure_deficit` so
+    /// `WeightArena::shrink` trims the exact overcommit in one `refit` without probe-parking.
     pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
         let tel = be.memory_telemetry();
-        tel.wddm_mode.is_wddm()
-            && !tel.is_integrated
-            && (tel.nonlocal_spill_bytes > 0 || be.vram_pressure_deficit(0) > 0)
+        tel.wddm_mode.is_wddm() && !tel.is_integrated && tel.nonlocal_spill_bytes > 0
+    }
+
+    #[inline]
+    pub fn external_phys_used_bytes(&self, be: &CudaBackend) -> usize {
+        be.external_phys_used_bytes()
+    }
+
+    #[inline]
+    pub fn invalidate_pressure_poll(&self, be: &CudaBackend) {
+        be.invalidate_pressure_poll();
     }
 
     /// Bytes holders should give back so the driver has twice its floor, once the device

@@ -119,6 +119,7 @@ impl Drop for ArenaPass {
 /// closure a block, as `BlockStreamer::run_all` takes it. See `BlockStreamer::begin_pass`.
 pub struct BlockPass {
     arena: Arc<SharedArena>,
+    _stem: Option<ResidentPtrs>,
     /// Lets the operations of a block streamed by operation announce their weights; set
     /// before `_pass`, so it is dropped first.
     _paging: Option<PagingScope>,
@@ -202,13 +203,17 @@ pub(crate) enum ContextPassKind<'a> {
 }
 
 /// Guard holding either a lock-free `AddressLease` for parallel dual-stream resident execution or
-/// the device's `lock_streaming_pass()` mutex for step-interleaved streaming / tight-VRAM passes.
-pub struct ContextPassGuard<'a>(pub(crate) ContextPassKind<'a>);
+/// the device's `lock_streaming_pass()` mutex for step-interleaved streaming / tight-VRAM passes,
+/// along with any attached stem weights kept resident across the pass.
+pub struct ContextPassGuard<'a> {
+    pub(crate) kind: ContextPassKind<'a>,
+    pub(crate) stem_ptrs: Option<ResidentPtrs>,
+}
 
 impl<'a> ContextPassGuard<'a> {
     #[inline]
     pub fn ws_ptr(&self) -> usize {
-        match &self.0 {
+        match &self.kind {
             ContextPassKind::ParallelResident { ws_ptr, .. } => *ws_ptr,
             ContextPassKind::SerializedPaged { ws_ptr, .. } => *ws_ptr,
         }
@@ -216,14 +221,27 @@ impl<'a> ContextPassGuard<'a> {
 
     #[inline]
     pub fn is_parallel_resident(&self) -> bool {
-        matches!(self.0, ContextPassKind::ParallelResident { .. })
+        matches!(self.kind, ContextPassKind::ParallelResident { .. })
+    }
+
+    #[inline]
+    pub fn stem_ptr(&self, idx: usize) -> Option<*const c_void> {
+        self.stem_ptrs.as_ref().and_then(|p| p.get(idx).copied())
+    }
+
+    #[inline]
+    pub fn stem_ptr0(&self) -> Result<*const c_void> {
+        self.stem_ptr(0)
+            .ok_or_else(|| anyhow::anyhow!("BlockStreamer has no attached stem block 0"))
     }
 
     /// Completes one pass: in serialized streaming/tight-VRAM mode, synchronizes the lane's
     /// compute stream and marks `ctx.ws` idle BEFORE releasing `_gpu_lock` so a concurrent
     /// workflow waiting on the same GPU can reclaim `ctx.ws`'s pages cleanly if needed.
     pub fn finish_pass(self, ctx: &mut crate::ExecutionContext) -> Result<()> {
-        match self.0 {
+        let Self { kind, stem_ptrs } = self;
+        drop(stem_ptrs);
+        match kind {
             ContextPassKind::ParallelResident { .. } => Ok(()),
             ContextPassKind::SerializedPaged { .. } => {
                 ctx.backend().sync_compute()?;
@@ -300,6 +318,9 @@ pub struct BlockStreamer {
     /// The arena's epoch this streamer's graphs and `num_resident` were taken at.
     arena_epoch: u64,
     _cached_checkpoint: Option<Arc<CachedCheckpointEntry>>,
+    /// Optional non-block stem/embed/final-head weights attached to this streamer so models
+    /// own a single `BlockStreamer` that holds stem weights resident across passes automatically.
+    stem: Option<Box<BlockStreamer>>,
 }
 
 impl BlockStreamer {
@@ -530,6 +551,7 @@ impl BlockStreamer {
                         skip_next_entry_govern: false,
                         arena_epoch: 0,
                         _cached_checkpoint: None,
+                        stem: None,
                     },
                 ));
             } else {
@@ -574,6 +596,7 @@ impl BlockStreamer {
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
                 _cached_checkpoint: None,
+                stem: None,
             },
         ))
     }
@@ -637,14 +660,16 @@ impl BlockStreamer {
             }
         };
 
-        if let Some((specs, mut streamer, block_ops)) = Self::build_paged_inner(
-            backend,
-            block_caps_bytes,
-            &aligned_caps,
-            avail,
-            false,
-            &pack_for_st,
-        )? {
+        if let Some((specs, mut streamer, block_ops, linear_scratch_shapes)) =
+            Self::build_paged_inner(
+                backend,
+                block_caps_bytes,
+                &aligned_caps,
+                avail,
+                false,
+                &pack_for_st,
+            )?
+        {
             drop(st);
             dinkster_safetensors::release_open_file_pages();
             if let Some(shared_host) = streamer.shared_host_weights() {
@@ -660,6 +685,7 @@ impl BlockStreamer {
                 let entry = Arc::new(CachedCheckpointEntry {
                     host: shared_host,
                     block_ops,
+                    linear_scratch_shapes,
                     specs_any: Arc::new(specs.clone()),
                 });
                 insert_shared_checkpoint(key, &entry);
@@ -768,6 +794,7 @@ impl BlockStreamer {
         for (idx, ops) in cached.block_ops.iter().enumerate() {
             arena.set_block_ops(idx, ops.clone());
         }
+        arena.set_linear_scratch_shapes(cached.linear_scratch_shapes.clone());
 
         let mut avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
         if arena.total_bytes() > avail {
@@ -875,13 +902,16 @@ impl BlockStreamer {
                 .max()
                 .unwrap_or(4096)
                 .max(4096);
-            let done = [GpuEvent::new_on(backend)?, GpuEvent::new_on(backend)?];
             let mut ping_pong = Self::alloc_pack_staging_buffers(
                 arena.shared_host(),
                 direct_dev_only.len(),
                 max_cap,
             )?;
             let n_pp = ping_pong.len();
+            let mut done = Vec::with_capacity(n_pp);
+            for _ in 0..n_pp {
+                done.push(GpuEvent::new_on(backend)?);
+            }
             let dma_stream = backend.dma_stream();
             for (n, &idx) in direct_dev_only.iter().enumerate() {
                 let p = n % n_pp;
@@ -945,6 +975,7 @@ impl BlockStreamer {
             skip_next_entry_govern: false,
             arena_epoch,
             _cached_checkpoint: Some(cached),
+            stem: None,
         })
     }
 
@@ -993,7 +1024,7 @@ impl BlockStreamer {
         Spec: Send,
         PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
     {
-        if let Some((specs, streamer, _)) = Self::build_paged_inner(
+        if let Some((specs, streamer, _, _)) = Self::build_paged_inner(
             backend,
             block_caps_bytes,
             aligned_caps,
@@ -1014,7 +1045,14 @@ impl BlockStreamer {
         avail: usize,
         host_only: bool,
         pack_into_pinned: &PackPinned,
-    ) -> Result<Option<(Vec<Spec>, Self, Vec<Vec<(usize, usize, bool)>>)>>
+    ) -> Result<
+        Option<(
+            Vec<Spec>,
+            Self,
+            Vec<Vec<(usize, usize, bool)>>,
+            Vec<(u32, u32, u8)>,
+        )>,
+    >
     where
         Spec: Send,
         PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
@@ -1108,30 +1146,44 @@ impl BlockStreamer {
         // Blocks with nothing resident are packed into their host buffers on the thread pool
         // while this thread packs the others through two pinned buffers onto the device.
         let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| whole_on_host(i)).collect();
-        // What each block's operations cover, as its pack call reports it.
+        // What each block's operations and linear shapes cover, as its pack call reports it.
         let block_ops: Mutex<Vec<Vec<(usize, usize, bool)>>> =
             Mutex::new(vec![Vec::new(); num_blocks]);
+        let linear_shapes: Mutex<Vec<(u32, u32, u8)>> = Mutex::new(Vec::new());
+        let merge_linear_shapes = |shapes: Vec<(u32, u32, u8)>| {
+            if shapes.is_empty() {
+                return;
+            }
+            let mut dst = linear_shapes.lock().unwrap();
+            for s in shapes {
+                if !dst.contains(&s) {
+                    dst.push(s);
+                }
+            }
+        };
         let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
             streamed_idx
                 .par_iter()
                 .map(|&idx| {
                     let mut buf =
                         PinnedHostBuffer::alloc_huge_unpinned(block_caps_bytes[idx].max(4096))?;
-                    let (sp, len) = {
+                    let (sp, len, shapes) = {
                         let mut sw =
                             SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
                         let sp = pack_into_pinned(idx, &mut sw)?;
                         block_ops.lock().unwrap()[idx] = sw.take_ops();
-                        (sp, sw.len())
+                        let shapes = sw.take_linear_shapes();
+                        (sp, sw.len(), shapes)
                     };
+                    merge_linear_shapes(shapes);
                     note_packed(len);
                     Ok((idx, sp, buf, len))
                 })
                 .collect()
         };
-        // Blocks with a resident part go through two page-locked buffers on this thread, which
-        // owns the device context. What is not resident of one is copied to a host buffer of
-        // its own, page-locked later with the others.
+        // Resident blocks are packed across multiple CPU cores into a bounded pool of page-locked
+        // staging buffers while this thread (which owns the CUDA context) drains completed slots
+        // onto `dma_stream` with 2-deep PCIe H2D pipelining.
         let mut pack_resident = || -> Result<Vec<(usize, Spec, Option<PinnedHostBuffer>)>> {
             let res_indices: Vec<usize> = (0..num_blocks).filter(|&i| !whole_on_host(i)).collect();
             if res_indices.is_empty() {
@@ -1143,47 +1195,135 @@ impl BlockStreamer {
                 .max()
                 .unwrap_or(4096)
                 .max(4096);
-            let done = [GpuEvent::new_on(backend)?, GpuEvent::new_on(backend)?];
-            let mut ping_pong = Self::alloc_pack_staging_buffers(
+            let staging = Self::alloc_pack_staging_buffers(
                 arena.shared_host(),
                 res_indices.len(),
                 max_raw_cap,
             )?;
-            let n_pp = ping_pong.len();
-            let dma_stream = backend.dma_stream();
-            let mut out = Vec::with_capacity(res_indices.len());
-            for (n, idx) in res_indices.into_iter().enumerate() {
-                let p = n % n_pp;
-                if n >= n_pp {
-                    done[p].synchronize()?;
-                }
-                let cap_i = block_caps_bytes[idx];
-                let (sp, written_len) = {
-                    let mut sw = SliceBlobWriter::new(&mut ping_pong[p].as_mut_slice()[..cap_i]);
-                    let sp = pack_into_pinned(idx, &mut sw)?;
-                    block_ops.lock().unwrap()[idx] = sw.take_ops();
-                    (sp, sw.len())
-                };
-                let is_reg = ping_pong[p].is_registered();
-                let packed = &ping_pong[p].as_slice()[..written_len];
-                let (resident, has_tail) = placed[idx];
-                let tail = if has_tail && written_len > resident {
-                    let mut tail = PinnedHostBuffer::alloc_huge_unpinned(written_len - resident)?;
-                    par_copy_bytes(
-                        &mut tail.as_mut_slice()[..written_len - resident],
-                        &packed[resident..],
-                    );
-                    Some(tail)
-                } else {
-                    None
-                };
-                arena.copy_block_in(idx, packed, dma_stream, is_reg)?;
-                done[p].record(dma_stream)?;
-                note_packed(written_len);
-                out.push((idx, sp, tail));
+            let n_pp = staging.len();
+            let mut done = Vec::with_capacity(n_pp);
+            for _ in 0..n_pp {
+                done.push(GpuEvent::new_on(backend)?);
             }
-            backend.sync_dma()?;
-            Ok(out)
+            let (free_tx, free_rx) =
+                std::sync::mpsc::sync_channel::<(usize, PinnedHostBuffer)>(n_pp);
+            for (slot_id, buf) in staging.into_iter().enumerate() {
+                let _ = free_tx.send((slot_id, buf));
+            }
+            let free_rx = Mutex::new(free_rx);
+            type PackedSlot<S> = Result<(
+                usize,
+                PinnedHostBuffer,
+                usize,
+                S,
+                usize,
+                Vec<(usize, usize, bool)>,
+                Vec<(u32, u32, u8)>,
+            )>;
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<PackedSlot<Spec>>(n_pp);
+
+            let total_res = res_indices.len();
+            std::thread::scope(|inner| {
+                let producer = inner.spawn(|| {
+                    res_indices.par_iter().for_each(|&idx| {
+                        let Ok((slot_id, mut buf)) = free_rx.lock().unwrap().recv() else {
+                            return;
+                        };
+                        let cap_i = block_caps_bytes[idx];
+                        let item = (|| -> PackedSlot<Spec> {
+                            let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap_i]);
+                            let sp = pack_into_pinned(idx, &mut sw)?;
+                            let ops = sw.take_ops();
+                            let shapes = sw.take_linear_shapes();
+                            let wlen = sw.len();
+                            Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
+                        })();
+                        let _ = ready_tx.send(item);
+                    });
+                    drop(ready_tx);
+                });
+
+                let dma_stream = backend.dma_stream();
+                let mut in_flight: std::collections::VecDeque<(usize, PinnedHostBuffer)> =
+                    std::collections::VecDeque::with_capacity(n_pp);
+                let max_in_flight = if n_pp >= 3 { 2usize } else { 1usize };
+                let mut out = Vec::with_capacity(total_res);
+                let mut consumer_err: Option<anyhow::Error> = None;
+
+                for _ in 0..total_res {
+                    let msg = match ready_rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            consumer_err =
+                                Some(anyhow::anyhow!("resident block packer exited early"));
+                            break;
+                        }
+                    };
+                    let (slot_id, buf, idx, sp, written_len, ops, shapes) = match msg {
+                        Ok(v) => v,
+                        Err(e) => {
+                            consumer_err = Some(e);
+                            break;
+                        }
+                    };
+                    block_ops.lock().unwrap()[idx] = ops;
+                    merge_linear_shapes(shapes);
+                    let is_reg = buf.is_registered();
+                    let (resident, has_tail) = placed[idx];
+                    let tail = if has_tail && written_len > resident {
+                        match PinnedHostBuffer::alloc_huge_unpinned(written_len - resident) {
+                            Ok(mut t) => {
+                                par_copy_bytes(
+                                    &mut t.as_mut_slice()[..written_len - resident],
+                                    &buf.as_slice()[resident..written_len],
+                                );
+                                Some(t)
+                            }
+                            Err(e) => {
+                                consumer_err = Some(e);
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Err(e) = arena.copy_block_in(
+                        idx,
+                        &buf.as_slice()[..written_len],
+                        dma_stream,
+                        is_reg,
+                    ) {
+                        consumer_err = Some(e);
+                        break;
+                    }
+                    if let Err(e) = done[slot_id].record(dma_stream) {
+                        consumer_err = Some(e);
+                        break;
+                    }
+                    note_packed(written_len);
+                    out.push((idx, sp, tail));
+                    in_flight.push_back((slot_id, buf));
+                    if in_flight.len() >= max_in_flight {
+                        let ( recycle_id, recycle_buf) = in_flight.pop_front().unwrap();
+                        if let Err(e) = done[recycle_id].synchronize() {
+                            consumer_err = Some(e);
+                            break;
+                        }
+                        let _ = free_tx.send((recycle_id, recycle_buf));
+                    }
+                }
+                // Wait for any remaining in-flight DMA copies before dropping staging buffers, and
+                // close `free_tx` so any remaining worker threads unblock immediately on error.
+                let sync_res = backend.sync_dma();
+                drop(in_flight);
+                drop(free_tx);
+                let _ = producer.join();
+                if let Some(e) = consumer_err {
+                    return Err(e);
+                }
+                sync_res?;
+                Ok(out)
+            })
         };
         // The resident copies need this thread's device context, so only the host-side packing
         // leaves it.
@@ -1221,9 +1361,11 @@ impl BlockStreamer {
             }
         }
         let ops_vec = block_ops.into_inner().unwrap();
+        let shapes_vec = linear_shapes.into_inner().unwrap();
         for (idx, ops) in ops_vec.iter().enumerate() {
             arena.set_block_ops(idx, ops.clone());
         }
+        arena.set_linear_scratch_shapes(shapes_vec.clone());
         dinkster_safetensors::release_open_file_pages();
         if !fits && !parked {
             arena.finish_load();
@@ -1264,8 +1406,10 @@ impl BlockStreamer {
                 skip_next_entry_govern: false,
                 arena_epoch,
                 _cached_checkpoint: None,
+                stem: None,
             },
             ops_vec,
+            shapes_vec,
         )))
     }
 
@@ -1327,6 +1471,7 @@ impl BlockStreamer {
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
                 _cached_checkpoint: None,
+                stem: None,
             });
         }
 
@@ -1404,6 +1549,7 @@ impl BlockStreamer {
             skip_next_entry_govern: false,
             arena_epoch: 0,
             _cached_checkpoint: None,
+            stem: None,
         })
     }
 
@@ -1457,6 +1603,7 @@ impl BlockStreamer {
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
                 _cached_checkpoint: None,
+                stem: None,
             });
         }
 
@@ -1530,6 +1677,7 @@ impl BlockStreamer {
             skip_next_entry_govern: false,
             arena_epoch: 0,
             _cached_checkpoint: None,
+            stem: None,
         })
     }
 
@@ -1652,6 +1800,7 @@ impl BlockStreamer {
             skip_next_entry_govern: false,
             arena_epoch: 0,
             _cached_checkpoint: None,
+            stem: None,
         })
     }
 
@@ -1752,11 +1901,61 @@ impl BlockStreamer {
         matches!(self.resident_storage, ResidentStorage::Paged(_))
     }
 
+    /// Attaches auxiliary non-block stem/embed/final-head weights to this `BlockStreamer` so the
+    /// model owns a single streamer handle that keeps stem weights resident across passes, parks
+    /// them automatically with `park_to_pinned_host`, and accounts for them in `mapped_vmm_bytes`
+    /// and `stem_caps_bytes`.
+    pub fn attach_stem(&mut self, stem: BlockStreamer) {
+        self.stem = Some(Box::new(stem));
+    }
+
+    #[inline]
+    pub fn has_stem(&self) -> bool {
+        self.stem.is_some()
+    }
+
+    pub fn stem_caps_bytes(&self) -> usize {
+        self.stem
+            .as_ref()
+            .map(|s| s.block_caps_bytes().into_iter().sum())
+            .unwrap_or(0)
+    }
+
+    /// Holds any attached stem weights resident on the device (supporting both `WeightArena`-backed
+    /// and legacy resident-slot streamers).
+    pub fn hold_stem(&self) -> Result<Option<ResidentPtrs>> {
+        let Some(stem) = &self.stem else {
+            return Ok(None);
+        };
+        if stem.in_weight_arena() {
+            stem.hold_resident().map(Some)
+        } else {
+            stem.all_resident_ptrs()
+                .ok_or_else(|| anyhow::anyhow!("attached stem weights are not resident on device"))
+                .map(Some)
+        }
+    }
+
+    fn ensure_arena_linear_scratch_unlocked(&self, be: &CudaBackend) -> Result<()> {
+        if let Some(stem) = &self.stem {
+            stem.ensure_arena_linear_scratch_unlocked(be)?;
+        }
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            return Ok(());
+        };
+        let shapes = a.0.lock().unwrap().take_unprobed_linear_shapes(be);
+        if let Some(shapes) = shapes {
+            crate::linear_exec::ensure_packed_linear_scratch(be, &shapes)?;
+        }
+        Ok(())
+    }
+
     /// Puts every block on the device, asking other holders for the memory they need, and
     /// keeps them there until the returned value is dropped. For weights read outside a pass
     /// over the blocks, such as a model's first and last layers held as one block. Only for
     /// blocks in a weight arena.
     pub fn hold_resident(&self) -> Result<ResidentPtrs> {
+        self.ensure_arena_linear_scratch_unlocked(&self.backend)?;
         self.ensure_on_arrival_scratch_unlocked()?;
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             bail!("hold_resident needs blocks in the weight arena");
@@ -2036,6 +2235,7 @@ impl BlockStreamer {
     }
 
     fn begin_arena_pass(&mut self) -> Result<Option<ArenaPass>> {
+        self.ensure_arena_linear_scratch_unlocked(&self.backend)?;
         self.sync_arena_view();
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             return Ok(None);
@@ -2160,7 +2360,8 @@ impl BlockStreamer {
             ResidentStorage::Paged(a) => a.0.lock().unwrap().held_bytes(),
         };
         let slot_bytes: usize = self.stream_slots.iter().map(|s| s.mapped_bytes()).sum();
-        res_bytes + slot_bytes
+        let stem_bytes = self.stem.as_ref().map_or(0, |s| s.mapped_vmm_bytes());
+        res_bytes + slot_bytes + stem_bytes
     }
 
     #[inline]
@@ -2249,8 +2450,12 @@ impl BlockStreamer {
     /// into a persistent 2 MiB `MADV_HUGEPAGE` + `cudaHostRegister` host mirror.
     /// Subsequent calls after the first park require `0` D2H PCIe copies (`< 0.2 ms` pure VMM unmap).
     pub fn park_to_pinned_host(&mut self) -> Result<usize> {
+        let stem_freed = match &mut self.stem {
+            Some(s) => s.park_to_pinned_host()?,
+            None => 0,
+        };
         if self.is_parked() {
-            return Ok(0);
+            return Ok(stem_freed);
         }
         if let ResidentStorage::Paged(a) = &self.resident_storage {
             let mut a = a.0.lock().unwrap();
@@ -2261,7 +2466,7 @@ impl BlockStreamer {
             self.graph_tick = 0;
             self.residency_epoch = self.residency_epoch.wrapping_add(1);
             self.skip_next_entry_govern = false;
-            return Ok(freed);
+            return Ok(freed + stem_freed);
         }
         let freed_bytes = self.mapped_vmm_bytes();
         self.backend.sync_all()?;
@@ -2277,7 +2482,7 @@ impl BlockStreamer {
             self.offloaded_pinned = None;
             self.offloaded_blobs.clear();
             *is_p = true;
-            return Ok(freed_bytes);
+            return Ok(freed_bytes + stem_freed);
         }
 
         let lens = self.block_caps_bytes();
@@ -2440,7 +2645,7 @@ impl BlockStreamer {
         self.offloaded_pinned = None;
         self.offloaded_blobs.clear();
         self.parked_mirror = Some((pbuf, all_spans, true));
-        Ok(freed_bytes)
+        Ok(freed_bytes + stem_freed)
     }
 
     fn alloc_pack_staging_buffers(
@@ -2448,7 +2653,7 @@ impl BlockStreamer {
         block_count: usize,
         max_cap: usize,
     ) -> Result<Vec<PinnedHostBuffer>> {
-        let n_bufs = block_count.min(2);
+        let n_bufs = block_count.min(6);
         if n_bufs == 0 {
             return Ok(Vec::new());
         }
@@ -2795,6 +3000,7 @@ impl BlockStreamer {
     }
 
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let _stem_held = self.hold_stem()?;
         if let ResidentStorage::Paged(a_arc) = &self.resident_storage {
             let pool = self.backend.pool();
             {
@@ -2813,6 +3019,9 @@ impl BlockStreamer {
             let deficit = pool.pressure_deficit(&self.backend, headroom_bytes);
             let stage_switched = pool.claim_stage_turn(Arc::as_ptr(a_arc) as usize);
             let mut a = a_arc.0.lock().unwrap();
+            if stage_switched {
+                a.reset_stage_ceiling();
+            }
             if !a.is_parked() && pool.is_wddm_vram_clamped(&self.backend) {
                 self.backend.sync_all()?;
                 let clamp_cap = a.held_bytes().saturating_sub(512 << 20);
@@ -2825,6 +3034,7 @@ impl BlockStreamer {
                     avail = avail.min(clamp_cap);
                 }
                 a.resume(avail)?;
+                a.latch_stage_ceiling();
                 let prev_res = self.num_resident;
                 self.num_resident = a.resident_prefix();
                 self.graph_buckets.clear();
@@ -2888,6 +3098,9 @@ impl BlockStreamer {
                 let avail =
                     Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
                 a.resume(avail)?;
+            }
+            if freed > 0 || extra > 0 {
+                a.latch_stage_ceiling();
             }
             self.num_resident = a.resident_prefix();
             if freed > 0 || extra > 0 || self.num_resident != prev_res {
@@ -3009,13 +3222,22 @@ impl BlockStreamer {
     ) -> Result<ContextPassGuard<'a>> {
         ctx.backend().bind_thread();
         ctx.check_cancelled()?;
+        self.ensure_arena_linear_scratch_unlocked(ctx.backend())?;
         let ResidentStorage::Paged(a_arc) = &self.resident_storage else {
             bail!("enter_context_pass requires a WeightArena-backed BlockStreamer");
         };
 
-        // 1. Try lock-free ParallelResident fast path when all blocks are resident, no sibling
-        //    streaming pass is queued on this GPU, and `ws_bytes` fits comfortably alongside them.
-        let fast_candidate = if ctx.backend().pool().active_streaming_passes() == 0 {
+        // 1. Try lock-free ParallelResident fast path when all blocks (and any attached stem)
+        //    are resident, no sibling streaming pass is queued on this GPU, and `ws_bytes` fits
+        //    comfortably alongside them.
+        let fast_stem = match &self.stem {
+            Some(s) => match s.all_resident_ptrs() {
+                Some(sp) => Some(Some(sp)),
+                None => None,
+            },
+            None => Some(None),
+        };
+        let fast_candidate = if fast_stem.is_some() && ctx.backend().pool().active_streaming_passes() == 0 {
             let a = a_arc.0.lock().unwrap();
             let cur_ws = ctx.ws.mapped_bytes();
             let extra_ws = ws_bytes.saturating_sub(cur_ws);
@@ -3048,20 +3270,39 @@ impl BlockStreamer {
         };
         if let Some((arena_id, arena_epoch, block_ptrs, lease)) = fast_candidate {
             if let Ok(ws_ptr) = ctx.fit_workspace(ws_bytes) {
+                self.backend
+                    .pool()
+                    .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
                 ctx.note_arena_workspace_use(arena_id);
-                return Ok(ContextPassGuard(ContextPassKind::ParallelResident {
-                    arena_id,
-                    arena_epoch,
-                    ws_ptr,
-                    block_ptrs,
-                    _lease: lease,
-                }));
+                return Ok(ContextPassGuard {
+                    kind: ContextPassKind::ParallelResident {
+                        arena_id,
+                        arena_epoch,
+                        ws_ptr,
+                        block_ptrs,
+                        _lease: lease,
+                    },
+                    stem_ptrs: fast_stem.unwrap(),
+                });
             }
             drop(lease);
         }
+        drop(fast_stem);
 
         // 2. Serialized streaming / parked / tight-VRAM pass path.
         let gpu_lock = self.backend.pool().lock_streaming_pass();
+        // Record stage turn BEFORE `ctx.fit_workspace` so any reclaim triggered by `fit_workspace`
+        // on the active stage latches `stage_ceiling` without being reset afterward.
+        let stage_switched = self
+            .backend
+            .pool()
+            .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+        if stage_switched {
+            a_arc.0.lock().unwrap().reset_stage_ceiling();
+        }
+        // Hold any attached stem resident BEFORE fitting workspace or governing `self`, so stem
+        // weights never fight `self` mid-pass.
+        let stem_ptrs = self.hold_stem()?;
         let headroom_bytes = 64usize << 20;
         {
             let _self_lease = a_arc.0.lock().unwrap().lease_addresses();
@@ -3081,10 +3322,6 @@ impl BlockStreamer {
         let ws_ptr = ctx.fit_workspace(ws_bytes)?;
         let _ = self.ensure_on_arrival_scratch_unlocked()?;
 
-        let stage_switched = self
-            .backend
-            .pool()
-            .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
         let deficit = ctx
             .backend()
             .pool()
@@ -3093,11 +3330,13 @@ impl BlockStreamer {
         let (arena_id, mut arena_epoch, needs_row_tiles) = {
             let mut a = a_arc.0.lock().unwrap();
             let mut clamp_cap: Option<usize> = None;
+            let mut did_pressure_shrink = false;
             if !a.is_parked() && ctx.backend().pool().is_wddm_vram_clamped(ctx.backend()) {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
                 clamp_cap = Some(a.held_bytes().saturating_sub(512 << 20));
                 let _ = a.park()?;
+                did_pressure_shrink = true;
             }
             if !a.is_parked() {
                 let beside = ctx.backend().pool().held_beside(ctx.backend(), a.held_bytes());
@@ -3143,7 +3382,10 @@ impl BlockStreamer {
                     self.backend.sync_all()?;
                     ctx.backend().sync_all()?;
                     let freed = a.shrink(deficit)?;
-                    a.shrink_of_own_accord(driver_deficit.saturating_sub(freed))?;
+                    let extra = a.shrink_of_own_accord(driver_deficit.saturating_sub(freed))?;
+                    if freed > 0 || extra > 0 {
+                        did_pressure_shrink = true;
+                    }
                 }
             }
             if a.is_parked() {
@@ -3163,6 +3405,9 @@ impl BlockStreamer {
                     }
                 }
                 a.resume(avail)?;
+            }
+            if did_pressure_shrink {
+                a.latch_stage_ceiling();
             }
             (a.arena_id(), a.epoch(), a.reads_row_tiles())
         };
@@ -3185,13 +3430,16 @@ impl BlockStreamer {
         }
 
         ctx.note_arena_workspace_use(arena_id);
-        Ok(ContextPassGuard(ContextPassKind::SerializedPaged {
-            _gpu_lock: gpu_lock,
-            arena: Arc::clone(a_arc),
-            arena_id,
-            arena_epoch,
-            ws_ptr,
-        }))
+        Ok(ContextPassGuard {
+            kind: ContextPassKind::SerializedPaged {
+                _gpu_lock: gpu_lock,
+                arena: Arc::clone(a_arc),
+                arena_id,
+                arena_epoch,
+                ws_ptr,
+            },
+            stem_ptrs,
+        })
     }
 
     /// Runs all `0..num_blocks` on `ctx` inside an already-entered `ContextPassGuard`.
@@ -3215,7 +3463,7 @@ impl BlockStreamer {
         prewarm_attention_kernels();
 
         let (arena_id, mut arena_epoch, ctx_ws_ptr, mut num_resident, arena_opt, res_ptrs_opt) =
-            match &guard.0 {
+            match &guard.kind {
                 ContextPassKind::ParallelResident {
                     arena_id,
                     arena_epoch,
@@ -3458,6 +3706,7 @@ impl BlockStreamer {
     /// graphs are captured. Only a model whose weights are in the weight arena has such a
     /// pass.
     pub fn begin_pass(&mut self) -> Result<BlockPass> {
+        let stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         self.backend.check_cancelled()?;
         self.note_pass_shape();
@@ -3478,6 +3727,7 @@ impl BlockStreamer {
         prewarm_attention_kernels();
         let by_op = arena.0.lock().unwrap().pages_by_op();
         Ok(BlockPass {
+            _stem: stem_held,
             _paging: by_op.then(|| PagingScope::enter(&arena)),
             arena,
             _pass: pass,
@@ -3492,6 +3742,7 @@ impl BlockStreamer {
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
+        let _stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         self.backend.check_cancelled()?;
         self.note_pass_shape();
@@ -3760,6 +4011,7 @@ impl BlockStreamer {
     where
         F: FnMut(usize, usize, *const c_void, &CudaBackend) -> Result<()>,
     {
+        let _stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         self.backend.check_cancelled()?;
         if window_sigs.is_empty() {

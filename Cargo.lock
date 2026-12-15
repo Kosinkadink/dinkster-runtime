@@ -345,6 +345,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinkster-driver"
+version = "0.1.0"
+dependencies = [
+ "dinkster-hal",
+ "dinkster-kernels",
+]
+
+[[package]]
 name = "dinkster-ffi"
 version = "0.1.0"
 dependencies = [

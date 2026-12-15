@@ -704,6 +704,18 @@ impl AdapterHookRuntime {
             }
         };
 
+        // Pre-reserve FP32 bias-before-round accumulation scratch for the widest matched hook site
+        // while weight arenas are unlocked, so models need no manual scratch reservation loops.
+        let max_site_out = plans
+            .iter()
+            .filter(|p| !p.pieces.is_empty())
+            .map(|p| p.total_out)
+            .max()
+            .unwrap_or(0);
+        if max_site_out > 0 {
+            crate::linear_exec::ensure_f32_beta_scratch(backend, max_site_out)?;
+        }
+
         // Drop `sources` before advising OS file mappings, and never retain raw host pointers
         // past `compile_as`.
         drop(plans);
@@ -982,6 +994,7 @@ impl AdapterHookRuntime {
         if (site.adapter_mask & self.active_bitmask) == 0 {
             return Ok(());
         }
+        crate::linear_exec::ensure_f32_beta_scratch(backend, site.out_features)?;
         let base_u8 = match (&self.weights_held, self.stream_base) {
             (Some(held), _) => held[0] as *const u8,
             (None, Some(base)) => base as *const u8,

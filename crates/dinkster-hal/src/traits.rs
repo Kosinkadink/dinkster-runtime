@@ -38,6 +38,7 @@ impl BackendKind {
 }
 
 /// Static + runtime capability snapshot for one hardware compute device.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct BackendCapabilities {
     pub kind: BackendKind,
@@ -233,7 +234,7 @@ impl BackendRegistry {
     /// Lists every `BackendKind` enabled at Cargo compile time in priority order.
     pub fn compiled_backends() -> Vec<BackendKind> {
         let mut out = Vec::with_capacity(6);
-        if cfg!(feature = "cuda") {
+        if cfg!(feature = "cuda") || crate::has_compiled_hal_driver(BackendKind::Cuda) {
             out.push(BackendKind::Cuda);
         }
         if cfg!(feature = "rocm") {
@@ -255,7 +256,7 @@ impl BackendRegistry {
     /// Returns the number of visible hardware devices for `kind` (`0` when the driver is absent).
     pub fn device_count(kind: BackendKind) -> usize {
         if kind == BackendKind::Cuda {
-            return if cfg!(feature = "cuda") {
+            return if cfg!(feature = "cuda") || crate::has_compiled_hal_driver(BackendKind::Cuda) {
                 CudaBackend::device_count_for(BackendKind::Cuda)
             } else {
                 0
@@ -296,8 +297,8 @@ impl BackendRegistry {
         vram_budget_bytes: usize,
     ) -> Result<Arc<dyn DeviceBackend>> {
         if kind == BackendKind::Cuda {
-            if !cfg!(feature = "cuda") {
-                bail!("dinkster-hal was compiled without the 'cuda' Cargo feature");
+            if !cfg!(feature = "cuda") && !crate::has_compiled_hal_driver(BackendKind::Cuda) {
+                bail!("dinkster-hal has neither compiled nor dynamically loaded the CUDA driver");
             }
             return cuda_open_dyn(device_ordinal, vram_budget_bytes);
         }

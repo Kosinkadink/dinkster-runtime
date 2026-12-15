@@ -4758,6 +4758,23 @@ pub unsafe extern "C" fn dk_host_ram_pool_reset_stats() {
     dinkster_hal::HostRamPool::global().reset_stats();
 }
 
+/// Reports the physical VRAM bytes currently reserved inside this OS process by a co-resident
+/// runtime (such as PyTorch's caching allocator via `torch.cuda.memory_reserved(ordinal)`) on
+/// `device_ordinal`. Including these bytes in `dinkster-runtime`'s process-wide own-usage ledger
+/// prevents D3DKMT / NVML pressure polling from misattributing in-process PyTorch tensors to
+/// external OS applications.
+#[no_mangle]
+pub extern "C" fn dk_report_inproc_external_vram_bytes(device_ordinal: i32, bytes: usize) {
+    dinkster_hal::report_inproc_external_vram_bytes(device_ordinal, bytes);
+}
+
+/// Flushes any pending asynchronous host-RAM `cudaHostUnregister` / virtual-memory decommits so
+/// host-RAM assertions see settled physical counters immediately.
+#[no_mangle]
+pub extern "C" fn dk_flush_async_host_decommits() {
+    dinkster_hal::flush_async_host_decommits();
+}
+
 /// Writes 11 `usize` fields of `HostRamPoolStats`:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`

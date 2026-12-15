@@ -648,6 +648,56 @@ fn f32_product_rows(m: usize, n: usize) -> usize {
     (BIAS_BEFORE_ROUND_BYTES / (n * 4)).clamp(1, m.max(1))
 }
 
+#[inline]
+fn bias_bytes_if_f32_beta(spec: &LinearSpec, act_dtype: DType) -> usize {
+    if act_dtype != DType::BF16 || spec.out_features == 0 {
+        return 0;
+    }
+    let n = spec.out_features;
+    let has_bias = match &spec.encoding {
+        LinearEncoding::Dense { bias_off, .. } => bias_off.is_some(),
+        LinearEncoding::Fp8E4M3 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::MxFp8 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::NvFp4 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::W4A8ConvRot {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::Gguf {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        } => bias_f32_off.is_some() || bias_out_off.is_some(),
+        LinearEncoding::MixedSiblings { parts } => {
+            return parts
+                .iter()
+                .map(|p| bias_bytes_if_f32_beta(&p.spec, act_dtype))
+                .max()
+                .unwrap_or(0);
+        }
+        _ => false,
+    };
+    if has_bias {
+        let bias_bytes = (n * 4 + 255) & !255;
+        bias_bytes + BIAS_BEFORE_ROUND_BYTES.max(n * 4)
+    } else {
+        0
+    }
+}
+
 /// Copies columns `[c0, c0 + cols)` of the 16-bit `[m, n]` matrix `whole` into the packed
 /// `[m, cols]` `tile`: the inverse of the copy that places a finished tile.
 unsafe fn load_column_tile(
@@ -852,6 +902,68 @@ pub fn reserve_linear_kernel_scratch_for_epilogue(
                 backend.kernel_workspace(need)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Ensures `backend.kernel_workspace` has enough FP32 product scratch for `AddBeforeRound`
+/// (e.g. when dynamic bypass LoRA hooks are attached to a biased layer with `out_features` rows).
+#[inline]
+pub(crate) fn ensure_f32_beta_scratch(backend: &CudaBackend, out_features: usize) -> Result<()> {
+    if out_features == 0 {
+        return Ok(());
+    }
+    let bias_bytes = (out_features * 4 + 255) & !255;
+    let need = bias_bytes + BIAS_BEFORE_ROUND_BYTES.max(out_features * 4);
+    if backend.kernel_workspace_mapped_bytes() < need && !backend.is_capturing_graph() {
+        backend.kernel_workspace(need)?;
+    }
+    Ok(())
+}
+
+/// Automatically records `row_tile_scratch` bounds and reserves any `> 32 MiB` CUTLASS Stream-K
+/// `kernel_workspace` required by `shapes` (`(out_features, in_features, flags)` collected during
+/// `pack_linear`) before a pass or CUDA Graph capture begins.
+pub(crate) fn ensure_packed_linear_scratch(
+    backend: &CudaBackend,
+    shapes: &[(u32, u32, u8)],
+) -> Result<()> {
+    let mut max_ws_need = 0usize;
+    let p = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void;
+    let stream = backend.compute_stream();
+    for &(out_u32, in_u32, flags) in shapes {
+        let n = out_u32 as usize;
+        let k = in_u32 as usize;
+        if (flags & 4) != 0 && n > 0 {
+            // `16384` rows saturates `ROW_TILE_OUTPUT_BYTES` (`64 MiB`), giving the steady upper
+            // bound before pass 0 even when pass 0 starts directly in `by_op` row-tile mode.
+            backend.note_row_tile_scratch(row_tile_scratch_bytes(16384, n));
+        }
+        if (flags & 1) != 0 && n > 0 && k > 0 {
+            for m in [1usize, 16, 64, 256, 1024, 4096, 16384] {
+                let bytes = cutlass_int8_workspace_bytes(
+                    backend,
+                    m,
+                    n,
+                    k,
+                    DType::BF16.gemm_code(),
+                    || unsafe {
+                        launch_cutlass_int8_dequant(
+                            p, p, p, p, p, p, m as i64, n as i64, k as i64, 2, stream,
+                        );
+                        launch_cutlass_int8_dequant_residual(
+                            p, p, p, p, p, p, p, p, m as i64, n as i64, k as i64, 2, stream,
+                        );
+                    },
+                );
+                if bytes > (32 << 20) {
+                    max_ws_need = max_ws_need.max(bytes);
+                }
+            }
+        }
+    }
+    if max_ws_need > backend.kernel_workspace_mapped_bytes() && !backend.is_capturing_graph() {
+        backend.kernel_workspace(max_ws_need)?;
     }
     Ok(())
 }
@@ -1252,6 +1364,12 @@ pub unsafe fn exec_linear(
         }
     }
     note_linear_row_tile_scratch(backend, spec, m);
+    if !backend.is_capturing_graph() && epilogue == EpilogueMode::AddBeforeRound && n > 0 {
+        let need_beta = bias_bytes_if_f32_beta(spec, act_dtype);
+        if need_beta > backend.kernel_workspace_mapped_bytes() {
+            backend.kernel_workspace(need_beta)?;
+        }
+    }
     if let Some(at_once) = at_once {
         return exec_linear_row_tiles(
             backend,

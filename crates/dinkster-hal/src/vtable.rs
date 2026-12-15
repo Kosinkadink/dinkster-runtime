@@ -10,7 +10,9 @@
 use crate::{cpu_stubs, BackendCapabilities, BackendKind, BackendRegistry, RawCudaCtx};
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use std::sync::Once;
 
 const UNSET_BACKEND_KIND: u8 = 0xFF;
 
@@ -67,6 +69,7 @@ pub fn active_thread_backend_kind() -> BackendKind {
 }
 
 /// Complete low-level HAL driver dispatch table for one [`BackendKind`].
+#[repr(C)]
 #[allow(clippy::type_complexity)]
 pub struct HalDriverVtable {
     pub kind: BackendKind,
@@ -286,6 +289,14 @@ pub struct HalDriverVtable {
     ) -> i32,
     pub capabilities: unsafe fn(ctx: *mut RawCudaCtx) -> BackendCapabilities,
     pub max_single_alloc_bytes: unsafe fn(ctx: *mut RawCudaCtx) -> usize,
+    pub clone_lane: unsafe fn(parent: *mut RawCudaCtx, out_ctx: *mut *mut RawCudaCtx) -> i32,
+    pub bind_ordinal: unsafe fn(device_ordinal: i32),
+    pub host_unregister_pinned: unsafe fn(ptr: *mut c_void, mapped_bytes: usize) -> i32,
+    pub host_decommit_flush: unsafe fn(),
+    pub wddm_deficit_bytes: unsafe fn(ctx: *mut RawCudaCtx, min_free_headroom: usize) -> usize,
+    pub external_phys_used_bytes: unsafe fn(ctx: *mut RawCudaCtx) -> usize,
+    pub set_external_inproc_bytes: unsafe fn(device_ordinal: i32, bytes: usize),
+    pub invalidate_pressure_poll: unsafe fn(ctx: *mut RawCudaCtx),
 }
 
 unsafe fn cpu_capabilities(_ctx: *mut RawCudaCtx) -> BackendCapabilities {
@@ -307,6 +318,30 @@ unsafe fn cpu_capabilities(_ctx: *mut RawCudaCtx) -> BackendCapabilities {
 unsafe fn unlimited_single_alloc(_ctx: *mut RawCudaCtx) -> usize {
     usize::MAX
 }
+
+unsafe fn stub_clone_lane(_parent: *mut RawCudaCtx, _out_ctx: *mut *mut RawCudaCtx) -> i32 {
+    -1
+}
+
+unsafe fn stub_bind_ordinal(_device_ordinal: i32) {}
+
+unsafe fn stub_host_unregister_pinned(_ptr: *mut c_void, _mapped_bytes: usize) -> i32 {
+    -1
+}
+
+unsafe fn stub_host_decommit_flush() {}
+
+unsafe fn stub_wddm_deficit_bytes(_ctx: *mut RawCudaCtx, _min_free_headroom: usize) -> usize {
+    0
+}
+
+unsafe fn stub_external_phys_used_bytes(_ctx: *mut RawCudaCtx) -> usize {
+    0
+}
+
+unsafe fn stub_set_external_inproc_bytes(_device_ordinal: i32, _bytes: usize) {}
+
+unsafe fn stub_invalidate_pressure_poll(_ctx: *mut RawCudaCtx) {}
 
 pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     kind: BackendKind::Cpu,
@@ -375,6 +410,14 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
     capabilities: cpu_capabilities,
     max_single_alloc_bytes: unlimited_single_alloc,
+    clone_lane: stub_clone_lane,
+    bind_ordinal: stub_bind_ordinal,
+    host_unregister_pinned: stub_host_unregister_pinned,
+    host_decommit_flush: stub_host_decommit_flush,
+    wddm_deficit_bytes: stub_wddm_deficit_bytes,
+    external_phys_used_bytes: stub_external_phys_used_bytes,
+    set_external_inproc_bytes: stub_set_external_inproc_bytes,
+    invalidate_pressure_poll: stub_invalidate_pressure_poll,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -608,6 +651,14 @@ mod cuda_ffi {
             alpha: f32,
             beta: f32,
         ) -> i32;
+        fn dk_cuda_clone_lane(parent: *mut RawCudaCtx, out_ctx: *mut *mut RawCudaCtx) -> i32;
+        fn dk_cuda_bind_ordinal(device_ordinal: i32);
+        fn dk_cuda_host_unregister_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
+        fn dk_host_decommit_flush();
+        fn dk_cuda_wddm_deficit_bytes(ctx: *mut RawCudaCtx, min_free_headroom: usize) -> usize;
+        fn dk_cuda_external_phys_used_bytes(ctx: *mut RawCudaCtx) -> usize;
+        fn dk_cuda_set_external_inproc_bytes(device_ordinal: i32, bytes: usize);
+        fn dk_cuda_invalidate_pressure_poll(ctx: *mut RawCudaCtx);
     }
 
     unsafe fn w_device_count() -> i32 { dk_cuda_device_count() }
@@ -777,7 +828,40 @@ mod cuda_ffi {
         gemm_mxfp8_bf16: w_gemm_mxfp8,
         capabilities: w_capabilities,
         max_single_alloc_bytes: unlimited_single_alloc,
+        clone_lane: w_clone_lane,
+        bind_ordinal: w_bind_ordinal,
+        host_unregister_pinned: w_host_unreg,
+        host_decommit_flush: w_host_decommit_flush,
+        wddm_deficit_bytes: w_wddm_deficit,
+        external_phys_used_bytes: w_ext_phys_used,
+        set_external_inproc_bytes: w_set_ext_inproc,
+        invalidate_pressure_poll: w_invalidate_poll,
     };
+
+    unsafe fn w_clone_lane(parent: *mut RawCudaCtx, out: *mut *mut RawCudaCtx) -> i32 {
+        dk_cuda_clone_lane(parent, out)
+    }
+    unsafe fn w_bind_ordinal(ord: i32) {
+        dk_cuda_bind_ordinal(ord)
+    }
+    unsafe fn w_host_unreg(ptr: *mut c_void, mapped: usize) -> i32 {
+        dk_cuda_host_unregister_pinned(ptr, mapped)
+    }
+    unsafe fn w_host_decommit_flush() {
+        dk_host_decommit_flush()
+    }
+    unsafe fn w_wddm_deficit(ctx: *mut RawCudaCtx, headroom: usize) -> usize {
+        dk_cuda_wddm_deficit_bytes(ctx, headroom)
+    }
+    unsafe fn w_ext_phys_used(ctx: *mut RawCudaCtx) -> usize {
+        dk_cuda_external_phys_used_bytes(ctx)
+    }
+    unsafe fn w_set_ext_inproc(device_ordinal: i32, bytes: usize) {
+        dk_cuda_set_external_inproc_bytes(device_ordinal, bytes)
+    }
+    unsafe fn w_invalidate_poll(ctx: *mut RawCudaCtx) {
+        dk_cuda_invalidate_pressure_poll(ctx)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -876,6 +960,7 @@ mod rocm_vtable {
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
         capabilities: rocm_capabilities,
         max_single_alloc_bytes: unlimited_single_alloc,
+        ..CPU_STUB_HAL_VTABLE
     };
 }
 
@@ -993,6 +1078,7 @@ mod xpu_vtable {
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
         capabilities: xpu_capabilities,
         max_single_alloc_bytes: xpu_max_single_alloc,
+        ..CPU_STUB_HAL_VTABLE
     };
 }
 
@@ -1400,6 +1486,7 @@ mod metal_ffi {
         gemm_mxfp8_bf16: m_gemm_mxfp8,
         capabilities: m_capabilities,
         max_single_alloc_bytes: m_max_single_alloc_bytes,
+        ..CPU_STUB_HAL_VTABLE
     };
 
     unsafe fn m_max_single_alloc_bytes(ctx: *mut RawCudaCtx) -> usize {
@@ -1994,6 +2081,7 @@ mod vulkan_vtable {
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
         capabilities: vk_capabilities,
         max_single_alloc_bytes: vk_max_single_alloc,
+        ..CPU_STUB_HAL_VTABLE
     };
 
     #[allow(dead_code)]
@@ -2007,75 +2095,339 @@ macro_rules! let_unused_pinned_host_type_check {
 #[cfg(feature = "vulkan")]
 use let_unused_pinned_host_type_check;
 
-/// Static lookup table indexed by `BackendKind as usize` (`0..=5`).
-static HAL_VTABLES: [&HalDriverVtable; 6] = [
+/// Lookup table indexed by `BackendKind as usize` (`0..=5`), atomically swappable when a
+/// dynamically loaded `dinkster_driver` shared library registers its hardware vtable.
+static HAL_VTABLES: [AtomicPtr<HalDriverVtable>; 6] = [
     // 0: Cuda
     {
         #[cfg(dk_has_cuda_hal)]
         {
-            &cuda_ffi::VTABLE
+            AtomicPtr::new((&cuda_ffi::VTABLE as *const HalDriverVtable).cast_mut())
         }
         #[cfg(not(dk_has_cuda_hal))]
         {
-            &CPU_STUB_HAL_VTABLE
+            AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut())
         }
     },
     // 1: Rocm
     {
         #[cfg(feature = "rocm")]
         {
-            &rocm_vtable::VTABLE
+            AtomicPtr::new((&rocm_vtable::VTABLE as *const HalDriverVtable).cast_mut())
         }
         #[cfg(not(feature = "rocm"))]
         {
-            &CPU_STUB_HAL_VTABLE
+            AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut())
         }
     },
     // 2: Xpu
     {
         #[cfg(feature = "xpu")]
         {
-            &xpu_vtable::VTABLE
+            AtomicPtr::new((&xpu_vtable::VTABLE as *const HalDriverVtable).cast_mut())
         }
         #[cfg(not(feature = "xpu"))]
         {
-            &CPU_STUB_HAL_VTABLE
+            AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut())
         }
     },
     // 3: Metal
     {
         #[cfg(dk_has_metal_hal)]
         {
-            &metal_ffi::VTABLE
+            AtomicPtr::new((&metal_ffi::VTABLE as *const HalDriverVtable).cast_mut())
         }
         #[cfg(not(dk_has_metal_hal))]
         {
-            &CPU_STUB_HAL_VTABLE
+            AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut())
         }
     },
     // 4: Vulkan
     {
         #[cfg(feature = "vulkan")]
         {
-            &vulkan_vtable::VTABLE
+            AtomicPtr::new((&vulkan_vtable::VTABLE as *const HalDriverVtable).cast_mut())
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            &CPU_STUB_HAL_VTABLE
+            AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut())
         }
     },
     // 5: Cpu
-    &CPU_STUB_HAL_VTABLE,
+    AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut()),
 ];
 
-/// Returns the static [`HalDriverVtable`] for `kind` (`CPU_STUB_HAL_VTABLE` when `kind` was not
-/// compiled into this binary).
-#[inline(always)]
-pub fn hal_vtable_for(kind: BackendKind) -> &'static HalDriverVtable {
-    HAL_VTABLES[kind as usize]
+pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1215;
+
+/// Versioned C-ABI bundle exported by `libdinkster_driver.so` / `dinkster_driver.dll` via
+/// `dk_driver_get_abi_bundle()`, carrying all 6 backend `HalDriverVtable` and `KernelVtable`
+/// static tables across the dynamic-library boundary.
+#[repr(C)]
+pub struct DkDriverAbiBundle {
+    pub abi_version: u32,
+    pub hal_vtable_size: u32,
+    pub kernel_vtable_size: u32,
+    pub reserved: u32,
+    pub hal_vtables: [*const HalDriverVtable; 6],
+    pub kernel_vtables: [*const c_void; 6],
 }
 
-/// Returns `true` when `kind` has a live compiled hardware HAL driver in this binary.
+unsafe impl Sync for DkDriverAbiBundle {}
+
+static EXTERNAL_KERNEL_VTABLES: [AtomicPtr<c_void>; 6] = [
+    AtomicPtr::new(std::ptr::null_mut()),
+    AtomicPtr::new(std::ptr::null_mut()),
+    AtomicPtr::new(std::ptr::null_mut()),
+    AtomicPtr::new(std::ptr::null_mut()),
+    AtomicPtr::new(std::ptr::null_mut()),
+    AtomicPtr::new(std::ptr::null_mut()),
+];
+static EXTERNAL_KERNEL_VTABLE_SIZE: AtomicU32 = AtomicU32::new(0);
+static AUTOLOAD_ONCE: Once = Once::new();
+
+#[cfg(unix)]
+fn self_module_dir() -> Option<PathBuf> {
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const std::os::raw::c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const std::os::raw::c_char,
+        dli_saddr: *mut c_void,
+    }
+    extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
+    }
+    unsafe {
+        let mut info = std::mem::zeroed::<DlInfo>();
+        let rc = dladdr(self_module_dir as *const () as *const c_void, &mut info);
+        if rc != 0 && !info.dli_fname.is_null() {
+            let cstr = std::ffi::CStr::from_ptr(info.dli_fname);
+            if let Ok(s) = cstr.to_str() {
+                return Path::new(s).parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn self_module_dir() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(hmodule: *mut c_void, filename: *mut u16, size: u32) -> u32;
+    }
+    const FROM_ADDR_UNCHANGED: u32 = 0x0000_0004 | 0x0000_0002;
+    unsafe {
+        let mut hmod: *mut c_void = std::ptr::null_mut();
+        if GetModuleHandleExW(
+            FROM_ADDR_UNCHANGED,
+            self_module_dir as *const () as *const u16,
+            &mut hmod,
+        ) == 0
+            || hmod.is_null()
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; 2048];
+        let len = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        use std::os::windows::ffi::OsStringExt;
+        let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        p.parent().map(Path::to_path_buf)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn self_module_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+unsafe fn open_driver_bundle(path: &Path) -> Option<*const DkDriverAbiBundle> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn dlopen(filename: *const std::os::raw::c_char, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const std::os::raw::c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: i32 = 2;
+    let mut raw = path.as_os_str().as_bytes().to_vec();
+    raw.push(0);
+    let handle = dlopen(raw.as_ptr() as *const std::os::raw::c_char, RTLD_NOW);
+    if handle.is_null() {
+        return None;
+    }
+    let sym = dlsym(
+        handle,
+        b"dk_driver_get_abi_bundle\0".as_ptr() as *const std::os::raw::c_char,
+    );
+    if sym.is_null() {
+        return None;
+    }
+    let getter: unsafe extern "C" fn() -> *const DkDriverAbiBundle = std::mem::transmute(sym);
+    let ptr = getter();
+    (!ptr.is_null()).then_some(ptr)
+}
+
+#[cfg(windows)]
+unsafe fn open_driver_bundle(path: &Path) -> Option<*const DkDriverAbiBundle> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lpfilename: *const u16) -> *mut c_void;
+        fn GetProcAddress(hmodule: *mut c_void, procname: *const u8) -> *mut c_void;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let hmod = LoadLibraryW(wide.as_ptr());
+    if hmod.is_null() {
+        return None;
+    }
+    let sym = GetProcAddress(hmod, b"dk_driver_get_abi_bundle\0".as_ptr());
+    if sym.is_null() {
+        return None;
+    }
+    let getter: unsafe extern "C" fn() -> *const DkDriverAbiBundle = std::mem::transmute(sym);
+    let ptr = getter();
+    (!ptr.is_null()).then_some(ptr)
+}
+
+#[cfg(not(any(unix, windows)))]
+unsafe fn open_driver_bundle(_path: &Path) -> Option<*const DkDriverAbiBundle> {
+    None
+}
+
+fn driver_lib_filename() -> &'static str {
+    if cfg!(windows) {
+        "dinkster_driver.dll"
+    } else if cfg!(target_os = "macos") {
+        "libdinkster_driver.dylib"
+    } else {
+        "libdinkster_driver.so"
+    }
+}
+
+/// Attempts once per process to dynamically load `libdinkster_driver` when no hardware HAL
+/// driver was statically compiled into this binary (`--no-default-features` fast pure-Rust builds).
+pub fn ensure_external_driver_loaded() {
+    let any_compiled = [
+        BackendKind::Cuda,
+        BackendKind::Rocm,
+        BackendKind::Xpu,
+        BackendKind::Metal,
+        BackendKind::Vulkan,
+    ]
+    .into_iter()
+    .any(|k| unsafe { (*HAL_VTABLES[k as usize].load(Ordering::Relaxed)).kind == k });
+    if any_compiled {
+        return;
+    }
+    AUTOLOAD_ONCE.call_once(|| {
+        let fname = driver_lib_filename();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit) = std::env::var("DK_DRIVER_LIB") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(dir) = self_module_dir() {
+            candidates.push(dir.join(fname));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join(fname));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(fname));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join(fname));
+                }
+            }
+        }
+        candidates.push(PathBuf::from(fname));
+
+        for cand in candidates {
+            let Some(bundle_ptr) = (unsafe { open_driver_bundle(&cand) }) else {
+                continue;
+            };
+            let bundle = unsafe { &*bundle_ptr };
+            if bundle.abi_version != DK_DRIVER_ABI_VERSION
+                || bundle.hal_vtable_size as usize != std::mem::size_of::<HalDriverVtable>()
+            {
+                eprintln!(
+                    "[dinkster-hal] skipping incompatible driver '{}' (abi={:#x} vs {:#x}, hal_size={} vs {})",
+                    cand.display(),
+                    bundle.abi_version,
+                    DK_DRIVER_ABI_VERSION,
+                    bundle.hal_vtable_size,
+                    std::mem::size_of::<HalDriverVtable>(),
+                );
+                continue;
+            }
+            EXTERNAL_KERNEL_VTABLE_SIZE.store(bundle.kernel_vtable_size, Ordering::Release);
+            for (idx, &k) in [
+                BackendKind::Cuda,
+                BackendKind::Rocm,
+                BackendKind::Xpu,
+                BackendKind::Metal,
+                BackendKind::Vulkan,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let h_ptr = bundle.hal_vtables[idx];
+                if !h_ptr.is_null() && unsafe { (*h_ptr).kind == k } {
+                    HAL_VTABLES[idx].store(h_ptr.cast_mut(), Ordering::Release);
+                }
+                let k_ptr = bundle.kernel_vtables[idx];
+                if !k_ptr.is_null() {
+                    EXTERNAL_KERNEL_VTABLES[idx].store(k_ptr.cast_mut(), Ordering::Release);
+                }
+            }
+            break;
+        }
+    });
+}
+
+/// Returns the externally loaded `KernelVtable` pointer for `kind` when `expected_size` matches
+/// the loaded driver bundle's `kernel_vtable_size`.
+#[inline]
+pub fn external_kernel_vtable_ptr(kind: BackendKind, expected_size: usize) -> *const c_void {
+    ensure_external_driver_loaded();
+    if EXTERNAL_KERNEL_VTABLE_SIZE.load(Ordering::Acquire) as usize != expected_size {
+        return std::ptr::null();
+    }
+    EXTERNAL_KERNEL_VTABLES[kind as usize].load(Ordering::Acquire) as *const c_void
+}
+
+/// Registers an externally loaded [`HalDriverVtable`] (from `libdinkster_driver.so` /
+/// `dinkster_driver.dll`) for `kind`, enabling pure-Rust `nvcc`-free model/FFI binaries.
+pub unsafe fn install_external_hal_vtable(
+    kind: BackendKind,
+    vtable: &'static HalDriverVtable,
+) {
+    HAL_VTABLES[kind as usize].store(
+        (vtable as *const HalDriverVtable).cast_mut(),
+        Ordering::Release,
+    );
+}
+
+/// Returns the [`HalDriverVtable`] for `kind` (`CPU_STUB_HAL_VTABLE` when `kind` was neither
+/// compiled into this binary nor loaded dynamically).
+#[inline(always)]
+pub fn hal_vtable_for(kind: BackendKind) -> &'static HalDriverVtable {
+    let ptr = HAL_VTABLES[kind as usize].load(Ordering::Relaxed);
+    if kind != BackendKind::Cpu && unsafe { (*ptr).kind } == BackendKind::Cpu {
+        ensure_external_driver_loaded();
+        return unsafe { &*HAL_VTABLES[kind as usize].load(Ordering::Acquire) };
+    }
+    unsafe { &*ptr }
+}
+
+/// Returns `true` when `kind` has a live compiled or dynamically loaded hardware HAL driver.
 #[inline]
 pub fn has_compiled_hal_driver(kind: BackendKind) -> bool {
     match kind {

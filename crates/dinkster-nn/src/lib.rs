@@ -98,6 +98,11 @@ pub trait BlobSink {
         self.note_op(start, end)
     }
 
+    /// Records unique `(out_features, in_features, scratch_flags)` metadata from `pack_linear`
+    /// so `WeightArena` and `BlockStreamer` size `kernel_workspace` and `row_tile_scratch`
+    /// automatically before a pass or graph capture without manual per-model probing loops.
+    fn note_linear_scratch_shape(&mut self, _out_features: u32, _in_features: u32, _flags: u8) {}
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
         if !dst.is_empty() {
@@ -191,6 +196,8 @@ pub struct SliceBlobWriter<'a> {
     pos: usize,
     /// Start, end, and whether the executor reads the weight in row tiles.
     ops: Vec<(usize, usize, bool)>,
+    /// Deduplicated `(out_features, in_features, flags)` shapes packed into this block.
+    linear_shapes: Vec<(u32, u32, u8)>,
 }
 
 impl<'a> SliceBlobWriter<'a> {
@@ -199,12 +206,17 @@ impl<'a> SliceBlobWriter<'a> {
             buf,
             pos: 0,
             ops: Vec::new(),
+            linear_shapes: Vec::new(),
         }
     }
 
     /// The ranges `note_op` was given.
     pub(crate) fn take_ops(&mut self) -> Vec<(usize, usize, bool)> {
         std::mem::take(&mut self.ops)
+    }
+
+    pub(crate) fn take_linear_shapes(&mut self) -> Vec<(u32, u32, u8)> {
+        std::mem::take(&mut self.linear_shapes)
     }
 
     pub fn len(&self) -> usize {
@@ -227,6 +239,16 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
     fn note_row_tiled_op(&mut self, start: usize, end: usize) {
         if start < end {
             self.ops.push((start, end, true));
+        }
+    }
+
+    fn note_linear_scratch_shape(&mut self, out_features: u32, in_features: u32, flags: u8) {
+        if flags == 0 {
+            return;
+        }
+        let key = (out_features, in_features, flags);
+        if !self.linear_shapes.contains(&key) {
+            self.linear_shapes.push(key);
         }
     }
 
@@ -1712,12 +1734,68 @@ pub fn pack_linear(
 /// can read it on its own. `exec_linear` announces a spec by its weight; a spec without one
 /// is never streamed by operation.
 fn note_linear_op(builder: &mut impl BlobSink, start: usize, spec: &LinearSpec) {
+    record_spec_scratch_shapes(builder, spec);
     if spec.weight_offset().is_some() {
         if spec.reads_weight_in_row_tiles() {
             builder.note_row_tiled_op(start, builder.next_offset());
         } else {
             builder.note_op(start, builder.next_offset());
         }
+    }
+}
+
+fn record_spec_scratch_shapes(builder: &mut impl BlobSink, spec: &LinearSpec) {
+    if let LinearEncoding::MixedSiblings { parts } = &spec.encoding {
+        for p in parts {
+            record_spec_scratch_shapes(builder, &p.spec);
+        }
+        return;
+    }
+    let mut flags = 0u8;
+    if matches!(spec.encoding, LinearEncoding::Int8ConvRot { .. }) {
+        flags |= 1;
+    }
+    let has_f32_beta_bias = match &spec.encoding {
+        LinearEncoding::Dense { bias_off, .. } => bias_off.is_some(),
+        LinearEncoding::Fp8E4M3 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::MxFp8 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::NvFp4 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::W4A8ConvRot {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::Gguf {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        } => bias_f32_off.is_some() || bias_out_off.is_some(),
+        _ => false,
+    };
+    if has_f32_beta_bias {
+        flags |= 2;
+    }
+    if spec.reads_weight_in_row_tiles() {
+        flags |= 4;
+    }
+    if flags != 0 {
+        builder.note_linear_scratch_shape(
+            spec.out_features.min(u32::MAX as usize) as u32,
+            spec.in_features.min(u32::MAX as usize) as u32,
+            flags,
+        );
     }
 }
 

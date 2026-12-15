@@ -14,13 +14,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <limits.h>
 #include <memory>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -674,8 +680,40 @@ struct DkDeviceLedger {
     size_t peak_allocated_bytes = 0;
     size_t nonlocal_init_baseline_bytes = 0;
     std::atomic<size_t> nonlocal_baseline_bytes{0};
+    uint64_t poll_last_ms = 0;
+    size_t poll_our_usage_at_check = 0;
+    int64_t poll_deficit_sync = INT64_MIN / 4;
+    size_t poll_spill_bytes = 0;
+    size_t poll_external_phys_used = 0;
     std::vector<CUdevice> peer_devs;
 };
+
+static std::atomic<size_t> g_device_vmm_bytes[64]{};
+static std::atomic<size_t> g_device_inproc_ext_bytes[64]{};
+
+static inline void note_device_vmm_add(int ord, size_t bytes) {
+    if (ord >= 0 && ord < 64 && bytes > 0) {
+        g_device_vmm_bytes[ord].fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
+static inline void note_device_vmm_sub(int ord, size_t bytes) {
+    if (ord >= 0 && ord < 64 && bytes > 0) {
+        size_t cur = g_device_vmm_bytes[ord].load(std::memory_order_relaxed);
+        while (true) {
+            size_t next = (cur > bytes) ? (cur - bytes) : 0;
+            if (g_device_vmm_bytes[ord].compare_exchange_weak(
+                    cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+    }
+}
+
+static inline uint64_t hal_monotonic_ms() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 struct DkCudaContext {
     int device_ordinal;
@@ -725,6 +763,18 @@ struct DkCudaContext {
     std::mutex plans_mu;
     std::unordered_map<PlanKey, CachedGemmPlan, PlanKeyHash> plans;
 };
+
+static inline size_t device_process_our_usage_bytes(const DkCudaContext* ctx) {
+    if (!ctx) return 0;
+    int ord = ctx->device_ordinal;
+    size_t ctx_ovh = ctx->ledger ? ctx->ledger->context_overhead_bytes : 0;
+    if (ord >= 0 && ord < 64) {
+        return ctx_ovh
+            + g_device_vmm_bytes[ord].load(std::memory_order_relaxed)
+            + g_device_inproc_ext_bytes[ord].load(std::memory_order_relaxed);
+    }
+    return ctx_ovh;
+}
 
 static thread_local CUcontext g_tls_bound_ctx = nullptr;
 
@@ -1118,19 +1168,27 @@ size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
 }
 
-static size_t query_raw_phys_free_bytes(DkCudaContext* ctx) {
+static size_t query_raw_phys_free_and_total_bytes(DkCudaContext* ctx, size_t* out_total) {
     size_t raw_free = SIZE_MAX;
+    size_t best_total = 0;
     size_t cuda_free = 0, cuda_total = 0;
     if (cudaMemGetInfo(&cuda_free, &cuda_total) == cudaSuccess) {
         if (cuda_free < raw_free) raw_free = cuda_free;
+        if (cuda_total > best_total) best_total = cuda_total;
     }
     if (ctx && ctx->nvml_dev && ctx->nvml_get_mem) {
         NvmlMemInfo nvml_info{};
         if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
             if ((size_t)nvml_info.free < raw_free) raw_free = (size_t)nvml_info.free;
+            best_total = (size_t)nvml_info.total;
         }
     }
+    if (out_total) *out_total = best_total;
     return raw_free;
+}
+
+static size_t query_raw_phys_free_bytes(DkCudaContext* ctx) {
+    return query_raw_phys_free_and_total_bytes(ctx, nullptr);
 }
 
 static size_t observe_ctx_wddm_spill_bytes(
@@ -1205,7 +1263,9 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
-            size_t used_plus_guard = (size_t)loc.CurrentUsage + spill + ctx->wddm_headroom_bytes;
+            size_t our_usage = device_process_our_usage_bytes(ctx);
+            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
+            size_t used_plus_guard = eff_used + ctx->wddm_headroom_bytes;
             size_t wddm_avail = ((size_t)loc.Budget > used_plus_guard)
                 ? ((size_t)loc.Budget - used_plus_guard)
                 : 0;
@@ -1269,38 +1329,113 @@ void dk_cuda_wddm_pressure(
     if (out_nonlocal_usage) *out_nonlocal_usage = 0;
 }
 
-extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free_headroom) {
-    if (!ctx || ctx->wddm_mode == 0 || ctx->is_integrated != 0) return 0;
-    bind_ctx(ctx);
-    size_t safety = ctx->wddm_headroom_bytes;
-    size_t trigger = safety / 2;
-    if (trigger < (96ULL << 20)) trigger = 96ULL << 20;
+// Polls physical NVML/CUDA free memory and Windows/WSL2 WDDM Local.Budget at most once per
+// `DK_PRESSURE_POLL_INTERVAL_MS` (`250 ms`), computing a signed own-usage deficit:
+//   deficit_wddm = (max(our_usage, loc.CurrentUsage) + safety) - loc.Budget
+//   deficit_phys = safety - raw_phys_free
+// Between polls, our own VMM map/unmap and reported in-process external deltas adjust the
+// signed deficit deterministically (`poll_deficit_sync + (our_usage - poll_our_usage_at_check)`),
+// avoiding VidMm/NVML asynchronous migration lag and eliminating unsigned-zero probe parks.
+static constexpr uint64_t DK_PRESSURE_POLL_INTERVAL_MS = 250;
 
-    size_t spill = 0;
-    size_t raw_free = query_raw_phys_free_bytes(ctx);
-    size_t raw_phys_free = raw_free;
-
-    if (ctx->wddm_adapter != 0) {
-        DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
-        if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
-            if (loc.Budget > 0) {
-                size_t seg_free = ((size_t)loc.Budget > (size_t)loc.CurrentUsage)
-                    ? ((size_t)loc.Budget - (size_t)loc.CurrentUsage)
-                    : 0;
-                if (seg_free < raw_free) raw_free = seg_free;
-            }
+static void refresh_pressure_poll_if_due(DkCudaContext* ctx, bool force_refresh) {
+    if (!ctx || !ctx->ledger) return;
+    uint64_t now_ms = hal_monotonic_ms();
+    {
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        if (!force_refresh
+            && ctx->ledger->poll_last_ms != 0
+            && now_ms >= ctx->ledger->poll_last_ms
+            && (now_ms - ctx->ledger->poll_last_ms) < DK_PRESSURE_POLL_INTERVAL_MS) {
+            return;
         }
     }
 
-    if (spill == 0 && (raw_free == SIZE_MAX || raw_free >= trigger)) {
+    bind_ctx(ctx);
+    size_t phys_total = 0;
+    size_t raw_free = query_raw_phys_free_and_total_bytes(ctx, &phys_total);
+    DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+    bool have_d3dkmt = false;
+    if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
+        have_d3dkmt = query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc);
+    }
+    size_t spill = have_d3dkmt ? observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_free) : 0;
+
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    size_t our_usage = device_process_our_usage_bytes(ctx);
+    size_t eff_proc_usage = our_usage;
+    if (have_d3dkmt && (size_t)loc.CurrentUsage > eff_proc_usage) {
+        eff_proc_usage = (size_t)loc.CurrentUsage;
+    }
+
+    int64_t safety = (int64_t)((ctx->wddm_mode != 0) ? ctx->wddm_headroom_bytes : (128ULL << 20));
+    int64_t def_wddm = (have_d3dkmt && loc.Budget > 0)
+        ? ((int64_t)eff_proc_usage + safety - (int64_t)loc.Budget)
+        : (INT64_MIN / 4);
+    int64_t def_phys = (raw_free != SIZE_MAX)
+        ? (safety - (int64_t)raw_free)
+        : (INT64_MIN / 4);
+    int64_t def_sync = std::max(def_wddm, def_phys);
+    if (spill > 0) {
+        def_sync = std::max(def_sync, (int64_t)spill + safety);
+    }
+
+    size_t phys_used = (phys_total > raw_free && raw_free != SIZE_MAX)
+        ? (phys_total - raw_free)
+        : 0;
+    size_t ext_phys_used = (phys_used > eff_proc_usage) ? (phys_used - eff_proc_usage) : 0;
+
+    ctx->ledger->poll_last_ms = hal_monotonic_ms();
+    ctx->ledger->poll_our_usage_at_check = our_usage;
+    ctx->ledger->poll_deficit_sync = def_sync;
+    ctx->ledger->poll_spill_bytes = spill;
+    ctx->ledger->poll_external_phys_used = ext_phys_used;
+}
+
+extern "C" void dk_cuda_invalidate_pressure_poll(DkCudaContext* ctx) {
+    if (!ctx || !ctx->ledger) return;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    ctx->ledger->poll_last_ms = 0;
+}
+
+extern "C" void dk_cuda_set_external_inproc_bytes(int device_ordinal, size_t bytes) {
+    if (device_ordinal < 0 || device_ordinal >= 64) return;
+    g_device_inproc_ext_bytes[device_ordinal].store(bytes, std::memory_order_relaxed);
+}
+
+extern "C" size_t dk_cuda_external_phys_used_bytes(DkCudaContext* ctx) {
+    if (!ctx || !ctx->ledger || ctx->is_integrated != 0) return 0;
+    refresh_pressure_poll_if_due(ctx, false);
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    return ctx->ledger->poll_external_phys_used;
+}
+
+extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free_headroom) {
+    if (!ctx || !ctx->ledger || ctx->wddm_mode == 0 || ctx->is_integrated != 0) return 0;
+    refresh_pressure_poll_if_due(ctx, false);
+
+    size_t safety = ctx->wddm_headroom_bytes;
+    size_t trigger = safety / 2;
+    if (trigger < (96ULL << 20)) trigger = 96ULL << 20;
+    int64_t trigger_band = (int64_t)(safety - trigger);
+
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    size_t cur_our_usage = device_process_our_usage_bytes(ctx);
+    int64_t delta = (int64_t)cur_our_usage - (int64_t)ctx->ledger->poll_our_usage_at_check;
+    int64_t cur_def_at_safety = ctx->ledger->poll_deficit_sync + delta;
+    size_t spill = ctx->ledger->poll_spill_bytes;
+    if (spill > 0 && delta < 0) {
+        size_t retired = (size_t)(-delta);
+        spill = (spill > retired) ? (spill - retired) : 0;
+    }
+
+    if (spill == 0 && cur_def_at_safety <= trigger_band) {
         return 0;
     }
-    size_t restore_target = safety + min_free_headroom;
-    size_t free_shortfall = (raw_free != SIZE_MAX && raw_free < restore_target)
-        ? (restore_target - raw_free)
-        : min_free_headroom;
-    return spill + free_shortfall;
+    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
+    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
+    if (wanted < floor_want) wanted = floor_want;
+    return (wanted > 0) ? (size_t)wanted : 0;
 }
 
 void dk_cuda_memory_telemetry(
@@ -1444,7 +1579,9 @@ static int vmm_admit(
             size_t guard = ctx->wddm_headroom_bytes / 2;
             if (guard < (64ULL << 20)) guard = 64ULL << 20;
             size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, free_b);
-            if (loc.Budget > 0 && (size_t)loc.CurrentUsage + spill + aligned + guard > (size_t)loc.Budget) {
+            size_t our_usage = device_process_our_usage_bytes(ctx);
+            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
+            if (loc.Budget > 0 && eff_used + aligned + guard > (size_t)loc.Budget) {
                 return -105; // Prevent WDDM Shared GPU Memory spillover!
             }
         }
@@ -1472,6 +1609,7 @@ static int vmm_admit(
         if (ctx->ledger->allocated_bytes > ctx->ledger->peak_allocated_bytes) {
             ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
         }
+        note_device_vmm_add(ctx->device_ordinal, aligned);
     }
     *out_pre_nonlocal = pre_nonlocal;
     *out_pre_pinned = pre_pinned;
@@ -1521,6 +1659,7 @@ static bool vmm_spilled(DkCudaContext* ctx, size_t pre_nonlocal, size_t pre_pinn
 }
 
 static void vmm_unadmit(DkCudaContext* ctx, size_t aligned) {
+    note_device_vmm_sub(ctx->device_ordinal, aligned);
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     ctx->ledger->allocated_bytes =
         ctx->ledger->allocated_bytes >= aligned ? ctx->ledger->allocated_bytes - aligned : 0;
@@ -1810,6 +1949,7 @@ int dk_ipc_alloc_exportable(
         if (ctx->ledger->allocated_bytes > ctx->ledger->peak_allocated_bytes) {
             ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
         }
+        note_device_vmm_add(ctx->device_ordinal, aligned);
     }
     void* dptr = nullptr;
     if (cudaMalloc(&dptr, aligned) != cudaSuccess || !dptr) {
@@ -1933,6 +2073,96 @@ int dk_cuda_host_unregister_pinned(void* ptr, size_t mapped_bytes) {
     return 0;
 }
 
+namespace {
+
+struct AsyncHostDecommitQueue {
+    static constexpr size_t QUEUE_LIMIT_BYTES = 8ULL << 30;
+    static constexpr size_t MIN_ASYNC_BYTES = 16ULL << 20;
+
+    struct Job {
+        void* ptr;
+        size_t bytes;
+    };
+
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_space;
+    std::condition_variable cv_idle;
+    std::deque<Job> jobs;
+    size_t queued_bytes = 0;
+    size_t active_bytes = 0;
+    bool worker_started = false;
+
+    static void free_os_pages(void* ptr, size_t mapped_bytes) {
+#ifdef _WIN32
+        (void)mapped_bytes;
+        VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+        munmap(ptr, mapped_bytes);
+#endif
+    }
+
+    void ensure_started_locked() {
+        if (worker_started) return;
+        worker_started = true;
+        std::thread([this]() {
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                cv_work.wait(lk, [this]() { return !jobs.empty(); });
+                Job job = jobs.front();
+                jobs.pop_front();
+                queued_bytes -= job.bytes;
+                active_bytes += job.bytes;
+                cv_space.notify_all();
+                lk.unlock();
+
+                free_os_pages(job.ptr, job.bytes);
+
+                lk.lock();
+                active_bytes -= job.bytes;
+                if (jobs.empty() && active_bytes == 0) {
+                    cv_idle.notify_all();
+                }
+            }
+        }).detach();
+    }
+
+    void submit(void* ptr, size_t mapped_bytes) {
+        if (mapped_bytes < MIN_ASYNC_BYTES) {
+            free_os_pages(ptr, mapped_bytes);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        ensure_started_locked();
+        cv_space.wait(lk, [this, mapped_bytes]() {
+            return jobs.empty() || (queued_bytes + mapped_bytes <= QUEUE_LIMIT_BYTES);
+        });
+        jobs.push_back(Job{ptr, mapped_bytes});
+        queued_bytes += mapped_bytes;
+        cv_work.notify_one();
+    }
+
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!worker_started) return;
+        cv_idle.wait(lk, [this]() { return jobs.empty() && active_bytes == 0; });
+    }
+};
+
+static AsyncHostDecommitQueue& host_decommit_queue() {
+    // Intentionally heap-allocated process-lifetime singleton so `__cxa_finalize` / `atexit`
+    // never invokes `pthread_cond_destroy` on `cv_work` while the detached worker thread is
+    // parked inside `cv_work.wait(...)`.
+    static AsyncHostDecommitQueue* q = new AsyncHostDecommitQueue();
+    return *q;
+}
+
+} // namespace
+
+extern "C" void dk_host_decommit_flush() {
+    host_decommit_queue().flush();
+}
+
 void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
     if (!ptr || mapped_bytes == 0) return;
     if (is_registered) {
@@ -1944,11 +2174,7 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
             if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
         }
     }
-#ifdef _WIN32
-    VirtualFree(ptr, 0, MEM_RELEASE);
-#else
-    munmap(ptr, mapped_bytes);
-#endif
+    host_decommit_queue().submit(ptr, mapped_bytes);
 }
 
 static bool ensure_stage_ring(DkCudaContext* ctx) {

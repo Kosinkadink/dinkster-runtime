@@ -193,6 +193,15 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
+    /// Downward residency ceiling `(max_held_bytes, ext_phys_used_at_shrink, beside_at_shrink)`
+    /// latched on active-stage pressure shrink; prevents mid-stage bounce under WDDM/external
+    /// jitter while lifting on stage switch, full park, `>= 512 MiB` drop in external physical
+    /// GPU usage, or `>= 64 MiB` drop in co-resident pool workspace (`ManagedWorkspace` shrink).
+    stage_ceiling: Option<(usize, usize, usize)>,
+    /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
+    linear_scratch_shapes: Vec<(u32, u32, u8)>,
+    /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
+    probed_streams: Vec<usize>,
     pub(crate) static_lora: Option<crate::static_lora::StaticLoraArenaController>,
 }
 
@@ -478,6 +487,9 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
+            stage_ceiling: None,
+            linear_scratch_shapes: Vec::new(),
+            probed_streams: Vec::new(),
             static_lora: None,
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
@@ -606,6 +618,59 @@ impl WeightArena {
     pub(crate) fn set_block_ops(&mut self, i: usize, mut ops: Vec<(usize, usize, bool)>) {
         ops.sort_unstable();
         self.ops[i] = ops;
+    }
+
+    pub(crate) fn set_linear_scratch_shapes(&mut self, shapes: Vec<(u32, u32, u8)>) {
+        self.linear_scratch_shapes = shapes;
+        self.probed_streams.clear();
+    }
+
+    pub(crate) fn take_unprobed_linear_shapes(
+        &mut self,
+        be: &CudaBackend,
+    ) -> Option<Vec<(u32, u32, u8)>> {
+        if self.linear_scratch_shapes.is_empty() {
+            return None;
+        }
+        let key = be.compute_stream() as usize;
+        if self.probed_streams.contains(&key) {
+            return None;
+        }
+        self.probed_streams.push(key);
+        Some(self.linear_scratch_shapes.clone())
+    }
+
+    #[inline]
+    pub(crate) fn reset_stage_ceiling(&mut self) {
+        self.stage_ceiling = None;
+    }
+
+    pub(crate) fn latch_stage_ceiling(&mut self) {
+        let held = self.held_bytes();
+        let ext = self.backend.pool().external_phys_used_bytes(&self.backend);
+        let beside = self.backend.pool().held_beside(&self.backend, held);
+        self.stage_ceiling = Some(match self.stage_ceiling {
+            Some((prev_cap, prev_ext, prev_beside)) if held >= prev_cap => {
+                (prev_cap, prev_ext.max(ext), prev_beside.max(beside))
+            }
+            _ => (held, ext, beside),
+        });
+    }
+
+    pub(crate) fn active_stage_ceiling(&self) -> Option<usize> {
+        let (cap, ext_at_shrink, beside_at_shrink) = self.stage_ceiling?;
+        let cur_ext = self.backend.pool().external_phys_used_bytes(&self.backend);
+        let cur_beside = self
+            .backend
+            .pool()
+            .held_beside(&self.backend, self.held_bytes());
+        if ext_at_shrink.saturating_sub(cur_ext) >= (512 << 20)
+            || beside_at_shrink.saturating_sub(cur_beside) >= (64 << 20)
+        {
+            None
+        } else {
+            Some(cap)
+        }
     }
 
     /// Pages of the mapping granularity `small` in block `i` that hold bytes outside every
@@ -1548,7 +1613,13 @@ impl WeightArena {
         }
         // Worth a refit, which drops captured graphs, only when more weights end up resident
         // or the arena leaves operation-at-a-time paging for whole-block streaming.
-        let target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
+        let mut target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
+        if let Some(cap) = self.active_stage_ceiling() {
+            target = target.min(cap);
+        }
+        if target <= self.held_bytes() {
+            return None;
+        }
         let plan = self.plan(target).ok()?;
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
@@ -1583,7 +1654,7 @@ impl WeightArena {
     /// Frees about `bytes` for another user of the device. Refuses during a pass and while
     /// block addresses are leased. A fully resident model starts streaming when it gives
     /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
-    fn reclaim(&mut self, bytes: usize, _idle: bool) -> usize {
+    fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
         if self.parked
             || self.busy
             || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -1592,7 +1663,11 @@ impl WeightArena {
         {
             return 0;
         }
-        self.shrink(bytes).unwrap_or(0)
+        let freed = self.shrink(bytes).unwrap_or(0);
+        if !idle && freed > 0 {
+            self.latch_stage_ceiling();
+        }
+        freed
     }
 
     /// Gives all device memory back when no pass is running; the next pass puts back what
@@ -1708,6 +1783,8 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = true;
+        self.stage_ceiling = None;
+        self.backend.pool().invalidate_pressure_poll(&self.backend);
         if let Some(ctrl) = self.static_lora.as_mut() {
             if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                 oa.resident_merged.fill(false);

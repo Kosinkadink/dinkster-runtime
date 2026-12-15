@@ -475,7 +475,6 @@ pub struct MiniMaxVideoVaeDecoder {
     l_std: Vec<f32>,
     pq_w: Vec<f32>,
     pq_b: Vec<f32>,
-    head: BlockStreamer,
     x_embed_spec: LinearSpec,
     norm_out_w_off: usize,
     norm_out_b_off: usize,
@@ -626,7 +625,7 @@ impl MiniMaxVideoVaeDecoder {
         }
 
         let arch_for_pack = arch.clone();
-        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+        let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             vae_ckpt.as_ref(),
             "minimax_video_vae.decoder_blocks",
@@ -635,6 +634,7 @@ impl MiniMaxVideoVaeDecoder {
             move |st_file, i, sw| pack_vit_block(st_file, &arch_for_pack, i, sw),
         )
         .context("Failed to stream-build ViT VAE decoder blocks")?;
+        streamer.attach_stem(head);
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -643,7 +643,6 @@ impl MiniMaxVideoVaeDecoder {
             l_std,
             pq_w,
             pq_b,
-            head,
             x_embed_spec,
             norm_out_w_off,
             norm_out_b_off,
@@ -672,7 +671,7 @@ impl MiniMaxVideoVaeDecoder {
 
     /// Device memory the decoder holds now.
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.head.mapped_vmm_bytes() + self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
+        self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
     }
 
     pub fn is_parked(&self) -> bool {
@@ -684,9 +683,7 @@ impl MiniMaxVideoVaeDecoder {
     pub fn park_to_host(&mut self) -> Result<usize> {
         self.last_ws_ptr = 0;
         self.streamer.invalidate_graphs();
-        Ok(self.ws.release()?
-            + self.head.park_to_pinned_host()?
-            + self.streamer.park_to_pinned_host()?)
+        Ok(self.ws.release()? + self.streamer.park_to_pinned_host()?)
     }
 
     /// Decodes a latent `[1, 24, t_lat, h_lat, w_lat]`.
@@ -1148,16 +1145,9 @@ impl MiniMaxVideoVaeDecoder {
             streamer.invalidate_graphs();
             self.last_ws_ptr = cur_ws_ptr;
         }
-        let head_held = if self.head.in_weight_arena() {
-            self.head.hold_resident()?
-        } else {
-            if self.head.is_parked() {
-                self.head.resume_from_pinned_host(0)?;
-            }
-            self.head
-                .all_resident_ptrs()
-                .context("the ViT VAE decoder's first and last layers are not on the device")?
-        };
+        let head_held = streamer
+            .hold_stem()?
+            .context("the ViT VAE decoder's first and last layers are not on the device")?;
         let head_gpu = HeadAddr(head_held[0]);
         let ws = &self.ws;
 
@@ -2023,9 +2013,8 @@ impl MiniMaxVideoVaeDecoder {
         let off_chunk_out = align(off_ov_1 + ov_bytes);
         let total_ws = align(off_chunk_out + chunk_out_bytes);
 
-        let head_held = self.head.hold_resident()?;
-        let head_gpu = HeadAddr(head_held[0]);
         let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
+        let head_gpu = HeadAddr(guard.stem_ptr0()?);
         let cur_ws_ptr = guard.ws_ptr();
 
         {
@@ -2436,7 +2425,6 @@ impl MiniMaxVideoVaeDecoder {
                 &pinned_out.as_slice()[..total_out_bytes],
             );
         }
-        drop(head_held);
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
 
@@ -2772,8 +2760,7 @@ impl MiniMaxVideoVaeDecoder {
 
                 let guard = dec.streamer.enter_context_pass(ctx, total_ws)?;
                 let cur_ws_ptr = guard.ws_ptr();
-                let head_held = dec.head.hold_resident()?;
-                let head_gpu = HeadAddr(head_held[0]);
+                let head_gpu = HeadAddr(guard.stem_ptr0()?);
                 let be_lane = Arc::clone(ctx.backend());
                 let stream = be_lane.compute_stream();
 
@@ -3171,7 +3158,6 @@ impl MiniMaxVideoVaeDecoder {
                     (body_v, head_v, tail_v)
                 };
                 let num_resident = dec.streamer.num_resident();
-                drop(head_held);
                 guard.finish_pass(ctx)?;
                 ctx.leave_workspace_idle();
 

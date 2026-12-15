@@ -123,6 +123,14 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_host_ram_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
         lib.dk_host_ram_pool_stats.restype = ctypes.c_int32
 
+    if hasattr(lib, "dk_report_inproc_external_vram_bytes"):
+        lib.dk_report_inproc_external_vram_bytes.argtypes = [ctypes.c_int32, ctypes.c_size_t]
+        lib.dk_report_inproc_external_vram_bytes.restype = None
+
+    if hasattr(lib, "dk_flush_async_host_decommits"):
+        lib.dk_flush_async_host_decommits.argtypes = []
+        lib.dk_flush_async_host_decommits.restype = None
+
     lib.dk_h3_engine_create.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1032,6 +1040,28 @@ class DinksterBackend:
             self._handle = self._lib.dk_backend_create_on_device(self.device_ordinal, budget_bytes)
         if not self._handle:
             _raise_last_err(self._lib, "dk_backend_create_on_device")
+        self.sync_torch_inproc_vram()
+
+    def report_inproc_external_vram_bytes(self, nbytes: int) -> None:
+        if hasattr(self._lib, "dk_report_inproc_external_vram_bytes"):
+            self._lib.dk_report_inproc_external_vram_bytes(int(self.device_ordinal), max(int(nbytes), 0))
+
+    def sync_torch_inproc_vram(self) -> int:
+        """Reports PyTorch's current in-process CUDA caching-allocator reservation on this
+        backend's device ordinal so WDDM D3DKMT own-usage tracking stays exact."""
+        if not hasattr(self._lib, "dk_report_inproc_external_vram_bytes"):
+            return 0
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            return 0
+        try:
+            if not torch_mod.cuda.is_initialized():
+                return 0
+            reserved = int(torch_mod.cuda.memory_reserved(self.device_ordinal))
+        except Exception:
+            return 0
+        self._lib.dk_report_inproc_external_vram_bytes(int(self.device_ordinal), max(reserved, 0))
+        return reserved
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1182,6 +1212,9 @@ class _DinksterUnifiedEngineMixin:
             self.set_explicit_hook_strengths(strengths, b_lanes=b_lanes, lane_mult_overrides=lane_mults)
 
     def _ensure_resumed_for_forward(self) -> None:
+        be = getattr(self, "backend", None)
+        if be is not None and hasattr(be, "sync_torch_inproc_vram"):
+            be.sync_torch_inproc_vram()
         if getattr(self, "_handle", None) is not None and self.is_parked:
             # The same activation headroom the engines leave when they first place their blocks;
             # parking frees the scratch buffers too, and they are allocated again after this.
@@ -3524,6 +3557,14 @@ def _host_model_reclaimer(mm: Any) -> Any:
         engines = [m for m in mm.current_loaded_models if isinstance(m.model, _EngineResidency)]
         mm.free_memory(mm.get_free_memory(device) + nbytes, device, keep_loaded=engines)
         mm.soft_empty_cache()
+        dev = torch.device(device)
+        idx = 0 if dev.index is None else int(dev.index)
+        lib = _get_ffi()
+        if hasattr(lib, "dk_report_inproc_external_vram_bytes") and torch.cuda.is_initialized():
+            try:
+                lib.dk_report_inproc_external_vram_bytes(idx, max(int(torch.cuda.memory_reserved(idx)), 0))
+            except Exception:
+                pass
         freed = max(torch.cuda.mem_get_info(device)[0] - before, 0)
         logging.info("dinkster-runtime asked ComfyUI for %.0f MiB while an engine ran and got %.0f MiB", nbytes / 2**20, freed / 2**20)
         return freed

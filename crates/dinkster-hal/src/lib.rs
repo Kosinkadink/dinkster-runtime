@@ -71,7 +71,7 @@ pub use workspace::ManagedWorkspace;
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
-    has_compiled_hal_driver, HalDriverVtable,
+    has_compiled_hal_driver, install_external_hal_vtable, HalDriverVtable,
 };
 
 #[cfg(feature = "rocm")]
@@ -506,6 +506,7 @@ pub struct CudaBackend {
     library_workspace: Mutex<Option<PoolSpan>>,
     /// See `kernel_workspace`.
     kernel_workspace: Mutex<KernelWorkspace>,
+    kernel_workspace_mapped: AtomicUsize,
     /// See `note_row_tile_scratch`.
     row_tile_scratch: std::sync::atomic::AtomicUsize,
 }
@@ -630,6 +631,16 @@ impl Drop for CancelScope {
     }
 }
 
+/// Reports in-process external VRAM bytes (e.g. `torch.cuda.memory_reserved(ordinal)`) on
+/// `device_ordinal` through the active HAL driver vtable.
+#[inline]
+pub fn report_inproc_external_vram_bytes(device_ordinal: i32, bytes: usize) {
+    let hal = active_hal_vtable();
+    unsafe {
+        (hal.set_external_inproc_bytes)(device_ordinal, bytes);
+    }
+}
+
 /// Cross-platform host physical RAM and pinned-aperture quota telemetry (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux/WSL2).
 pub fn query_host_ram_info() -> HostRamInfo {
     let hal = active_hal_vtable();
@@ -705,6 +716,7 @@ impl CudaBackend {
             pool: PhysicalVmmPool::for_device(kind, device_ordinal),
             library_workspace: Mutex::new(None),
             kernel_workspace: Mutex::new(KernelWorkspace::default()),
+            kernel_workspace_mapped: AtomicUsize::new(0),
             row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
@@ -732,16 +744,9 @@ impl CudaBackend {
     /// budget ledger, with its own `compute_stream`, `dma_stream`, `cublasLt` handle/workspace,
     /// graph-capture state, and independent `cancel_tripped` flag).
     pub fn create_lane(&self) -> Result<Arc<Self>> {
-        #[cfg(feature = "cuda")]
         if self.kind == BackendKind::Cuda {
-            extern "C" {
-                fn dk_cuda_clone_lane(
-                    parent: *mut RawCudaCtx,
-                    out_ctx: *mut *mut RawCudaCtx,
-                ) -> i32;
-            }
             let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
-            let rc = unsafe { dk_cuda_clone_lane(self.raw.as_ptr(), &mut raw) };
+            let rc = unsafe { (self.hal.clone_lane)(self.raw.as_ptr(), &mut raw) };
             if rc != 0 || raw.is_null() {
                 bail!(
                     "dk_cuda_clone_lane failed with code {rc} on device {}",
@@ -760,6 +765,7 @@ impl CudaBackend {
                 pool: Arc::clone(&self.pool),
                 library_workspace: Mutex::new(None),
                 kernel_workspace: Mutex::new(KernelWorkspace::default()),
+                kernel_workspace_mapped: AtomicUsize::new(0),
                 row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
             });
             let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
@@ -887,10 +893,22 @@ impl CudaBackend {
     /// stream run one after another and share it. It comes from the device's pool, its
     /// address is fixed for the life of the backend, so captured graphs keep reading it, and
     /// it only grows. Refused on a device that cannot map pages into a reserved range.
+    #[inline]
+    pub fn kernel_workspace_mapped_bytes(&self) -> usize {
+        self.kernel_workspace_mapped.load(Ordering::Relaxed)
+    }
+
     pub fn kernel_workspace(&self, bytes: usize) -> Result<(*mut c_void, usize)> {
         let mut ws = self.kernel_workspace.lock().unwrap();
         if bytes > KERNEL_WORKSPACE_RANGE {
             bail!("a kernel asked for {} MiB of scratch memory", bytes >> 20);
+        }
+        if ws.mapped < bytes && self.is_capturing_graph() {
+            bail!(
+                "kernel_workspace cannot grow during CUDA Graph capture (mapped={} MiB, requested={} MiB)",
+                ws.mapped >> 20,
+                bytes >> 20
+            );
         }
         if ws.base.is_null() {
             ws.base = self.pool.reserve_range(self, KERNEL_WORKSPACE_RANGE)?;
@@ -903,8 +921,19 @@ impl CudaBackend {
             let handle = self.pool.map_new(self, ptr, grow, PoolUse::Library)?;
             ws.spans.push((at, grow, handle));
             ws.mapped += grow;
+            self.kernel_workspace_mapped.store(ws.mapped, Ordering::Relaxed);
         }
         Ok((ws.base, ws.mapped))
+    }
+
+    /// Reports live in-process external VRAM bytes (e.g. `torch.cuda.memory_reserved`) on this
+    /// backend's device so own-usage WDDM/NVML pressure accounting includes mid-stage PyTorch
+    /// solver or custom-node growth synchronously.
+    #[inline]
+    pub fn set_external_inproc_vram_bytes(&self, bytes: usize) {
+        unsafe {
+            (self.hal.set_external_inproc_bytes)(self.device_ordinal() as i32, bytes);
+        }
     }
 
     #[inline]
@@ -1033,16 +1062,9 @@ impl CudaBackend {
         let budget = self.vram_budget_bytes();
         let mut deficit = used.saturating_sub(budget);
 
-        #[cfg(feature = "cuda")]
         if self.kind == BackendKind::Cuda {
-            extern "C" {
-                fn dk_cuda_wddm_deficit_bytes(
-                    ctx: *mut RawCudaCtx,
-                    min_free_headroom: usize,
-                ) -> usize;
-            }
             let wddm_def =
-                unsafe { dk_cuda_wddm_deficit_bytes(self.raw.as_ptr(), min_free_headroom) };
+                unsafe { (self.hal.wddm_deficit_bytes)(self.raw.as_ptr(), min_free_headroom) };
             deficit = deficit.max(wddm_def);
             let tel = self.memory_telemetry();
             if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
@@ -1070,6 +1092,21 @@ impl CudaBackend {
             deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
         }
         deficit
+    }
+
+    #[inline]
+    pub fn external_phys_used_bytes(&self) -> usize {
+        unsafe { (self.hal.external_phys_used_bytes)(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub fn set_external_inproc_bytes(&self, bytes: usize) {
+        unsafe { (self.hal.set_external_inproc_bytes)(self.device_ordinal() as i32, bytes) };
+    }
+
+    #[inline]
+    pub fn invalidate_pressure_poll(&self) {
+        unsafe { (self.hal.invalidate_pressure_poll)(self.raw.as_ptr()) };
     }
 
     pub fn sync_compute(&self) -> Result<()> {
@@ -1416,16 +1453,10 @@ impl Drop for CudaBackend {
 }
 
 #[inline]
-fn bind_cuda_ordinal_if_some(ord: Option<i32>) {
-    #[cfg(feature = "cuda")]
+fn bind_cuda_ordinal_if_some(hal: &HalDriverVtable, ord: Option<i32>) {
     if let Some(d) = ord {
-        extern "C" {
-            fn dk_cuda_bind_ordinal(device_ordinal: i32);
-        }
-        unsafe { dk_cuda_bind_ordinal(d) };
+        unsafe { (hal.bind_ordinal)(d) };
     }
-    #[cfg(not(feature = "cuda"))]
-    let _ = ord;
 }
 
 pub struct CudaGraph {
@@ -1439,7 +1470,7 @@ unsafe impl Sync for CudaGraph {}
 
 impl Drop for CudaGraph {
     fn drop(&mut self) {
-        bind_cuda_ordinal_if_some(self.cuda_ordinal);
+        bind_cuda_ordinal_if_some(self.hal, self.cuda_ordinal);
         unsafe { (self.hal.graph_destroy)(self.exec) };
     }
 }
@@ -1485,7 +1516,7 @@ impl GpuEvent {
 
     #[inline]
     fn bind_ctx(&self) {
-        bind_cuda_ordinal_if_some(self.cuda_ordinal);
+        bind_cuda_ordinal_if_some(self.hal, self.cuda_ordinal);
     }
 
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
@@ -2095,9 +2126,11 @@ enum PinnedBacking {
     },
 }
 
-#[cfg(feature = "cuda")]
-extern "C" {
-    fn dk_cuda_host_unregister_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
+/// Flushes any background OS host-RAM page decommit jobs (`VirtualFree` / `munmap`) queued by
+/// dropped `HugeMmap` host buffers so immediate OS `MemAvailable` / `VmRSS` reads are exact.
+#[inline]
+pub fn flush_async_host_decommits() {
+    unsafe { (active_hal_vtable().host_decommit_flush)() };
 }
 
 /// Page-locked host buffer (`cudaHostAllocPortable` or 2 MiB `MADV_HUGEPAGE` + `cudaHostRegisterPortable`) for full-speed async PCIe DMA.
@@ -2258,17 +2291,14 @@ impl PinnedHostBuffer {
         } = &self.backing
         {
             if registered.swap(false, Ordering::AcqRel) {
-                #[cfg(feature = "cuda")]
-                if self.hal.kind == BackendKind::Cuda {
-                    let rc = unsafe {
-                        dk_cuda_host_unregister_pinned(self.ptr as *mut c_void, *mapped_bytes)
-                    };
-                    if rc != 0 {
-                        registered.store(true, Ordering::Release);
-                        return 0;
-                    }
-                    return *mapped_bytes;
+                let rc = unsafe {
+                    (self.hal.host_unregister_pinned)(self.ptr as *mut c_void, *mapped_bytes)
+                };
+                if rc != 0 {
+                    registered.store(true, Ordering::Release);
+                    return 0;
                 }
+                return *mapped_bytes;
             }
         }
         0

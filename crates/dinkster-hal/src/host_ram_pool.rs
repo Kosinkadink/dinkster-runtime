@@ -300,7 +300,23 @@ impl HostRamPool {
                     let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
                     floor.saturating_sub(snap.avail_bytes)
                 };
-                phys_shortfall.max(avail_shortfall)
+                if avail_shortfall > 0 {
+                    // Flush any background OS munmap/VirtualFree jobs before committing to a
+                    // disk eviction so recently dropped buffers count toward OS free RAM.
+                    crate::flush_async_host_decommits();
+                    let snap2 = query_os_host_memory_snapshot();
+                    let avail2 = if cfg!(target_os = "windows") {
+                        let emergency =
+                            WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                        emergency.saturating_sub(snap2.avail_bytes)
+                    } else {
+                        let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                        floor.saturating_sub(snap2.avail_bytes)
+                    };
+                    phys_shortfall.max(avail2)
+                } else {
+                    phys_shortfall
+                }
             }
         };
 
