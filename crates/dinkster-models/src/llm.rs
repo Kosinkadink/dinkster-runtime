@@ -21,7 +21,7 @@
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
     d2d_peer_copy_async, multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, CudaGraph,
-    DType, GpuEvent, PinnedHostBuffer, VmmAllocation,
+    DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer, VmmAllocation,
 };
 use dinkster_kernels::{
     dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
@@ -127,6 +127,7 @@ pub struct LlmGenerateResult {
     pub num_resident_layers: usize,
 }
 
+#[derive(Clone)]
 struct LlmBlockSpec {
     in_norm_off: usize,
     post_norm_off: usize,
@@ -602,9 +603,12 @@ pub struct Qwen3LlmModel {
     specs: Vec<LlmBlockSpec>,
     /// The layers, with the embedding and output head attached as its stem (`hold_head`).
     streamer: BlockStreamer,
-    kv_cache_gpu: VmmAllocation, // [num_layers, 2, max_seq_len, num_kv_heads, head_dim] BF16
+    /// `[num_layers, 2, max_seq_len, num_kv_heads, head_dim]` BF16. Like `ws`, mapped while
+    /// a call runs (`take_scratch`) and idle between calls, when it goes to whoever asks
+    /// for device memory.
+    kv_cache_gpu: ManagedWorkspace,
     layer_kv_stride_elems: usize,
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: LlmWorkspaceLayout,
     cached_decode_graph: Option<((bool, u32, usize, u32), CudaGraph)>,
     ev_prefill_start: GpuEvent,
@@ -643,17 +647,20 @@ impl Qwen3LlmModel {
                     + (2 << 20),
             );
         }
-        let (head_specs, head) = BlockStreamer::build_streaming_with_caps(
-            backend,
-            &head_caps,
-            16 << 20,
-            |which, sw| pack_llm_head_block(&st, &cfg, which, sw),
-            |which| {
-                let mut b = BlobBuilder::with_capacity(head_caps[which]);
-                let sp = pack_llm_head_block(&st, &cfg, which, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
-        )
+        // Both streamers are built from the checkpoint by path, so a block given back when
+        // host memory runs short is packed again from the file, and a second model opened
+        // from the same checkpoint shares the host copies.
+        let (head_specs, head) = {
+            let cfg = cfg.clone();
+            BlockStreamer::build_streaming_from_checkpoint(
+                backend,
+                ckpt_path.as_ref(),
+                "qwen3_llm.head",
+                &head_caps,
+                16 << 20,
+                move |st, which, sw| pack_llm_head_block(st, &cfg, which, sw),
+            )
+        }
         .context("Failed to load the LLM token embedding and output head")?;
         let mut head_specs = head_specs.into_iter();
         let (embed_lin, final_norm_off) = head_specs.next().context("no embedding block")?;
@@ -663,19 +670,11 @@ impl Qwen3LlmModel {
             None => embed_lin,
         };
 
-        // 3. Allocate static VMM KV-Cache (`[num_layers, 2, max_seq_len, num_kv_heads, head_dim]` BF16) + Workspace!
+        // 3. The KV cache and the workspace are planned here and mapped by `take_scratch`.
         let layer_kv_stride_elems = max_seq_len * cfg.num_kv_heads * cfg.head_dim;
-        let kv_total_bytes = cfg.num_layers * 2 * layer_kv_stride_elems * 2;
-        let kv_cache_gpu = VmmAllocation::alloc(backend, kv_total_bytes)?;
-        kv_cache_gpu.zero_async(backend.compute_stream())?;
-
+        let kv_cache_gpu = ManagedWorkspace::new(backend);
         let wsl = LlmWorkspaceLayout::plan(&cfg, max_prefill, max_seq_len, max_gen_steps);
-        let ws = VmmAllocation::alloc(backend, wsl.total_bytes)?;
-        ws.zero_async(backend.compute_stream())?;
-
-        let (cos_tab, sin_tab) = build_rope_tables_1d(max_seq_len, cfg.head_dim, cfg.rope_theta);
-        ws.upload_slice(wsl.off_cos, &cos_tab, backend.compute_stream())?;
-        ws.upload_slice(wsl.off_sin, &sin_tab, backend.compute_stream())?;
+        let ws = ManagedWorkspace::new(backend);
 
         // 4. Stream-pack all `num_layers` Transformer blocks into VMM using exact per-layer quantized byte bounds!
         let mut block_caps = Vec::with_capacity(cfg.num_layers);
@@ -712,17 +711,17 @@ impl Qwen3LlmModel {
             block_caps.push(lb + (2 << 20));
         }
 
-        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
-            backend,
-            &block_caps,
-            16 << 20,
-            |bi, sw| pack_llm_block(&st, &cfg, bi, sw),
-            |bi| {
-                let mut b = BlobBuilder::with_capacity(block_caps[bi]);
-                let sp = pack_llm_block(&st, &cfg, bi, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
-        )
+        let (specs, mut streamer) = {
+            let cfg = cfg.clone();
+            BlockStreamer::build_streaming_from_checkpoint(
+                backend,
+                ckpt_path.as_ref(),
+                "qwen3_llm.layers",
+                &block_caps,
+                16 << 20,
+                move |st, bi, sw| pack_llm_block(st, &cfg, bi, sw),
+            )
+        }
         .context("Failed to stream-build LLM transformer blocks")?;
         streamer.attach_stem(head);
 
@@ -747,6 +746,7 @@ impl Qwen3LlmModel {
             ev_decode_end,
             load_s: 0.0,
         };
+        model.take_scratch()?;
         // Tokens are gathered without a result to check, so a backend that cannot gather this
         // table's encoding is found out here, on the zeroed current-token slot.
         let head = model.hold_head()?;
@@ -770,8 +770,43 @@ impl Qwen3LlmModel {
         model.prewarm_decode_kernels(&head)?;
         model.backend.sync_all()?;
         drop(head);
+        model.leave_scratch_idle();
         model.load_s = t0.elapsed().as_secs_f64();
         Ok(model)
+    }
+
+    /// Maps the KV cache and the workspace for a call. Idle between calls, they go to whoever
+    /// asks for device memory; a call finds them as it left them or maps them again, zeroed,
+    /// with the rotary tables written anew. No call reads what an earlier call left in the
+    /// KV cache.
+    fn take_scratch(&mut self) -> Result<()> {
+        let stream = self.backend.compute_stream();
+        let kv_bytes = self.cfg.num_layers * 2 * self.layer_kv_stride_elems * 2;
+        let kv_replaced = self.kv_cache_gpu.fit(kv_bytes)?;
+        if kv_replaced {
+            self.kv_cache_gpu.zero_async(stream)?;
+        }
+        let ws_replaced = self.ws.fit(self.wsl.total_bytes)?;
+        if ws_replaced {
+            self.ws.zero_async(stream)?;
+            let (cos_tab, sin_tab) = build_rope_tables_1d(
+                self.wsl.max_seq_len,
+                self.cfg.head_dim,
+                self.cfg.rope_theta,
+            );
+            self.ws.upload_slice(self.wsl.off_cos, &cos_tab, stream)?;
+            self.ws.upload_slice(self.wsl.off_sin, &sin_tab, stream)?;
+        }
+        if kv_replaced || ws_replaced {
+            // A decode graph holds the addresses it was captured with.
+            self.cached_decode_graph = None;
+        }
+        Ok(())
+    }
+
+    fn leave_scratch_idle(&mut self) {
+        self.kv_cache_gpu.leave_idle();
+        self.ws.leave_idle();
     }
 
     pub fn config(&self) -> &LlmArchConfig {
@@ -789,11 +824,17 @@ impl Qwen3LlmModel {
     /// The logits the most recent token of the last `generate` call was sampled from, widened
     /// to FP32. After a call with `max_new_tokens == 1` these are the logits of the token that
     /// follows the prompt.
-    pub fn last_logits_f32(&self) -> Result<Vec<f32>> {
+    ///
+    /// Fails when the workspace was given to another user of the device since that call.
+    pub fn last_logits_f32(&mut self) -> Result<Vec<f32>> {
+        if !self.ws.take_active() {
+            bail!("the logits of the last call went with the workspace, which was given back since");
+        }
         let bits = self
             .ws
-            .download_vec::<u16>(self.wsl.off_logits, self.cfg.vocab_size)?;
-        Ok(bits
+            .download_vec::<u16>(self.wsl.off_logits, self.cfg.vocab_size);
+        self.ws.leave_idle();
+        Ok(bits?
             .into_iter()
             .map(|b| f32::from_bits(u32::from(b) << 16))
             .collect())
@@ -1153,6 +1194,17 @@ impl Qwen3LlmModel {
 
     /// Generates up to `sampling.max_new_tokens` tokens from `prompt_ids` (`i32` token IDs).
     pub fn generate(
+        &mut self,
+        prompt_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
+        self.take_scratch()?;
+        let out = self.generate_in_scratch(prompt_ids, sampling);
+        self.leave_scratch_idle();
+        out
+    }
+
+    fn generate_in_scratch(
         &mut self,
         prompt_ids: &[i32],
         sampling: &LlmSamplingParams,
@@ -1606,6 +1658,13 @@ impl Qwen3LlmModel {
     /// all layers' `[prefix_len, num_kv_heads * head_dim]` `BF16` KV cache so subsequent calls via
     /// `generate_with_prefix_kv` only prefill `suffix_ids`.
     pub fn capture_prefix_kv(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
+        self.take_scratch()?;
+        let out = self.capture_prefix_kv_in_scratch(prefix_ids);
+        self.leave_scratch_idle();
+        out
+    }
+
+    fn capture_prefix_kv_in_scratch(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
         if prefix_ids.is_empty() {
             bail!("prefix_ids must contain at least 1 token");
         }
@@ -1806,6 +1865,18 @@ impl Qwen3LlmModel {
 
     /// Restores `snap`'s prefix KV cache onto GPU, prefills ONLY `suffix_ids`, and generates `sampling.max_new_tokens`.
     pub fn generate_with_prefix_kv(
+        &mut self,
+        snap: &LlmPrefixKvSnapshot,
+        suffix_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
+        self.take_scratch()?;
+        let out = self.generate_with_prefix_kv_in_scratch(snap, suffix_ids, sampling);
+        self.leave_scratch_idle();
+        out
+    }
+
+    fn generate_with_prefix_kv_in_scratch(
         &mut self,
         snap: &LlmPrefixKvSnapshot,
         suffix_ids: &[i32],

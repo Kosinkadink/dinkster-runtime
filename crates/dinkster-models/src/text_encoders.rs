@@ -15,17 +15,16 @@
 //!   attention-masked / `zero_out_masked` `UMT5-XXL` execution.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_geglu_split_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
     dk_masked_biased_sdpa_bf16, dk_quick_gelu_bf16, dk_rms_modulate_bf16, dk_t5_rel_pos_bias_f32,
     dk_zero_masked_tail_bf16, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::{bf16, f16};
@@ -456,6 +455,7 @@ pub struct ClipEncodeOutput {
     pub projected_pooled_f32: Option<Vec<f32>>,
 }
 
+#[derive(Clone)]
 struct ClipLayerSpec {
     ln1_w_off: usize,
     ln1_b_off: usize,
@@ -467,9 +467,136 @@ struct ClipLayerSpec {
     fc2: LinearSpec,
 }
 
+/// Where the weights of a CLIP text model are in its one block.
+#[derive(Clone)]
+struct ClipWeightsSpec {
+    layers: Vec<ClipLayerSpec>,
+    final_ln_w_off: usize,
+    final_ln_b_off: usize,
+    text_projection: Option<LinearSpec>,
+}
+
+fn push_bf16_into(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
+    let (off, dst) = sink.alloc_aligned_slice(st.bf16_byte_len(key)?);
+    st.write_bf16_into(key, dst)?;
+    Ok(off)
+}
+
+/// The key prefix of the text projection, when the checkpoint has one.
+fn clip_text_projection_prefix(st: &SafetensorsFile, pfx: &str) -> Option<String> {
+    let proj_root = pfx.strip_suffix("text_model.").unwrap_or(pfx);
+    let proj_pfx = format!("{proj_root}text_projection");
+    if st.contains(&format!("{proj_pfx}.weight")) {
+        Some(proj_pfx)
+    } else if st.contains("text_projection.weight") {
+        Some("text_projection".to_string())
+    } else {
+        None
+    }
+}
+
+/// An upper bound on the bytes `pack_clip_weights` writes.
+fn clip_weights_cap_bytes(
+    st: &SafetensorsFile,
+    pfx: &str,
+    num_layers: usize,
+    proj_pfx: Option<&str>,
+) -> Result<usize> {
+    let norm = |key: String| -> Result<usize> { Ok(st.bf16_byte_len(&key)? + 256) };
+    let linear = |prefix: String| estimate_packed_linear_bytes(st, &prefix, DType::BF16);
+    let mut cap = 2 << 20;
+    for i in 0..num_layers {
+        let lp = format!("{pfx}encoder.layers.{i}");
+        for name in ["layer_norm1", "layer_norm2"] {
+            cap += norm(format!("{lp}.{name}.weight"))? + norm(format!("{lp}.{name}.bias"))?;
+        }
+        for name in [
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.out_proj",
+            "mlp.fc1",
+            "mlp.fc2",
+        ] {
+            cap += linear(format!("{lp}.{name}"))?;
+        }
+    }
+    cap += norm(format!("{pfx}final_layer_norm.weight"))?
+        + norm(format!("{pfx}final_layer_norm.bias"))?;
+    if let Some(proj_pfx) = proj_pfx {
+        cap += linear(proj_pfx.to_string())?;
+    }
+    Ok(cap)
+}
+
+fn pack_clip_weights(
+    st: &SafetensorsFile,
+    pfx: &str,
+    num_layers: usize,
+    proj_pfx: Option<&str>,
+    sink: &mut impl BlobSink,
+) -> Result<ClipWeightsSpec> {
+    let mut layers = Vec::with_capacity(num_layers);
+    for i in 0..num_layers {
+        let lp = format!("{pfx}encoder.layers.{i}");
+        let ln1_w_off = push_bf16_into(st, &format!("{lp}.layer_norm1.weight"), sink)?;
+        let ln1_b_off = push_bf16_into(st, &format!("{lp}.layer_norm1.bias"), sink)?;
+        let qkv = pack_combined_linears(
+            st,
+            &[
+                &format!("{lp}.self_attn.q_proj"),
+                &format!("{lp}.self_attn.k_proj"),
+                &format!("{lp}.self_attn.v_proj"),
+            ],
+            DType::BF16,
+            sink,
+        )?;
+        let out_proj = pack_linear(
+            st,
+            &format!("{lp}.self_attn.out_proj"),
+            DType::BF16,
+            None,
+            sink,
+        )?;
+        let ln2_w_off = push_bf16_into(st, &format!("{lp}.layer_norm2.weight"), sink)?;
+        let ln2_b_off = push_bf16_into(st, &format!("{lp}.layer_norm2.bias"), sink)?;
+        let fc1 = pack_linear(st, &format!("{lp}.mlp.fc1"), DType::BF16, None, sink)?;
+        let fc2 = pack_linear(st, &format!("{lp}.mlp.fc2"), DType::BF16, None, sink)?;
+        layers.push(ClipLayerSpec {
+            ln1_w_off,
+            ln1_b_off,
+            qkv,
+            out_proj,
+            ln2_w_off,
+            ln2_b_off,
+            fc1,
+            fc2,
+        });
+    }
+    let final_ln_w_off = push_bf16_into(st, &format!("{pfx}final_layer_norm.weight"), sink)?;
+    let final_ln_b_off = push_bf16_into(st, &format!("{pfx}final_layer_norm.bias"), sink)?;
+    let text_projection = match proj_pfx {
+        Some(proj_pfx) => Some(pack_linear(st, proj_pfx, DType::BF16, None, sink)?),
+        None => None,
+    };
+    Ok(ClipWeightsSpec {
+        layers,
+        final_ln_w_off,
+        final_ln_b_off,
+        text_projection,
+    })
+}
+
 pub struct ClipTextEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    /// The checkpoint, which token embedding rows are read from as an encode needs them.
+    st: SafetensorsFile,
+    token_embed_key: String,
+    /// The layers, the final norm and the text projection as one block, built from the
+    /// checkpoint by path: given back when host memory runs short, it is packed again from
+    /// the file.
+    weights: BlockStreamer,
+    parked: bool,
     vocab_size: usize,
     max_positions: usize,
     hidden_size: usize,
@@ -478,24 +605,24 @@ pub struct ClipTextEngine {
     num_heads: usize,
     head_dim: usize,
     use_quick_gelu: bool,
-    token_embed_f32: Vec<f32>,
     pos_embed_f32: Vec<f32>,
     layers: Vec<ClipLayerSpec>,
     final_ln_w_off: usize,
     final_ln_b_off: usize,
     text_projection: Option<LinearSpec>,
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    /// Mapped while an encode runs and idle between encodes, when it goes to whoever asks
+    /// for device memory.
+    scratch: ManagedWorkspace,
 }
 
 impl ClipTextEngine {
+    pub fn from_safetensors(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        Self::load(backend, st.path())
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref())
             .with_context(|| format!("Failed to open CLIP checkpoint {:?}", ckpt_path.as_ref()))?;
-        Self::from_safetensors(backend, &st)
-    }
-
-    pub fn from_safetensors(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = [
             "text_model.",
             "cond_stage_model.transformer.text_model.",
@@ -513,14 +640,13 @@ impl ClipTextEngine {
             )
         })?;
 
-        let tok_key = format!("{pfx}embeddings.token_embedding.weight");
+        let token_embed_key = format!("{pfx}embeddings.token_embedding.weight");
         let pos_key = format!("{pfx}embeddings.position_embedding.weight");
-        let tok_meta = st.meta(&tok_key)?;
+        let tok_meta = st.meta(&token_embed_key)?;
         let pos_meta = st.meta(&pos_key)?;
         let vocab_size = tok_meta.shape[0];
         let hidden_size = tok_meta.shape[1];
         let max_positions = pos_meta.shape[0];
-        let token_embed_f32 = st.read_f32_vec(&tok_key)?;
         let pos_embed_f32 = st.read_f32_vec(&pos_key)?;
 
         let mut num_layers = 0usize;
@@ -546,103 +672,32 @@ impl ClipTextEngine {
 
         let (mlp_dim, _) = st.linear_logical_shape(&format!("{pfx}encoder.layers.0.mlp.fc1"))?;
 
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
-        let push_bf16 = |st: &SafetensorsFile, key: &str, b: &mut BlobBuilder| -> Result<usize> {
-            let n_bytes = st.bf16_byte_len(key)?;
-            let (off, dst) = b.alloc_aligned_slice(n_bytes);
-            st.write_bf16_into(key, dst)?;
-            Ok(off)
-        };
-
-        let mut layers = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let lp = format!("{pfx}encoder.layers.{i}");
-            let ln1_w_off = push_bf16(st, &format!("{lp}.layer_norm1.weight"), &mut builder)?;
-            let ln1_b_off = push_bf16(st, &format!("{lp}.layer_norm1.bias"), &mut builder)?;
-            let qkv = pack_combined_linears(
-                st,
-                &[
-                    &format!("{lp}.self_attn.q_proj"),
-                    &format!("{lp}.self_attn.k_proj"),
-                    &format!("{lp}.self_attn.v_proj"),
-                ],
-                DType::BF16,
-                &mut builder,
-            )?;
-            let out_proj = pack_linear(
-                st,
-                &format!("{lp}.self_attn.out_proj"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let ln2_w_off = push_bf16(st, &format!("{lp}.layer_norm2.weight"), &mut builder)?;
-            let ln2_b_off = push_bf16(st, &format!("{lp}.layer_norm2.bias"), &mut builder)?;
-            let fc1 = pack_linear(
-                st,
-                &format!("{lp}.mlp.fc1"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let fc2 = pack_linear(
-                st,
-                &format!("{lp}.mlp.fc2"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            layers.push(ClipLayerSpec {
-                ln1_w_off,
-                ln1_b_off,
-                qkv,
-                out_proj,
-                ln2_w_off,
-                ln2_b_off,
-                fc1,
-                fc2,
-            });
-        }
-
-        let final_ln_w_off = push_bf16(st, &format!("{pfx}final_layer_norm.weight"), &mut builder)?;
-        let final_ln_b_off = push_bf16(st, &format!("{pfx}final_layer_norm.bias"), &mut builder)?;
-
-        let proj_root = pfx.strip_suffix("text_model.").unwrap_or(pfx);
-        let proj_pfx = format!("{proj_root}text_projection");
-        let text_projection = if st.contains(&format!("{proj_pfx}.weight")) {
-            Some(pack_linear(st, &proj_pfx, DType::BF16, None, &mut builder)?)
-        } else if st.contains("text_projection.weight") {
-            Some(pack_linear(
-                st,
-                "text_projection",
-                DType::BF16,
-                None,
-                &mut builder,
-            )?)
-        } else {
-            None
-        };
-
-        let blob_vec = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
-        let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
+        let proj_pfx = clip_text_projection_prefix(&st, pfx);
+        let cap = clip_weights_cap_bytes(&st, pfx, num_layers, proj_pfx.as_deref())?;
+        let (specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            ckpt_path.as_ref(),
+            "clip_text_engine.weights",
+            &[cap],
+            16 << 20,
+            move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
+                pack_clip_weights(st, pfx, num_layers, proj_pfx.as_deref(), writer)
+            },
+        )
+        .context("Failed to load the CLIP text model weights")?;
+        let ClipWeightsSpec {
+            layers,
+            final_ln_w_off,
+            final_ln_b_off,
+            text_projection,
+        } = specs.into_iter().next().context("no CLIP weight block")?;
 
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            st,
+            token_embed_key,
+            weights,
+            parked: false,
             vocab_size,
             max_positions,
             hidden_size,
@@ -651,14 +706,12 @@ impl ClipTextEngine {
             num_heads,
             head_dim,
             use_quick_gelu,
-            token_embed_f32,
             pos_embed_f32,
             layers,
             final_ln_w_off,
             final_ln_b_off,
             text_projection,
-            scratch_vmm: None,
-            scratch_cap: 0,
+            scratch: ManagedWorkspace::new(backend),
         })
     }
 
@@ -685,6 +738,20 @@ impl ClipTextEngine {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<ClipEncodeOutput> {
+        let out = self.encode_ids_in_scratch(token_ids, batch_size, seq_len);
+        self.scratch.leave_idle();
+        out
+    }
+
+    fn encode_ids_in_scratch(
+        &mut self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> Result<ClipEncodeOutput> {
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
         if batch_size == 0 || seq_len == 0 {
             bail!("ClipTextEngine::encode_ids: empty batch or seq_len");
         }
@@ -708,6 +775,7 @@ impl ClipTextEngine {
         let rows = batch_size * seq_len;
         let mut x_bf16_host = vec![0u8; rows * d * 2];
         let mut eos_indices = vec![0usize; batch_size];
+        let mut tok_row = vec![0.0f32; d];
         for b in 0..batch_size {
             let mut found_eos = None;
             for s in 0..seq_len {
@@ -715,8 +783,14 @@ impl ClipTextEngine {
                 if tid == CLIP_EOS_TOKEN as usize && found_eos.is_none() {
                     found_eos = Some(s);
                 }
-                let tok_clamped = tid.min(self.vocab_size - 1);
-                let tok_row = &self.token_embed_f32[tok_clamped * d..(tok_clamped + 1) * d];
+                read_embedding_row_f32(
+                    &self.st,
+                    &self.token_embed_key,
+                    tid.min(self.vocab_size - 1),
+                    d,
+                    1.0,
+                    &mut tok_row,
+                )?;
                 let pos_row = &self.pos_embed_f32[s * d..(s + 1) * d];
                 let dst_row =
                     &mut x_bf16_host[(b * seq_len + s) * d * 2..(b * seq_len + s + 1) * d * 2];
@@ -765,18 +839,14 @@ impl ClipTextEngine {
         let off_lin_scratch = align(off_proj_f32 + batch_size * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        if self.scratch_cap < total_scratch {
-            self.scratch_vmm = None;
-            self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
-            self.scratch_cap = total_scratch;
-        }
-        let ws = self.scratch_vmm.as_ref().unwrap();
+        // Held before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights.hold_all()?;
+        self.scratch.fit(total_scratch)?;
+        let ws = &self.scratch;
         let stream = self.backend.compute_stream();
         ws.copy_from_host_async(off_x, x_bf16_host, stream)?;
 
-        let w_base_void = weights.as_ptr();
+        let w_base_void = weights[0];
         let w_base = w_base_void as *const u8;
         let x_ptr = ws.ptr_offset(off_x);
         let penult_ptr = ws.ptr_offset(off_penult);
@@ -1113,8 +1183,8 @@ impl ClipTextEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "clip_text_engine",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.scratch_cap),
+            self.weights.block_caps_bytes().into_iter().sum(),
+            scratch_estimate_bytes.max(self.scratch.mapped_bytes()),
             Vec::new(),
         )
     }
@@ -1126,23 +1196,95 @@ impl ParkableStage for ClipTextEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.parked
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
-        if let Some(ws) = self.scratch_vmm.take() {
-            freed += ws.mapped_bytes();
-            self.scratch_cap = 0;
-        }
-        freed += self.weights_vmm.park()?;
+        freed += self.scratch.release()?;
+        freed += self.weights.park_to_pinned_host()?;
+        self.parked = true;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.weights.mapped_vmm_bytes());
+        }
+        let mapped = self.weights.resume_from_pinned_host(headroom_bytes)?;
+        self.parked = false;
+        Ok(mapped)
     }
+}
+
+/// Reads row `row` of the `[rows, d]` embedding table `key` from the checkpoint as FP32, with
+/// NaN read as zero. `scale` multiplies the rows of a table held as FP8 or INT8.
+fn read_embedding_row_f32(
+    st: &SafetensorsFile,
+    key: &str,
+    row: usize,
+    d: usize,
+    scale: f32,
+    dst: &mut [f32],
+) -> Result<()> {
+    let m = st.meta(key)?;
+    let raw = st.bytes(key)?;
+    if let Some(gt) = st.tensor_ggml_type(key) {
+        let (blk_elems, blk_bytes) = dinkster_safetensors::gguf::ggml_type_block_info(gt)?;
+        let row_bytes = (d / blk_elems) * blk_bytes;
+        let row_vals = dinkster_safetensors::gguf::dequantize_gguf_to_f32(
+            gt,
+            &raw[row * row_bytes..(row + 1) * row_bytes],
+            d,
+        )?;
+        for (o, &v) in dst.iter_mut().zip(row_vals.iter()) {
+            *o = if v.is_nan() { 0.0 } else { v };
+        }
+        return Ok(());
+    }
+    match m.dtype {
+        DType::F16 => {
+            let s = &raw[row * d * 2..(row + 1) * d * 2];
+            for (o, c) in dst.iter_mut().zip(s.chunks_exact(2)) {
+                let v = f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                *o = if v.is_nan() { 0.0 } else { v };
+            }
+        }
+        DType::BF16 => {
+            let s = &raw[row * d * 2..(row + 1) * d * 2];
+            for (o, c) in dst.iter_mut().zip(s.chunks_exact(2)) {
+                let v = bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                *o = if v.is_nan() { 0.0 } else { v };
+            }
+        }
+        DType::F32 => {
+            let s = &raw[row * d * 4..(row + 1) * d * 4];
+            for (o, c) in dst.iter_mut().zip(s.chunks_exact(4)) {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                *o = if v.is_nan() { 0.0 } else { v };
+            }
+        }
+        DType::F8E4M3 => {
+            let s = &raw[row * d..(row + 1) * d];
+            let sc = scale;
+            for (o, &b) in dst.iter_mut().zip(s.iter()) {
+                *o = fp8_e4m3_to_f32_clean(b) * sc;
+            }
+        }
+        DType::I8 => {
+            let s = &raw[row * d..(row + 1) * d];
+            let sc = scale;
+            for (o, &b) in dst.iter_mut().zip(s.iter()) {
+                *o = ((b as i8) as f32) * sc;
+            }
+        }
+        other => bail!("Unsupported embedding dtype {other:?} for `{key}`"),
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1612,6 +1754,7 @@ pub struct T5EncodeOutput {
     pub hidden_states_f32: Vec<f32>,
 }
 
+#[derive(Clone)]
 struct T5BlockSpec {
     ln0_off: usize,
     qkv: LinearSpec,
@@ -1627,7 +1770,8 @@ pub struct T5EncoderEngine {
     st: SafetensorsFile,
     embed_key: String,
     embed_scale: f32,
-    fixed_vmm: ResidentWeights,
+    /// The blocks, with the relative position tables and the final norm attached as its
+    /// stem.
     streamer: BlockStreamer,
     parked: bool,
     is_umt5: bool,
@@ -1644,8 +1788,9 @@ pub struct T5EncoderEngine {
     rel_tables_off: usize,
     final_ln_off: usize,
     embedded_spiece: Option<SpieceUnigramTokenizer>,
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    /// Mapped while an encode runs and idle between encodes, when it goes to whoever asks
+    /// for device memory.
+    scratch: ManagedWorkspace,
 }
 
 fn push_bf16_clean_into(
@@ -1660,6 +1805,43 @@ fn push_bf16_clean_into(
         dc.copy_from_slice(&bf16::from_f32(clean).to_bits().to_le_bytes());
     }
     Ok(off)
+}
+
+#[derive(Clone)]
+struct T5FixedSpec {
+    rel_tables_off: usize,
+    final_ln_off: usize,
+}
+
+/// Packs the relative position tables of the blocks that have one, in block order and with
+/// NaN read as zero, then the final norm.
+fn pack_t5_fixed_into(
+    st: &SafetensorsFile,
+    pfx: &str,
+    num_layers: usize,
+    sink: &mut impl BlobSink,
+) -> Result<T5FixedSpec> {
+    let mut rel_flat_f32 = Vec::new();
+    for i in 0..num_layers {
+        let rk = format!("{pfx}block.{i}.layer.0.SelfAttention.relative_attention_bias.weight");
+        if st.contains(&rk) {
+            let mut tbl = st.read_f32_vec(&rk)?;
+            for v in &mut tbl {
+                if v.is_nan() {
+                    *v = 0.0;
+                }
+            }
+            rel_flat_f32.extend_from_slice(&tbl);
+        }
+    }
+    let rel_tables_off = sink.push_pod(&rel_flat_f32);
+    let final_ln_key = format!("{pfx}final_layer_norm.weight");
+    let (final_ln_off, final_ln_dst) = sink.alloc_aligned_slice(st.bf16_byte_len(&final_ln_key)?);
+    st.write_bf16_into(&final_ln_key, final_ln_dst)?;
+    Ok(T5FixedSpec {
+        rel_tables_off,
+        final_ln_off,
+    })
 }
 
 fn pack_t5_block_into(
@@ -1831,39 +2013,37 @@ impl T5EncoderEngine {
             None
         };
 
-        // Pack tiny fixed weights (`relative_attention_bias` tables + `final_layer_norm`) into `fixed_vmm`
-        let mut fixed_builder = BlobBuilder::with_capacity(512 << 10);
-        let mut rel_flat_f32 = Vec::new();
+        // The relative position tables and the final norm are one small block of a streamer
+        // of their own, built from the checkpoint by path like the blocks below.
         let mut num_rel_tables = 0usize;
         let mut block_rel_idx = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let rk = format!("{pfx}block.{i}.layer.0.SelfAttention.relative_attention_bias.weight");
             if st.contains(&rk) {
-                let mut tbl = st.read_f32_vec(&rk)?;
-                for v in &mut tbl {
-                    if v.is_nan() {
-                        *v = 0.0;
-                    }
-                }
-                rel_flat_f32.extend_from_slice(&tbl);
                 block_rel_idx.push(num_rel_tables);
                 num_rel_tables += 1;
             } else {
                 block_rel_idx.push(0);
             }
         }
-        let rel_tables_off = fixed_builder.push_pod(&rel_flat_f32);
-
-        let final_ln_key = format!("{pfx}final_layer_norm.weight");
-        let final_ln_len = st.bf16_byte_len(&final_ln_key)?;
-        let (final_ln_off, final_ln_dst) = fixed_builder.alloc_aligned_slice(final_ln_len);
-        st.write_bf16_into(&final_ln_key, final_ln_dst)?;
-
-        let fixed_blob = fixed_builder.finish_vec();
-        let fixed_vmm = ResidentWeights::alloc(backend, fixed_blob.len().max(4096))?;
-        let stream = backend.compute_stream();
-        fixed_vmm.copy_from_host_async(0, &fixed_blob, stream)?;
-        backend.sync_compute()?;
+        let fixed_cap = num_rel_tables * num_buckets * num_heads * 4
+            + st.bf16_byte_len(&format!("{pfx}final_layer_norm.weight"))?
+            + (1 << 20);
+        let (fixed_specs, fixed) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            ckpt_path.as_ref(),
+            if is_umt5 { "umt5_encoder.fixed" } else { "t5_encoder.fixed" },
+            &[fixed_cap],
+            16 << 20,
+            move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
+                pack_t5_fixed_into(st, pfx, num_layers, writer)
+            },
+        )
+        .context("Failed to load the T5 relative position tables and final norm")?;
+        let T5FixedSpec {
+            rel_tables_off,
+            final_ln_off,
+        } = fixed_specs.into_iter().next().context("no fixed T5 block")?;
 
         let mut block_caps = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
@@ -1910,26 +2090,26 @@ impl T5EncoderEngine {
                 .max(256 << 20)
         };
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        // Built from the checkpoint by path, so a block given back when host memory runs
+        // short is packed again from the file, and a second encoder opened from the same
+        // checkpoint shares the host copies.
+        let (blocks, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            ckpt_path.as_ref(),
+            if is_umt5 { "umt5_encoder.blocks" } else { "t5_encoder.blocks" },
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
-                pack_t5_block_into(&st, pfx, block_rel_idx[idx], idx, writer)
-            },
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_t5_block_into(&st, pfx, block_rel_idx[idx], idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
+            move |st: &SafetensorsFile, idx, writer: &mut SliceBlobWriter<'_>| {
+                pack_t5_block_into(st, pfx, block_rel_idx[idx], idx, writer)
             },
         )?;
+        streamer.attach_stem(fixed);
 
         Ok(Self {
             backend: Arc::clone(backend),
             st,
             embed_key,
             embed_scale,
-            fixed_vmm,
             streamer,
             parked: false,
             is_umt5,
@@ -1946,8 +2126,7 @@ impl T5EncoderEngine {
             rel_tables_off,
             final_ln_off,
             embedded_spiece,
-            scratch_vmm: None,
-            scratch_cap: 0,
+            scratch: ManagedWorkspace::new(backend),
         })
     }
 
@@ -1968,72 +2147,18 @@ impl T5EncoderEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.fixed_vmm.mapped_bytes()
-            + self.streamer.mapped_vmm_bytes()
-            + self
-                .scratch_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+        self.streamer.mapped_vmm_bytes() + self.scratch.mapped_bytes()
     }
 
     fn gather_embed_row_f32(&self, tid: u32, dst: &mut [f32]) -> Result<()> {
-        let m = self.st.meta(&self.embed_key)?;
-        let raw = self.st.bytes(&self.embed_key)?;
-        let row = (tid as usize).min(self.vocab_size - 1);
-        let d = self.d_model;
-        if let Some(gt) = self.st.tensor_ggml_type(&self.embed_key) {
-            let (blk_elems, blk_bytes) = dinkster_safetensors::gguf::ggml_type_block_info(gt)?;
-            let row_bytes = (d / blk_elems) * blk_bytes;
-            let row_vals = dinkster_safetensors::gguf::dequantize_gguf_to_f32(
-                gt,
-                &raw[row * row_bytes..(row + 1) * row_bytes],
-                d,
-            )?;
-            for (o, &v) in dst.iter_mut().zip(row_vals.iter()) {
-                *o = if v.is_nan() { 0.0 } else { v };
-            }
-            return Ok(());
-        }
-        match m.dtype {
-            DType::F16 => {
-                let s = &raw[row * d * 2..(row + 1) * d * 2];
-                for (o, c) in dst.iter_mut().zip(s.chunks_exact(2)) {
-                    let v = f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
-                    *o = if v.is_nan() { 0.0 } else { v };
-                }
-            }
-            DType::BF16 => {
-                let s = &raw[row * d * 2..(row + 1) * d * 2];
-                for (o, c) in dst.iter_mut().zip(s.chunks_exact(2)) {
-                    let v = bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
-                    *o = if v.is_nan() { 0.0 } else { v };
-                }
-            }
-            DType::F32 => {
-                let s = &raw[row * d * 4..(row + 1) * d * 4];
-                for (o, c) in dst.iter_mut().zip(s.chunks_exact(4)) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    *o = if v.is_nan() { 0.0 } else { v };
-                }
-            }
-            DType::F8E4M3 => {
-                let s = &raw[row * d..(row + 1) * d];
-                let sc = self.embed_scale;
-                for (o, &b) in dst.iter_mut().zip(s.iter()) {
-                    *o = fp8_e4m3_to_f32_clean(b) * sc;
-                }
-            }
-            DType::I8 => {
-                let s = &raw[row * d..(row + 1) * d];
-                let sc = self.embed_scale;
-                for (o, &b) in dst.iter_mut().zip(s.iter()) {
-                    *o = ((b as i8) as f32) * sc;
-                }
-            }
-            other => bail!("Unsupported T5 embedding dtype {other:?}"),
-        }
-        Ok(())
+        read_embedding_row_f32(
+            &self.st,
+            &self.embed_key,
+            (tid as usize).min(self.vocab_size - 1),
+            self.d_model,
+            self.embed_scale,
+            dst,
+        )
     }
 
     /// Encodes a batch `[batch_size, seq_len]` of token IDs with default `T5-XXL` (unmasked)
@@ -2095,6 +2220,25 @@ impl T5EncoderEngine {
 
     /// Full ComfyUI-compatible weighted-token encoder (`encode_token_weights` + optional attention mask + `zero_out_masked`).
     pub fn encode_weighted_tokens(
+        &mut self,
+        tokens: &[(u32, f32)],
+        batch_size: usize,
+        seq_len: usize,
+        valid_lens: Option<&[usize]>,
+        zero_out_masked: bool,
+    ) -> Result<T5EncodeOutput> {
+        let out = self.encode_weighted_tokens_in_scratch(
+            tokens,
+            batch_size,
+            seq_len,
+            valid_lens,
+            zero_out_masked,
+        );
+        self.scratch.leave_idle();
+        out
+    }
+
+    fn encode_weighted_tokens_in_scratch(
         &mut self,
         tokens: &[(u32, f32)],
         batch_size: usize,
@@ -2218,14 +2362,13 @@ impl T5EncoderEngine {
         let off_lin_scratch = align(off_out_f32 + rows * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let fixed = self.fixed_vmm.pin()?;
-        if self.scratch_cap < total_scratch {
-            self.scratch_vmm = None;
-            self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
-            self.scratch_cap = total_scratch;
-        }
-        let ws = self.scratch_vmm.as_ref().unwrap();
+        // Held before the scratch allocation, which may ask idle weights for memory.
+        let fixed = self
+            .streamer
+            .hold_stem()?
+            .context("the T5 encoder has no block for its position tables and final norm")?;
+        self.scratch.fit(total_scratch)?;
+        let ws = &self.scratch;
         let stream = self.backend.compute_stream();
         ws.copy_from_host_async(off_x, embed_bf16_host, stream)?;
 
@@ -2237,7 +2380,7 @@ impl T5EncoderEngine {
             std::ptr::null()
         };
 
-        let fixed_base = fixed.as_ptr() as *const u8;
+        let fixed_base = fixed[0] as *const u8;
         let x_ptr = ws.ptr_offset(off_x);
         let qkv_ptr = ws.ptr_offset(off_qkv);
         let attn_out_ptr = ws.ptr_offset(off_attn_out);
@@ -2453,8 +2596,8 @@ impl T5EncoderEngine {
             } else {
                 "t5_encoder"
             },
-            self.fixed_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.scratch_cap),
+            self.streamer.stem_caps_bytes(),
+            scratch_estimate_bytes.max(self.scratch.mapped_bytes()),
             self.streamer.block_caps_bytes(),
         )
     }
@@ -2479,11 +2622,7 @@ impl ParkableStage for T5EncoderEngine {
         }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
-        if let Some(ws) = self.scratch_vmm.take() {
-            freed += ws.mapped_bytes();
-            self.scratch_cap = 0;
-        }
-        freed += self.fixed_vmm.park()?;
+        freed += self.scratch.release()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2493,9 +2632,7 @@ impl ParkableStage for T5EncoderEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = 0usize;
-        mapped += self.fixed_vmm.resume()?;
-        mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
+        let mapped = self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
     }

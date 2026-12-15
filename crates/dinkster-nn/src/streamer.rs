@@ -2283,12 +2283,19 @@ impl BlockStreamer {
         let Some(stem) = &self.stem else {
             return Ok(None);
         };
-        if stem.in_weight_arena() {
-            stem.hold_resident().map(Some)
+        stem.hold_all().map(Some)
+    }
+
+    /// Puts every block where the backend reads it and keeps it there until the returned
+    /// value is dropped, whichever way this streamer holds its blocks. For a model that
+    /// reads all of its weights in one pass of its own, such as a small text encoder held
+    /// as one block.
+    pub fn hold_all(&self) -> Result<ResidentPtrs> {
+        if self.in_weight_arena() {
+            self.hold_resident()
         } else {
-            stem.all_resident_ptrs()
-                .ok_or_else(|| anyhow::anyhow!("attached stem weights are not resident on device"))
-                .map(Some)
+            self.all_resident_ptrs()
+                .ok_or_else(|| anyhow::anyhow!("the weights are not all where the backend reads them"))
         }
     }
 
