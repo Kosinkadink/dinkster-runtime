@@ -511,6 +511,8 @@ pub struct CudaBackend {
     kernel_workspace_mapped: AtomicUsize,
     /// See `note_row_tile_scratch`.
     row_tile_scratch: std::sync::atomic::AtomicUsize,
+    /// See `supports_command_graph`.
+    command_graphs: std::sync::OnceLock<bool>,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -722,6 +724,7 @@ impl CudaBackend {
             kernel_workspace: Mutex::new(KernelWorkspace::default()),
             kernel_workspace_mapped: AtomicUsize::new(0),
             row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
+            command_graphs: std::sync::OnceLock::new(),
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
         if ws_ptr.is_null() && ws_bytes > 0 {
@@ -771,6 +774,7 @@ impl CudaBackend {
                 kernel_workspace: Mutex::new(KernelWorkspace::default()),
                 kernel_workspace_mapped: AtomicUsize::new(0),
                 row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
+                command_graphs: std::sync::OnceLock::new(),
             });
             let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
             if ws_ptr.is_null() && ws_bytes > 0 {
@@ -799,6 +803,15 @@ impl CudaBackend {
     #[inline]
     pub fn clear_cancel(&self) {
         self.cancel_tripped.store(false, Ordering::Release);
+    }
+
+    /// Whether work on this backend can be captured into a graph and replayed. Where it
+    /// cannot, each call runs as it is made and callers skip their graphs.
+    #[inline]
+    pub fn supports_command_graph(&self) -> bool {
+        *self.command_graphs.get_or_init(|| unsafe {
+            (self.hal.capabilities)(self.raw.as_ptr()).supports_command_graph
+        })
     }
 
     #[inline(always)]

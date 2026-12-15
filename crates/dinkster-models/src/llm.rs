@@ -1123,7 +1123,11 @@ impl Qwen3LlmModel {
         {
             self.cached_decode_graph = None;
         }
-        let resident_ptrs = self.streamer.all_resident_ptrs();
+        // A backend without command graphs decodes block by block through the streamer.
+        let resident_ptrs = self
+            .streamer
+            .all_resident_ptrs()
+            .filter(|_| self.backend.supports_command_graph());
         let whole_model_graph = resident_ptrs.is_some();
         let g_key = (
             sampling.do_sample,
@@ -1713,7 +1717,11 @@ impl Qwen3LlmModel {
         {
             self.cached_decode_graph = None;
         }
-        let resident_ptrs = self.streamer.all_resident_ptrs();
+        // A backend without command graphs decodes block by block through the streamer.
+        let resident_ptrs = self
+            .streamer
+            .all_resident_ptrs()
+            .filter(|_| self.backend.supports_command_graph());
         let whole_model_graph = resident_ptrs.is_some();
         let g_key = (
             sampling.do_sample,

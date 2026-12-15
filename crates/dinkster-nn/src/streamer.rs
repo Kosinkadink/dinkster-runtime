@@ -3681,7 +3681,8 @@ impl BlockStreamer {
 
         let attn_tag = current_effective_attention_graph_tag();
         let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
-        let mixed_sig = graph_sig.filter(|_| block_graphs_enabled()).map(|sig| {
+        let graphs = block_graphs_enabled() && be.supports_command_graph();
+        let mixed_sig = graph_sig.filter(|_| graphs).map(|sig| {
             sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
                 ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31)
         });
@@ -3930,7 +3931,8 @@ impl BlockStreamer {
         prewarm_attention_kernels();
         let attn_tag = current_effective_attention_graph_tag();
         let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
-        let mixed_sig = graph_sig.filter(|_| block_graphs_enabled()).map(|sig| {
+        let graphs = block_graphs_enabled() && self.backend.supports_command_graph();
+        let mixed_sig = graph_sig.filter(|_| graphs).map(|sig| {
             sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
                 ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31)
         });
