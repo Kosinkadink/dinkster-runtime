@@ -1737,7 +1737,11 @@ impl WeightArena {
         {
             return 0;
         }
-        let freed = self.park().unwrap_or(0);
+        let mut freed = self.park().unwrap_or(0);
+        // The asker gets the LoRA factors and the merge scratch along with the weights.
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            freed += ctrl.release_scratch();
+        }
         HostRamPool::global().settle_idle();
         freed
     }
@@ -1848,6 +1852,10 @@ impl WeightArena {
                 oa.resident_merged.fill(false);
                 oa.op_merged_gen.fill(0);
             }
+            // With no weights on the device nothing is merged there, so the LoRA factors
+            // and the merge scratch may go to whoever asks. While weights are placed they
+            // stay mapped: every pass that streams merges with them, at a time when the
+            // weights cannot give memory back to map them again.
             ctrl.leave_idle();
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -2395,9 +2403,6 @@ impl WeightArena {
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
         self.active_host_guard = None;
-        if let Some(ctrl) = self.static_lora.as_mut() {
-            ctrl.leave_idle();
-        }
     }
 
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
@@ -2596,9 +2601,6 @@ impl WeightArena {
             if merged_any {
                 self.backend.sync_compute()?;
             }
-            if let Some(ctrl) = self.static_lora.as_mut() {
-                ctrl.leave_idle();
-            }
             return Ok(());
         }
 
@@ -2660,9 +2662,6 @@ impl WeightArena {
         }
         if merged_any {
             self.backend.sync_compute()?;
-        }
-        if let Some(ctrl) = self.static_lora.as_mut() {
-            ctrl.leave_idle();
         }
         Ok(())
     }

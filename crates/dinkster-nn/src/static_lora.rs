@@ -488,9 +488,17 @@ impl StaticLoraArenaController {
         self.on_arrival.take()
     }
 
+    /// Lets the LoRA factors on the device and the merge scratch go to whoever asks for
+    /// device memory. For an arena that holds no weights on the device.
     pub(crate) fn leave_idle(&mut self) {
         self.ws.leave_idle();
         self.dev_factors.leave_idle();
+    }
+
+    /// Gives the LoRA factors on the device and the merge scratch back now; returns the
+    /// bytes freed.
+    pub(crate) fn release_scratch(&mut self) -> usize {
+        self.ws.release().unwrap_or(0) + self.dev_factors.release().unwrap_or(0)
     }
 
     pub(crate) fn on_arrival_plan_mut(

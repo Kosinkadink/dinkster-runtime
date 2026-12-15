@@ -2143,9 +2143,6 @@ impl BlockStreamer {
             }
             a.hold_whole()?;
         }
-        if let Some(ctrl) = a.static_lora.as_mut() {
-            ctrl.leave_idle();
-        }
         let lease = a.lease_addresses();
         Ok(ResidentPtrs {
             ptrs: (0..self.num_blocks).map(|i| a.block_ptr(i)).collect(),
