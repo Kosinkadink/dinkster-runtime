@@ -2137,19 +2137,23 @@ impl WeightArena {
                 p += 1;
                 continue;
             }
-            // A run of pages the ring lacks, as long as the ring is.
-            let mut q = p;
+            // A run of pages the ring lacks, as long as the ring is, whose last readers are
+            // done when the first page's is. A page read later in the pass starts a run of
+            // its own: the pages before it are copied while that reader still computes,
+            // where one run would hold the whole copy back until it is done.
+            let unmet = |op: &OpPaging, j: usize| {
+                let r = op.reader[rp_of(j)];
+                (r != NONE && (op.dma_waited == NONE || r > op.dma_waited)).then_some(r)
+            };
+            let wait = unmet(op, p);
+            let mut q = p + 1;
             while q < p1 && q - p < op.ring_pages && !op.kept[i][q] && !holds(op, q) {
+                if unmet(op, q).is_some_and(|r| wait.map_or(true, |w| r > w)) {
+                    break;
+                }
                 q += 1;
             }
-            let mut wait = NONE;
-            for j in p..q {
-                let r = op.reader[rp_of(j)];
-                if r != NONE && (wait == NONE || r > wait) {
-                    wait = r;
-                }
-            }
-            if wait != NONE && (op.dma_waited == NONE || wait > op.dma_waited) {
+            if let Some(wait) = wait {
                 op.compute_ev[wait as usize].wait_on(dma_stream)?;
                 op.dma_waited = wait;
             }
