@@ -2941,6 +2941,11 @@ impl WeightArena {
         if Arc::strong_count(&self.host) > 1 {
             let forked = self.host.fork_independent()?;
             self.host.note_arena_detach();
+            // The weights left behind stay listed for the next model that opens the same
+            // checkpoint. With no arena reading them they give up their copies now: the
+            // fork then owns its buffers alone and is written in place, where otherwise
+            // every merged block would be copied and the model held on the host twice.
+            self.host.drop_copies_when_unread();
             forked.attach_backend(&self.backend);
             forked.note_arena_attach();
             self.host = forked;

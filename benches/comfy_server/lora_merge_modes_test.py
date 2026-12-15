@@ -628,6 +628,13 @@ def main() -> None:
     given_back = storage["merged_host_given_back"]
     if not given_back["held_host_bytes_parked"] or given_back["held_host_bytes_after"]:
         failures.append(f"merged_host weights were not all given back when asked for: {given_back}")
+    # After everything was given back, the host holds the model once. The first merge must
+    # not hold more: the copies it was made from are not kept beside the merged ones.
+    one_copy = storage["merged_host_file_pairs"]["given_back"]["held_host_bytes_parked"]
+    if given_back["held_host_bytes_parked"] > 1.1 * one_copy:
+        failures.append(
+            f"merged_host held {given_back['held_host_bytes_parked']} bytes on the host for a model of {one_copy}"
+        )
     if not storage["merged_host_changed_lora_file_refused"]:
         failures.append("merged_host merged a changed LoRA file again into blocks given back")
     for key, same_as in (
@@ -717,6 +724,11 @@ def main() -> None:
     given_back = stock_loader["given_back"]
     if not given_back["held_host_bytes_parked"] or given_back["held_host_bytes_after"]:
         failures.append(f"merged_host with ComfyUI's LoRA loader: weights were not all given back: {given_back}")
+    if given_back["held_host_bytes_parked"] > 1.1 * one_copy:
+        failures.append(
+            f"merged_host with ComfyUI's LoRA loader held {given_back['held_host_bytes_parked']} bytes "
+            f"on the host for a model of {one_copy}"
+        )
     if stock_loader["merged_as_weights_arrive_instead"]:
         failures.append("merged_host with ComfyUI's LoRA loader: the LoRA was not read from its file")
     for idx, eq in enumerate(stock_loader["second_run_vs_first"]):
