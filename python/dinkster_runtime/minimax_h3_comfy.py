@@ -218,10 +218,9 @@ def _route_vae_decode(mm: Any, vae: Any, decoder: Any) -> Any:
         res = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
         return res.to(device=vae.output_device, dtype=vae.vae_output_dtype())
 
-    # The decoder's weights are on the device from the moment it is loaded, so ComfyUI has to
-    # know of it from then on: it asks the models it knows of to give way when it loads one
-    # of its own, and asks nothing of memory it cannot see.
-    _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
+    # The decoder loads at its first decode. From then on its weights are on the device, and
+    # the call above has told ComfyUI of it: ComfyUI asks the models it knows of to give way
+    # when it loads one of its own, and asks nothing of memory it cannot see.
     routed = copy.copy(vae)
     routed.decode = decode
     routed._dinkster_runtime_engine = decoder

@@ -5111,13 +5111,21 @@ def decode_minimax_image_vae(
 
 
 class DinksterMiniMaxAudioVaeDecoder:
-    """The MiniMax-H3 audio VAE decoder, loaded once: its weights give way to other users of
-    the device between decodes."""
+    """The MiniMax-H3 audio VAE decoder, loaded at its first use and kept: its weights give
+    way to other users of the device between uses. Loading it when the workflow names it would
+    put it on the device ahead of the text encoder and the diffusion model, which then push
+    it off again."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
-        self._handle = self._lib.dk_minimax_audio_vae_create(backend._handle, str(checkpoint_path).encode("utf-8"))
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle:
+            return
+        self._handle = self._lib.dk_minimax_audio_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_audio_vae_create")
 
@@ -5133,6 +5141,7 @@ class DinksterMiniMaxAudioVaeDecoder:
         """Decodes a latent `[1, 32, 2, T]` to a waveform `[1, 800 * T, 2]`, float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2):
             raise ValueError(f"MiniMax-H3 audio latent has shape {tuple(lat.shape)}, expected [1, 32, 2, T]")
@@ -5152,13 +5161,19 @@ class DinksterMiniMaxAudioVaeDecoder:
 
     @property
     def mapped_vmm_bytes(self) -> int:
+        if not self._handle:
+            return 0
         return int(self._lib.dk_minimax_audio_vae_mapped_vmm_bytes(self._handle))
 
     @property
     def is_parked(self) -> bool:
+        if not self._handle:
+            return False
         return bool(self._lib.dk_minimax_audio_vae_is_parked(self._handle) != 0)
 
     def park_to_host(self) -> int:
+        if not self._handle:
+            return 0
         freed = ctypes.c_size_t(0)
         rc = self._lib.dk_minimax_audio_vae_park_to_host(self._handle, ctypes.byref(freed))
         if rc != 0:
@@ -5167,13 +5182,21 @@ class DinksterMiniMaxAudioVaeDecoder:
 
 
 class DinksterMiniMaxVideoVaeDecoder:
-    """The MiniMax-H3 video VAE decoder, loaded once: its weights give way to other users of
-    the device between decodes."""
+    """The MiniMax-H3 video VAE decoder, loaded at its first use and kept: its weights give
+    way to other users of the device between uses. Loading it when the workflow names it would
+    put it on the device ahead of the text encoder and the diffusion model, which then push
+    it off again."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
-        self._handle = self._lib.dk_minimax_video_vae_create(backend._handle, str(checkpoint_path).encode("utf-8"))
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle:
+            return
+        self._handle = self._lib.dk_minimax_video_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_video_vae_create")
 
@@ -5190,6 +5213,7 @@ class DinksterMiniMaxVideoVaeDecoder:
         `[1, 24, 1, H / 16, W / 16]`, float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         px = pixels.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if px.ndim != 3 or px.shape[0] != 3 or px.shape[1] % 16 or px.shape[2] % 16:
             raise ValueError(f"MiniMax-H3 frame has shape {tuple(px.shape)}, expected [3, H, W] with sides a multiple of 16")
@@ -5212,6 +5236,7 @@ class DinksterMiniMaxVideoVaeDecoder:
         float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if lat.ndim != 5 or lat.shape[:2] != (1, 24):
             raise ValueError(f"MiniMax-H3 video latent has shape {tuple(lat.shape)}, expected [1, 24, T, H, W]")
@@ -5236,13 +5261,19 @@ class DinksterMiniMaxVideoVaeDecoder:
 
     @property
     def mapped_vmm_bytes(self) -> int:
+        if not self._handle:
+            return 0
         return int(self._lib.dk_minimax_video_vae_mapped_vmm_bytes(self._handle))
 
     @property
     def is_parked(self) -> bool:
+        if not self._handle:
+            return False
         return bool(self._lib.dk_minimax_video_vae_is_parked(self._handle) != 0)
 
     def park_to_host(self) -> int:
+        if not self._handle:
+            return 0
         freed = ctypes.c_size_t(0)
         rc = self._lib.dk_minimax_video_vae_park_to_host(self._handle, ctypes.byref(freed))
         if rc != 0:
