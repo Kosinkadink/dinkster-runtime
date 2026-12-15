@@ -1069,6 +1069,19 @@ impl BlockStreamer {
         // those fit beside it.
         let _load = dinkster_hal::HostRamPool::global()
             .begin_load(block_caps_bytes.iter().sum::<usize>());
+        // `DK_LOAD_TRACE=1` prints where a load's time went.
+        let trace = (std::env::var("DK_LOAD_TRACE").as_deref() == Ok("1"))
+            .then(std::time::Instant::now);
+        let mut traced = String::new();
+        let mut last = 0.0f64;
+        let direct_before = dinkster_safetensors::direct_read_bytes();
+        let mut note = |what: &str| {
+            if let Some(t) = trace {
+                let now = t.elapsed().as_secs_f64();
+                traced.push_str(&format!(" {what} {:.2} s,", now - last));
+                last = now;
+            }
+        };
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;
@@ -1076,6 +1089,7 @@ impl BlockStreamer {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
+        note("making room on the device");
         let mut fits = !host_only && arena.total_bytes() <= avail;
         // The device may be too full to run the model now and have room by its first pass,
         // once the host application has unloaded what ran before it. The model is then
@@ -1134,6 +1148,7 @@ impl BlockStreamer {
             dinkster_hal::HostRamPool::global()
                 .ensure_host_ram_budget(est_host_need, arena.shared_host().id());
         }
+        note("mapping device memory and making room on the host");
 
         let _read_ahead = dinkster_safetensors::OpenFileReadAhead::start();
         // File pages of weights already packed are dropped as the load goes, so the process
@@ -1357,6 +1372,7 @@ impl BlockStreamer {
         let res_packed = res_packed?;
         let str_packed = str_packed
             .map_err(|_| anyhow::anyhow!("packing streamed weight blocks panicked"))??;
+        note("reading and packing");
         let mut slots: Vec<Option<Spec>> = (0..num_blocks).map(|_| None).collect();
         // Page-locking a buffer takes from tens of milliseconds to over a second, so the
         // buffers are locked side by side, each thread bound to the device context.
@@ -1376,6 +1392,7 @@ impl BlockStreamer {
             backend.bind_thread();
             shared_host_for_reg.try_register_with_tier1(buf);
         });
+        note("page-locking host copies");
         for (idx, buf, whole_len) in host_bufs {
             match whole_len {
                 Some(len) => arena.set_host_block(idx, buf, len),
@@ -1393,6 +1410,17 @@ impl BlockStreamer {
             arena.finish_load();
         } else if fits {
             arena.publish_gpu_resident_prefixes();
+        }
+        note("finishing");
+        if trace.is_some() {
+            eprintln!(
+                "weight load of {} MiB ({} MiB on the host, {} MiB read past the file cache):{} total {:.2} s",
+                block_caps_bytes.iter().sum::<usize>() >> 20,
+                est_host_need >> 20,
+                (dinkster_safetensors::direct_read_bytes() - direct_before) >> 20,
+                traced,
+                last
+            );
         }
         let specs: Vec<Spec> = slots.into_iter().map(|s| s.unwrap()).collect();
         let num_resident = arena.resident_prefix();

@@ -661,6 +661,9 @@ impl SafetensorsFile {
                 if dst.len() != raw.len() {
                     bail!("write_bf16_into {name}: dst len {} != {}", dst.len(), raw.len());
                 }
+                if read_mapped_bytes_direct(dst, raw) {
+                    return Ok(());
+                }
                 if raw.len() >= PAR_MIN_BYTES {
                     dst.par_chunks_mut(262144)
                         .zip(raw.par_chunks(262144))
@@ -1520,6 +1523,16 @@ pub fn swizzle_nvfp4_block_scales(unswizzled: &[u8], num_rows: usize, num_cols: 
 /// Swaps high and low nibbles of every byte (`hi_first <-> lo_first`) into `dst` in parallel.
 pub fn swap_nibbles_into(src: &[u8], dst: &mut [u8]) {
     assert_eq!(src.len(), dst.len());
+    // Bytes of a weight file that are not in memory yet are read straight from the disk into
+    // `dst` and swapped there.
+    if read_mapped_bytes_direct(dst, src) {
+        dst.par_chunks_mut(262144).for_each(|d| {
+            for b in d.iter_mut() {
+                *b = (*b << 4) | (*b >> 4);
+            }
+        });
+        return;
+    }
     if src.len() >= (512 << 10) {
         dst.par_chunks_mut(262144)
             .zip(src.par_chunks(262144))
@@ -2044,6 +2057,128 @@ mod tests {
         }
     }
 
+    /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
+    /// come from the disk directly or from the file cache, at offsets and lengths that are
+    /// not multiples of a disk block, up to the last byte of the file.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn tensors_read_directly_from_disk_hold_the_bytes_of_the_file() {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+
+        let dir = std::env::temp_dir().join(format!("dk_direct_read_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weights.safetensors");
+        let pattern = |salt: usize, len: usize| -> Vec<u8> {
+            (0..len).map(|j| ((j * 31 + j / 4093 + salt) % 251) as u8).collect()
+        };
+        let tensors = [
+            ("a", pattern(1, (9 << 20) + 13)),
+            ("b", pattern(2, 3 << 20)),
+            ("c", pattern(3, (14 << 20) + 4097)),
+        ];
+        let shapes: Vec<[usize; 1]> = tensors.iter().map(|(_, data)| [data.len()]).collect();
+        let entries: Vec<RawSafetensorEntry<'_>> = tensors
+            .iter()
+            .zip(&shapes)
+            .map(|((name, data), shape)| RawSafetensorEntry {
+                name,
+                dtype: "U8",
+                shape,
+                data,
+            })
+            .collect();
+        write_raw_safetensors(&path, &[], &entries).unwrap();
+        let written = File::open(&path).unwrap();
+        written.sync_all().unwrap();
+
+        let st = SafetensorsFile::open(&path).unwrap();
+        let followed = |st: &SafetensorsFile| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mapping = std::sync::Arc::clone(st.mapping_use.as_ref().unwrap());
+            FollowedFile {
+                handed_out_at_start: mapping.handed_out_bytes.load(Relaxed),
+                reader_fetched_at_start: mapping.reader_fetched_bytes.load(Relaxed),
+                mapping,
+            }
+        };
+        // A tensor too small to be read directly comes through the file cache.
+        let through_cache = followed(&st);
+        let _ = st.bytes("b").unwrap();
+        assert!(through_cache.wants_read_ahead(), "a file read through the file cache is not read ahead");
+        let fetched_by_reader = followed(&st);
+        let mut all_direct = true;
+        for in_cache in [false, true] {
+            if !in_cache {
+                // Pages just written are in the file cache; a file system that keeps them
+                // there regardless is read from the cache, which the second round covers.
+                unsafe { posix_fadvise(written.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+            }
+            let before = direct_read_bytes();
+            let mut expected_from_disk = 0u64;
+            for (name, data) in &tensors {
+                let src = st.bytes(name).unwrap();
+                let on_disk_only = !direct_read::in_file_cache(&src[..1 << 20]);
+                let mut dst = vec![0u8; src.len()];
+                let direct = read_mapped_bytes_direct(&mut dst, src);
+                all_direct &= direct || src.len() < (4 << 20);
+                if direct {
+                    assert!(&dst == data, "tensor {name} read wrong (in_cache={in_cache})");
+                    if on_disk_only {
+                        expected_from_disk += 1 << 20;
+                    }
+                } else {
+                    assert!(src == &data[..], "tensor {name} mapped wrong");
+                }
+            }
+            let from_disk = direct_read_bytes() - before;
+            assert!(from_disk >= expected_from_disk, "bytes not in the file cache were not read from disk");
+            if in_cache {
+                assert_eq!(from_disk, 0, "bytes in the file cache were read from disk");
+            } else if all_direct {
+                assert!(
+                    !fetched_by_reader.wants_read_ahead(),
+                    "a file whose readers fetch its bytes themselves is read ahead as well"
+                );
+            }
+            // Bring every page into the file cache for the second round.
+            for (name, data) in &tensors {
+                assert!(st.bytes(name).unwrap() == &data[..]);
+            }
+        }
+        let mut dst = vec![0u8; 8 << 20];
+        assert!(!read_mapped_bytes_direct(&mut dst, &vec![1u8; 8 << 20]));
+
+        // A file read ahead on speculation waits for a load that is reading. The file is a
+        // second one whose pages this process has not touched, so the system can drop them.
+        let named_path = dir.join("named.safetensors");
+        write_raw_safetensors(&named_path, &[], &entries).unwrap();
+        let named_written = File::open(&named_path).unwrap();
+        named_written.sync_all().unwrap();
+        unsafe { posix_fadvise(named_written.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+        let named = SafetensorsFile::open(&named_path).unwrap();
+        let far = &named.bytes("c").unwrap()[4 << 20..5 << 20];
+        if !direct_read::in_file_cache(far) {
+            let load = OpenFileReadAhead::start();
+            read_file_ahead(&named_path);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!direct_read::in_file_cache(far), "a file was read ahead while a load was reading");
+            drop(load);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !direct_read::in_file_cache(far) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(direct_read::in_file_cache(far), "the file was not read ahead once the load had ended");
+        }
+        drop(named);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The read-ahead reads a file only once a reader has taken a tensor from it, skips the
     /// chunks readers already took, and leaves the other open files alone.
     #[test]
@@ -2137,6 +2272,10 @@ struct MappingUse {
     path: PathBuf,
     /// Bytes of tensors handed to readers since the file was opened.
     handed_out_bytes: std::sync::atomic::AtomicU64,
+    /// Bytes of those that their reader fetches itself, past the file cache
+    /// (`read_mapped_bytes_direct`).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reader_fetched_bytes: std::sync::atomic::AtomicU64,
     /// File offset where the tensor handed out last ends.
     last_handed_out_end: std::sync::atomic::AtomicU64,
     /// One state per `READ_AHEAD_CHUNK` of the file: `CHUNK_UNREAD`, `CHUNK_READ_AHEAD`, or
@@ -2144,6 +2283,9 @@ struct MappingUse {
     chunks: Vec<std::sync::atomic::AtomicU8>,
     /// Chunks in `CHUNK_READ_AHEAD`: read into the file cache and not yet handed to a reader.
     chunks_read_ahead: std::sync::atomic::AtomicUsize,
+    /// The file opened for reads that bypass the file cache; `None` once that has failed.
+    #[cfg(target_os = "linux")]
+    direct: std::sync::OnceLock<Option<File>>,
 }
 
 const CHUNK_UNREAD: u8 = 0;
@@ -2157,11 +2299,14 @@ impl MappingUse {
             len,
             path,
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
+            reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
             last_handed_out_end: std::sync::atomic::AtomicU64::new(0),
             chunks: (0..len.div_ceil(READ_AHEAD_CHUNK))
                 .map(|_| std::sync::atomic::AtomicU8::new(CHUNK_UNREAD))
                 .collect(),
             chunks_read_ahead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            direct: std::sync::OnceLock::new(),
         }
     }
 
@@ -2210,6 +2355,224 @@ impl MappingUse {
             }
             took
         })
+    }
+}
+
+/// Copies `src` into `dst` by reading the weight file `src` is mapped from, without going
+/// through the system's file cache, on several threads. Returns false, with `dst` unchanged
+/// in meaning, when `src` is not part of an open weight file's mapping or the file cannot be
+/// read that way; the caller then copies from the mapping.
+///
+/// A copy out of a mapping reads the disk one page fault at a time and fills the file cache
+/// with pages the loader has no further use for. Under a memory limit the kernel has to give
+/// up other pages for each of them, and the load reads at about half of what the disk gives.
+/// Bytes already in the file cache are copied from there. Linux only.
+pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        direct_read::read(dst, src)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dst, src);
+        false
+    }
+}
+
+/// Bytes `read_mapped_bytes_direct` has read from disk in this process.
+pub fn direct_read_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        direct_read::READ_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod direct_read {
+    use super::{MappingUse, OPEN_MAPPINGS};
+    use rayon::prelude::*;
+    use std::fs::File;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// Bytes read by one request. Also the size of a staging buffer.
+    const CHUNK: usize = 4 << 20;
+    /// Requests in flight at once, over every load in the process. An NVMe disk gave its
+    /// full rate to between 4 and 16 readers and less to 32.
+    const MAX_IN_FLIGHT: usize = 16;
+    /// File offsets, lengths and buffer addresses of a direct read are multiples of this.
+    const ALIGN: usize = 4096;
+    const PAGE: usize = 4096;
+
+    pub(super) static READ_BYTES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    const O_DIRECT: i32 = 0x4000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECT: i32 = 0x10000;
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm"
+    )))]
+    const O_DIRECT: i32 = 0;
+
+    extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    }
+
+    /// A page-aligned buffer of `CHUNK + ALIGN` bytes that a direct read fills before its
+    /// bytes are copied to where they belong, which is rarely aligned itself.
+    struct Staging(*mut u8);
+    unsafe impl Send for Staging {}
+
+    impl Staging {
+        const LAYOUT: std::alloc::Layout =
+            match std::alloc::Layout::from_size_align(CHUNK + ALIGN, ALIGN) {
+                Ok(l) => l,
+                Err(_) => panic!("staging layout"),
+            };
+
+        fn new() -> Option<Self> {
+            let p = unsafe { std::alloc::alloc(Self::LAYOUT) };
+            (!p.is_null()).then_some(Self(p))
+        }
+
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.0, CHUNK + ALIGN) }
+        }
+    }
+
+    impl Drop for Staging {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.0, Self::LAYOUT) };
+        }
+    }
+
+    /// The staging buffers not in use, and how many exist. Taking one is also what bounds
+    /// the requests in flight.
+    static STAGING: (Mutex<(Vec<Staging>, usize)>, Condvar) =
+        (Mutex::new((Vec::new(), 0)), Condvar::new());
+
+    fn take_staging() -> Option<Staging> {
+        let (lock, returned) = &STAGING;
+        let mut pool = lock.lock().unwrap();
+        loop {
+            if let Some(buf) = pool.0.pop() {
+                return Some(buf);
+            }
+            if pool.1 < MAX_IN_FLIGHT {
+                let buf = Staging::new()?;
+                pool.1 += 1;
+                return Some(buf);
+            }
+            pool = returned.wait(pool).unwrap();
+        }
+    }
+
+    fn return_staging(buf: Staging) {
+        let (lock, returned) = &STAGING;
+        lock.lock().unwrap().0.push(buf);
+        returned.notify_one();
+    }
+
+    fn direct_file(mapping: &MappingUse) -> Option<&File> {
+        mapping
+            .direct
+            .get_or_init(|| {
+                if O_DIRECT == 0 {
+                    return None;
+                }
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_DIRECT)
+                    .open(&mapping.path)
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Whether every page of `bytes`, part of a mapping, is in the file cache.
+    pub(super) fn in_file_cache(bytes: &[u8]) -> bool {
+        let start = bytes.as_ptr() as usize / PAGE * PAGE;
+        let end = (bytes.as_ptr() as usize + bytes.len()).div_ceil(PAGE) * PAGE;
+        let mut pages = [0u8; CHUNK / PAGE + 2];
+        let n = (end - start) / PAGE;
+        if n > pages.len() {
+            return false;
+        }
+        let rc = unsafe { mincore(start as *mut std::ffi::c_void, end - start, pages.as_mut_ptr()) };
+        rc == 0 && pages[..n].iter().all(|p| p & 1 == 1)
+    }
+
+    /// Reads file bytes `off..off + dst.len()` into `dst`, which is at most `CHUNK` long.
+    fn read_chunk(file: &File, off: usize, dst: &mut [u8]) -> bool {
+        let Some(mut staging) = take_staging() else {
+            return false;
+        };
+        let from = off / ALIGN * ALIGN;
+        let skip = off - from;
+        let want = (skip + dst.len()).div_ceil(ALIGN) * ALIGN;
+        let buf = &mut staging.as_mut_slice()[..want];
+        let mut got = 0usize;
+        // The last request of a file ends past its end and comes back short.
+        while got < skip + dst.len() {
+            match file.read_at(&mut buf[got..], (from + got) as u64) {
+                Ok(0) | Err(_) => break,
+                Ok(n) if n % ALIGN != 0 => {
+                    got += n;
+                    break;
+                }
+                Ok(n) => got += n,
+            }
+        }
+        let ok = got >= skip + dst.len();
+        if ok {
+            dst.copy_from_slice(&buf[skip..skip + dst.len()]);
+            READ_BYTES.fetch_add(dst.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return_staging(staging);
+        ok
+    }
+
+    pub(super) fn read(dst: &mut [u8], src: &[u8]) -> bool {
+        if dst.len() != src.len() || src.len() < CHUNK {
+            return false;
+        }
+        let addr = src.as_ptr() as usize;
+        let mapping: Option<Arc<MappingUse>> = OPEN_MAPPINGS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.addr <= addr && addr + src.len() <= m.addr + m.len)
+            .cloned();
+        let Some(mapping) = mapping else {
+            return false;
+        };
+        let Some(file) = direct_file(&mapping) else {
+            return false;
+        };
+        mapping
+            .reader_fetched_bytes
+            .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let file_off = addr - mapping.addr;
+        // Bytes a direct read could not deliver are copied from the mapping, so a file
+        // system that refuses such reads part way through still gives the right bytes.
+        dst.par_chunks_mut(CHUNK)
+            .zip(src.par_chunks(CHUNK))
+            .enumerate()
+            .for_each(|(i, (d, s))| {
+                if in_file_cache(s) || !read_chunk(file, file_off + i * CHUNK, d) {
+                    d.copy_from_slice(s);
+                }
+            });
+        true
     }
 }
 
@@ -2392,20 +2755,24 @@ impl OpenFileReadAhead {
         let threads = Vec::new();
         #[cfg(unix)]
         let threads = {
-            let files: std::sync::Arc<Vec<(std::sync::Arc<MappingUse>, u64)>> = std::sync::Arc::new(
+            let files: std::sync::Arc<Vec<FollowedFile>> = std::sync::Arc::new(
                 OPEN_MAPPINGS
                     .lock()
                     .unwrap()
                     .iter()
                     .map(|m| {
                         m.forget_read_ahead();
-                        let handed_out =
-                            m.handed_out_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                        (std::sync::Arc::clone(m), handed_out)
+                        use std::sync::atomic::Ordering::Relaxed;
+                        FollowedFile {
+                            mapping: std::sync::Arc::clone(m),
+                            handed_out_at_start: m.handed_out_bytes.load(Relaxed),
+                            reader_fetched_at_start: m.reader_fetched_bytes.load(Relaxed),
+                        }
                     })
                     .collect(),
             );
             let room = std::sync::Arc::new(FileCacheRoom::default());
+            LOADS_READING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (0..READ_AHEAD_THREADS)
                 .filter_map(|_| {
                     let (stop, files, room) = (
@@ -2427,6 +2794,8 @@ impl OpenFileReadAhead {
 impl Drop for OpenFileReadAhead {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(unix)]
+        LOADS_READING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -2470,6 +2839,9 @@ static READ_AHEAD_UNOPENED: std::sync::Mutex<Vec<(PathBuf, u64)>> =
 /// opened, is larger than half the file cache the system can hold: the models loaded before it
 /// would push its pages out again, and the disk would have read them for nothing. Unix only;
 /// elsewhere it does nothing.
+///
+/// The read waits while a load is reading its own files: the disk gives one rate in all, and
+/// a model that is loading is needed before one that is only named.
 pub fn read_file_ahead(path: &Path) {
     #[cfg(unix)]
     {
@@ -2503,6 +2875,9 @@ pub fn read_file_ahead(path: &Path) {
     let _ = path;
 }
 
+/// Loads that are reading weight files now: the `OpenFileReadAhead` alive in the process.
+#[cfg(unix)]
+static LOADS_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(unix)]
 const READ_AHEAD_THREADS: usize = 8;
 const READ_AHEAD_CHUNK: usize = 8 << 20;
@@ -2518,6 +2893,10 @@ fn read_whole_file_ahead(path: &Path, len: u64, next: &std::sync::atomic::Atomic
     let chunk = READ_AHEAD_CHUNK as u64;
     let mut buf = vec![0u8; READ_AHEAD_CHUNK];
     loop {
+        // A load that is reading has the disk before a file read on speculation.
+        while LOADS_READING.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let off = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
         if off >= len {
             return;
@@ -2527,12 +2906,32 @@ fn read_whole_file_ahead(path: &Path, len: u64, next: &std::sync::atomic::Atomic
     }
 }
 
+/// An open weight file and what its mapping had handed out when a read-ahead started.
+#[cfg(unix)]
+struct FollowedFile {
+    mapping: std::sync::Arc<MappingUse>,
+    handed_out_at_start: u64,
+    reader_fetched_at_start: u64,
+}
+
+#[cfg(unix)]
+impl FollowedFile {
+    /// Whether a reader has started on the file and takes its bytes through the file cache.
+    /// A file whose readers fetch three quarters or more of their bytes themselves is left
+    /// alone: reading it into the file cache too has the disk read those bytes twice.
+    fn wants_read_ahead(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let handed_out = self.mapping.handed_out_bytes.load(Relaxed) - self.handed_out_at_start;
+        let fetched = self.mapping.reader_fetched_bytes.load(Relaxed) - self.reader_fetched_at_start;
+        handed_out > 0 && fetched.saturating_mul(4) < handed_out.saturating_mul(3)
+    }
+}
+
 /// Reads chunks of the files a reader has started on since `files` was taken, and discards
-/// what it reads: the pages stay in the file cache for the mapping. Each entry of `files` is a
-/// mapping and the bytes it had handed out when the read-ahead started.
+/// what it reads: the pages stay in the file cache for the mapping.
 #[cfg(unix)]
 fn read_ahead_of_readers(
-    files: &[(std::sync::Arc<MappingUse>, u64)],
+    files: &[FollowedFile],
     room: &FileCacheRoom,
     stop: &std::sync::atomic::AtomicBool,
 ) {
@@ -2545,16 +2944,15 @@ fn read_ahead_of_readers(
         // cache would have to give up. Each thread may always have one chunk on its way.
         let read_ahead: usize = files
             .iter()
-            .map(|(m, _)| m.chunks_read_ahead.load(Relaxed) * READ_AHEAD_CHUNK)
+            .map(|f| f.mapping.chunks_read_ahead.load(Relaxed) * READ_AHEAD_CHUNK)
             .sum();
         let within_room = read_ahead + READ_AHEAD_CHUNK
             <= room.bytes().max(READ_AHEAD_THREADS * READ_AHEAD_CHUNK);
         let taken = within_room
             .then(|| {
-                files.iter().enumerate().find_map(|(f, (mapping, handed_out_at_start))| {
-                    let in_use = mapping.handed_out_bytes.load(Relaxed) > *handed_out_at_start;
-                    in_use
-                        .then(|| mapping.take_chunk_to_read_ahead())
+                files.iter().enumerate().find_map(|(f, file)| {
+                    file.wants_read_ahead()
+                        .then(|| file.mapping.take_chunk_to_read_ahead())
                         .flatten()
                         .map(|chunk| (f, chunk))
                 })
@@ -2564,7 +2962,7 @@ fn read_ahead_of_readers(
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         };
-        let mapping = &files[f].0;
+        let mapping = &files[f].mapping;
         if opened[f].is_none() {
             opened[f] = File::open(&mapping.path).ok();
         }

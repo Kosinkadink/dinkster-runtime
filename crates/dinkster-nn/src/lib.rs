@@ -66,6 +66,10 @@ fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
+    // Bytes of a weight file's mapping that are not in memory yet come straight from the disk.
+    if dinkster_safetensors::read_mapped_bytes_direct(dst, src) {
+        return;
+    }
     if src.len() >= (2 << 20) {
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))

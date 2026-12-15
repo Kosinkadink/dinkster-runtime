@@ -1021,6 +1021,9 @@ impl WeightArena {
             return Ok(());
         }
 
+        // `DK_LOAD_TRACE=1` prints where the time of a save went.
+        let trace = (std::env::var("DK_LOAD_TRACE").as_deref() == Ok("1"))
+            .then(std::time::Instant::now);
         // Host buffers are made side by side: page-locking one takes from tens of
         // milliseconds to over a second.
         let shared_host = Arc::clone(&self.host);
@@ -1028,6 +1031,8 @@ impl WeightArena {
             .par_iter()
             .map(|&(_, from, to)| Self::host_buffer(&shared_host, to - from))
             .collect();
+        let buffers_s = trace.map(|t| t.elapsed().as_secs_f64());
+        let mut locked_bytes = 0usize;
         let mut pending: Vec<(usize, usize, usize, PinnedHostBuffer)> =
             Vec::with_capacity(to_dtoh.len());
         let mut copy_err: Option<anyhow::Error> = None;
@@ -1040,6 +1045,9 @@ impl WeightArena {
                 }
             };
             let pinned = buf.is_registered();
+            if pinned {
+                locked_bytes += to - from;
+            }
             let res = self.range.copy_to_host(
                 self.dev[i].0 + from,
                 &mut buf.as_mut_slice()[..to - from],
@@ -1059,6 +1067,15 @@ impl WeightArena {
             return Err(e);
         }
         sync_res?;
+        if let (Some(t), Some(buffers_s)) = (trace, buffers_s) {
+            eprintln!(
+                "weight save to the host of {} MiB ({} MiB page-locked): making host buffers {:.2} s, copying {:.2} s",
+                planned_dtoh_bytes >> 20,
+                locked_bytes >> 20,
+                buffers_s,
+                t.elapsed().as_secs_f64() - buffers_s
+            );
+        }
         for (i, from, len, buf) in pending {
             self.host.prepend_saved_piece(i, from, len, buf);
         }
