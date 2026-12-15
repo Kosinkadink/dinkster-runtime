@@ -1223,25 +1223,41 @@ impl BlockStreamer {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<PackedSlot<Spec>>(n_pp);
 
             let total_res = res_indices.len();
+            let next_res = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|inner| {
-                let producer = inner.spawn(|| {
-                    res_indices.par_iter().for_each(|&idx| {
-                        let Ok((slot_id, mut buf)) = free_rx.lock().unwrap().recv() else {
-                            return;
-                        };
-                        let cap_i = block_caps_bytes[idx];
-                        let item = (|| -> PackedSlot<Spec> {
-                            let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap_i]);
-                            let sp = pack_into_pinned(idx, &mut sw)?;
-                            let ops = sw.take_ops();
-                            let shapes = sw.take_linear_shapes();
-                            let wlen = sw.len();
-                            Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
-                        })();
-                        let _ = ready_tx.send(item);
-                    });
-                    drop(ready_tx);
-                });
+                // One plain thread per staging buffer, not rayon workers: a packer waits for a
+                // free buffer while packing itself runs rayon jobs. A rayon worker waiting on
+                // those jobs steals another block, blocks on the buffer channel with its own
+                // buffer still unsent, and once every buffer is held that way the load hangs.
+                let packers: Vec<_> = (0..n_pp)
+                    .map(|_| {
+                        let ready_tx = ready_tx.clone();
+                        let (free_rx, next_res, res_indices) = (&free_rx, &next_res, &res_indices);
+                        let pack_into_pinned = &pack_into_pinned;
+                        inner.spawn(move || loop {
+                            let n = next_res.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = res_indices.get(n) else {
+                                return;
+                            };
+                            let Ok((slot_id, mut buf)) = free_rx.lock().unwrap().recv() else {
+                                return;
+                            };
+                            let cap_i = block_caps_bytes[idx];
+                            let item = (|| -> PackedSlot<Spec> {
+                                let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap_i]);
+                                let sp = pack_into_pinned(idx, &mut sw)?;
+                                let ops = sw.take_ops();
+                                let shapes = sw.take_linear_shapes();
+                                let wlen = sw.len();
+                                Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
+                            })();
+                            if ready_tx.send(item).is_err() {
+                                return;
+                            }
+                        })
+                    })
+                    .collect();
+                drop(ready_tx);
 
                 let dma_stream = backend.dma_stream();
                 let mut in_flight: std::collections::VecDeque<(usize, PinnedHostBuffer)> =
@@ -1313,11 +1329,13 @@ impl BlockStreamer {
                     }
                 }
                 // Wait for any remaining in-flight DMA copies before dropping staging buffers, and
-                // close `free_tx` so any remaining worker threads unblock immediately on error.
+                // close `free_tx` so any remaining packer threads unblock immediately on error.
                 let sync_res = backend.sync_dma();
                 drop(in_flight);
                 drop(free_tx);
-                let _ = producer.join();
+                for packer in packers {
+                    let _ = packer.join();
+                }
                 if let Some(e) = consumer_err {
                     return Err(e);
                 }
@@ -4681,6 +4699,63 @@ mod tests {
                 .map(|(a, b)| (a.to_f32() - b.to_f32()).abs() / a.to_f32().abs().max(1.0))
                 .fold(0.0f32, f32::max);
             assert!(worst <= 0.02, "layer {i} differs by {worst} in row tiles");
+        }
+    }
+
+    /// A model with many more resident blocks than staging buffers loads to the end when
+    /// packing a block makes copies large enough to run as rayon jobs, and every block reads
+    /// back as packed. A packer that waits for such a copy must not start a second block
+    /// while it holds a staging buffer, or the load stops once every buffer is held that way.
+    #[test]
+    fn many_resident_blocks_packed_with_parallel_copies_load_to_the_end() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        const BLOCKS: usize = 96;
+        const PIECES: usize = 4;
+        const PIECE: usize = 4 << 20;
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<Option<usize>>();
+        // The load runs on its own thread so that one that never returns fails the test
+        // instead of stopping the test run.
+        std::thread::spawn(move || {
+            let be = CudaBackend::new(8 << 30).unwrap();
+            if be.kind() != dinkster_hal::BackendKind::Cuda {
+                let _ = loaded_tx.send(None);
+                return;
+            }
+            let src = block_pattern(0, PIECE + BLOCKS);
+            let caps = vec![PIECES * PIECE + 4096; BLOCKS];
+            let (_, mut s) = BlockStreamer::build_streaming_with_caps(
+                &be,
+                &caps,
+                0,
+                |i, w: &mut SliceBlobWriter<'_>| {
+                    for _ in 0..PIECES {
+                        w.push_aligned(&src[i..i + PIECE]);
+                    }
+                    Ok(())
+                },
+                |i| Ok(((), src[i..i + PIECE].repeat(PIECES))),
+            )
+            .unwrap();
+            let resident = s.num_resident();
+            s.run_all(None, |i, ptr, be| {
+                let mut back = vec![0u8; PIECES * PIECE];
+                unsafe { be.d2h_copy_sync(&mut back, ptr)? };
+                assert!(
+                    back.chunks(PIECE).all(|piece| piece == &src[i..i + PIECE]),
+                    "block {i} read back wrong"
+                );
+                Ok(())
+            })
+            .unwrap();
+            let _ = loaded_tx.send(Some(resident));
+        });
+        match loaded_rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(Some(resident)) => assert_eq!(resident, BLOCKS),
+            Ok(None) => {}
+            Err(e) => panic!("the load did not finish: {e}"),
         }
     }
 
