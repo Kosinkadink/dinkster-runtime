@@ -1110,6 +1110,16 @@ pub unsafe fn dk_ulysses_scatter_heads_to_seq_p2p_bf16(local_attn_bf16: *const c
     (active_kernel_vtable().dk_ulysses_scatter_heads_to_seq_p2p_bf16)(local_attn_bf16, peer_out_bufs_host, dst_b_stride, dst_s_stride, rank, world_size, b_count, s_local, h_local, head_dim, stream)
 }
 
+/// Decodes row `token_ids_dev[t]` of a `[vocab_size, dim]` embedding table of GGUF
+/// `ggml_type` blocks into `out_bf16[t, :]`. Returns `false` when the backend or the type
+/// does not support it.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool {
+    crate::trace::note("dk_llm_embed_gather_gguf_bf16");
+    (active_kernel_vtable().dk_llm_embed_gather_gguf_bf16)(raw_blocks, ggml_type, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_llm_embed_gather_fp8_bf16(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) {

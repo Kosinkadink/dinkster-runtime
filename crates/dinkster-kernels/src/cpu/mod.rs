@@ -12,20 +12,27 @@
 use std::ffi::c_void;
 
 mod attention;
+mod gguf;
 mod llm;
 mod simd;
 
 pub(crate) use attention::*;
+pub(crate) use gguf::*;
 pub(crate) use llm::*;
 
 /// The kernel entries `CPU_KERNEL_VTABLE` implements. Prewarm and workspace entries, which
 /// have nothing to do on a CPU, are not listed.
 pub const IMPLEMENTED: &[&str] = &[
+    "dk_add_inplace_bf16",
     "dk_bf16_gemv_fused",
+    "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
+    "dk_gguf_dequant_tile",
+    "dk_gguf_gemv_fused_bf16",
     "dk_gqa_decode_fallback_bf16",
     "dk_kv_cache_write_prefill_bf16",
     "dk_llm_embed_gather_bf16",
+    "dk_llm_embed_gather_gguf_bf16",
     "dk_llm_sample_token_bf16",
     "dk_qk_rms_rope_decode_bf16",
     "dk_qk_rms_rope_split_half_bf16",
@@ -128,6 +135,53 @@ pub(crate) fn for_each_run(
             body(first, run.min(items - first));
         })
     });
+}
+
+/// `dst[i] = round(dst[i] + src[i])` over `n` elements.
+pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, _stream: *mut c_void) {
+    if n <= 0 {
+        return;
+    }
+    let n = n as usize;
+    let (dst, src) = (Shared(dst as *mut u16), SharedConst(src as *const u16));
+    for_each_run(n, 4096, n, move |first, count| {
+        let (dst, src) = (dst, src);
+        let d = std::slice::from_raw_parts_mut(dst.0.add(first), count);
+        let s = std::slice::from_raw_parts(src.0.add(first), count);
+        for (o, &v) in d.iter_mut().zip(s) {
+            *o = to_bf(bf(*o) + bf(v));
+        }
+    });
+}
+
+/// Copies `cols` elements of each of `b_count * s_count` rows: row `(b, s)` starts
+/// `b * b_stride + s * s_stride` elements into its tensor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_copy_2d_strided_bf16(
+    src_bf16: *const c_void,
+    src_b_stride: i64,
+    src_s_stride: i64,
+    dst_bf16: *mut c_void,
+    dst_b_stride: i64,
+    dst_s_stride: i64,
+    b_count: i32,
+    s_count: i32,
+    cols: i32,
+    _stream: *mut c_void,
+) {
+    if b_count <= 0 || s_count <= 0 || cols <= 0 {
+        return;
+    }
+    let (src, dst) = (src_bf16 as *const u16, dst_bf16 as *mut u16);
+    for b in 0..b_count as isize {
+        for s in 0..s_count as isize {
+            std::ptr::copy(
+                src.offset(b * src_b_stride as isize + s * src_s_stride as isize),
+                dst.offset(b * dst_b_stride as isize + s * dst_s_stride as isize),
+                cols as usize,
+            );
+        }
+    }
 }
 
 /// `out[r, :] = x[r, :] / rms(x[r, :]) * (w (+ 1))`, rounded once.
@@ -278,6 +332,49 @@ mod tests {
             let want = gate[i] / (1.0 + (-gate[i]).exp()) * up[i];
             assert!((bf(out[i]) - want).abs() <= 0.01 * (1.0 + want.abs()), "{i}");
         }
+    }
+
+    /// A strided copy moves each row's columns and leaves the padding between rows alone,
+    /// and an in-place add rounds each sum once.
+    #[test]
+    fn strided_copy_and_in_place_add_touch_only_what_they_name() {
+        let (b, s, cols) = (2usize, 3usize, 4usize);
+        let (src_s, dst_s) = (cols + 2, cols + 1);
+        let src: Vec<u16> = (0..b * s * src_s).map(|i| 100 + i as u16).collect();
+        let mut dst = vec![7u16; b * s * dst_s];
+        unsafe {
+            dk_copy_2d_strided_bf16(
+                src.as_ptr() as *const c_void,
+                (s * src_s) as i64,
+                src_s as i64,
+                dst.as_mut_ptr() as *mut c_void,
+                (s * dst_s) as i64,
+                dst_s as i64,
+                b as i32,
+                s as i32,
+                cols as i32,
+                std::ptr::null_mut(),
+            );
+        }
+        for row in 0..b * s {
+            assert_eq!(dst[row * dst_s..row * dst_s + cols], src[row * src_s..row * src_s + cols]);
+            assert_eq!(dst[row * dst_s + cols], 7);
+        }
+
+        let a = pattern(5000, 91);
+        let c = pattern(5000, 92);
+        let mut sum = as_bf16(&a);
+        let add = as_bf16(&c);
+        let want: Vec<u16> = sum.iter().zip(&add).map(|(&x, &y)| to_bf(bf(x) + bf(y))).collect();
+        unsafe {
+            dk_add_inplace_bf16(
+                sum.as_mut_ptr() as *mut c_void,
+                add.as_ptr() as *const c_void,
+                5000,
+                std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(sum, want);
     }
 
     #[test]

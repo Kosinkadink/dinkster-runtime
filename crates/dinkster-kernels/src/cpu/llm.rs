@@ -6,38 +6,23 @@ use super::simd;
 use super::{bf, for_each_run, gelu_tanh, round_bf, silu, to_bf, Shared, SharedConst};
 use std::ffi::c_void;
 
-/// `out[n] = round(act(x) . weight[n, :] + bias[n])`, or `residual[n]` plus that when
-/// `residual` is given.
+/// The input of a fused one-row product after its activation, as FP32 values that are
+/// exactly representable in BF16, which is how the CUDA kernels hold it.
 ///
-/// `act_mode`: `0` none, `1` SwiGLU over `x[0..2K]`, `2` RMSNorm with `rms_w`, `3` tanh GELU.
-/// The activated vector is rounded to BF16 before the product, as the CUDA kernel stores it.
-/// `out` may be `x` or `residual`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn dk_bf16_gemv_fused(
-    x_bf16: *const c_void,
-    rms_w_bf16: *const c_void,
+/// `act_mode`: `0` none, `1` SwiGLU over `x[0..2k]`, `2` RMSNorm with `rms_w`, `3` tanh GELU.
+pub(crate) unsafe fn fused_activation(
+    x: *const u16,
+    rms_w: *const u16,
     rms_eps: f32,
-    weight_bf16: *const c_void,
-    bias_bf16: *const c_void,
-    residual_bf16: *const c_void,
-    out_bf16: *mut c_void,
-    n: i32,
-    k: i32,
+    k: usize,
     act_mode: i32,
-    _stream: *mut c_void,
-) {
-    if n <= 0 || k <= 0 {
-        return;
-    }
-    let (n, k) = (n as usize, k as usize);
-    let x = x_bf16 as *const u16;
+) -> Vec<f32> {
     let mut act = vec![0f32; k];
     match act_mode {
         2 => {
             let x = std::slice::from_raw_parts(x, k);
             let sum_sq: f32 = x.iter().map(|&v| bf(v) * bf(v)).sum();
             let rstd = 1.0 / (sum_sq / k as f32 + rms_eps).sqrt();
-            let rms_w = rms_w_bf16 as *const u16;
             for (c, (a, &v)) in act.iter_mut().zip(x).enumerate() {
                 let w = if rms_w.is_null() { 1.0 } else { bf(*rms_w.add(c)) };
                 *a = round_bf(round_bf(bf(v) * rstd) * w);
@@ -63,6 +48,52 @@ pub(crate) unsafe fn dk_bf16_gemv_fused(
             }
         }
     }
+    act
+}
+
+/// A fused one-row product's result for one output row: the bias added, then the residual
+/// added to the rounded sum when there is one.
+#[inline(always)]
+pub(crate) unsafe fn fused_epilogue(
+    mut acc: f32,
+    row: usize,
+    bias: *const u16,
+    residual: *const u16,
+) -> u16 {
+    if !bias.is_null() {
+        acc += bf(*bias.add(row));
+    }
+    if !residual.is_null() {
+        acc = bf(*residual.add(row)) + round_bf(acc);
+    }
+    to_bf(acc)
+}
+
+/// `out[n] = round(act(x) . weight[n, :] + bias[n])`, or `residual[n]` plus that when
+/// `residual` is given.
+///
+/// `act_mode`: `0` none, `1` SwiGLU over `x[0..2K]`, `2` RMSNorm with `rms_w`, `3` tanh GELU.
+/// The activated vector is rounded to BF16 before the product, as the CUDA kernel stores it.
+/// `out` may be `x` or `residual`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_bf16_gemv_fused(
+    x_bf16: *const c_void,
+    rms_w_bf16: *const c_void,
+    rms_eps: f32,
+    weight_bf16: *const c_void,
+    bias_bf16: *const c_void,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    n: i32,
+    k: i32,
+    act_mode: i32,
+    _stream: *mut c_void,
+) {
+    if n <= 0 || k <= 0 {
+        return;
+    }
+    let (n, k) = (n as usize, k as usize);
+    let act = fused_activation(x_bf16 as *const u16, rms_w_bf16 as *const u16, rms_eps, k, act_mode);
 
     let dot = simd::dot_bf16_f32();
     let act = &act;
@@ -77,14 +108,8 @@ pub(crate) unsafe fn dk_bf16_gemv_fused(
     for_each_run(n, min_rows, n * k, move |first, count| {
         let (weight, bias, residual, out) = (weight, bias, residual, out);
         for row in first..first + count {
-            let mut acc = dot(weight.0.add(row * k), act.as_ptr(), k);
-            if !bias.0.is_null() {
-                acc += bf(*bias.0.add(row));
-            }
-            if !residual.0.is_null() {
-                acc = bf(*residual.0.add(row)) + round_bf(acc);
-            }
-            *out.0.add(row) = to_bf(acc);
+            let acc = dot(weight.0.add(row * k), act.as_ptr(), k);
+            *out.0.add(row) = fused_epilogue(acc, row, bias.0, residual.0);
         }
     });
 }

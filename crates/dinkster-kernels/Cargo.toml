@@ -18,3 +18,4 @@ gemm.workspace = true
 half.workspace = true
 rayon.workspace = true
 dinkster-hal = { path = "../dinkster-hal", default-features = false }
+dinkster-safetensors = { path = "../dinkster-safetensors" }

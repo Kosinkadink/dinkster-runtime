@@ -190,6 +190,46 @@ fn read_gguf_value_as_string(cur: &mut Cursor<'_>, vtype: u32) -> Result<Option<
     }
 }
 
+/// A decoder language model's tensor name as llama.cpp writes it, in the Hugging Face naming
+/// the engines read (`blk.3.attn_q.weight` -> `model.layers.3.self_attn.q_proj.weight`).
+/// Names outside the table are returned as they are.
+fn remap_llama_cpp_decoder_key(k: String) -> String {
+    const TOP: &[(&str, &str)] = &[
+        ("token_embd.", "model.embed_tokens."),
+        ("output_norm.", "model.norm."),
+        ("output.", "lm_head."),
+    ];
+    // Longer names first: `attn_q` is a prefix of `attn_q_norm`.
+    const BLOCK: &[(&str, &str)] = &[
+        ("attn_q_norm.", "self_attn.q_norm."),
+        ("attn_k_norm.", "self_attn.k_norm."),
+        ("attn_output.", "self_attn.o_proj."),
+        ("attn_norm.", "input_layernorm."),
+        ("attn_q.", "self_attn.q_proj."),
+        ("attn_k.", "self_attn.k_proj."),
+        ("attn_v.", "self_attn.v_proj."),
+        ("ffn_norm.", "post_attention_layernorm."),
+        ("ffn_gate.", "mlp.gate_proj."),
+        ("ffn_down.", "mlp.down_proj."),
+        ("ffn_up.", "mlp.up_proj."),
+    ];
+    for &(src, dst) in TOP {
+        if let Some(rest) = k.strip_prefix(src) {
+            return format!("{dst}{rest}");
+        }
+    }
+    if let Some(rest) = k.strip_prefix("blk.") {
+        if let Some((index, name)) = rest.split_once('.') {
+            for &(src, dst) in BLOCK {
+                if let Some(tail) = name.strip_prefix(src) {
+                    return format!("model.layers.{index}.{dst}{tail}");
+                }
+            }
+        }
+    }
+    k
+}
+
 fn remap_t5_gguf_key(mut k: String) -> String {
     const T5_SD_MAP: &[(&str, &str)] = &[
         ("enc.", "encoder."),
@@ -323,6 +363,11 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         metadata.get("general.architecture").map(String::as_str),
         Some("t5") | Some("t5encoder")
     );
+    // Decoder language models written by llama.cpp. `qwen3` is the one a gate loads.
+    let is_llama_cpp_decoder = matches!(
+        metadata.get("general.architecture").map(String::as_str),
+        Some("qwen3") | Some("qwen2") | Some("llama")
+    );
     let spiece_vocab = if metadata.get("tokenizer.ggml.model").map(String::as_str) == Some("t5") {
         if let (Some(toks), Some(scs)) = (ggml_tokens, ggml_scores) {
             if toks.len() == scs.len() && !toks.is_empty() {
@@ -401,6 +446,8 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         }
         let mapped_name = if is_t5_arch {
             remap_t5_gguf_key(name)
+        } else if is_llama_cpp_decoder {
+            remap_llama_cpp_decoder_key(name)
         } else {
             name
         };
@@ -488,7 +535,10 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-fn dequant_one_block_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
+/// Decodes one block of a quantized `ggml_type` into FP32: `blk` holds the block's bytes and
+/// `out` its elements, both of the sizes `ggml_type_block_info` gives. Other types leave
+/// `out` as it is.
+pub fn dequant_one_block_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
     match ggml_type {
         GGML_TYPE_Q8_0 => {
             let d = f16_le(blk[0], blk[1]);
@@ -769,4 +819,34 @@ pub fn write_gguf_bf16_into(ggml_type: u32, raw: &[u8], numel: usize, dst: &mut 
             }
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every tensor name of a llama.cpp Qwen3 file maps to the name the engines read, and a
+    /// name that is already in that naming is left alone.
+    #[test]
+    fn llama_cpp_decoder_names_map_to_hugging_face_names() {
+        for (src, want) in [
+            ("token_embd.weight", "model.embed_tokens.weight"),
+            ("output_norm.weight", "model.norm.weight"),
+            ("output.weight", "lm_head.weight"),
+            ("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight"),
+            ("blk.27.attn_k.weight", "model.layers.27.self_attn.k_proj.weight"),
+            ("blk.3.attn_v.weight", "model.layers.3.self_attn.v_proj.weight"),
+            ("blk.3.attn_output.weight", "model.layers.3.self_attn.o_proj.weight"),
+            ("blk.3.attn_q_norm.weight", "model.layers.3.self_attn.q_norm.weight"),
+            ("blk.3.attn_k_norm.weight", "model.layers.3.self_attn.k_norm.weight"),
+            ("blk.3.attn_norm.weight", "model.layers.3.input_layernorm.weight"),
+            ("blk.3.ffn_norm.weight", "model.layers.3.post_attention_layernorm.weight"),
+            ("blk.3.ffn_gate.weight", "model.layers.3.mlp.gate_proj.weight"),
+            ("blk.3.ffn_up.weight", "model.layers.3.mlp.up_proj.weight"),
+            ("blk.3.ffn_down.weight", "model.layers.3.mlp.down_proj.weight"),
+            ("model.layers.3.mlp.down_proj.weight", "model.layers.3.mlp.down_proj.weight"),
+        ] {
+            assert_eq!(remap_llama_cpp_decoder_key(src.to_string()), want);
+        }
+    }
 }

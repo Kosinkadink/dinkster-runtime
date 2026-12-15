@@ -3559,13 +3559,27 @@ __global__ void __launch_bounds__(256) gguf_dequant_tile_kernel(
     int blk_bytes,
     OutT* __restrict__ out_tile,
     int64_t start_block,
-    int64_t total_tile_blocks
+    int64_t total_tile_blocks,
+    // With `row_ids`, output row `t` is the matrix row `row_ids[t]` clamped to
+    // `[0, row_limit)` instead of row `t` after `start_block`.
+    const int32_t* __restrict__ row_ids,
+    int blks_per_row,
+    int row_limit
 ) {
     const int64_t warp_idx = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) >> 5;
     if (warp_idx >= total_tile_blocks) return;
     const int lane = threadIdx.x & 31;
 
-    const uint8_t* blk = raw_blocks + (start_block + warp_idx) * blk_bytes;
+    const uint8_t* blk;
+    if (row_ids != nullptr) {
+        const int64_t t = warp_idx / blks_per_row;
+        int32_t row = row_ids[t];
+        if (row < 0) row = 0;
+        if (row >= row_limit) row = row_limit - 1;
+        blk = raw_blocks + (static_cast<int64_t>(row) * blks_per_row + (warp_idx - t * blks_per_row)) * blk_bytes;
+    } else {
+        blk = raw_blocks + (start_block + warp_idx) * blk_bytes;
+    }
     OutT* dst = out_tile + warp_idx * blk_elems;
 
     switch (ggml_type) {
@@ -4140,17 +4154,46 @@ bool dk_gguf_dequant_tile(
     if (dtype_code == 2) {
         gguf_dequant_tile_kernel<__nv_bfloat16><<<grid, 256, 0, cu_s>>>(
             raw_blocks, ggml_type, blk_elems, blk_bytes,
-            reinterpret_cast<__nv_bfloat16*>(out_tile), start_block, total_tile_blocks
+            reinterpret_cast<__nv_bfloat16*>(out_tile), start_block, total_tile_blocks,
+            nullptr, 0, 0
         );
         return true;
     } else if (dtype_code == 1) {
         gguf_dequant_tile_kernel<__half><<<grid, 256, 0, cu_s>>>(
             raw_blocks, ggml_type, blk_elems, blk_bytes,
-            reinterpret_cast<__half*>(out_tile), start_block, total_tile_blocks
+            reinterpret_cast<__half*>(out_tile), start_block, total_tile_blocks,
+            nullptr, 0, 0
         );
         return true;
     }
     return false;
+}
+
+// out_bf16[t, :] = row token_ids_dev[t] of a [vocab_size, dim] table of ggml_type blocks.
+bool dk_llm_embed_gather_gguf_bf16(
+    const uint8_t* raw_blocks,
+    uint32_t ggml_type,
+    const int32_t* token_ids_dev,
+    void* out_bf16,
+    int num_tokens,
+    int vocab_size,
+    int dim,
+    void* stream
+) {
+    int blk_elems = 0, blk_bytes = 0;
+    if (dim <= 0 || vocab_size <= 0 || !gguf_block_info_hd(ggml_type, blk_elems, blk_bytes) || (dim % blk_elems) != 0) {
+        return false;
+    }
+    if (num_tokens <= 0) return true;
+    const int blks_per_row = dim / blk_elems;
+    const int64_t total_blocks = static_cast<int64_t>(num_tokens) * blks_per_row;
+    const unsigned int grid = static_cast<unsigned int>((total_blocks + 7) / 8);
+    gguf_dequant_tile_kernel<__nv_bfloat16><<<grid, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        raw_blocks, ggml_type, blk_elems, blk_bytes,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), 0, total_blocks,
+        token_ids_dev, blks_per_row, vocab_size
+    );
+    return true;
 }
 
 bool dk_gguf_gemv_fused_bf16(

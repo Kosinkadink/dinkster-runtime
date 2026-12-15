@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """FP32 reference for a Qwen3 language model, written out from its architecture in PyTorch.
 
-Reads a `.safetensors` checkpoint, runs the prompt with every weight and activation in FP32
-(FP64 with --f64), and writes what `cpu_backend_gate` compares the runtime against:
+Reads a `.safetensors` checkpoint, or a llama.cpp `.gguf` whose quantized tensors are decoded
+to FP32 by the `gguf` package, runs the prompt with every weight and activation in FP32
+(FP64 with --f64), and writes what the CPU gate compares the runtime against:
 
   <out>.json         prompt ids, greedy continuation, shapes
   <out>.logits.f32   the logits of the token after the prompt, little-endian FP32
@@ -43,6 +44,38 @@ def read_safetensors(path):
                 raise SystemExit(f"{name}: dtype {dtype} is not a plain float checkpoint")
             out[name] = t.reshape(meta["shape"])
         return out
+
+
+GGUF_BLOCK_NAMES = {
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+    "attn_norm": "input_layernorm",
+    "ffn_norm": "post_attention_layernorm",
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+}
+GGUF_TOP_NAMES = {"token_embd": "model.embed_tokens", "output_norm": "model.norm", "output": "lm_head"}
+
+
+def read_gguf(path):
+    import gguf
+
+    out = {}
+    for t in gguf.GGUFReader(path).tensors:
+        parts = t.name.split(".")
+        if parts[0] == "blk":
+            name = f"model.layers.{parts[1]}.{GGUF_BLOCK_NAMES[parts[2]]}.{parts[3]}"
+        else:
+            name = f"{GGUF_TOP_NAMES[parts[0]]}.{parts[1]}"
+        values = gguf.quants.dequantize(t.data, t.tensor_type)
+        shape = [int(d) for d in reversed(t.shape)]
+        out[name] = torch.from_numpy(np.array(values, dtype=np.float32).reshape(shape))
+    return out
 
 
 def rms_norm(x, weight, eps):
@@ -102,7 +135,7 @@ def main():
     ap.add_argument("--rms-norm-eps", type=float, default=1e-6)
     args = ap.parse_args()
 
-    w = read_safetensors(args.ckpt)
+    w = read_gguf(args.ckpt) if args.ckpt.endswith(".gguf") else read_safetensors(args.ckpt)
     prefix = next(
         p
         for p in ("model.", "model.language_model.", "language_model.model.", "")

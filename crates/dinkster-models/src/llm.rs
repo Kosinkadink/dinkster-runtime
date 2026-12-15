@@ -26,6 +26,7 @@ use dinkster_hal::{
 use dinkster_kernels::{
     dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
     dk_kv_cache_write_prefill_bf16, dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16,
+    dk_llm_embed_gather_gguf_bf16,
     dk_llm_sample_token_bf16, dk_mgpu_allreduce_1cta_bf16, dk_mgpu_bcast_sampled_token,
     dk_mgpu_reduce_peers_bf16, dk_mgpu_system_barrier, dk_qk_rms_rope_decode_bf16,
     dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
@@ -144,6 +145,8 @@ struct EmbedTableSpec {
     is_int8: bool,
     is_fp8: bool,
     convrot_group_size: usize,
+    /// The `ggml_type` of a table held as GGUF blocks, which `w_off` then points at.
+    gguf_type: Option<u32>,
     final_norm_off: usize,
 }
 
@@ -157,6 +160,7 @@ impl EmbedTableSpec {
                 is_int8: false,
                 is_fp8: false,
                 convrot_group_size: 0,
+                gguf_type: None,
                 final_norm_off,
             }),
             LinearEncoding::Int8ConvRot {
@@ -172,6 +176,7 @@ impl EmbedTableSpec {
                 is_int8: true,
                 is_fp8: false,
                 convrot_group_size: *group_size,
+                gguf_type: None,
                 final_norm_off,
             }),
             LinearEncoding::Fp8E4M3 {
@@ -186,12 +191,29 @@ impl EmbedTableSpec {
                 is_int8: false,
                 is_fp8: true,
                 convrot_group_size: 0,
+                gguf_type: None,
+                final_norm_off,
+            }),
+            LinearEncoding::Gguf {
+                ggml_type,
+                w_blocks_off,
+                ..
+            } => Ok(Self {
+                w_off: *w_blocks_off,
+                scale_off: None,
+                scale_is_scalar: false,
+                is_int8: false,
+                is_fp8: false,
+                convrot_group_size: 0,
+                gguf_type: Some(*ggml_type),
                 final_norm_off,
             }),
             other => bail!("Unsupported embed_tokens quantization encoding: {other:?}"),
         }
     }
 
+    /// Queues the gather of `num_tokens` rows of the table at `emb_base` into `out_bf16`.
+    /// Returns `false`, having queued nothing, when the backend cannot gather this encoding.
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_gather(
         &self,
@@ -202,7 +224,19 @@ impl EmbedTableSpec {
         vocab_size: usize,
         hidden_size: usize,
         stream: *mut c_void,
-    ) {
+    ) -> bool {
+        if let Some(ggml_type) = self.gguf_type {
+            return dk_llm_embed_gather_gguf_bf16(
+                emb_base.add(self.w_off),
+                ggml_type,
+                token_ids_dev,
+                out_bf16,
+                num_tokens as i32,
+                vocab_size as i32,
+                hidden_size as i32,
+                stream,
+            );
+        }
         let sc_ptr = self
             .scale_off
             .map(|o| emb_base.add(o) as *const f32)
@@ -234,6 +268,7 @@ impl EmbedTableSpec {
                 stream,
             );
         }
+        true
     }
 }
 
@@ -674,6 +709,25 @@ impl Qwen3LlmModel {
             ev_decode_end,
             load_s: 0.0,
         };
+        // Tokens are gathered without a result to check, so a backend that cannot gather this
+        // table's encoding is found out here, on the zeroed current-token slot.
+        let gathers = unsafe {
+            model.embed_spec.launch_gather(
+                model.embed_gpu.as_ptr() as *const u8,
+                model.ws.ptr_offset(model.wsl.off_cur_tok) as *const i32,
+                model.ws.ptr_offset(model.wsl.off_h),
+                1,
+                model.cfg.vocab_size,
+                model.cfg.hidden_size,
+                backend.compute_stream(),
+            )
+        };
+        if !gathers {
+            bail!(
+                "the {} backend cannot gather token embeddings stored as this checkpoint stores them",
+                backend.kind().as_str()
+            );
+        }
         model.prewarm_decode_kernels()?;
         model.backend.sync_all()?;
         model.load_s = t0.elapsed().as_secs_f64();
