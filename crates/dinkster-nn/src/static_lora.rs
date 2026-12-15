@@ -24,7 +24,7 @@ use anyhow::{bail, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::{dk_dequant_convrot_i8_to_bf16, dk_rotate_quant_bf16_to_i8};
 use dinkster_safetensors::{
-    deterministic_layer_seed, release_file_backed_ranges, release_open_file_pages, LoraPair,
+    deterministic_layer_seed, release_open_file_pages, LoraPair,
     QuantSpec, SafetensorsFile,
 };
 use half::{bf16, f16};
@@ -359,12 +359,8 @@ pub(crate) struct MergedHostSource {
 }
 
 impl MergedHostSource {
-    /// `None` when a hook's LoRA cannot be read again (`AdapterHookSpec::can_be_read_again`)
-    /// or one of its files cannot be found, so the merge cannot be made again.
-    pub(crate) fn capture(ckpt: &Path, hooks: &[AdapterHookSpec]) -> Option<Self> {
-        if !hooks.iter().all(AdapterHookSpec::can_be_read_again) {
-            return None;
-        }
+    /// Notes the size and modification time of each LoRA file. Fails when one cannot be found.
+    pub(crate) fn capture(ckpt: &Path, hooks: &[AdapterHookSpec]) -> Result<Self> {
         let lora_files = hooks
             .iter()
             .flat_map(|h| match &h.file_pairs {
@@ -372,9 +368,8 @@ impl MergedHostSource {
                 None => vec![h.path.clone()],
             })
             .map(|path| crate::shared_host::DiskSourceStamp::capture(&path))
-            .collect::<Result<Vec<_>>>()
-            .ok()?;
-        Some(Self {
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
             ckpt: ckpt.to_path_buf(),
             hooks: hooks.to_vec(),
             lora_files,
@@ -502,7 +497,7 @@ impl StaticLoraArenaController {
         if hooks.is_empty() || self.sites.is_empty() {
             return Ok((None, 0));
         }
-        let (sources, in_mem_ranges, opened_files) = open_lora_sources(hooks)?;
+        let (sources, opened_files) = open_lora_sources(hooks)?;
         let align = |v: usize| (v + 255) & !255;
 
         struct RawJob<'a> {
@@ -574,9 +569,6 @@ impl StaticLoraArenaController {
         }
 
         if matched_sites == 0 {
-            if !in_mem_ranges.is_empty() {
-                release_file_backed_ranges(&in_mem_ranges);
-            }
             if opened_files {
                 release_open_file_pages();
             }
@@ -597,9 +589,6 @@ impl StaticLoraArenaController {
 
         drop(jobs);
         drop(sources);
-        if !in_mem_ranges.is_empty() {
-            release_file_backed_ranges(&in_mem_ranges);
-        }
         if opened_files {
             release_open_file_pages();
         }
@@ -807,15 +796,12 @@ impl StaticLoraArenaController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter_hooks::{
-        FileLoraPairEntry, FileLoraPairs, FileTensorSlice, InMemoryLoraArchive,
-    };
+    use crate::adapter_hooks::{FileLoraPairEntry, FileLoraPairs, FileTensorSlice};
 
     /// What a `MergedHost` merge was made from is kept for a LoRA given by path and for one
-    /// given as byte ranges of files, and a change to any of those files is caught. A LoRA
-    /// lent out of the caller's memory leaves nothing to make the merge from again.
+    /// given as byte ranges of files, and a change to any of those files is caught.
     #[test]
-    fn a_merge_can_be_made_again_only_from_loras_that_come_from_files() {
+    fn a_merge_is_made_again_from_the_lora_files_unless_one_changed() {
         let dir = std::env::temp_dir().join(format!("dk_merged_host_source_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -853,13 +839,8 @@ mod tests {
         std::fs::write(&sliced, [0u8; 65]).unwrap();
         assert!(source.verify().is_err(), "the file behind the byte ranges changed");
 
-        let mut with_lent = from_files.to_vec();
-        with_lent.push(AdapterHookSpec::new_in_memory(
-            Arc::new(InMemoryLoraArchive::new(Vec::new(), 1.0)),
-            1.0,
-        ));
-        assert!(!with_lent[2].can_be_read_again());
-        assert!(MergedHostSource::capture(&ckpt, &with_lent).is_none());
+        std::fs::remove_file(&by_path).unwrap();
+        assert!(MergedHostSource::capture(&ckpt, &from_files).is_err(), "a LoRA file is gone");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

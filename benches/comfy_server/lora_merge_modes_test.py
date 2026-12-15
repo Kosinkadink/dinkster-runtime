@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ctypes
 import hashlib
 import json
 import os
@@ -278,27 +277,48 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
     file_pairs_given_back = give_all_host_copies_back()
     file_pairs_again_out = eval_once()
 
-    # Given as pointers into the caller's memory, the LoRA cannot be read again, so no host
-    # copy is merged with it: it is merged as weights arrive on the device, and every host
-    # copy is still given back when asked for.
-    lent_bytes = bytearray(Path(lora_path).read_bytes())
-    lent_base = ctypes.addressof(ctypes.c_char.from_buffer(lent_bytes))
-    lent_pairs = [
-        {
-            **{k: v for k, v in pair.items() if k not in ("file", "a_offset", "b_offset")},
-            "a_ptr": lent_base + pair["a_offset"],
-            "b_ptr": lent_base + pair["b_offset"],
-        }
-        for pair in file_pairs
-    ]
-    matched_lent_pairs = engine.set_static_lora_merge(
-        "merged_host",
-        [{"pairs": lent_pairs, "strength_model": 0.5, "force_bypass": False}],
-        keepalive=[lent_bytes],
+    # A LoRA an application holds in tensors with no file behind them is written to a file
+    # by the wrapper, so it is merged, given back and merged again like any other.
+    import torch
+    from dinkster_runtime.patcher import _build_lora_source
+
+    torch_dtypes = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    lora_bytes = bytearray(Path(lora_path).read_bytes())
+
+    def held_tensor(offset: int, length: int, dtype: str, shape: list[int]):
+        dt = torch_dtypes[dtype]
+        count = length // torch.empty((), dtype=dt).element_size()
+        return torch.frombuffer(lora_bytes, dtype=dt, count=count, offset=offset).reshape(shape).clone()
+
+    held_source = _build_lora_source(
+        "held_in_tensors",
+        [
+            (
+                pair["module"],
+                held_tensor(pair["b_offset"], pair["b_len"], pair["b_dtype"], pair["b_shape"]),
+                held_tensor(pair["a_offset"], pair["a_len"], pair["a_dtype"], pair["a_shape"]),
+                pair.get("alpha"),
+            )
+            for pair in file_pairs
+        ],
     )
-    lent_pairs_out = eval_once()
-    lent_pairs_given_back = give_all_host_copies_back()
-    lent_pairs_again_out = eval_once()
+    held_files = {pair["file"] for pair in held_source.spec["pairs"]}
+    matched_held_pairs = engine.set_static_lora_merge(
+        "merged_host", [{**held_source.spec, "strength_model": 0.5, "force_bypass": False}]
+    )
+    held_pairs_out = eval_once()
+    held_pairs_given_back = give_all_host_copies_back()
+    held_pairs_again_out = eval_once()
+
+    # The runtime takes no LoRA that does not name the file it comes from.
+    pair_without_file = {k: v for k, v in file_pairs[0].items() if k != "file"}
+    pair_without_file_refused = False
+    try:
+        engine.set_static_lora_merge(
+            "merged_host", [{"pairs": [pair_without_file], "strength_model": 0.5, "force_bypass": False}]
+        )
+    except RuntimeError:
+        pair_without_file_refused = True
 
     engine.clear_static_lora_merge()
     mh_cleared_out = eval_once()
@@ -342,14 +362,16 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
                         (file_pairs_again_out - file_pairs_out).abs().max().item()
                     ),
                 },
-                "merged_host_pairs_lent_from_memory": {
-                    "matched_sites": matched_lent_pairs,
-                    "vs_on_arrival_max_abs_diff": float((lent_pairs_out - oa_half_out).abs().max().item()),
-                    "given_back": lent_pairs_given_back,
+                "merged_host_pairs_held_in_tensors": {
+                    "matched_sites": matched_held_pairs,
+                    "written_to_one_file_of_its_own": len(held_files) == 1 and lora_path not in held_files,
+                    "vs_path_max_abs_diff": float((held_pairs_out - mh_half_out).abs().max().item()),
+                    "given_back": held_pairs_given_back,
                     "after_given_back_vs_before_max_abs_diff": float(
-                        (lent_pairs_again_out - lent_pairs_out).abs().max().item()
+                        (held_pairs_again_out - held_pairs_out).abs().max().item()
                     ),
                 },
+                "pair_without_file_refused": pair_without_file_refused,
                 "merged_host_clear_vs_base_max_abs_diff": float((mh_cleared_out - base_out).abs().max().item()),
                 "end_pool": pool,
             },
@@ -637,10 +659,12 @@ def main() -> None:
         )
     if not storage["merged_host_changed_lora_file_refused"]:
         failures.append("merged_host merged a changed LoRA file again into blocks given back")
-    for key, same_as in (
-        ("merged_host_file_pairs", "vs_path_max_abs_diff"),
-        ("merged_host_pairs_lent_from_memory", "vs_on_arrival_max_abs_diff"),
-    ):
+    if not storage["pair_without_file_refused"]:
+        failures.append("a LoRA pair that names no file was accepted")
+    if not storage["merged_host_pairs_held_in_tensors"]["written_to_one_file_of_its_own"]:
+        failures.append("a LoRA held in tensors was not written to a file of its own")
+    same_as = "vs_path_max_abs_diff"
+    for key in ("merged_host_file_pairs", "merged_host_pairs_held_in_tensors"):
         got = storage[key]
         if got["matched_sites"] != storage["matched_sites"]["merged_host_0.5"]:
             failures.append(f"{key} matched {got['matched_sites']} sites")
