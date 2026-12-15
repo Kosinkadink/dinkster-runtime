@@ -1,12 +1,12 @@
 {
  "test": "MiniMax-H3 text encoder and DiT through dinkster-cli serve from a process without torch",
- "date_utc": "2026-12-15T15:25:52Z",
- "command": "benches/minimax_h3_daemon_without_torch.py --cli target/fast/release/dinkster-cli --out benches/results/daemon/minimax_h3_daemon_without_torch.json",
- "dinkster_runtime_commit": "fdcf40df7ac236e0a091d1620aa101c2507daaff",
+ "date_utc": "2026-12-15T17:34:51Z",
+ "command": "benches/minimax_h3_daemon_without_torch.py --cli target/fast/release/dinkster-cli --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/daemon_37f562a.json",
+ "dinkster_runtime_commit": "37f562abb96441dc93fa1e354de5296fcb65b7c9",
  "levels": {
   "whole_card": {
    "budget_gib": 90.0,
-   "encode_s": 2.703507012920454,
+   "encode_s": 2.7725067499559373,
    "after_encode": {
     "budget_bytes": 96636764160,
     "allocated_vmm_bytes": 14635302912,
@@ -19,8 +19,8 @@
      }
     ]
    },
-   "forward_0_s": 3.473902959842235,
-   "forward_1_s": 0.089450275991112,
+   "forward_0_s": 3.3633787911385298,
+   "forward_1_s": 0.08884536009281874,
    "after_forward": {
     "budget_bytes": 96636764160,
     "allocated_vmm_bytes": 34516303872,
@@ -37,7 +37,7 @@
      }
     ]
    },
-   "encode_again_s": 0.07676392700523138,
+   "encode_again_s": 0.07677116594277322,
    "after_encode_again": {
     "budget_bytes": 96636764160,
     "allocated_vmm_bytes": 34516303872,
@@ -70,7 +70,7 @@
   },
   "8_gib": {
    "budget_gib": 8.0,
-   "encode_s": 3.1156134731136262,
+   "encode_s": 3.2590850959531963,
    "after_encode": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8561950720,
@@ -83,8 +83,8 @@
      }
     ]
    },
-   "forward_0_s": 6.85549802496098,
-   "forward_1_s": 0.459216286893934,
+   "forward_0_s": 6.748479655943811,
+   "forward_1_s": 0.4601522379089147,
    "after_forward": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8589213696,
@@ -101,7 +101,7 @@
      }
     ]
    },
-   "encode_again_s": 1.3397090011276305,
+   "encode_again_s": 1.3493884620256722,
    "after_encode_again": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8494841856,

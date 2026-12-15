@@ -1,10 +1,10 @@
 {
  "test": "MiniMax-H3 end-to-end route through dinkster-inference on the device memory system",
- "date_utc": "2026-12-15T15:21:59Z",
- "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/../ramcap_T01a2779a/route/libdinkster_ffi_f033aa7.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/../venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_dinkster_inference_route.json",
- "dinkster_runtime_commit": "f033aa77ed4772475a58f09290e3c3fd32c6271c",
+ "date_utc": "2026-12-15T17:34:23Z",
+ "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/target/fast/release/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/route_37f562a.json",
+ "dinkster_runtime_commit": "37f562abb96441dc93fa1e354de5296fcb65b7c9",
  "dinkster_inference_commit": "c0914e66b24fa06d34cd41aaa5e075de4a6767c5",
- "ffi_lib_sha256": "55f826c345ee2ad5c34cf90f4e84067806e9ff3747d3ec15aa10beb6ef9fb9f2",
+ "ffi_lib_sha256": "d7624ab40f3f230dc5a11c5b70d776a9245d66353e6b51542c80d27589c40e4d",
  "levels": {
   "whole_card": {
    "model_patcher_module": "dinkster_inference.model_patcher",
@@ -15,7 +15,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 50,
-   "sample_s": 3.6095130818430334,
+   "sample_s": 3.548663927009329,
    "output_shapes": {
     "conditioning": [
      1,
@@ -57,36 +57,36 @@
    },
    "non_runtime_loaded_models": [],
    "pool_after_te": {
-    "weights_bytes": 19178455040,
+    "weights_bytes": 13841203200,
     "weight_ring_bytes": 0,
     "workspace_bytes": 73400320,
     "library_bytes": 67108864,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 19318964224,
-    "driver_calls": 1941,
+    "peak_bytes": 13981712384,
+    "driver_calls": 1365,
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 81671487488,
-    "context_allocated_bytes": 19388170240
+    "free_bytes": 87008739328,
+    "context_allocated_bytes": 14050918400
    },
    "pool_after_sample": {
-    "weights_bytes": 38690357248,
+    "weights_bytes": 33353105408,
     "weight_ring_bytes": 0,
     "workspace_bytes": 5809111040,
     "library_bytes": 134217728,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 44633686016,
-    "driver_calls": 4515,
+    "peak_bytes": 39296434176,
+    "driver_calls": 3939,
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 56386125824,
-    "context_allocated_bytes": 44702892032
+    "free_bytes": 61723377664,
+    "context_allocated_bytes": 39365640192
    },
    "pool_end": {
     "weights_bytes": 38690357248,
@@ -114,7 +114,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 0,
-   "sample_s": 6.491986486827955,
+   "sample_s": 7.028366690967232,
    "output_shapes": {
     "conditioning": [
      1,
@@ -156,52 +156,52 @@
    },
    "non_runtime_loaded_models": [],
    "pool_after_te": {
-    "weights_bytes": 7163871232,
-    "weight_ring_bytes": 268435456,
+    "weights_bytes": 7029653504,
+    "weight_ring_bytes": 335544320,
     "workspace_bytes": 73400320,
     "library_bytes": 67108864,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 7642021888,
-    "driver_calls": 6274,
+    "peak_bytes": 7639924736,
+    "driver_calls": 2562,
     "refused": 0,
-    "reclaimed_bytes": 10406068224,
+    "reclaimed_bytes": 102760448,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 55246848,
-    "context_allocated_bytes": 7642021888
+    "free_bytes": 143327232,
+    "context_allocated_bytes": 7574913024
    },
    "pool_after_sample": {
-    "weights_bytes": 6694109184,
+    "weights_bytes": 6727663616,
     "weight_ring_bytes": 402653184,
     "workspace_bytes": 268435456,
     "library_bytes": 134217728,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 7642021888,
-    "driver_calls": 14165,
+    "peak_bytes": 7639924736,
+    "driver_calls": 10394,
     "refused": 0,
-    "reclaimed_bytes": 10716446720,
+    "reclaimed_bytes": 413138944,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 88801280,
-    "context_allocated_bytes": 7568621568
+    "free_bytes": 65732608,
+    "context_allocated_bytes": 7602176000
    },
    "pool_end": {
-    "weights_bytes": 5450498048,
-    "weight_ring_bytes": 780140544,
-    "workspace_bytes": 796917760,
+    "weights_bytes": 6427770880,
+    "weight_ring_bytes": 503316480,
+    "workspace_bytes": 12582912,
     "library_bytes": 134217728,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 7642021888,
-    "driver_calls": 40506,
+    "peak_bytes": 7639924736,
+    "driver_calls": 16661,
     "refused": 0,
-    "reclaimed_bytes": 17192452096,
+    "reclaimed_bytes": 7778336768,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 415956992,
-    "context_allocated_bytes": 7230980096
+    "free_bytes": 510328832,
+    "context_allocated_bytes": 7147094016
    }
   }
  },
