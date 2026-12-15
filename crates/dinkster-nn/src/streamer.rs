@@ -1223,25 +1223,41 @@ impl BlockStreamer {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<PackedSlot<Spec>>(n_pp);
 
             let total_res = res_indices.len();
+            let next_res = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|inner| {
-                let producer = inner.spawn(|| {
-                    res_indices.par_iter().for_each(|&idx| {
-                        let Ok((slot_id, mut buf)) = free_rx.lock().unwrap().recv() else {
-                            return;
-                        };
-                        let cap_i = block_caps_bytes[idx];
-                        let item = (|| -> PackedSlot<Spec> {
-                            let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap_i]);
-                            let sp = pack_into_pinned(idx, &mut sw)?;
-                            let ops = sw.take_ops();
-                            let shapes = sw.take_linear_shapes();
-                            let wlen = sw.len();
-                            Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
-                        })();
-                        let _ = ready_tx.send(item);
-                    });
-                    drop(ready_tx);
-                });
+                // One plain thread per staging buffer, not rayon workers: a packer waits for a
+                // free buffer while packing itself runs rayon jobs. A rayon worker waiting on
+                // those jobs steals another block, blocks on the buffer channel with its own
+                // buffer still unsent, and once every buffer is held that way the load hangs.
+                let packers: Vec<_> = (0..n_pp)
+                    .map(|_| {
+                        let ready_tx = ready_tx.clone();
+                        let (free_rx, next_res, res_indices) = (&free_rx, &next_res, &res_indices);
+                        let pack_into_pinned = &pack_into_pinned;
+                        inner.spawn(move || loop {
+                            let n = next_res.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = res_indices.get(n) else {
+                                return;
+                            };
+                            let Ok((slot_id, mut buf)) = free_rx.lock().unwrap().recv() else {
+                                return;
+                            };
+                            let cap_i = block_caps_bytes[idx];
+                            let item = (|| -> PackedSlot<Spec> {
+                                let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap_i]);
+                                let sp = pack_into_pinned(idx, &mut sw)?;
+                                let ops = sw.take_ops();
+                                let shapes = sw.take_linear_shapes();
+                                let wlen = sw.len();
+                                Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
+                            })();
+                            if ready_tx.send(item).is_err() {
+                                return;
+                            }
+                        })
+                    })
+                    .collect();
+                drop(ready_tx);
 
                 let dma_stream = backend.dma_stream();
                 let mut in_flight: std::collections::VecDeque<(usize, PinnedHostBuffer)> =
@@ -1313,11 +1329,13 @@ impl BlockStreamer {
                     }
                 }
                 // Wait for any remaining in-flight DMA copies before dropping staging buffers, and
-                // close `free_tx` so any remaining worker threads unblock immediately on error.
+                // close `free_tx` so any remaining packer threads unblock immediately on error.
                 let sync_res = backend.sync_dma();
                 drop(in_flight);
                 drop(free_tx);
-                let _ = producer.join();
+                for packer in packers {
+                    let _ = packer.join();
+                }
                 if let Some(e) = consumer_err {
                     return Err(e);
                 }
