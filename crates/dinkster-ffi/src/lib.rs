@@ -4757,6 +4757,14 @@ pub extern "C" fn dk_host_ram_pool_set_headroom_bytes(headroom_bytes: usize) {
         .set_headroom_bytes((headroom_bytes > 0).then_some(headroom_bytes));
 }
 
+/// Says that a model of about `bytes` is about to load, before the application makes room
+/// for it. Weights parked until that load starts are kept on the host only while they fit
+/// beside it. The next load takes the announcement over; `0` withdraws it.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_announce_load_bytes(bytes: usize) {
+    dinkster_hal::HostRamPool::global().announce_load_bytes(bytes);
+}
+
 /// Gives `bytes` of host memory back to the system from weights that are not in use and can
 /// be read from their checkpoint again. Returns the bytes freed.
 #[no_mangle]

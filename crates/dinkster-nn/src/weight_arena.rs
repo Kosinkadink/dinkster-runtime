@@ -985,6 +985,9 @@ impl WeightArena {
         let total_need: usize = unsaved.iter().map(|&(_, from, to)| to - from).sum();
         HostRamPool::global().ensure_host_ram_budget(total_need, self.host.id());
 
+        // A copy that would not fit beside a model that is loading or about to load is not
+        // made: the load would push it out again.
+        let expected_load = HostRamPool::global().expected_load_bytes();
         let mut to_dtoh = Vec::with_capacity(unsaved.len());
         let mut planned_dtoh_bytes = 0usize;
         for (i, from, to) in unsaved {
@@ -1000,9 +1003,11 @@ impl WeightArena {
             if is_parking_all
                 && from == 0
                 && self.host.can_block_evict_directly_on_park(i)
-                && HostRamPool::global()
-                    .compute_tier2_shortfall(planned_dtoh_bytes.saturating_add(need_i))
-                    > 0
+                && HostRamPool::global().compute_tier2_shortfall(
+                    planned_dtoh_bytes
+                        .saturating_add(need_i)
+                        .saturating_add(expected_load),
+                ) > 0
             {
                 // Under host-RAM pressure while parking a disk-backed block, drop straight to
                 // `EvictedToDisk` (`0` host RAM allocated, `0` DtoH PCIe traffic).

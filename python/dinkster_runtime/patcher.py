@@ -127,6 +127,9 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_host_ram_pool_set_headroom_bytes.restype = None
         lib.dk_host_ram_pool_release.argtypes = [ctypes.c_size_t]
         lib.dk_host_ram_pool_release.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_host_ram_pool_announce_load_bytes"):
+        lib.dk_host_ram_pool_announce_load_bytes.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_announce_load_bytes.restype = None
 
     if hasattr(lib, "dk_report_inproc_external_vram_bytes"):
         lib.dk_report_inproc_external_vram_bytes.argtypes = [ctypes.c_int32, ctypes.c_size_t]
@@ -4252,6 +4255,11 @@ def patch_dinkster_model(
         # when memory is short they are unloaded as before.
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
         engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
+        # An engine that has not loaded yet reads its checkpoint after the models unloaded here
+        # have gone to the host. Told of it now, the runtime keeps host copies of those models
+        # only while they fit beside the checkpoint.
+        if getattr(engine, "_handle", True) is None and hasattr(_get_ffi(), "dk_host_ram_pool_announce_load_bytes"):
+            _get_ffi().dk_host_ram_pool_announce_load_bytes(os.path.getsize(checkpoint_path))
         mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
         # Memory torch cached for the previous node or prompt's decode is of no use while the
         # engine runs, and keeping it cached under WDDM steals physical device memory from the

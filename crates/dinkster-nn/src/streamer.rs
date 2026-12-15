@@ -1065,6 +1065,10 @@ impl BlockStreamer {
         let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
             .context("reserving the weight arena's address range")?;
         let num_blocks = block_caps_bytes.len();
+        // Idle models that give up device memory for this one keep host copies only while
+        // those fit beside it.
+        let _load = dinkster_hal::HostRamPool::global()
+            .begin_load(block_caps_bytes.iter().sum::<usize>());
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;

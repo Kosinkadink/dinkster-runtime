@@ -1123,6 +1123,7 @@ mod tests {
 
     #[test]
     fn shared_checkpoint_uses_1x_host_ram_and_tier1_tier2_eviction_roundtrip() {
+        let _device = dinkster_hal::device_test_guard();
         HostRamPool::global().set_explicit_cap_bytes(None);
         HostRamPool::global().reset_stats();
 
@@ -1130,13 +1131,22 @@ mod tests {
         let block_bytes = 8 << 20; // 8 MiB per block = 48 MiB total
         let caps = vec![block_bytes + 4096; num_blocks];
 
-        // Tight 96 MiB GPU budget forces streaming when `DK_ARENA_PAGE_MIB` / ring is active, or
-        // park-then-resume exercises host backing regardless of initial fit.
-        let Ok(be0) = CudaBackend::new_on_device(0, 256 << 20) else {
+        // 256 MiB of device memory beside what the backend itself holds: the models fit, and
+        // park-then-resume exercises their host backing.
+        if CudaBackend::device_count() == 0 {
             return;
+        }
+        let small_backend = |device: usize| {
+            let be = CudaBackend::new_on_device(device, 8 << 30).unwrap();
+            be.set_budget_bytes(be.allocated_vram_bytes() + (256 << 20));
+            be
         };
+        let be0 = small_backend(0);
+        if be0.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
         let be1 = if CudaBackend::device_count() >= 2 {
-            CudaBackend::new_on_device(1, 256 << 20).unwrap_or_else(|_| Arc::clone(&be0))
+            small_backend(1)
         } else {
             Arc::clone(&be0)
         };
@@ -1207,6 +1217,42 @@ mod tests {
         let after_tier1 = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
         assert_eq!(ref_blocks, after_tier1);
         s_a0.park_to_pinned_host().unwrap();
+
+        // Announced load check: with host memory for all of `ckpt_c` but not for it beside a
+        // load announced before the park, the park keeps only the blocks that fit beside
+        // that load, and the rest read back from the checkpoint.
+        let ckpt_c = make_temp_ckpt("c", num_blocks, block_bytes, 0x3C);
+        let (_, mut s_c) = BlockStreamer::build_streaming_from_checkpoint(
+            &be0,
+            &ckpt_c,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        let ref_c = read_back_all_blocks(&be0, &mut s_c, block_bytes).unwrap();
+        let sh_c = s_c.shared_host_weights().unwrap();
+        let held_before_park = HostRamPool::global().stats().held_host_bytes;
+        let all_of_c = num_blocks * (block_bytes + 4096);
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before_park + all_of_c));
+        HostRamPool::global().announce_load_bytes(4 * block_bytes);
+        s_c.park_to_pinned_host().unwrap();
+        HostRamPool::global().announce_load_bytes(0);
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let kept = sh_c.held_host_bytes();
+        assert!(
+            kept >= block_bytes && kept <= 3 * block_bytes,
+            "expected 1 to 3 of {num_blocks} blocks kept beside the announced load, kept {kept} bytes"
+        );
+        s_c.resume_from_pinned_host(0).unwrap();
+        assert_eq!(ref_c, read_back_all_blocks(&be0, &mut s_c, block_bytes).unwrap());
+        drop(s_c);
+        let _ = std::fs::remove_dir_all(ckpt_c.parent().unwrap());
 
         // Tier 2 check: enforce a 32 MiB host-RAM cap and load + park `ckpt_b` (48 MiB) so idle
         // `ckpt_a` blocks are evicted to `EvictedToDisk`, then resume `s_a0` and verify reload.

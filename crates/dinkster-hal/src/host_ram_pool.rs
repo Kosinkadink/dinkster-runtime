@@ -75,6 +75,8 @@ pub struct HostRamPool {
     peak_held_bytes: AtomicUsize,
     explicit_cap_bytes: AtomicUsize,
     headroom_bytes: AtomicUsize,
+    announced_load_bytes: AtomicUsize,
+    loading_bytes: AtomicUsize,
     high_ram: AtomicBool,
     clock: AtomicU64,
     baseline_swap_bp: AtomicUsize,
@@ -84,6 +86,19 @@ pub struct HostRamPool {
     tier2_eviction_events: AtomicUsize,
     tier2_reload_events: AtomicUsize,
     holders: Mutex<Vec<Weak<dyn HostRamReclaimer>>>,
+}
+
+/// A model load in progress, counted in `HostRamPool::expected_load_bytes` until dropped.
+pub struct LoadInProgress {
+    bytes: usize,
+}
+
+impl Drop for LoadInProgress {
+    fn drop(&mut self) {
+        HostRamPool::global()
+            .loading_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 impl HostRamPool {
@@ -106,6 +121,8 @@ impl HostRamPool {
                 peak_held_bytes: AtomicUsize::new(0),
                 explicit_cap_bytes: AtomicUsize::new(cap_from_env),
                 headroom_bytes: AtomicUsize::new(headroom_from_env),
+                announced_load_bytes: AtomicUsize::new(0),
+                loading_bytes: AtomicUsize::new(0),
                 high_ram: AtomicBool::new(high_ram),
                 clock: AtomicU64::new(1),
                 baseline_swap_bp: AtomicUsize::new(snap.swap_used_bp),
@@ -160,6 +177,32 @@ impl HostRamPool {
         self.headroom_bytes
             .load(Ordering::Acquire)
             .max(platform_floor)
+    }
+
+    /// Says that a model of about `bytes` is about to load, for a host application that makes
+    /// room for a model before the model's load starts. Weights parked until that load starts
+    /// are kept on the host only while they fit beside it. The next load takes the
+    /// announcement over; `0` withdraws it.
+    pub fn announce_load_bytes(&self, bytes: usize) {
+        self.announced_load_bytes.store(bytes, Ordering::Release);
+    }
+
+    /// Counts a load of `bytes` as expected until the returned value is dropped, in place of
+    /// what the host application announced.
+    pub fn begin_load(&self, bytes: usize) -> LoadInProgress {
+        self.announced_load_bytes.store(0, Ordering::Release);
+        self.loading_bytes.fetch_add(bytes, Ordering::AcqRel);
+        LoadInProgress { bytes }
+    }
+
+    /// Bytes of the models that are loading or announced. A load reads its checkpoint
+    /// through the file cache and keeps on the host what the device does not hold, so
+    /// memory given to another model's idle copy in the meantime is taken back during the
+    /// load, after the time spent copying it.
+    pub fn expected_load_bytes(&self) -> usize {
+        self.announced_load_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.loading_bytes.load(Ordering::Acquire))
     }
 
     /// How many bytes of file cache the system can take on before available memory falls
