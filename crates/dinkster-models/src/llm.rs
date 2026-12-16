@@ -1961,6 +1961,32 @@ impl Qwen3LlmModel {
         Ok(())
     }
 
+    /// Checks that a call that prefills `rows` tokens behind `prefix_len` cached ones and
+    /// generates `max_new` fits the lengths the shard was loaded for.
+    fn check_call_lengths(&self, prefix_len: usize, rows: usize, max_new: usize) -> Result<()> {
+        let wsl = &self.core.wsl;
+        if rows == 0 {
+            bail!("prompt_ids must contain at least 1 token");
+        }
+        if max_new == 0 {
+            bail!("max_new_tokens must be >= 1");
+        }
+        if rows > wsl.max_prefill {
+            bail!(
+                "prompt length {rows} exceeds max_prefill_len {}",
+                wsl.max_prefill
+            );
+        }
+        if prefix_len + rows + max_new > wsl.max_seq_len {
+            bail!(
+                "prompt ({}) + max_new_tokens ({max_new}) exceeds max_seq_len ({})",
+                prefix_len + rows,
+                wsl.max_seq_len
+            );
+        }
+        Ok(())
+    }
+
     /// Checks that `stages` are the stages of one pipeline over the whole model, in order.
     fn check_pipeline(stages: &[Qwen3LlmModel]) -> Result<()> {
         let mut next_layer = 0usize;
@@ -2024,6 +2050,9 @@ impl Qwen3LlmModel {
             Some(None) => return Self::run_stages(ranks, None, prompt_ids, None, sampling, None),
             Some(Some(clique)) => clique,
         };
+        // A call the ranks would all refuse is refused here: past this point every rank
+        // that runs reaches the first meeting.
+        ranks[0].check_call_lengths(0, prompt_ids.len(), sampling.max_new_tokens)?;
         let barrier = std::sync::Barrier::new(n);
         let results: Vec<Result<LlmGenerateResult>> = std::thread::scope(|s| {
             let (barrier, clique) = (&barrier, &*clique);
@@ -2329,28 +2358,7 @@ impl Qwen3LlmModel {
         let rows = prompt_ids.len();
         let prefix_len = prefix.map_or(0, |snap| snap.prefix_ids.len());
         let max_new = sampling.max_new_tokens;
-        if rows == 0 {
-            bail!("prompt_ids must contain at least 1 token");
-        }
-        if max_new == 0 {
-            bail!("max_new_tokens must be >= 1");
-        }
-        {
-            let wsl = &stages[0].core.wsl;
-            if rows > wsl.max_prefill {
-                bail!(
-                    "prompt length {rows} exceeds max_prefill_len {}",
-                    wsl.max_prefill
-                );
-            }
-            if prefix_len + rows + max_new > wsl.max_seq_len {
-                bail!(
-                    "prompt ({}) + max_new_tokens ({max_new}) exceeds max_seq_len ({})",
-                    prefix_len + rows,
-                    wsl.max_seq_len
-                );
-            }
-        }
+        stages[0].check_call_lengths(prefix_len, rows, max_new)?;
 
         // Everything a call sets up before it is timed: scratch, head, decode graphs, and
         // the KV cache of a prefix.
