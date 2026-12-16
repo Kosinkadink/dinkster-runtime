@@ -1,12 +1,12 @@
 {
- "test": "MiniMax-H3 text encoder and DiT through dinkster-cli serve from a process without torch",
- "date_utc": "2026-12-15T17:34:51Z",
- "command": "benches/minimax_h3_daemon_without_torch.py --cli target/fast/release/dinkster-cli --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/daemon_37f562a.json",
- "dinkster_runtime_commit": "37f562abb96441dc93fa1e354de5296fcb65b7c9",
+ "test": "MiniMax-H3 text encoder, DiT and VAE decoders through dinkster-cli serve from a process without torch",
+ "date_utc": "2026-12-16T00:22:10Z",
+ "command": "benches/minimax_h3_daemon_without_torch.py --cli /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/dinkster-cli --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/daemon.json",
+ "dinkster_runtime_commit": "337be5a255b8772a6056fae156e67e7300702181",
  "levels": {
   "whole_card": {
    "budget_gib": 90.0,
-   "encode_s": 2.7725067499559373,
+   "encode_s": 2.93045158800669,
    "after_encode": {
     "budget_bytes": 96636764160,
     "allocated_vmm_bytes": 14635302912,
@@ -19,8 +19,8 @@
      }
     ]
    },
-   "forward_0_s": 3.3633787911385298,
-   "forward_1_s": 0.08884536009281874,
+   "forward_0_s": 3.143794042058289,
+   "forward_1_s": 0.08995810197666287,
    "after_forward": {
     "budget_bytes": 96636764160,
     "allocated_vmm_bytes": 34516303872,
@@ -37,11 +37,45 @@
      }
     ]
    },
-   "encode_again_s": 0.07677116594277322,
+   "decode_video_0_s": 1.3812084249220788,
+   "decode_audio_0_s": 0.2347118710167706,
+   "decode_video_1_s": 1.1118701749946922,
+   "decode_audio_1_s": 0.2512253448367119,
+   "decoded_shapes": {
+    "frames": [
+     1,
+     18,
+     320,
+     512,
+     3
+    ],
+    "waveform": [
+     1,
+     24000,
+     2
+    ]
+   },
+   "after_decode": {
+    "budget_bytes": 96636764160,
+    "allocated_vmm_bytes": 787808256,
+    "model_allocated_vmm_bytes": 67108864,
+    "peak_vmm_bytes": 35806052352,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": true
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": true
+     }
+    ]
+   },
+   "encode_again_s": 0.5735117339063436,
    "after_encode_again": {
     "budget_bytes": 96636764160,
-    "allocated_vmm_bytes": 34516303872,
-    "model_allocated_vmm_bytes": 33795604480,
+    "allocated_vmm_bytes": 14702411776,
+    "model_allocated_vmm_bytes": 13981712384,
     "peak_vmm_bytes": 35806052352,
     "stages": [
      {
@@ -50,7 +84,7 @@
      },
      {
       "kind": "minimax_h3",
-      "is_parked": false
+      "is_parked": true
      }
     ]
    },
@@ -60,17 +94,23 @@
     "audio_0": true,
     "video_1": true,
     "audio_1": true,
+    "frames_0": true,
+    "waveform_0": true,
+    "frames_1": true,
+    "waveform_1": true,
     "hidden_again": true
    },
    "repeated_call_max_abs_difference": {
     "video": 0.0,
     "audio": 0.0,
+    "frames": 0.0,
+    "waveform": 0.0,
     "hidden": 0.0
    }
   },
   "8_gib": {
    "budget_gib": 8.0,
-   "encode_s": 3.2590850959531963,
+   "encode_s": 2.972215062007308,
    "after_encode": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8561950720,
@@ -83,8 +123,8 @@
      }
     ]
    },
-   "forward_0_s": 6.748479655943811,
-   "forward_1_s": 0.4601522379089147,
+   "forward_0_s": 3.902202564990148,
+   "forward_1_s": 0.4593018868472427,
    "after_forward": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8589213696,
@@ -101,7 +141,41 @@
      }
     ]
    },
-   "encode_again_s": 1.3493884620256722,
+   "decode_video_0_s": 1.3061004260089248,
+   "decode_audio_0_s": 0.239062936976552,
+   "decode_video_1_s": 1.1778725069016218,
+   "decode_audio_1_s": 0.23398080607876182,
+   "decoded_shapes": {
+    "frames": [
+     1,
+     18,
+     320,
+     512,
+     3
+    ],
+    "waveform": [
+     1,
+     24000,
+     2
+    ]
+   },
+   "after_decode": {
+    "budget_bytes": 8589934592,
+    "allocated_vmm_bytes": 955580416,
+    "model_allocated_vmm_bytes": 67108864,
+    "peak_vmm_bytes": 8589213696,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": true
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": true
+     }
+    ]
+   },
+   "encode_again_s": 0.5428300651255995,
    "after_encode_again": {
     "budget_bytes": 8589934592,
     "allocated_vmm_bytes": 8494841856,
@@ -124,11 +198,17 @@
     "audio_0": true,
     "video_1": true,
     "audio_1": true,
+    "frames_0": true,
+    "waveform_0": true,
+    "frames_1": true,
+    "waveform_1": true,
     "hidden_again": true
    },
    "repeated_call_max_abs_difference": {
     "video": 0.0,
     "audio": 0.0,
+    "frames": 0.0,
+    "waveform": 0.0,
     "hidden": 0.0
    }
   }
@@ -139,6 +219,10 @@
   "audio_0": 0.0,
   "video_1": 0.0,
   "audio_1": 0.0,
+  "frames_0": 0.0,
+  "waveform_0": 0.0,
+  "frames_1": 0.0,
+  "waveform_1": 0.0,
   "hidden_again": 0.0
  },
  "failures": [],

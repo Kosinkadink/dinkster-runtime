@@ -9,24 +9,29 @@ stock, runtime; each cell is the lowest and highest of the three.
 
 | Host memory | Side | First prompt | Second prompt | Steady step | Peak host memory not a mapped file |
 | --- | --- | --- | --- | --- | --- |
-| 30 GiB limit | stock ComfyUI | 32.8 - 33.8 s | 20.9 - 21.3 s | 2325 - 2411 ms | 13.0 GiB |
-| 30 GiB limit | runtime `37f562a` | 32.6 - 32.9 s | 18.7 - 19.0 s | 2269 - 2305 ms | 26.5 GiB |
-| no limit | stock ComfyUI | 33.3 - 34.5 s | 20.5 - 20.6 s | 2414 - 2417 ms | 13.7 GiB |
-| no limit | runtime `37f562a` | 33.7 - 34.0 s | 18.9 - 19.0 s | 2301 - 2303 ms | 36.7 GiB |
+| 30 GiB limit | stock ComfyUI | 33.3 - 33.6 s | 20.7 - 21.2 s | 2364 - 2414 ms | 13.0 GiB |
+| 30 GiB limit | runtime `337be5a` | 31.9 - 32.0 s | 18.3 - 18.8 s | 2288 - 2311 ms | 26.7 GiB |
+| no limit | stock ComfyUI | 33.2 - 33.5 s | 20.5 s | 2406 - 2419 ms | 13.7 GiB |
+| no limit | runtime `337be5a` | 29.0 - 29.1 s | 18.3 - 18.4 s | 2311 - 2314 ms | 44.0 GiB |
 
 Receipts: `host_ram_limit_30gib.json`, `host_ram_no_limit.json`. No allocation was refused
 in any runtime run.
 
-Under the limit the runtime's first prompt is within the range of stock ComfyUI's and its
-second prompt and step are faster. Between the sampler's start and the end of the first step
-the runtime takes 9.1 s against 7.8 s: stock ComfyUI reads the diffusion model while the
-first step runs, and the runtime reads it whole first. The runtime makes that up before the
-sampler starts and after it ends.
+The runtime's first prompt, second prompt and step are each faster than stock ComfyUI's with
+and without the limit. Without a limit the runtime holds 44 GiB of host memory at its peak
+against stock ComfyUI's 13.7 GiB: it keeps a page-locked host copy of every weight the device
+holds, made while the load reads the disk, so a model leaves the device without a copy.
+`HostRamPool` gives those copies back first when host memory is asked for, and a load keeps
+none when they would not fit beside every model that is loading.
 
-Without a limit the runtime's first prompt is 0.4 s behind stock ComfyUI's lowest and inside
-its range. With `DK_LOAD_TRACE=1` a 2-step run shows the text encoder taking 2.3 s to leave
-the device the first time: 1.8 s to make 13 GiB of page-locked host buffers and 0.5 s to copy
-into them. Its later returns to the device come from those buffers.
+## Before a load kept host copies of what the device holds
+
+`37f562a_host_ram_limit_30gib.json` and `37f562a_host_ram_no_limit.json` are the same three
+runs a side with the library built from `37f562a`. Under the limit the runtime's first prompt
+took 32.6 to 32.9 s against 32.8 to 33.8 s for stock ComfyUI; without a limit 33.7 to 34.0 s
+against 33.3 to 34.5 s. The text encoder took 2.3 s to leave the device the first time, 1.8 s
+of it making 13 GiB of page-locked host buffers. From `186279e` a load makes those buffers on
+four threads while the disk is read, and the text encoder leaves the device in 0.06 s.
 
 ## Before weights were read past the file cache
 
