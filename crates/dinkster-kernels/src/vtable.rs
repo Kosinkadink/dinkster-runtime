@@ -4606,6 +4606,22 @@ pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_gguf_dequant_tile: crate::cpu::dk_gguf_dequant_tile,
     dk_gguf_gemv_fused_bf16: crate::cpu::dk_gguf_gemv_fused_bf16,
     dk_llm_embed_gather_gguf_bf16: crate::cpu::dk_llm_embed_gather_gguf_bf16,
+    dk_add_emb_nhwc_bf16: crate::cpu::dk_add_emb_nhwc_bf16,
+    dk_bias_add_residual_bf16: crate::cpu::dk_bias_add_residual_bf16,
+    dk_cast_bf16_to_f32: crate::cpu::dk_cast_bf16_to_f32,
+    dk_concat_last_dim_bf16: crate::cpu::dk_concat_last_dim_bf16,
+    dk_geglu_bf16: crate::cpu::dk_geglu_bf16,
+    dk_groupnorm_silu_nhwc_bf16: crate::cpu::dk_groupnorm_silu_nhwc_bf16,
+    dk_im2col_2d_slice_nhwc_bf16: crate::cpu::dk_im2col_2d_slice_nhwc_bf16,
+    dk_layernorm_adaln_bf16: crate::cpu::dk_layernorm_adaln_bf16,
+    dk_masked_biased_sdpa_bf16: crate::cpu::dk_masked_biased_sdpa_bf16,
+    dk_nchw_to_nhwc_bf16: crate::cpu::dk_nchw_to_nhwc_bf16,
+    dk_nhwc_bf16_to_nchw: crate::cpu::dk_nhwc_bf16_to_nchw,
+    dk_quick_gelu_bf16: crate::cpu::dk_quick_gelu_bf16,
+    dk_silu_bf16: crate::cpu::dk_silu_bf16,
+    dk_softmax_rows_bf16: crate::cpu::dk_softmax_rows_bf16,
+    dk_transpose_to_bf16: crate::cpu::dk_transpose_to_bf16,
+    dk_upsample2x_nearest_nhwc_bf16: crate::cpu::dk_upsample2x_nearest_nhwc_bf16,
     ..CPU_STUB_KERNEL_VTABLE
 };
 
