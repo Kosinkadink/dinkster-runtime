@@ -9,7 +9,9 @@
 //! With `DK_KERNEL_TIMES=<path>` set, the file at `<path>` holds a line for each entry name:
 //! its calls, and the nanoseconds from each of them to the next entry called on the same
 //! thread. That is where a model's time goes on a backend whose entries return when their
-//! work is done, which is the CPU backend.
+//! work is done, which is the CPU backend. A process that holds two copies of this crate, a
+//! program and a library it loads, has two recordings; the file keeps the one with more
+//! entry names.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -64,7 +66,10 @@ fn time_slow(name: &'static str) {
         TIMES.store(OFF, Ordering::Relaxed);
         return;
     };
-    TIMES.store(ON, Ordering::Relaxed);
+    if TIMES.swap(ON, Ordering::Relaxed) != ON {
+        // A recording starts from an empty file, not from what an earlier run left there.
+        let _ = std::fs::write(&path, "");
+    }
     let now = std::time::Instant::now();
     if let Some((prev, t0)) = LAST.with(|l| l.replace(Some((name, now)))) {
         let mut totals = TOTALS.lock().unwrap();
@@ -72,13 +77,16 @@ fn time_slow(name: &'static str) {
         e.0 += 1;
         e.1 += (now - t0).as_nanos() as u64;
         let due = DUMPED.with(|d| match d.get() {
-            Some(t) if (now - t).as_millis() < 500 => false,
+            Some(t) if (now - t).as_millis() < 50 => false,
             _ => {
                 d.set(Some(now));
                 true
             }
         });
-        if due {
+        // Another copy of this crate in the process may be recording to the same file.
+        let fewer_than_the_file =
+            || std::fs::read_to_string(&path).is_ok_and(|held| held.lines().count() > totals.len());
+        if due && !fewer_than_the_file() {
             let mut text = String::new();
             for (n, (calls, ns)) in totals.iter() {
                 text.push_str(&format!("{n} {calls} {ns}\n"));
