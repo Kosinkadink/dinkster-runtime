@@ -1347,6 +1347,7 @@ unsafe fn gemm_f32_input(
     k: usize,
     beta: f32,
 ) -> Result<()> {
+    dinkster_kernels::trace::mark("gemm_f32_input");
     match x {
         F32Input::Whole(x) => backend.gemm_f32_bf16w_raw(x, w_bf16, bias_f32, c, m, n, k, 1.0, beta),
         F32Input::Halves(hi, lo) => {
@@ -1519,6 +1520,25 @@ unsafe fn f32_product_into_columns(
             if at_once.is_some() { " in row tiles" } else { "" }
         ),
     };
+    // Where the backend multiplies weights it decodes on the thread that uses them, the
+    // decoded rows are neither rounded to BF16 nor written to a tile first.
+    if let (Rows::Gguf(w, ggml_type), F32Input::Whole(x)) = (&rows, x) {
+        if dinkster_kernels::dk_gguf_gemm_f32(
+            x,
+            *w,
+            *ggml_type,
+            bias,
+            whole.add(c0),
+            n_whole as i64,
+            m as i64,
+            n as i64,
+            k as i64,
+            beta,
+            stream,
+        ) {
+            return Ok(());
+        }
+    }
     if rows_at_once == 0 {
         bail!(
             "16 rows of a {n} x {k} weight matrix do not fit the {} MiB of device memory left for streaming weights",

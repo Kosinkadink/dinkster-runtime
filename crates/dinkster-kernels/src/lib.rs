@@ -1528,6 +1528,18 @@ pub unsafe fn dk_gguf_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16
     (active_kernel_vtable().dk_gguf_gemv_fused_f32)(x, x_is_f16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream)
 }
 
+/// `out[m, n] = x[m, k] @ W[n, k]^T + beta * out (+ bias_f32[n])` over FP32 `x` and `out` with
+/// `W` in `ggml_type` blocks, where the backend multiplies weights it decodes on the thread
+/// that uses them. The rows of `out` are `out_stride` elements apart. Returns `false`, having
+/// written nothing, where the backend has no such product (every GPU), for a type or shape it
+/// does not take, and when `out` overlaps `x`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_gguf_gemm_f32(x: *const f32, raw_blocks: *const u8, ggml_type: u32, bias_f32: *const f32, out_f32: *mut f32, out_stride: i64, m: i64, n: i64, k: i64, beta: f32, stream: *mut c_void) -> bool {
+    crate::trace::note("dk_gguf_gemm_f32");
+    (active_kernel_vtable().dk_gguf_gemm_f32)(x, raw_blocks, ggml_type, bias_f32, out_f32, out_stride, m, n, k, beta, stream)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_relu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void) {

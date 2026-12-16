@@ -5,6 +5,11 @@
 //! `record()` turns the same recording on from code, without a file.
 //! A backend that implements part of `KernelVtable` is written against this list: the
 //! entries a model reaches on a backend that has them all.
+//!
+//! With `DK_KERNEL_TIMES=<path>` set, the file at `<path>` holds a line for each entry name:
+//! its calls, and the nanoseconds from each of them to the next entry called on the same
+//! thread. That is where a model's time goes on a backend whose entries return when their
+//! work is done, which is the CPU backend.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -29,6 +34,57 @@ pub fn record() {
 pub(crate) fn note(name: &'static str) {
     if STATE.load(Ordering::Relaxed) != OFF {
         note_slow(name);
+    }
+    if TIMES.load(Ordering::Relaxed) != OFF {
+        time_slow(name);
+    }
+}
+
+static TIMES: AtomicU8 = AtomicU8::new(UNKNOWN);
+static TOTALS: Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+thread_local! {
+    static LAST: std::cell::Cell<Option<(&'static str, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static DUMPED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Starts the time of `name` on this thread, as a kernel entry's call does: with
+/// `DK_KERNEL_TIMES=<path>` the file holds, for each name, its calls and the nanoseconds from
+/// each call to the next one on the same thread. Meaningful where entries run to completion,
+/// which is the CPU backend.
+pub fn mark(name: &'static str) {
+    if TIMES.load(Ordering::Relaxed) != OFF {
+        time_slow(name);
+    }
+}
+
+#[cold]
+fn time_slow(name: &'static str) {
+    let Some(path) = std::env::var_os("DK_KERNEL_TIMES").filter(|p| !p.is_empty()) else {
+        TIMES.store(OFF, Ordering::Relaxed);
+        return;
+    };
+    TIMES.store(ON, Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    if let Some((prev, t0)) = LAST.with(|l| l.replace(Some((name, now)))) {
+        let mut totals = TOTALS.lock().unwrap();
+        let e = totals.entry(prev).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += (now - t0).as_nanos() as u64;
+        let due = DUMPED.with(|d| match d.get() {
+            Some(t) if (now - t).as_millis() < 500 => false,
+            _ => {
+                d.set(Some(now));
+                true
+            }
+        });
+        if due {
+            let mut text = String::new();
+            for (n, (calls, ns)) in totals.iter() {
+                text.push_str(&format!("{n} {calls} {ns}\n"));
+            }
+            let _ = std::fs::write(path, text);
+        }
     }
 }
 

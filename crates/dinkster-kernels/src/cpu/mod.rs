@@ -2,8 +2,8 @@
 //!
 //! Each entry does the arithmetic its CUDA counterpart does, with the same points at which a
 //! value is rounded to its storage type, and runs to completion before it returns: the
-//! `stream` argument is ignored. Rows of a matrix are shared out over
-//! `dinkster_hal::cpu::thread_pool()` once the work is large enough to pay for it.
+//! `stream` argument is ignored. Rows of a matrix are shared out over the CPU backend's
+//! threads (`dinkster_hal::cpu::parallel_for`) once the work is large enough to pay for it.
 //!
 //! `IMPLEMENTED` lists the entries the CPU table fills. Every other entry of
 //! `CPU_KERNEL_VTABLE` is the stub, so a model that calls one outside this list is not
@@ -44,6 +44,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_geglu_bf16",
     "dk_gemv_fused_f32",
     "dk_gguf_dequant_tile",
+    "dk_gguf_gemm_f32",
     "dk_gguf_gemv_fused_bf16",
     "dk_gguf_gemv_fused_f32",
     "dk_gqa_decode_fallback_bf16",
@@ -142,12 +143,18 @@ pub(crate) struct SharedConst<T>(pub *const T);
 unsafe impl<T> Send for SharedConst<T> {}
 unsafe impl<T> Sync for SharedConst<T> {}
 
-/// Multiply-adds below which an entry stays on the calling thread: handing rows to the pool
-/// costs more than this much arithmetic.
+/// Multiply-adds below which an entry stays on the calling thread: handing rows to the other
+/// threads costs more than this much arithmetic.
 pub(crate) const PARALLEL_MIN_WORK: usize = 1 << 18;
 
-/// Runs `body(first, count)` over `0..items` in runs of at least `min_run`, on the pool when
-/// `work` is large enough and there is more than one run, else on the calling thread.
+/// Runs of rows an entry makes for each thread. The threads take runs as they come free, so
+/// with several each a thread the scheduler holds up delays the entry by a part of its share
+/// and not all of it.
+const RUNS_PER_THREAD: usize = 4;
+
+/// Runs `body(first, count)` over `0..items` in runs of at least `min_run`, on the CPU
+/// backend's threads when `work` is large enough and there is more than one run, else on the
+/// calling thread.
 pub(crate) fn for_each_run(
     items: usize,
     min_run: usize,
@@ -158,18 +165,16 @@ pub(crate) fn for_each_run(
         return;
     }
     let threads = dinkster_hal::cpu::num_threads();
-    let run = items.div_ceil(threads).max(min_run.max(1));
-    if work < PARALLEL_MIN_WORK || run >= items || threads == 1 {
+    let min_run = min_run.max(1);
+    if work < PARALLEL_MIN_WORK || threads == 1 || items <= min_run {
         body(0, items);
         return;
     }
-    use rayon::prelude::*;
+    let run = items.div_ceil(threads * RUNS_PER_THREAD).max(min_run);
     let runs = items.div_ceil(run);
-    dinkster_hal::cpu::thread_pool().install(|| {
-        (0..runs).into_par_iter().for_each(|r| {
-            let first = r * run;
-            body(first, run.min(items - first));
-        })
+    dinkster_hal::cpu::parallel_for(runs, &|r| {
+        let first = r * run;
+        body(first, run.min(items - first));
     });
 }
 

@@ -1,8 +1,10 @@
 //! Entries of autoregressive decoding over FP32 activations: the residual stream, each
 //! projection's input and output and the logits are FP32, and attention reads its queries,
-//! keys and values as FP16. Nothing between a projection's input and its output is rounded.
+//! keys and values as FP16. Nothing between a projection's input and its output is rounded to
+//! a 16-bit float. A projection over Q4_K or Q6_K weights reads its input as 16-bit integers
+//! with a scale for each 16 or 32 of them (`PackedInput`).
 
-use super::gguf::{packed_row_dot, row_blocks, row_dot, sums_of_32};
+use super::gguf::{row_blocks, row_dot, PackedInput};
 use super::llm::{gqa_decode_16, sample_token};
 use super::simd;
 use super::{bf, for_each_run, gelu_tanh, silu, Shared, SharedConst};
@@ -51,8 +53,20 @@ unsafe fn fused_activation_f32(
                 })
                 .collect()
         }
-        1 => (0..k).map(|c| silu(x[c]) * x[k + c]).collect(),
-        3 => x.iter().map(|&v| gelu_tanh(v)).collect(),
+        1 | 3 => {
+            // An exponential or a hyperbolic tangent for each value costs about as much as a
+            // hundred multiply-adds.
+            let mut out = vec![0f32; k];
+            let (src, dst) = (&x, Shared(out.as_mut_ptr()));
+            for_each_run(k, 256, k * 128, move |first, count| {
+                let dst = dst;
+                for c in first..first + count {
+                    let v = if act_mode == 1 { silu(src[c]) * src[k + c] } else { gelu_tanh(src[c]) };
+                    *dst.0.add(c) = v;
+                }
+            });
+            out
+        }
         _ => x,
     }
 }
@@ -112,8 +126,9 @@ pub(crate) unsafe fn dk_gemv_fused_f32(
     });
 }
 
-/// `dk_gemv_fused_f32` with the weight matrix in `ggml_type` blocks. Returns `false`, having
-/// written nothing, for a type or shape it does not take.
+/// `dk_gemv_fused_f32` with the weight matrix in `ggml_type` blocks, multiplied as
+/// `gguf::row_dot` multiplies a row. Returns `false`, having written nothing, for a type or
+/// shape it does not take.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn dk_gguf_gemv_fused_f32(
     x: *const c_void,
@@ -144,9 +159,8 @@ pub(crate) unsafe fn dk_gguf_gemv_fused_f32(
     let row_bytes = k / elems * bytes;
     let act = fused_activation_f32(x, x_is_f16 != 0, rms_w_bf16 as *const u16, rms_eps, k, act_mode);
     let act = &act;
-    let packed = packed_row_dot(ggml_type);
-    let sums = if packed.is_some() { sums_of_32(act) } else { Vec::new() };
-    let sums = &sums;
+    let packed = PackedInput::new(ggml_type, act);
+    let packed = packed.as_ref();
     let (raw, bias, residual, out) = (
         SharedConst(raw_blocks),
         SharedConst(bias_bf16 as *const u16),
@@ -160,7 +174,7 @@ pub(crate) unsafe fn dk_gguf_gemv_fused_f32(
         let mut vals = vec![0f32; elems];
         for row in first..first + count {
             let at = raw.0.add(row * row_bytes);
-            let acc = row_dot(packed, ggml_type, at, row_bytes, bytes, act, sums, &mut vals);
+            let acc = row_dot(packed, ggml_type, at, row_bytes, bytes, act, &mut vals);
             *out.0.add(row) = fused_epilogue_f32(acc, row, bias.0, residual.0);
         }
     });
@@ -454,8 +468,9 @@ mod tests {
         (raw, vals)
     }
 
-    /// A matrix in GGUF blocks gives the sums of its decoded values, and a table in GGUF
-    /// blocks the decoded rows of the tokens asked for.
+    /// A matrix in GGUF blocks gives the sums of its decoded values to within the rounding of
+    /// the input to 16 bits, and a table in GGUF blocks the decoded rows of the tokens asked
+    /// for.
     #[test]
     fn gguf_blocks_are_decoded_and_multiplied_in_f32() {
         let (n, k) = (40usize, 96usize);
@@ -482,9 +497,11 @@ mod tests {
         };
         assert!(ran);
         for row in 0..n {
-            let want: f64 = (0..k).map(|c| w[row * k + c] * x[c] as f64).sum::<f64>()
-                + residual[row] as f64;
-            assert!((out[row] as f64 - want).abs() <= 2e-5 * (1.0 + want.abs()), "row {row}");
+            let terms = (0..k).map(|c| w[row * k + c] * x[c] as f64);
+            let want: f64 = terms.clone().sum::<f64>() + residual[row] as f64;
+            // Where the processor has the packed product, the input is rounded to 16 bits.
+            let size: f64 = terms.map(f64::abs).sum();
+            assert!((out[row] as f64 - want).abs() <= 3e-5 * size + 2e-5, "row {row}");
         }
 
         let ids = [7i32, 0, 39, 400, -3];

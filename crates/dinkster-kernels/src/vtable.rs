@@ -226,6 +226,7 @@ pub struct KernelVtable {
     pub dk_gguf_dequant_tile: unsafe fn(raw_blocks: *const u8, ggml_type: u32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) -> bool,
     pub dk_gguf_gemv_fused_bf16: unsafe fn(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool,
     pub dk_gguf_gemv_fused_f32: unsafe fn(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool,
+    pub dk_gguf_gemm_f32: unsafe fn(x: *const f32, raw_blocks: *const u8, ggml_type: u32, bias_f32: *const f32, out_f32: *mut f32, out_stride: i64, m: i64, n: i64, k: i64, beta: f32, stream: *mut c_void) -> bool,
     pub dk_relu_bf16: unsafe fn(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void),
     pub dk_accum_modulated_control_bf16: unsafe fn(src_bf16: *const c_void, src_b_stride: i64, dst_bf16: *mut c_void, dst_b_stride: i64, dst_tok_offset: i64, d_lane_frame_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, src_b: i32, f: i32, h_dst: i32, w_dst: i32, c: i32, mask_f: i32, h_mask: i32, w_mask: i32, accumulate: i32, stream: *mut c_void),
     pub dk_adain_spatial_blend_bf16: unsafe fn(x_bf16: *mut c_void, x_b_stride: i64, ref_bf16: *const c_void, ref_b_stride: i64, d_lane_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, ref_b: i32, h_dst: i32, w_dst: i32, s_ref: i32, c: i32, h_mask: i32, w_mask: i32, eps: f32, stream: *mut c_void),
@@ -1451,6 +1452,13 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gguf_gemm_f32(_x: *const f32, _raw_blocks: *const u8, _ggml_type: u32, _bias_f32: *const f32, _out_f32: *mut f32, _out_stride: i64, _m: i64, _n: i64, _k: i64, _beta: f32, _stream: *mut c_void) -> bool {
+        panic!(
+            "Kernel 'dk_gguf_gemm_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_accum_modulated_control_bf16(_src_bf16: *const c_void, _src_b_stride: i64, _dst_bf16: *mut c_void, _dst_b_stride: i64, _dst_tok_offset: i64, _d_lane_frame_scales: *const f32, _d_block_weights: *const f32, _block_idx: i32, _scalar_block_weight: f32, _d_mask_f32: *const f32, _b_lanes: i32, _src_b: i32, _f: i32, _h_dst: i32, _w_dst: i32, _c: i32, _mask_f: i32, _h_mask: i32, _w_mask: i32, _accumulate: i32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_accum_modulated_control_bf16' is not implemented on active backend '{}'",
@@ -1743,6 +1751,7 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_gguf_dequant_tile: cpu_stubs::dk_gguf_dequant_tile,
     dk_gguf_gemv_fused_bf16: cpu_stubs::dk_gguf_gemv_fused_bf16,
     dk_gguf_gemv_fused_f32: cpu_stubs::dk_gguf_gemv_fused_f32,
+    dk_gguf_gemm_f32: cpu_stubs::dk_gguf_gemm_f32,
     dk_relu_bf16: cpu_stubs::dk_relu_bf16,
     dk_accum_modulated_control_bf16: cpu_stubs::dk_accum_modulated_control_bf16,
     dk_adain_spatial_blend_bf16: cpu_stubs::dk_adain_spatial_blend_bf16,
@@ -2524,6 +2533,11 @@ mod cuda_ffi {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_gguf_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool { dk_gguf_gemv_fused_f32(x, x_is_f16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream) }
+    // A GPU decodes a tile of rows with `dk_gguf_dequant_tile` and multiplies it with the
+    // device's GEMM, so this declines.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_gguf_gemm_f32(_x: *const f32, _raw_blocks: *const u8, _ggml_type: u32, _bias_f32: *const f32, _out_f32: *mut f32, _out_stride: i64, _m: i64, _n: i64, _k: i64, _beta: f32, _stream: *mut c_void) -> bool { false }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_relu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void) { dk_relu_bf16(x_bf16, out_bf16, n, stream) }
@@ -2951,6 +2965,7 @@ mod cuda_ffi {
         dk_gguf_dequant_tile: w_dk_gguf_dequant_tile,
         dk_gguf_gemv_fused_bf16: w_dk_gguf_gemv_fused_bf16,
         dk_gguf_gemv_fused_f32: w_dk_gguf_gemv_fused_f32,
+        dk_gguf_gemm_f32: w_dk_gguf_gemm_f32,
         dk_relu_bf16: w_dk_relu_bf16,
         dk_accum_modulated_control_bf16: w_dk_accum_modulated_control_bf16,
         dk_adain_spatial_blend_bf16: w_dk_adain_spatial_blend_bf16,
@@ -4724,6 +4739,7 @@ mod vulkan_vtable {
 /// every other entry.
 pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    dk_gguf_gemm_f32: crate::cpu::dk_gguf_gemm_f32,
     dk_llm_embed_gather_gguf_f32: crate::cpu::dk_llm_embed_gather_gguf_f32,
     dk_llm_embed_gather_bf16_table_f32: crate::cpu::dk_llm_embed_gather_bf16_table_f32,
     dk_llm_sample_token_f32: crate::cpu::dk_llm_sample_token_f32,

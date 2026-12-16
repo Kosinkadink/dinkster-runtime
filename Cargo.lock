@@ -393,7 +393,6 @@ dependencies = [
  "bytemuck",
  "gemm",
  "half",
- "rayon",
 ]
 
 [[package]]
@@ -405,7 +404,6 @@ dependencies = [
  "dinkster-safetensors",
  "gemm",
  "half",
- "rayon",
 ]
 
 [[package]]
