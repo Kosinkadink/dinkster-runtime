@@ -2692,30 +2692,18 @@ mod direct_read {
     }
 
     /// A page-aligned buffer of `CHUNK + ALIGN` bytes that a direct read fills before its
-    /// bytes are copied to where they belong, which is rarely aligned itself.
-    struct Staging(*mut u8);
-    unsafe impl Send for Staging {}
+    /// bytes are copied to where they belong, which is rarely aligned itself. It is a mapping
+    /// of its own, which goes back to the system when dropped; a heap allocation of this
+    /// size can stay with the allocator once freed.
+    struct Staging(memmap2::MmapMut);
 
     impl Staging {
-        const LAYOUT: std::alloc::Layout =
-            match std::alloc::Layout::from_size_align(CHUNK + ALIGN, ALIGN) {
-                Ok(l) => l,
-                Err(_) => panic!("staging layout"),
-            };
-
         fn new() -> Option<Self> {
-            let p = unsafe { std::alloc::alloc(Self::LAYOUT) };
-            (!p.is_null()).then_some(Self(p))
+            memmap2::MmapOptions::new().len(CHUNK + ALIGN).map_anon().ok().map(Self)
         }
 
         fn as_mut_slice(&mut self) -> &mut [u8] {
-            unsafe { std::slice::from_raw_parts_mut(self.0, CHUNK + ALIGN) }
-        }
-    }
-
-    impl Drop for Staging {
-        fn drop(&mut self) {
-            unsafe { std::alloc::dealloc(self.0, Self::LAYOUT) };
+            &mut self.0
         }
     }
 
@@ -2744,6 +2732,14 @@ mod direct_read {
         let (lock, returned) = &STAGING;
         lock.lock().unwrap().0.push(buf);
         returned.notify_one();
+    }
+
+    /// Gives the staging buffers no request is using back to the system. A load calls it
+    /// when it ends, so the process does not keep `MAX_IN_FLIGHT` buffers between loads.
+    pub(super) fn drop_idle_staging() {
+        let mut pool = STAGING.0.lock().unwrap();
+        pool.1 -= pool.0.len();
+        pool.0.clear();
     }
 
     fn direct_file(mapping: &MappingUse) -> Option<&File> {
@@ -2833,9 +2829,10 @@ mod direct_read {
         };
         let file_off = addr - mapping_addr;
         if src.len() < CHUNK {
-            // Too short for a request past the file cache: read from the cache when it is
-            // there, and otherwise left to the caller's copy, which the system reads ahead.
-            return in_file_cache(src) && read_cached(&mapping, file_off, dst);
+            // Too short for a request past the file cache: read through the cache, which the
+            // system reads ahead into. The caller's copy out of the mapping would bring the
+            // same pages into this process as well.
+            return read_cached(&mapping, file_off, dst);
         }
         let Some(file) = direct_file(&mapping) else {
             return false;
@@ -2957,10 +2954,16 @@ impl Drop for OpenFileReadAhead {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(unix)]
-        LOADS_READING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let last = LOADS_READING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1;
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        #[cfg(target_os = "linux")]
+        if last {
+            direct_read::drop_idle_staging();
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let _ = last;
     }
 }
 
