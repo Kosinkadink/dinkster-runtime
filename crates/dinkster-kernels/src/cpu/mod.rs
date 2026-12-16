@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn entries_outside_the_cpu_table_are_named() {
-        let called = ["dk_bf16_gemv_fused", "dk_prewarm_ck_int8", "dk_silu_bf16"];
-        assert_eq!(unsupported_entries(called), vec!["dk_silu_bf16"]);
+        let called = ["dk_bf16_gemv_fused", "dk_prewarm_ck_int8", "dk_entry_of_no_backend"];
+        assert_eq!(unsupported_entries(called), vec!["dk_entry_of_no_backend"]);
     }
 }

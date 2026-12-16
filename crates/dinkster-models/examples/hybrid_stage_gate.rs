@@ -190,13 +190,17 @@ fn main() -> Result<()> {
     pool.reset_stats();
 
     let tokenizer = MiniMaxTokenizer::from_file(&args.tokenizer)?;
-    let mut ids: Vec<i64> = Vec::with_capacity(args.tokens);
+    // One prompt long enough for `--tokens`, encoded once: the chat template's tokens appear
+    // where a real prompt has them and nowhere else.
+    let mut text = String::from(PROMPT);
+    let mut ids = tokenizer.encode_t2va(&text)?.0;
+    if ids.is_empty() {
+        bail!("the tokenizer returned no tokens for the prompt");
+    }
     while ids.len() < args.tokens {
-        let (more, _) = tokenizer.encode_t2va(PROMPT)?;
-        if more.is_empty() {
-            bail!("the tokenizer returned no tokens for the prompt");
-        }
-        ids.extend_from_slice(&more);
+        text.push(' ');
+        text.push_str(PROMPT);
+        ids = tokenizer.encode_t2va(&text)?.0;
     }
     ids.truncate(args.tokens);
     let tags = vec![1i64; ids.len()];
