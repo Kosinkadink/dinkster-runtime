@@ -321,6 +321,57 @@ __global__ void rms_norm_kernel(
     }
 }
 
+// The input of a matrix product over FP32 activations, a block of 256 threads per row: the
+// row's prologue (`act_mode` 0 none, 1 tanh GELU, 2 SwiGLU of `[gate | up]`, 3 RMSNorm), then an
+// optional scale per column. Written as FP32 to `out_f32` and as two BF16 values whose sum is
+// the FP32 value to 16 significant bits to `hi` and `lo`; either destination may be null.
+// Two BF16 products summed in FP32 then stand for the FP32 product on the tensor cores.
+template <typename W>
+__global__ void act_f32_split_kernel(
+    const float* __restrict__ x,
+    const W* __restrict__ rms_w,
+    const W* __restrict__ col_scale,
+    float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ hi,
+    __nv_bfloat16* __restrict__ lo,
+    int64_t k,
+    int act_mode,
+    float eps
+) {
+    __shared__ float smem[8];
+    int64_t row = blockIdx.x;
+    const float* x_row = x + row * (act_mode == 2 ? 2 * k : k);
+    float inv_rms = 1.0f;
+    if (act_mode == 3) {
+        float sum_sq = 0.0f;
+        for (int64_t d = threadIdx.x; d < k; d += 256) {
+            float v = x_row[d];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
+        sum_sq = block_reduce_sum_256(sum_sq, smem);
+        inv_rms = rsqrtf(sum_sq / (float)k + eps);
+    }
+    for (int64_t d = threadIdx.x; d < k; d += 256) {
+        float v = x_row[d];
+        if (act_mode == 3) {
+            v = v * inv_rms;
+            if (rms_w) v *= to_f32<W>(rms_w[d]);
+        } else if (act_mode == 2) {
+            v = silu_f(v) * x_row[k + d];
+        } else if (act_mode == 1) {
+            v = gelu_tanh_f(v);
+        }
+        if (col_scale) v *= to_f32<W>(col_scale[d]);
+        int64_t at = row * k + d;
+        if (out_f32) out_f32[at] = v;
+        if (hi) {
+            __nv_bfloat16 h = __float2bfloat16_rn(v);
+            hi[at] = h;
+            lo[at] = __float2bfloat16_rn(v - __bfloat162float(h));
+        }
+    }
+}
+
 template <typename T, typename W>
 __global__ void layer_norm_kernel(
     const T* __restrict__ x,
@@ -2277,6 +2328,35 @@ void dk_qk_rms_rope_split_half_f32(
         (float*)q_base, q_stride_s, (float*)k_base, k_stride_s,
         (const float*)q_norm_w, (const float*)k_norm_w,
         cos_table, sin_table, h_q, h_k, head_dim, rot_dim, eps, add_one
+    );
+}
+
+void dk_qk_rms_rope_split_half_f32_w16(
+    void* q_base, int64_t q_stride_s,
+    void* k_base, int64_t k_stride_s,
+    const void* q_norm_w, const void* k_norm_w,
+    const float* cos_table, const float* sin_table,
+    int64_t seq_len, int h_q, int h_k, int head_dim, int rot_dim,
+    float eps, int add_one, void* stream
+) {
+    if (seq_len <= 0) return;
+    dim3 grid((unsigned int)seq_len, (unsigned int)(h_q + h_k));
+    qk_rms_rope_split_half_inplace_kernel<float, __nv_bfloat16><<<grid, 32, 0, (cudaStream_t)stream>>>(
+        (float*)q_base, q_stride_s, (float*)k_base, k_stride_s,
+        (const __nv_bfloat16*)q_norm_w, (const __nv_bfloat16*)k_norm_w,
+        cos_table, sin_table, h_q, h_k, head_dim, rot_dim, eps, add_one
+    );
+}
+
+void dk_act_f32_split(
+    const float* x, const void* rms_w_bf16, const void* col_scale_bf16,
+    float* out_f32, void* hi_bf16, void* lo_bf16,
+    int64_t rows, int64_t k, int act_mode, float rms_eps, void* stream
+) {
+    if (rows <= 0 || k <= 0) return;
+    act_f32_split_kernel<__nv_bfloat16><<<(unsigned int)rows, 256, 0, (cudaStream_t)stream>>>(
+        x, (const __nv_bfloat16*)rms_w_bf16, (const __nv_bfloat16*)col_scale_bf16,
+        out_f32, (__nv_bfloat16*)hi_bf16, (__nv_bfloat16*)lo_bf16, k, act_mode, rms_eps
     );
 }
 

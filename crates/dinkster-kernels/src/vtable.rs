@@ -107,6 +107,8 @@ pub struct KernelVtable {
     pub dk_qk_rms_rope_split_half_bf16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
     pub dk_qk_rms_rope_split_half_f16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
     pub dk_qk_rms_rope_split_half_f32: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
+    pub dk_qk_rms_rope_split_half_f32_w16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
+    pub dk_act_f32_split: unsafe fn(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void),
     pub dk_flash_attn_bf16: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32,
     pub dk_flash_attn_f16: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32,
     pub dk_sdpa_f32: unsafe fn(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void),
@@ -668,6 +670,20 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_qk_rms_rope_split_half_f32(_q_base: *mut c_void, _q_stride_s: i64, _k_base: *mut c_void, _k_stride_s: i64, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _seq_len: i64, _h_q: i32, _h_k: i32, _head_dim: i32, _rot_dim: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_qk_rms_rope_split_half_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_qk_rms_rope_split_half_f32_w16(_q_base: *mut c_void, _q_stride_s: i64, _k_base: *mut c_void, _k_stride_s: i64, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _seq_len: i64, _h_q: i32, _h_k: i32, _head_dim: i32, _rot_dim: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_qk_rms_rope_split_half_f32_w16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_act_f32_split(_x: *const f32, _rms_w_bf16: *const c_void, _col_scale_bf16: *const c_void, _out_f32: *mut f32, _hi_bf16: *mut c_void, _lo_bf16: *mut c_void, _rows: i64, _k: i64, _act_mode: i32, _rms_eps: f32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_act_f32_split' is not implemented on active backend '{}'",
             dinkster_hal::active_thread_backend_kind().as_str()
         );
     }
@@ -1551,6 +1567,8 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_qk_rms_rope_split_half_bf16: cpu_stubs::dk_qk_rms_rope_split_half_bf16,
     dk_qk_rms_rope_split_half_f16: cpu_stubs::dk_qk_rms_rope_split_half_f16,
     dk_qk_rms_rope_split_half_f32: cpu_stubs::dk_qk_rms_rope_split_half_f32,
+    dk_qk_rms_rope_split_half_f32_w16: cpu_stubs::dk_qk_rms_rope_split_half_f32_w16,
+    dk_act_f32_split: cpu_stubs::dk_act_f32_split,
     dk_flash_attn_bf16: cpu_stubs::dk_flash_attn_bf16,
     dk_flash_attn_f16: cpu_stubs::dk_flash_attn_f16,
     dk_sdpa_f32: cpu_stubs::dk_sdpa_f32,
@@ -1778,6 +1796,8 @@ mod cuda_ffi {
         fn dk_qk_rms_rope_split_half_bf16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
         fn dk_qk_rms_rope_split_half_f16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
         fn dk_qk_rms_rope_split_half_f32(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        fn dk_qk_rms_rope_split_half_f32_w16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        fn dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void);
         fn dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         fn dk_flash_attn_f16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         fn dk_sdpa_f32(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void);
@@ -2074,6 +2094,12 @@ mod cuda_ffi {
     #[inline]
     unsafe fn w_dk_qk_rms_rope_split_half_f16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_split_half_f16(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream) }
     unsafe fn w_dk_qk_rms_rope_split_half_f32(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_split_half_f32(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_qk_rms_rope_split_half_f32_w16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_split_half_f32_w16(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void) { dk_act_f32_split(x, rms_w_bf16, col_scale_bf16, out_f32, hi_bf16, lo_bf16, rows, k, act_mode, rms_eps, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32 { dk_flash_attn_bf16(q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out, b, sq, skv, hq, hkv, head_dim, is_causal, stream) }
@@ -2709,6 +2735,8 @@ mod cuda_ffi {
         dk_qk_rms_rope_split_half_bf16: w_dk_qk_rms_rope_split_half_bf16,
         dk_qk_rms_rope_split_half_f16: w_dk_qk_rms_rope_split_half_f16,
         dk_qk_rms_rope_split_half_f32: w_dk_qk_rms_rope_split_half_f32,
+        dk_qk_rms_rope_split_half_f32_w16: w_dk_qk_rms_rope_split_half_f32_w16,
+        dk_act_f32_split: w_dk_act_f32_split,
         dk_flash_attn_bf16: w_dk_flash_attn_bf16,
         dk_flash_attn_f16: w_dk_flash_attn_f16,
         dk_sdpa_f32: w_dk_sdpa_f32,
@@ -4591,6 +4619,11 @@ mod vulkan_vtable {
 /// every other entry.
 pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    dk_cast_f32_to_f16: crate::cpu::dk_cast_f32_to_f16,
+    dk_cast_f16_to_f32: crate::cpu::dk_cast_f16_to_f32,
+    dk_add_inplace_f32: crate::cpu::dk_add_inplace_f32,
+    dk_act_f32_split: crate::cpu::dk_act_f32_split,
+    dk_qk_rms_rope_split_half_f32_w16: crate::cpu::dk_qk_rms_rope_split_half_f32_w16,
     dk_swiglu_bf16: crate::cpu::dk_swiglu_bf16,
     dk_add_inplace_bf16: crate::cpu::dk_add_inplace_bf16,
     dk_rms_norm_bf16: crate::cpu::dk_rms_norm_bf16,

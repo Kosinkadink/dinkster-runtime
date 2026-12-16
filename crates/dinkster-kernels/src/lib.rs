@@ -462,6 +462,20 @@ pub unsafe fn dk_qk_rms_rope_split_half_f32(q_base: *mut c_void, q_stride_s: i64
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_qk_rms_rope_split_half_f32_w16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) {
+    crate::trace::note("dk_qk_rms_rope_split_half_f32_w16");
+    (active_kernel_vtable().dk_qk_rms_rope_split_half_f32_w16)(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void) {
+    crate::trace::note("dk_act_f32_split");
+    (active_kernel_vtable().dk_act_f32_split)(x, rms_w_bf16, col_scale_bf16, out_f32, hi_bf16, lo_bf16, rows, k, act_mode, rms_eps, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32 {
     crate::trace::note("dk_flash_attn_bf16");
     (active_kernel_vtable().dk_flash_attn_bf16)(q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out, b, sq, skv, hq, hkv, head_dim, is_causal, stream)

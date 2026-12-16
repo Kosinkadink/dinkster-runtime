@@ -1278,6 +1278,47 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// `C_f32[M, N] = alpha * (A_f32[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N] (+ bias_f32[N])`
+    /// with nothing rounded, on a backend whose `multiplies_f32_by_bf16` is true. The others
+    /// take `A` as two BF16 halves through `gemm_bf16_f32_raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32_bf16w_raw(
+        &self,
+        a_f32: *const f32,
+        b_bf16: *const c_void,
+        bias_f32: *const f32,
+        c_f32: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = (self.hal.gemm_float)(
+            self.raw.as_ptr(),
+            a_f32 as *const c_void,
+            b_bf16,
+            bias_f32 as *const c_void,
+            c_f32 as *mut c_void,
+            m as i64,
+            n as i64,
+            k as i64,
+            7,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("gemm_f32_bf16w_raw failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Whether `gemm_f32_bf16w_raw` runs here: a backend that widens every operand to FP32
+    /// anyway reads an FP32 matrix as it is.
+    pub fn multiplies_f32_by_bf16(&self) -> bool {
+        self.kind == BackendKind::Cpu
+    }
+
     /// Row-major `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T`.
     pub unsafe fn gemm_s8_s32_raw(
         &self,

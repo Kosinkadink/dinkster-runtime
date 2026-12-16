@@ -12,12 +12,14 @@
 use std::ffi::c_void;
 
 mod attention;
+mod f32act;
 mod gguf;
 mod image;
 mod llm;
 mod simd;
 
 pub(crate) use attention::*;
+pub(crate) use f32act::*;
 pub(crate) use gguf::*;
 pub(crate) use image::*;
 pub(crate) use llm::*;
@@ -25,11 +27,15 @@ pub(crate) use llm::*;
 /// The kernel entries `CPU_KERNEL_VTABLE` implements. Prewarm and workspace entries, which
 /// have nothing to do on a CPU, are not listed.
 pub const IMPLEMENTED: &[&str] = &[
+    "dk_act_f32_split",
     "dk_add_emb_nhwc_bf16",
     "dk_add_inplace_bf16",
+    "dk_add_inplace_f32",
     "dk_bf16_gemv_fused",
     "dk_bias_add_residual_bf16",
     "dk_cast_bf16_to_f32",
+    "dk_cast_f16_to_f32",
+    "dk_cast_f32_to_f16",
     "dk_concat_last_dim_bf16",
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
@@ -49,6 +55,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_nhwc_bf16_to_nchw",
     "dk_qk_rms_rope_decode_bf16",
     "dk_qk_rms_rope_split_half_bf16",
+    "dk_qk_rms_rope_split_half_f32_w16",
     "dk_quick_gelu_bf16",
     "dk_rms_norm_bf16",
     "dk_silu_bf16",

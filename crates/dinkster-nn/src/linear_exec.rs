@@ -1298,6 +1298,409 @@ unsafe fn exec_linear_row_tiles(
     )
 }
 
+/// Bytes of a weight tile and of an output tile a layer over FP32 activations stages in
+/// `LinearScratch::c_i32`, the weight tile first. Every engine gives `c_i32` at least twice this.
+const F32_ACTS_TILE_BYTES: usize = 24 << 20;
+
+/// Bytes `LinearScratch::c_i32` and `LinearScratch::act_buf` hold for layers over FP32
+/// activations of at most `m` rows, `max_k` inputs and `max_n` outputs.
+pub fn linear_f32_acts_scratch_bytes(m: usize, max_k: usize, max_n: usize) -> (usize, usize) {
+    (
+        2 * F32_ACTS_TILE_BYTES,
+        ((m * max_k * 4 + 255) & !255) + max_n * 4,
+    )
+}
+
+/// The input of a product over FP32 activations after its prologue: the matrix itself where
+/// the backend multiplies FP32 by BF16, else two BF16 matrices that sum to it.
+#[derive(Clone, Copy)]
+enum F32Input {
+    Whole(*const f32),
+    Halves(*const c_void, *const c_void),
+}
+
+/// `c[m, n] = x @ w^T + beta * c (+ bias)` in FP32, with `w` a BF16 `[n, k]` matrix. Two BF16
+/// halves of `x` go through the tensor cores one after the other and are summed in FP32.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_f32_input(
+    backend: &CudaBackend,
+    x: F32Input,
+    w_bf16: *const c_void,
+    bias_f32: *const f32,
+    c: *mut f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    beta: f32,
+) -> Result<()> {
+    match x {
+        F32Input::Whole(x) => backend.gemm_f32_bf16w_raw(x, w_bf16, bias_f32, c, m, n, k, 1.0, beta),
+        F32Input::Halves(hi, lo) => {
+            backend.gemm_bf16_f32_raw(hi, w_bf16, bias_f32, c, m, n, k, 1.0, beta)?;
+            backend.gemm_bf16_f32_raw(lo, w_bf16, std::ptr::null(), c, m, n, k, 1.0, 1.0)
+        }
+    }
+}
+
+/// Copies `cols` FP32 columns of each of `m` rows between a `[m, src_n]` matrix from column
+/// `src_c0` and a `[m, dst_n]` matrix from column `dst_c0`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_f32_columns(
+    src: *const f32,
+    src_n: usize,
+    src_c0: usize,
+    dst: *mut f32,
+    dst_n: usize,
+    dst_c0: usize,
+    m: usize,
+    cols: usize,
+    stream: *mut c_void,
+) {
+    // An FP32 value is copied as two 16-bit ones.
+    dk_copy_2d_strided_bf16(
+        src.add(src_c0) as *const c_void,
+        (m * src_n * 2) as i64,
+        (src_n * 2) as i64,
+        dst.add(dst_c0) as *mut c_void,
+        (m * dst_n * 2) as i64,
+        (dst_n * 2) as i64,
+        1,
+        m as i32,
+        (cols * 2) as i32,
+        stream,
+    );
+}
+
+/// Whether `exec_linear` runs `spec` over FP32 activations: its weights are BF16 or are
+/// decoded a tile at a time to BF16 without a correction term on the side.
+pub fn linear_runs_over_f32_activations(spec: &LinearSpec) -> bool {
+    match &spec.encoding {
+        LinearEncoding::Dense { dtype, .. } => matches!(dtype, DType::BF16 | DType::F32),
+        LinearEncoding::NvFp4 { svd, .. } => svd.is_none(),
+        LinearEncoding::Gguf { .. } => true,
+        LinearEncoding::MixedSiblings { parts } => {
+            parts.iter().all(|p| linear_runs_over_f32_activations(&p.spec))
+        }
+        _ => false,
+    }
+}
+
+/// `whole[:, c0..c0 + n] = x @ W^T + beta * whole[:, c0..c0 + n] (+ bias)` for the `[m, n_whole]`
+/// FP32 matrix `whole` and one spec's weights, a tile of weight rows at a time when the
+/// matrix is streamed or decoded. `bias_scratch` holds `n` FP32 values.
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_product_into_columns(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    base_u8: *const u8,
+    x: F32Input,
+    m: usize,
+    whole: *mut f32,
+    n_whole: usize,
+    c0: usize,
+    beta: f32,
+    scratch: &LinearScratch,
+    bias_scratch: *mut f32,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let n = spec.out_features;
+    let k = spec.in_features;
+    if let LinearEncoding::MixedSiblings { parts } = &spec.encoding {
+        for part in parts {
+            f32_product_into_columns(
+                backend,
+                &part.spec,
+                base_u8,
+                x,
+                m,
+                whole,
+                n_whole,
+                c0 + part.col_offset,
+                beta,
+                scratch,
+                bias_scratch,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut at_once = None;
+    if let Some(w_off) = spec.weight_offset() {
+        let w = base_u8.add(w_off) as *const c_void;
+        at_once = crate::weights_at_once(w);
+        if at_once.is_none() {
+            crate::weights_in_use(w, stream)?;
+        }
+    }
+    let w_tile_buf = scratch.c_i32 as *mut c_void;
+    let out_tile = (scratch.c_i32 as *mut u8).add(F32_ACTS_TILE_BYTES) as *mut f32;
+    // A BF16 bias as FP32, read once it is announced.
+    let bias_as_f32 = |ptr: *const c_void| -> Result<*const f32> {
+        if at_once.is_some() {
+            crate::weight_bytes_in_use(ptr, n * 2, stream)?;
+        }
+        dinkster_kernels::dk_cast_bf16_to_f32(ptr, bias_scratch, n as i64, stream);
+        Ok(bias_scratch as *const f32)
+    };
+    let quantized_bias = |f32_off: &Option<usize>, out_off: &Option<usize>| -> Result<*const f32> {
+        match (f32_off, out_off) {
+            (Some(o), _) => Ok(base_u8.add(*o) as *const f32),
+            (None, Some(o)) => bias_as_f32(base_u8.add(*o) as *const c_void),
+            (None, None) => Ok(std::ptr::null()),
+        }
+    };
+
+    // Where the weight rows `[r0, r0 + rn)` are as BF16, the most rows at once, and the bias.
+    enum Rows {
+        Dense(*const u8),
+        NvFp4(*const u8, *const u8, *const f32),
+        Gguf(*const u8, u32),
+    }
+    let (rows, rows_at_once, bias): (Rows, usize, *const f32) = match &spec.encoding {
+        LinearEncoding::Dense {
+            dtype: DType::BF16,
+            w_off,
+            bias_off,
+        } => {
+            let bias = match bias_off {
+                Some(o) => bias_as_f32(base_u8.add(*o) as *const c_void)?,
+                None => std::ptr::null(),
+            };
+            let at = match at_once {
+                Some(bytes) => (bytes / (k * 2)) & !15,
+                None => n,
+            };
+            (Rows::Dense(base_u8.add(*w_off)), at, bias)
+        }
+        LinearEncoding::NvFp4 {
+            w_fp4_off,
+            sfb_ue4m3_off,
+            w_scale2_f32_off,
+            bias_f32_off,
+            bias_out_off,
+            svd: None,
+            ..
+        } if at_once.is_none() => (
+            Rows::NvFp4(
+                base_u8.add(*w_fp4_off),
+                base_u8.add(*sfb_ue4m3_off),
+                base_u8.add(*w_scale2_f32_off) as *const f32,
+            ),
+            if n * k * 2 <= F32_ACTS_TILE_BYTES { n } else { ((F32_ACTS_TILE_BYTES / (k * 2)) & !15).max(16) },
+            quantized_bias(bias_f32_off, bias_out_off)?,
+        ),
+        LinearEncoding::Gguf {
+            ggml_type,
+            w_blocks_off,
+            bias_f32_off,
+            bias_out_off,
+        } if at_once.is_none() => (
+            Rows::Gguf(base_u8.add(*w_blocks_off), *ggml_type),
+            if n * k * 2 <= F32_ACTS_TILE_BYTES { n } else { ((F32_ACTS_TILE_BYTES / (k * 2)) & !15).max(16) },
+            quantized_bias(bias_f32_off, bias_out_off)?,
+        ),
+        other => bail!(
+            "a {n} x {k} layer of this encoding does not run over FP32 activations{}: {other:?}",
+            if at_once.is_some() { " in row tiles" } else { "" }
+        ),
+    };
+    if rows_at_once == 0 {
+        bail!(
+            "16 rows of a {n} x {k} weight matrix do not fit the {} MiB of device memory left for streaming weights",
+            at_once.unwrap_or(0) >> 20
+        );
+    }
+    let straight = rows_at_once >= n && c0 == 0 && n == n_whole;
+    let tile_n = if straight {
+        n
+    } else {
+        rows_at_once.min(((F32_ACTS_TILE_BYTES / (m * 4)) & !15).max(16)).min(n)
+    };
+    if !straight && m * tile_n * 4 > F32_ACTS_TILE_BYTES {
+        bail!("{m} rows of FP32 activations are too many for a tile of 16 outputs");
+    }
+
+    let mut r0 = 0usize;
+    while r0 < n {
+        let rn = (n - r0).min(tile_n);
+        let w_tile = match rows {
+            Rows::Dense(w) => {
+                let tile = w.add(r0 * k * 2) as *const c_void;
+                if at_once.is_some() {
+                    crate::weight_bytes_in_use(tile, rn * k * 2, stream)?;
+                    crate::merge_weight_row_tile_on_arrival(
+                        w as *const c_void,
+                        r0,
+                        rn,
+                        std::ptr::null_mut(),
+                        stream,
+                    )?;
+                }
+                tile
+            }
+            Rows::NvFp4(w, sfb, s2) => {
+                dk_nvfp4_dequant_tile(
+                    w,
+                    sfb,
+                    s2,
+                    w_tile_buf,
+                    DType::BF16.gemm_code(),
+                    r0 as i64,
+                    rn as i64,
+                    k as i64,
+                    stream,
+                );
+                w_tile_buf as *const c_void
+            }
+            Rows::Gguf(w, ggml_type) => {
+                if !dk_gguf_dequant_tile(
+                    w,
+                    ggml_type,
+                    w_tile_buf,
+                    DType::BF16.gemm_code(),
+                    r0 as i64,
+                    rn as i64,
+                    k as i64,
+                    stream,
+                ) {
+                    bail!("dk_gguf_dequant_tile failed for ggml_type={ggml_type}, r0={r0}, rn={rn}, K={k}");
+                }
+                w_tile_buf as *const c_void
+            }
+        };
+        let bias_tile = if bias.is_null() { bias } else { bias.add(r0) };
+        if straight {
+            gemm_f32_input(backend, x, w_tile, bias_tile, whole, m, n, k, beta)?;
+        } else {
+            if beta != 0.0 {
+                copy_f32_columns(whole, n_whole, c0 + r0, out_tile, rn, 0, m, rn, stream);
+            }
+            gemm_f32_input(backend, x, w_tile, bias_tile, out_tile, m, rn, k, beta)?;
+            copy_f32_columns(out_tile, rn, 0, whole, n_whole, c0 + r0, m, rn, stream);
+        }
+        r0 += rn;
+    }
+    if let (Rows::Dense(w), Some(_)) = (&rows, at_once) {
+        crate::finish_weight_row_tiles_on_arrival(*w as *const c_void);
+    }
+    Ok(())
+}
+
+/// `exec_linear` over FP32 activations: `x`, `out` and the residual are FP32, the weights stay
+/// as the checkpoint has them, and nothing between the input and the output is rounded to 16
+/// bits but the weights a quantized encoding decodes. The prologue runs in FP32; on a GPU the
+/// product then takes its input as two BF16 halves through the tensor cores and sums them in
+/// FP32. `linear_f32_acts_scratch_bytes` sizes `act_buf` and `c_i32`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_linear_f32_acts(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    base_u8: *const u8,
+    x: *const c_void,
+    m: usize,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    out: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let n = spec.out_features;
+    let k = spec.in_features;
+    // An AWQ checkpoint scales each input column before its 4-bit product.
+    let col_scale = match &spec.encoding {
+        LinearEncoding::NvFp4 {
+            pre_quant_scale_off: Some(o),
+            ..
+        } => base_u8.add(*o) as *const c_void,
+        LinearEncoding::MixedSiblings { parts }
+            if parts.iter().any(|p| {
+                matches!(
+                    &p.spec.encoding,
+                    LinearEncoding::NvFp4 {
+                        pre_quant_scale_off: Some(_),
+                        ..
+                    }
+                )
+            }) =>
+        {
+            bail!("sibling layers with a scale per input column of their own do not run over FP32 activations")
+        }
+        _ => std::ptr::null(),
+    };
+    let act_mode = match input_act {
+        InputAct::None => 0,
+        InputAct::GeluTanh => 1,
+        InputAct::SwiGlu => 2,
+        InputAct::RmsNorm => 3,
+    };
+    let x = x as *const f32;
+    let input_bytes = (m * k * 4 + 255) & !255;
+    let input = if backend.multiplies_f32_by_bf16() {
+        if act_mode == 0 && col_scale.is_null() {
+            F32Input::Whole(x)
+        } else {
+            let buf = scratch.act_buf as *mut f32;
+            dinkster_kernels::dk_act_f32_split(
+                x,
+                rms_w_ptr,
+                col_scale,
+                buf,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                m as i64,
+                k as i64,
+                act_mode,
+                rms_eps,
+                stream,
+            );
+            F32Input::Whole(buf)
+        }
+    } else {
+        let hi = scratch.act_buf;
+        let lo = (scratch.act_buf as *mut u8).add(m * k * 2) as *mut c_void;
+        dinkster_kernels::dk_act_f32_split(
+            x,
+            rms_w_ptr,
+            col_scale,
+            std::ptr::null_mut(),
+            hi,
+            lo,
+            m as i64,
+            k as i64,
+            act_mode,
+            rms_eps,
+            stream,
+        );
+        F32Input::Halves(hi as *const c_void, lo as *const c_void)
+    };
+    let beta = match epilogue {
+        EpilogueMode::None => 0.0,
+        EpilogueMode::AddResidual | EpilogueMode::AddBeforeRound => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 4, stream)?;
+            }
+            1.0
+        }
+        other => bail!("a layer over FP32 activations has no {other:?} epilogue"),
+    };
+    f32_product_into_columns(
+        backend,
+        spec,
+        base_u8,
+        input,
+        m,
+        out as *mut f32,
+        n,
+        0,
+        beta,
+        scratch,
+        (scratch.act_buf as *mut u8).add(input_bytes) as *mut f32,
+    )
+}
+
 thread_local! {
     /// What `cutlass_int8_workspace_bytes` has found, by shape and output type.
     static CUTLASS_INT8_WORKSPACE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, i32), usize>> =
@@ -1353,6 +1756,30 @@ pub unsafe fn exec_linear(
     let n = spec.out_features;
     let k = spec.in_features;
     let base_u8 = blob_gpu_base as *const u8;
+    if act_dtype == DType::F32
+        && !matches!(
+            &spec.encoding,
+            LinearEncoding::Dense {
+                dtype: DType::F32,
+                ..
+            }
+        )
+    {
+        return exec_linear_f32_acts(
+            backend,
+            spec,
+            base_u8,
+            x,
+            m,
+            input_act,
+            rms_w_ptr,
+            rms_eps,
+            epilogue,
+            residual_in_out,
+            out,
+            scratch,
+        );
+    }
     // Set when the weight matrix is larger than the device memory it is streamed through:
     // the bytes of it that can be read at once.
     let mut at_once = None;

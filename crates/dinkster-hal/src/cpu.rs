@@ -579,8 +579,8 @@ fn weight_rows_per_task(k: usize) -> usize {
 
 /// Row-major `C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N])`.
 ///
-/// `dtype_code` is `0` FP32, `1` FP16, `2` BF16, or `5` for BF16 operands with an FP32 `C`
-/// and bias. The half-precision types are widened to FP32 a tile of `B`'s rows at a time and
+/// `dtype_code` is `0` FP32, `1` FP16, `2` BF16, `5` for BF16 operands with an FP32 `C` and
+/// bias, or `7` for an FP32 `A` and a BF16 `B` with an FP32 `C` and bias. The half-precision types are widened to FP32 a tile of `B`'s rows at a time and
 /// the sum is rounded once, after the bias. `C` may be `A`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm_float(
@@ -596,11 +596,12 @@ pub(crate) unsafe fn gemm_float(
     alpha: f32,
     beta: f32,
 ) -> i32 {
-    let (in_elem, out_elem) = match dtype_code {
-        0 => (Elem::F32, Elem::F32),
-        1 => (Elem::F16, Elem::F16),
-        2 => (Elem::Bf16, Elem::Bf16),
-        5 => (Elem::Bf16, Elem::F32),
+    let (a_elem, b_elem, out_elem) = match dtype_code {
+        0 => (Elem::F32, Elem::F32, Elem::F32),
+        1 => (Elem::F16, Elem::F16, Elem::F16),
+        2 => (Elem::Bf16, Elem::Bf16, Elem::Bf16),
+        5 => (Elem::Bf16, Elem::Bf16, Elem::F32),
+        7 => (Elem::F32, Elem::Bf16, Elem::F32),
         _ => return -1,
     };
     if m <= 0 || n <= 0 || k <= 0 {
@@ -610,7 +611,7 @@ pub(crate) unsafe fn gemm_float(
 
     // `A` is read whole before any of `C` is written, which is what lets `C` be `A`.
     let mut a_f32 = vec![0f32; m * k];
-    in_elem.widen(a as *const u8, &mut a_f32);
+    a_elem.widen(a as *const u8, &mut a_f32);
 
     let (b_addr, bias_addr, c_addr) = (b as usize, bias as usize, c as usize);
     let rows_per_task = weight_rows_per_task(k);
@@ -620,7 +621,7 @@ pub(crate) unsafe fn gemm_float(
         let n0 = task * rows_per_task;
         let nt = rows_per_task.min(n - n0);
         let mut b_f32 = vec![0f32; nt * k];
-        in_elem.widen((b_addr + n0 * k * in_elem.bytes()) as *const u8, &mut b_f32);
+        b_elem.widen((b_addr + n0 * k * b_elem.bytes()) as *const u8, &mut b_f32);
         // The tile of `C`, column `j` of it being column `n0 + j` of `C`.
         let mut c_f32 = vec![0f32; m * nt];
         if beta != 0.0 {
