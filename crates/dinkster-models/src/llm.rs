@@ -26,10 +26,9 @@ use dinkster_hal::{
 use dinkster_kernels::{
     dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
     dk_kv_cache_write_prefill_bf16, dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16,
-    dk_llm_embed_gather_gguf_bf16,
-    dk_llm_sample_token_bf16, dk_mgpu_allreduce_1cta_bf16, dk_mgpu_bcast_sampled_token,
-    dk_mgpu_reduce_peers_bf16, dk_mgpu_system_barrier, dk_qk_rms_rope_decode_bf16,
-    dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
+    dk_llm_embed_gather_gguf_bf16, dk_llm_sample_token_bf16, dk_mgpu_bcast_sampled_token,
+    dk_qk_rms_rope_decode_bf16, dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked,
+    EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     allreduce_tp_sum_bf16, estimate_packed_linear_bytes, exec_linear, exec_linear_gemv_m1,
@@ -793,7 +792,13 @@ impl ShardCore {
     #[inline]
     fn h_row(&self, row: usize) -> *mut c_void {
         self.ws
-            .ptr_offset(self.wsl.off_h + row * self.cfg.hidden_size * 2)
+            .ptr_offset(self.wsl.off_h + row * self.h_row_bytes())
+    }
+
+    /// The bytes of one row of the hidden states.
+    #[inline]
+    fn h_row_bytes(&self) -> usize {
+        self.cfg.hidden_size * 2
     }
 
     #[inline]
@@ -1313,6 +1318,54 @@ enum ShardPart {
         of: usize,
         layers: std::ops::Range<usize>,
     },
+    /// One rank of a tensor parallel workgroup: its slice of every layer and the embedding.
+    /// Rank 0 also holds the output head and samples; its token reaches the other ranks
+    /// through `clique`.
+    TpRank {
+        tp: TpShardConfig,
+        clique: Arc<MultiGpuCommClique>,
+    },
+}
+
+/// Why a tensor parallel rank left a call it could have finished.
+#[derive(Debug)]
+struct PeerRankFailed;
+
+impl std::fmt::Display for PeerRankFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another tensor parallel rank failed")
+    }
+}
+
+impl std::error::Error for PeerRankFailed {}
+
+/// Where a tensor parallel rank meets the other ranks between the parts of a call. The
+/// ranks' kernels wait for each other on the devices, so a rank must not start a part its
+/// peers will not run.
+struct RankSync<'a> {
+    barrier: &'a std::sync::Barrier,
+    clique: &'a MultiGpuCommClique,
+    rank: usize,
+}
+
+impl RankSync<'_> {
+    /// Waits until every rank has finished the part of the call that gave `part`. A rank
+    /// whose part failed says so before it waits, and every rank leaves the call here once
+    /// any has failed, so none waits for a peer that is gone.
+    fn meet<T>(sync: Option<&Self>, part: Result<T>) -> Result<T> {
+        let Some(sync) = sync else {
+            return part;
+        };
+        if part.is_err() {
+            sync.clique.mark_rank_failed(sync.rank);
+        }
+        sync.barrier.wait();
+        let done = part?;
+        if sync.clique.any_rank_failed() {
+            return Err(PeerRankFailed.into());
+        }
+        Ok(done)
+    }
 }
 
 /// What a shard keeps for the length of one call.
@@ -1367,13 +1420,49 @@ impl Qwen3LlmModel {
         let max_seq_len = opts.max_seq_len.max(256);
         let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
 
-        let tp = TpShardConfig {
+        let unsharded = TpShardConfig {
             rank: 0,
             world_size: 1,
         };
-        let clique: Option<Arc<MultiGpuCommClique>> = None;
-        let (layers, want_embed, want_lm_head, role_tag) = match part {
-            ShardPart::Whole => (0..cfg.num_layers, true, true, "qwen3_llm.layers".to_string()),
+        let (layers, tp, clique, want_embed, want_lm_head, role_tag) = match part {
+            ShardPart::Whole => (
+                0..cfg.num_layers,
+                unsharded,
+                None,
+                true,
+                true,
+                "qwen3_llm.layers".to_string(),
+            ),
+            ShardPart::TpRank { tp, clique } => {
+                let n = tp.world_size;
+                if clique.world_size() != n {
+                    bail!(
+                        "tensor parallel rank {} of {n} was given a clique of {} devices",
+                        tp.rank,
+                        clique.world_size()
+                    );
+                }
+                if cfg.num_q_heads % n != 0
+                    || cfg.num_kv_heads % n != 0
+                    || cfg.intermediate_size % n != 0
+                {
+                    bail!(
+                        "TP={n} requires q_heads ({}), kv_heads ({}), intermediate ({}) divisible by {n}",
+                        cfg.num_q_heads,
+                        cfg.num_kv_heads,
+                        cfg.intermediate_size
+                    );
+                }
+                (
+                    0..cfg.num_layers,
+                    tp,
+                    // A world of one rank has nothing to add up.
+                    tp.is_sharded().then_some(clique),
+                    true,
+                    tp.rank == 0,
+                    format!("qwen3_llm.tp{}of{n}.layers", tp.rank),
+                )
+            }
             ShardPart::Stage { index, of, layers } => {
                 if layers.is_empty() || layers.end > cfg.num_layers {
                     bail!(
@@ -1391,6 +1480,8 @@ impl Qwen3LlmModel {
                 );
                 (
                     layers.clone(),
+                    unsharded,
+                    None,
                     layers.start == 0,
                     layers.end == cfg.num_layers,
                     tag,
@@ -1856,7 +1947,7 @@ impl Qwen3LlmModel {
         sampling: &LlmSamplingParams,
     ) -> Result<LlmGenerateResult> {
         self.require_whole_model("generate")?;
-        Self::run_stages(std::slice::from_mut(self), None, prompt_ids, None, sampling)
+        Self::run_stages(std::slice::from_mut(self), None, prompt_ids, None, sampling, None)
     }
 
     fn require_whole_model(&self, what: &str) -> Result<()> {
@@ -1903,7 +1994,93 @@ impl Qwen3LlmModel {
         sampling: &LlmSamplingParams,
     ) -> Result<LlmGenerateResult> {
         Self::check_pipeline(stages)?;
-        Self::run_stages(stages, clique, prompt_ids, None, sampling)
+        Self::run_stages(stages, clique, prompt_ids, None, sampling, None)
+    }
+
+    /// Generates with the ranks of a tensor parallel workgroup, in rank order. Each rank
+    /// runs the whole call on a thread of its own, bound to its device, and the ranks stay
+    /// in step through the kernels that add up their parts of every layer; rank 0's result
+    /// is returned.
+    fn generate_tp_ranks(
+        ranks: &mut [Qwen3LlmModel],
+        prompt_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
+        let n = ranks.len();
+        for (rank, model) in ranks.iter().enumerate() {
+            let tp = model.core.tp;
+            if tp.rank != rank || tp.world_size != n || model.layers != (0..model.cfg.num_layers) {
+                bail!(
+                    "shard {rank} of {n} is not rank {rank} of a tensor parallel workgroup of {n}"
+                );
+            }
+        }
+        let clique = match ranks.first().map(|model| model.core.clique.clone()) {
+            None => bail!("a tensor parallel workgroup needs at least 1 rank"),
+            Some(None) => return Self::run_stages(ranks, None, prompt_ids, None, sampling, None),
+            Some(Some(clique)) => clique,
+        };
+        let barrier = std::sync::Barrier::new(n);
+        let results: Vec<Result<LlmGenerateResult>> = std::thread::scope(|s| {
+            let (barrier, clique) = (&barrier, &*clique);
+            let spawned: Vec<_> = ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(rank, model)| {
+                    std::thread::Builder::new()
+                        .name(format!("dk-llm-tp-{rank}"))
+                        .spawn_scoped(s, move || {
+                            let sync = RankSync {
+                                barrier,
+                                clique,
+                                rank,
+                            };
+                            Self::run_stages(
+                                std::slice::from_mut(model),
+                                None,
+                                prompt_ids,
+                                None,
+                                sampling,
+                                Some(&sync),
+                            )
+                        })
+                })
+                .collect();
+            // A rank whose thread did not start is stood in for at the first meeting, where
+            // the other ranks learn of it and leave.
+            for (rank, spawn) in spawned.iter().enumerate() {
+                if spawn.is_err() {
+                    clique.mark_rank_failed(rank);
+                }
+            }
+            for spawn in &spawned {
+                if spawn.is_err() {
+                    barrier.wait();
+                }
+            }
+            spawned
+                .into_iter()
+                .map(|spawn| match spawn?.join() {
+                    Ok(result) => result,
+                    Err(_) => bail!("the thread of a tensor parallel rank panicked"),
+                })
+                .collect()
+        });
+        // The rank that failed says why; the others only say that one did.
+        let mut rank0 = None;
+        let mut peer_failed = None;
+        for (rank, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(result) if rank == 0 => rank0 = Some(result),
+                Ok(_) => {}
+                Err(e) if e.is::<PeerRankFailed>() => peer_failed = Some(e),
+                Err(e) => return Err(e.context(format!("tensor parallel rank {rank} failed"))),
+            }
+        }
+        match peer_failed {
+            Some(e) => Err(e),
+            None => rank0.context("tensor parallel rank 0 returned nothing"),
+        }
     }
 
     fn run_stages(
@@ -1912,8 +2089,10 @@ impl Qwen3LlmModel {
         prompt_ids: &[i32],
         prefix: Option<&LlmPrefixKvSnapshot>,
         sampling: &LlmSamplingParams,
+        rank_sync: Option<&RankSync>,
     ) -> Result<LlmGenerateResult> {
-        let out = Self::run_stages_in_scratch(stages, clique, prompt_ids, prefix, sampling);
+        let out =
+            Self::run_stages_in_scratch(stages, clique, prompt_ids, prefix, sampling, rank_sync);
         for st in stages.iter_mut() {
             st.leave_scratch_idle();
         }
@@ -1977,57 +2156,19 @@ impl Qwen3LlmModel {
         Ok(())
     }
 
-    fn run_stages_in_scratch(
+    /// Prefills `prompt_ids` behind `prefix_len` tokens already in the KV caches, stage by
+    /// stage, each handing its hidden states to the next, samples the first token on the
+    /// last stage and waits for it.
+    fn prefill_stages(
         stages: &mut [Qwen3LlmModel],
         clique: Option<&MultiGpuCommClique>,
+        calls: &[StageCall],
         prompt_ids: &[i32],
-        prefix: Option<&LlmPrefixKvSnapshot>,
+        prefix_len: usize,
         sampling: &LlmSamplingParams,
-    ) -> Result<LlmGenerateResult> {
-        let n = stages.len();
-        let last = n - 1;
+    ) -> Result<()> {
+        let last = stages.len() - 1;
         let rows = prompt_ids.len();
-        let prefix_len = prefix.map_or(0, |snap| snap.prefix_ids.len());
-        let max_new = sampling.max_new_tokens;
-        if rows == 0 {
-            bail!("prompt_ids must contain at least 1 token");
-        }
-        if max_new == 0 {
-            bail!("max_new_tokens must be >= 1");
-        }
-        {
-            let wsl = &stages[0].core.wsl;
-            if rows > wsl.max_prefill {
-                bail!(
-                    "prompt length {rows} exceeds max_prefill_len {}",
-                    wsl.max_prefill
-                );
-            }
-            if prefix_len + rows + max_new > wsl.max_seq_len {
-                bail!(
-                    "prompt ({}) + max_new_tokens ({max_new}) exceeds max_seq_len ({})",
-                    prefix_len + rows,
-                    wsl.max_seq_len
-                );
-            }
-        }
-        let h_bytes = stages[0].cfg.hidden_size * 2;
-
-        // Everything a call sets up before it is timed: scratch, head, decode graphs, and
-        // the KV cache of a prefix.
-        let calls = stages
-            .iter_mut()
-            .map(|st| st.prepare_call(rows, sampling))
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(snap) = prefix {
-            for st in stages.iter() {
-                st.restore_prefix_kv(snap)?;
-            }
-        }
-        let all_graphed = stages.iter().all(|st| st.cached_decode_graph.is_some());
-
-        // The prompt, stage by stage, and the first token.
-        let t_wall0 = Instant::now();
         for st in stages.iter() {
             let (ws, wsl, stream) = (&st.core.ws, &st.core.wsl, st.backend.compute_stream());
             ws.upload_slice(wsl.off_step_idx, &[0i32], stream)?;
@@ -2056,7 +2197,7 @@ impl Qwen3LlmModel {
                 );
             }
         }
-        for r in 0..n {
+        for r in 0..=last {
             stages[r].backend.bind_thread();
             stages[r].prefill_layers(rows, prefix_len, &calls[r].scratch)?;
             if r < last {
@@ -2069,38 +2210,43 @@ impl Qwen3LlmModel {
                         stages[r + 1].core.h_row(0),
                         r,
                         stages[r].core.h_row(0),
-                        rows * h_bytes,
+                        rows * stages[r].core.h_row_bytes(),
                     )?;
                 }
             }
         }
-        {
-            let st = &stages[last];
-            st.backend.bind_thread();
-            unsafe {
-                st.core.emit_tail(
-                    &st.backend,
-                    &calls[last].head,
-                    st.core.h_row(rows - 1),
-                    sampling,
-                    &calls[last].scratch,
-                )?;
-            }
-            st.backend.sync_compute()?;
+        let st = &stages[last];
+        st.backend.bind_thread();
+        unsafe {
+            st.core.emit_tail(
+                &st.backend,
+                &calls[last].head,
+                st.core.h_row(rows - 1),
+                sampling,
+                &calls[last].scratch,
+            )?;
         }
-        if n > 1 {
+        st.backend.sync_compute()?;
+        if last > 0 {
             unsafe { Self::feed_back_token(stages, clique, false)? };
         }
-        let prefill_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
 
-        // One round of the stages for each further token. When every stage has its graph and
-        // the devices copy to each other directly, a stage's stream waits for the stage
-        // before it through an event and the host waits for nothing until the last token.
-        let decode_steps = max_new - 1;
-        let t_dec0 = Instant::now();
-        let chained = n > 1 && all_graphed && clique.is_some_and(|c| c.has_direct_p2p());
+    /// Decodes `decode_steps` tokens, each one round of the stages, and waits for the last.
+    /// With `chained`, each stage's stream waits through an event for the stage that runs
+    /// before it, and the copies between stages are queued behind the stages' work.
+    fn decode_stages(
+        stages: &mut [Qwen3LlmModel],
+        clique: Option<&MultiGpuCommClique>,
+        calls: &[StageCall],
+        decode_steps: usize,
+        chained: bool,
+        sampling: &LlmSamplingParams,
+    ) -> Result<()> {
+        let last = stages.len() - 1;
         for _ in 0..decode_steps {
-            for r in 0..n {
+            for r in 0..=last {
                 if chained {
                     let st = &stages[r];
                     st.backend.bind_thread();
@@ -2119,7 +2265,7 @@ impl Qwen3LlmModel {
                             stages[r + 1].core.h_row(0),
                             r,
                             stages[r].core.h_row(0),
-                            h_bytes,
+                            stages[r].core.h_row_bytes(),
                         )?;
                     }
                     if chained {
@@ -2129,7 +2275,7 @@ impl Qwen3LlmModel {
                     }
                 }
             }
-            if n > 1 {
+            if last > 0 {
                 unsafe { Self::feed_back_token(stages, clique, chained)? };
                 if chained {
                     stages[last]
@@ -2138,7 +2284,74 @@ impl Qwen3LlmModel {
                 }
             }
         }
-        stages[last].backend.sync_compute()?;
+        stages[last].backend.sync_compute()
+    }
+
+    fn run_stages_in_scratch(
+        stages: &mut [Qwen3LlmModel],
+        clique: Option<&MultiGpuCommClique>,
+        prompt_ids: &[i32],
+        prefix: Option<&LlmPrefixKvSnapshot>,
+        sampling: &LlmSamplingParams,
+        rank_sync: Option<&RankSync>,
+    ) -> Result<LlmGenerateResult> {
+        let n = stages.len();
+        let last = n - 1;
+        let rows = prompt_ids.len();
+        let prefix_len = prefix.map_or(0, |snap| snap.prefix_ids.len());
+        let max_new = sampling.max_new_tokens;
+        if rows == 0 {
+            bail!("prompt_ids must contain at least 1 token");
+        }
+        if max_new == 0 {
+            bail!("max_new_tokens must be >= 1");
+        }
+        {
+            let wsl = &stages[0].core.wsl;
+            if rows > wsl.max_prefill {
+                bail!(
+                    "prompt length {rows} exceeds max_prefill_len {}",
+                    wsl.max_prefill
+                );
+            }
+            if prefix_len + rows + max_new > wsl.max_seq_len {
+                bail!(
+                    "prompt ({}) + max_new_tokens ({max_new}) exceeds max_seq_len ({})",
+                    prefix_len + rows,
+                    wsl.max_seq_len
+                );
+            }
+        }
+
+        // Everything a call sets up before it is timed: scratch, head, decode graphs, and
+        // the KV cache of a prefix.
+        let prepared = stages
+            .iter_mut()
+            .map(|st| st.prepare_call(rows, sampling))
+            .collect::<Result<Vec<_>>>();
+        let calls = RankSync::meet(rank_sync, prepared)?;
+        if let Some(snap) = prefix {
+            for st in stages.iter() {
+                st.restore_prefix_kv(snap)?;
+            }
+        }
+        let all_graphed = stages.iter().all(|st| st.cached_decode_graph.is_some());
+
+        let t_wall0 = Instant::now();
+        let prefilled =
+            Self::prefill_stages(stages, clique, &calls, prompt_ids, prefix_len, sampling);
+        RankSync::meet(rank_sync, prefilled)?;
+        let prefill_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+
+        // When every stage has its graph and the devices copy to each other directly, a
+        // stage's stream waits for the stage before it through an event, and the host waits
+        // for nothing until the last token.
+        let decode_steps = max_new - 1;
+        let t_dec0 = Instant::now();
+        let chained = n > 1 && all_graphed && clique.is_some_and(|c| c.has_direct_p2p());
+        let decoded =
+            Self::decode_stages(stages, clique, &calls, decode_steps, chained, sampling);
+        RankSync::meet(rank_sync, decoded)?;
         let decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
         let total_gen_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2293,6 +2506,7 @@ impl Qwen3LlmModel {
             suffix_ids,
             Some(snap),
             sampling,
+            None,
         )
     }
 }
@@ -2303,10 +2517,6 @@ pub struct LlmPrefixKvSnapshot {
     pub kv_dim: usize,
     pub layer_kv: Vec<(Vec<u8>, Vec<u8>)>,
 }
-
-// ============================================================================
-// Multi-GPU LLM Engine (`TensorParallel` TP=2/4 & `PipelineParallel` PP=2..=8)
-// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmParallelMode {
@@ -2330,813 +2540,20 @@ impl LlmParallelMode {
     }
 }
 
-struct TpRankWorkerState {
-    rank: usize,
-    world_size: usize,
-    clique: Arc<MultiGpuCommClique>,
-    backend: Arc<CudaBackend>,
-    local_cfg: LlmArchConfig,
-    /// The embedding on every rank, and the output head on rank 0.
-    head: LlmHeadPart,
-    specs: Vec<LlmBlockSpec>,
-    /// This rank's shard of the layers, with `head` attached as its stem.
-    streamer: BlockStreamer,
-    /// Like `ws`, mapped while a call runs (`take_scratch`) and idle between calls, when it
-    /// goes to whoever asks for device memory.
-    kv_cache_gpu: ManagedWorkspace,
-    layer_kv_stride_elems: usize,
-    ws: ManagedWorkspace,
-    wsl: LlmWorkspaceLayout,
-    cached_decode_graph: Option<(DecodeGraphKey, CudaGraph)>,
-}
-
-impl TpRankWorkerState {
-    /// Maps the KV cache and the workspace for a call; see `Qwen3LlmModel::take_scratch`.
-    fn take_scratch(&mut self) -> Result<()> {
-        let stream = self.backend.compute_stream();
-        let kv_bytes = self.local_cfg.num_layers * 2 * self.layer_kv_stride_elems * 2;
-        if self.kv_cache_gpu.fit(kv_bytes)? {
-            self.kv_cache_gpu.zero_async(stream)?;
-        }
-        if self.ws.fit(self.wsl.total_bytes)? {
-            self.ws.zero_async(stream)?;
-            let (cos_tab, sin_tab) = build_rope_tables_1d(
-                self.wsl.max_seq_len,
-                self.local_cfg.head_dim,
-                self.local_cfg.rope_theta,
-            );
-            self.ws.upload_slice(self.wsl.off_cos, &cos_tab, stream)?;
-            self.ws.upload_slice(self.wsl.off_sin, &sin_tab, stream)?;
-        }
-        Ok(())
-    }
-
-    fn leave_scratch_idle(&mut self) {
-        self.kv_cache_gpu.leave_idle();
-        self.ws.leave_idle();
-    }
-
-    fn scratch(&self) -> LinearScratch {
-        LinearScratch {
-            q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
-            row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
-            c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
-            act_buf: self.ws.ptr_offset(self.wsl.off_act),
-        }
-    }
-
-    #[inline]
-    fn layer_kv_ptrs(&self, layer_idx: usize) -> (*mut c_void, *mut c_void) {
-        let layer_bytes = 2 * self.layer_kv_stride_elems * 2;
-        let half_bytes = self.layer_kv_stride_elems * 2;
-        (
-            self.kv_cache_gpu.ptr_offset(layer_idx * layer_bytes),
-            self.kv_cache_gpu
-                .ptr_offset(layer_idx * layer_bytes + half_bytes),
-        )
-    }
-
-    unsafe fn emit_embed(&self, head: &HeadPartHold, token_ids_dev: *const i32, num_tokens: usize) {
-        let (_, embed_spec) = self.head.embed.as_ref().expect("every rank holds the embedding");
-        embed_spec.launch_gather(
-            head.embed,
-            token_ids_dev,
-            self.ws.ptr_offset(self.wsl.off_h),
-            num_tokens,
-            self.local_cfg.vocab_size,
-            self.local_cfg.hidden_size,
-            self.backend.compute_stream(),
-        );
-    }
-
-    unsafe fn emit_rank0_lm_head_and_bcast(
-        &self,
-        head: &HeadPartHold,
-        last_h_ptr: *const c_void,
-        sampling: &LlmSamplingParams,
-        scratch: &LinearScratch,
-    ) -> Result<()> {
-        let stream = self.backend.compute_stream();
-        if self.rank == 0 {
-            let (_, lm_sp, _) = self
-                .head
-                .lm_head
-                .as_ref()
-                .context("TP rank 0 holds no output head")?;
-            exec_linear_gemv_m1(
-                &self.backend,
-                lm_sp,
-                head.lm_head,
-                last_h_ptr,
-                InputAct::RmsNorm,
-                head.final_norm,
-                self.local_cfg.rms_norm_eps,
-                std::ptr::null_mut(),
-                self.ws.ptr_offset(self.wsl.off_logits),
-                scratch,
-            )?;
-            dk_llm_sample_token_bf16(
-                self.ws.ptr_offset(self.wsl.off_logits),
-                self.ws.ptr_offset(self.wsl.off_sampler_scratch),
-                self.ws.ptr_offset(self.wsl.off_cur_tok) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_gen_ids) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_step_idx) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_cache_pos) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_rng_state) as *mut u64,
-                self.local_cfg.vocab_size as i32,
-                self.wsl.max_gen_steps as i32,
-                i32::from(sampling.do_sample),
-                sampling.temperature,
-                sampling.top_k as i32,
-                sampling.top_p,
-                stream,
-            );
-        }
-        if self.world_size > 1 {
-            let (tok_seq, tok_ready, tok_ring) = self.clique.token_bcast_ptrs(self.rank);
-            dk_mgpu_bcast_sampled_token(
-                self.ws.ptr_offset(self.wsl.off_cur_tok) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_gen_ids) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_step_idx) as *mut i32,
-                self.ws.ptr_offset(self.wsl.off_cache_pos) as *mut i32,
-                tok_ring,
-                tok_seq,
-                tok_ready,
-                self.rank as i32,
-                self.wsl.max_gen_steps as i32,
-                stream,
-            );
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn exec_one_tp_decode_layer(
-        be: &CudaBackend,
-        clique: &MultiGpuCommClique,
-        rank: usize,
-        world_size: usize,
-        cfg: &LlmArchConfig,
-        sp: &LlmBlockSpec,
-        blob_ptr: *const c_void,
-        k_cache: *mut c_void,
-        v_cache: *mut c_void,
-        max_seq_len: usize,
-        ws: &ManagedWorkspace,
-        wsl: &LlmWorkspaceLayout,
-        scratch: &LinearScratch,
-    ) -> Result<()> {
-        let stream = be.compute_stream();
-        let base_u8 = blob_ptr as *const u8;
-        let q_dim = cfg.num_q_heads * cfg.head_dim;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let h_ptr = ws.ptr_offset(wsl.off_h);
-        let qkv_ptr = ws.ptr_offset(wsl.off_qkv);
-        let attn_ptr = ws.ptr_offset(wsl.off_attn);
-        let gate_up_ptr = ws.ptr_offset(wsl.off_gate_up);
-        let tp_part_ptr = ws.ptr_offset(wsl.off_tp_part);
-        let (ar_seq, ar_ready, ar_ack) = clique.allreduce_1cta_ptrs(rank);
-        let ring_ptrs = clique.ring_ptrs_dev();
-        let ring_stride = clique.small_ring_stride_elems() as i32;
-
-        exec_linear_gemv_m1(
-            be,
-            &sp.qkv,
-            blob_ptr,
-            h_ptr,
-            InputAct::RmsNorm,
-            base_u8.add(sp.in_norm_off) as *const c_void,
-            cfg.rms_norm_eps,
-            std::ptr::null_mut(),
-            qkv_ptr,
-            scratch,
-        )?;
-
-        let q_ptr = qkv_ptr;
-        let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
-        let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-        let qn_ptr = sp
-            .q_norm_off
-            .map(|o| base_u8.add(o) as *const c_void)
-            .unwrap_or(std::ptr::null());
-        let kn_ptr = sp
-            .k_norm_off
-            .map(|o| base_u8.add(o) as *const c_void)
-            .unwrap_or(std::ptr::null());
-
-        dk_qk_rms_rope_decode_bf16(
-            q_ptr,
-            k_ptr,
-            qn_ptr,
-            kn_ptr,
-            ws.ptr_offset(wsl.off_cos) as *const f32,
-            ws.ptr_offset(wsl.off_sin) as *const f32,
-            ws.ptr_offset(wsl.off_cache_pos) as *const i32,
-            cfg.num_q_heads as i32,
-            cfg.num_kv_heads as i32,
-            cfg.head_dim as i32,
-            max_seq_len as i32,
-            cfg.rms_norm_eps,
-            0,
-            stream,
-        );
-
-        let ran_fa2 = dk_fa2_splitkv_decode(
-            q_ptr,
-            k_cache,
-            v_cache,
-            (max_seq_len * kv_dim) as i64,
-            kv_dim as i64,
-            cfg.head_dim as i64,
-            k_ptr,
-            v_ptr,
-            kv_dim as i64,
-            kv_dim as i64,
-            cfg.head_dim as i64,
-            ws.ptr_offset(wsl.off_cache_pos) as *const i32,
-            attn_ptr,
-            ws.ptr_offset(wsl.off_splitkv),
-            1,
-            max_seq_len as i32,
-            cfg.num_q_heads as i32,
-            cfg.num_kv_heads as i32,
-            cfg.head_dim as i32,
-            0,
-            1,
-            stream,
-        );
-        if !ran_fa2 {
-            dk_gqa_decode_fallback_bf16(
-                q_ptr,
-                k_cache,
-                v_cache,
-                k_ptr,
-                v_ptr,
-                ws.ptr_offset(wsl.off_cache_pos) as *const i32,
-                attn_ptr,
-                max_seq_len as i32,
-                cfg.num_q_heads as i32,
-                cfg.num_kv_heads as i32,
-                cfg.head_dim as i32,
-                stream,
-            );
-        }
-
-        // Row-sharded `o_proj` -> `tp_part_ptr`, then 1-CTA P2P `AllReduce` + `h_ptr` residual!
-        exec_linear_gemv_m1(
-            be,
-            &sp.o_proj,
-            blob_ptr,
-            attn_ptr,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            std::ptr::null_mut(),
-            tp_part_ptr,
-            scratch,
-        )?;
-        dk_mgpu_allreduce_1cta_bf16(
-            tp_part_ptr,
-            h_ptr,
-            h_ptr,
-            ring_ptrs.as_ptr(),
-            ar_seq,
-            ar_ready,
-            ar_ack,
-            rank as i32,
-            world_size as i32,
-            ring_stride,
-            cfg.hidden_size as i32,
-            stream,
-        );
-
-        exec_linear_gemv_m1(
-            be,
-            &sp.gate_up,
-            blob_ptr,
-            h_ptr,
-            InputAct::RmsNorm,
-            base_u8.add(sp.post_norm_off) as *const c_void,
-            cfg.rms_norm_eps,
-            std::ptr::null_mut(),
-            gate_up_ptr,
-            scratch,
-        )?;
-
-        // Row-sharded `down_proj` -> `tp_part_ptr`, then 1-CTA P2P `AllReduce` + `h_ptr` residual!
-        exec_linear_gemv_m1(
-            be,
-            &sp.down_proj,
-            blob_ptr,
-            gate_up_ptr,
-            InputAct::SwiGlu,
-            std::ptr::null(),
-            0.0,
-            std::ptr::null_mut(),
-            tp_part_ptr,
-            scratch,
-        )?;
-        dk_mgpu_allreduce_1cta_bf16(
-            tp_part_ptr,
-            h_ptr,
-            h_ptr,
-            ring_ptrs.as_ptr(),
-            ar_seq,
-            ar_ready,
-            ar_ack,
-            rank as i32,
-            world_size as i32,
-            ring_stride,
-            cfg.hidden_size as i32,
-            stream,
-        );
-        Ok(())
-    }
-
-    fn run_generate(
-        &mut self,
-        prompt_ids: &[i32],
-        sampling: &LlmSamplingParams,
-        sync_barrier: &std::sync::Barrier,
-    ) -> Result<Option<(Vec<i32>, f64, f64, f64, bool, usize)>> {
-        let out = self.run_generate_in_scratch(prompt_ids, sampling, sync_barrier);
-        self.leave_scratch_idle();
-        out
-    }
-
-    fn run_generate_in_scratch(
-        &mut self,
-        prompt_ids: &[i32],
-        sampling: &LlmSamplingParams,
-        sync_barrier: &std::sync::Barrier,
-    ) -> Result<Option<(Vec<i32>, f64, f64, f64, bool, usize)>> {
-        self.backend.bind_thread();
-        let p_len = prompt_ids.len();
-        let max_new = sampling.max_new_tokens;
-        let stream = self.backend.compute_stream();
-        let q_dim = self.local_cfg.num_q_heads * self.local_cfg.head_dim;
-        let kv_dim = self.local_cfg.num_kv_heads * self.local_cfg.head_dim;
-        let qkv_dim = q_dim + 2 * kv_dim;
-
-        // Mapping the scratch and placing the head can fail; they are inside what the other
-        // ranks wait for, so a rank that fails here still meets them at the barrier.
-        let pre_res = (|| -> Result<(bool, HeadPartHold, LinearScratch)> {
-            self.take_scratch()?;
-            let head = self.head.hold(&self.streamer)?;
-            let scratch = self.scratch();
-            // Prewarm prefill GEMMs for `p_len` outside graph capture
-            if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
-                let sp0 = &self.specs[0];
-                let b0 = dummy_blob as *const u8;
-                unsafe {
-                    prewarm_linear_exec(
-                        &self.backend,
-                        &sp0.qkv,
-                        dummy_blob,
-                        self.ws.ptr_offset(self.wsl.off_h),
-                        p_len,
-                        DType::BF16,
-                        InputAct::RmsNorm,
-                        b0.add(sp0.in_norm_off) as *const c_void,
-                        self.ws.ptr_offset(self.wsl.off_qkv),
-                        &scratch,
-                    )?;
-                    prewarm_linear_exec(
-                        &self.backend,
-                        &sp0.o_proj,
-                        dummy_blob,
-                        self.ws.ptr_offset(self.wsl.off_attn),
-                        p_len,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        self.clique.large_rank_ptr(self.rank),
-                        &scratch,
-                    )?;
-                    prewarm_linear_exec(
-                        &self.backend,
-                        &sp0.gate_up,
-                        dummy_blob,
-                        self.ws.ptr_offset(self.wsl.off_h),
-                        p_len,
-                        DType::BF16,
-                        InputAct::RmsNorm,
-                        b0.add(sp0.post_norm_off) as *const c_void,
-                        self.ws.ptr_offset(self.wsl.off_gate_up),
-                        &scratch,
-                    )?;
-                    prewarm_linear_exec(
-                        &self.backend,
-                        &sp0.down_proj,
-                        dummy_blob,
-                        self.ws.ptr_offset(self.wsl.off_gate_up),
-                        p_len,
-                        DType::BF16,
-                        InputAct::SwiGlu,
-                        std::ptr::null(),
-                        self.clique.large_rank_ptr(self.rank),
-                        &scratch,
-                    )?;
-                    if let Some((_, lm_sp, _)) = &self.head.lm_head {
-                        let _ = prewarm_linear(&self.backend, lm_sp, 1);
-                    }
-                }
-            }
-
-            if !self.backend.is_capturing_graph()
-                && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
-            {
-                self.cached_decode_graph = None;
-            }
-            let resident_ptrs = self.streamer.all_resident_ptrs();
-            let whole_model_graph = resident_ptrs.is_some();
-            if !whole_model_graph {
-                self.cached_decode_graph = None;
-            }
-            if let Some(ref ptrs) = resident_ptrs {
-                let g_key = decode_graph_key(
-                    sampling,
-                    ptrs,
-                    &[
-                        head.embed as usize,
-                        head.lm_head as usize,
-                        self.ws.ptr_offset(0) as usize,
-                        self.kv_cache_gpu.ptr_offset(0) as usize,
-                    ],
-                );
-                if self.cached_decode_graph.as_ref().map(|(k, _)| k) != Some(&g_key) {
-                    self.backend.sync_all()?;
-                    self.backend.begin_graph_capture()?;
-                    unsafe {
-                        self.emit_embed(&head, self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
-                        for (bi, &blob_ptr) in ptrs.iter().enumerate() {
-                            let (kc, vc) = self.layer_kv_ptrs(bi);
-                            Self::exec_one_tp_decode_layer(
-                                &self.backend,
-                                &self.clique,
-                                self.rank,
-                                self.world_size,
-                                &self.local_cfg,
-                                &self.specs[bi],
-                                blob_ptr,
-                                kc,
-                                vc,
-                                self.wsl.max_seq_len,
-                                &self.ws,
-                                &self.wsl,
-                                &scratch,
-                            )?;
-                        }
-                        self.emit_rank0_lm_head_and_bcast(
-                            &head,
-                            self.ws.ptr_offset(self.wsl.off_h),
-                            sampling,
-                            &scratch,
-                        )?;
-                    }
-                    let graph = self.backend.end_graph_capture()?;
-                    self.cached_decode_graph = Some((g_key, graph));
-                }
-            }
-            self.backend.sync_all()?;
-            Ok((whole_model_graph, head, scratch))
-        })();
-        if pre_res.is_err() {
-            self.clique.mark_rank_failed(self.rank);
-        }
-        sync_barrier.wait();
-        let (whole_model_graph, head, scratch) = pre_res?;
-        if self.clique.any_rank_failed() {
-            bail!("Peer TP rank failed during prewarm / CUgraph capture");
-        }
-
-        // Stage 1: Batched TP Prefill
-        let t_wall0 = Instant::now();
-        self.ws
-            .upload_slice(self.wsl.off_prompt_ids, prompt_ids, stream)?;
-        self.ws
-            .upload_slice(self.wsl.off_step_idx, &[0i32], stream)?;
-        self.ws
-            .upload_slice(self.wsl.off_cache_pos, &[(p_len as i32) - 1], stream)?;
-        self.ws.upload_slice(
-            self.wsl.off_rng_state,
-            &[sampling.seed ^ 0x9e37_79b9_7f4a_7c15u64],
-            stream,
-        )?;
-        unsafe {
-            self.emit_embed(
-                &head,
-                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
-                p_len,
-            );
-        }
-
-        let cfg_ref = &self.local_cfg;
-        let specs_ref = &self.specs;
-        let ws_ref = &self.ws;
-        let wsl_ref = &self.wsl;
-        let kv_ref = &self.kv_cache_gpu;
-        let kv_stride_elems = self.layer_kv_stride_elems;
-        let clique_ref = &self.clique;
-        let rank = self.rank;
-        let world_size = self.world_size;
-
-        self.streamer.run_all(None, |bi, blob_ptr, be| unsafe {
-            let sp = &specs_ref[bi];
-            let s_ptr = be.compute_stream();
-            let base_u8 = blob_ptr as *const u8;
-            let h_ptr = ws_ref.ptr_offset(wsl_ref.off_h);
-            let qkv_ptr = ws_ref.ptr_offset(wsl_ref.off_qkv);
-            let attn_ptr = ws_ref.ptr_offset(wsl_ref.off_attn);
-            let gate_up_ptr = ws_ref.ptr_offset(wsl_ref.off_gate_up);
-            let my_large = clique_ref.large_rank_ptr(rank);
-            let (bar_seq, bar_ready) = clique_ref.barrier_ptrs(rank);
-            let sc = LinearScratch {
-                q_act_i8: ws_ref.ptr_offset(wsl_ref.off_qi8) as *mut i8,
-                row_scales: ws_ref.ptr_offset(wsl_ref.off_rsc) as *mut f32,
-                c_i32: ws_ref.ptr_offset(wsl_ref.off_ci32) as *mut i32,
-                act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
-            };
-
-            exec_linear(
-                be,
-                &sp.qkv,
-                blob_ptr,
-                h_ptr,
-                p_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(sp.in_norm_off) as *const c_void,
-                cfg_ref.rms_norm_eps,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                qkv_ptr,
-                &sc,
-            )?;
-
-            let q_ptr = qkv_ptr;
-            let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
-            let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-            let qn_ptr = sp
-                .q_norm_off
-                .map(|o| base_u8.add(o) as *const c_void)
-                .unwrap_or(std::ptr::null());
-            let kn_ptr = sp
-                .k_norm_off
-                .map(|o| base_u8.add(o) as *const c_void)
-                .unwrap_or(std::ptr::null());
-
-            dk_qk_rms_rope_split_half_bf16(
-                q_ptr,
-                qkv_dim as i64,
-                k_ptr,
-                qkv_dim as i64,
-                qn_ptr,
-                kn_ptr,
-                ws_ref.ptr_offset(wsl_ref.off_cos) as *const f32,
-                ws_ref.ptr_offset(wsl_ref.off_sin) as *const f32,
-                p_len as i64,
-                cfg_ref.num_q_heads as i32,
-                cfg_ref.num_kv_heads as i32,
-                cfg_ref.head_dim as i32,
-                cfg_ref.head_dim as i32,
-                cfg_ref.rms_norm_eps,
-                0,
-                s_ptr,
-            );
-
-            let layer_bytes = 2 * kv_stride_elems * 2;
-            let kc_ptr = kv_ref.ptr_offset(bi * layer_bytes);
-            let vc_ptr = kv_ref.ptr_offset(bi * layer_bytes + kv_stride_elems * 2);
-            dk_kv_cache_write_prefill_bf16(
-                k_ptr,
-                v_ptr,
-                qkv_dim as i64,
-                kc_ptr,
-                vc_ptr,
-                0,
-                p_len as i32,
-                kv_dim as i32,
-                s_ptr,
-            );
-
-            flash_attn_bf16_checked(
-                q_ptr,
-                p_len * qkv_dim,
-                qkv_dim,
-                k_ptr,
-                p_len * qkv_dim,
-                qkv_dim,
-                v_ptr,
-                p_len * qkv_dim,
-                qkv_dim,
-                attn_ptr,
-                1,
-                p_len,
-                p_len,
-                cfg_ref.num_q_heads,
-                cfg_ref.num_kv_heads,
-                cfg_ref.head_dim,
-                true,
-                s_ptr,
-            )?;
-
-            exec_linear(
-                be,
-                &sp.o_proj,
-                blob_ptr,
-                attn_ptr,
-                p_len,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                my_large,
-                &sc,
-            )?;
-            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, s_ptr);
-            dk_mgpu_reduce_peers_bf16(
-                clique_ref.large_ptrs_dev().as_ptr(),
-                h_ptr,
-                h_ptr,
-                world_size as i32,
-                (p_len * cfg_ref.hidden_size) as i64,
-                s_ptr,
-            );
-            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, s_ptr);
-
-            exec_linear(
-                be,
-                &sp.gate_up,
-                blob_ptr,
-                h_ptr,
-                p_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(sp.post_norm_off) as *const c_void,
-                cfg_ref.rms_norm_eps,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                gate_up_ptr,
-                &sc,
-            )?;
-
-            exec_linear(
-                be,
-                &sp.down_proj,
-                blob_ptr,
-                gate_up_ptr,
-                p_len,
-                DType::BF16,
-                InputAct::SwiGlu,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                my_large,
-                &sc,
-            )?;
-            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, s_ptr);
-            dk_mgpu_reduce_peers_bf16(
-                clique_ref.large_ptrs_dev().as_ptr(),
-                h_ptr,
-                h_ptr,
-                world_size as i32,
-                (p_len * cfg_ref.hidden_size) as i64,
-                s_ptr,
-            );
-            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, s_ptr);
-            Ok(())
-        })?;
-
-        unsafe {
-            let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
-                .add((p_len - 1) * self.local_cfg.hidden_size * 2)
-                as *const c_void;
-            self.emit_rank0_lm_head_and_bcast(&head, last_h, sampling, &scratch)?;
-        }
-        self.backend.sync_compute()?;
-        sync_barrier.wait();
-        let prefill_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
-
-        // Stage 2: Synchronized Whole-Model `CUgraph` TP Decode!
-        let decode_steps = max_new.saturating_sub(1);
-        let t_dec0 = Instant::now();
-        if decode_steps > 0 {
-            if let Some((_, ref graph)) = self.cached_decode_graph {
-                for _ in 0..decode_steps {
-                    self.backend.launch_graph(graph)?;
-                }
-            } else {
-                let max_seq = self.wsl.max_seq_len;
-                for _ in 0..decode_steps {
-                    unsafe {
-                        self.emit_embed(&head, self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
-                    }
-                    let cfg_r = &self.local_cfg;
-                    let sp_r = &self.specs;
-                    let ws_r = &self.ws;
-                    let wsl_r = &self.wsl;
-                    let kv_r = &self.kv_cache_gpu;
-                    let kv_se = self.layer_kv_stride_elems;
-                    let cl_r = &self.clique;
-                    self.streamer
-                        .run_all(Some(0xDEC0_DE02), |bi, blob_ptr, be| unsafe {
-                            let layer_bytes = 2 * kv_se * 2;
-                            let kc = kv_r.ptr_offset(bi * layer_bytes);
-                            let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
-                            let sc = LinearScratch {
-                                q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
-                                row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
-                                c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
-                                act_buf: ws_r.ptr_offset(wsl_r.off_act),
-                            };
-                            Self::exec_one_tp_decode_layer(
-                                be, cl_r, rank, world_size, cfg_r, &sp_r[bi], blob_ptr, kc, vc,
-                                max_seq, ws_r, wsl_r, &sc,
-                            )
-                        })?;
-                    unsafe {
-                        self.emit_rank0_lm_head_and_bcast(
-                            &head,
-                            self.ws.ptr_offset(self.wsl.off_h),
-                            sampling,
-                            &scratch,
-                        )?;
-                    }
-                }
-            }
-        }
-        self.backend.sync_compute()?;
-        sync_barrier.wait();
-        let decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
-        let total_gen_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
-
-        if self.rank == 0 {
-            let gen_ids = self.ws.download_vec::<i32>(self.wsl.off_gen_ids, max_new)?;
-            Ok(Some((
-                gen_ids,
-                prefill_ms,
-                decode_ms,
-                total_gen_ms,
-                whole_model_graph,
-                self.streamer.num_resident(),
-            )))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-enum TpWorkerCmd {
-    Generate {
-        prompt_ids: Arc<Vec<i32>>,
-        sampling: LlmSamplingParams,
-        barrier: Arc<std::sync::Barrier>,
-        reply_rank0:
-            Option<std::sync::mpsc::Sender<Result<(Vec<i32>, f64, f64, f64, bool, usize)>>>,
-        reply_other: Option<std::sync::mpsc::Sender<Result<()>>>,
-    },
-    Shutdown,
-}
-
-enum MultiGpuLlmBackend {
-    TensorParallel {
-        senders: Vec<std::sync::mpsc::Sender<TpWorkerCmd>>,
-        handles: Vec<std::thread::JoinHandle<()>>,
-    },
-    PipelineParallel {
-        clique: Arc<MultiGpuCommClique>,
-        stages: Vec<Qwen3LlmModel>,
-    },
-}
-
-/// Multi-GPU Autoregressive LLM Engine supporting both:
-/// - **`LlmParallelMode::TensorParallel` (`TP = 2, 4`)**: Per-rank whole-model `CUgraph` decode with
-///   1-CTA P2P `dk_mgpu_allreduce_1cta_bf16` multiplying effective HBM decode bandwidth across GPUs!
-/// - **`LlmParallelMode::PipelineParallel` (`PP = 2..=8`)**: Contiguous layer range partitioning with
-///   asynchronous P2P stream event chaining (`0` CPU sync per token, fits 32B-72B models across heterogeneous rigs).
+/// The shards of one model on several GPUs, loaded together and generating together: the
+/// ranks of a tensor parallel workgroup, or the stages of a pipeline.
 pub struct Qwen3MultiGpuEngine {
     mode: LlmParallelMode,
-    world_size: usize,
-    cfg: LlmArchConfig,
-    max_prefill: usize,
-    max_seq_len: usize,
+    /// What connects the shards' devices.
+    clique: Option<Arc<MultiGpuCommClique>>,
+    shards: Vec<Qwen3LlmModel>,
     load_s: f64,
-    inner: MultiGpuLlmBackend,
 }
 
 impl Qwen3MultiGpuEngine {
+    /// Loads the model across the first `num_gpus` devices, each with `per_gpu_budget_bytes`:
+    /// as tensor parallel ranks that each hold a slice of every layer, or as pipeline stages
+    /// that each hold an equal share of the layers.
     pub fn load(
         num_gpus: usize,
         per_gpu_budget_bytes: usize,
@@ -3146,12 +2563,10 @@ impl Qwen3MultiGpuEngine {
     ) -> Result<Self> {
         let t0 = Instant::now();
         if num_gpus == 0 {
-            bail!("Qwen3MultiGpuEngine requires num_gpus >= 1");
+            bail!("a language model workgroup needs at least 1 GPU");
         }
-        let ckpt_buf = ckpt_path.as_ref().to_path_buf();
-        let st_probe = SafetensorsFile::open(&ckpt_buf)?;
-        let cfg = detect_llm_arch(&st_probe, opts)?;
-        drop(st_probe);
+        let ckpt_path = ckpt_path.as_ref();
+        let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
 
         let max_seq_len = opts.max_seq_len.max(256);
         let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
@@ -3159,396 +2574,72 @@ impl Qwen3MultiGpuEngine {
 
         let avail = CudaBackend::device_count();
         if avail < num_gpus {
-            bail!("Qwen3MultiGpuEngine requested {num_gpus} GPUs, only {avail} visible");
+            bail!("a language model workgroup of {num_gpus} GPUs was asked for, only {avail} visible");
         }
         let mut backends = Vec::with_capacity(num_gpus);
         for ord in 0..num_gpus {
             backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
         }
-        let clique = MultiGpuCommClique::new(backends, cfg.hidden_size.max(8192), large_cap)?;
+        let clique =
+            MultiGpuCommClique::new(backends.clone(), cfg.hidden_size.max(8192), large_cap)?;
 
-        match mode {
-            LlmParallelMode::TensorParallel => {
-                if cfg.num_q_heads % num_gpus != 0
-                    || cfg.num_kv_heads % num_gpus != 0
-                    || cfg.intermediate_size % num_gpus != 0
-                {
-                    bail!(
-                        "TP={num_gpus} requires q_heads ({}), kv_heads ({}), intermediate ({}) divisible by {num_gpus}",
-                        cfg.num_q_heads,
-                        cfg.num_kv_heads,
-                        cfg.intermediate_size
-                    );
-                }
-                let mut senders = Vec::with_capacity(num_gpus);
-                let mut handles = Vec::with_capacity(num_gpus);
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(usize, Result<usize>)>();
-
-                for rank in 0..num_gpus {
-                    let (tx, rx) = std::sync::mpsc::channel::<TpWorkerCmd>();
-                    let r_tx = ready_tx.clone();
-                    let cl_clone = Arc::clone(&clique);
-                    let cfg_clone = cfg.clone();
-                    let ckpt_clone = ckpt_buf.clone();
-                    let handle = std::thread::Builder::new()
-                        .name(format!("dk-llm-tp-{rank}"))
-                        .spawn(move || {
-                            let init = (|| -> Result<TpRankWorkerState> {
-                                let be = Arc::clone(cl_clone.backend(rank));
-                                be.bind_thread();
-                                let st = SafetensorsFile::open(&ckpt_clone)?;
-                                let mut local_cfg = cfg_clone.clone();
-                                local_cfg.num_q_heads /= num_gpus;
-                                local_cfg.num_kv_heads /= num_gpus;
-                                local_cfg.intermediate_size /= num_gpus;
-
-                                let (head, stem) = LlmHeadPart::build(
-                                    &be,
-                                    &ckpt_clone,
-                                    &st,
-                                    &cfg_clone,
-                                    true,
-                                    rank == 0,
-                                )?;
-
-                                let layer_kv_stride_elems =
-                                    max_seq_len * local_cfg.num_kv_heads * local_cfg.head_dim;
-                                let kv_total_bytes =
-                                    local_cfg.num_layers * 2 * layer_kv_stride_elems * 2;
-                                let mut kv_cache_gpu = ManagedWorkspace::new(&be);
-                                kv_cache_gpu.fit(kv_total_bytes)?;
-                                kv_cache_gpu.zero_async(be.compute_stream())?;
-
-                                let wsl = LlmWorkspaceLayout::plan(
-                                    &local_cfg,
-                                    max_prefill,
-                                    max_seq_len,
-                                    max_seq_len,
-                                    1,
-                                );
-                                let mut ws = ManagedWorkspace::new(&be);
-                                ws.fit(wsl.total_bytes)?;
-                                ws.zero_async(be.compute_stream())?;
-
-                                let (cos_tab, sin_tab) = build_rope_tables_1d(
-                                    max_seq_len,
-                                    local_cfg.head_dim,
-                                    local_cfg.rope_theta,
-                                );
-                                ws.upload_slice(wsl.off_cos, &cos_tab, be.compute_stream())?;
-                                ws.upload_slice(wsl.off_sin, &sin_tab, be.compute_stream())?;
-
-                                let q_dim = local_cfg.num_q_heads * local_cfg.head_dim;
-                                let kv_dim = local_cfg.num_kv_heads * local_cfg.head_dim;
-                                let mut block_caps = Vec::with_capacity(local_cfg.num_layers);
-                                for bi in 0..local_cfg.num_layers {
-                                    let lp = format!("{}layers.{bi}", cfg_clone.key_prefix);
-                                    let full_lb = estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.self_attn.q_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.self_attn.k_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.self_attn.v_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.self_attn.o_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.mlp.gate_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.mlp.up_proj"),
-                                        DType::BF16,
-                                    )? + estimate_packed_linear_bytes(
-                                        &st,
-                                        &format!("{lp}.mlp.down_proj"),
-                                        DType::BF16,
-                                    )?;
-                                    block_caps.push(full_lb / num_gpus + (3 << 20));
-                                }
-
-                                // Built from the checkpoint by path, so a block given back
-                                // when host memory runs short is packed again from the file.
-                                let (specs, mut streamer) = {
-                                    let cfg = cfg_clone.clone();
-                                    BlockStreamer::build_streaming_from_checkpoint(
-                                        &be,
-                                        &ckpt_clone,
-                                        &format!("qwen3_llm.tp{rank}of{num_gpus}.layers"),
-                                        &block_caps,
-                                        16 << 20,
-                                        move |st, bi, sw| {
-                                            let tp = TpShardConfig {
-                                                rank,
-                                                world_size: num_gpus,
-                                            };
-                                            pack_llm_block(st, &cfg, bi, tp, sw)
-                                        },
-                                    )?
-                                };
-                                if let Some(stem) = stem {
-                                    streamer.attach_stem(stem);
-                                }
-
-                                // Prewarm decode GEMV kernels outside CUgraph capture
-                                let scratch = LinearScratch {
-                                    q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
-                                    row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
-                                    c_i32: ws.ptr_offset(wsl.off_ci32) as *mut i32,
-                                    act_buf: ws.ptr_offset(wsl.off_act),
-                                };
-                                if let Some(dummy_blob) = streamer.any_block_or_slot_ptr() {
-                                    let sp0 = &specs[0];
-                                    let b0 = dummy_blob as *const u8;
-                                    unsafe {
-                                        exec_linear_gemv_m1(
-                                            &be,
-                                            &sp0.qkv,
-                                            dummy_blob,
-                                            ws.ptr_offset(wsl.off_h),
-                                            InputAct::RmsNorm,
-                                            b0.add(sp0.in_norm_off) as *const c_void,
-                                            local_cfg.rms_norm_eps,
-                                            std::ptr::null_mut(),
-                                            ws.ptr_offset(wsl.off_qkv),
-                                            &scratch,
-                                        )?;
-                                        exec_linear_gemv_m1(
-                                            &be,
-                                            &sp0.o_proj,
-                                            dummy_blob,
-                                            ws.ptr_offset(wsl.off_attn),
-                                            InputAct::None,
-                                            std::ptr::null(),
-                                            0.0,
-                                            std::ptr::null_mut(),
-                                            ws.ptr_offset(wsl.off_tp_part),
-                                            &scratch,
-                                        )?;
-                                        exec_linear_gemv_m1(
-                                            &be,
-                                            &sp0.gate_up,
-                                            dummy_blob,
-                                            ws.ptr_offset(wsl.off_h),
-                                            InputAct::RmsNorm,
-                                            b0.add(sp0.post_norm_off) as *const c_void,
-                                            local_cfg.rms_norm_eps,
-                                            std::ptr::null_mut(),
-                                            ws.ptr_offset(wsl.off_gate_up),
-                                            &scratch,
-                                        )?;
-                                        exec_linear_gemv_m1(
-                                            &be,
-                                            &sp0.down_proj,
-                                            dummy_blob,
-                                            ws.ptr_offset(wsl.off_gate_up),
-                                            InputAct::SwiGlu,
-                                            std::ptr::null(),
-                                            0.0,
-                                            std::ptr::null_mut(),
-                                            ws.ptr_offset(wsl.off_tp_part),
-                                            &scratch,
-                                        )?;
-                                        let kc0 = kv_cache_gpu.ptr_offset(0);
-                                        let vc0 =
-                                            kv_cache_gpu.ptr_offset(layer_kv_stride_elems * 2);
-                                        let q_ptr = ws.ptr_offset(wsl.off_qkv);
-                                        let k_ptr =
-                                            (q_ptr as *mut u8).add(q_dim * 2) as *const c_void;
-                                        let v_ptr = (q_ptr as *mut u8).add((q_dim + kv_dim) * 2)
-                                            as *const c_void;
-                                        let _ = dk_fa2_splitkv_decode(
-                                            q_ptr,
-                                            kc0,
-                                            vc0,
-                                            (wsl.max_seq_len * kv_dim) as i64,
-                                            kv_dim as i64,
-                                            local_cfg.head_dim as i64,
-                                            k_ptr,
-                                            v_ptr,
-                                            kv_dim as i64,
-                                            kv_dim as i64,
-                                            local_cfg.head_dim as i64,
-                                            ws.ptr_offset(wsl.off_cache_pos) as *const i32,
-                                            ws.ptr_offset(wsl.off_attn),
-                                            ws.ptr_offset(wsl.off_splitkv),
-                                            1,
-                                            wsl.max_seq_len as i32,
-                                            local_cfg.num_q_heads as i32,
-                                            local_cfg.num_kv_heads as i32,
-                                            local_cfg.head_dim as i32,
-                                            0,
-                                            1,
-                                            be.compute_stream(),
-                                        );
-                                    }
-                                }
-                                be.sync_all()?;
-                                kv_cache_gpu.leave_idle();
-                                ws.leave_idle();
-
-                                Ok(TpRankWorkerState {
-                                    rank,
-                                    world_size: num_gpus,
-                                    clique: cl_clone,
-                                    backend: be,
-                                    local_cfg,
-                                    head,
-                                    specs,
-                                    streamer,
-                                    kv_cache_gpu,
-                                    layer_kv_stride_elems,
-                                    ws,
-                                    wsl,
-                                    cached_decode_graph: None,
-                                })
-                            })();
-
-                            let mut state = match init {
-                                Ok(s) => {
-                                    let _ = r_tx.send((rank, Ok(s.streamer.num_resident())));
-                                    s
-                                }
-                                Err(e) => {
-                                    let _ = r_tx.send((rank, Err(e)));
-                                    return;
-                                }
-                            };
-
-                            while let Ok(cmd) = rx.recv() {
-                                match cmd {
-                                    TpWorkerCmd::Generate {
-                                        prompt_ids,
-                                        sampling,
-                                        barrier,
-                                        reply_rank0,
-                                        reply_other,
-                                    } => {
-                                        let res =
-                                            state.run_generate(&prompt_ids, &sampling, &barrier);
-                                        match res {
-                                            Ok(Some(r0_data)) => {
-                                                if let Some(tx0) = reply_rank0 {
-                                                    let _ = tx0.send(Ok(r0_data));
-                                                }
-                                            }
-                                            Ok(None) => {
-                                                if let Some(txo) = reply_other {
-                                                    let _ = txo.send(Ok(()));
-                                                }
-                                            }
-                                            Err(e) => {
-                                                state.clique.mark_rank_failed(rank);
-                                                if let Some(tx0) = reply_rank0 {
-                                                    let _ = tx0.send(Err(e));
-                                                } else if let Some(txo) = reply_other {
-                                                    let _ = txo.send(Err(e));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    TpWorkerCmd::Shutdown => break,
-                                }
-                            }
-                        })?;
-                    senders.push(tx);
-                    handles.push(handle);
-                }
-                drop(ready_tx);
-
-                let mut init_err: Option<anyhow::Error> = None;
-                for _ in 0..num_gpus {
-                    match ready_rx.recv() {
-                        Ok((_, Ok(_))) => {}
-                        Ok((r, Err(e))) => {
-                            if init_err.is_none() {
-                                init_err = Some(e.context(format!("TP rank {r} load failed")));
-                            }
-                        }
-                        Err(e) => {
-                            if init_err.is_none() {
-                                init_err = Some(anyhow::anyhow!("TP worker closed: {e}"));
-                            }
-                        }
+        let mut parts = Vec::with_capacity(num_gpus);
+        for rank in 0..num_gpus {
+            parts.push(match mode {
+                LlmParallelMode::TensorParallel => ShardPart::TpRank {
+                    tp: TpShardConfig::new(rank, num_gpus)?,
+                    clique: Arc::clone(&clique),
+                },
+                LlmParallelMode::PipelineParallel => {
+                    if cfg.num_layers < num_gpus {
+                        bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
+                    }
+                    ShardPart::Stage {
+                        index: rank,
+                        of: num_gpus,
+                        layers: (rank * cfg.num_layers) / num_gpus
+                            ..((rank + 1) * cfg.num_layers) / num_gpus,
                     }
                 }
-                if let Some(err) = init_err {
-                    for tx in &senders {
-                        let _ = tx.send(TpWorkerCmd::Shutdown);
-                    }
-                    for h in handles {
-                        let _ = h.join();
-                    }
-                    return Err(err);
-                }
-
-                Ok(Self {
-                    mode,
-                    world_size: num_gpus,
-                    cfg,
-                    max_prefill,
-                    max_seq_len,
-                    load_s: t0.elapsed().as_secs_f64(),
-                    inner: MultiGpuLlmBackend::TensorParallel {
-                        senders,
-                        handles,
-                    },
-                })
-            }
-            LlmParallelMode::PipelineParallel => {
-                if cfg.num_layers < num_gpus {
-                    bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
-                }
-                // The stages load at the same time, each on a thread bound to its device.
-                let stage_results: Vec<Result<Qwen3LlmModel>> = std::thread::scope(|s| {
-                    let mut jhs = Vec::with_capacity(num_gpus);
-                    for rank in 0..num_gpus {
-                        let be = Arc::clone(clique.backend(rank));
-                        let ckpt = ckpt_buf.as_path();
-                        let layers = (rank * cfg.num_layers) / num_gpus
-                            ..((rank + 1) * cfg.num_layers) / num_gpus;
-                        jhs.push(s.spawn(move || {
-                            Qwen3LlmModel::load_part(
-                                &be,
-                                ckpt,
-                                opts,
-                                ShardPart::Stage {
-                                    index: rank,
-                                    of: num_gpus,
-                                    layers,
-                                },
-                            )
-                        }));
-                    }
-                    jhs.into_iter()
-                        .map(|jh| jh.join().expect("PP init thread panicked"))
-                        .collect()
-                });
-                let stages = stage_results.into_iter().collect::<Result<Vec<_>>>()?;
-
-                Ok(Self {
-                    mode,
-                    world_size: num_gpus,
-                    cfg,
-                    max_prefill,
-                    max_seq_len,
-                    load_s: t0.elapsed().as_secs_f64(),
-                    inner: MultiGpuLlmBackend::PipelineParallel { clique, stages },
-                })
-            }
+            });
         }
+        let shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
+        Ok(Self {
+            mode,
+            clique: Some(clique),
+            shards,
+            load_s: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Loads `parts` at the same time, part `r` on `backends[r]` from a thread bound to it.
+    fn load_parts(
+        backends: &[Arc<CudaBackend>],
+        ckpt_path: &Path,
+        opts: &LlmLoadOptions,
+        parts: Vec<ShardPart>,
+    ) -> Result<Vec<Qwen3LlmModel>> {
+        std::thread::scope(|s| {
+            let loads: Vec<_> = backends
+                .iter()
+                .zip(parts)
+                .map(|(be, part)| {
+                    s.spawn(move || Qwen3LlmModel::load_part(be, ckpt_path, opts, part))
+                })
+                .collect();
+            loads
+                .into_iter()
+                .enumerate()
+                .map(|(r, load)| match load.join() {
+                    Ok(shard) => shard.with_context(|| format!("shard {r} failed to load")),
+                    Err(_) => bail!("the thread that loaded shard {r} panicked"),
+                })
+                .collect()
+        })
     }
 
     pub fn config(&self) -> &LlmArchConfig {
-        &self.cfg
+        self.shards[0].config()
     }
 
     pub fn mode(&self) -> LlmParallelMode {
@@ -3556,7 +2647,7 @@ impl Qwen3MultiGpuEngine {
     }
 
     pub fn world_size(&self) -> usize {
-        self.world_size
+        self.shards.len()
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -3568,141 +2659,18 @@ impl Qwen3MultiGpuEngine {
         prompt_ids: &[i32],
         sampling: &LlmSamplingParams,
     ) -> Result<LlmGenerateResult> {
-        let senders = match &mut self.inner {
-            MultiGpuLlmBackend::PipelineParallel { clique, stages } => {
-                let mut out =
-                    Qwen3LlmModel::generate_pp_stages(stages, Some(clique.as_ref()), prompt_ids, sampling)?;
-                out.load_s = self.load_s;
-                return Ok(out);
+        let mut out = match self.mode {
+            LlmParallelMode::TensorParallel => {
+                Qwen3LlmModel::generate_tp_ranks(&mut self.shards, prompt_ids, sampling)?
             }
-            MultiGpuLlmBackend::TensorParallel { senders, .. } => senders,
+            LlmParallelMode::PipelineParallel => Qwen3LlmModel::generate_pp_stages(
+                &mut self.shards,
+                self.clique.as_deref(),
+                prompt_ids,
+                sampling,
+            )?,
         };
-        if prompt_ids.is_empty() {
-            bail!("prompt_ids must contain at least 1 token");
-        }
-        let p_len = prompt_ids.len();
-        let max_new = sampling.max_new_tokens;
-        if max_new == 0 {
-            bail!("max_new_tokens must be >= 1");
-        }
-        if p_len > self.max_prefill {
-            bail!(
-                "prompt length {p_len} exceeds max_prefill_len {}",
-                self.max_prefill
-            );
-        }
-        if p_len + max_new > self.max_seq_len {
-            bail!(
-                "prompt ({p_len}) + max_new ({max_new}) exceeds max_seq_len ({})",
-                self.max_seq_len
-            );
-        }
-
-        let decode_steps = max_new.saturating_sub(1);
-        let (mut gen_ids, prefill_ms, decode_ms, total_gen_ms, whole_graph, num_res) =
-                {
-                    let barrier = Arc::new(std::sync::Barrier::new(self.world_size));
-                    let p_arc = Arc::new(prompt_ids.to_vec());
-                    let (tx0, rx0) = std::sync::mpsc::channel();
-                    let mut other_rxs = Vec::with_capacity(self.world_size.saturating_sub(1));
-
-                    for (r, s) in senders.iter().enumerate() {
-                        if r == 0 {
-                            s.send(TpWorkerCmd::Generate {
-                                prompt_ids: Arc::clone(&p_arc),
-                                sampling: sampling.clone(),
-                                barrier: Arc::clone(&barrier),
-                                reply_rank0: Some(tx0.clone()),
-                                reply_other: None,
-                            })
-                            .map_err(|_| anyhow::anyhow!("TP rank 0 disconnected"))?;
-                        } else {
-                            let (txo, rxo) = std::sync::mpsc::channel();
-                            s.send(TpWorkerCmd::Generate {
-                                prompt_ids: Arc::clone(&p_arc),
-                                sampling: sampling.clone(),
-                                barrier: Arc::clone(&barrier),
-                                reply_rank0: None,
-                                reply_other: Some(txo),
-                            })
-                            .map_err(|_| anyhow::anyhow!("TP rank {r} disconnected"))?;
-                            other_rxs.push(rxo);
-                        }
-                    }
-                    drop(tx0);
-                    let r0_res = rx0.recv()?;
-                    let mut other_err: Option<anyhow::Error> = None;
-                    for rxo in other_rxs {
-                        if let Err(e) = rxo.recv()? {
-                            if other_err.is_none() {
-                                other_err = Some(e);
-                            }
-                        }
-                    }
-                    if let Some(e) = other_err {
-                        return Err(e);
-                    }
-                    r0_res?
-                };
-
-        if sampling.truncate_at_eos && !sampling.stop_tokens.is_empty() {
-            if let Some(pos) = gen_ids
-                .iter()
-                .position(|t| sampling.stop_tokens.contains(t))
-            {
-                gen_ids.truncate(pos + 1);
-            }
-        }
-        let prefill_tok_per_s = if prefill_ms > 0.0 {
-            (p_len as f64) / (prefill_ms / 1000.0)
-        } else {
-            0.0
-        };
-        let (decode_tok_per_s, decode_ms_per_tok) = if decode_steps > 0 && decode_ms > 0.0 {
-            (
-                (decode_steps as f64) / (decode_ms / 1000.0),
-                decode_ms / (decode_steps as f64),
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let effective_gb_per_s = if decode_ms_per_tok > 0.0 {
-            (self.cfg.model_weight_bytes as f64 / 1e9) / (decode_ms_per_tok / 1000.0)
-        } else {
-            0.0
-        };
-
-        Ok(LlmGenerateResult {
-            generated_tokens: gen_ids.len(),
-            generated_ids: gen_ids,
-            prompt_tokens: p_len,
-            load_s: self.load_s,
-            prefill_ms,
-            decode_ms,
-            total_gen_ms,
-            prefill_tok_per_s,
-            decode_tok_per_s,
-            decode_ms_per_tok,
-            model_weight_bytes: self.cfg.model_weight_bytes,
-            effective_gb_per_s,
-            whole_model_cuda_graph: whole_graph,
-            num_resident_layers: num_res,
-        })
-    }
-}
-
-impl Drop for Qwen3MultiGpuEngine {
-    fn drop(&mut self) {
-        if let MultiGpuLlmBackend::TensorParallel {
-            senders, handles, ..
-        } = &mut self.inner
-        {
-            for tx in senders.iter() {
-                let _ = tx.send(TpWorkerCmd::Shutdown);
-            }
-            for h in handles.drain(..) {
-                let _ = h.join();
-            }
-        }
+        out.load_s = self.load_s;
+        Ok(out)
     }
 }
