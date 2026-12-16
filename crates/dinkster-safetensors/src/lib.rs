@@ -1243,30 +1243,30 @@ impl<'a> LoraPair<'a> {
     }
 }
 
-/// Borrowed host-memory descriptor for one low-rank `(lora_A / down, lora_B / up)` pair owned by
-/// the calling process (e.g. ComfyUI's live `ModelPatcher` tensors) for the duration of a
-/// synchronous pack call.
+/// Where one low-rank `(lora_A / down, lora_B / up)` pair lies in the mapped files of an
+/// `OpenedFileLoraPairs`.
 #[derive(Debug, Clone)]
-pub struct InMemoryLoraPairEntry {
-    pub lora_a_ptr: usize,
-    pub lora_a_len: usize,
-    pub lora_a_dtype: DType,
-    pub lora_a_shape: Vec<usize>,
-    pub lora_b_ptr: usize,
-    pub lora_b_len: usize,
-    pub lora_b_dtype: DType,
-    pub lora_b_shape: Vec<usize>,
-    pub alpha: Option<f32>,
+struct MappedLoraPairEntry {
+    lora_a_ptr: usize,
+    lora_a_len: usize,
+    lora_a_dtype: DType,
+    lora_a_shape: Vec<usize>,
+    lora_b_ptr: usize,
+    lora_b_len: usize,
+    lora_b_dtype: DType,
+    lora_b_shape: Vec<usize>,
+    alpha: Option<f32>,
 }
 
+/// The pairs of an `OpenedFileLoraPairs` by module name.
 #[derive(Debug, Clone)]
-pub struct InMemoryLoraArchive {
-    pairs: HashMap<String, InMemoryLoraPairEntry>,
+struct MappedLoraPairs {
+    pairs: HashMap<String, MappedLoraPairEntry>,
     strength: f32,
 }
 
-impl InMemoryLoraArchive {
-    pub fn new(raw_pairs: Vec<(String, InMemoryLoraPairEntry)>, strength: f32) -> Self {
+impl MappedLoraPairs {
+    fn new(raw_pairs: Vec<(String, MappedLoraPairEntry)>, strength: f32) -> Self {
         let mut pairs = HashMap::with_capacity(raw_pairs.len() * 2);
         for (k, entry) in raw_pairs {
             let trimmed = k.trim();
@@ -1284,25 +1284,12 @@ impl InMemoryLoraArchive {
         Self { pairs, strength }
     }
 
-    pub fn source_byte_ranges(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::with_capacity(self.pairs.len() * 2);
-        for e in self.pairs.values() {
-            if e.lora_a_ptr != 0 && e.lora_a_len > 0 {
-                out.push((e.lora_a_ptr, e.lora_a_len));
-            }
-            if e.lora_b_ptr != 0 && e.lora_b_len > 0 {
-                out.push((e.lora_b_ptr, e.lora_b_len));
-            }
-        }
-        out
-    }
-
     /// Resolves `module_prefix` using the same alias set as `LoraArchive::get_pair`.
     ///
     /// # Safety
     /// Every `lora_a_ptr..+lora_a_len` and `lora_b_ptr..+lora_b_len` in `self` must remain live
     /// and immutable while the returned `LoraPair` is read.
-    pub unsafe fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+    unsafe fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
         for raw_alias in module_prefix.split('|') {
             let alias = raw_alias.trim();
             if alias.is_empty() {
@@ -1346,7 +1333,7 @@ impl InMemoryLoraArchive {
                     || e.lora_b_len < expected_b
                 {
                     bail!(
-                        "InMemoryLoraArchive invalid pointer/length for '{cand}': a_len={} (need {expected_a}), b_len={} (need {expected_b})",
+                        "MappedLoraPairs invalid pointer/length for '{cand}': a_len={} (need {expected_a}), b_len={} (need {expected_b})",
                         e.lora_a_len,
                         e.lora_b_len
                     );
@@ -1449,7 +1436,7 @@ impl FileLoraPairs {
         for (module, e) in &self.pairs {
             entries.push((
                 module.clone(),
-                InMemoryLoraPairEntry {
+                MappedLoraPairEntry {
                     lora_a_ptr: located(module, &e.lora_a)?,
                     lora_a_len: e.lora_a.len,
                     lora_a_dtype: e.lora_a.dtype,
@@ -1463,7 +1450,7 @@ impl FileLoraPairs {
             ));
         }
         Ok(OpenedFileLoraPairs {
-            archive: InMemoryLoraArchive::new(entries, 1.0),
+            archive: MappedLoraPairs::new(entries, 1.0),
             _maps: maps,
         })
     }
@@ -1472,7 +1459,7 @@ impl FileLoraPairs {
 /// `FileLoraPairs` with its files mapped. The pairs point into the mappings, which are held
 /// for as long as this is.
 pub struct OpenedFileLoraPairs {
-    archive: InMemoryLoraArchive,
+    archive: MappedLoraPairs,
     _maps: Vec<Mmap>,
 }
 
@@ -2121,7 +2108,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unaligned_lora_pair_direct_pack_and_in_memory_archive() {
+    fn test_unaligned_lora_pair_direct_pack_and_mapped_pairs() {
         // 1-byte-misaligned buffers for F32, BF16, and F16 LoRA tensors.
         let a_vals = [1.0f32, -2.0, 0.5, 4.0, -0.25, 3.0];
         let b_vals = [2.0f32, -1.0, 0.25, 0.75, -3.0, 1.5];
@@ -2140,10 +2127,10 @@ mod tests {
         assert_ne!(a_slice.as_ptr() as usize % 4, 0);
         assert_ne!(b_slice.as_ptr() as usize % 2, 0);
 
-        let arch = InMemoryLoraArchive::new(
+        let arch = MappedLoraPairs::new(
             vec![(
                 "diffusion_model.blocks.0.attn.qkv_proj.weight".to_string(),
-                InMemoryLoraPairEntry {
+                MappedLoraPairEntry {
                     lora_a_ptr: a_slice.as_ptr() as usize,
                     lora_a_len: a_slice.len(),
                     lora_a_dtype: DType::F32,
@@ -2905,131 +2892,6 @@ pub fn release_open_file_pages() {
                 #[cfg(target_os = "linux")]
                 let _ = madvise(addr, len, MADV_COLD);
                 let _ = madvise(addr, len, MADV_DONTNEED);
-            }
-        }
-    }
-}
-
-/// Drops clean file-backed pages from this process's working set for host address ranges that
-/// have already been packed into a weight arena, such as ComfyUI's memory-mapped LoRA tensors.
-///
-/// Only subranges that `/proc/self/maps` confirms lie inside read-only file-backed mappings
-/// (`inode != 0`, no `'w'` permission, never anonymous or writable private memory) are passed to
-/// `madvise(MADV_DONTNEED)`, so anonymous memory is never touched and any future read of the
-/// mapping transparently faults back from the file.
-pub fn release_file_backed_ranges(ranges: &[(usize, usize)]) {
-    if ranges.is_empty() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-            fn sysconf(name: i32) -> isize;
-        }
-        const MADV_DONTNEED: i32 = 4;
-        const SC_PAGESIZE: i32 = 30;
-        let page = {
-            let ps = unsafe { sysconf(SC_PAGESIZE) };
-            if ps > 0 { ps as usize } else { 4096usize }
-        };
-
-        let Ok(maps_txt) = std::fs::read_to_string("/proc/self/maps") else {
-            return;
-        };
-        let mut file_vmas: Vec<(usize, usize)> = Vec::new();
-        for line in maps_txt.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(addr_range), Some(perms), Some(_off), Some(_dev), Some(inode_str)) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) else {
-                continue;
-            };
-            if perms.contains('w') {
-                continue;
-            }
-            let Ok(inode) = inode_str.parse::<u64>() else {
-                continue;
-            };
-            if inode == 0 {
-                continue;
-            }
-            let Some(pathname) = parts.next() else {
-                continue;
-            };
-            if pathname.starts_with('[')
-                || pathname.starts_with("/dev/")
-                || pathname.starts_with("/memfd:")
-            {
-                continue;
-            }
-            let Some((s_hex, e_hex)) = addr_range.split_once('-') else {
-                continue;
-            };
-            if let (Ok(vm_start), Ok(vm_end)) = (
-                usize::from_str_radix(s_hex, 16),
-                usize::from_str_radix(e_hex, 16),
-            ) {
-                if vm_start < vm_end {
-                    file_vmas.push((vm_start, vm_end));
-                }
-            }
-        }
-        if file_vmas.is_empty() {
-            return;
-        }
-        file_vmas.sort_unstable_by_key(|v| v.0);
-
-        let mut sorted: Vec<(usize, usize)> = ranges
-            .iter()
-            .filter_map(|&(start, len)| {
-                let end = start.checked_add(len)?;
-                (start < end).then_some((start, end))
-            })
-            .collect();
-        if sorted.is_empty() {
-            return;
-        }
-        sorted.sort_unstable_by_key(|r| r.0);
-
-        // Coalesce overlapping or contiguous tensor spans (within one page) before clamping
-        // strictly to verified read-only file-backed VMAs and inward page boundaries.
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-        for (s, e) in sorted {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(page) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-
-        let mut v_idx = 0usize;
-        for (rs, re) in merged {
-            while v_idx < file_vmas.len() && file_vmas[v_idx].1 <= rs {
-                v_idx += 1;
-            }
-            let mut k = v_idx;
-            while k < file_vmas.len() && file_vmas[k].0 < re {
-                let lo = rs.max(file_vmas[k].0);
-                let hi = re.min(file_vmas[k].1);
-                let aligned_lo = lo.div_ceil(page) * page;
-                let aligned_hi = (hi / page) * page;
-                if aligned_lo < aligned_hi {
-                    unsafe {
-                        let _ = madvise(
-                            aligned_lo as *mut std::ffi::c_void,
-                            aligned_hi - aligned_lo,
-                            MADV_DONTNEED,
-                        );
-                    }
-                }
-                k += 1;
             }
         }
     }

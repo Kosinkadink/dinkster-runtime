@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -1211,7 +1212,7 @@ class _DinksterUnifiedEngineMixin:
 
     def _init_unified_state(self) -> None:
         self._pending_adapter_hooks: list[dict[str, Any]] | None = None
-        self._pending_static_lora_merge: tuple[str, list[dict[str, Any]], list[Any] | None] | None = None
+        self._pending_static_lora_merge: tuple[str, list[dict[str, Any]]] | None = None
         self._pending_window_plan: dict[str, Any] | None = None
         self._last_matched_hook_sites: int = 0
         self._last_matched_merge_sites: int = 0
@@ -1222,9 +1223,9 @@ class _DinksterUnifiedEngineMixin:
             self._pending_window_plan = None
             self.set_window_plan(plan)
         if getattr(self, "_pending_static_lora_merge", None) is not None and hasattr(self, "set_static_lora_merge"):
-            m_mode, m_hooks, m_keep = self._pending_static_lora_merge
+            m_mode, m_hooks = self._pending_static_lora_merge
             self._pending_static_lora_merge = None
-            self.set_static_lora_merge(m_mode, m_hooks, keepalive=m_keep)
+            self.set_static_lora_merge(m_mode, m_hooks)
         if getattr(self, "_pending_adapter_hooks", None) is not None:
             hooks = self._pending_adapter_hooks
             self._pending_adapter_hooks = None
@@ -1243,26 +1244,17 @@ class _DinksterUnifiedEngineMixin:
             # parking frees the scratch buffers too, and they are allocated again after this.
             self.resume_on_gpu(1280 << 20)
 
-    def attach_adapter_hooks(
-        self,
-        hooks: list[dict[str, Any]],
-        keepalive: list[Any] | None = None,
-    ) -> int:
+    def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
         if not hooks:
             self.clear_adapter_hooks()
             return 0
         if getattr(self, "_handle", None) is None:
             self._pending_adapter_hooks = list(hooks)
-            self._pending_adapter_keepalive = list(keepalive) if keepalive else None
             return 0
-        # Keep any materialized CPU contiguous tensors alive across the synchronous FFI pack call.
-        _pin_refs = (keepalive, getattr(self, "_pending_adapter_keepalive", None))
-        self._pending_adapter_keepalive = None
         js_b = json.dumps(hooks).encode("utf-8")
         matched = ctypes.c_size_t(0)
         fn = getattr(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
         rc = fn(self._handle, js_b, ctypes.byref(matched))
-        del _pin_refs
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
         self._last_matched_hook_sites = int(matched.value)
@@ -1270,7 +1262,6 @@ class _DinksterUnifiedEngineMixin:
 
     def clear_adapter_hooks(self) -> None:
         self._pending_adapter_hooks = None
-        self._pending_adapter_keepalive = None
         self._pending_explicit_hook_strengths = None
         self._last_matched_hook_sites = 0
         if getattr(self, "_handle", None) is not None:
@@ -1433,7 +1424,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._lora_b = str(lora_path).encode("utf-8") if lora_path else None
         self._lora_strength = float(lora_strength)
-        self._refiner_lora_state: tuple[Any, bytes, list[Any]] | None = None
+        self._refiner_lora_state: tuple[Any, bytes] | None = None
         self._init_cap_s_len = int(init_cap_s_len)
         self._init_max_embed_rows = int(init_max_embed_rows)
         self._init_max_t_slots = int(init_max_t_slots)
@@ -1527,30 +1518,19 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
 
-    def set_static_lora_merge(
-        self,
-        mode: str,
-        hooks: list[dict[str, Any]],
-        keepalive: list[Any] | None = None,
-    ) -> int:
+    def set_static_lora_merge(self, mode: str, hooks: list[dict[str, Any]]) -> int:
         if not hooks or mode in ("", "bypass", "none", "off"):
             self.clear_static_lora_merge()
             return 0
         if getattr(self, "_handle", None) is None:
-            self._pending_static_lora_merge = (
-                str(mode),
-                list(hooks),
-                list(keepalive) if keepalive else None,
-            )
+            self._pending_static_lora_merge = (str(mode), list(hooks))
             return 0
-        _pin_refs = keepalive
         mode_b = str(mode).encode("utf-8")
         js_b = json.dumps(hooks).encode("utf-8")
         matched = ctypes.c_size_t(0)
         rc = self._lib.dk_h3_set_static_lora_merge(
             self._handle, mode_b, js_b, ctypes.byref(matched)
         )
-        del _pin_refs
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_set_static_lora_merge")
         self._last_matched_merge_sites = int(matched.value)
@@ -1579,11 +1559,10 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             return
         if isinstance(refiner_entries, str):
             js_b = json.dumps([{"path": refiner_entries, "strength_model": 1.0, "force_bypass": True}]).encode("utf-8")
-            self._refiner_lora_state = ((refiner_entries, 1.0, True), js_b, [])
+            self._refiner_lora_state = ((refiner_entries, 1.0, True), js_b)
             return
         specs: list[dict[str, Any]] = []
         sigs: list[Any] = []
-        keepalive: list[Any] = []
         for item in refiner_entries:
             if len(item) == 3:
                 src, sm, force_bypass = item
@@ -1595,8 +1574,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             sp["force_bypass"] = bool(force_bypass)
             specs.append(sp)
             sigs.append((src.sig_key, float(sm), bool(force_bypass)))
-            keepalive.extend(src.keepalive)
-        self._refiner_lora_state = (tuple(sigs), json.dumps(specs).encode("utf-8"), keepalive)
+        self._refiner_lora_state = (tuple(sigs), json.dumps(specs).encode("utf-8"))
 
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
@@ -1617,7 +1595,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
         if self._refiner_lora_state is not None:
-            _sig, hooks_js_b, _keep = self._refiner_lora_state
+            _sig, hooks_js_b = self._refiner_lora_state
             rc = self._lib.dk_h3_refine_text_with_hooks(
                 self.backend._handle,
                 self._ckpt_b,
@@ -3049,41 +3027,19 @@ def apply_dinkster_spatial_tiling(
 
 
 class _LoraHookSource:
-    """Descriptor for a LoRA file path, for pairs given as byte ranges of files, or for pairs
-    borrowed from ComfyUI tensors that have no file behind them."""
+    """Descriptor for a LoRA file path or for pairs given as byte ranges of files."""
 
-    __slots__ = ("sig_key", "spec", "keepalive")
+    __slots__ = ("sig_key", "spec")
 
-    def __init__(self, sig_key: Any, spec: dict[str, Any], keepalive: list[Any] | None = None) -> None:
+    def __init__(self, sig_key: Any, spec: dict[str, Any]) -> None:
         self.sig_key = sig_key
         self.spec = spec
-        self.keepalive: list[Any] = keepalive or []
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _LoraHookSource) and self.sig_key == other.sig_key
 
     def __hash__(self) -> int:
         return hash(self.sig_key)
-
-
-def _tensor_for_in_memory_lora(t: Any, keepalive: list[Any]) -> tuple[int, int, str, list[int]]:
-    import torch
-
-    dt_map = {
-        torch.bfloat16: "BF16",
-        torch.float16: "F16",
-        torch.float32: "F32",
-    }
-    dt_name = dt_map.get(t.dtype)
-    if dt_name is None:
-        c = t.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        dt_name = "F32"
-    elif t.device.type != "cpu" or not t.is_contiguous():
-        c = t.detach().to(device="cpu").contiguous()
-    else:
-        c = t
-    keepalive.append(c)
-    return int(c.data_ptr()), int(c.numel() * c.element_size()), dt_name, [int(d) for d in c.shape]
 
 
 _LORA_PAIR_DTYPE_NAMES = {"torch.bfloat16": "BF16", "torch.float16": "F16", "torch.float32": "F32"}
@@ -3128,19 +3084,80 @@ def _tensor_file_source(t: Any) -> tuple[str, int, int, str, list[int]] | None:
     return path, int(info.offset), size, dt_name, [int(d) for d in t.shape]
 
 
-def _build_file_lora_source(
+_SPILLED_LORA_DIR: str | None = None
+# LoRAs written to a file of `_SPILLED_LORA_DIR`, by the `id()` of their tensors in pair order:
+# weak references to those tensors, the file, and each tensor's (offset, length, dtype, shape).
+_SPILLED_LORAS: dict[tuple[int, ...], tuple[list[Any], str, list[tuple[int, int, str, list[int]]]]] = {}
+
+
+def _write_lora_pairs_to_file(
+    raw_pairs: list[tuple[str, Any, Any, Any]],
+) -> list[tuple[tuple[str, int, int, str, list[int]], tuple[str, int, int, str, list[int]]]]:
+    """Writes the factors of `raw_pairs` to one file and returns, per pair, the
+    `(path, offset, length, dtype, shape)` of its down and of its up factor.
+
+    The runtime reads a LoRA from files only, so that it can read it again after giving
+    memory back. A LoRA ComfyUI holds in tensors with no file behind them, such as one a
+    node computed, is therefore written out once. The file is reused while the same tensor
+    objects are passed again, and the directory is removed when the process exits."""
+    import torch
+
+    global _SPILLED_LORA_DIR
+    tensors = [t for _, up_t, down_t, _ in raw_pairs for t in (down_t, up_t)]
+    key = tuple(id(t) for t in tensors)
+    held = _SPILLED_LORAS.get(key)
+    if held is None or not all(ref() is t for ref, t in zip(held[0], tensors)):
+        for dead in [k for k, v in _SPILLED_LORAS.items() if any(ref() is None for ref in v[0])]:
+            del _SPILLED_LORAS[dead]
+        if _SPILLED_LORA_DIR is None:
+            _SPILLED_LORA_DIR = tempfile.mkdtemp(prefix="dinkster-runtime-lora-")
+            atexit.register(shutil.rmtree, _SPILLED_LORA_DIR, ignore_errors=True)
+        fd, path = tempfile.mkstemp(suffix=".lora", dir=_SPILLED_LORA_DIR)
+        slices: list[tuple[int, int, str, list[int]]] = []
+        offset = 0
+        with os.fdopen(fd, "wb") as f:
+            for t in tensors:
+                dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
+                c = t.detach().to(device="cpu")
+                if dt_name is None:
+                    c, dt_name = c.to(dtype=torch.float32), "F32"
+                c = c.contiguous()
+                size = int(c.numel() * c.element_size())
+                if size:
+                    f.write((ctypes.c_ubyte * size).from_address(c.data_ptr()))
+                slices.append((offset, size, dt_name, [int(d) for d in c.shape]))
+                offset += size
+        held = ([weakref.ref(t) for t in tensors], path, slices)
+        _SPILLED_LORAS[key] = held
+    _, path, slices = held
+    return [((path, *slices[2 * i]), (path, *slices[2 * i + 1])) for i in range(len(raw_pairs))]
+
+
+def _scalar_alpha(alpha_v: Any) -> float | None:
+    if alpha_v is None:
+        return None
+    if hasattr(alpha_v, "item"):
+        return float(alpha_v.item())
+    return float(alpha_v)
+
+
+def _build_lora_source(
     sig_prefix: Any,
     raw_pairs: list[tuple[str, Any, Any, Any]],
 ) -> _LoraHookSource | None:
-    """Builds a `_LoraHookSource` whose pairs are byte ranges of files, or `None` when a
-    tensor of `raw_pairs` (`(module_key, up_t, down_t, alpha_v)`) is not one tensor of a file."""
+    """Builds a `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples, with the
+    pairs as byte ranges of files: of the files the tensors were loaded from when every pair
+    is two tensors of one file, otherwise of a file the tensors are written to."""
+    if not raw_pairs:
+        return None
+    sources: list[Any] = [
+        (_tensor_file_source(down_t), _tensor_file_source(up_t)) for _, up_t, down_t, _ in raw_pairs
+    ]
+    if any(a is None or b is None or a[0] != b[0] for a, b in sources):
+        sources = _write_lora_pairs_to_file(raw_pairs)
     pair_descs: list[dict[str, Any]] = []
     ident: list[Any] = []
-    for base_k, up_t, down_t, alpha_v in raw_pairs:
-        a_src = _tensor_file_source(down_t)
-        b_src = _tensor_file_source(up_t)
-        if a_src is None or b_src is None or a_src[0] != b_src[0]:
-            return None
+    for (base_k, _, _, alpha_v), (a_src, b_src) in zip(raw_pairs, sources):
         alpha_f = _scalar_alpha(alpha_v)
         entry: dict[str, Any] = {
             "module": base_k,
@@ -3160,58 +3177,6 @@ def _build_file_lora_source(
         ident.append((base_k, a_src[0], a_src[1], b_src[1], alpha_f))
     sig_key = ("file_pairs", sig_prefix, len(pair_descs), hash(tuple(ident)))
     return _LoraHookSource(sig_key, {"pairs": pair_descs})
-
-
-def _scalar_alpha(alpha_v: Any) -> float | None:
-    if alpha_v is None:
-        return None
-    if hasattr(alpha_v, "item"):
-        return float(alpha_v.item())
-    return float(alpha_v)
-
-
-def _build_in_memory_lora_source(
-    sig_prefix: Any,
-    raw_pairs: list[tuple[str, Any, Any, Any]],
-) -> _LoraHookSource | None:
-    """Builds a `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples: as byte
-    ranges of the files the tensors were loaded from when every tensor has one, otherwise as
-    pointers into the tensors, which the runtime reads during the call that passes them."""
-    if not raw_pairs:
-        return None
-    from_files = _build_file_lora_source(sig_prefix, raw_pairs)
-    if from_files is not None:
-        return from_files
-    keepalive: list[Any] = []
-    pair_descs: list[dict[str, Any]] = []
-    ident: list[Any] = []
-    for base_k, up_t, down_t, alpha_v in raw_pairs:
-        a_ptr, a_len, a_dt, a_sh = _tensor_for_in_memory_lora(down_t, keepalive)
-        b_ptr, b_len, b_dt, b_sh = _tensor_for_in_memory_lora(up_t, keepalive)
-        alpha_f = _scalar_alpha(alpha_v)
-        entry: dict[str, Any] = {
-            "module": base_k,
-            "a_ptr": a_ptr,
-            "a_len": a_len,
-            "a_dtype": a_dt,
-            "a_shape": a_sh,
-            "b_ptr": b_ptr,
-            "b_len": b_len,
-            "b_dtype": b_dt,
-            "b_shape": b_sh,
-        }
-        if alpha_f is not None:
-            entry["alpha"] = alpha_f
-        pair_descs.append(entry)
-        # Key by original tensor storage address + shape + alpha so repeated prompts reuse compiled hooks.
-        ident.append((
-            base_k,
-            int(down_t.data_ptr()) if down_t.device.type == "cpu" else id(down_t),
-            int(up_t.data_ptr()) if up_t.device.type == "cpu" else id(up_t),
-            alpha_f,
-        ))
-    sig_key = ("in_mem", sig_prefix, len(pair_descs), hash(tuple(ident)))
-    return _LoraHookSource(sig_key, {"pairs": pair_descs}, keepalive)
 
 
 def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
@@ -3261,7 +3226,7 @@ def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
             up_t = ups.get(base_k)
             if up_t is not None:
                 raw_pairs.append((base_k, up_t, down_t, alphas.get(base_k)))
-        return _build_in_memory_lora_source(sig_prefix, raw_pairs)
+        return _build_lora_source(sig_prefix, raw_pairs)
 
     for target_k, patch_data in weights.items():
         w_tup = getattr(patch_data, "weights", None)
@@ -3271,7 +3236,7 @@ def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
             base_k = str(target_k)[:-7] if str(target_k).endswith(".weight") else str(target_k)
             if isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor):
                 raw_pairs.append((base_k, up_t, down_t, alpha_v))
-    return _build_in_memory_lora_source(sig_prefix, raw_pairs)
+    return _build_lora_source(sig_prefix, raw_pairs)
 
 
 def _group_adapter_pairs_by_strength(
@@ -3297,7 +3262,7 @@ def _group_adapter_pairs_by_strength(
     out: list[tuple[_LoraHookSource, float]] = []
     for slot_idx, (s_val, b_map) in enumerate(buckets):
         pairs = [(bk, u, d, a) for bk, (u, d, a) in b_map.items()]
-        src = _build_in_memory_lora_source((sig_tag, slot_idx, s_val), pairs)
+        src = _build_lora_source((sig_tag, slot_idx, s_val), pairs)
         if src is not None:
             out.append((src, float(s_val)))
     return out
@@ -3923,7 +3888,6 @@ def patch_dinkster_model(
             m_mode = hook_state["merge_mode"]
             m_specs: list[dict[str, Any]] = []
             m_sig_items: list[tuple[Any, float]] = []
-            m_keepalive: list[Any] = []
             if m_mode in ("on_arrival", "merged_host"):
                 for src, sm in hook_state["merge_entries"]:
                     sp = dict(src.spec)
@@ -3931,11 +3895,10 @@ def patch_dinkster_model(
                     sp["force_bypass"] = False
                     m_specs.append(sp)
                     m_sig_items.append((src.sig_key, float(sm)))
-                    m_keepalive.extend(src.keepalive)
             m_sig = (m_mode if m_specs else "bypass", tuple(m_sig_items))
             if m_sig != hook_state["compiled_merge_sig"]:
                 if m_specs:
-                    engine.set_static_lora_merge(m_mode, m_specs, keepalive=m_keepalive)
+                    engine.set_static_lora_merge(m_mode, m_specs)
                 elif hook_state["compiled_merge_sig"] and hook_state["compiled_merge_sig"][0] != "bypass":
                     engine.clear_static_lora_merge()
                 hook_state["compiled_merge_sig"] = m_sig
@@ -3944,24 +3907,21 @@ def patch_dinkster_model(
             return
         specs: list[dict[str, Any]] = []
         sig_items: list[tuple[Any, float]] = []
-        keepalive: list[Any] = []
         for src, sm in hook_state["static_entries"]:
             sp = dict(src.spec)
             sp["strength_model"] = float(sm)
             specs.append(sp)
             sig_items.append((src.sig_key, float(sm)))
-            keepalive.extend(src.keepalive)
         for wh, src in hook_state["weight_hooks"]:
             # Base scale is 1.0 in Rust; exact per-step/per-lane `wh.strength_model` is uploaded via `set_explicit_hook_strengths`.
             sp = dict(src.spec)
             sp["strength_model"] = 1.0
             specs.append(sp)
             sig_items.append((src.sig_key, 1.0))
-            keepalive.extend(src.keepalive)
         sig = tuple(sig_items)
         if sig != hook_state["compiled_sig"]:
             if specs:
-                engine.attach_adapter_hooks(specs, keepalive=keepalive)
+                engine.attach_adapter_hooks(specs)
             elif hook_state["compiled_sig"]:
                 engine.clear_adapter_hooks()
             hook_state["compiled_sig"] = sig

@@ -51,6 +51,10 @@ impl MultiGpuCommClique {
     /// Initializes a Multi-GPU communication clique over `backends` (`1..=8` GPUs).
     /// - `small_ring_elems`: max BF16 elements per `1-CTA` `CUgraph`-capturable AllReduce (e.g. `16384`).
     /// - `large_cap_bytes`: per-rank high-bandwidth P2P buffer capacity for Ulysses `AllToAll` / Window gather (e.g. `64 MiB`).
+    ///
+    /// Two ranks may share a GPU only in a process that started CUDA with
+    /// `CUDA_MODULE_LOADING=EAGER`; otherwise this fails, because a rank waiting in a kernel for
+    /// the other rank on its GPU can wait forever while CUDA loads a kernel on first use.
     pub fn new(
         backends: Vec<Arc<CudaBackend>>,
         small_ring_elems: usize,

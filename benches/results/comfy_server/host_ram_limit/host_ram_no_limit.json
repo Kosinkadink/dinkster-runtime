@@ -1,12 +1,12 @@
 {
  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps; the text encoder and both VAEs are named, so they are routed with the diffusion model",
- "date_utc": "2026-12-15T17:48:21Z",
- "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/client.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3_whole_workflow.json --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/target/fast/release/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8841 --runs 3 --set sigmas.steps=6 --left-gib 15 --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit.json",
+ "date_utc": "2026-12-16T00:18:38Z",
+ "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/client.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3_whole_workflow.json --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8841 --runs 3 --set sigmas.steps=6 --left-gib 15 --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit.json",
  "gpu_uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
  "driver_version": "595.99.02",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "dinkster_runtime_commit": "37f562abb96441dc93fa1e354de5296fcb65b7c9",
- "ffi_lib_sha256": "d7624ab40f3f230dc5a11c5b70d776a9245d66353e6b51542c80d27589c40e4d",
+ "dinkster_runtime_commit": "337be5a255b8772a6056fae156e67e7300702181",
+ "ffi_lib_sha256": "ad8c441adaca6450ef29a7453c28e177709a5c915a17eed04b1d12046dec3b64",
  "ffi_lib_links": [],
  "checkpoints_sha256": {
   "diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"
@@ -33,20 +33,20 @@
    "runs": 3,
    "other_sampler_step_ms_median": {},
    "timed_steps": 30,
-   "steady_step_ms_median": 2413.4486814728007,
-   "steady_step_ms_min": 1763.575054006651,
-   "steady_step_ms_max": 3030.1283709704876,
+   "steady_step_ms_median": 2410.0782584864646,
+   "steady_step_ms_min": 1769.921941915527,
+   "steady_step_ms_max": 3061.956720193848,
    "steady_step_ms_median_per_run": [
-    2409.321657032706,
-    2414.976179949008,
-    2408.6606175405905
+    2419.270681566559,
+    2409.7428544191644,
+    2405.546855996363
    ],
-   "first_prompt_total_s_median": 33.423965534893796,
-   "second_prompt_total_s_median": 20.528968082973734,
-   "load_plus_first_step_s_median": 14.736013274872676,
+   "first_prompt_total_s_median": 33.32999688386917,
+   "second_prompt_total_s_median": 20.488229986047372,
+   "load_plus_first_step_s_median": 14.576193208806217,
    "peak_device_gib": 14.95703125,
-   "peak_host_rss_gib": 13.721794128417969,
-   "peak_host_unevictable_gib": 11.686481475830078,
+   "peak_host_rss_gib": 13.69796371459961,
+   "peak_host_unevictable_gib": 11.661125183105469,
    "device_memory_left_gib": [
     15.0,
     15.0,
@@ -57,20 +57,20 @@
    "runs": 3,
    "other_sampler_step_ms_median": {},
    "timed_steps": 30,
-   "steady_step_ms_median": 2300.3937179455534,
-   "steady_step_ms_min": 2261.385045014322,
-   "steady_step_ms_max": 2353.5698358900845,
+   "steady_step_ms_median": 2312.108710524626,
+   "steady_step_ms_min": 2291.72431002371,
+   "steady_step_ms_max": 2337.291695876047,
    "steady_step_ms_median_per_run": [
-    2301.487149554305,
-    2299.0739420056343,
-    2301.1503785382956
+    2313.6046174913645,
+    2312.108710524626,
+    2310.862733400427
    ],
-   "first_prompt_total_s_median": 33.959764681058004,
-   "second_prompt_total_s_median": 18.891910643782467,
-   "load_plus_first_step_s_median": 16.240262801991776,
-   "peak_device_gib": 14.91015625,
-   "peak_host_rss_gib": 36.6855354309082,
-   "peak_host_unevictable_gib": 34.71237564086914,
+   "first_prompt_total_s_median": 29.002350381109864,
+   "second_prompt_total_s_median": 18.364915336016566,
+   "load_plus_first_step_s_median": 12.206957493908703,
+   "peak_device_gib": 14.90234375,
+   "peak_host_rss_gib": 44.034053802490234,
+   "peak_host_unevictable_gib": 42.06415939331055,
    "device_memory_left_gib": [
     15.0,
     15.0,
@@ -83,91 +83,91 @@
    {
     "side": "comfy",
     "device_memory_left_bytes": 16106127360,
-    "peak_device_bytes": 15992881152,
-    "peak_host_rss_bytes": 14733664256,
-    "peak_host_unevictable_bytes": 12548263936,
+    "peak_device_bytes": 16059990016,
+    "peak_host_rss_bytes": 14708076544,
+    "peak_host_unevictable_bytes": 12521037824,
     "first_prompt": {
-     "total_s": 33.423965534893796,
-     "submit_to_sampler_s": 7.027172809932381,
-     "sampler_start_to_first_step_s": 7.708840464940295,
+     "total_s": 33.206126837059855,
+     "submit_to_sampler_s": 6.905253414064646,
+     "sampler_start_to_first_step_s": 7.667649707989767,
      "step_ms_after_first": [
-      2479.4908640906215,
-      1791.4652558974922,
-      2397.3010929767042,
-      2400.7543469779193,
-      2405.046731000766
+      2466.32878202945,
+      1791.5857720654458,
+      3038.685811916366,
+      1769.921941915527,
+      2412.333511048928
      ],
-     "sampler_end_to_prompt_end_s": 7.213893969077617,
+     "sampler_end_to_prompt_end_s": 7.154367896029726,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.0713126459158957
+       "seconds": 0.07017864589579403
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.4704618100076914
+       "seconds": 0.4309808979742229
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 1.4764240989461541
+       "seconds": 1.4107066290453076
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 4.856681531993672
+       "seconds": 4.842311162035912
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.13520121411420405
+       "seconds": 0.13498540897853673
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0008809599094092846
+       "seconds": 0.0011286200024187565
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0010719629935920238
+       "seconds": 0.00121684605255723
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0010952369775623083
+       "seconds": 0.0016605779528617859
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0012173580471426249
+       "seconds": 0.0011577040422707796
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 19.842157434904948
+       "seconds": 19.805965973064303
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.4466193891130388
+       "seconds": 0.44617118686437607
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.726199330994859
+       "seconds": 4.737561099929735
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0017706470098346472
+       "seconds": 0.0017833011224865913
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.3800459229387343
+       "seconds": 1.3093918620143086
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -175,47 +175,47 @@
      "late_sampler": null
     },
     "second_prompt": {
-     "total_s": 20.498940889025107,
-     "submit_to_sampler_s": 0.007834265008568764,
-     "sampler_start_to_first_step_s": 3.1954086150508374,
+     "total_s": 20.4860348389484,
+     "submit_to_sampler_s": 0.0071222910191863775,
+     "sampler_start_to_first_step_s": 3.137806339887902,
      "step_ms_after_first": [
-      1775.7491539232433,
-      2413.5965830646455,
-      2418.6362239997834,
-      2421.2210800033063,
-      2422.5567679386586
+      1781.232754001394,
+      3061.956720193848,
+      1781.4879908692092,
+      2426.2078520841897,
+      2428.0458190478384
      ],
-     "sampler_end_to_prompt_end_s": 5.843938200036064,
+     "sampler_end_to_prompt_end_s": 5.862175071844831,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.001193152042105794
+       "seconds": 0.0010402221232652664
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 15.308942751958966
+       "seconds": 15.282739728922024
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.18682404607534409
+       "seconds": 0.19504744210280478
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.7798344679176807
+       "seconds": 3.7557812980376184
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0012581460177898407
+       "seconds": 0.0017520708497613668
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.2142472120467573
+       "seconds": 1.2435920080170035
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -223,8 +223,8 @@
      "late_sampler": null
     },
     "runtime_pool": null,
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_gn8km824",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/00_comfy.server.log",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_8ix4dpxm",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/00_comfy.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
    },
@@ -232,90 +232,90 @@
     "side": "comfy",
     "device_memory_left_bytes": 16106127360,
     "peak_device_bytes": 16059990016,
-    "peak_host_rss_bytes": 14697869312,
-    "peak_host_unevictable_bytes": 12520165376,
+    "peak_host_rss_bytes": 14703398912,
+    "peak_host_unevictable_bytes": 12520980480,
     "first_prompt": {
-     "total_s": 33.29885999416001,
-     "submit_to_sampler_s": 6.9162761031184345,
-     "sampler_start_to_first_step_s": 7.723921986063942,
+     "total_s": 33.45595759502612,
+     "submit_to_sampler_s": 7.043599375989288,
+     "sampler_start_to_first_step_s": 7.670245300978422,
      "step_ms_after_first": [
-      2470.844651805237,
-      1788.320508087054,
-      3030.1283709704876,
-      1763.575054006651,
-      2403.4211880061775
+      2476.905415998772,
+      1791.1885841749609,
+      2395.7756177987903,
+      2400.462305173278,
+      2405.1217490341514
      ],
-     "sampler_end_to_prompt_end_s": 7.2023721321020275,
+     "sampler_end_to_prompt_end_s": 7.272659245878458,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.07291404181160033
+       "seconds": 0.07451903796754777
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.41886266111396253
+       "seconds": 0.454143769107759
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 1.403208679985255
+       "seconds": 1.4691981859505177
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 4.872088690055534
+       "seconds": 4.891741034109145
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.13309908797964454
+       "seconds": 0.13853093003854156
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0010422058403491974
+       "seconds": 0.0010284797754138708
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0011497500818222761
+       "seconds": 0.0012117070145905018
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0011324670631438494
+       "seconds": 0.0011429870501160622
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.001208361005410552
+       "seconds": 0.0012199420016258955
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 19.83932447596453
+       "seconds": 19.798224424943328
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.4421944241039455
+       "seconds": 0.4630282851867378
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.709340071771294
+       "seconds": 4.76867283298634
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0017447781283408403
+       "seconds": 0.0016432148404419422
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.3899801410734653
+       "seconds": 1.380789461079985
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -323,47 +323,47 @@
      "late_sampler": null
     },
     "second_prompt": {
-     "total_s": 20.528968082973734,
-     "submit_to_sampler_s": 0.0075918149668723345,
-     "sampler_start_to_first_step_s": 3.1760405339300632,
+     "total_s": 20.504653442883864,
+     "submit_to_sampler_s": 0.00688908901065588,
+     "sampler_start_to_first_step_s": 3.1259810719639063,
      "step_ms_after_first": [
-      1776.4710311312228,
-      2413.300779880956,
-      2416.65158001706,
-      2419.159181183204,
-      2422.659224830568
+      1808.9263380970806,
+      2414.3639598041773,
+      2418.091146973893,
+      2421.5322511736304,
+      2423.550589941442
      ],
-     "sampler_end_to_prompt_end_s": 5.897093937033787,
+     "sampler_end_to_prompt_end_s": 5.885318995919079,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0013279379345476627
+       "seconds": 0.001202479936182499
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 15.29275709996
+       "seconds": 15.27544606802985
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.2023654580116272
+       "seconds": 0.18642910895869136
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.7448530280962586
+       "seconds": 3.7881783850025386
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0013285488821566105
+       "seconds": 0.0014844238758087158
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.2800721330568194
+       "seconds": 1.2462263680063188
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -371,8 +371,8 @@
      "late_sampler": null
     },
     "runtime_pool": null,
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_9t7xabbe",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/03_comfy.server.log",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_b915crdx",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/03_comfy.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
    },
@@ -380,90 +380,90 @@
     "side": "comfy",
     "device_memory_left_bytes": 16106127360,
     "peak_device_bytes": 16059990016,
-    "peak_host_rss_bytes": 14698205184,
-    "peak_host_unevictable_bytes": 12524290048,
+    "peak_host_rss_bytes": 14699601920,
+    "peak_host_unevictable_bytes": 12520480768,
     "first_prompt": {
-     "total_s": 34.53403371712193,
-     "submit_to_sampler_s": 7.4106392110697925,
-     "sampler_start_to_first_step_s": 8.108933145878837,
+     "total_s": 33.32999688386917,
+     "submit_to_sampler_s": 6.893493945011869,
+     "sampler_start_to_first_step_s": 7.682699263794348,
      "step_ms_after_first": [
-      2533.657804131508,
-      1785.7717669103295,
-      2392.902601044625,
-      2397.3568428773433,
-      2402.280124137178
+      2474.803220015019,
+      1788.4149511810392,
+      2398.0467307846993,
+      2403.2707060687244,
+      2407.8230059240013
      ],
-     "sampler_end_to_prompt_end_s": 7.502492221072316,
+     "sampler_end_to_prompt_end_s": 7.281445061089471,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.0731220431625843
+       "seconds": 0.0704782500397414
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.4636733988299966
+       "seconds": 0.4152067080140114
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 1.5753666560631245
+       "seconds": 1.3985603528562933
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 5.120212143985555
+       "seconds": 4.8465293881017715
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.1629191020037979
+       "seconds": 0.14744438091292977
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0009665030520409346
+       "seconds": 0.0009884629398584366
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0010755090042948723
+       "seconds": 0.0012930422089993954
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0011426168493926525
+       "seconds": 0.0008521848358213902
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.001235162140801549
+       "seconds": 0.0012714301701635122
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 20.280263487948105
+       "seconds": 19.814609578810632
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.47718997998163104
+       "seconds": 0.4399435829836875
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.810934612993151
+       "seconds": 4.754967184038833
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0019537939224392176
+       "seconds": 0.001957191154360771
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.5530526312068105
+       "seconds": 1.4250254018697888
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -471,47 +471,47 @@
      "late_sampler": null
     },
     "second_prompt": {
-     "total_s": 20.6424980701413,
-     "submit_to_sampler_s": 0.007745516020804644,
-     "sampler_start_to_first_step_s": 3.2190127030480653,
+     "total_s": 20.488229986047372,
+     "submit_to_sampler_s": 0.007228122092783451,
+     "sampler_start_to_first_step_s": 3.1700989028904587,
      "step_ms_after_first": [
-      1780.4318349808455,
-      2415.041110944003,
-      2418.6671930365264,
-      2420.343359000981,
-      2426.905377069488
+      1777.443272061646,
+      3056.294374866411,
+      1778.349603060633,
+      2420.566416112706,
+      2423.9403440151364
      ],
-     "sampler_end_to_prompt_end_s": 5.954350976040587,
+     "sampler_end_to_prompt_end_s": 5.854308950947598,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0014216648414731026
+       "seconds": 0.00123631302267313
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 15.344576130155474
+       "seconds": 15.289371203863993
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.201056397985667
+       "seconds": 0.1968903341330588
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.777170087909326
+       "seconds": 3.779016896849498
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0012403219006955624
+       "seconds": 0.0013277970720082521
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.3107096161693335
+       "seconds": 1.2143956320360303
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -519,8 +519,8 @@
      "late_sampler": null
     },
     "runtime_pool": null,
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_vtjamhbj",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/04_comfy.server.log",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_7kyrkk1c",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/04_comfy.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
    }
@@ -529,116 +529,116 @@
    {
     "side": "runtime",
     "device_memory_left_bytes": 16106127360,
-    "peak_device_bytes": 16009658368,
-    "peak_host_rss_bytes": 39390793728,
-    "peak_host_unevictable_bytes": 37272129536,
+    "peak_device_bytes": 15934160896,
+    "peak_host_rss_bytes": 47224557568,
+    "peak_host_unevictable_bytes": 45115797504,
     "first_prompt": {
-     "total_s": 34.00741022918373,
-     "submit_to_sampler_s": 7.725888350047171,
-     "sampler_start_to_first_step_s": 8.602518745930865,
+     "total_s": 28.99517492693849,
+     "submit_to_sampler_s": 6.922581905964762,
+     "sampler_start_to_first_step_s": 5.234202821040526,
      "step_ms_after_first": [
-      2262.8785280976444,
-      2343.218802008778,
-      2353.5698358900845,
-      2325.2702211029828,
-      2284.361205995083
+      2318.8504758290946,
+      2323.296215152368,
+      2337.291695876047,
+      2333.704559132457,
+      2295.823674881831
      ],
-     "sampler_end_to_prompt_end_s": 6.1097045401111245,
+     "sampler_end_to_prompt_end_s": 5.229423579061404,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.4027907259296626
+       "seconds": 0.3769444809295237
       },
       {
        "node": "dinkster_route_audio_vae_loader",
        "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.43024878203868866
+       "seconds": 0.39689641213044524
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.14410183299332857
+       "seconds": 0.1416396968998015
       },
       {
        "node": "dinkster_route_video_vae_loader",
        "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.0024341160897165537
+       "seconds": 0.001732714008539915
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 3.2541896728798747
+       "seconds": 3.152488386956975
       },
       {
        "node": "dinkster_route_text_encoder_loader",
        "class_type": "DinksterRuntimeRouteTextEncoder",
-       "seconds": 2.9562667591962963
+       "seconds": 2.347006800118834
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 0.41548657789826393
+       "seconds": 0.3970445829909295
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.08414819999597967
+       "seconds": 0.07852410804480314
       },
       {
        "node": "dinkster_route",
        "class_type": "DinksterRuntimeRoute",
-       "seconds": 0.00976404407992959
+       "seconds": 0.006917712977156043
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0017692148685455322
+       "seconds": 0.0010791148524731398
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0018908651545643806
+       "seconds": 0.0011490581091493368
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0009469559881836176
+       "seconds": 0.001208221074193716
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0017284268978983164
+       "seconds": 0.0012140609323978424
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 20.17661406402476
+       "seconds": 16.848162106005475
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.3474437810946256
+       "seconds": 0.24446629383601248
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.674430588958785
+       "seconds": 3.8829971491359174
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0013915488962084055
+       "seconds": 0.0011494189966470003
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.081641896162182
+       "seconds": 1.0958180529996753
       }
      ],
      "other_sampler_step_ms_after_first": {},
      "mid_sampler": {
-      "weights_bytes": 11727273984,
+      "weights_bytes": 11626610688,
       "weight_ring_bytes": 335544320,
       "workspace_bytes": 2711617536,
       "library_bytes": 134217728,
@@ -646,425 +646,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 7633,
+      "driver_calls": 8473,
       "refused": 0,
-      "reclaimed_bytes": 2826960896,
+      "reclaimed_bytes": 2927624192,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
+       "local_usage_bytes": 14933819392,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21820866560,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 21820866560,
-       "peak_held_host_bytes": 21820866560,
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 485682196480,
-       "tier1_unregistered_bytes": 0,
-       "tier2_evicted_bytes": 0,
-       "tier2_reloaded_bytes": 0,
-       "tier2_eviction_events": 0,
-       "tier2_reload_events": 0,
-       "headroom_bytes": 5368709120
-      },
-      "comfy_non_runtime_loaded_models": [],
-      "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142796032
-     },
-     "late_sampler": {
-      "weights_bytes": 11727273984,
-      "weight_ring_bytes": 335544320,
-      "workspace_bytes": 2711617536,
-      "library_bytes": 134217728,
-      "exportable_bytes": 0,
-      "unclassified_bytes": 0,
-      "spare_bytes": 0,
-      "peak_bytes": 15074328576,
-      "driver_calls": 9289,
-      "refused": 0,
-      "reclaimed_bytes": 2826960896,
-      "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
-      "wddm_memory_telemetry": {
-       "wddm_mode_code": 0,
-       "is_integrated": 0,
-       "is_tcc": 0,
-       "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
-       "nonlocal_budget_bytes": 0,
-       "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21854420992,
-       "pinned_quota_bytes": 405453259776,
-       "wddm_mode": "none"
-      },
-      "host_ram_pool": {
-       "held_host_bytes": 21854420992,
-       "peak_held_host_bytes": 21854420992,
-       "explicit_cap_bytes": 0,
-       "high_ram": 0,
-       "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 485900439552,
-       "tier1_unregistered_bytes": 0,
-       "tier2_evicted_bytes": 0,
-       "tier2_reloaded_bytes": 0,
-       "tier2_eviction_events": 0,
-       "tier2_reload_events": 0,
-       "headroom_bytes": 5368709120
-      },
-      "comfy_non_runtime_loaded_models": [],
-      "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142791936
-     }
-    },
-    "second_prompt": {
-     "total_s": 18.876411085948348,
-     "submit_to_sampler_s": 0.00809125299565494,
-     "sampler_start_to_first_step_s": 3.1394085159990937,
-     "step_ms_after_first": [
-      2289.063551928848,
-      2296.014389023185,
-      2299.9434240628034,
-      2303.030875045806,
-      2306.513213785365
-     ],
-     "sampler_end_to_prompt_end_s": 4.234345863107592,
-     "node_s": [
-      {
-       "node": "noise",
-       "class_type": "RandomNoise",
-       "seconds": 0.0010225491132587194
-      },
-      {
-       "node": "sampler",
-       "class_type": "SamplerCustomAdvanced",
-       "seconds": 14.63798565696925
-      },
-      {
-       "node": "decode_audio",
-       "class_type": "VAEDecodeAudio",
-       "seconds": 0.07985302293673158
-      },
-      {
-       "node": "decode_video",
-       "class_type": "VAEDecode",
-       "seconds": 3.201948717003688
-      },
-      {
-       "node": "video",
-       "class_type": "CreateVideo",
-       "seconds": 0.0012800770346075296
-      },
-      {
-       "node": "save",
-       "class_type": "SaveVideo",
-       "seconds": 0.9472523590084165
-      }
-     ],
-     "other_sampler_step_ms_after_first": {},
-     "mid_sampler": {
-      "weights_bytes": 11693719552,
-      "weight_ring_bytes": 335544320,
-      "workspace_bytes": 2711617536,
-      "library_bytes": 134217728,
-      "exportable_bytes": 0,
-      "unclassified_bytes": 0,
-      "spare_bytes": 0,
-      "peak_bytes": 15074328576,
-      "driver_calls": 15847,
-      "refused": 0,
-      "reclaimed_bytes": 10739515392,
-      "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
-      "context_allocated_bytes": 14944305152,
-      "wddm_memory_telemetry": {
-       "wddm_mode_code": 0,
-       "is_integrated": 0,
-       "is_tcc": 0,
-       "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
-       "nonlocal_budget_bytes": 0,
-       "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
-       "pinned_quota_bytes": 405453259776,
-       "wddm_mode": "none"
-      },
-      "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
-       "explicit_cap_bytes": 0,
-       "high_ram": 0,
-       "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 475221909504,
-       "tier1_unregistered_bytes": 0,
-       "tier2_evicted_bytes": 0,
-       "tier2_reloaded_bytes": 0,
-       "tier2_eviction_events": 0,
-       "tier2_reload_events": 0,
-       "headroom_bytes": 5368709120
-      },
-      "comfy_non_runtime_loaded_models": [],
-      "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 138595584
-     },
-     "late_sampler": {
-      "weights_bytes": 11693719552,
-      "weight_ring_bytes": 335544320,
-      "workspace_bytes": 2711617536,
-      "library_bytes": 134217728,
-      "exportable_bytes": 0,
-      "unclassified_bytes": 0,
-      "spare_bytes": 0,
-      "peak_bytes": 15074328576,
-      "driver_calls": 15847,
-      "refused": 0,
-      "reclaimed_bytes": 10739515392,
-      "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
-      "context_allocated_bytes": 14944305152,
-      "wddm_memory_telemetry": {
-       "wddm_mode_code": 0,
-       "is_integrated": 0,
-       "is_tcc": 0,
-       "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
-       "nonlocal_budget_bytes": 0,
-       "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
-       "pinned_quota_bytes": 405453259776,
-       "wddm_mode": "none"
-      },
-      "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
-       "explicit_cap_bytes": 0,
-       "high_ram": 0,
-       "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 475370921984,
-       "tier1_unregistered_bytes": 0,
-       "tier2_evicted_bytes": 0,
-       "tier2_reloaded_bytes": 0,
-       "tier2_eviction_events": 0,
-       "tier2_reload_events": 0,
-       "headroom_bytes": 5368709120
-      },
-      "comfy_non_runtime_loaded_models": [],
-      "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 138595584
-     }
-    },
-    "runtime_pool": {
-     "weights_bytes": 12903776256,
-     "weight_ring_bytes": 536870912,
-     "workspace_bytes": 1298137088,
-     "library_bytes": 134217728,
-     "exportable_bytes": 0,
-     "unclassified_bytes": 0,
-     "spare_bytes": 0,
-     "peak_bytes": 15074328576,
-     "driver_calls": 19170,
-     "refused": 0,
-     "reclaimed_bytes": 17410555904,
-     "kernel_fallback_bytes": 0,
-     "free_bytes": 160104448,
-     "context_allocated_bytes": 14942208000,
-     "wddm_memory_telemetry": {
-      "wddm_mode_code": 0,
-      "is_integrated": 0,
-      "is_tcc": 0,
-      "local_budget_bytes": 101973491712,
-      "local_usage_bytes": 14891876352,
-      "nonlocal_budget_bytes": 0,
-      "nonlocal_spill_bytes": 0,
-      "free_hardware_vram_bytes": 160104448,
-      "pinned_host_bytes": 31370465792,
-      "pinned_quota_bytes": 405453259776,
-      "wddm_mode": "none"
-     },
-     "host_ram_pool": {
-      "held_host_bytes": 30662459392,
-      "peak_held_host_bytes": 30662459392,
-      "explicit_cap_bytes": 0,
-      "high_ram": 0,
-      "os_total_ram_bytes": 540604346368,
-      "os_avail_ram_bytes": 474997944320,
-      "tier1_unregistered_bytes": 0,
-      "tier2_evicted_bytes": 0,
-      "tier2_reloaded_bytes": 0,
-      "tier2_eviction_events": 0,
-      "tier2_reload_events": 0,
-      "headroom_bytes": 5368709120
-     },
-     "comfy_non_runtime_loaded_models": [],
-     "comfy_model_vbar_loaded_bytes": 0,
-     "comfy_aimdo_vram_bytes": 67278080
-    },
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out__3p1bihb",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/01_runtime.server.log",
-    "pytorch_version": "2.15.0+cu132",
-    "comfyui_version": "0.48.0"
-   },
-   {
-    "side": "runtime",
-    "device_memory_left_bytes": 16106127360,
-    "peak_device_bytes": 16009658368,
-    "peak_host_rss_bytes": 39363805184,
-    "peak_host_unevictable_bytes": 37252575232,
-    "first_prompt": {
-     "total_s": 33.669856352033094,
-     "submit_to_sampler_s": 7.670418020104989,
-     "sampler_start_to_first_step_s": 8.317882443079725,
-     "step_ms_after_first": [
-      2261.385045014322,
-      2312.02543200925,
-      2348.1854719575495,
-      2324.0570379421115,
-      2282.9802779015154
-     ],
-     "sampler_end_to_prompt_end_s": 6.152922624023631,
-     "node_s": [
-      {
-       "node": "audio_vae",
-       "class_type": "VAELoader",
-       "seconds": 0.44883088394999504
-      },
-      {
-       "node": "dinkster_route_audio_vae_loader",
-       "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.4190454469062388
-      },
-      {
-       "node": "video_vae",
-       "class_type": "VAELoader",
-       "seconds": 0.14746116613969207
-      },
-      {
-       "node": "dinkster_route_video_vae_loader",
-       "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.0016255730297416449
-      },
-      {
-       "node": "clip",
-       "class_type": "CLIPLoader",
-       "seconds": 3.193488640943542
-      },
-      {
-       "node": "dinkster_route_text_encoder_loader",
-       "class_type": "DinksterRuntimeRouteTextEncoder",
-       "seconds": 2.936069522984326
-      },
-      {
-       "node": "cond",
-       "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 0.41601218306459486
-      },
-      {
-       "node": "unet",
-       "class_type": "UNETLoader",
-       "seconds": 0.07813109690323472
-      },
-      {
-       "node": "dinkster_route",
-       "class_type": "DinksterRuntimeRoute",
-       "seconds": 0.006039531901478767
-      },
-      {
-       "node": "sigmas",
-       "class_type": "BasicScheduler",
-       "seconds": 0.000993714202195406
-      },
-      {
-       "node": "sampler_select",
-       "class_type": "KSamplerSelect",
-       "seconds": 0.0010753190144896507
-      },
-      {
-       "node": "guider",
-       "class_type": "BasicGuider",
-       "seconds": 0.0010027207899838686
-      },
-      {
-       "node": "noise",
-       "class_type": "RandomNoise",
-       "seconds": 0.0013596881181001663
-      },
-      {
-       "node": "sampler",
-       "class_type": "SamplerCustomAdvanced",
-       "seconds": 19.8513120720163
-      },
-      {
-       "node": "decode_audio",
-       "class_type": "VAEDecodeAudio",
-       "seconds": 0.3596041218843311
-      },
-      {
-       "node": "decode_video",
-       "class_type": "VAEDecode",
-       "seconds": 4.661703051999211
-      },
-      {
-       "node": "video",
-       "class_type": "CreateVideo",
-       "seconds": 0.00159823102876544
-      },
-      {
-       "node": "save",
-       "class_type": "SaveVideo",
-       "seconds": 1.1252208549994975
-      }
-     ],
-     "other_sampler_step_ms_after_first": {},
-     "mid_sampler": {
-      "weights_bytes": 11727273984,
-      "weight_ring_bytes": 335544320,
-      "workspace_bytes": 2711617536,
-      "library_bytes": 134217728,
-      "exportable_bytes": 0,
-      "unclassified_bytes": 0,
-      "spare_bytes": 0,
-      "peak_bytes": 15074328576,
-      "driver_calls": 7633,
-      "refused": 0,
-      "reclaimed_bytes": 2826960896,
-      "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
-      "wddm_memory_telemetry": {
-       "wddm_mode_code": 0,
-       "is_integrated": 0,
-       "is_tcc": 0,
-       "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
-       "nonlocal_budget_bytes": 0,
-       "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21820866560,
-       "pinned_quota_bytes": 405453259776,
-       "wddm_mode": "none"
-      },
-      "host_ram_pool": {
-       "held_host_bytes": 21820866560,
-       "peak_held_host_bytes": 21820866560,
-       "explicit_cap_bytes": 0,
-       "high_ram": 0,
-       "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 485866725376,
+       "os_avail_ram_bytes": 474958688256,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1077,7 +684,7 @@
       "comfy_aimdo_vram_bytes": 147013120
      },
      "late_sampler": {
-      "weights_bytes": 11727273984,
+      "weights_bytes": 11626610688,
       "weight_ring_bytes": 335544320,
       "workspace_bytes": 2711617536,
       "library_bytes": 134217728,
@@ -1085,32 +692,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 9289,
+      "driver_calls": 10127,
       "refused": 0,
-      "reclaimed_bytes": 2826960896,
+      "reclaimed_bytes": 2927624192,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
+       "local_usage_bytes": 14933819392,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21854420992,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 21854420992,
-       "peak_held_host_bytes": 21854420992,
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 486149066752,
+       "os_avail_ram_bytes": 474997628928,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1120,51 +727,51 @@
       },
       "comfy_non_runtime_loaded_models": [],
       "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142791936
+      "comfy_aimdo_vram_bytes": 138595584
      }
     },
     "second_prompt": {
-     "total_s": 18.891910643782467,
-     "submit_to_sampler_s": 0.008475129958242178,
-     "sampler_start_to_first_step_s": 3.1348175718449056,
+     "total_s": 18.320950906025246,
+     "submit_to_sampler_s": 0.008577749831601977,
+     "sampler_start_to_first_step_s": 2.5464960201643407,
      "step_ms_after_first": [
-      2286.637014010921,
-      2291.8263899628073,
-      2297.3038721829653,
-      2300.8440118283033,
-      2306.0707580298185
+      2302.7871348895133,
+      2305.7933549862355,
+      2309.792447136715,
+      2310.5825579259545,
+      2316.6266770567745
      ],
-     "sampler_end_to_prompt_end_s": 4.265935895964503,
+     "sampler_end_to_prompt_end_s": 4.22029496403411,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0011176089756190777
+       "seconds": 0.001184114022180438
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 14.621720691910014
+       "seconds": 14.096596907125786
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.07955272006802261
+       "seconds": 0.08021961292251945
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.1930564190261066
+       "seconds": 3.183262716047466
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0012124390341341496
+       "seconds": 0.0010822720360010862
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 0.9878932437859476
+       "seconds": 0.9512116480618715
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -1177,32 +784,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 15847,
+      "driver_calls": 16701,
       "refused": 0,
-      "reclaimed_bytes": 10739515392,
+      "reclaimed_bytes": 10773069824,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
+      "free_bytes": 34275328,
       "context_allocated_bytes": 14944305152,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
+       "local_usage_bytes": 15017705472,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 475064791040,
+       "os_avail_ram_bytes": 467822718976,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1212,7 +819,7 @@
       },
       "comfy_non_runtime_loaded_models": [],
       "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 138595584
+      "comfy_aimdo_vram_bytes": 142791936
      },
      "late_sampler": {
       "weights_bytes": 11693719552,
@@ -1223,32 +830,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 15847,
+      "driver_calls": 16701,
       "refused": 0,
-      "reclaimed_bytes": 10739515392,
+      "reclaimed_bytes": 10773069824,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
+      "free_bytes": 34275328,
       "context_allocated_bytes": 14944305152,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
+       "local_usage_bytes": 15017705472,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 475250446336,
+       "os_avail_ram_bytes": 467884064768,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1258,7 +865,7 @@
       },
       "comfy_non_runtime_loaded_models": [],
       "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142795008
+      "comfy_aimdo_vram_bytes": 130205952
      }
     },
     "runtime_pool": {
@@ -1270,32 +877,32 @@
      "unclassified_bytes": 0,
      "spare_bytes": 0,
      "peak_bytes": 15074328576,
-     "driver_calls": 19170,
+     "driver_calls": 20024,
      "refused": 0,
-     "reclaimed_bytes": 17410555904,
+     "reclaimed_bytes": 17444110336,
      "kernel_fallback_bytes": 0,
-     "free_bytes": 160104448,
+     "free_bytes": 145424384,
      "context_allocated_bytes": 14942208000,
      "wddm_memory_telemetry": {
       "wddm_mode_code": 0,
       "is_integrated": 0,
       "is_tcc": 0,
       "local_budget_bytes": 101973491712,
-      "local_usage_bytes": 14891876352,
+      "local_usage_bytes": 14906556416,
       "nonlocal_budget_bytes": 0,
       "nonlocal_spill_bytes": 0,
-      "free_hardware_vram_bytes": 160104448,
-      "pinned_host_bytes": 31370465792,
+      "free_hardware_vram_bytes": 145424384,
+      "pinned_host_bytes": 39398363648,
       "pinned_quota_bytes": 405453259776,
       "wddm_mode": "none"
      },
      "host_ram_pool": {
-      "held_host_bytes": 30662459392,
-      "peak_held_host_bytes": 30662459392,
+      "held_host_bytes": 38690357248,
+      "peak_held_host_bytes": 38690357248,
       "explicit_cap_bytes": 0,
       "high_ram": 0,
       "os_total_ram_bytes": 540604346368,
-      "os_avail_ram_bytes": 474843439104,
+      "os_avail_ram_bytes": 467228835840,
       "tier1_unregistered_bytes": 0,
       "tier2_evicted_bytes": 0,
       "tier2_reloaded_bytes": 0,
@@ -1307,124 +914,124 @@
      "comfy_model_vbar_loaded_bytes": 0,
      "comfy_aimdo_vram_bytes": 67278080
     },
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_ndl4d_gs",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/02_runtime.server.log",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_tv793j7_",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/01_runtime.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
    },
    {
     "side": "runtime",
     "device_memory_left_bytes": 16106127360,
-    "peak_device_bytes": 16009658368,
-    "peak_host_rss_bytes": 39354277888,
-    "peak_host_unevictable_bytes": 37244882944,
+    "peak_device_bytes": 16001269760,
+    "peak_host_rss_bytes": 47281205248,
+    "peak_host_unevictable_bytes": 45166047232,
     "first_prompt": {
-     "total_s": 33.959764681058004,
-     "submit_to_sampler_s": 7.60736843617633,
-     "sampler_start_to_first_step_s": 8.632894365815446,
+     "total_s": 29.12046616198495,
+     "submit_to_sampler_s": 7.125713774934411,
+     "sampler_start_to_first_step_s": 5.207098352955654,
      "step_ms_after_first": [
-      2264.401846099645,
-      2312.617921968922,
-      2350.6220451090485,
-      2326.726787025109,
-      2284.609228838235
+      2317.4516609869897,
+      2322.0644569955766,
+      2335.2830461226404,
+      2333.6935648694634,
+      2291.72431002371
      ],
-     "sampler_end_to_prompt_end_s": 6.180524050025269,
+     "sampler_end_to_prompt_end_s": 5.187436995096505,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.381271337158978
+       "seconds": 0.4347698639612645
       },
       {
        "node": "dinkster_route_audio_vae_loader",
        "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.38525773491710424
+       "seconds": 0.4366735720541328
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.16209135809913278
+       "seconds": 0.15749254100956023
       },
       {
        "node": "dinkster_route_video_vae_loader",
        "class_type": "DinksterRuntimeRouteVae",
-       "seconds": 0.002004950772970915
+       "seconds": 0.0021841400302946568
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 3.205792263150215
+       "seconds": 3.181163103086874
       },
       {
        "node": "dinkster_route_text_encoder_loader",
        "class_type": "DinksterRuntimeRouteTextEncoder",
-       "seconds": 2.9276954629458487
+       "seconds": 2.385679194936529
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 0.4120876940432936
+       "seconds": 0.3829522698651999
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.09997140686027706
+       "seconds": 0.11430314206518233
       },
       {
        "node": "dinkster_route",
        "class_type": "DinksterRuntimeRoute",
-       "seconds": 0.007780201034620404
+       "seconds": 0.0065721680875867605
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.001366561045870185
+       "seconds": 0.0010965089313685894
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0012178991455584764
+       "seconds": 0.0011389281135052443
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0012117677833884954
+       "seconds": 0.0010293019004166126
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0012459421996027231
+       "seconds": 0.0012544679921120405
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 20.177191430935636
+       "seconds": 16.812260386068374
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.3515886829700321
+       "seconds": 0.23841448687016964
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.701755291083828
+       "seconds": 3.8847154600080103
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.001398090971633792
+       "seconds": 0.0018408701289445162
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.120462748920545
+       "seconds": 1.057521183975041
       }
      ],
      "other_sampler_step_ms_after_first": {},
      "mid_sampler": {
-      "weights_bytes": 11727273984,
+      "weights_bytes": 11626610688,
       "weight_ring_bytes": 335544320,
       "workspace_bytes": 2711617536,
       "library_bytes": 134217728,
@@ -1432,32 +1039,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 7633,
+      "driver_calls": 8473,
       "refused": 0,
-      "reclaimed_bytes": 2826960896,
+      "reclaimed_bytes": 2927624192,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
+       "local_usage_bytes": 14933819392,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21820866560,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 21820866560,
-       "peak_held_host_bytes": 21820866560,
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 484738801664,
+       "os_avail_ram_bytes": 474877480960,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1470,7 +1077,7 @@
       "comfy_aimdo_vram_bytes": 147013120
      },
      "late_sampler": {
-      "weights_bytes": 11727273984,
+      "weights_bytes": 11626610688,
       "weight_ring_bytes": 335544320,
       "workspace_bytes": 2711617536,
       "library_bytes": 134217728,
@@ -1478,32 +1085,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 9289,
+      "driver_calls": 10127,
       "refused": 0,
-      "reclaimed_bytes": 2826960896,
+      "reclaimed_bytes": 2927624192,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 38469632,
-      "context_allocated_bytes": 14977859584,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15013511168,
+       "local_usage_bytes": 14933819392,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 38469632,
-       "pinned_host_bytes": 21854420992,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 21854420992,
-       "peak_held_host_bytes": 21854420992,
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 484799737856,
+       "os_avail_ram_bytes": 474863341568,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1513,51 +1120,51 @@
       },
       "comfy_non_runtime_loaded_models": [],
       "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142793984
+      "comfy_aimdo_vram_bytes": 142792960
      }
     },
     "second_prompt": {
-     "total_s": 18.974602630129084,
-     "submit_to_sampler_s": 0.008851953083649278,
-     "sampler_start_to_first_step_s": 3.175046298885718,
+     "total_s": 18.364915336016566,
+     "submit_to_sampler_s": 0.008197419112548232,
+     "sampler_start_to_first_step_s": 2.5651700398884714,
      "step_ms_after_first": [
-      2289.8547830991447,
-      2292.9132499266416,
-      2299.6476660482585,
-      2302.6530910283327,
-      2306.7018459551036
+      2299.2490720935166,
+      2303.8072849158198,
+      2306.40253610909,
+      2311.049317009747,
+      2313.168104039505
      ],
-     "sampler_end_to_prompt_end_s": 4.2989337421022356,
+     "sampler_end_to_prompt_end_s": 4.257871562847868,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0013166859280318022
+       "seconds": 0.0010730240028351545
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 14.671646501868963
+       "seconds": 14.102911149850115
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.08158722915686667
+       "seconds": 0.0806789849884808
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.2017670709174126
+       "seconds": 3.1799992241431028
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.001203201012685895
+       "seconds": 0.0013074479065835476
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.0095466740895063
+       "seconds": 0.991821110015735
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -1570,32 +1177,32 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 15847,
+      "driver_calls": 16701,
       "refused": 0,
-      "reclaimed_bytes": 10739515392,
+      "reclaimed_bytes": 10773069824,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
+      "free_bytes": 34275328,
       "context_allocated_bytes": 14944305152,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
+       "local_usage_bytes": 15017705472,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 474024116224,
+       "os_avail_ram_bytes": 467820572672,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1605,7 +1212,7 @@
       },
       "comfy_non_runtime_loaded_models": [],
       "comfy_model_vbar_loaded_bytes": 0,
-      "comfy_aimdo_vram_bytes": 142793984
+      "comfy_aimdo_vram_bytes": 130205952
      },
      "late_sampler": {
       "weights_bytes": 11693719552,
@@ -1616,32 +1223,425 @@
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 15074328576,
-      "driver_calls": 15847,
+      "driver_calls": 16701,
       "refused": 0,
-      "reclaimed_bytes": 10739515392,
+      "reclaimed_bytes": 10773069824,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 51052544,
+      "free_bytes": 34275328,
       "context_allocated_bytes": 14944305152,
       "wddm_memory_telemetry": {
        "wddm_mode_code": 0,
        "is_integrated": 0,
        "is_tcc": 0,
        "local_budget_bytes": 101973491712,
-       "local_usage_bytes": 15000928256,
+       "local_usage_bytes": 15017705472,
        "nonlocal_budget_bytes": 0,
        "nonlocal_spill_bytes": 0,
-       "free_hardware_vram_bytes": 51052544,
-       "pinned_host_bytes": 31269802496,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
        "pinned_quota_bytes": 405453259776,
        "wddm_mode": "none"
       },
       "host_ram_pool": {
-       "held_host_bytes": 30561796096,
-       "peak_held_host_bytes": 30561796096,
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
        "explicit_cap_bytes": 0,
        "high_ram": 0,
        "os_total_ram_bytes": 540604346368,
-       "os_avail_ram_bytes": 474379481088,
+       "os_avail_ram_bytes": 467857354752,
+       "tier1_unregistered_bytes": 0,
+       "tier2_evicted_bytes": 0,
+       "tier2_reloaded_bytes": 0,
+       "tier2_eviction_events": 0,
+       "tier2_reload_events": 0,
+       "headroom_bytes": 5368709120
+      },
+      "comfy_non_runtime_loaded_models": [],
+      "comfy_model_vbar_loaded_bytes": 0,
+      "comfy_aimdo_vram_bytes": 142791936
+     }
+    },
+    "runtime_pool": {
+     "weights_bytes": 12903776256,
+     "weight_ring_bytes": 536870912,
+     "workspace_bytes": 1298137088,
+     "library_bytes": 134217728,
+     "exportable_bytes": 0,
+     "unclassified_bytes": 0,
+     "spare_bytes": 0,
+     "peak_bytes": 15074328576,
+     "driver_calls": 20024,
+     "refused": 0,
+     "reclaimed_bytes": 17444110336,
+     "kernel_fallback_bytes": 0,
+     "free_bytes": 145424384,
+     "context_allocated_bytes": 14942208000,
+     "wddm_memory_telemetry": {
+      "wddm_mode_code": 0,
+      "is_integrated": 0,
+      "is_tcc": 0,
+      "local_budget_bytes": 101973491712,
+      "local_usage_bytes": 14906556416,
+      "nonlocal_budget_bytes": 0,
+      "nonlocal_spill_bytes": 0,
+      "free_hardware_vram_bytes": 145424384,
+      "pinned_host_bytes": 39398363648,
+      "pinned_quota_bytes": 405453259776,
+      "wddm_mode": "none"
+     },
+     "host_ram_pool": {
+      "held_host_bytes": 38690357248,
+      "peak_held_host_bytes": 38690357248,
+      "explicit_cap_bytes": 0,
+      "high_ram": 0,
+      "os_total_ram_bytes": 540604346368,
+      "os_avail_ram_bytes": 466855288832,
+      "tier1_unregistered_bytes": 0,
+      "tier2_evicted_bytes": 0,
+      "tier2_reloaded_bytes": 0,
+      "tier2_eviction_events": 0,
+      "tier2_reload_events": 0,
+      "headroom_bytes": 5368709120
+     },
+     "comfy_non_runtime_loaded_models": [],
+     "comfy_model_vbar_loaded_bytes": 0,
+     "comfy_aimdo_vram_bytes": 67278080
+    },
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_wf3qh82h",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/02_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 16106127360,
+    "peak_device_bytes": 15934160896,
+    "peak_host_rss_bytes": 47251464192,
+    "peak_host_unevictable_bytes": 45135945728,
+    "first_prompt": {
+     "total_s": 29.002350381109864,
+     "submit_to_sampler_s": 6.98448395403102,
+     "sampler_start_to_first_step_s": 5.222473539877683,
+     "step_ms_after_first": [
+      2314.4353611860424,
+      2319.159627892077,
+      2332.21727097407,
+      2334.754162002355,
+      2294.5351630914956
+     ],
+     "sampler_end_to_prompt_end_s": 5.2002913020551205,
+     "node_s": [
+      {
+       "node": "audio_vae",
+       "class_type": "VAELoader",
+       "seconds": 0.3842295741196722
+      },
+      {
+       "node": "dinkster_route_audio_vae_loader",
+       "class_type": "DinksterRuntimeRouteVae",
+       "seconds": 0.3757090219296515
+      },
+      {
+       "node": "video_vae",
+       "class_type": "VAELoader",
+       "seconds": 0.1560797719284892
+      },
+      {
+       "node": "dinkster_route_video_vae_loader",
+       "class_type": "DinksterRuntimeRouteVae",
+       "seconds": 0.0018177961464971304
+      },
+      {
+       "node": "clip",
+       "class_type": "CLIPLoader",
+       "seconds": 3.143587894970551
+      },
+      {
+       "node": "dinkster_route_text_encoder_loader",
+       "class_type": "DinksterRuntimeRouteTextEncoder",
+       "seconds": 2.4194407400209457
+      },
+      {
+       "node": "cond",
+       "class_type": "MiniMaxH3ImageToVideo",
+       "seconds": 0.3754898668266833
+      },
+      {
+       "node": "unet",
+       "class_type": "UNETLoader",
+       "seconds": 0.09676495217718184
+      },
+      {
+       "node": "dinkster_route",
+       "class_type": "DinksterRuntimeRoute",
+       "seconds": 0.007595208007842302
+      },
+      {
+       "node": "sigmas",
+       "class_type": "BasicScheduler",
+       "seconds": 0.0011524548754096031
+      },
+      {
+       "node": "sampler_select",
+       "class_type": "KSamplerSelect",
+       "seconds": 0.0013376751448959112
+      },
+      {
+       "node": "guider",
+       "class_type": "BasicGuider",
+       "seconds": 0.0011428468860685825
+      },
+      {
+       "node": "noise",
+       "class_type": "RandomNoise",
+       "seconds": 0.0012276370543986559
+      },
+      {
+       "node": "sampler",
+       "class_type": "SamplerCustomAdvanced",
+       "seconds": 16.822132102912292
+      },
+      {
+       "node": "decode_audio",
+       "class_type": "VAEDecodeAudio",
+       "seconds": 0.2443786971271038
+      },
+      {
+       "node": "decode_video",
+       "class_type": "VAEDecode",
+       "seconds": 3.9228442548774183
+      },
+      {
+       "node": "video",
+       "class_type": "CreateVideo",
+       "seconds": 0.0011835030745714903
+      },
+      {
+       "node": "save",
+       "class_type": "SaveVideo",
+       "seconds": 1.0273278690874577
+      }
+     ],
+     "other_sampler_step_ms_after_first": {},
+     "mid_sampler": {
+      "weights_bytes": 11626610688,
+      "weight_ring_bytes": 335544320,
+      "workspace_bytes": 2711617536,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 15074328576,
+      "driver_calls": 8473,
+      "refused": 0,
+      "reclaimed_bytes": 2927624192,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
+      "wddm_memory_telemetry": {
+       "wddm_mode_code": 0,
+       "is_integrated": 0,
+       "is_tcc": 0,
+       "local_budget_bytes": 101973491712,
+       "local_usage_bytes": 14933819392,
+       "nonlocal_budget_bytes": 0,
+       "nonlocal_spill_bytes": 0,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
+       "pinned_quota_bytes": 405453259776,
+       "wddm_mode": "none"
+      },
+      "host_ram_pool": {
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
+       "explicit_cap_bytes": 0,
+       "high_ram": 0,
+       "os_total_ram_bytes": 540604346368,
+       "os_avail_ram_bytes": 474922774528,
+       "tier1_unregistered_bytes": 0,
+       "tier2_evicted_bytes": 0,
+       "tier2_reloaded_bytes": 0,
+       "tier2_eviction_events": 0,
+       "tier2_reload_events": 0,
+       "headroom_bytes": 5368709120
+      },
+      "comfy_non_runtime_loaded_models": [],
+      "comfy_model_vbar_loaded_bytes": 0,
+      "comfy_aimdo_vram_bytes": 142797056
+     },
+     "late_sampler": {
+      "weights_bytes": 11626610688,
+      "weight_ring_bytes": 335544320,
+      "workspace_bytes": 2711617536,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 15074328576,
+      "driver_calls": 10127,
+      "refused": 0,
+      "reclaimed_bytes": 2927624192,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 118161408,
+      "context_allocated_bytes": 14877196288,
+      "wddm_memory_telemetry": {
+       "wddm_mode_code": 0,
+       "is_integrated": 0,
+       "is_tcc": 0,
+       "local_budget_bytes": 101973491712,
+       "local_usage_bytes": 14933819392,
+       "nonlocal_budget_bytes": 0,
+       "nonlocal_spill_bytes": 0,
+       "free_hardware_vram_bytes": 118161408,
+       "pinned_host_bytes": 33353105408,
+       "pinned_quota_bytes": 405453259776,
+       "wddm_mode": "none"
+      },
+      "host_ram_pool": {
+       "held_host_bytes": 33353105408,
+       "peak_held_host_bytes": 33353105408,
+       "explicit_cap_bytes": 0,
+       "high_ram": 0,
+       "os_total_ram_bytes": 540604346368,
+       "os_avail_ram_bytes": 474894872576,
+       "tier1_unregistered_bytes": 0,
+       "tier2_evicted_bytes": 0,
+       "tier2_reloaded_bytes": 0,
+       "tier2_eviction_events": 0,
+       "tier2_reload_events": 0,
+       "headroom_bytes": 5368709120
+      },
+      "comfy_non_runtime_loaded_models": [],
+      "comfy_model_vbar_loaded_bytes": 0,
+      "comfy_aimdo_vram_bytes": 138595584
+     }
+    },
+    "second_prompt": {
+     "total_s": 18.435276693897322,
+     "submit_to_sampler_s": 0.008479784009978175,
+     "sampler_start_to_first_step_s": 2.599544720025733,
+     "step_ms_after_first": [
+      2298.2652178034186,
+      2302.5349341332912,
+      2307.1321400348097,
+      2308.452383847907,
+      2313.2730829529464
+     ],
+     "sampler_end_to_prompt_end_s": 4.297594431089237,
+     "node_s": [
+      {
+       "node": "noise",
+       "class_type": "RandomNoise",
+       "seconds": 0.0011466331779956818
+      },
+      {
+       "node": "sampler",
+       "class_type": "SamplerCustomAdvanced",
+       "seconds": 14.133135464973748
+      },
+      {
+       "node": "decode_audio",
+       "class_type": "VAEDecodeAudio",
+       "seconds": 0.07957444596104324
+      },
+      {
+       "node": "decode_video",
+       "class_type": "VAEDecode",
+       "seconds": 3.177393041085452
+      },
+      {
+       "node": "video",
+       "class_type": "CreateVideo",
+       "seconds": 0.001132315956056118
+      },
+      {
+       "node": "save",
+       "class_type": "SaveVideo",
+       "seconds": 1.0355616419110447
+      }
+     ],
+     "other_sampler_step_ms_after_first": {},
+     "mid_sampler": {
+      "weights_bytes": 11693719552,
+      "weight_ring_bytes": 335544320,
+      "workspace_bytes": 2711617536,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 15074328576,
+      "driver_calls": 16701,
+      "refused": 0,
+      "reclaimed_bytes": 10773069824,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 34275328,
+      "context_allocated_bytes": 14944305152,
+      "wddm_memory_telemetry": {
+       "wddm_mode_code": 0,
+       "is_integrated": 0,
+       "is_tcc": 0,
+       "local_budget_bytes": 101973491712,
+       "local_usage_bytes": 15017705472,
+       "nonlocal_budget_bytes": 0,
+       "nonlocal_spill_bytes": 0,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
+       "pinned_quota_bytes": 405453259776,
+       "wddm_mode": "none"
+      },
+      "host_ram_pool": {
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
+       "explicit_cap_bytes": 0,
+       "high_ram": 0,
+       "os_total_ram_bytes": 540604346368,
+       "os_avail_ram_bytes": 467880804352,
+       "tier1_unregistered_bytes": 0,
+       "tier2_evicted_bytes": 0,
+       "tier2_reloaded_bytes": 0,
+       "tier2_eviction_events": 0,
+       "tier2_reload_events": 0,
+       "headroom_bytes": 5368709120
+      },
+      "comfy_non_runtime_loaded_models": [],
+      "comfy_model_vbar_loaded_bytes": 0,
+      "comfy_aimdo_vram_bytes": 138595584
+     },
+     "late_sampler": {
+      "weights_bytes": 11693719552,
+      "weight_ring_bytes": 335544320,
+      "workspace_bytes": 2711617536,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 15074328576,
+      "driver_calls": 16701,
+      "refused": 0,
+      "reclaimed_bytes": 10773069824,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 34275328,
+      "context_allocated_bytes": 14944305152,
+      "wddm_memory_telemetry": {
+       "wddm_mode_code": 0,
+       "is_integrated": 0,
+       "is_tcc": 0,
+       "local_budget_bytes": 101973491712,
+       "local_usage_bytes": 15017705472,
+       "nonlocal_budget_bytes": 0,
+       "nonlocal_spill_bytes": 0,
+       "free_hardware_vram_bytes": 34275328,
+       "pinned_host_bytes": 39398363648,
+       "pinned_quota_bytes": 405453259776,
+       "wddm_mode": "none"
+      },
+      "host_ram_pool": {
+       "held_host_bytes": 38690357248,
+       "peak_held_host_bytes": 38690357248,
+       "explicit_cap_bytes": 0,
+       "high_ram": 0,
+       "os_total_ram_bytes": 540604346368,
+       "os_avail_ram_bytes": 467892252672,
        "tier1_unregistered_bytes": 0,
        "tier2_evicted_bytes": 0,
        "tier2_reloaded_bytes": 0,
@@ -1663,32 +1663,32 @@
      "unclassified_bytes": 0,
      "spare_bytes": 0,
      "peak_bytes": 15074328576,
-     "driver_calls": 19170,
+     "driver_calls": 20024,
      "refused": 0,
-     "reclaimed_bytes": 17410555904,
+     "reclaimed_bytes": 17444110336,
      "kernel_fallback_bytes": 0,
-     "free_bytes": 160104448,
+     "free_bytes": 145424384,
      "context_allocated_bytes": 14942208000,
      "wddm_memory_telemetry": {
       "wddm_mode_code": 0,
       "is_integrated": 0,
       "is_tcc": 0,
       "local_budget_bytes": 101973491712,
-      "local_usage_bytes": 14891876352,
+      "local_usage_bytes": 14906556416,
       "nonlocal_budget_bytes": 0,
       "nonlocal_spill_bytes": 0,
-      "free_hardware_vram_bytes": 160104448,
-      "pinned_host_bytes": 31370465792,
+      "free_hardware_vram_bytes": 145424384,
+      "pinned_host_bytes": 39398363648,
       "pinned_quota_bytes": 405453259776,
       "wddm_mode": "none"
      },
      "host_ram_pool": {
-      "held_host_bytes": 30662459392,
-      "peak_held_host_bytes": 30662459392,
+      "held_host_bytes": 38690357248,
+      "peak_held_host_bytes": 38690357248,
       "explicit_cap_bytes": 0,
       "high_ram": 0,
       "os_total_ram_bytes": 540604346368,
-      "os_avail_ram_bytes": 474096316416,
+      "os_avail_ram_bytes": 467221876736,
       "tier1_unregistered_bytes": 0,
       "tier2_evicted_bytes": 0,
       "tier2_reloaded_bytes": 0,
@@ -1700,8 +1700,8 @@
      "comfy_model_vbar_loaded_bytes": 0,
      "comfy_aimdo_vram_bytes": 67278080
     },
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_rervwp8z",
-    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/host_ram_no_limit_logs/05_runtime.server.log",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8841 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_j4b3u3sc",
+    "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/final_s/host_ram_no_limit_logs/05_runtime.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
    }

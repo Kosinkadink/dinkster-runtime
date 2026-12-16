@@ -36,7 +36,7 @@ use dinkster_models::{
 use dinkster_nn::{
     adapter_hooks::{
         AdapterHookSpec, ConditioningScope, FileLoraPairEntry, FileLoraPairs, FileTensorSlice,
-        HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive, InMemoryLoraPairEntry,
+        HookKeyframe, HookKeyframeGroup,
     },
     orchestrator::ParkableStage,
     runtime_ext::{
@@ -350,9 +350,10 @@ fn parse_lora_dtype_name(s: &str) -> Result<DType> {
     }
 }
 
-/// One low-rank pair the caller matched to `module`. With `file`, `a_offset` and `b_offset`
-/// the factors are those byte ranges of the file and the pointers are not read. Without them
-/// the factors are read through `a_ptr` and `b_ptr` during the call that passes them.
+/// One low-rank pair the caller matched to `module`: its factors are the byte ranges
+/// `a_offset..+a_len` and `b_offset..+b_len` of `file`. The runtime reads them from the file,
+/// at the merge and again whenever weights it gave back are merged again, so a pair always
+/// names the file it comes from.
 #[derive(Deserialize)]
 struct FfiLoraPairDesc {
     module: String,
@@ -362,13 +363,9 @@ struct FfiLoraPairDesc {
     a_offset: Option<u64>,
     #[serde(default)]
     b_offset: Option<u64>,
-    #[serde(default)]
-    a_ptr: usize,
     a_len: usize,
     a_dtype: String,
     a_shape: Vec<usize>,
-    #[serde(default)]
-    b_ptr: usize,
     b_len: usize,
     b_dtype: String,
     b_shape: Vec<usize>,
@@ -376,13 +373,17 @@ struct FfiLoraPairDesc {
     alpha: Option<f32>,
 }
 
-/// The pairs as byte ranges of files, when every one of them names its file.
-fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<Option<FileLoraPairs>> {
+/// The pairs as byte ranges of files. Fails for a pair that does not name its file.
+fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<FileLoraPairs> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut entries = Vec::with_capacity(pairs.len());
     for p in pairs {
         let (Some(file), Some(a_offset), Some(b_offset)) = (&p.file, p.a_offset, p.b_offset) else {
-            return Ok(None);
+            bail!(
+                "LoRA pair '{}' does not name the file and byte offsets of its factors; \
+                 a LoRA is read from the file it comes from",
+                p.module
+            );
         };
         let path = PathBuf::from(file);
         let file = match files.iter().position(|f| *f == path) {
@@ -413,7 +414,7 @@ fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<Option<FileLoraPairs>> {
             },
         ));
     }
-    FileLoraPairs::new(files, entries).map(Some)
+    FileLoraPairs::new(files, entries)
 }
 
 #[derive(Deserialize)]
@@ -453,31 +454,8 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
             None => ConditioningScope::AllConditioning,
             Some(mask) => ConditioningScope::LaneBitmask(mask),
         };
-        let base_spec = if let Some(pairs) = file_lora_pairs(&d.pairs)?.filter(|_| !d.pairs.is_empty()) {
-            AdapterHookSpec::new_file_pairs(std::sync::Arc::new(pairs), d.strength_model)
-        } else if !d.pairs.is_empty() {
-            let mut entries = Vec::with_capacity(d.pairs.len());
-            for p in d.pairs {
-                if p.a_ptr == 0 || p.b_ptr == 0 {
-                    bail!("LoRA pair '{}' names neither a file nor memory to read", p.module);
-                }
-                entries.push((
-                    p.module,
-                    InMemoryLoraPairEntry {
-                        lora_a_ptr: p.a_ptr,
-                        lora_a_len: p.a_len,
-                        lora_a_dtype: parse_lora_dtype_name(&p.a_dtype)?,
-                        lora_a_shape: p.a_shape,
-                        lora_b_ptr: p.b_ptr,
-                        lora_b_len: p.b_len,
-                        lora_b_dtype: parse_lora_dtype_name(&p.b_dtype)?,
-                        lora_b_shape: p.b_shape,
-                        alpha: p.alpha,
-                    },
-                ));
-            }
-            let arch = std::sync::Arc::new(InMemoryLoraArchive::new(entries, 1.0));
-            AdapterHookSpec::new_in_memory(arch, d.strength_model)
+        let base_spec = if !d.pairs.is_empty() {
+            AdapterHookSpec::new_file_pairs(std::sync::Arc::new(file_lora_pairs(&d.pairs)?), d.strength_model)
         } else {
             AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
         };

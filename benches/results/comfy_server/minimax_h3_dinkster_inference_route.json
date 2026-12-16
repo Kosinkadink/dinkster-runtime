@@ -1,10 +1,10 @@
 {
  "test": "MiniMax-H3 end-to-end route through dinkster-inference on the device memory system",
- "date_utc": "2026-12-15T17:34:23Z",
- "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/target/fast/release/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/route_37f562a.json",
- "dinkster_runtime_commit": "37f562abb96441dc93fa1e354de5296fcb65b7c9",
+ "date_utc": "2026-12-16T00:21:43Z",
+ "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/route.json",
+ "dinkster_runtime_commit": "337be5a255b8772a6056fae156e67e7300702181",
  "dinkster_inference_commit": "c0914e66b24fa06d34cd41aaa5e075de4a6767c5",
- "ffi_lib_sha256": "d7624ab40f3f230dc5a11c5b70d776a9245d66353e6b51542c80d27589c40e4d",
+ "ffi_lib_sha256": "ad8c441adaca6450ef29a7453c28e177709a5c915a17eed04b1d12046dec3b64",
  "levels": {
   "whole_card": {
    "model_patcher_module": "dinkster_inference.model_patcher",
@@ -15,7 +15,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 50,
-   "sample_s": 3.548663927009329,
+   "sample_s": 3.1085062278434634,
    "output_shapes": {
     "conditioning": [
      1,
@@ -69,7 +69,7 @@
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 87008739328,
+    "free_bytes": 86981476352,
     "context_allocated_bytes": 14050918400
    },
    "pool_after_sample": {
@@ -85,7 +85,7 @@
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 61723377664,
+    "free_bytes": 61658365952,
     "context_allocated_bytes": 39365640192
    },
    "pool_end": {
@@ -101,7 +101,7 @@
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 55587110912,
+    "free_bytes": 55511613440,
     "context_allocated_bytes": 45499809792
    }
   },
@@ -114,7 +114,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 0,
-   "sample_s": 7.028366690967232,
+   "sample_s": 4.699105588952079,
    "output_shapes": {
     "conditioning": [
      1,
@@ -168,11 +168,11 @@
     "refused": 0,
     "reclaimed_bytes": 102760448,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 143327232,
+    "free_bytes": 128647168,
     "context_allocated_bytes": 7574913024
    },
    "pool_after_sample": {
-    "weights_bytes": 6727663616,
+    "weights_bytes": 6660554752,
     "weight_ring_bytes": 402653184,
     "workspace_bytes": 268435456,
     "library_bytes": 134217728,
@@ -180,15 +180,15 @@
     "unclassified_bytes": 0,
     "spare_bytes": 0,
     "peak_bytes": 7639924736,
-    "driver_calls": 10394,
+    "driver_calls": 11725,
     "refused": 0,
-    "reclaimed_bytes": 413138944,
+    "reclaimed_bytes": 480247808,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 65732608,
-    "context_allocated_bytes": 7602176000
+    "free_bytes": 120258560,
+    "context_allocated_bytes": 7535067136
    },
    "pool_end": {
-    "weights_bytes": 6427770880,
+    "weights_bytes": 6394216448,
     "weight_ring_bytes": 503316480,
     "workspace_bytes": 12582912,
     "library_bytes": 134217728,
@@ -196,12 +196,12 @@
     "unclassified_bytes": 0,
     "spare_bytes": 0,
     "peak_bytes": 7639924736,
-    "driver_calls": 16661,
+    "driver_calls": 17994,
     "refused": 0,
-    "reclaimed_bytes": 7778336768,
+    "reclaimed_bytes": 7811891200,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 510328832,
-    "context_allocated_bytes": 7147094016
+    "free_bytes": 533397504,
+    "context_allocated_bytes": 7113539584
    }
   }
  },
