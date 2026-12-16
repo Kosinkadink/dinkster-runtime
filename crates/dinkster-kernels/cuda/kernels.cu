@@ -49,6 +49,15 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     return val;
 }
 
+// The largest of a warp's values, in every lane.
+__device__ __forceinline__ float warp_reduce_max_all(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
 __device__ __forceinline__ float block_reduce_sum_256(float val, float* smem_8) {
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
@@ -324,8 +333,9 @@ __global__ void rms_norm_kernel(
 // The input of a matrix product over FP32 activations, a block of 256 threads per row: the
 // row's prologue (`act_mode` 0 none, 1 tanh GELU, 2 SwiGLU of `[gate | up]`, 3 RMSNorm), then an
 // optional scale per column. Written as FP32 to `out_f32` and as two BF16 values whose sum is
-// the FP32 value to 16 significant bits to `hi` and `lo`; either destination may be null.
-// Two BF16 products summed in FP32 then stand for the FP32 product on the tensor cores.
+// the FP32 value to 16 significant bits to `hi` and `lo`; `out_f32`, the pair or `lo` alone may
+// be null, and `hi` alone is the value rounded to BF16. Two BF16 products summed in FP32 then
+// stand for the FP32 product on the tensor cores.
 template <typename W>
 __global__ void act_f32_split_kernel(
     const float* __restrict__ x,
@@ -367,7 +377,7 @@ __global__ void act_f32_split_kernel(
         if (hi) {
             __nv_bfloat16 h = __float2bfloat16_rn(v);
             hi[at] = h;
-            lo[at] = __float2bfloat16_rn(v - __bfloat162float(h));
+            if (lo) lo[at] = __float2bfloat16_rn(v - __bfloat162float(h));
         }
     }
 }
@@ -3073,14 +3083,15 @@ __global__ void kv_cache_write_prefill_bf16_kernel(
 // Pure-CUDA GQA Decode fallback (used only when compiled without CUTLASS):
 // Appends `k_new`, `v_new` into `k_cache[*cache_pos_dev]`, `v_cache[*cache_pos_dev]` (via block 0..hkv-1)
 // and computes exact online-softmax GQA attention over `0 .. *cache_pos_dev + 1`.
-__global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
-    const __nv_bfloat16* __restrict__ k_new,
-    const __nv_bfloat16* __restrict__ v_new,
+template <typename T>
+__global__ void __launch_bounds__(128) gqa_decode_fallback_kernel(
+    const T* __restrict__ q,
+    T* __restrict__ k_cache,
+    T* __restrict__ v_cache,
+    const T* __restrict__ k_new,
+    const T* __restrict__ v_new,
     const int32_t* __restrict__ cache_pos_dev,
-    __nv_bfloat16* __restrict__ out,
+    T* __restrict__ out,
     int max_kv_len,
     int hq,
     int hkv,
@@ -3099,10 +3110,10 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
     if (pos >= max_kv_len) pos = max_kv_len - 1;
 
     if ((head_q % ngroups) == 0 && k_new != nullptr && v_new != nullptr) {
-        __nv_bfloat16* kc_dst = k_cache + (int64_t)pos * kv_width + (int64_t)head_kv * head_dim;
-        __nv_bfloat16* vc_dst = v_cache + (int64_t)pos * kv_width + (int64_t)head_kv * head_dim;
-        const __nv_bfloat16* kn_src = k_new + (int64_t)head_kv * head_dim;
-        const __nv_bfloat16* vn_src = v_new + (int64_t)head_kv * head_dim;
+        T* kc_dst = k_cache + (int64_t)pos * kv_width + (int64_t)head_kv * head_dim;
+        T* vc_dst = v_cache + (int64_t)pos * kv_width + (int64_t)head_kv * head_dim;
+        const T* kn_src = k_new + (int64_t)head_kv * head_dim;
+        const T* vn_src = v_new + (int64_t)head_kv * head_dim;
         for (int d = tid; d < head_dim; d += 128) {
             kc_dst[d] = kn_src[d];
             vc_dst[d] = vn_src[d];
@@ -3112,7 +3123,7 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
 
     const int seq_len = (k_new != nullptr) ? (pos + 1) : pos;
     const float scale = rsqrtf((float)head_dim);
-    const __nv_bfloat16* q_h = q + (int64_t)head_q * head_dim;
+    const T* q_h = q + (int64_t)head_q * head_dim;
 
     // 4 warps partition `t in 0..seq_len`; each warp keeps its partial output row in shared memory
     // (`4 * head_dim` floats, sized at launch), so any head_dim is covered.
@@ -3123,11 +3134,11 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
     float l_i = 0.0f;
 
     for (int t = warp; t < seq_len; t += 4) {
-        const __nv_bfloat16* k_t = k_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
-        const __nv_bfloat16* v_t = v_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
+        const T* k_t = k_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
+        const T* v_t = v_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
         float dot = 0.0f;
         for (int d = lane; d < head_dim; d += 32) {
-            dot += __bfloat162float(q_h[d]) * __bfloat162float(k_t[d]);
+            dot += to_f32<T>(q_h[d]) * to_f32<T>(k_t[d]);
         }
         dot = warp_reduce_sum(dot) * scale;
         float m_new = fmaxf(m_i, dot);
@@ -3135,7 +3146,7 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
         float p = expf(dot - m_new);
         l_i = l_i * alpha + p;
         for (int d = lane; d < head_dim; d += 32) {
-            o_w[d] = o_w[d] * alpha + p * __bfloat162float(v_t[d]);
+            o_w[d] = o_w[d] * alpha + p * to_f32<T>(v_t[d]);
         }
         m_i = m_new;
     }
@@ -3157,19 +3168,20 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
             g_l += s_l[w] * w_sc[w];
         }
         float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-        __nv_bfloat16* out_h = out + (int64_t)head_q * head_dim;
+        T* out_h = out + (int64_t)head_q * head_dim;
         for (int d = lane; d < head_dim; d += 32) {
             float sum = s_o[d] * w_sc[0] + s_o[head_dim + d] * w_sc[1] + s_o[2 * head_dim + d] * w_sc[2] +
                         s_o[3 * head_dim + d] * w_sc[3];
-            out_h[d] = __float2bfloat16(sum * inv_l);
+            out_h[d] = from_f32<T>(sum * inv_l);
         }
     }
 }
 
 // Stage 1 of On-Device Token Sampler (`64` CTAs x `256` threads):
 // Each CTA scans its shard of `vocab_size` and extracts the local top-4 `(val, idx)` pairs!
-__global__ void __launch_bounds__(256) llm_sample_stage1_bf16_kernel(
-    const __nv_bfloat16* __restrict__ logits,
+template <typename T>
+__global__ void __launch_bounds__(256) llm_sample_stage1_kernel(
+    const T* __restrict__ logits,
     float* __restrict__ cand_vals,   // [64 * 4]
     int32_t* __restrict__ cand_idxs, // [64 * 4]
     int vocab_size
@@ -3186,7 +3198,7 @@ __global__ void __launch_bounds__(256) llm_sample_stage1_bf16_kernel(
     int32_t best_i[4] = {-1, -1, -1, -1};
 
     for (int i = bid * 256 + tid; i < vocab_size; i += grid_stride) {
-        float v = __bfloat162float(logits[i]);
+        float v = to_f32<T>(logits[i]);
         if (v > best_v[3]) {
             int pos = 3;
             while (pos > 0 && v > best_v[pos - 1]) {
@@ -3384,6 +3396,472 @@ __global__ void __launch_bounds__(256) llm_sample_stage2_kernel(
     }
 }
 
+// `bf16_gemv_fused_kernel` over FP32 activations: `x` is FP32 or FP16, the weights and the
+// norm's weights BF16, the residual and the output FP32, and nothing between the input and
+// the output is rounded.
+template <int WARPS_PER_BLOCK, int ACT_MODE, typename X>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) gemv_fused_f32_kernel(
+    const X* __restrict__ x,
+    const __nv_bfloat16* __restrict__ rms_w,
+    float rms_eps,
+    const __nv_bfloat16* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ bias,
+    const float* __restrict__ residual,
+    float* __restrict__ out,
+    int N,
+    int K
+) {
+    constexpr int BLOCK_THREADS = WARPS_PER_BLOCK * 32;
+    extern __shared__ __align__(16) unsigned char raw_smem[];
+    float* s_x = reinterpret_cast<float*>(raw_smem);
+    __shared__ float s_red[WARPS_PER_BLOCK];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if constexpr (ACT_MODE == 2) {
+        float sq = 0.0f;
+        for (int c = tid; c < K; c += BLOCK_THREADS) {
+            float v = to_f32<X>(x[c]);
+            sq += v * v;
+        }
+        sq = warp_reduce_sum(sq);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        float total_sq = (tid < WARPS_PER_BLOCK) ? s_red[lane] : 0.0f;
+        if (warp == 0) total_sq = warp_reduce_sum(total_sq);
+        if (tid == 0) s_red[0] = rsqrtf(total_sq / (float)K + rms_eps);
+        __syncthreads();
+        const float rstd = s_red[0];
+        for (int c = tid; c < K; c += BLOCK_THREADS) {
+            float wv = rms_w ? __bfloat162float(rms_w[c]) : 1.0f;
+            s_x[c] = to_f32<X>(x[c]) * rstd * wv;
+        }
+    } else if constexpr (ACT_MODE == 1) {
+        for (int c = tid; c < K; c += BLOCK_THREADS) {
+            s_x[c] = silu_f(to_f32<X>(x[c])) * to_f32<X>(x[K + c]);
+        }
+    } else if constexpr (ACT_MODE == 3) {
+        for (int c = tid; c < K; c += BLOCK_THREADS) {
+            s_x[c] = gelu_tanh_f(to_f32<X>(x[c]));
+        }
+    } else {
+        for (int c = tid; c < K; c += BLOCK_THREADS) {
+            s_x[c] = to_f32<X>(x[c]);
+        }
+    }
+    __syncthreads();
+
+    const int n = (int)blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (n >= N) return;
+
+    const __nv_bfloat16* __restrict__ w_row = weight + (int64_t)n * K;
+    float acc = 0.0f;
+
+    if ((K & 7) == 0 && ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0)) {
+        const int K8 = K >> 3;
+        const uint4* __restrict__ w_vec = reinterpret_cast<const uint4*>(w_row);
+        const float4* __restrict__ x_vec = reinterpret_cast<const float4*>(s_x);
+        #pragma unroll 4
+        for (int i = lane; i < K8; i += 32) {
+            const uint4 wv = w_vec[i];
+            const float4 x0 = x_vec[2 * i];
+            const float4 x1 = x_vec[2 * i + 1];
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            const float2 w0 = __bfloat1622float2(wp[0]);
+            const float2 w1 = __bfloat1622float2(wp[1]);
+            const float2 w2 = __bfloat1622float2(wp[2]);
+            const float2 w3 = __bfloat1622float2(wp[3]);
+            acc = fmaf(w0.x, x0.x, acc);
+            acc = fmaf(w0.y, x0.y, acc);
+            acc = fmaf(w1.x, x0.z, acc);
+            acc = fmaf(w1.y, x0.w, acc);
+            acc = fmaf(w2.x, x1.x, acc);
+            acc = fmaf(w2.y, x1.y, acc);
+            acc = fmaf(w3.x, x1.z, acc);
+            acc = fmaf(w3.y, x1.w, acc);
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            acc = fmaf(__bfloat162float(w_row[c]), s_x[c], acc);
+        }
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias != nullptr) {
+            acc += __bfloat162float(bias[n]);
+        }
+        if (residual != nullptr) {
+            acc += residual[n];
+        }
+        out[n] = acc;
+    }
+}
+
+// The decode step's queries, keys and values, FP32 as the projection wrote them, to FP16 for
+// attention: the per-head norms of the queries and keys and their rotation at
+// `*cache_pos_dev` are computed in FP32 and only the result is rounded.
+// Grid: `h_q + 2 * h_k` blocks of one warp, a head each.
+__global__ void __launch_bounds__(32) qkv_rms_rope_decode_f32_to_f16_kernel(
+    const float* __restrict__ qkv,
+    __half* __restrict__ qkv_out,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const float* __restrict__ cos_table,
+    const float* __restrict__ sin_table,
+    const int32_t* __restrict__ cache_pos_dev,
+    int h_q,
+    int h_k,
+    int head_dim,
+    int max_seq_len,
+    float eps,
+    int add_one
+) {
+    const int head_idx = (int)blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* vec = qkv + (int64_t)head_idx * head_dim;
+    __half* dst = qkv_out + (int64_t)head_idx * head_dim;
+    if (head_idx >= h_q + h_k) {
+        for (int d = lane; d < head_dim; d += 32) {
+            dst[d] = __float2half_rn(vec[d]);
+        }
+        return;
+    }
+    const __nv_bfloat16* nw = (head_idx < h_q) ? q_norm_w : k_norm_w;
+
+    int pos = *cache_pos_dev;
+    if (pos < 0) pos = 0;
+    if (pos >= max_seq_len) pos = max_seq_len - 1;
+
+    float rstd = 1.0f;
+    if (nw != nullptr) {
+        float sq = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            sq += vec[d] * vec[d];
+        }
+        sq = warp_reduce_sum(sq);
+        rstd = rsqrtf(sq / (float)head_dim + eps);
+    }
+
+    const int half = head_dim >> 1;
+    const float* c_row = cos_table + (int64_t)pos * half;
+    const float* s_row = sin_table + (int64_t)pos * half;
+    for (int p = lane; p < half; p += 32) {
+        float x0 = vec[p];
+        float x1 = vec[half + p];
+        if (nw != nullptr) {
+            x0 = x0 * rstd * (__bfloat162float(nw[p]) + (add_one ? 1.0f : 0.0f));
+            x1 = x1 * rstd * (__bfloat162float(nw[half + p]) + (add_one ? 1.0f : 0.0f));
+        }
+        const float cv = c_row[p];
+        const float sv = s_row[p];
+        dst[p] = __float2half_rn(x0 * cv - x1 * sv);
+        dst[half + p] = __float2half_rn(x1 * cv + x0 * sv);
+    }
+}
+
+// Eight FP16 values read as one.
+struct alignas(16) HalfOctet {
+    __half2 pair[4];
+};
+
+// A decode step's attention in one launch, from the FP32 queries, keys and values of the
+// projection, `[h_q | h_k | h_k]` heads of `HD` elements: the per-head norms of a query and of
+// its key and their rotation at `*cache_pos_dev` in FP32, the new key and value rounded to
+// FP16 as the caches hold them and appended there, and the query over positions `0 ..= pos`.
+// The scores, the softmax and the weighted sum of the values are FP32, as is the output.
+//
+// Grid: `dim3(h_q, slices)` blocks of 512 threads. A block takes `slice_len` positions of one
+// query head, so that a long cache is read by many blocks at once, and leaves at
+// `parts[head, slice]` its weighted sum of the values, the top score its weights are relative
+// to and their sum. The block of a head that finishes last, which `done[head]` counts out,
+// puts the head's slices together and writes `out`; `done` is zero before a launch and after
+// it. The slice that holds `pos` reads the new key and value from shared memory, and the
+// first query head of a key head appends them to the caches. A thread reads eight elements
+// of four positions before it computes with any of them, so that the reads are on their way
+// from memory together.
+// Shared memory: `HD + 4096 + slice_len` floats, then `2 * HD` FP16 values.
+template <int HD>
+__global__ void __launch_bounds__(512) llm_decode_attn_f32_kernel(
+    const float* __restrict__ qkv,
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const float* __restrict__ cos_table,
+    const float* __restrict__ sin_table,
+    const int32_t* __restrict__ cache_pos_dev,
+    float* __restrict__ out,
+    int32_t* __restrict__ done,
+    float* __restrict__ parts,
+    int max_kv_len,
+    int slice_len,
+    int h_q,
+    int h_k,
+    float eps,
+    int add_one
+) {
+    constexpr int THREADS = 512;
+    constexpr int OCTETS = HD / 8;
+    // Positions read at once, `OCTETS` neighbouring lanes each, and at a time by a thread.
+    constexpr int SLOTS = THREADS / OCTETS;
+    constexpr int AHEAD = 4;
+    constexpr int HALF = HD / 2;
+    // A slice's partial output, then its top score and its sum of weights.
+    constexpr int PART = HD + 8;
+    extern __shared__ __align__(16) float s_attn[];
+    // The query, normed and rotated; eight partial outputs per thread; a score, then a
+    // weight, per position of the slice; the new key and value as the caches hold them.
+    float* s_q = s_attn;
+    float* s_o = s_q + HD;
+    float* s_p = s_o + THREADS * 8;
+    __half* s_k = reinterpret_cast<__half*>(s_p + slice_len);
+    __half* s_v = s_k + HD;
+    __shared__ float s_max[16];
+    __shared__ float s_sum[16];
+    __shared__ float s_scale[32];
+    __shared__ float s_denom;
+    __shared__ int s_last;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int head_q = (int)blockIdx.x;
+    const int slice = (int)blockIdx.y;
+    const int slices = (int)gridDim.y;
+    const int groups = h_q / h_k;
+    const int head_kv = head_q / groups;
+    const int kv_width = h_k * HD;
+
+    int pos = *cache_pos_dev;
+    if (pos < 0) pos = 0;
+    if (pos >= max_kv_len) pos = max_kv_len - 1;
+    const int t_begin = slice * slice_len;
+    if (t_begin > pos) return;
+    const int t_last = min(pos, t_begin + slice_len - 1);
+    const bool has_new = t_last == pos;
+    const int active = pos / slice_len + 1;
+
+    // Warp 0 takes the query and, in the slice of the new position, warp 1 the key and
+    // warp 2 the value.
+    if (warp == 0 || (warp == 1 && has_new)) {
+        const float* vec = qkv + (int64_t)(warp == 0 ? head_q : h_q + head_kv) * HD;
+        const __nv_bfloat16* nw = warp == 0 ? q_norm_w : k_norm_w;
+        float rstd = 1.0f;
+        if (nw != nullptr) {
+            float sq = 0.0f;
+            for (int d = lane; d < HD; d += 32) {
+                sq += vec[d] * vec[d];
+            }
+            sq = warp_reduce_sum(sq);
+            rstd = rsqrtf(sq / (float)HD + eps);
+        }
+        const float* c_row = cos_table + (int64_t)pos * HALF;
+        const float* s_row = sin_table + (int64_t)pos * HALF;
+        for (int p = lane; p < HALF; p += 32) {
+            float x0 = vec[p];
+            float x1 = vec[HALF + p];
+            if (nw != nullptr) {
+                x0 = x0 * rstd * (__bfloat162float(nw[p]) + (add_one ? 1.0f : 0.0f));
+                x1 = x1 * rstd * (__bfloat162float(nw[HALF + p]) + (add_one ? 1.0f : 0.0f));
+            }
+            const float cv = c_row[p];
+            const float sv = s_row[p];
+            const float r0 = x0 * cv - x1 * sv;
+            const float r1 = x1 * cv + x0 * sv;
+            if (warp == 0) {
+                s_q[p] = r0;
+                s_q[HALF + p] = r1;
+            } else {
+                s_k[p] = __float2half_rn(r0);
+                s_k[HALF + p] = __float2half_rn(r1);
+            }
+        }
+    } else if (warp == 2 && has_new) {
+        const float* vec = qkv + (int64_t)(h_q + h_k + head_kv) * HD;
+        for (int d = lane; d < HD; d += 32) {
+            s_v[d] = __float2half_rn(vec[d]);
+        }
+    }
+    __syncthreads();
+
+    if (has_new && head_q % groups == 0) {
+        __half* kc = k_cache + (int64_t)pos * kv_width + (int64_t)head_kv * HD;
+        __half* vc = v_cache + (int64_t)pos * kv_width + (int64_t)head_kv * HD;
+        for (int d = tid; d < HD; d += THREADS) {
+            kc[d] = s_k[d];
+            vc[d] = s_v[d];
+        }
+    }
+
+    // `OCTETS` neighbouring lanes take a position between them, eight elements each, so
+    // that a warp reads whole keys; every thread makes the same number of rounds. A position
+    // past the slice's last is read from shared memory and counts for nothing.
+    const int octet = tid % OCTETS;
+    const int slot = tid / OCTETS;
+    const float scale = rsqrtf((float)HD);
+    const float4 qa = *reinterpret_cast<const float4*>(s_q + octet * 8);
+    const float4 qb = *reinterpret_cast<const float4*>(s_q + octet * 8 + 4);
+    const __half* k_o = k_cache + (int64_t)head_kv * HD + octet * 8;
+    const __half* k_new = s_k + octet * 8;
+    float top = -3.0e38f;
+    for (int t0 = t_begin; t0 <= t_last; t0 += AHEAD * SLOTS) {
+        HalfOctet kk[AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            const int tu = t0 + slot + u * SLOTS;
+            const __half* k_t = tu >= t_last && (tu > t_last || has_new)
+                ? k_new
+                : k_o + (int64_t)tu * kv_width;
+            kk[u] = *reinterpret_cast<const HalfOctet*>(k_t);
+        }
+        #pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            const int tu = t0 + slot + u * SLOTS;
+            const float2 k0 = __half22float2(kk[u].pair[0]);
+            const float2 k1 = __half22float2(kk[u].pair[1]);
+            const float2 k2 = __half22float2(kk[u].pair[2]);
+            const float2 k3 = __half22float2(kk[u].pair[3]);
+            float dot = (qa.x * k0.x + qa.y * k0.y) + (qa.z * k1.x + qa.w * k1.y)
+                      + (qb.x * k2.x + qb.y * k2.y) + (qb.z * k3.x + qb.w * k3.y);
+            #pragma unroll
+            for (int off = OCTETS / 2; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            dot *= scale;
+            if (tu <= t_last) {
+                if (octet == 0) s_p[tu - t_begin] = dot;
+                top = fmaxf(top, dot);
+            }
+        }
+    }
+    top = warp_reduce_max(top);
+    if (lane == 0) s_max[warp] = top;
+    __syncthreads();
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        top = fmaxf(top, s_max[w]);
+    }
+    float total = 0.0f;
+    for (int i = tid; i <= t_last - t_begin; i += THREADS) {
+        const float p = __expf(s_p[i] - top);
+        s_p[i] = p;
+        total += p;
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) s_sum[warp] = total;
+    __syncthreads();
+    total = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        total += s_sum[w];
+    }
+
+    // A thread sums eight elements of the values over every `SLOTS`-th position.
+    const __half* v_o = v_cache + (int64_t)head_kv * HD + octet * 8;
+    const __half* v_new = s_v + octet * 8;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int t0 = t_begin; t0 <= t_last; t0 += AHEAD * SLOTS) {
+        HalfOctet vv[AHEAD];
+        float weight[AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            const int tu = t0 + slot + u * SLOTS;
+            weight[u] = tu <= t_last ? s_p[tu - t_begin] : 0.0f;
+            const __half* v_t = tu >= t_last && (tu > t_last || has_new)
+                ? v_new
+                : v_o + (int64_t)tu * kv_width;
+            vv[u] = *reinterpret_cast<const HalfOctet*>(v_t);
+        }
+        #pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 v2 = __half22float2(vv[u].pair[j]);
+                acc[2 * j] = fmaf(weight[u], v2.x, acc[2 * j]);
+                acc[2 * j + 1] = fmaf(weight[u], v2.y, acc[2 * j + 1]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s_o[slot * HD + octet * 8 + j] = acc[j];
+    }
+    __syncthreads();
+    float o = 0.0f;
+    if (tid < HD) {
+        for (int s = 0; s < SLOTS; ++s) {
+            o += s_o[s * HD + tid];
+        }
+    }
+    float* out_h = out + (int64_t)head_q * HD;
+    if (active == 1) {
+        if (tid < HD) out_h[tid] = o / total;
+        return;
+    }
+
+    float* head_parts = parts + (int64_t)head_q * slices * PART;
+    if (tid < HD) {
+        float* part = head_parts + (int64_t)slice * PART;
+        part[tid] = o;
+        if (tid == 0) {
+            part[HD] = top;
+            part[HD + 1] = total;
+        }
+        __threadfence();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_last = atomicAdd(done + head_q, 1) + 1 == active ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last == 0) return;
+
+    // Every slice of the head has left its part: put them on one scale, that of the
+    // largest top score, and add them up. There are at most 32 slices, a lane each.
+    if (warp == 0) {
+        const bool mine = lane < active;
+        const float m = mine ? head_parts[(int64_t)lane * PART + HD] : -3.0e38f;
+        const float l = mine ? head_parts[(int64_t)lane * PART + HD + 1] : 0.0f;
+        const float m_top = warp_reduce_max_all(m);
+        const float w = mine ? __expf(m - m_top) : 0.0f;
+        s_scale[lane] = w;
+        const float denom = warp_reduce_sum(l * w);
+        if (lane == 0) {
+            s_denom = denom;
+            done[head_q] = 0;
+        }
+    }
+    __syncthreads();
+    if (tid < HD) {
+        float sum = 0.0f;
+        for (int s = 0; s < active; ++s) {
+            sum = fmaf(head_parts[(int64_t)s * PART + tid], s_scale[s], sum);
+        }
+        out_h[tid] = sum / s_denom;
+    }
+}
+
+// Rows `token_ids[t]` of a BF16 `[vocab_size, dim]` table as FP32.
+// Grid: `dim3(num_tokens, (dim + 255) / 256)`, Block: `256` threads.
+__global__ void __launch_bounds__(256) llm_embed_gather_bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ weight,
+    const int32_t* __restrict__ token_ids,
+    float* __restrict__ out,
+    int vocab_size,
+    int dim
+) {
+    const int t = (int)blockIdx.x;
+    const int col = (int)blockIdx.y * 256 + threadIdx.x;
+    if (col >= dim) return;
+    int32_t tok = token_ids[t];
+    if (tok < 0) tok = 0;
+    if (tok >= vocab_size) tok = vocab_size - 1;
+    out[(int64_t)t * dim + col] = __bfloat162float(weight[(int64_t)tok * dim + col]);
+}
+
 } // namespace
 
 extern "C" {
@@ -3524,7 +4002,7 @@ void dk_gqa_decode_fallback_bf16(
 ) {
     if (hq <= 0 || head_dim <= 0) return;
     const size_t smem = 4 * (size_t)head_dim * sizeof(float);
-    gqa_decode_fallback_bf16_kernel<<<(unsigned int)hq, 128, smem, (cudaStream_t)stream>>>(
+    gqa_decode_fallback_kernel<__nv_bfloat16><<<(unsigned int)hq, 128, smem, (cudaStream_t)stream>>>(
         (const __nv_bfloat16*)q, (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache,
         (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new,
         cache_pos_dev, (__nv_bfloat16*)out, max_kv_len, hq, hkv, head_dim
@@ -3551,12 +4029,247 @@ void dk_llm_sample_token_bf16(
     float* cand_vals = reinterpret_cast<float*>(sampler_scratch_dev);
     int32_t* cand_idxs = reinterpret_cast<int32_t*>(cand_vals + 256);
     cudaStream_t cu_s = (cudaStream_t)stream;
-    llm_sample_stage1_bf16_kernel<<<64, 256, 0, cu_s>>>(
+    llm_sample_stage1_kernel<__nv_bfloat16><<<64, 256, 0, cu_s>>>(
         (const __nv_bfloat16*)logits_bf16, cand_vals, cand_idxs, vocab_size
     );
     llm_sample_stage2_kernel<<<1, 256, 0, cu_s>>>(
         cand_vals, cand_idxs, cur_tok_dev, gen_ids_dev, step_idx_dev,
         cache_pos_dev, rng_state_dev, max_steps, do_sample, temperature, top_k, top_p
+    );
+}
+
+// `dk_bf16_gemv_fused` over FP32 activations: `x` is FP32, or FP16 when `x_is_f16`.
+void dk_gemv_fused_f32(
+    const void* x,
+    int x_is_f16,
+    const void* rms_w_bf16,
+    float rms_eps,
+    const void* weight_bf16,
+    const void* bias_bf16,
+    const float* residual_f32,
+    float* out_f32,
+    int N,
+    int K,
+    int act_mode,
+    void* stream
+) {
+    if (N <= 0 || K <= 0) return;
+    constexpr int WARPS = 8;
+    const unsigned int blocks = (unsigned int)((N + WARPS - 1) / WARPS);
+    const size_t smem_bytes = ((size_t)K * sizeof(float) + 15) & ~size_t(15);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int dslot = dev & 15;
+    auto launch = [&](auto kernel, auto x_typed) {
+        static size_t max_smem[16] = {0};
+        if (smem_bytes > 48 * 1024 && smem_bytes > max_smem[dslot]) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cu_s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
+                max_smem[dslot] = smem_bytes;
+            }
+        }
+        kernel<<<blocks, WARPS * 32, smem_bytes, cu_s>>>(
+            x_typed,
+            (const __nv_bfloat16*)rms_w_bf16,
+            rms_eps,
+            (const __nv_bfloat16*)weight_bf16,
+            (const __nv_bfloat16*)bias_bf16,
+            residual_f32,
+            out_f32,
+            N,
+            K
+        );
+    };
+    if (x_is_f16) {
+        const __half* xh = (const __half*)x;
+        if (act_mode == 1) launch(gemv_fused_f32_kernel<WARPS, 1, __half>, xh);
+        else if (act_mode == 2) launch(gemv_fused_f32_kernel<WARPS, 2, __half>, xh);
+        else if (act_mode == 3) launch(gemv_fused_f32_kernel<WARPS, 3, __half>, xh);
+        else launch(gemv_fused_f32_kernel<WARPS, 0, __half>, xh);
+    } else {
+        const float* xf = (const float*)x;
+        if (act_mode == 1) launch(gemv_fused_f32_kernel<WARPS, 1, float>, xf);
+        else if (act_mode == 2) launch(gemv_fused_f32_kernel<WARPS, 2, float>, xf);
+        else if (act_mode == 3) launch(gemv_fused_f32_kernel<WARPS, 3, float>, xf);
+        else launch(gemv_fused_f32_kernel<WARPS, 0, float>, xf);
+    }
+}
+
+// `qkv` holds `h_q` query heads, `h_k` key heads and `h_k` value heads of FP32; `qkv_f16`
+// receives them as FP16, the queries and keys normed and rotated at `*cache_pos_dev`.
+void dk_qkv_rms_rope_decode_f32_to_f16(
+    const float* qkv,
+    void* qkv_f16,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_table,
+    const float* sin_table,
+    const int32_t* cache_pos_dev,
+    int h_q,
+    int h_k,
+    int head_dim,
+    int max_seq_len,
+    float eps,
+    int add_one,
+    void* stream
+) {
+    if (h_q + h_k <= 0) return;
+    qkv_rms_rope_decode_f32_to_f16_kernel<<<(unsigned int)(h_q + 2 * h_k), 32, 0, (cudaStream_t)stream>>>(
+        qkv, (__half*)qkv_f16, (const __nv_bfloat16*)q_norm_w, (const __nv_bfloat16*)k_norm_w,
+        cos_table, sin_table, cache_pos_dev, h_q, h_k, head_dim, max_seq_len, eps, add_one
+    );
+}
+
+// `dk_gqa_decode_fallback_bf16` with the queries, the caches, the new key and value and the
+// output in FP16.
+void dk_gqa_decode_fallback_f16(
+    const void* q,
+    void* k_cache,
+    void* v_cache,
+    const void* k_new,
+    const void* v_new,
+    const int32_t* cache_pos_dev,
+    void* out,
+    int max_kv_len,
+    int hq,
+    int hkv,
+    int head_dim,
+    void* stream
+) {
+    if (hq <= 0 || head_dim <= 0) return;
+    const size_t smem = 4 * (size_t)head_dim * sizeof(float);
+    gqa_decode_fallback_kernel<__half><<<(unsigned int)hq, 128, smem, (cudaStream_t)stream>>>(
+        (const __half*)q, (__half*)k_cache, (__half*)v_cache,
+        (const __half*)k_new, (const __half*)v_new,
+        cache_pos_dev, (__half*)out, max_kv_len, hq, hkv, head_dim
+    );
+}
+
+// Bytes at the start of `dk_llm_decode_attn_f32`'s scratch that count each query head's
+// finished blocks. Matches `DK_LLM_DECODE_ATTN_COUNTER_BYTES` in `lib.rs`.
+constexpr int64_t LLM_DECODE_ATTN_COUNTER_BYTES = 4096;
+
+// A decode step's attention in one launch (`llm_decode_attn_f32_kernel`): `qkv` is the
+// projection's FP32 `[h_q | h_k | h_k]` heads, the caches are FP16 `[max_kv_len, h_k * head_dim]`
+// and `out` is FP32 `[h_q * head_dim]`. `scratch` holds what the blocks of a launch pass each
+// other; its first `LLM_DECODE_ATTN_COUNTER_BYTES` bytes must be zero before the first
+// launch, and each launch leaves them zero. Returns false, having launched nothing, for a
+// head width, a cache or a scratch size the kernel does not take: a cache of more than 64
+// rounds of positions is left to the kernels that split it further.
+bool dk_llm_decode_attn_f32(
+    const float* qkv,
+    void* k_cache,
+    void* v_cache,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_table,
+    const float* sin_table,
+    const int32_t* cache_pos_dev,
+    float* out,
+    void* scratch,
+    int64_t scratch_bytes,
+    int max_kv_len,
+    int h_q,
+    int h_k,
+    int head_dim,
+    float eps,
+    int add_one,
+    void* stream
+) {
+    if (h_q <= 0 || h_k <= 0 || (h_q % h_k) != 0 || max_kv_len <= 0 || cache_pos_dev == nullptr
+        || scratch == nullptr || (int64_t)h_q * (int64_t)sizeof(int32_t) > LLM_DECODE_ATTN_COUNTER_BYTES) {
+        return false;
+    }
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+        return false;
+    }
+    // The kernel reads sixteen bytes of a key or a value at a time.
+    if ((reinterpret_cast<uintptr_t>(k_cache) & 15) != 0 || (reinterpret_cast<uintptr_t>(v_cache) & 15) != 0
+        || (reinterpret_cast<uintptr_t>(scratch) & 15) != 0) {
+        return false;
+    }
+    // A slice is as many positions as a block reads in one round, or the multiple of that
+    // which makes 32 slices of the longest cache.
+    const int round_len = 4 * (512 * 8 / head_dim);
+    const int slice_len = round_len * ((max_kv_len + round_len * 32 - 1) / (round_len * 32));
+    const int slices = (max_kv_len + slice_len - 1) / slice_len;
+    // A block that makes many rounds is slower than the kernels that split a cache further.
+    if (slice_len > 2 * round_len) {
+        return false;
+    }
+    const int64_t counter_bytes = LLM_DECODE_ATTN_COUNTER_BYTES;
+    const int64_t part_bytes = (int64_t)h_q * slices * (head_dim + 8) * (int64_t)sizeof(float);
+    if (counter_bytes + part_bytes > scratch_bytes) {
+        return false;
+    }
+    const size_t smem = ((size_t)head_dim + 4096 + (size_t)slice_len) * sizeof(float)
+        + 2 * (size_t)head_dim * sizeof(__half);
+    if (smem > 48 * 1024) {
+        return false;
+    }
+    int32_t* done = reinterpret_cast<int32_t*>(scratch);
+    float* parts = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + counter_bytes);
+    auto launch = [&](auto kernel) {
+        kernel<<<dim3((unsigned int)h_q, (unsigned int)slices), 512, smem, (cudaStream_t)stream>>>(
+            qkv, (__half*)k_cache, (__half*)v_cache,
+            (const __nv_bfloat16*)q_norm_w, (const __nv_bfloat16*)k_norm_w,
+            cos_table, sin_table, cache_pos_dev, out, done, parts,
+            max_kv_len, slice_len, h_q, h_k, eps, add_one
+        );
+    };
+    switch (head_dim) {
+        case 64:  launch(llm_decode_attn_f32_kernel<64>); break;
+        case 128: launch(llm_decode_attn_f32_kernel<128>); break;
+        default:  launch(llm_decode_attn_f32_kernel<256>); break;
+    }
+    return true;
+}
+
+// `dk_llm_sample_token_bf16` over FP32 logits.
+void dk_llm_sample_token_f32(
+    const float* logits,
+    void* sampler_scratch_dev,
+    int32_t* cur_tok_dev,
+    int32_t* gen_ids_dev,
+    int32_t* step_idx_dev,
+    int32_t* cache_pos_dev,
+    uint64_t* rng_state_dev,
+    int vocab_size,
+    int max_steps,
+    int do_sample,
+    float temperature,
+    int top_k,
+    float top_p,
+    void* stream
+) {
+    if (vocab_size <= 0) return;
+    float* cand_vals = reinterpret_cast<float*>(sampler_scratch_dev);
+    int32_t* cand_idxs = reinterpret_cast<int32_t*>(cand_vals + 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    llm_sample_stage1_kernel<float><<<64, 256, 0, cu_s>>>(logits, cand_vals, cand_idxs, vocab_size);
+    llm_sample_stage2_kernel<<<1, 256, 0, cu_s>>>(
+        cand_vals, cand_idxs, cur_tok_dev, gen_ids_dev, step_idx_dev,
+        cache_pos_dev, rng_state_dev, max_steps, do_sample, temperature, top_k, top_p
+    );
+}
+
+// Rows `token_ids_dev[t]` of a BF16 `[vocab_size, dim]` table into `out_f32` as FP32.
+void dk_llm_embed_gather_bf16_table_f32(
+    const void* weight_bf16,
+    const int32_t* token_ids_dev,
+    float* out_f32,
+    int num_tokens,
+    int vocab_size,
+    int dim,
+    void* stream
+) {
+    if (num_tokens <= 0 || dim <= 0) return;
+    dim3 grid((unsigned int)num_tokens, (unsigned int)((dim + 255) / 256));
+    llm_embed_gather_bf16_to_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)weight_bf16, token_ids_dev, out_f32, vocab_size, dim
     );
 }
 

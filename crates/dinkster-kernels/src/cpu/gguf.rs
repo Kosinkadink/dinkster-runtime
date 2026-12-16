@@ -3,12 +3,15 @@
 
 use super::llm::{fused_activation, fused_epilogue};
 use super::{for_each_run, to_bf, Shared, SharedConst};
-use dinkster_safetensors::gguf::{dequant_one_block_f32, ggml_type_block_info, is_quantized_ggml_type};
+use dinkster_safetensors::gguf::{
+    dequant_one_block_f32, ggml_type_block_info, is_quantized_ggml_type, GGML_TYPE_Q4_K,
+    GGML_TYPE_Q6_K,
+};
 use std::ffi::c_void;
 
 /// `(elements, bytes)` of one block of `ggml_type` when rows of `k` elements are made of
 /// whole blocks of a quantized type; `None` otherwise.
-fn row_blocks(ggml_type: u32, k: usize) -> Option<(usize, usize)> {
+pub(super) fn row_blocks(ggml_type: u32, k: usize) -> Option<(usize, usize)> {
     if !is_quantized_ggml_type(ggml_type) {
         return None;
     }
@@ -134,6 +137,9 @@ pub(crate) unsafe fn dk_gguf_gemv_fused_bf16(
     let row_bytes = k / elems * bytes;
     let act = fused_activation(x_bf16 as *const u16, rms_w_bf16 as *const u16, rms_eps, k, act_mode);
     let act = &act;
+    let packed = packed_row_dot(ggml_type);
+    let sums = if packed.is_some() { sums_of_32(act) } else { Vec::new() };
+    let sums = &sums;
     let (raw, bias, residual, out) = (
         SharedConst(raw_blocks),
         SharedConst(bias_bf16 as *const u16),
@@ -146,21 +152,192 @@ pub(crate) unsafe fn dk_gguf_gemv_fused_bf16(
         let (raw, bias, residual, out) = (raw, bias, residual, out);
         let mut vals = vec![0f32; elems];
         for row in first..first + count {
-            let src = std::slice::from_raw_parts(raw.0.add(row * row_bytes), row_bytes);
-            let mut acc = 0f32;
-            for (blk, x) in src.chunks_exact(bytes).zip(act.chunks_exact(elems)) {
-                dequant_one_block_f32(ggml_type, blk, &mut vals);
-                acc += dot_f32(&vals, x);
-            }
+            let at = raw.0.add(row * row_bytes);
+            let acc = row_dot(packed, ggml_type, at, row_bytes, bytes, act, sums, &mut vals);
             *out.0.add(row) = fused_epilogue(acc, row, bias.0, residual.0);
         }
     });
     true
 }
 
+/// `sum(decoded(row)[i] * x[i])` for one row of `k` elements in a type's blocks, with
+/// `x_sums[j]` the sum of `x[32 j .. 32 j + 32]` (`sums_of_32`).
+pub(super) type RowDot = unsafe fn(row: *const u8, x: *const f32, x_sums: *const f32, k: usize) -> f32;
+
+/// A `RowDot` that multiplies the packed weights 32 at a time without decoding a block to
+/// memory first, for the types that have one on this processor: Q4_K and Q6_K with AVX2 and
+/// FMA. The other types decode each block and multiply it (`dequant_one_block_f32`).
+pub(super) fn packed_row_dot(ggml_type: u32) -> Option<RowDot> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return match ggml_type {
+            GGML_TYPE_Q4_K => Some(avx2::row_dot_q4_k),
+            GGML_TYPE_Q6_K => Some(avx2::row_dot_q6_k),
+            _ => None,
+        };
+    }
+    let _ = ggml_type;
+    None
+}
+
+/// The sums of `x` over each 32 elements; `x` is whole groups of 32.
+pub(super) fn sums_of_32(x: &[f32]) -> Vec<f32> {
+    x.chunks_exact(32).map(|c| c.iter().sum()).collect()
+}
+
+/// One row's product: `packed` where the type has one, else a block decoded into `vals` and
+/// multiplied at a time.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn row_dot(
+    packed: Option<RowDot>,
+    ggml_type: u32,
+    row: *const u8,
+    row_bytes: usize,
+    block_bytes: usize,
+    x: &[f32],
+    x_sums: &[f32],
+    vals: &mut [f32],
+) -> f32 {
+    if let Some(dot) = packed {
+        return dot(row, x.as_ptr(), x_sums.as_ptr(), x.len());
+    }
+    let src = std::slice::from_raw_parts(row, row_bytes);
+    let mut acc = 0f32;
+    for (blk, x) in src.chunks_exact(block_bytes).zip(x.chunks_exact(vals.len())) {
+        dequant_one_block_f32(ggml_type, blk, vals);
+        acc += dot_f32(vals, x);
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn f16_at(p: *const u8) -> f32 {
+        half::f16::from_bits(u16::from_le_bytes([*p, *p.add(1)])).to_f32()
+    }
+
+    #[inline(always)]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)))
+    }
+
+    /// Bytes `0..8` of `q` as eight floats.
+    #[inline(always)]
+    unsafe fn low8_ps(q: __m128i) -> __m256 {
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q))
+    }
+
+    /// Sixteen unsigned bytes, each less `bias`, times sixteen floats, as eight partial sums.
+    #[inline(always)]
+    unsafe fn dot16(q: __m128i, bias: __m256, x: *const f32) -> __m256 {
+        let a = _mm256_sub_ps(low8_ps(q), bias);
+        let b = _mm256_sub_ps(low8_ps(_mm_srli_si128(q, 8)), bias);
+        _mm256_fmadd_ps(a, _mm256_loadu_ps(x), _mm256_mul_ps(b, _mm256_loadu_ps(x.add(8))))
+    }
+
+    /// Q4_K: a block of 256 elements is `d` and `dmin` (FP16), twelve bytes that pack eight
+    /// 6-bit scales and eight 6-bit minimums, and 128 bytes whose low nibbles are the even
+    /// sub-blocks of 32 and whose high nibbles are the odd ones. An element is
+    /// `d * scale * q - dmin * minimum`.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn row_dot_q4_k(row: *const u8, x: *const f32, x_sums: *const f32, k: usize) -> f32 {
+        let nibble = _mm256_set1_epi8(0x0F);
+        let zero = _mm256_setzero_ps();
+        let mut acc = _mm256_setzero_ps();
+        let mut minimums = 0f32;
+        for b in 0..k / 256 {
+            let blk = row.add(b * 144);
+            let (d, dmin) = (f16_at(blk), f16_at(blk.add(2)));
+            let s = std::slice::from_raw_parts(blk.add(4), 12);
+            let scale_min = |j: usize| -> (f32, f32) {
+                if j < 4 {
+                    ((s[j] & 63) as f32, (s[j + 4] & 63) as f32)
+                } else {
+                    (
+                        ((s[j + 4] & 0x0F) | ((s[j - 4] >> 6) << 4)) as f32,
+                        ((s[j + 4] >> 4) | ((s[j] >> 6) << 4)) as f32,
+                    )
+                }
+            };
+            let mut min_dot = 0f32;
+            for c in 0..4 {
+                let v = _mm256_loadu_si256(blk.add(16 + 32 * c) as *const __m256i);
+                let halves = [
+                    _mm256_and_si256(v, nibble),
+                    _mm256_and_si256(_mm256_srli_epi16(v, 4), nibble),
+                ];
+                for (h, q) in halves.into_iter().enumerate() {
+                    let j = 2 * c + h;
+                    let (scale, minimum) = scale_min(j);
+                    let xs = x.add(b * 256 + j * 32);
+                    let dot = _mm256_add_ps(
+                        dot16(_mm256_castsi256_si128(q), zero, xs),
+                        dot16(_mm256_extracti128_si256(q, 1), zero, xs.add(16)),
+                    );
+                    acc = _mm256_fmadd_ps(dot, _mm256_set1_ps(d * scale), acc);
+                    min_dot += minimum * *x_sums.add(b * 8 + j);
+                }
+            }
+            minimums += dmin * min_dot;
+        }
+        hsum(acc) - minimums
+    }
+
+    /// Q6_K: a block of 256 elements is 128 bytes of low nibbles, 64 bytes of high bit
+    /// pairs, sixteen signed scales, one for each 16 elements, and `d` (FP16). Of each half's
+    /// 128 elements, the first 32 low bytes hold elements `0..32` (low nibbles) and
+    /// `64..96` (high), the second 32 hold `32..64` and `96..128`, and the half's 32 high
+    /// bytes hold their top two bits, two bits for each of the four. An element is
+    /// `d * scale * (q - 32)`.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn row_dot_q6_k(row: *const u8, x: *const f32, _x_sums: *const f32, k: usize) -> f32 {
+        let nibble = _mm256_set1_epi8(0x0F);
+        let pair = _mm256_set1_epi8(3);
+        let bias = _mm256_set1_ps(32.0);
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..k / 256 {
+            let blk = row.add(b * 210);
+            let d = f16_at(blk.add(208));
+            for nh in 0..2 {
+                let la = _mm256_loadu_si256(blk.add(64 * nh) as *const __m256i);
+                let lb = _mm256_loadu_si256(blk.add(64 * nh + 32) as *const __m256i);
+                let hi = _mm256_loadu_si256(blk.add(128 + 32 * nh) as *const __m256i);
+                // The top two bits of each group's elements, at bits 4 and 5.
+                let top = [
+                    _mm256_slli_epi16(_mm256_and_si256(hi, pair), 4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hi, 2), pair), 4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hi, 4), pair), 4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hi, 6), pair), 4),
+                ];
+                let groups = [
+                    _mm256_or_si256(_mm256_and_si256(la, nibble), top[0]),
+                    _mm256_or_si256(_mm256_and_si256(lb, nibble), top[1]),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), nibble), top[2]),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), nibble), top[3]),
+                ];
+                for (g, q) in groups.into_iter().enumerate() {
+                    let xs = x.add(b * 256 + nh * 128 + g * 32);
+                    let sc = blk.add(192 + nh * 8 + g * 2) as *const i8;
+                    let first = dot16(_mm256_castsi256_si128(q), bias, xs);
+                    let second = dot16(_mm256_extracti128_si256(q, 1), bias, xs.add(16));
+                    acc = _mm256_fmadd_ps(first, _mm256_set1_ps(d * *sc as f32), acc);
+                    acc = _mm256_fmadd_ps(second, _mm256_set1_ps(d * *sc.add(1) as f32), acc);
+                }
+            }
+        }
+        hsum(acc)
+    }
+}
+
 /// `sum(a[i] * b[i])` over independent lanes the compiler vectorises.
 #[inline(always)]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     const LANES: usize = 8;
     let mut acc = [0f32; LANES];
     let mut ac = a.chunks_exact(LANES);
@@ -184,6 +361,44 @@ mod tests {
     use super::*;
 
     const Q8_0: u32 = 8;
+
+    /// The packed products of Q4_K and Q6_K rows are the products of the values the rows
+    /// decode to. Any bytes are a block of either type once its FP16 scales are finite.
+    #[test]
+    fn packed_row_products_match_the_decoded_rows() {
+        for (ggml_type, bytes, scales_at) in [(12u32, 144usize, &[0usize, 2][..]), (14, 210, &[208][..])] {
+            let Some(dot) = packed_row_dot(ggml_type) else {
+                continue;
+            };
+            let k = 768usize;
+            let mut row: Vec<u8> = pattern(k / 256 * bytes, 71 + ggml_type)
+                .iter()
+                .map(|v| ((v + 0.5) * 255.9) as u8)
+                .collect();
+            for (b, blk) in row.chunks_exact_mut(bytes).enumerate() {
+                for (i, &at) in scales_at.iter().enumerate() {
+                    let d = half::f16::from_f32(0.004 + 0.001 * (b + i) as f32);
+                    blk[at..at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+                }
+            }
+            let x = pattern(k, 72);
+            let sums = sums_of_32(&x);
+            let got = unsafe { dot(row.as_ptr(), x.as_ptr(), sums.as_ptr(), k) } as f64;
+            let mut vals = vec![0f32; 256];
+            let (mut want, mut size) = (0f64, 0f64);
+            for (blk, xs) in row.chunks_exact(bytes).zip(x.chunks_exact(256)) {
+                dequant_one_block_f32(ggml_type, blk, &mut vals);
+                for (v, x) in vals.iter().zip(xs) {
+                    want += *v as f64 * *x as f64;
+                    size += (*v as f64 * *x as f64).abs();
+                }
+            }
+            assert!(
+                (got - want).abs() <= 1e-5 * size,
+                "type {ggml_type}: {got} vs {want} of terms adding up to {size}"
+            );
+        }
+    }
 
     /// A `[rows, k]` matrix as Q8_0 blocks (a half-precision scale and 32 signed bytes), and
     /// the values those blocks decode to. The scales are powers of two, so every value is

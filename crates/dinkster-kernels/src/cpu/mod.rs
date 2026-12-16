@@ -16,6 +16,7 @@ mod f32act;
 mod gguf;
 mod image;
 mod llm;
+mod llm_f32;
 mod simd;
 
 pub(crate) use attention::*;
@@ -23,6 +24,7 @@ pub(crate) use f32act::*;
 pub(crate) use gguf::*;
 pub(crate) use image::*;
 pub(crate) use llm::*;
+pub(crate) use llm_f32::*;
 
 /// The kernel entries `CPU_KERNEL_VTABLE` implements. Prewarm and workspace entries, which
 /// have nothing to do on a CPU, are not listed.
@@ -40,22 +42,29 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
     "dk_geglu_bf16",
+    "dk_gemv_fused_f32",
     "dk_gguf_dequant_tile",
     "dk_gguf_gemv_fused_bf16",
+    "dk_gguf_gemv_fused_f32",
     "dk_gqa_decode_fallback_bf16",
+    "dk_gqa_decode_fallback_f16",
     "dk_groupnorm_silu_nhwc_bf16",
     "dk_im2col_2d_slice_nhwc_bf16",
     "dk_kv_cache_write_prefill_bf16",
     "dk_layernorm_adaln_bf16",
     "dk_llm_embed_gather_bf16",
+    "dk_llm_embed_gather_bf16_table_f32",
     "dk_llm_embed_gather_gguf_bf16",
+    "dk_llm_embed_gather_gguf_f32",
     "dk_llm_sample_token_bf16",
+    "dk_llm_sample_token_f32",
     "dk_masked_biased_sdpa_bf16",
     "dk_nchw_to_nhwc_bf16",
     "dk_nhwc_bf16_to_nchw",
     "dk_qk_rms_rope_decode_bf16",
     "dk_qk_rms_rope_split_half_bf16",
     "dk_qk_rms_rope_split_half_f32_w16",
+    "dk_qkv_rms_rope_decode_f32_to_f16",
     "dk_quick_gelu_bf16",
     "dk_rms_norm_bf16",
     "dk_silu_bf16",
@@ -75,6 +84,7 @@ pub const NOTHING_TO_DO: &[&str] = &[
     "dk_has_cudnn_sdpa",
     "dk_has_sage3_nvfp4",
     "dk_implicit_gemm_conv2d_nhwc_bf16",
+    "dk_llm_decode_attn_f32",
     "dk_prewarm_ck_int8",
     "dk_prewarm_cudnn_sdpa",
     "dk_prewarm_fa_tma_ws",

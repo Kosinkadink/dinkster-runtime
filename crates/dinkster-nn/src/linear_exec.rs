@@ -1311,12 +1311,26 @@ pub fn linear_f32_acts_scratch_bytes(m: usize, max_k: usize, max_n: usize) -> (u
     )
 }
 
+/// How a product over FP32 activations reads its input where the backend multiplies BF16 by
+/// BF16 only. The sums and the output are FP32 either way, and a backend that multiplies FP32
+/// by BF16 reads the input whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F32ProductInput {
+    /// To 16 significant bits, as two BF16 matrices and two products.
+    Exact,
+    /// Rounded to BF16 for one product, as llama.cpp's CUDA backend reads the input of a
+    /// product with BF16 weights.
+    RoundedToBf16,
+}
+
 /// The input of a product over FP32 activations after its prologue: the matrix itself where
-/// the backend multiplies FP32 by BF16, else two BF16 matrices that sum to it.
+/// the backend multiplies FP32 by BF16, else two BF16 matrices that sum to it or the one it
+/// rounds to.
 #[derive(Clone, Copy)]
 enum F32Input {
     Whole(*const f32),
     Halves(*const c_void, *const c_void),
+    Rounded(*const c_void),
 }
 
 /// `c[m, n] = x @ w^T + beta * c (+ bias)` in FP32, with `w` a BF16 `[n, k]` matrix. Two BF16
@@ -1339,6 +1353,7 @@ unsafe fn gemm_f32_input(
             backend.gemm_bf16_f32_raw(hi, w_bf16, bias_f32, c, m, n, k, 1.0, beta)?;
             backend.gemm_bf16_f32_raw(lo, w_bf16, std::ptr::null(), c, m, n, k, 1.0, 1.0)
         }
+        F32Input::Rounded(x) => backend.gemm_bf16_f32_raw(x, w_bf16, bias_f32, c, m, n, k, 1.0, beta),
     }
 }
 
@@ -1590,7 +1605,8 @@ unsafe fn f32_product_into_columns(
 /// as the checkpoint has them, and nothing between the input and the output is rounded to 16
 /// bits but the weights a quantized encoding decodes. The prologue runs in FP32; on a GPU the
 /// product then takes its input as two BF16 halves through the tensor cores and sums them in
-/// FP32. `linear_f32_acts_scratch_bytes` sizes `act_buf` and `c_i32`.
+/// FP32, or under `F32ProductInput::RoundedToBf16` takes it rounded to BF16.
+/// `linear_f32_acts_scratch_bytes` sizes `act_buf` and `c_i32`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_linear_f32_acts(
     backend: &CudaBackend,
@@ -1605,6 +1621,7 @@ unsafe fn exec_linear_f32_acts(
     residual_in_out: *mut c_void,
     out: *mut c_void,
     scratch: &LinearScratch,
+    product_input: F32ProductInput,
 ) -> Result<()> {
     let stream = backend.compute_stream();
     let n = spec.out_features;
@@ -1660,7 +1677,10 @@ unsafe fn exec_linear_f32_acts(
         }
     } else {
         let hi = scratch.act_buf;
-        let lo = (scratch.act_buf as *mut u8).add(m * k * 2) as *mut c_void;
+        let lo = match product_input {
+            F32ProductInput::Exact => (scratch.act_buf as *mut u8).add(m * k * 2) as *mut c_void,
+            F32ProductInput::RoundedToBf16 => std::ptr::null_mut(),
+        };
         dinkster_kernels::dk_act_f32_split(
             x,
             rms_w_ptr,
@@ -1674,7 +1694,11 @@ unsafe fn exec_linear_f32_acts(
             rms_eps,
             stream,
         );
-        F32Input::Halves(hi as *const c_void, lo as *const c_void)
+        if lo.is_null() {
+            F32Input::Rounded(hi as *const c_void)
+        } else {
+            F32Input::Halves(hi as *const c_void, lo as *const c_void)
+        }
     };
     let beta = match epilogue {
         EpilogueMode::None => 0.0,
@@ -1698,6 +1722,50 @@ unsafe fn exec_linear_f32_acts(
         beta,
         scratch,
         (scratch.act_buf as *mut u8).add(input_bytes) as *mut f32,
+    )
+}
+
+/// `exec_linear` of a layer whose weights are not FP32, over FP32 activations and an FP32
+/// residual, with the caller's choice of how the product reads its input.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_over_f32(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    out: *mut c_void,
+    scratch: &LinearScratch,
+    product_input: F32ProductInput,
+) -> Result<()> {
+    if matches!(
+        &spec.encoding,
+        LinearEncoding::Dense {
+            dtype: DType::F32,
+            ..
+        }
+    ) {
+        bail!("a layer of FP32 weights runs through exec_linear");
+    }
+    exec_linear_f32_acts(
+        backend,
+        spec,
+        blob_gpu_base as *const u8,
+        x,
+        m,
+        input_act,
+        rms_w_ptr,
+        rms_eps,
+        epilogue,
+        residual_in_out,
+        out,
+        scratch,
+        product_input,
     )
 }
 
@@ -1778,6 +1846,7 @@ pub unsafe fn exec_linear(
             residual_in_out,
             out,
             scratch,
+            F32ProductInput::Exact,
         );
     }
     // Set when the weight matrix is larger than the device memory it is streamed through:
@@ -4320,6 +4389,164 @@ pub unsafe fn exec_linear_gemv_m1(
             )
         }
     }
+}
+
+/// Whether `exec_linear_gemv_m1_f32` runs this layer for a decode step without rounding
+/// anything between its input and its output: BF16 or GGUF weights, read as they are stored.
+pub fn linear_decodes_over_f32_activations(spec: &LinearSpec) -> bool {
+    match &spec.encoding {
+        LinearEncoding::Dense { dtype, .. } => *dtype == DType::BF16,
+        LinearEncoding::Gguf { .. } => true,
+        LinearEncoding::MixedSiblings { parts } => parts
+            .iter()
+            .all(|p| linear_decodes_over_f32_activations(&p.spec)),
+        _ => false,
+    }
+}
+
+/// Inputs a one-row kernel over FP32 activations keeps in a block's shared memory.
+const F32_GEMV_MAX_K: usize = 96 * 1024 / 4;
+
+/// `exec_linear_gemv_m1` over FP32 activations, for layers `linear_decodes_over_f32_activations`
+/// holds for: `out = linear(act(x)) (+ residual)` for one row, with the residual and the output
+/// FP32 and nothing in between rounded. `x` is FP32, or FP16 with `x_is_f16`, as attention
+/// writes it; `x_f32_tmp` then holds `in_features` FP32 values for a layer no one-row kernel
+/// reads, which goes through `exec_linear`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_gemv_m1_f32(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x: *const c_void,
+    x_is_f16: bool,
+    x_f32_tmp: *mut f32,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    residual_f32: *mut f32,
+    out_f32: *mut f32,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let n = spec.out_features;
+    let k = spec.in_features;
+    let base_u8 = blob_gpu_base as *const u8;
+    let act_mode = match input_act {
+        InputAct::None => 0,
+        InputAct::SwiGlu => 1,
+        InputAct::RmsNorm => 2,
+        InputAct::GeluTanh => 3,
+    };
+    let in_shared_memory = k <= F32_GEMV_MAX_K || backend.computes_in_host_memory();
+    match &spec.encoding {
+        // Each part norms or activates the input for itself and writes its own columns.
+        LinearEncoding::MixedSiblings { parts } => {
+            for part in parts {
+                let residual = if residual_f32.is_null() {
+                    residual_f32
+                } else {
+                    residual_f32.add(part.col_offset)
+                };
+                exec_linear_gemv_m1_f32(
+                    backend,
+                    &part.spec,
+                    blob_gpu_base,
+                    x,
+                    x_is_f16,
+                    x_f32_tmp,
+                    input_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    residual,
+                    out_f32.add(part.col_offset),
+                    scratch,
+                )?;
+            }
+            return Ok(());
+        }
+        LinearEncoding::Dense {
+            dtype: DType::BF16,
+            w_off,
+            bias_off,
+        } if in_shared_memory => {
+            let w = base_u8.add(*w_off) as *const c_void;
+            crate::weights_in_use(w, stream)?;
+            dk_gemv_fused_f32(
+                x,
+                i32::from(x_is_f16),
+                rms_w_ptr,
+                rms_eps,
+                w,
+                bias_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null()),
+                residual_f32,
+                out_f32,
+                n as i32,
+                k as i32,
+                act_mode,
+                stream,
+            );
+            return Ok(());
+        }
+        LinearEncoding::Gguf {
+            ggml_type,
+            w_blocks_off,
+            bias_out_off,
+            ..
+        } if in_shared_memory => {
+            crate::weights_in_use(base_u8.add(*w_blocks_off) as *const c_void, stream)?;
+            if dk_gguf_gemv_fused_f32(
+                x,
+                i32::from(x_is_f16),
+                rms_w_ptr,
+                rms_eps,
+                base_u8.add(*w_blocks_off),
+                *ggml_type,
+                bias_out_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null()),
+                residual_f32,
+                out_f32,
+                n as i32,
+                k as i32,
+                act_mode,
+                stream,
+            ) {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    let x_f32 = if x_is_f16 {
+        let values = if input_act == InputAct::SwiGlu { 2 * k } else { k };
+        dk_cast_f16_to_f32(x, x_f32_tmp, values as i64, stream);
+        x_f32_tmp as *const c_void
+    } else {
+        x
+    };
+    let epilogue = if residual_f32.is_null() {
+        EpilogueMode::None
+    } else {
+        EpilogueMode::AddResidual
+    };
+    exec_linear(
+        backend,
+        spec,
+        blob_gpu_base,
+        x_f32,
+        1,
+        DType::F32,
+        input_act,
+        rms_w_ptr,
+        rms_eps,
+        epilogue,
+        residual_f32 as *mut c_void,
+        std::ptr::null(),
+        std::ptr::null(),
+        out_f32 as *mut c_void,
+        scratch,
+    )
 }
 
 #[cfg(test)]

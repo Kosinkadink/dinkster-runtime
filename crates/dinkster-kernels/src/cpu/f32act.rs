@@ -10,7 +10,8 @@ use std::ffi::c_void;
 /// none, `1` tanh GELU, `2` SwiGLU of `[gate | up]`, `3` RMSNorm with the BF16 weight
 /// `rms_w_bf16`), then an optional BF16 scale per column. Written as FP32 to `out_f32` and as
 /// two BF16 values whose sum is the FP32 value to 16 significant bits to `hi_bf16` and
-/// `lo_bf16`; `out_f32` or the pair may be null. `x` has `2 * k` columns for SwiGLU, else `k`.
+/// `lo_bf16`; `out_f32`, the pair or `lo_bf16` alone may be null, and `hi_bf16` alone is the value
+/// rounded to BF16. `x` has `2 * k` columns for SwiGLU, else `k`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn dk_act_f32_split(
     x: *const f32,
@@ -80,7 +81,9 @@ pub(crate) unsafe fn dk_act_f32_split(
                 for (d, &v) in row.iter().enumerate() {
                     let h = to_bf(v);
                     *hi.0.add(r * k + d) = h;
-                    *lo.0.add(r * k + d) = to_bf(v - bf(h));
+                    if !lo.0.is_null() {
+                        *lo.0.add(r * k + d) = to_bf(v - bf(h));
+                    }
                 }
             }
         }

@@ -539,6 +539,13 @@ pub unsafe fn dk_bf16_gemv_fused(x_bf16: *const c_void, rms_w_bf16: *const c_voi
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) {
+    crate::trace::note("dk_gemv_fused_f32");
+    (active_kernel_vtable().dk_gemv_fused_f32)(x, x_is_f16, rms_w_bf16, rms_eps, weight_bf16, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) {
     crate::trace::note("dk_llm_embed_gather_bf16");
     (active_kernel_vtable().dk_llm_embed_gather_bf16)(weight, w_scales, w_scale_is_scalar, is_int8, convrot_group_size, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream)
@@ -546,9 +553,23 @@ pub unsafe fn dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_llm_embed_gather_bf16_table_f32(weight_bf16: *const c_void, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) {
+    crate::trace::note("dk_llm_embed_gather_bf16_table_f32");
+    (active_kernel_vtable().dk_llm_embed_gather_bf16_table_f32)(weight_bf16, token_ids_dev, out_f32, num_tokens, vocab_size, dim, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_qk_rms_rope_decode_bf16(q_ptr: *mut c_void, k_ptr: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void) {
     crate::trace::note("dk_qk_rms_rope_decode_bf16");
     (active_kernel_vtable().dk_qk_rms_rope_decode_bf16)(q_ptr, k_ptr, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, h_q, h_k, head_dim, max_seq_len, eps, add_one, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_qkv_rms_rope_decode_f32_to_f16(qkv: *const f32, qkv_f16: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void) {
+    crate::trace::note("dk_qkv_rms_rope_decode_f32_to_f16");
+    (active_kernel_vtable().dk_qkv_rms_rope_decode_f32_to_f16)(qkv, qkv_f16, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, h_q, h_k, head_dim, max_seq_len, eps, add_one, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,9 +588,39 @@ pub unsafe fn dk_gqa_decode_fallback_bf16(q: *const c_void, k_cache: *mut c_void
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_gqa_decode_fallback_f16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void) {
+    crate::trace::note("dk_gqa_decode_fallback_f16");
+    (active_kernel_vtable().dk_gqa_decode_fallback_f16)(q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out, max_kv_len, hq, hkv, head_dim, stream)
+}
+
+/// Bytes at the start of `dk_llm_decode_attn_f32`'s scratch that must be zero before its first
+/// launch; each launch leaves them zero.
+pub const DK_LLM_DECODE_ATTN_COUNTER_BYTES: usize = 4096;
+
+/// A decode step's attention in one launch: the per-head norms and the rotation of the FP32
+/// queries and new key at `*cache_pos_dev`, the new key and value appended to the FP16
+/// caches, and the queries over the cache, written as FP32. Returns false, having done
+/// nothing, where the backend or the kernel does not take the shape; the caller then runs
+/// the steps one by one.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_llm_decode_attn_f32(qkv: *const f32, k_cache: *mut c_void, v_cache: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, out: *mut f32, scratch: *mut c_void, scratch_bytes: i64, max_kv_len: i32, h_q: i32, h_k: i32, head_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) -> bool {
+    crate::trace::note("dk_llm_decode_attn_f32");
+    (active_kernel_vtable().dk_llm_decode_attn_f32)(qkv, k_cache, v_cache, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, out, scratch, scratch_bytes, max_kv_len, h_q, h_k, head_dim, eps, add_one, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_llm_sample_token_bf16(logits_bf16: *const c_void, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void) {
     crate::trace::note("dk_llm_sample_token_bf16");
     (active_kernel_vtable().dk_llm_sample_token_bf16)(logits_bf16, sampler_scratch_dev, cur_tok_dev, gen_ids_dev, step_idx_dev, cache_pos_dev, rng_state_dev, vocab_size, max_steps, do_sample, temperature, top_k, top_p, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_llm_sample_token_f32(logits: *const f32, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void) {
+    crate::trace::note("dk_llm_sample_token_f32");
+    (active_kernel_vtable().dk_llm_sample_token_f32)(logits, sampler_scratch_dev, cur_tok_dev, gen_ids_dev, step_idx_dev, cache_pos_dev, rng_state_dev, vocab_size, max_steps, do_sample, temperature, top_k, top_p, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1136,6 +1187,13 @@ pub unsafe fn dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u3
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_llm_embed_gather_gguf_f32(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool {
+    crate::trace::note("dk_llm_embed_gather_gguf_f32");
+    (active_kernel_vtable().dk_llm_embed_gather_gguf_f32)(raw_blocks, ggml_type, token_ids_dev, out_f32, num_tokens, vocab_size, dim, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_llm_embed_gather_fp8_bf16(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) {
     crate::trace::note("dk_llm_embed_gather_fp8_bf16");
     (active_kernel_vtable().dk_llm_embed_gather_fp8_bf16)(w_fp8, w_scales, w_scale_is_scalar, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream)
@@ -1461,6 +1519,13 @@ pub unsafe fn dk_gguf_dequant_tile(raw_blocks: *const u8, ggml_type: u32, out_ti
 pub unsafe fn dk_gguf_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool {
     crate::trace::note("dk_gguf_gemv_fused_bf16");
     (active_kernel_vtable().dk_gguf_gemv_fused_bf16)(x_bf16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_bf16, out_bf16, n, k, act_mode, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_gguf_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool {
+    crate::trace::note("dk_gguf_gemv_fused_f32");
+    (active_kernel_vtable().dk_gguf_gemv_fused_f32)(x, x_is_f16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream)
 }
 
 #[allow(clippy::too_many_arguments)]

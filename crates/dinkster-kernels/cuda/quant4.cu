@@ -65,6 +65,11 @@ __device__ __forceinline__ float to_f32_q4<__half>(__half v) {
     return __half2float(v);
 }
 
+template <>
+__device__ __forceinline__ float to_f32_q4<float>(float v) {
+    return v;
+}
+
 template <typename T>
 __device__ __forceinline__ T from_f32_q4(float v);
 
@@ -76,6 +81,11 @@ __device__ __forceinline__ __nv_bfloat16 from_f32_q4<__nv_bfloat16>(float v) {
 template <>
 __device__ __forceinline__ __half from_f32_q4<__half>(float v) {
     return __float2half(v);
+}
+
+template <>
+__device__ __forceinline__ float from_f32_q4<float>(float v) {
+    return v;
 }
 
 __device__ __forceinline__ float ue4m3_byte_to_f32(uint8_t b) {
@@ -3772,9 +3782,11 @@ __global__ void __launch_bounds__(256) gguf_dequant_tile_kernel(
     }
 }
 
-template <int ACT_MODE>
-__global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
+// `X` is the type of `x` and `A` the type the row is computed and written in: both BF16, or
+// `x` FP32 or FP16 with `A` FP32, where nothing between the input and the output is rounded.
+template <int ACT_MODE, typename X, typename A>
+__global__ void __launch_bounds__(256) gguf_gemv_fused_kernel(
+    const X* __restrict__ x,
     const __nv_bfloat16* __restrict__ rms_w,
     float rms_eps,
     const uint8_t* __restrict__ raw_blocks,
@@ -3782,12 +3794,13 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
     int blk_elems,
     int blk_bytes,
     const __nv_bfloat16* __restrict__ bias,
-    const __nv_bfloat16* __restrict__ residual,
-    __nv_bfloat16* __restrict__ out,
+    const A* __restrict__ residual,
+    A* __restrict__ out,
     int N,
     int K
 ) {
-    extern __shared__ __nv_bfloat16 s_x_gguf[];
+    extern __shared__ __align__(16) unsigned char s_x_gguf_raw[];
+    A* s_x_gguf = reinterpret_cast<A*>(s_x_gguf_raw);
     __shared__ float s_red[8];
 
     const int tid = threadIdx.x;
@@ -3797,7 +3810,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
     if constexpr (ACT_MODE == 2) {
         float sq = 0.0f;
         for (int c = tid; c < K; c += 256) {
-            float v = __bfloat162float(x[c]);
+            float v = to_f32_q4(x[c]);
             sq += v * v;
         }
         sq = warp_reduce_sum_q4(sq);
@@ -3809,24 +3822,24 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
         __syncthreads();
         const float rstd = s_red[0];
         for (int c = tid; c < K; c += 256) {
-            float v = __bfloat162float(x[c]) * rstd;
-            float wv = rms_w ? __bfloat162float(rms_w[c]) : 1.0f;
-            s_x_gguf[c] = __float2bfloat16(__bfloat162float(__float2bfloat16(v)) * wv);
+            float v = to_f32_q4(x[c]) * rstd;
+            float wv = rms_w ? to_f32_q4(rms_w[c]) : 1.0f;
+            s_x_gguf[c] = from_f32_q4<A>(to_f32_q4(from_f32_q4<A>(v)) * wv);
         }
     } else if constexpr (ACT_MODE == 1) {
         for (int c = tid; c < K; c += 256) {
-            float g = __bfloat162float(x[c]);
-            float u = __bfloat162float(x[K + c]);
-            float sg = __bfloat162float(__float2bfloat16(silu_q4(g)));
-            s_x_gguf[c] = __float2bfloat16(sg * u);
+            float g = to_f32_q4(x[c]);
+            float u = to_f32_q4(x[K + c]);
+            float sg = to_f32_q4(from_f32_q4<A>(silu_q4(g)));
+            s_x_gguf[c] = from_f32_q4<A>(sg * u);
         }
     } else if constexpr (ACT_MODE == 3) {
         for (int c = tid; c < K; c += 256) {
-            s_x_gguf[c] = __float2bfloat16(gelu_tanh_q4(__bfloat162float(x[c])));
+            s_x_gguf[c] = from_f32_q4<A>(gelu_tanh_q4(to_f32_q4(x[c])));
         }
     } else {
         for (int c = tid; c < K; c += 256) {
-            s_x_gguf[c] = x[c];
+            s_x_gguf[c] = from_f32_q4<A>(to_f32_q4(x[c]));
         }
     }
     __syncthreads();
@@ -3840,18 +3853,18 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
 
     for (int bi = 0; bi < n_blks_per_row; ++bi) {
         const uint8_t* blk = row_ptr + static_cast<int64_t>(bi) * blk_bytes;
-        const __nv_bfloat16* xb = s_x_gguf + bi * blk_elems;
+        const A* xb = s_x_gguf + bi * blk_elems;
         switch (ggml_type) {
             case 8u: {
                 const float d = half_le_bytes_to_f32(blk[0], blk[1]);
-                acc = fmaf(static_cast<float>(static_cast<int8_t>(blk[2 + lane])) * d, __bfloat162float(xb[lane]), acc);
+                acc = fmaf(static_cast<float>(static_cast<int8_t>(blk[2 + lane])) * d, to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 2u: {
                 const float d = half_le_bytes_to_f32(blk[0], blk[1]);
                 const uint8_t b = blk[2 + (lane & 15)];
                 const int q = ((lane < 16) ? (b & 0x0Fu) : (b >> 4)) - 8;
-                acc = fmaf(static_cast<float>(q) * d, __bfloat162float(xb[lane]), acc);
+                acc = fmaf(static_cast<float>(q) * d, to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 3u: {
@@ -3859,7 +3872,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                 const float m = half_le_bytes_to_f32(blk[2], blk[3]);
                 const uint8_t b = blk[4 + (lane & 15)];
                 const int q = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
-                acc = fmaf(static_cast<float>(q) * d + m, __bfloat162float(xb[lane]), acc);
+                acc = fmaf(static_cast<float>(q) * d + m, to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 6u: {
@@ -3871,7 +3884,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                 const uint8_t b = blk[6 + (lane & 15)];
                 const int lo4 = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
                 const int hi1 = static_cast<int>(((qh >> lane) & 1u) << 4);
-                acc = fmaf(static_cast<float>((lo4 | hi1) - 16) * d, __bfloat162float(xb[lane]), acc);
+                acc = fmaf(static_cast<float>((lo4 | hi1) - 16) * d, to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 7u: {
@@ -3884,7 +3897,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                 const uint8_t b = blk[8 + (lane & 15)];
                 const int lo4 = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
                 const int hi1 = static_cast<int>(((qh >> lane) & 1u) << 4);
-                acc = fmaf(static_cast<float>(lo4 | hi1) * d + m, __bfloat162float(xb[lane]), acc);
+                acc = fmaf(static_cast<float>(lo4 | hi1) * d + m, to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 12u: {
@@ -3902,8 +3915,8 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     const float d2 = d * static_cast<float>(sc2);
                     const float min2 = dmin * static_cast<float>(m2);
                     const uint8_t qv = qs[chunk * 32 + lane];
-                    acc = fmaf(d1 * static_cast<float>(qv & 0x0Fu) - min1, __bfloat162float(xb[chunk * 64 + lane]), acc);
-                    acc = fmaf(d2 * static_cast<float>(qv >> 4) - min2, __bfloat162float(xb[chunk * 64 + 32 + lane]), acc);
+                    acc = fmaf(d1 * static_cast<float>(qv & 0x0Fu) - min1, to_f32_q4(xb[chunk * 64 + lane]), acc);
+                    acc = fmaf(d2 * static_cast<float>(qv >> 4) - min2, to_f32_q4(xb[chunk * 64 + 32 + lane]), acc);
                 }
                 break;
             }
@@ -3926,8 +3939,8 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     const uint8_t qv = qs[chunk * 32 + lane];
                     const float h1 = (qhl & (1u << (chunk * 2))) ? 16.0f : 0.0f;
                     const float h2 = (qhl & (2u << (chunk * 2))) ? 16.0f : 0.0f;
-                    acc = fmaf(d1 * (static_cast<float>(qv & 0x0Fu) + h1) - min1, __bfloat162float(xb[chunk * 64 + lane]), acc);
-                    acc = fmaf(d2 * (static_cast<float>(qv >> 4) + h2) - min2, __bfloat162float(xb[chunk * 64 + 32 + lane]), acc);
+                    acc = fmaf(d1 * (static_cast<float>(qv & 0x0Fu) + h1) - min1, to_f32_q4(xb[chunk * 64 + lane]), acc);
+                    acc = fmaf(d2 * (static_cast<float>(qv >> 4) + h2) - min2, to_f32_q4(xb[chunk * 64 + 32 + lane]), acc);
                 }
                 break;
             }
@@ -3942,7 +3955,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     const uint8_t* ql_b = ql + nh * 64;
                     const uint8_t* qh_b = qh + nh * 32;
                     const uint8_t* sc_b = scales + nh * 8;
-                    const __nv_bfloat16* x_b = xb + nh * 128;
+                    const A* x_b = xb + nh * 128;
                     const uint8_t ql0 = ql_b[lane];
                     const uint8_t ql1 = ql_b[lane + 32];
                     const uint8_t qhv = qh_b[lane];
@@ -3950,10 +3963,10 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     const int q2 = static_cast<int>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
                     const int q3 = static_cast<int>((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32;
                     const int q4 = static_cast<int>((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32;
-                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is]))     * static_cast<float>(q1), __bfloat162float(x_b[lane]), acc);
-                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 2])) * static_cast<float>(q2), __bfloat162float(x_b[lane + 32]), acc);
-                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 4])) * static_cast<float>(q3), __bfloat162float(x_b[lane + 64]), acc);
-                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 6])) * static_cast<float>(q4), __bfloat162float(x_b[lane + 96]), acc);
+                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is]))     * static_cast<float>(q1), to_f32_q4(x_b[lane]), acc);
+                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 2])) * static_cast<float>(q2), to_f32_q4(x_b[lane + 32]), acc);
+                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 4])) * static_cast<float>(q3), to_f32_q4(x_b[lane + 64]), acc);
+                    acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 6])) * static_cast<float>(q4), to_f32_q4(x_b[lane + 96]), acc);
                 }
                 break;
             }
@@ -3971,7 +3984,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                         const uint8_t sc = scales[nh * 8 + s * 2 + is_sub];
                         const float dl = d * static_cast<float>(sc & 0x0Fu);
                         const float ml = dmin * static_cast<float>(sc >> 4);
-                        acc = fmaf(dl * static_cast<float>((qv >> (s * 2)) & 3u) - ml, __bfloat162float(xb[nh * 128 + s * 32 + lane]), acc);
+                        acc = fmaf(dl * static_cast<float>((qv >> (s * 2)) & 3u) - ml, to_f32_q4(xb[nh * 128 + s * 32 + lane]), acc);
                     }
                 }
                 break;
@@ -3994,7 +4007,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                         const int sc_signed = (lsc | (hsc << 4)) - 32;
                         const int low2 = static_cast<int>((qv >> (s * 2)) & 3u);
                         const int hi_sub = ((hm >> (nh * 4 + s)) & 1u) ? 0 : 4;
-                        acc = fmaf(d * static_cast<float>(sc_signed) * static_cast<float>(low2 - hi_sub), __bfloat162float(xb[nh * 128 + s * 32 + lane]), acc);
+                        acc = fmaf(d * static_cast<float>(sc_signed) * static_cast<float>(low2 - hi_sub), to_f32_q4(xb[nh * 128 + s * 32 + lane]), acc);
                     }
                 }
                 break;
@@ -4003,7 +4016,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                 const float d = half_le_bytes_to_f32(blk[0], blk[1]);
                 const uint8_t b = blk[2 + (lane & 15)];
                 const uint32_t nib = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
-                acc = fmaf(d * static_cast<float>(iq4nl_val_dev(nib)), __bfloat162float(xb[lane]), acc);
+                acc = fmaf(d * static_cast<float>(iq4nl_val_dev(nib)), to_f32_q4(xb[lane]), acc);
                 break;
             }
             case 23u: {
@@ -4020,7 +4033,7 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     const float dl = d * static_cast<float>((sl | (sh << 4)) - 32);
                     const uint8_t qb = qs[ib * 16 + j];
                     const uint32_t nib = (sub_half == 0u) ? (qb & 0x0Fu) : (qb >> 4);
-                    acc = fmaf(dl * static_cast<float>(iq4nl_val_dev(nib)), __bfloat162float(xb[ib * 32 + lane]), acc);
+                    acc = fmaf(dl * static_cast<float>(iq4nl_val_dev(nib)), to_f32_q4(xb[ib * 32 + lane]), acc);
                 }
                 break;
             }
@@ -4028,10 +4041,370 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
     }
     acc = warp_reduce_sum_q4(acc);
     if (lane == 0) {
-        if (bias) acc += __bfloat162float(bias[n]);
-        if (residual) acc += __bfloat162float(residual[n]);
-        out[n] = __float2bfloat16(acc);
+        if (bias) acc += to_f32_q4(bias[n]);
+        if (residual) acc += to_f32_q4(residual[n]);
+        out[n] = from_f32_q4<A>(acc);
     }
+}
+
+// A little-endian 32-bit value at any byte address, read as aligned words.
+__device__ __forceinline__ uint32_t load_u32_unaligned_q4(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const unsigned int sh = static_cast<unsigned int>(a & 3u) * 8u;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(a - (a & 3u));
+    if (sh == 0u) return w[0];
+    return (w[0] >> sh) | (w[1] << (32u - sh));
+}
+
+// The scale and the minimum of sub-block `j` of a Q4_K or Q5_K block, from its twelve packed
+// bytes as three words.
+__device__ __forceinline__ void scale_min_k4_words(int j, uint32_t s0, uint32_t s1, uint32_t s2, float& sc, float& mn) {
+    const unsigned int sh = static_cast<unsigned int>(j & 3) * 8u;
+    const uint32_t b0 = (s0 >> sh) & 0xFFu;
+    const uint32_t b1 = (s1 >> sh) & 0xFFu;
+    const uint32_t b2 = (s2 >> sh) & 0xFFu;
+    if (j < 4) {
+        sc = static_cast<float>(b0 & 63u);
+        mn = static_cast<float>(b1 & 63u);
+    } else {
+        sc = static_cast<float>((b2 & 0x0Fu) | ((b0 >> 6) << 4));
+        mn = static_cast<float>((b2 >> 4) | ((b1 >> 6) << 4));
+    }
+}
+
+// Sixteen bytes at any byte address, as four little-endian words.
+__device__ __forceinline__ uint4 load_16_bytes_q4(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    return make_uint4(
+        load_u32_unaligned_q4(p), load_u32_unaligned_q4(p + 4),
+        load_u32_unaligned_q4(p + 8), load_u32_unaligned_q4(p + 12));
+}
+
+// Sixteen bytes at any byte address as four little-endian words, where the four bytes after
+// them may be read too.
+__device__ __forceinline__ uint4 load_16_of_20_bytes_q4(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uint32_t sh = static_cast<uint32_t>(a & 3u) * 8u;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(a - (a & 3u));
+    const uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4];
+    return make_uint4(
+        __funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh),
+        __funnelshift_r(w2, w3, sh), __funnelshift_r(w3, w4, sh));
+}
+
+__device__ __forceinline__ uint32_t word_of_q4(const uint4& v, int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+// Input `c` of a row product after its prologue, as `gguf_gemv_fused_kernel` computes it:
+// rounded to `A` wherever that kernel rounds, which for FP32 is nowhere.
+template <int ACT_MODE, typename X, typename A>
+__device__ __forceinline__ float gguf_k_input(
+    const X* __restrict__ x, const __nv_bfloat16* __restrict__ rms_w, float rstd, int c, int K
+) {
+    if constexpr (ACT_MODE == 2) {
+        const float v = to_f32_q4(x[c]) * rstd;
+        const float wv = rms_w ? to_f32_q4(rms_w[c]) : 1.0f;
+        return to_f32_q4(from_f32_q4<A>(to_f32_q4(from_f32_q4<A>(v)) * wv));
+    } else if constexpr (ACT_MODE == 1) {
+        const float sg = to_f32_q4(from_f32_q4<A>(silu_q4(to_f32_q4(x[c]))));
+        return to_f32_q4(from_f32_q4<A>(sg * to_f32_q4(x[K + c])));
+    } else if constexpr (ACT_MODE == 3) {
+        return to_f32_q4(from_f32_q4<A>(gelu_tanh_q4(to_f32_q4(x[c]))));
+    } else {
+        return to_f32_q4(from_f32_q4<A>(to_f32_q4(x[c])));
+    }
+}
+
+// The largest magnitude of an input's 15-bit integer: `127 * 128`.
+constexpr float GGUF_K_INPUT_MAX = 16256.0f;
+
+// `gguf_gemv_fused_kernel` for Q4_K (`TYPE` 12) and Q6_K (`TYPE` 14) rows, with the products
+// in integers. Each 16 inputs become 15-bit integers of a step of their own, a 16256th of the
+// largest of them, kept as two signed bytes each, `128 * hi + lo`; a weight's few bits times
+// those is two `dp4a` for four elements, and the sum over 16 elements is exact. What is lost
+// of an input is under a 32000th of the largest of its 16. A lane reads sixteen bytes of
+// packed weights at a time, 32 or 64 elements.
+// Grid: `ceil(N / 16)` blocks of 16 warps, a row each. Shared memory: `2 K` bytes of inputs
+// and 8 bytes for each 16 of them.
+template <int TYPE, int ACT_MODE, typename X, typename A>
+__global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
+    const X* __restrict__ x,
+    const __nv_bfloat16* __restrict__ rms_w,
+    float rms_eps,
+    const uint8_t* __restrict__ raw_blocks,
+    const __nv_bfloat16* __restrict__ bias,
+    const A* __restrict__ residual,
+    A* __restrict__ out,
+    int N,
+    int K
+) {
+    constexpr int WARPS = 16;
+    constexpr int THREADS = WARPS * 32;
+    extern __shared__ __align__(16) unsigned char s_x_k_raw[];
+    // Four inputs to a word: their high bytes, then their low bytes.
+    uint32_t* s_hi = reinterpret_cast<uint32_t*>(s_x_k_raw);
+    uint32_t* s_lo = s_hi + (K >> 2);
+    // For each 16 inputs their step, then for Q4_K their sum and for Q6_K the sum of their
+    // integers.
+    float2* s_grp = reinterpret_cast<float2*>(s_lo + (K >> 2));
+    __shared__ float s_red[WARPS];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float rstd = 1.0f;
+    if constexpr (ACT_MODE == 2) {
+        float sq = 0.0f;
+        for (int c = tid; c < K; c += THREADS) {
+            float v = to_f32_q4(x[c]);
+            sq += v * v;
+        }
+        sq = warp_reduce_sum_q4(sq);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        float tot = (tid < WARPS) ? s_red[tid] : 0.0f;
+        if (warp == 0) tot = warp_reduce_sum_q4(tot);
+        if (tid == 0) s_red[0] = rsqrtf(tot / static_cast<float>(K) + rms_eps);
+        __syncthreads();
+        rstd = s_red[0];
+    }
+    // A thread takes four inputs and four neighbouring lanes the 16 of a step. `K` is a
+    // multiple of 256, so a warp is in this loop whole or not at all.
+    for (int qd = tid; qd < (K >> 2); qd += THREADS) {
+        const int c = qd * 4;
+        const float v0 = gguf_k_input<ACT_MODE, X, A>(x, rms_w, rstd, c, K);
+        const float v1 = gguf_k_input<ACT_MODE, X, A>(x, rms_w, rstd, c + 1, K);
+        const float v2 = gguf_k_input<ACT_MODE, X, A>(x, rms_w, rstd, c + 2, K);
+        const float v3 = gguf_k_input<ACT_MODE, X, A>(x, rms_w, rstd, c + 3, K);
+        float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+        float sum = (v0 + v1) + (v2 + v3);
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+        const float inv = mx > 0.0f ? GGUF_K_INPUT_MAX / mx : 0.0f;
+        const int i0 = __float2int_rn(v0 * inv);
+        const int i1 = __float2int_rn(v1 * inv);
+        const int i2 = __float2int_rn(v2 * inv);
+        const int i3 = __float2int_rn(v3 * inv);
+        const int h0 = (i0 + 64) >> 7, h1 = (i1 + 64) >> 7, h2 = (i2 + 64) >> 7, h3 = (i3 + 64) >> 7;
+        s_hi[qd] = static_cast<uint32_t>(h0 & 255) | (static_cast<uint32_t>(h1 & 255) << 8)
+                 | (static_cast<uint32_t>(h2 & 255) << 16) | (static_cast<uint32_t>(h3) << 24);
+        s_lo[qd] = static_cast<uint32_t>((i0 - h0 * 128) & 255)
+                 | (static_cast<uint32_t>((i1 - h1 * 128) & 255) << 8)
+                 | (static_cast<uint32_t>((i2 - h2 * 128) & 255) << 16)
+                 | (static_cast<uint32_t>(i3 - h3 * 128) << 24);
+        int isum = (i0 + i1) + (i2 + i3);
+        isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+        isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+        if ((tid & 3) == 0) {
+            // An input that is not finite makes its 16 not a number, as it would the sum.
+            const bool finite = (__float_as_uint(sum) & 0x7F800000u) != 0x7F800000u;
+            const float step = finite ? mx * (1.0f / GGUF_K_INPUT_MAX) : __uint_as_float(0x7FC00000u);
+            s_grp[qd >> 2] = make_float2(step, TYPE == 12 ? sum : static_cast<float>(isum));
+        }
+    }
+    __syncthreads();
+
+    const int n = static_cast<int>(blockIdx.x) * WARPS + warp;
+    if (n >= N) return;
+    const int n_blk = K >> 8;
+    float acc = 0.0f;
+
+    if constexpr (TYPE == 12) {
+        // Block: d, dmin (FP16) and 12 bytes of scales, then 128 bytes of nibbles. Piece `h` of
+        // a block is 16 of those bytes: elements `16 hh .. 16 hh + 16` of sub-block `2c` in the
+        // low nibbles and of sub-block `2c + 1` in the high ones, for `c = h / 2`, `hh = h % 2`.
+        // Every element of a sub-block has its minimum taken off: that part of a row's sum is
+        // the minimum times the sum of the inputs.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 144;
+        #pragma unroll 2
+        for (int p = lane; p < n_blk * 8; p += 32) {
+            const int bi = p >> 3;
+            const int c = (p >> 1) & 3;
+            const uint8_t* blk = row + bi * 144;
+            const uint4 hdr = load_16_bytes_q4(blk);
+            const uint4 q = load_16_bytes_q4(blk + 16 + (p & 7) * 16);
+            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr.x & 0xFFFFu)));
+            const float dmin = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr.x >> 16)));
+            float sc1, m1, sc2, m2;
+            scale_min_k4_words(2 * c, hdr.y, hdr.z, hdr.w, sc1, m1);
+            scale_min_k4_words(2 * c + 1, hdr.y, hdr.z, hdr.w, sc2, m2);
+            const int ga = bi * 16 + c * 4 + (p & 1);
+            const int gb = ga + 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + gb * 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + gb * 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(q, w);
+                const int qa = static_cast<int>(v & 0x0F0F0F0Fu);
+                const int qb = static_cast<int>((v >> 4) & 0x0F0F0F0Fu);
+                ah = __dp4a(qa, static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(qa, static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(qb, static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(qb, static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            const float2 xa = s_grp[ga];
+            const float2 xb = s_grp[gb];
+            acc += d * (sc1 * xa.x * static_cast<float>(ah * 128 + al)
+                      + sc2 * xb.x * static_cast<float>(bh * 128 + bl))
+                 - dmin * (m1 * xa.y + m2 * xb.y);
+        }
+    } else {
+        // Block: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, d
+        // (FP16). Of a half's 128 elements, byte `l` of its first 32 low bytes holds elements
+        // `l` (low nibble) and `64 + l` (high), byte `l` of its second 32 holds `32 + l` and
+        // `96 + l`, and byte `l` of its 32 high bytes their top bits, two each. A scale covers
+        // 16 elements. Piece `h` of a block is 16 values of `l` of one half: `h = 2 nh + is`.
+        // A weight is its six bits less 32: 32 times the sum of the inputs' integers comes off.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 210;
+        for (int p = lane; p < n_blk * 4; p += 32) {
+            const int bi = p >> 2;
+            const int nh = (p >> 1) & 1;
+            const int is = p & 1;
+            const uint8_t* blk = row + bi * 210;
+            const uint4 la = load_16_of_20_bytes_q4(blk + nh * 64 + is * 16);
+            const uint4 lb = load_16_of_20_bytes_q4(blk + nh * 64 + 32 + is * 16);
+            const uint4 qh = load_16_of_20_bytes_q4(blk + 128 + nh * 32 + is * 16);
+            const uint8_t* sc = blk + 192 + nh * 8 + is;
+            const float d = half_le_bytes_to_f32(blk[208], blk[209]);
+            const int g0 = bi * 16 + nh * 8 + is;
+            uint4 xh[4], xl[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xh[j] = *reinterpret_cast<const uint4*>(s_hi + (g0 + 2 * j) * 4);
+                xl[j] = *reinterpret_cast<const uint4*>(s_lo + (g0 + 2 * j) * 4);
+            }
+            int dh[4] = {0, 0, 0, 0};
+            int dl[4] = {0, 0, 0, 0};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t a = word_of_q4(la, w);
+                const uint32_t b = word_of_q4(lb, w);
+                const uint32_t h = word_of_q4(qh, w);
+                const int q[4] = {
+                    static_cast<int>((a & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4)),
+                    static_cast<int>((b & 0x0F0F0F0Fu) | ((h & 0x0C0C0C0Cu) << 2)),
+                    static_cast<int>(((a >> 4) & 0x0F0F0F0Fu) | (h & 0x30303030u)),
+                    static_cast<int>(((b >> 4) & 0x0F0F0F0Fu) | ((h >> 2) & 0x30303030u)),
+                };
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    dh[j] = __dp4a(q[j], static_cast<int>(word_of_q4(xh[j], w)), dh[j]);
+                    dl[j] = __dp4a(q[j], static_cast<int>(word_of_q4(xl[j], w)), dl[j]);
+                }
+            }
+            float part = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xg = s_grp[g0 + 2 * j];
+                const float scale = static_cast<float>(static_cast<int8_t>(sc[2 * j]));
+                part += scale * xg.x * (static_cast<float>(dh[j] * 128 + dl[j]) - 32.0f * xg.y);
+            }
+            acc = fmaf(d, part, acc);
+        }
+    }
+
+    acc = warp_reduce_sum_q4(acc);
+    if (lane == 0) {
+        if (bias) acc += to_f32_q4(bias[n]);
+        if (residual) acc += to_f32_q4(residual[n]);
+        out[n] = from_f32_q4<A>(acc);
+    }
+}
+
+// Launches `gguf_gemv_k_kernel` for a Q4_K or Q6_K matrix whose input fits a block's shared
+// memory. Returns false, having launched nothing, for any other.
+//
+// A block may use more than 48 KiB of shared memory only once its kernel has been told so,
+// which a stream that records a graph must not do. The first launch on a device outside a
+// capture tells every kernel of these input and output types, so that a decode step run once
+// before a capture, of whichever matrices, covers the others.
+template <typename X, typename A>
+static bool launch_gguf_gemv_k(
+    const X* x,
+    const void* rms_w_bf16,
+    float rms_eps,
+    const uint8_t* raw_blocks,
+    uint32_t ggml_type,
+    const void* bias_bf16,
+    const A* residual,
+    A* out,
+    int n,
+    int k,
+    int act_mode,
+    cudaStream_t cu_s
+) {
+    if ((ggml_type != 12u && ggml_type != 14u) || (k & 255) != 0) {
+        return false;
+    }
+    const size_t smem_bytes = (size_t)k * 2 + (size_t)k / 2;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static size_t smem_limit[16] = {0};
+    size_t& limit = smem_limit[dev & 15];
+    if (limit == 0) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cu_s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            int optin = 0;
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            const int bytes = optin < 48 * 1024 ? 48 * 1024 : optin > 96 * 1024 ? 96 * 1024 : optin;
+            bool told = true;
+            auto tell = [&](auto kernel) {
+                told = told && cudaFuncSetAttribute(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
+            };
+            tell(gguf_gemv_k_kernel<12, 0, X, A>);
+            tell(gguf_gemv_k_kernel<12, 1, X, A>);
+            tell(gguf_gemv_k_kernel<12, 2, X, A>);
+            tell(gguf_gemv_k_kernel<12, 3, X, A>);
+            tell(gguf_gemv_k_kernel<14, 0, X, A>);
+            tell(gguf_gemv_k_kernel<14, 1, X, A>);
+            tell(gguf_gemv_k_kernel<14, 2, X, A>);
+            tell(gguf_gemv_k_kernel<14, 3, X, A>);
+            limit = told ? (size_t)bytes : 48 * 1024;
+        }
+    }
+    if (smem_bytes > (limit == 0 ? 48 * 1024 : limit)) {
+        return false;
+    }
+    const unsigned int blocks = static_cast<unsigned int>((n + 15) / 16);
+    auto launch = [&](auto kernel) {
+        kernel<<<blocks, 512, smem_bytes, cu_s>>>(
+            x,
+            reinterpret_cast<const __nv_bfloat16*>(rms_w_bf16),
+            rms_eps,
+            raw_blocks,
+            reinterpret_cast<const __nv_bfloat16*>(bias_bf16),
+            residual,
+            out,
+            n,
+            k
+        );
+    };
+    if (ggml_type == 12u) {
+        switch (act_mode) {
+            case 1:  launch(gguf_gemv_k_kernel<12, 1, X, A>); break;
+            case 2:  launch(gguf_gemv_k_kernel<12, 2, X, A>); break;
+            case 3:  launch(gguf_gemv_k_kernel<12, 3, X, A>); break;
+            default: launch(gguf_gemv_k_kernel<12, 0, X, A>); break;
+        }
+    } else {
+        switch (act_mode) {
+            case 1:  launch(gguf_gemv_k_kernel<14, 1, X, A>); break;
+            case 2:  launch(gguf_gemv_k_kernel<14, 2, X, A>); break;
+            case 3:  launch(gguf_gemv_k_kernel<14, 3, X, A>); break;
+            default: launch(gguf_gemv_k_kernel<14, 0, X, A>); break;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -4215,10 +4588,16 @@ bool dk_gguf_gemv_fused_bf16(
         return false;
     }
     if (n <= 0 || k <= 0) return true;
+    cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
+    if (launch_gguf_gemv_k(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16,
+            reinterpret_cast<const __nv_bfloat16*>(residual_bf16), reinterpret_cast<__nv_bfloat16*>(out_bf16),
+            n, k, act_mode, cu_s)) {
+        return true;
+    }
     const unsigned int blocks = static_cast<unsigned int>((n + 7) / 8);
     const size_t smem_bytes = ((size_t)k * sizeof(__nv_bfloat16) + 15u) & ~size_t(15u);
     if (smem_bytes > 96 * 1024) return false;
-    cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
     int dev = 0;
     cudaGetDevice(&dev);
     const int dslot = dev & 15;
@@ -4247,11 +4626,118 @@ bool dk_gguf_gemv_fused_bf16(
         );
     };
     switch (act_mode) {
-        case 1:  launch(gguf_gemv_fused_bf16_kernel<1>); break;
-        case 2:  launch(gguf_gemv_fused_bf16_kernel<2>); break;
-        case 3:  launch(gguf_gemv_fused_bf16_kernel<3>); break;
-        default: launch(gguf_gemv_fused_bf16_kernel<0>); break;
+        case 1:  launch(gguf_gemv_fused_kernel<1, __nv_bfloat16, __nv_bfloat16>); break;
+        case 2:  launch(gguf_gemv_fused_kernel<2, __nv_bfloat16, __nv_bfloat16>); break;
+        case 3:  launch(gguf_gemv_fused_kernel<3, __nv_bfloat16, __nv_bfloat16>); break;
+        default: launch(gguf_gemv_fused_kernel<0, __nv_bfloat16, __nv_bfloat16>); break;
     }
+    return true;
+}
+
+// `dk_gguf_gemv_fused_bf16` over FP32 activations: `x` is FP32, or FP16 when `x_is_f16`, and the
+// residual and the output are FP32. A Q4_K or Q6_K product reads its input as 15-bit integers
+// (`gguf_gemv_k_kernel`); nothing else between the input and the output is rounded.
+bool dk_gguf_gemv_fused_f32(
+    const void* x,
+    int x_is_f16,
+    const void* rms_w_bf16,
+    float rms_eps,
+    const uint8_t* raw_blocks,
+    uint32_t ggml_type,
+    const void* bias_bf16,
+    const float* residual_f32,
+    float* out_f32,
+    int n,
+    int k,
+    int act_mode,
+    void* stream
+) {
+    int blk_elems = 0, blk_bytes = 0;
+    if (!gguf_block_info_hd(ggml_type, blk_elems, blk_bytes) || (k % blk_elems) != 0) {
+        return false;
+    }
+    if (n <= 0 || k <= 0) return true;
+    cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
+    const bool ran_k = x_is_f16
+        ? launch_gguf_gemv_k(reinterpret_cast<const __half*>(x), rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16,
+                             residual_f32, out_f32, n, k, act_mode, cu_s)
+        : launch_gguf_gemv_k(reinterpret_cast<const float*>(x), rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16,
+                             residual_f32, out_f32, n, k, act_mode, cu_s);
+    if (ran_k) return true;
+    const unsigned int blocks = static_cast<unsigned int>((n + 7) / 8);
+    const size_t smem_bytes = ((size_t)k * sizeof(float) + 15u) & ~size_t(15u);
+    if (smem_bytes > 96 * 1024) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int dslot = dev & 15;
+    auto launch = [&](auto kernel, auto x_typed) {
+        static size_t max_smem[16] = {0};
+        if (smem_bytes > 48 * 1024 && smem_bytes > max_smem[dslot]) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cu_s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
+                max_smem[dslot] = smem_bytes;
+            }
+        }
+        kernel<<<blocks, 256, smem_bytes, cu_s>>>(
+            x_typed,
+            reinterpret_cast<const __nv_bfloat16*>(rms_w_bf16),
+            rms_eps,
+            raw_blocks,
+            ggml_type,
+            blk_elems,
+            blk_bytes,
+            reinterpret_cast<const __nv_bfloat16*>(bias_bf16),
+            residual_f32,
+            out_f32,
+            n,
+            k
+        );
+    };
+    if (x_is_f16) {
+        const __half* xh = reinterpret_cast<const __half*>(x);
+        switch (act_mode) {
+            case 1:  launch(gguf_gemv_fused_kernel<1, __half, float>, xh); break;
+            case 2:  launch(gguf_gemv_fused_kernel<2, __half, float>, xh); break;
+            case 3:  launch(gguf_gemv_fused_kernel<3, __half, float>, xh); break;
+            default: launch(gguf_gemv_fused_kernel<0, __half, float>, xh); break;
+        }
+    } else {
+        const float* xf = reinterpret_cast<const float*>(x);
+        switch (act_mode) {
+            case 1:  launch(gguf_gemv_fused_kernel<1, float, float>, xf); break;
+            case 2:  launch(gguf_gemv_fused_kernel<2, float, float>, xf); break;
+            case 3:  launch(gguf_gemv_fused_kernel<3, float, float>, xf); break;
+            default: launch(gguf_gemv_fused_kernel<0, float, float>, xf); break;
+        }
+    }
+    return true;
+}
+
+// `dk_llm_embed_gather_gguf_bf16` with the rows decoded to FP32.
+bool dk_llm_embed_gather_gguf_f32(
+    const uint8_t* raw_blocks,
+    uint32_t ggml_type,
+    const int32_t* token_ids_dev,
+    float* out_f32,
+    int num_tokens,
+    int vocab_size,
+    int dim,
+    void* stream
+) {
+    int blk_elems = 0, blk_bytes = 0;
+    if (dim <= 0 || vocab_size <= 0 || !gguf_block_info_hd(ggml_type, blk_elems, blk_bytes) || (dim % blk_elems) != 0) {
+        return false;
+    }
+    if (num_tokens <= 0) return true;
+    const int blks_per_row = dim / blk_elems;
+    const int64_t total_blocks = static_cast<int64_t>(num_tokens) * blks_per_row;
+    const unsigned int grid = static_cast<unsigned int>((total_blocks + 7) / 8);
+    gguf_dequant_tile_kernel<float><<<grid, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        raw_blocks, ggml_type, blk_elems, blk_bytes,
+        out_f32, 0, total_blocks,
+        token_ids_dev, blks_per_row, vocab_size
+    );
     return true;
 }
 

@@ -402,6 +402,45 @@ pub(crate) unsafe fn dk_gqa_decode_fallback_bf16(
     head_dim: i32,
     _stream: *mut c_void,
 ) {
+    gqa_decode_16(
+        q,
+        k_cache,
+        v_cache,
+        k_new,
+        v_new,
+        cache_pos_dev,
+        out,
+        max_kv_len,
+        hq,
+        hkv,
+        head_dim,
+        simd::dot_bf16_f32(),
+        simd::axpy_bf16(),
+        bf,
+        to_bf,
+    );
+}
+
+/// `dk_gqa_decode_fallback_bf16` over a 16-bit float type given by its inner loops and its
+/// conversions to and from FP32.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn gqa_decode_16(
+    q: *const c_void,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    k_new: *const c_void,
+    v_new: *const c_void,
+    cache_pos_dev: *const i32,
+    out: *mut c_void,
+    max_kv_len: i32,
+    hq: i32,
+    hkv: i32,
+    head_dim: i32,
+    dot: simd::DotBf16F32,
+    axpy: simd::AxpyBf16,
+    widen: fn(u16) -> f32,
+    narrow: fn(f32) -> u16,
+) {
     if hq <= 0 || hkv <= 0 || head_dim <= 0 || max_kv_len <= 0 {
         return;
     }
@@ -424,7 +463,6 @@ pub(crate) unsafe fn dk_gqa_decode_fallback_bf16(
     let seq_len = if !k_new.is_null() { pos + 1 } else { pos };
     let scale = 1.0 / (head_dim as f32).sqrt();
     let groups = (hq / hkv).max(1);
-    let (dot, axpy) = (simd::dot_bf16_f32(), simd::axpy_bf16());
     let (q, k_cache, v_cache, out) = (
         SharedConst(q as *const u16),
         SharedConst(k_cache as *const u16),
@@ -440,7 +478,7 @@ pub(crate) unsafe fn dk_gqa_decode_fallback_bf16(
             let head_kv = (head / groups).min(hkv - 1);
             let q_h = std::slice::from_raw_parts(q.0.add(head * head_dim), head_dim);
             for (d, &v) in q_f32.iter_mut().zip(q_h) {
-                *d = bf(v);
+                *d = widen(v);
             }
             let mut max = f32::NEG_INFINITY;
             for (t, s) in scores.iter_mut().enumerate() {
@@ -459,7 +497,7 @@ pub(crate) unsafe fn dk_gqa_decode_fallback_bf16(
             let inv = if total > 0.0 { 1.0 / total } else { 0.0 };
             let out_h = std::slice::from_raw_parts_mut(out.0.add(head * head_dim), head_dim);
             for (o, &a) in out_h.iter_mut().zip(&acc) {
-                *o = to_bf(a * inv);
+                *o = narrow(a * inv);
             }
         }
     });
@@ -507,10 +545,39 @@ pub(crate) unsafe fn dk_llm_sample_token_bf16(
         return;
     }
     let logits = std::slice::from_raw_parts(logits_bf16 as *const u16, vocab_size as usize);
+    sample_token(
+        logits.iter().map(|&raw| bf(raw)),
+        cur_tok_dev,
+        gen_ids_dev,
+        step_idx_dev,
+        cache_pos_dev,
+        rng_state_dev,
+        max_steps,
+        do_sample,
+        temperature,
+        top_k,
+        top_p,
+    );
+}
+
+/// `dk_llm_sample_token_bf16` over the logits `logits` yields in vocabulary order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sample_token(
+    logits: impl Iterator<Item = f32>,
+    cur_tok_dev: *mut i32,
+    gen_ids_dev: *mut i32,
+    step_idx_dev: *mut i32,
+    cache_pos_dev: *mut i32,
+    rng_state_dev: *mut u64,
+    max_steps: i32,
+    do_sample: i32,
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+) {
     let mut cand_v = [-1e30f32; SHARDS * PER_SHARD];
     let mut cand_i = [-1i32; SHARDS * PER_SHARD];
-    for (i, &raw) in logits.iter().enumerate() {
-        let v = bf(raw);
+    for (i, v) in logits.enumerate() {
         let slot = ((i / 256) % SHARDS) * PER_SHARD;
         let (sv, si) = (&mut cand_v[slot..slot + PER_SHARD], &mut cand_i[slot..slot + PER_SHARD]);
         if v > sv[PER_SHARD - 1] {

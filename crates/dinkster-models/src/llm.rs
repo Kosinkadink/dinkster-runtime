@@ -17,24 +17,36 @@
 //!    all 36 layers + embedding gather + `final_norm` + `lm_head` + token sampler capture into **ONE single `CUgraph`**
 //!    replayed `N - 1` times back-to-back on the CUDA stream (`0` Python per-token overhead, `0` `.item()` stream stalls).
 //!    Under tight `8 GiB` VRAM budgets, `BlockStreamer` automatically streams tail blocks with per-block `CUgraph`s.
+//! 6. **FP32 activations** for the whole model of BF16 or GGUF weights on CUDA and the CPU
+//!    (`keeps_f32_activations`): the hidden states, every projection and the logits stay FP32 from
+//!    the embedding to the sampler, as in llama.cpp and PyTorch, and only attention's queries, keys,
+//!    values and output and the KV cache are FP16. Shards of a workgroup and the other weight
+//!    encodings round every activation to BF16.
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
     d2d_peer_copy_async, multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, CudaGraph,
     DType, GpuEvent, ManagedWorkspace,
 };
+use dinkster_hal::BackendKind;
 use dinkster_kernels::{
-    dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
-    dk_kv_cache_write_prefill_bf16, dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16,
-    dk_llm_embed_gather_gguf_bf16, dk_llm_sample_token_bf16, dk_mgpu_bcast_sampled_token,
-    dk_qk_rms_rope_decode_bf16, dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked,
+    dk_cast_f16_to_f32, dk_cast_f32_to_f16, dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes,
+    dk_gqa_decode_fallback_bf16, dk_gqa_decode_fallback_f16, dk_kv_cache_write_prefill_bf16,
+    dk_llm_decode_attn_f32,
+    dk_llm_embed_gather_bf16, dk_llm_embed_gather_bf16_table_f32, dk_llm_embed_gather_fp8_bf16,
+    dk_llm_embed_gather_gguf_bf16, dk_llm_embed_gather_gguf_f32, dk_llm_sample_token_bf16,
+    dk_llm_sample_token_f32, dk_mgpu_bcast_sampled_token, dk_qk_rms_rope_decode_bf16,
+    dk_qk_rms_rope_split_half_bf16, dk_qk_rms_rope_split_half_f32_w16,
+    dk_qkv_rms_rope_decode_f32_to_f16, flash_attn_bf16_checked, flash_attn_f16_checked,
     EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     allreduce_tp_sum_bf16, estimate_packed_linear_bytes, exec_linear, exec_linear_gemv_m1,
-    pack_combined_linears_sharded, pack_linear, pack_linear_sharded, prewarm_linear,
-    prewarm_linear_exec, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
-    LinearShardMode, LinearSpec, ResidentPtrs, TpShardConfig,
+    exec_linear_gemv_m1_f32, exec_linear_over_f32, linear_decodes_over_f32_activations,
+    linear_f32_acts_scratch_bytes, pack_combined_linears_sharded, pack_linear,
+    pack_linear_sharded, prewarm_linear, prewarm_linear_exec, BlobSink, BlockStreamer,
+    F32ProductInput, LinearEncoding, LinearScratch, LinearShardMode, LinearSpec, ResidentPtrs,
+    TpShardConfig,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use std::ffi::c_void;
@@ -147,12 +159,15 @@ struct EmbedTableSpec {
     convrot_group_size: usize,
     /// The `ggml_type` of a table held as GGUF blocks, which `w_off` then points at.
     gguf_type: Option<u32>,
+    /// Whether the table is plain BF16, which with GGUF blocks is what `launch_gather_f32`
+    /// reads.
+    is_bf16: bool,
 }
 
 impl EmbedTableSpec {
     fn from_linear(lin_sp: &LinearSpec) -> Result<Self> {
         match &lin_sp.encoding {
-            LinearEncoding::Dense { w_off, .. } => Ok(Self {
+            LinearEncoding::Dense { dtype, w_off, .. } => Ok(Self {
                 w_off: *w_off,
                 scale_off: None,
                 scale_is_scalar: false,
@@ -160,6 +175,7 @@ impl EmbedTableSpec {
                 is_fp8: false,
                 convrot_group_size: 0,
                 gguf_type: None,
+                is_bf16: *dtype == DType::BF16,
             }),
             LinearEncoding::Int8ConvRot {
                 group_size,
@@ -175,6 +191,7 @@ impl EmbedTableSpec {
                 is_fp8: false,
                 convrot_group_size: *group_size,
                 gguf_type: None,
+                is_bf16: false,
             }),
             LinearEncoding::Fp8E4M3 {
                 w_off,
@@ -189,6 +206,7 @@ impl EmbedTableSpec {
                 is_fp8: true,
                 convrot_group_size: 0,
                 gguf_type: None,
+                is_bf16: false,
             }),
             LinearEncoding::Gguf {
                 ggml_type,
@@ -202,6 +220,7 @@ impl EmbedTableSpec {
                 is_fp8: false,
                 convrot_group_size: 0,
                 gguf_type: Some(*ggml_type),
+                is_bf16: false,
             }),
             other => bail!("Unsupported embed_tokens quantization encoding: {other:?}"),
         }
@@ -265,8 +284,57 @@ impl EmbedTableSpec {
         }
         true
     }
+
+    /// Whether `launch_gather_f32` reads the table.
+    fn gathers_f32(&self) -> bool {
+        self.is_bf16 || self.gguf_type.is_some()
+    }
+
+    /// `launch_gather` with the rows widened or decoded to FP32, for a table `gathers_f32`
+    /// holds for.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_gather_f32(
+        &self,
+        emb_base: *const u8,
+        token_ids_dev: *const i32,
+        out_f32: *mut f32,
+        num_tokens: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+        stream: *mut c_void,
+    ) -> bool {
+        if let Some(ggml_type) = self.gguf_type {
+            return dk_llm_embed_gather_gguf_f32(
+                emb_base.add(self.w_off),
+                ggml_type,
+                token_ids_dev,
+                out_f32,
+                num_tokens as i32,
+                vocab_size as i32,
+                hidden_size as i32,
+                stream,
+            );
+        }
+        dk_llm_embed_gather_bf16_table_f32(
+            emb_base.add(self.w_off) as *const c_void,
+            token_ids_dev,
+            out_f32,
+            num_tokens as i32,
+            vocab_size as i32,
+            hidden_size as i32,
+            stream,
+        );
+        true
+    }
 }
 
+/// Rows a linear layer of a prefill with FP32 activations reads at once.
+const F32_ROW_CHUNK: usize = 1024;
+
+/// Where a shard has its buffers in the workspace. A shard that keeps its activations in
+/// FP32 (`f32_acts`) has the hidden states, each layer's projections and the logits as FP32,
+/// and beside them the FP16 queries, keys and values attention reads and the FP16 output it
+/// writes; the others have all of them as BF16.
 struct LlmWorkspaceLayout {
     max_prefill: usize,
     max_seq_len: usize,
@@ -282,10 +350,13 @@ struct LlmWorkspaceLayout {
     off_sin: usize,
     off_h: usize,
     off_qkv: usize,
+    off_qkv16: usize,
     off_attn: usize,
+    off_attn16: usize,
     off_gate_up: usize,
     off_logits: usize,
     off_splitkv: usize,
+    splitkv_bytes: usize,
     off_qi8: usize,
     off_rsc: usize,
     off_ci32: usize,
@@ -304,6 +375,7 @@ impl LlmWorkspaceLayout {
         max_seq_len: usize,
         max_gen_steps: usize,
         tp_part_rows: usize,
+        f32_acts: bool,
     ) -> Self {
         let align = |x: usize| (x + 255) & !255;
         let q_dim = cfg.num_q_heads * cfg.head_dim;
@@ -327,16 +399,32 @@ impl LlmWorkspaceLayout {
         let off_cos = align(off_sampler_scratch + 4096);
         let off_sin = align(off_cos + max_seq_len * (cfg.head_dim / 2) * 4);
         let off_h = align(off_sin + max_seq_len * (cfg.head_dim / 2) * 4);
-        let off_qkv = align(off_h + max_prefill * cfg.hidden_size * 2);
-        let off_attn = align(off_qkv + max_prefill * qkv_dim * 2);
-        let off_gate_up = align(off_attn + max_prefill * q_dim * 2);
-        let off_logits = align(off_gate_up + max_prefill * gate_up_dim * 2);
-        let off_splitkv = align(off_logits + cfg.vocab_size * 2);
+        // FP32 activations go through the MLP a chunk of rows at a time.
+        let (act, f16_rows, mlp_rows) = if f32_acts {
+            (4, max_prefill, max_prefill.min(F32_ROW_CHUNK))
+        } else {
+            (2, 0, max_prefill)
+        };
+        let (f32_ci32_bytes, f32_act_bytes) = if f32_acts {
+            linear_f32_acts_scratch_bytes(mlp_rows, max_k, max_n)
+        } else {
+            (0, 0)
+        };
+        let off_qkv = align(off_h + max_prefill * cfg.hidden_size * act);
+        let off_qkv16 = align(off_qkv + max_prefill * qkv_dim * act);
+        let off_attn = align(off_qkv16 + f16_rows * qkv_dim * 2);
+        let off_attn16 = align(off_attn + max_prefill * q_dim * act);
+        let off_gate_up = align(off_attn16 + f16_rows * q_dim * 2);
+        let off_logits = align(off_gate_up + mlp_rows * gate_up_dim * act);
+        let off_splitkv = align(off_logits + cfg.vocab_size * act);
         let off_qi8 = align(off_splitkv + splitkv_bytes);
         let off_rsc = align(off_qi8 + max_prefill * max_k + 4096);
         let off_ci32 = align(off_rsc + max_prefill * 4 + 4096);
-        let off_act = align(off_ci32 + (48 << 20).max(max_prefill * max_n * 4));
-        let off_tp_part = align(off_act + max_prefill * (3 * max_k + gate_up_dim) * 2 + 4096);
+        let off_act =
+            align(off_ci32 + (48 << 20).max(max_prefill * max_n * 4).max(f32_ci32_bytes));
+        let off_tp_part = align(
+            off_act + (max_prefill * (3 * max_k + gate_up_dim) * 2 + 4096).max(f32_act_bytes),
+        );
         let total_bytes = align(off_tp_part + tp_part_rows * cfg.hidden_size * 2 + 4096);
 
         Self {
@@ -354,10 +442,13 @@ impl LlmWorkspaceLayout {
             off_sin,
             off_h,
             off_qkv,
+            off_qkv16,
             off_attn,
+            off_attn16,
             off_gate_up,
             off_logits,
             off_splitkv,
+            splitkv_bytes,
             off_qi8,
             off_rsc,
             off_ci32,
@@ -763,7 +854,17 @@ struct ShardCore {
     clique: Option<Arc<MultiGpuCommClique>>,
     head: LlmHeadPart,
     specs: Vec<LlmBlockSpec>,
-    /// `[layers, 2, max_seq_len, num_kv_heads, head_dim]` BF16 for the shard's layers. Like
+    /// Whether the hidden states, the projections and the logits stay FP32 from the
+    /// embedding to the sampler, with attention and the KV cache in FP16
+    /// (`keeps_f32_activations`). Otherwise every activation is rounded to BF16.
+    f32_acts: bool,
+    /// How a prompt's matrix products read their FP32 input on a GPU: rounded to BF16 for one
+    /// product, as llama.cpp reads it, or under `DK_EXACT_PREFILL` to 16 significant bits for
+    /// two. The hidden states, the sums and the outputs are FP32 either way, and a decode
+    /// step rounds nothing.
+    prefill_input: F32ProductInput,
+    /// `[layers, 2, max_seq_len, num_kv_heads, head_dim]` of 16-bit floats for the shard's
+    /// layers: FP16 with `f32_acts`, else BF16. Like
     /// `ws`, mapped while a call runs (`take_scratch`) and idle between calls, when it goes
     /// to whoever asks for device memory.
     kv_cache_gpu: ManagedWorkspace,
@@ -802,7 +903,16 @@ impl ShardCore {
     /// The bytes of one row of the hidden states.
     #[inline]
     fn h_row_bytes(&self) -> usize {
-        self.cfg.hidden_size * 2
+        self.cfg.hidden_size * if self.f32_acts { 4 } else { 2 }
+    }
+
+    /// The 16-bit float type of the KV cache.
+    fn kv_dtype(&self) -> DType {
+        if self.f32_acts {
+            DType::F16
+        } else {
+            DType::BF16
+        }
     }
 
     #[inline]
@@ -828,6 +938,17 @@ impl ShardCore {
         let Some((_, embed_spec)) = &self.head.embed else {
             return true;
         };
+        if self.f32_acts {
+            return embed_spec.launch_gather_f32(
+                hold.embed,
+                token_ids,
+                self.h_row(0) as *mut f32,
+                num_tokens,
+                self.cfg.vocab_size,
+                self.cfg.hidden_size,
+                be.compute_stream(),
+            );
+        }
         embed_spec.launch_gather(
             hold.embed,
             token_ids,
@@ -853,20 +974,40 @@ impl ShardCore {
         let stream = be.compute_stream();
         let (ws, wsl) = (&self.ws, &self.wsl);
         if let Some((_, lm_head_spec, _)) = &self.head.lm_head {
-            exec_linear_gemv_m1(
-                be,
-                lm_head_spec,
-                hold.lm_head,
-                last_h,
-                InputAct::RmsNorm,
-                hold.final_norm,
-                self.cfg.rms_norm_eps,
-                std::ptr::null_mut(),
-                ws.ptr_offset(wsl.off_logits),
-                scratch,
-            )?;
-            dk_llm_sample_token_bf16(
-                ws.ptr_offset(wsl.off_logits),
+            let logits = ws.ptr_offset(wsl.off_logits);
+            let sample = if self.f32_acts {
+                exec_linear_gemv_m1_f32(
+                    be,
+                    lm_head_spec,
+                    hold.lm_head,
+                    last_h,
+                    false,
+                    std::ptr::null_mut(),
+                    InputAct::RmsNorm,
+                    hold.final_norm,
+                    self.cfg.rms_norm_eps,
+                    std::ptr::null_mut(),
+                    logits as *mut f32,
+                    scratch,
+                )?;
+                Self::sample_f32
+            } else {
+                exec_linear_gemv_m1(
+                    be,
+                    lm_head_spec,
+                    hold.lm_head,
+                    last_h,
+                    InputAct::RmsNorm,
+                    hold.final_norm,
+                    self.cfg.rms_norm_eps,
+                    std::ptr::null_mut(),
+                    logits,
+                    scratch,
+                )?;
+                dk_llm_sample_token_bf16
+            };
+            sample(
+                logits,
                 ws.ptr_offset(wsl.off_sampler_scratch),
                 self.cur_tok_ptr(),
                 ws.ptr_offset(wsl.off_gen_ids) as *mut i32,
@@ -898,6 +1039,43 @@ impl ShardCore {
             );
         }
         Ok(())
+    }
+
+    /// `dk_llm_sample_token_f32` with the logits behind the pointer type of
+    /// `dk_llm_sample_token_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample_f32(
+        logits: *const c_void,
+        sampler_scratch_dev: *mut c_void,
+        cur_tok_dev: *mut i32,
+        gen_ids_dev: *mut i32,
+        step_idx_dev: *mut i32,
+        cache_pos_dev: *mut i32,
+        rng_state_dev: *mut u64,
+        vocab_size: i32,
+        max_steps: i32,
+        do_sample: i32,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        stream: *mut c_void,
+    ) {
+        dk_llm_sample_token_f32(
+            logits as *const f32,
+            sampler_scratch_dev,
+            cur_tok_dev,
+            gen_ids_dev,
+            step_idx_dev,
+            cache_pos_dev,
+            rng_state_dev,
+            vocab_size,
+            max_steps,
+            do_sample,
+            temperature,
+            top_k,
+            top_p,
+            stream,
+        )
     }
 
     /// Queues `h += linear(x)` over `rows` rows of `x`; `decode` is the one row of a decode
@@ -984,6 +1162,9 @@ impl ShardCore {
         blob_ptr: *const c_void,
         scratch: &LinearScratch,
     ) -> Result<()> {
+        if self.f32_acts {
+            return self.exec_decode_layer_f32(be, bi, blob_ptr, scratch);
+        }
         let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
         let stream = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
@@ -1120,6 +1301,378 @@ impl ShardCore {
         )
     }
 
+    /// `exec_decode_layer` of a shard that keeps its activations in FP32: the projections
+    /// read and write FP32, and the queries, keys and values are rounded to FP16 only once
+    /// normed and rotated, for attention, whose FP16 output the output projection reads.
+    unsafe fn exec_decode_layer_f32(
+        &self,
+        be: &CudaBackend,
+        bi: usize,
+        blob_ptr: *const c_void,
+        scratch: &LinearScratch,
+    ) -> Result<()> {
+        let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
+        let stream = be.compute_stream();
+        let base_u8 = blob_ptr as *const u8;
+        let q_dim = cfg.num_q_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let max_seq_len = wsl.max_seq_len;
+        let h = self.h_row(0) as *mut f32;
+        let qkv = ws.ptr_offset(wsl.off_qkv) as *mut f32;
+        let qkv16 = ws.ptr_offset(wsl.off_qkv16) as *mut u8;
+        let attn16 = ws.ptr_offset(wsl.off_attn16);
+        let attn_tmp = ws.ptr_offset(wsl.off_attn) as *mut f32;
+        let gate_up = ws.ptr_offset(wsl.off_gate_up) as *mut f32;
+        let (k_cache, v_cache) = self.layer_kv_ptrs(bi);
+        let norm_w = |off: Option<usize>| {
+            off.map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null())
+        };
+
+        exec_linear_gemv_m1_f32(
+            be,
+            &sp.qkv,
+            blob_ptr,
+            h as *const c_void,
+            false,
+            std::ptr::null_mut(),
+            InputAct::RmsNorm,
+            base_u8.add(sp.in_norm_off) as *const c_void,
+            cfg.rms_norm_eps,
+            std::ptr::null_mut(),
+            qkv,
+            scratch,
+        )?;
+        // One launch norms and rotates the query and the new key, appends the new key and
+        // value to the cache and attends over it, where the kernels take the shape. Its
+        // scratch starts zeroed, as `take_scratch` maps the workspace, and each launch leaves
+        // the part that must be zero as it found it.
+        let fused = dk_llm_decode_attn_f32(
+            qkv as *const f32,
+            k_cache,
+            v_cache,
+            norm_w(sp.q_norm_off),
+            norm_w(sp.k_norm_off),
+            ws.ptr_offset(wsl.off_cos) as *const f32,
+            ws.ptr_offset(wsl.off_sin) as *const f32,
+            self.cache_pos_ptr(),
+            attn_tmp,
+            ws.ptr_offset(wsl.off_splitkv),
+            wsl.splitkv_bytes as i64,
+            max_seq_len as i32,
+            cfg.num_q_heads as i32,
+            cfg.num_kv_heads as i32,
+            cfg.head_dim as i32,
+            cfg.rms_norm_eps,
+            0,
+            stream,
+        );
+        if !fused {
+            dk_qkv_rms_rope_decode_f32_to_f16(
+                qkv,
+                qkv16 as *mut c_void,
+                norm_w(sp.q_norm_off),
+                norm_w(sp.k_norm_off),
+                ws.ptr_offset(wsl.off_cos) as *const f32,
+                ws.ptr_offset(wsl.off_sin) as *const f32,
+                self.cache_pos_ptr(),
+                cfg.num_q_heads as i32,
+                cfg.num_kv_heads as i32,
+                cfg.head_dim as i32,
+                max_seq_len as i32,
+                cfg.rms_norm_eps,
+                0,
+                stream,
+            );
+
+            // Attention over the cache, which also appends this token's key and value to it.
+            let q16 = qkv16 as *const c_void;
+            let k16 = qkv16.add(q_dim * 2) as *const c_void;
+            let v16 = qkv16.add((q_dim + kv_dim) * 2) as *const c_void;
+            let ran_fa2 = dk_fa2_splitkv_decode(
+                q16,
+                k_cache,
+                v_cache,
+                (max_seq_len * kv_dim) as i64,
+                kv_dim as i64,
+                cfg.head_dim as i64,
+                k16,
+                v16,
+                kv_dim as i64,
+                kv_dim as i64,
+                cfg.head_dim as i64,
+                self.cache_pos_ptr(),
+                attn16,
+                ws.ptr_offset(wsl.off_splitkv),
+                1,
+                max_seq_len as i32,
+                cfg.num_q_heads as i32,
+                cfg.num_kv_heads as i32,
+                cfg.head_dim as i32,
+                0,
+                0,
+                stream,
+            );
+            if !ran_fa2 {
+                dk_gqa_decode_fallback_f16(
+                    q16,
+                    k_cache,
+                    v_cache,
+                    k16,
+                    v16,
+                    self.cache_pos_ptr(),
+                    attn16,
+                    max_seq_len as i32,
+                    cfg.num_q_heads as i32,
+                    cfg.num_kv_heads as i32,
+                    cfg.head_dim as i32,
+                    stream,
+                );
+            }
+        }
+
+        // h += o_proj(attention)
+        let (attn, attn_is_f16, attn_f32_tmp) = if fused {
+            (attn_tmp as *const c_void, false, std::ptr::null_mut())
+        } else {
+            (attn16 as *const c_void, true, attn_tmp)
+        };
+        exec_linear_gemv_m1_f32(
+            be,
+            &sp.o_proj,
+            blob_ptr,
+            attn,
+            attn_is_f16,
+            attn_f32_tmp,
+            InputAct::None,
+            std::ptr::null(),
+            0.0,
+            h,
+            h,
+            scratch,
+        )?;
+        exec_linear_gemv_m1_f32(
+            be,
+            &sp.gate_up,
+            blob_ptr,
+            h as *const c_void,
+            false,
+            std::ptr::null_mut(),
+            InputAct::RmsNorm,
+            base_u8.add(sp.post_norm_off) as *const c_void,
+            cfg.rms_norm_eps,
+            std::ptr::null_mut(),
+            gate_up,
+            scratch,
+        )?;
+        // h += down_proj(SwiGLU(gate, up))
+        exec_linear_gemv_m1_f32(
+            be,
+            &sp.down_proj,
+            blob_ptr,
+            gate_up as *const c_void,
+            false,
+            std::ptr::null_mut(),
+            InputAct::SwiGlu,
+            std::ptr::null(),
+            0.0,
+            h,
+            h,
+            scratch,
+        )
+    }
+
+    /// `exec_prefill_layer` of a shard that keeps its activations in FP32. The rows go
+    /// through each projection a chunk at a time.
+    unsafe fn exec_prefill_layer_f32(
+        &self,
+        be: &CudaBackend,
+        bi: usize,
+        blob_ptr: *const c_void,
+        rows: usize,
+        prefix_len: usize,
+        scratch: &LinearScratch,
+    ) -> Result<()> {
+        let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
+        let stream = be.compute_stream();
+        let base_u8 = blob_ptr as *const u8;
+        let d = cfg.hidden_size;
+        let q_dim = cfg.num_q_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let h = self.h_row(0) as *mut u8;
+        let qkv = ws.ptr_offset(wsl.off_qkv) as *mut u8;
+        let qkv16 = ws.ptr_offset(wsl.off_qkv16) as *mut u8;
+        let attn16 = ws.ptr_offset(wsl.off_attn16);
+        let attn = ws.ptr_offset(wsl.off_attn) as *mut u8;
+        let gate_up = ws.ptr_offset(wsl.off_gate_up);
+        let (k_cache, v_cache) = self.layer_kv_ptrs(bi);
+        let norm_w = |off: Option<usize>| {
+            off.map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null())
+        };
+
+        for r0 in (0..rows).step_by(F32_ROW_CHUNK) {
+            exec_linear_over_f32(
+                be,
+                &sp.qkv,
+                blob_ptr,
+                h.add(r0 * d * 4) as *const c_void,
+                (rows - r0).min(F32_ROW_CHUNK),
+                InputAct::RmsNorm,
+                base_u8.add(sp.in_norm_off) as *const c_void,
+                cfg.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                qkv.add(r0 * qkv_dim * 4) as *mut c_void,
+                scratch,
+                self.prefill_input,
+            )?;
+        }
+
+        let rope_pair_off = prefix_len * (cfg.head_dim / 2);
+        dk_qk_rms_rope_split_half_f32_w16(
+            qkv as *mut c_void,
+            qkv_dim as i64,
+            qkv.add(q_dim * 4) as *mut c_void,
+            qkv_dim as i64,
+            norm_w(sp.q_norm_off),
+            norm_w(sp.k_norm_off),
+            (ws.ptr_offset(wsl.off_cos) as *const f32).add(rope_pair_off),
+            (ws.ptr_offset(wsl.off_sin) as *const f32).add(rope_pair_off),
+            rows as i64,
+            cfg.num_q_heads as i32,
+            cfg.num_kv_heads as i32,
+            cfg.head_dim as i32,
+            cfg.head_dim as i32,
+            cfg.rms_norm_eps,
+            0,
+            stream,
+        );
+        dk_cast_f32_to_f16(
+            qkv as *const f32,
+            qkv16 as *mut c_void,
+            (rows * qkv_dim) as i64,
+            stream,
+        );
+        let q16 = qkv16 as *const c_void;
+        let k16 = qkv16.add(q_dim * 2) as *const c_void;
+        let v16 = qkv16.add((q_dim + kv_dim) * 2) as *const c_void;
+        // The copy moves 16-bit values of either kind.
+        dk_kv_cache_write_prefill_bf16(
+            k16,
+            v16,
+            qkv_dim as i64,
+            k_cache,
+            v_cache,
+            prefix_len as i32,
+            rows as i32,
+            kv_dim as i32,
+            stream,
+        );
+        if prefix_len == 0 {
+            flash_attn_f16_checked(
+                q16,
+                rows * qkv_dim,
+                qkv_dim,
+                k16,
+                rows * qkv_dim,
+                qkv_dim,
+                v16,
+                rows * qkv_dim,
+                qkv_dim,
+                attn16,
+                1,
+                rows,
+                rows,
+                cfg.num_q_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                true,
+                stream,
+            )?;
+        } else {
+            let cached = prefix_len + rows;
+            flash_attn_f16_checked(
+                q16,
+                rows * qkv_dim,
+                qkv_dim,
+                k_cache,
+                cached * kv_dim,
+                kv_dim,
+                v_cache,
+                cached * kv_dim,
+                kv_dim,
+                attn16,
+                1,
+                rows,
+                cached,
+                cfg.num_q_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                true,
+                stream,
+            )?;
+        }
+        dk_cast_f16_to_f32(
+            attn16 as *const c_void,
+            attn as *mut f32,
+            (rows * q_dim) as i64,
+            stream,
+        );
+
+        for r0 in (0..rows).step_by(F32_ROW_CHUNK) {
+            let m = (rows - r0).min(F32_ROW_CHUNK);
+            let h_chunk = h.add(r0 * d * 4) as *mut c_void;
+            exec_linear_over_f32(
+                be,
+                &sp.o_proj,
+                blob_ptr,
+                attn.add(r0 * q_dim * 4) as *const c_void,
+                m,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_chunk,
+                h_chunk,
+                scratch,
+                self.prefill_input,
+            )?;
+            exec_linear_over_f32(
+                be,
+                &sp.gate_up,
+                blob_ptr,
+                h_chunk,
+                m,
+                InputAct::RmsNorm,
+                base_u8.add(sp.post_norm_off) as *const c_void,
+                cfg.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                gate_up,
+                scratch,
+                self.prefill_input,
+            )?;
+            exec_linear_over_f32(
+                be,
+                &sp.down_proj,
+                blob_ptr,
+                gate_up,
+                m,
+                InputAct::SwiGlu,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_chunk,
+                h_chunk,
+                scratch,
+                self.prefill_input,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Queues one decode step of the shard with every layer at its address in `layers`: the
     /// embedding of the current token, the layers, and what follows them (`emit_tail`).
     unsafe fn emit_decode_step(
@@ -1149,6 +1702,9 @@ impl ShardCore {
         prefix_len: usize,
         scratch: &LinearScratch,
     ) -> Result<()> {
+        if self.f32_acts {
+            return self.exec_prefill_layer_f32(be, bi, blob_ptr, rows, prefix_len, scratch);
+        }
         let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
         let stream = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
@@ -1310,6 +1866,29 @@ impl ShardCore {
     }
 }
 
+/// Whether the whole model of these layers and this head keeps its activations in FP32, as
+/// llama.cpp and PyTorch do for a model of 16-bit or GGUF weights: every matrix is BF16 or
+/// GGUF blocks, read as stored, on a backend that has the FP32 kernels. The others, and any
+/// model under `DK_BF16_ACTIVATIONS`, round every activation to BF16.
+fn keeps_f32_activations(
+    backend: &CudaBackend,
+    specs: &[LlmBlockSpec],
+    head: &LlmHeadPart,
+) -> bool {
+    matches!(backend.kind(), BackendKind::Cuda | BackendKind::Cpu)
+        && std::env::var_os("DK_BF16_ACTIVATIONS").is_none()
+        && specs.iter().all(|sp| {
+            [&sp.qkv, &sp.o_proj, &sp.gate_up, &sp.down_proj]
+                .into_iter()
+                .all(linear_decodes_over_f32_activations)
+        })
+        && head.embed.as_ref().is_some_and(|(_, table)| table.gathers_f32())
+        && head
+            .lm_head
+            .as_ref()
+            .is_some_and(|(_, matrix, _)| linear_decodes_over_f32_activations(matrix))
+}
+
 /// The part of the model one `Qwen3LlmModel` holds.
 enum ShardPart {
     /// Every layer, the embedding and the output head.
@@ -1428,6 +2007,7 @@ impl Qwen3LlmModel {
             rank: 0,
             world_size: 1,
         };
+        let is_whole = matches!(part, ShardPart::Whole);
         let (layers, tp, clique, want_embed, want_lm_head, role_tag) = match part {
             ShardPart::Whole => (
                 0..cfg.num_layers,
@@ -1506,13 +2086,6 @@ impl Qwen3LlmModel {
 
         // The KV cache and the workspace are planned here and mapped by `take_scratch`.
         let layer_kv_stride_elems = max_seq_len * local_cfg.num_kv_heads * local_cfg.head_dim;
-        let wsl = LlmWorkspaceLayout::plan(
-            &local_cfg,
-            max_prefill,
-            max_seq_len,
-            max_seq_len,
-            if tp.is_sharded() { max_prefill } else { 1 },
-        );
 
         // Each layer is one block, with room for what packing adds to the weights.
         let mut block_caps = Vec::with_capacity(layers.len());
@@ -1541,6 +2114,15 @@ impl Qwen3LlmModel {
         if let Some(stem) = stem {
             streamer.attach_stem(stem);
         }
+        let f32_acts = is_whole && keeps_f32_activations(backend, &specs, &head);
+        let wsl = LlmWorkspaceLayout::plan(
+            &local_cfg,
+            max_prefill,
+            max_seq_len,
+            max_seq_len,
+            if tp.is_sharded() { max_prefill } else { 1 },
+            f32_acts,
+        );
 
         let mut model = Self {
             backend: Arc::clone(backend),
@@ -1552,6 +2134,12 @@ impl Qwen3LlmModel {
                 clique,
                 head,
                 specs,
+                f32_acts,
+                prefill_input: if std::env::var_os("DK_EXACT_PREFILL").is_some() {
+                    F32ProductInput::Exact
+                } else {
+                    F32ProductInput::RoundedToBf16
+                },
                 kv_cache_gpu: ManagedWorkspace::new(backend),
                 layer_kv_stride_elems,
                 ws: ManagedWorkspace::new(backend),
@@ -1639,8 +2227,7 @@ impl Qwen3LlmModel {
         self.layers == (0..self.cfg.num_layers) && !self.core.tp.is_sharded()
     }
 
-    /// The logits the most recent token of the last `generate` call was sampled from, widened
-    /// to FP32. After a call with `max_new_tokens == 1` these are the logits of the token that
+    /// The logits the most recent token of the last `generate` call was sampled from, as FP32. After a call with `max_new_tokens == 1` these are the logits of the token that
     /// follows the prompt.
     ///
     /// Fails when the workspace was given to another user of the device since that call, and
@@ -1652,15 +2239,18 @@ impl Qwen3LlmModel {
         if !self.core.ws.take_active() {
             bail!("the logits of the last call went with the workspace, which was given back since");
         }
-        let bits = self
-            .core
-            .ws
-            .download_vec::<u16>(self.core.wsl.off_logits, self.cfg.vocab_size);
+        let (ws, off, n) = (&self.core.ws, self.core.wsl.off_logits, self.cfg.vocab_size);
+        let logits = if self.core.f32_acts {
+            ws.download_vec::<f32>(off, n)
+        } else {
+            ws.download_vec::<u16>(off, n).map(|bits| {
+                bits.into_iter()
+                    .map(|b| f32::from_bits(u32::from(b) << 16))
+                    .collect()
+            })
+        };
         self.core.ws.leave_idle();
-        Ok(bits?
-            .into_iter()
-            .map(|b| f32::from_bits(u32::from(b) << 16))
-            .collect())
+        logits
     }
 
     /// Runs the kernels of a decode step once, outside any graph capture: each sets itself
@@ -1670,6 +2260,30 @@ impl Qwen3LlmModel {
         let (cfg, ws, wsl) = (&core.cfg, &core.ws, &core.wsl);
         let scratch = core.scratch();
         let h_ptr = core.h_row(0);
+        if core.f32_acts {
+            if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
+                unsafe { core.exec_decode_layer_f32(be, 0, dummy_blob, &scratch)? };
+            }
+            if let Some((_, lm_head_spec, _)) = &core.head.lm_head {
+                unsafe {
+                    exec_linear_gemv_m1_f32(
+                        be,
+                        lm_head_spec,
+                        hold.lm_head,
+                        h_ptr,
+                        false,
+                        std::ptr::null_mut(),
+                        InputAct::RmsNorm,
+                        hold.final_norm,
+                        cfg.rms_norm_eps,
+                        std::ptr::null_mut(),
+                        ws.ptr_offset(wsl.off_logits) as *mut f32,
+                        &scratch,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             let sp = &core.specs[0];
             let base_u8 = dummy_blob as *const u8;
@@ -1796,6 +2410,11 @@ impl Qwen3LlmModel {
         } else {
             h_ptr
         };
+        let (rows, act_dtype) = if core.f32_acts {
+            (rows.min(F32_ROW_CHUNK), DType::F32)
+        } else {
+            (rows, DType::BF16)
+        };
         unsafe {
             prewarm_linear_exec(
                 be,
@@ -1803,7 +2422,7 @@ impl Qwen3LlmModel {
                 dummy_blob,
                 h_ptr,
                 rows,
-                DType::BF16,
+                act_dtype,
                 InputAct::RmsNorm,
                 b0.add(sp0.in_norm_off) as *const c_void,
                 ws.ptr_offset(wsl.off_qkv),
@@ -1815,7 +2434,7 @@ impl Qwen3LlmModel {
                 dummy_blob,
                 ws.ptr_offset(wsl.off_attn),
                 rows,
-                DType::BF16,
+                act_dtype,
                 InputAct::None,
                 std::ptr::null(),
                 residual_out,
@@ -1827,7 +2446,7 @@ impl Qwen3LlmModel {
                 dummy_blob,
                 h_ptr,
                 rows,
-                DType::BF16,
+                act_dtype,
                 InputAct::RmsNorm,
                 b0.add(sp0.post_norm_off) as *const c_void,
                 ws.ptr_offset(wsl.off_gate_up),
@@ -1839,7 +2458,7 @@ impl Qwen3LlmModel {
                 dummy_blob,
                 ws.ptr_offset(wsl.off_gate_up),
                 rows,
-                DType::BF16,
+                act_dtype,
                 InputAct::SwiGlu,
                 std::ptr::null(),
                 residual_out,
@@ -2451,7 +3070,7 @@ impl Qwen3LlmModel {
     }
 
     /// Prefills `prefix_ids`, such as a system template shared by many prompts, and returns
-    /// every layer's `[prefix_len, num_kv_heads * head_dim]` BF16 keys and values, so that
+    /// every layer's `[prefix_len, num_kv_heads * head_dim]` keys and values, so that
     /// `generate_with_prefix_kv` prefills only what follows the prefix. Only for the whole
     /// model.
     pub fn capture_prefix_kv(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
@@ -2507,6 +3126,7 @@ impl Qwen3LlmModel {
         Ok(LlmPrefixKvSnapshot {
             prefix_ids: prefix_ids.to_vec(),
             kv_dim,
+            kv_dtype: core.kv_dtype(),
             layer_kv,
         })
     }
@@ -2545,6 +3165,13 @@ impl Qwen3LlmModel {
                 self.cfg.num_layers
             );
         }
+        if snap.kv_dtype != self.core.kv_dtype() {
+            bail!(
+                "the prefix's keys and values are {:?}, and this model attends in {:?}",
+                snap.kv_dtype,
+                self.core.kv_dtype()
+            );
+        }
         Self::run_stages(
             std::slice::from_mut(self),
             None,
@@ -2560,6 +3187,8 @@ impl Qwen3LlmModel {
 pub struct LlmPrefixKvSnapshot {
     pub prefix_ids: Vec<i32>,
     pub kv_dim: usize,
+    /// 16-bit float type of `layer_kv`: the one the model that captured the prefix attends in.
+    pub kv_dtype: DType,
     pub layer_kv: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
