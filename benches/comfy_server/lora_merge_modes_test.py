@@ -321,14 +321,35 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
         pair_without_file_refused = True
 
     # Merged on arrival, the LoRA's factors are kept on the host for the next upload to the
-    # device. They are counted with the weights, given back with them when host memory is
-    # asked for, and read from the LoRA file again before the model next runs.
+    # device. They are counted with the weights and given back with them when host memory is
+    # asked for. Once the device's copy is gone as well, the next run reads them from the
+    # LoRA file again, and refuses a file that changed since they were first read.
+    oa_lora_copy = tmp_dir / "lora_copy_on_arrival.safetensors"
+    shutil.copyfile(lora_path, oa_lora_copy)
+    engine.set_static_lora_merge(
+        "on_arrival", [{"path": str(oa_lora_copy), "strength_model": 0.5, "force_bypass": False}]
+    )
+    oa_factors_out = eval_once()
+    # A model that left the device and comes back from its host copies is merged again.
+    engine.park_to_host()
+    oa_after_park_out = eval_once()
+    oa_factors_given_back = give_all_host_copies_back()
+    backend.reclaim_vram(total_bytes)
+    oa_reloads_before = backend.host_ram_pool_stats()["tier2_reloaded_bytes"]
+    oa_factors_again_out = eval_once()
+    oa_reloaded_bytes = backend.host_ram_pool_stats()["tier2_reloaded_bytes"] - oa_reloads_before
+    give_all_host_copies_back()
+    backend.reclaim_vram(total_bytes)
+    os.utime(oa_lora_copy, ns=(1_000_000_000, 1_000_000_000))
+    oa_changed_lora_refused = False
+    try:
+        eval_once()
+    except RuntimeError:
+        oa_changed_lora_refused = True
     engine.set_static_lora_merge(
         "on_arrival", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
     )
-    oa_factors_out = eval_once()
-    oa_factors_given_back = give_all_host_copies_back()
-    oa_factors_again_out = eval_once()
+    oa_set_anew_out = eval_once()
 
     engine.clear_static_lora_merge()
     mh_cleared_out = eval_once()
@@ -389,6 +410,10 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
                     "after_given_back_vs_before_max_abs_diff": float(
                         (oa_factors_again_out - oa_factors_out).abs().max().item()
                     ),
+                    "after_park_vs_before_max_abs_diff": float((oa_after_park_out - oa_factors_out).abs().max().item()),
+                    "host_bytes_read_again_with_device_copy_gone": oa_reloaded_bytes,
+                    "changed_lora_file_refused": oa_changed_lora_refused,
+                    "set_anew_vs_before_max_abs_diff": float((oa_set_anew_out - oa_factors_out).abs().max().item()),
                 },
                 "merged_host_clear_vs_base_max_abs_diff": float((mh_cleared_out - base_out).abs().max().item()),
                 "end_pool": pool,
@@ -687,6 +712,14 @@ def main() -> None:
         failures.append(f"on_arrival LoRA factors were not given back when asked for: {oa_factors['given_back']}")
     if oa_factors["vs_first_on_arrival_max_abs_diff"] != 0.0 or oa_factors["after_given_back_vs_before_max_abs_diff"] != 0.0:
         failures.append(f"on_arrival after its factors were given back changed the model's output: {oa_factors}")
+    if oa_factors["after_park_vs_before_max_abs_diff"] != 0.0:
+        failures.append(
+            f"on_arrival after the model left the device and came back changed the model's output: {oa_factors}"
+        )
+    if not oa_factors["changed_lora_file_refused"]:
+        failures.append("on_arrival read its factors again from a LoRA file that had changed")
+    if oa_factors["set_anew_vs_before_max_abs_diff"] != 0.0:
+        failures.append(f"on_arrival set anew after a refused LoRA file changed the model's output: {oa_factors}")
     if not storage["pair_without_file_refused"]:
         failures.append("a LoRA pair that names no file was accepted")
     if not storage["merged_host_pairs_held_in_tensors"]["written_to_one_file_of_its_own"]:
