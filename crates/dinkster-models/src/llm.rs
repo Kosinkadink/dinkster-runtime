@@ -21,7 +21,7 @@
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
     d2d_peer_copy_async, multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, CudaGraph,
-    DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer, VmmAllocation,
+    DType, GpuEvent, ManagedWorkspace,
 };
 use dinkster_kernels::{
     dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
@@ -34,8 +34,8 @@ use dinkster_kernels::{
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, exec_linear_gemv_m1, pack_combined_linears,
     pack_combined_linears_col_sharded, pack_linear, pack_linear_row_sharded, prewarm_linear,
-    prewarm_linear_exec, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
-    LinearSpec, ResidentPtrs, SliceBlobWriter,
+    prewarm_linear_exec, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
+    LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use std::ffi::c_void;
@@ -501,28 +501,153 @@ fn build_rope_tables_1d(
     (cos_tab, sin_tab)
 }
 
-/// Packs one of the weights a pass reads beside the layers: `0`, the token embedding followed
-/// by the final norm's weight, or `1`, the output head of a model that does not tie it to the
-/// embedding. Returns the matrix and, for `0`, the norm weight's offset.
+/// Packs one of the weights a pass reads beside the layers: `0`, the token embedding, or `1`,
+/// the output head of a model that does not tie it to the embedding. The final norm's weight
+/// follows either, so a device that holds only one of them has the norm. Returns the matrix
+/// and the norm weight's offset.
 fn pack_llm_head_block(
     st: &SafetensorsFile,
     cfg: &LlmArchConfig,
     which: usize,
     b: &mut impl BlobSink,
 ) -> Result<(LinearSpec, usize)> {
-    if which == 0 {
-        let embed = pack_linear(
-            st,
-            &format!("{}embed_tokens", cfg.key_prefix),
-            DType::BF16,
-            None,
-            b,
-        )?;
-        let final_norm_off =
-            b.push_aligned(&st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?);
-        Ok((embed, final_norm_off))
+    let prefix = if which == 0 {
+        format!("{}embed_tokens", cfg.key_prefix)
     } else {
-        Ok((pack_linear(st, &llm_head_prefix(st, cfg), DType::BF16, None, b)?, 0))
+        llm_head_prefix(st, cfg)
+    };
+    let matrix = pack_linear(st, &prefix, DType::BF16, None, b)?;
+    let final_norm_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?);
+    Ok((matrix, final_norm_off))
+}
+
+/// Builds the streamer of the head blocks `which` (see `pack_llm_head_block`) from the
+/// checkpoint by path, so a block given back when host memory runs short is packed again from
+/// the file, and models opened from the same checkpoint share the host copies.
+fn build_llm_head_streamer(
+    backend: &Arc<CudaBackend>,
+    ckpt_path: &Path,
+    st: &SafetensorsFile,
+    cfg: &LlmArchConfig,
+    which: &[usize],
+) -> Result<(Vec<(LinearSpec, usize)>, BlockStreamer)> {
+    let mut caps = Vec::with_capacity(which.len());
+    for &w in which {
+        let prefix = if w == 0 {
+            format!("{}embed_tokens", cfg.key_prefix)
+        } else {
+            llm_head_prefix(st, cfg)
+        };
+        caps.push(estimate_packed_linear_bytes(st, &prefix, DType::BF16)? + (2 << 20));
+    }
+    let names: Vec<String> = which.iter().map(|w| w.to_string()).collect();
+    let role_tag = format!("qwen3_llm.head.{}", names.join("+"));
+    let (cfg, which) = (cfg.clone(), which.to_vec());
+    BlockStreamer::build_streaming_from_checkpoint(
+        backend,
+        ckpt_path,
+        &role_tag,
+        &caps,
+        16 << 20,
+        move |st, i, sw| pack_llm_head_block(st, &cfg, which[i], sw),
+    )
+    .context("Failed to load the LLM token embedding and output head")
+}
+
+/// What a captured decode graph depends on: the sampling settings and every address the
+/// graph reads or writes.
+type DecodeGraphKey = ((bool, u32, usize, u32), Vec<usize>);
+
+fn decode_graph_key(sampling: &LlmSamplingParams, layers: &[*const c_void], others: &[usize]) -> DecodeGraphKey {
+    (
+        (
+            sampling.do_sample,
+            sampling.temperature.to_bits(),
+            sampling.top_k,
+            sampling.top_p.to_bits(),
+        ),
+        layers.iter().map(|p| *p as usize).chain(others.iter().copied()).collect(),
+    )
+}
+
+/// The token embedding and the output head one rank or stage of the multi-GPU engine holds,
+/// as blocks of its streamer's stem.
+struct LlmHeadPart {
+    /// The stem block of the embedding and its table.
+    embed: Option<(usize, EmbedTableSpec)>,
+    /// The stem block of the output head, its matrix, and the offset of the final norm's
+    /// weight in that block.
+    lm_head: Option<(usize, LinearSpec, usize)>,
+}
+
+/// The addresses of an `LlmHeadPart`, kept for one call. Null for what the part does not hold.
+struct HeadPartHold {
+    _hold: Option<ResidentPtrs>,
+    embed: *const u8,
+    lm_head: *const c_void,
+    final_norm: *const c_void,
+}
+
+impl LlmHeadPart {
+    /// Builds the stem that holds the token embedding (`want_embed`) and the output head
+    /// (`want_lm_head`) on `backend`. A model that ties its head to the embedding holds the
+    /// embedding for either. No stem when neither is wanted.
+    fn build(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: &Path,
+        st: &SafetensorsFile,
+        cfg: &LlmArchConfig,
+        want_embed: bool,
+        want_lm_head: bool,
+    ) -> Result<(Self, Option<BlockStreamer>)> {
+        let mut which = Vec::new();
+        if want_embed || (want_lm_head && cfg.tie_word_embeddings) {
+            which.push(0);
+        }
+        if want_lm_head && !cfg.tie_word_embeddings {
+            which.push(1);
+        }
+        let mut part = Self {
+            embed: None,
+            lm_head: None,
+        };
+        if which.is_empty() {
+            return Ok((part, None));
+        }
+        let (specs, stem) = build_llm_head_streamer(backend, ckpt_path, st, cfg, &which)?;
+        for (block, (&w, (matrix, final_norm_off))) in which.iter().zip(specs).enumerate() {
+            if w == 0 && want_embed {
+                part.embed = Some((block, EmbedTableSpec::from_linear(&matrix, final_norm_off)?));
+            }
+            if want_lm_head && (w == 1 || cfg.tie_word_embeddings) {
+                part.lm_head = Some((block, matrix, final_norm_off));
+            }
+        }
+        Ok((part, Some(stem)))
+    }
+
+    /// Brings the part's blocks to where the backend reads them and keeps them there while
+    /// the returned value lives.
+    fn hold(&self, streamer: &BlockStreamer) -> Result<HeadPartHold> {
+        let hold = streamer.hold_stem()?;
+        let at = |block: usize| hold.as_ref().map_or(std::ptr::null(), |h| h[block]);
+        let embed = self
+            .embed
+            .as_ref()
+            .map_or(std::ptr::null(), |(block, _)| at(*block) as *const u8);
+        let (lm_head, final_norm) = match &self.lm_head {
+            Some((block, _, norm_off)) if !at(*block).is_null() => (at(*block), unsafe {
+                (at(*block) as *const u8).add(*norm_off) as *const c_void
+            }),
+            _ => (std::ptr::null(), std::ptr::null()),
+        };
+        Ok(HeadPartHold {
+            _hold: hold,
+            embed,
+            lm_head,
+            final_norm,
+        })
     }
 }
 
@@ -610,7 +735,7 @@ pub struct Qwen3LlmModel {
     layer_kv_stride_elems: usize,
     ws: ManagedWorkspace,
     wsl: LlmWorkspaceLayout,
-    cached_decode_graph: Option<((bool, u32, usize, u32), CudaGraph)>,
+    cached_decode_graph: Option<(DecodeGraphKey, CudaGraph)>,
     ev_prefill_start: GpuEvent,
     ev_prefill_end: GpuEvent,
     ev_decode_end: GpuEvent,
@@ -634,34 +759,9 @@ impl Qwen3LlmModel {
         //    of its own, are blocks of a streamer of their own: weights the memory system
         //    places like the layers', and on a backend that computes in host memory the one
         //    copy of them.
-        let mut head_caps = vec![
-            estimate_packed_linear_bytes(
-                &st,
-                &format!("{}embed_tokens", cfg.key_prefix),
-                DType::BF16,
-            )? + (2 << 20),
-        ];
-        if !cfg.tie_word_embeddings {
-            head_caps.push(
-                estimate_packed_linear_bytes(&st, &llm_head_prefix(&st, &cfg), DType::BF16)?
-                    + (2 << 20),
-            );
-        }
-        // Both streamers are built from the checkpoint by path, so a block given back when
-        // host memory runs short is packed again from the file, and a second model opened
-        // from the same checkpoint shares the host copies.
-        let (head_specs, head) = {
-            let cfg = cfg.clone();
-            BlockStreamer::build_streaming_from_checkpoint(
-                backend,
-                ckpt_path.as_ref(),
-                "qwen3_llm.head",
-                &head_caps,
-                16 << 20,
-                move |st, which, sw| pack_llm_head_block(st, &cfg, which, sw),
-            )
-        }
-        .context("Failed to load the LLM token embedding and output head")?;
+        let head_blocks: &[usize] = if cfg.tie_word_embeddings { &[0] } else { &[0, 1] };
+        let (head_specs, head) =
+            build_llm_head_streamer(backend, ckpt_path.as_ref(), &st, &cfg, head_blocks)?;
         let mut head_specs = head_specs.into_iter();
         let (embed_lin, final_norm_off) = head_specs.next().context("no embedding block")?;
         let embed_spec = EmbedTableSpec::from_linear(&embed_lin, final_norm_off)?;
@@ -994,7 +1094,7 @@ impl Qwen3LlmModel {
         k_cache: *mut c_void,
         v_cache: *mut c_void,
         max_seq_len: usize,
-        ws: &VmmAllocation,
+        ws: &ManagedWorkspace,
         wsl: &LlmWorkspaceLayout,
         scratch: &LinearScratch,
     ) -> Result<()> {
@@ -1305,14 +1405,21 @@ impl Qwen3LlmModel {
             .all_resident_ptrs()
             .filter(|_| self.backend.supports_command_graph());
         let whole_model_graph = resident_ptrs.is_some();
-        let g_key = (
-            sampling.do_sample,
-            sampling.temperature.to_bits(),
-            sampling.top_k,
-            sampling.top_p.to_bits(),
-        );
+        if !whole_model_graph {
+            self.cached_decode_graph = None;
+        }
         if let Some(ref ptrs) = resident_ptrs {
-            if self.cached_decode_graph.as_ref().map(|(k, _)| *k) != Some(g_key) {
+            let g_key = decode_graph_key(
+                sampling,
+                ptrs,
+                &[
+                    head.embed as usize,
+                    head.lm_head as usize,
+                    self.ws.ptr_offset(0) as usize,
+                    self.kv_cache_gpu.ptr_offset(0) as usize,
+                ],
+            );
+            if self.cached_decode_graph.as_ref().map(|(k, _)| k) != Some(&g_key) {
                 self.backend.sync_all()?;
                 self.backend.begin_graph_capture()?;
                 unsafe {
@@ -1928,14 +2035,21 @@ impl Qwen3LlmModel {
             .all_resident_ptrs()
             .filter(|_| self.backend.supports_command_graph());
         let whole_model_graph = resident_ptrs.is_some();
-        let g_key = (
-            sampling.do_sample,
-            sampling.temperature.to_bits(),
-            sampling.top_k,
-            sampling.top_p.to_bits(),
-        );
+        if !whole_model_graph {
+            self.cached_decode_graph = None;
+        }
         if let Some(ref ptrs) = resident_ptrs {
-            if self.cached_decode_graph.as_ref().map(|(k, _)| *k) != Some(g_key) {
+            let g_key = decode_graph_key(
+                sampling,
+                ptrs,
+                &[
+                    head.embed as usize,
+                    head.lm_head as usize,
+                    self.ws.ptr_offset(0) as usize,
+                    self.kv_cache_gpu.ptr_offset(0) as usize,
+                ],
+            );
+            if self.cached_decode_graph.as_ref().map(|(k, _)| k) != Some(&g_key) {
                 self.backend.sync_all()?;
                 self.backend.begin_graph_capture()?;
                 unsafe {
@@ -2375,89 +2489,52 @@ fn pack_llm_block_tp(
     })
 }
 
-fn load_embed_and_lm_head_on_rank(
-    backend: &Arc<CudaBackend>,
-    st: &SafetensorsFile,
-    cfg: &LlmArchConfig,
-    need_embed: bool,
-    need_lm_head: bool,
-) -> Result<(
-    Option<(VmmAllocation, EmbedTableSpec)>,
-    Option<(Option<VmmAllocation>, LinearSpec, usize)>,
-)> {
-    backend.bind_thread();
-    let embed_pfx = format!("{}embed_tokens", cfg.key_prefix);
-    let final_norm_bytes = st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?;
-
-    let mut tied_spec_opt: Option<LinearSpec> = None;
-    let mut final_norm_off_on_embed = 0usize;
-
-    let embed_part = if need_embed || (need_lm_head && cfg.tie_word_embeddings) {
-        let cap = estimate_packed_linear_bytes(st, &embed_pfx, DType::BF16)? + (2 << 20);
-        let mut pinned = PinnedHostBuffer::alloc(cap)?;
-        let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
-        let lin_sp = pack_linear(st, &embed_pfx, DType::BF16, None, &mut sw)?;
-        let fn_off = sw.push_aligned(&final_norm_bytes);
-        let used = sw.len();
-        let vmm = VmmAllocation::alloc(backend, used)?;
-        vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
-        backend.sync_compute()?;
-        let esp = EmbedTableSpec::from_linear(&lin_sp, fn_off)?;
-        final_norm_off_on_embed = fn_off;
-        tied_spec_opt = Some(lin_sp);
-        Some((vmm, esp))
-    } else {
-        None
-    };
-
-    let lm_part = if need_lm_head {
-        if cfg.tie_word_embeddings {
-            Some((None, tied_spec_opt.unwrap(), final_norm_off_on_embed))
-        } else {
-            let lh_pfx = if st.contains("lm_head.weight") {
-                "lm_head".to_string()
-            } else {
-                format!("{}lm_head", cfg.key_prefix)
-            };
-            let cap = estimate_packed_linear_bytes(st, &lh_pfx, DType::BF16)? + (2 << 20);
-            let mut pinned = PinnedHostBuffer::alloc(cap)?;
-            let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
-            let sp = pack_linear(st, &lh_pfx, DType::BF16, None, &mut sw)?;
-            let fn_off = sw.push_aligned(&final_norm_bytes);
-            let used = sw.len();
-            let vmm = VmmAllocation::alloc(backend, used)?;
-            vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
-            backend.sync_compute()?;
-            Some((Some(vmm), sp, fn_off))
-        }
-    } else {
-        None
-    };
-
-    Ok((embed_part, lm_part))
-}
-
 struct TpRankWorkerState {
     rank: usize,
     world_size: usize,
     clique: Arc<MultiGpuCommClique>,
     backend: Arc<CudaBackend>,
     local_cfg: LlmArchConfig,
-    embed_gpu: VmmAllocation,
-    embed_spec: EmbedTableSpec,
-    lm_head_gpu: Option<VmmAllocation>,
-    lm_head_spec: Option<LinearSpec>,
-    final_norm_in_lm_head: Option<usize>,
+    /// The embedding on every rank, and the output head on rank 0.
+    head: LlmHeadPart,
     specs: Vec<LlmBlockSpec>,
+    /// This rank's shard of the layers, with `head` attached as its stem.
     streamer: BlockStreamer,
-    kv_cache_gpu: VmmAllocation,
+    /// Like `ws`, mapped while a call runs (`take_scratch`) and idle between calls, when it
+    /// goes to whoever asks for device memory.
+    kv_cache_gpu: ManagedWorkspace,
     layer_kv_stride_elems: usize,
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: LlmWorkspaceLayout,
-    cached_decode_graph: Option<((bool, u32, usize, u32), CudaGraph)>,
+    cached_decode_graph: Option<(DecodeGraphKey, CudaGraph)>,
 }
 
 impl TpRankWorkerState {
+    /// Maps the KV cache and the workspace for a call; see `Qwen3LlmModel::take_scratch`.
+    fn take_scratch(&mut self) -> Result<()> {
+        let stream = self.backend.compute_stream();
+        let kv_bytes = self.local_cfg.num_layers * 2 * self.layer_kv_stride_elems * 2;
+        if self.kv_cache_gpu.fit(kv_bytes)? {
+            self.kv_cache_gpu.zero_async(stream)?;
+        }
+        if self.ws.fit(self.wsl.total_bytes)? {
+            self.ws.zero_async(stream)?;
+            let (cos_tab, sin_tab) = build_rope_tables_1d(
+                self.wsl.max_seq_len,
+                self.local_cfg.head_dim,
+                self.local_cfg.rope_theta,
+            );
+            self.ws.upload_slice(self.wsl.off_cos, &cos_tab, stream)?;
+            self.ws.upload_slice(self.wsl.off_sin, &sin_tab, stream)?;
+        }
+        Ok(())
+    }
+
+    fn leave_scratch_idle(&mut self) {
+        self.kv_cache_gpu.leave_idle();
+        self.ws.leave_idle();
+    }
+
     fn scratch(&self) -> LinearScratch {
         LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -2478,9 +2555,10 @@ impl TpRankWorkerState {
         )
     }
 
-    unsafe fn emit_embed(&self, token_ids_dev: *const i32, num_tokens: usize) {
-        self.embed_spec.launch_gather(
-            self.embed_gpu.as_ptr() as *const u8,
+    unsafe fn emit_embed(&self, head: &HeadPartHold, token_ids_dev: *const i32, num_tokens: usize) {
+        let (_, embed_spec) = self.head.embed.as_ref().expect("every rank holds the embedding");
+        embed_spec.launch_gather(
+            head.embed,
             token_ids_dev,
             self.ws.ptr_offset(self.wsl.off_h),
             num_tokens,
@@ -2492,33 +2570,25 @@ impl TpRankWorkerState {
 
     unsafe fn emit_rank0_lm_head_and_bcast(
         &self,
+        head: &HeadPartHold,
         last_h_ptr: *const c_void,
         sampling: &LlmSamplingParams,
         scratch: &LinearScratch,
     ) -> Result<()> {
         let stream = self.backend.compute_stream();
         if self.rank == 0 {
-            let lm_sp = self.lm_head_spec.as_ref().unwrap();
-            let (lm_base, fn_ptr) = if let Some(ref lh_vmm) = self.lm_head_gpu {
-                let fn_off = self.final_norm_in_lm_head.unwrap();
-                (
-                    lh_vmm.as_ptr(),
-                    (lh_vmm.as_ptr() as *const u8).add(fn_off) as *const c_void,
-                )
-            } else {
-                (
-                    self.embed_gpu.as_ptr(),
-                    (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off)
-                        as *const c_void,
-                )
-            };
+            let (_, lm_sp, _) = self
+                .head
+                .lm_head
+                .as_ref()
+                .context("TP rank 0 holds no output head")?;
             exec_linear_gemv_m1(
                 &self.backend,
                 lm_sp,
-                lm_base,
+                head.lm_head,
                 last_h_ptr,
                 InputAct::RmsNorm,
-                fn_ptr,
+                head.final_norm,
                 self.local_cfg.rms_norm_eps,
                 std::ptr::null_mut(),
                 self.ws.ptr_offset(self.wsl.off_logits),
@@ -2571,7 +2641,7 @@ impl TpRankWorkerState {
         k_cache: *mut c_void,
         v_cache: *mut c_void,
         max_seq_len: usize,
-        ws: &VmmAllocation,
+        ws: &ManagedWorkspace,
         wsl: &LlmWorkspaceLayout,
         scratch: &LinearScratch,
     ) -> Result<()> {
@@ -2748,16 +2818,31 @@ impl TpRankWorkerState {
         sampling: &LlmSamplingParams,
         sync_barrier: &std::sync::Barrier,
     ) -> Result<Option<(Vec<i32>, f64, f64, f64, bool, usize)>> {
+        let out = self.run_generate_in_scratch(prompt_ids, sampling, sync_barrier);
+        self.leave_scratch_idle();
+        out
+    }
+
+    fn run_generate_in_scratch(
+        &mut self,
+        prompt_ids: &[i32],
+        sampling: &LlmSamplingParams,
+        sync_barrier: &std::sync::Barrier,
+    ) -> Result<Option<(Vec<i32>, f64, f64, f64, bool, usize)>> {
         self.backend.bind_thread();
         let p_len = prompt_ids.len();
         let max_new = sampling.max_new_tokens;
         let stream = self.backend.compute_stream();
-        let scratch = self.scratch();
         let q_dim = self.local_cfg.num_q_heads * self.local_cfg.head_dim;
         let kv_dim = self.local_cfg.num_kv_heads * self.local_cfg.head_dim;
         let qkv_dim = q_dim + 2 * kv_dim;
 
-        let pre_res = (|| -> Result<bool> {
+        // Mapping the scratch and placing the head can fail; they are inside what the other
+        // ranks wait for, so a rank that fails here still meets them at the barrier.
+        let pre_res = (|| -> Result<(bool, HeadPartHold, LinearScratch)> {
+            self.take_scratch()?;
+            let head = self.head.hold(&self.streamer)?;
+            let scratch = self.scratch();
             // Prewarm prefill GEMMs for `p_len` outside graph capture
             if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
                 let sp0 = &self.specs[0];
@@ -2811,7 +2896,7 @@ impl TpRankWorkerState {
                         self.clique.large_rank_ptr(self.rank),
                         &scratch,
                     )?;
-                    if let Some(ref lm_sp) = self.lm_head_spec {
+                    if let Some((_, lm_sp, _)) = &self.head.lm_head {
                         let _ = prewarm_linear(&self.backend, lm_sp, 1);
                     }
                 }
@@ -2824,18 +2909,25 @@ impl TpRankWorkerState {
             }
             let resident_ptrs = self.streamer.all_resident_ptrs();
             let whole_model_graph = resident_ptrs.is_some();
-            let g_key = (
-                sampling.do_sample,
-                sampling.temperature.to_bits(),
-                sampling.top_k,
-                sampling.top_p.to_bits(),
-            );
+            if !whole_model_graph {
+                self.cached_decode_graph = None;
+            }
             if let Some(ref ptrs) = resident_ptrs {
-                if self.cached_decode_graph.as_ref().map(|(k, _)| *k) != Some(g_key) {
+                let g_key = decode_graph_key(
+                    sampling,
+                    ptrs,
+                    &[
+                        head.embed as usize,
+                        head.lm_head as usize,
+                        self.ws.ptr_offset(0) as usize,
+                        self.kv_cache_gpu.ptr_offset(0) as usize,
+                    ],
+                );
+                if self.cached_decode_graph.as_ref().map(|(k, _)| k) != Some(&g_key) {
                     self.backend.sync_all()?;
                     self.backend.begin_graph_capture()?;
                     unsafe {
-                        self.emit_embed(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                        self.emit_embed(&head, self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
                         for (bi, &blob_ptr) in ptrs.iter().enumerate() {
                             let (kc, vc) = self.layer_kv_ptrs(bi);
                             Self::exec_one_tp_decode_layer(
@@ -2855,6 +2947,7 @@ impl TpRankWorkerState {
                             )?;
                         }
                         self.emit_rank0_lm_head_and_bcast(
+                            &head,
                             self.ws.ptr_offset(self.wsl.off_h),
                             sampling,
                             &scratch,
@@ -2865,13 +2958,13 @@ impl TpRankWorkerState {
                 }
             }
             self.backend.sync_all()?;
-            Ok(whole_model_graph)
+            Ok((whole_model_graph, head, scratch))
         })();
         if pre_res.is_err() {
             self.clique.mark_rank_failed(self.rank);
         }
         sync_barrier.wait();
-        let whole_model_graph = pre_res?;
+        let (whole_model_graph, head, scratch) = pre_res?;
         if self.clique.any_rank_failed() {
             bail!("Peer TP rank failed during prewarm / CUgraph capture");
         }
@@ -2891,6 +2984,7 @@ impl TpRankWorkerState {
         )?;
         unsafe {
             self.emit_embed(
+                &head,
                 self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
                 p_len,
             );
@@ -3088,7 +3182,7 @@ impl TpRankWorkerState {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
                 .add((p_len - 1) * self.local_cfg.hidden_size * 2)
                 as *const c_void;
-            self.emit_rank0_lm_head_and_bcast(last_h, sampling, &scratch)?;
+            self.emit_rank0_lm_head_and_bcast(&head, last_h, sampling, &scratch)?;
         }
         self.backend.sync_compute()?;
         sync_barrier.wait();
@@ -3106,7 +3200,7 @@ impl TpRankWorkerState {
                 let max_seq = self.wsl.max_seq_len;
                 for _ in 0..decode_steps {
                     unsafe {
-                        self.emit_embed(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                        self.emit_embed(&head, self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
                     }
                     let cfg_r = &self.local_cfg;
                     let sp_r = &self.specs;
@@ -3133,6 +3227,7 @@ impl TpRankWorkerState {
                         })?;
                     unsafe {
                         self.emit_rank0_lm_head_and_bcast(
+                            &head,
                             self.ws.ptr_offset(self.wsl.off_h),
                             sampling,
                             &scratch,
@@ -3177,19 +3272,96 @@ enum TpWorkerCmd {
 struct PpStageState {
     backend: Arc<CudaBackend>,
     cfg: LlmArchConfig,
-    embed_gpu: Option<VmmAllocation>,
-    embed_spec: Option<EmbedTableSpec>,
-    lm_head_gpu: Option<VmmAllocation>,
-    lm_head_spec: Option<LinearSpec>,
-    final_norm_in_lm_head: Option<usize>,
+    /// The embedding on the first stage and the output head on the last.
+    head: LlmHeadPart,
     specs: Vec<LlmBlockSpec>,
+    /// This stage's layers, with `head` attached as its stem when the stage holds any of it.
     streamer: BlockStreamer,
-    kv_cache_gpu: VmmAllocation,
+    /// Like `ws`, mapped while a call runs (`take_scratch`) and idle between calls, when it
+    /// goes to whoever asks for device memory.
+    kv_cache_gpu: ManagedWorkspace,
     layer_kv_stride_elems: usize,
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: LlmWorkspaceLayout,
-    stage_decode_graph: Option<CudaGraph>,
+    /// The stage's decode layers as one graph, with the addresses it was captured with.
+    stage_decode_graph: Option<(Vec<usize>, CudaGraph)>,
     stage_done_ev: GpuEvent,
+}
+
+impl PpStageState {
+    /// Maps the KV cache and the workspace for a call; see `Qwen3LlmModel::take_scratch`.
+    fn take_scratch(&mut self) -> Result<()> {
+        let stream = self.backend.compute_stream();
+        let kv_bytes = (self.specs.len() * 2 * self.layer_kv_stride_elems * 2).max(4096);
+        if self.kv_cache_gpu.fit(kv_bytes)? {
+            self.kv_cache_gpu.zero_async(stream)?;
+        }
+        if self.ws.fit(self.wsl.total_bytes)? {
+            self.ws.zero_async(stream)?;
+            let (cos_tab, sin_tab) =
+                build_rope_tables_1d(self.wsl.max_seq_len, self.cfg.head_dim, self.cfg.rope_theta);
+            self.ws.upload_slice(self.wsl.off_cos, &cos_tab, stream)?;
+            self.ws.upload_slice(self.wsl.off_sin, &sin_tab, stream)?;
+        }
+        Ok(())
+    }
+
+    fn leave_scratch_idle(&mut self) {
+        self.kv_cache_gpu.leave_idle();
+        self.ws.leave_idle();
+    }
+
+    /// Captures the stage's decode layers as one graph when they are all on the device, or
+    /// keeps the graph it has when every address is still the one it was captured with.
+    /// Returns the layers' addresses, which stay where they are while the value lives.
+    fn ensure_decode_graph(&mut self) -> Result<Option<ResidentPtrs>> {
+        if !self.backend.is_capturing_graph() {
+            self.streamer.govern_before_pointer_snapshot(64 << 20)?;
+        }
+        let Some(ptrs) = self.streamer.all_resident_ptrs() else {
+            self.stage_decode_graph = None;
+            return Ok(None);
+        };
+        let addrs: Vec<usize> = ptrs
+            .iter()
+            .map(|p| *p as usize)
+            .chain([
+                self.ws.ptr_offset(0) as usize,
+                self.kv_cache_gpu.ptr_offset(0) as usize,
+            ])
+            .collect();
+        if self.stage_decode_graph.as_ref().map(|(a, _)| a) == Some(&addrs) {
+            return Ok(Some(ptrs));
+        }
+        let scratch = LinearScratch {
+            q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
+            row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
+            c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
+            act_buf: self.ws.ptr_offset(self.wsl.off_act),
+        };
+        let layer_bytes = 2 * self.layer_kv_stride_elems * 2;
+        self.backend.sync_all()?;
+        self.backend.begin_graph_capture()?;
+        unsafe {
+            for (local_bi, &blob_ptr) in ptrs.iter().enumerate() {
+                Qwen3LlmModel::exec_one_decode_layer(
+                    &self.backend,
+                    &self.cfg,
+                    &self.specs[local_bi],
+                    blob_ptr,
+                    self.kv_cache_gpu.ptr_offset(local_bi * layer_bytes),
+                    self.kv_cache_gpu
+                        .ptr_offset(local_bi * layer_bytes + self.layer_kv_stride_elems * 2),
+                    self.wsl.max_seq_len,
+                    &self.ws,
+                    &self.wsl,
+                    &scratch,
+                )?;
+            }
+        }
+        self.stage_decode_graph = Some((addrs, self.backend.end_graph_capture()?));
+        Ok(Some(ptrs))
+    }
 }
 
 enum MultiGpuLlmBackend {
@@ -3286,26 +3458,21 @@ impl Qwen3MultiGpuEngine {
                                 local_cfg.num_kv_heads /= num_gpus;
                                 local_cfg.intermediate_size /= num_gpus;
 
-                                let (emb_opt, lm_opt) = load_embed_and_lm_head_on_rank(
+                                let (head, stem) = LlmHeadPart::build(
                                     &be,
+                                    &ckpt_clone,
                                     &st,
                                     &cfg_clone,
                                     true,
                                     rank == 0,
                                 )?;
-                                let (embed_gpu, embed_spec) = emb_opt.unwrap();
-                                let (lm_head_gpu, lm_head_spec, final_norm_in_lm_head) =
-                                    if let Some((v_opt, sp, fn_off)) = lm_opt {
-                                        (v_opt, Some(sp), Some(fn_off))
-                                    } else {
-                                        (None, None, None)
-                                    };
 
                                 let layer_kv_stride_elems =
                                     max_seq_len * local_cfg.num_kv_heads * local_cfg.head_dim;
                                 let kv_total_bytes =
                                     local_cfg.num_layers * 2 * layer_kv_stride_elems * 2;
-                                let kv_cache_gpu = VmmAllocation::alloc(&be, kv_total_bytes)?;
+                                let mut kv_cache_gpu = ManagedWorkspace::new(&be);
+                                kv_cache_gpu.fit(kv_total_bytes)?;
                                 kv_cache_gpu.zero_async(be.compute_stream())?;
 
                                 let wsl = LlmWorkspaceLayout::plan(
@@ -3314,7 +3481,8 @@ impl Qwen3MultiGpuEngine {
                                     max_seq_len,
                                     max_seq_len,
                                 );
-                                let ws = VmmAllocation::alloc(&be, wsl.total_bytes)?;
+                                let mut ws = ManagedWorkspace::new(&be);
+                                ws.fit(wsl.total_bytes)?;
                                 ws.zero_async(be.compute_stream())?;
 
                                 let (cos_tab, sin_tab) = build_rope_tables_1d(
@@ -3362,21 +3530,24 @@ impl Qwen3MultiGpuEngine {
                                     block_caps.push(full_lb / num_gpus + (3 << 20));
                                 }
 
-                                let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
-                                    &be,
-                                    &block_caps,
-                                    16 << 20,
-                                    |bi, sw| {
-                                        pack_llm_block_tp(&st, &cfg_clone, bi, rank, num_gpus, sw)
-                                    },
-                                    |bi| {
-                                        let mut b = BlobBuilder::with_capacity(block_caps[bi]);
-                                        let sp = pack_llm_block_tp(
-                                            &st, &cfg_clone, bi, rank, num_gpus, &mut b,
-                                        )?;
-                                        Ok((sp, b.finish_vec()))
-                                    },
-                                )?;
+                                // Built from the checkpoint by path, so a block given back
+                                // when host memory runs short is packed again from the file.
+                                let (specs, mut streamer) = {
+                                    let cfg = cfg_clone.clone();
+                                    BlockStreamer::build_streaming_from_checkpoint(
+                                        &be,
+                                        &ckpt_clone,
+                                        &format!("qwen3_llm.tp{rank}of{num_gpus}.layers"),
+                                        &block_caps,
+                                        16 << 20,
+                                        move |st, bi, sw| {
+                                            pack_llm_block_tp(st, &cfg, bi, rank, num_gpus, sw)
+                                        },
+                                    )?
+                                };
+                                if let Some(stem) = stem {
+                                    streamer.attach_stem(stem);
+                                }
 
                                 // Prewarm decode GEMV kernels outside CUgraph capture
                                 let scratch = LinearScratch {
@@ -3472,6 +3643,8 @@ impl Qwen3MultiGpuEngine {
                                     }
                                 }
                                 be.sync_all()?;
+                                kv_cache_gpu.leave_idle();
+                                ws.leave_idle();
 
                                 Ok(TpRankWorkerState {
                                     rank,
@@ -3479,11 +3652,7 @@ impl Qwen3MultiGpuEngine {
                                     clique: cl_clone,
                                     backend: be,
                                     local_cfg,
-                                    embed_gpu,
-                                    embed_spec,
-                                    lm_head_gpu,
-                                    lm_head_spec,
-                                    final_norm_in_lm_head,
+                                    head,
                                     specs,
                                     streamer,
                                     kv_cache_gpu,
@@ -3609,26 +3778,20 @@ impl Qwen3MultiGpuEngine {
                             let l_end = ((rank + 1) * cfg_c.num_layers) / num_gpus;
                             let l_cnt = l_end - l_start;
 
-                            let (emb_opt, lm_opt) = load_embed_and_lm_head_on_rank(
+                            let (head, stem) = LlmHeadPart::build(
                                 &be,
+                                &ckpt_c,
                                 &st,
                                 &cfg_c,
                                 rank == 0,
                                 rank + 1 == num_gpus,
                             )?;
-                            let (embed_gpu, embed_spec) = match emb_opt {
-                                Some((v, sp)) => (Some(v), Some(sp)),
-                                None => (None, None),
-                            };
-                            let (lm_head_gpu, lm_head_spec, final_norm_in_lm_head) = match lm_opt {
-                                Some((vo, sp, fn_off)) => (vo, Some(sp), Some(fn_off)),
-                                None => (None, None, None),
-                            };
 
                             let layer_kv_stride_elems =
                                 max_seq_len * cfg_c.num_kv_heads * cfg_c.head_dim;
                             let kv_bytes = l_cnt * 2 * layer_kv_stride_elems * 2;
-                            let kv_cache_gpu = VmmAllocation::alloc(&be, kv_bytes.max(4096))?;
+                            let mut kv_cache_gpu = ManagedWorkspace::new(&be);
+                            kv_cache_gpu.fit(kv_bytes.max(4096))?;
                             kv_cache_gpu.zero_async(be.compute_stream())?;
 
                             let wsl = LlmWorkspaceLayout::plan(
@@ -3637,7 +3800,8 @@ impl Qwen3MultiGpuEngine {
                                 max_seq_len,
                                 max_seq_len,
                             );
-                            let ws = VmmAllocation::alloc(&be, wsl.total_bytes)?;
+                            let mut ws = ManagedWorkspace::new(&be);
+                            ws.fit(wsl.total_bytes)?;
                             ws.zero_async(be.compute_stream())?;
 
                             let (cos_tab, sin_tab) =
@@ -3683,20 +3847,28 @@ impl Qwen3MultiGpuEngine {
                                 block_caps.push(lb + (2 << 20));
                             }
 
-                            let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
-                                &be,
-                                &block_caps,
-                                16 << 20,
-                                |local_bi, sw| pack_llm_block(&st, &cfg_c, l_start + local_bi, sw),
-                                |local_bi| {
-                                    let mut b = BlobBuilder::with_capacity(block_caps[local_bi]);
-                                    let sp =
-                                        pack_llm_block(&st, &cfg_c, l_start + local_bi, &mut b)?;
-                                    Ok((sp, b.finish_vec()))
-                                },
-                            )?;
+                            // Built from the checkpoint by path, so a block given back when
+                            // host memory runs short is packed again from the file.
+                            let (specs, mut streamer) = {
+                                let cfg = cfg_c.clone();
+                                BlockStreamer::build_streaming_from_checkpoint(
+                                    &be,
+                                    &ckpt_c,
+                                    &format!("qwen3_llm.pp{rank}of{num_gpus}.layers"),
+                                    &block_caps,
+                                    16 << 20,
+                                    move |st, local_bi, sw| {
+                                        pack_llm_block(st, &cfg, l_start + local_bi, sw)
+                                    },
+                                )?
+                            };
+                            if let Some(stem) = stem {
+                                streamer.attach_stem(stem);
+                            }
 
-                            // Capture per-stage resident decode layers graph!
+                            // Prewarm the decode kernels outside any graph capture. The stage's
+                            // decode graph is captured by `ensure_decode_graph` at each call.
+
                             let scratch = LinearScratch {
                                 q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
                                 row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
@@ -3787,54 +3959,22 @@ impl Qwen3MultiGpuEngine {
                                     );
                                 }
                             }
-                            let stage_decode_graph = if let Some(ptrs) =
-                                streamer.all_resident_ptrs()
-                            {
-                                be.sync_all()?;
-                                be.begin_graph_capture()?;
-                                unsafe {
-                                    for (local_bi, &blob_ptr) in ptrs.iter().enumerate() {
-                                        let layer_bytes = 2 * layer_kv_stride_elems * 2;
-                                        let kc = kv_cache_gpu.ptr_offset(local_bi * layer_bytes);
-                                        let vc = kv_cache_gpu.ptr_offset(
-                                            local_bi * layer_bytes + layer_kv_stride_elems * 2,
-                                        );
-                                        Qwen3LlmModel::exec_one_decode_layer(
-                                            &be,
-                                            &cfg_c,
-                                            &specs[local_bi],
-                                            blob_ptr,
-                                            kc,
-                                            vc,
-                                            wsl.max_seq_len,
-                                            &ws,
-                                            &wsl,
-                                            &scratch,
-                                        )?;
-                                    }
-                                }
-                                Some(be.end_graph_capture()?)
-                            } else {
-                                None
-                            };
+                            kv_cache_gpu.leave_idle();
+                            ws.leave_idle();
                             let stage_done_ev = GpuEvent::new_on(&be)?;
                             be.sync_all()?;
 
                             Ok(PpStageState {
                                 backend: be,
                                 cfg: cfg_c,
-                                embed_gpu,
-                                embed_spec,
-                                lm_head_gpu,
-                                lm_head_spec,
-                                final_norm_in_lm_head,
+                                head,
                                 specs,
                                 streamer,
                                 kv_cache_gpu,
                                 layer_kv_stride_elems,
                                 ws,
                                 wsl,
-                                stage_decode_graph,
+                                stage_decode_graph: None,
                                 stage_done_ev,
                             })
                         }));
@@ -3886,6 +4026,21 @@ impl Qwen3MultiGpuEngine {
     }
 
     pub fn generate(
+        &mut self,
+        prompt_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
+        let out = self.generate_in_scratch(prompt_ids, sampling);
+        // The ranks of the tensor-parallel mode leave theirs idle themselves.
+        if let MultiGpuLlmBackend::PipelineParallel { stages, .. } = &mut self.inner {
+            for st in stages {
+                st.leave_scratch_idle();
+            }
+        }
+        out
+    }
+
+    fn generate_in_scratch(
         &mut self,
         prompt_ids: &[i32],
         sampling: &LlmSamplingParams,
@@ -3973,6 +4128,16 @@ impl Qwen3MultiGpuEngine {
                     let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
                     let qkv_dim = q_dim + 2 * kv_dim;
                     let n_stages = stages.len();
+                    // Each stage's scratch is mapped, its head placed and its layers' addresses
+                    // kept for the call.
+                    let mut heads = Vec::with_capacity(n_stages);
+                    let mut layer_leases = Vec::with_capacity(n_stages);
+                    for st in stages.iter_mut() {
+                        st.backend.bind_thread();
+                        st.take_scratch()?;
+                        heads.push(st.head.hold(&st.streamer)?);
+                        layer_leases.push(st.ensure_decode_graph()?);
+                    }
                     let all_graphed = stages.iter().all(|s| s.stage_decode_graph.is_some());
 
                     for st in stages.iter() {
@@ -3998,8 +4163,12 @@ impl Qwen3MultiGpuEngine {
                         st0.ws
                             .upload_slice(st0.wsl.off_prompt_ids, prompt_ids, s0)?;
                         unsafe {
-                            let emb_base = st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
-                            let esp = st0.embed_spec.as_ref().unwrap();
+                            let emb_base = heads[0].embed;
+                            let (_, esp) = st0
+                                .head
+                                .embed
+                                .as_ref()
+                                .context("the first stage holds no embedding")?;
                             esp.launch_gather(
                                 emb_base,
                                 st0.ws.ptr_offset(st0.wsl.off_prompt_ids) as *const i32,
@@ -4209,23 +4378,14 @@ impl Qwen3MultiGpuEngine {
                             c_i32: last.ws.ptr_offset(last.wsl.off_ci32) as *mut i32,
                             act_buf: last.ws.ptr_offset(last.wsl.off_act),
                         };
-                        let lm_sp = last.lm_head_spec.as_ref().unwrap();
+                        let (_, lm_sp, _) = last
+                            .head
+                            .lm_head
+                            .as_ref()
+                            .context("the last stage holds no output head")?;
                         unsafe {
-                            let (lm_base, fn_ptr) = if let Some(ref lh_vmm) = last.lm_head_gpu {
-                                (
-                                    lh_vmm.as_ptr(),
-                                    (lh_vmm.as_ptr() as *const u8)
-                                        .add(last.final_norm_in_lm_head.unwrap())
-                                        as *const c_void,
-                                )
-                            } else {
-                                let ev = stages[0].embed_gpu.as_ref().unwrap();
-                                let eo = stages[0].embed_spec.as_ref().unwrap().final_norm_off;
-                                (
-                                    ev.as_ptr(),
-                                    (ev.as_ptr() as *const u8).add(eo) as *const c_void,
-                                )
-                            };
+                            let (lm_base, fn_ptr) =
+                                (heads[n_stages - 1].lm_head, heads[n_stages - 1].final_norm);
                             let last_h = (last.ws.ptr_offset(last.wsl.off_h) as *const u8)
                                 .add((p_len - 1) * last.cfg.hidden_size * 2)
                                 as *const c_void;
@@ -4300,9 +4460,12 @@ impl Qwen3MultiGpuEngine {
                                 stages[n_stages - 1].stage_done_ev.wait_on(s0)?;
                             }
                             unsafe {
-                                let emb_base =
-                                    st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
-                                let esp = st0.embed_spec.as_ref().unwrap();
+                                let emb_base = heads[0].embed;
+                                let (_, esp) = st0
+                                    .head
+                                    .embed
+                                    .as_ref()
+                                    .context("the first stage holds no embedding")?;
                                 esp.launch_gather(
                                     emb_base,
                                     st0.ws.ptr_offset(st0.wsl.off_cur_tok) as *const i32,
@@ -4322,7 +4485,7 @@ impl Qwen3MultiGpuEngine {
                             if r > 0 && use_async_p2p {
                                 stages[r - 1].stage_done_ev.wait_on(sr)?;
                             }
-                            if let Some(ref g) = stages[r].stage_decode_graph {
+                            if let Some((_, ref g)) = stages[r].stage_decode_graph {
                                 stages[r].backend.launch_graph(g)?;
                             } else {
                                 let st_r = &mut stages[r];
@@ -4404,22 +4567,13 @@ impl Qwen3MultiGpuEngine {
                                 c_i32: last.ws.ptr_offset(last.wsl.off_ci32) as *mut i32,
                                 act_buf: last.ws.ptr_offset(last.wsl.off_act),
                             };
-                            let lm_sp = last.lm_head_spec.as_ref().unwrap();
-                            let (lm_base, fn_ptr) = if let Some(ref lh_vmm) = last.lm_head_gpu {
-                                (
-                                    lh_vmm.as_ptr(),
-                                    (lh_vmm.as_ptr() as *const u8)
-                                        .add(last.final_norm_in_lm_head.unwrap())
-                                        as *const c_void,
-                                )
-                            } else {
-                                let ev = stages[0].embed_gpu.as_ref().unwrap();
-                                let eo = stages[0].embed_spec.as_ref().unwrap().final_norm_off;
-                                (
-                                    ev.as_ptr(),
-                                    (ev.as_ptr() as *const u8).add(eo) as *const c_void,
-                                )
-                            };
+                            let (_, lm_sp, _) = last
+                                .head
+                                .lm_head
+                                .as_ref()
+                                .context("the last stage holds no output head")?;
+                            let (lm_base, fn_ptr) =
+                                (heads[n_stages - 1].lm_head, heads[n_stages - 1].final_norm);
                             exec_linear_gemv_m1(
                                 &last.backend,
                                 lm_sp,
