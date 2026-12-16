@@ -14,6 +14,8 @@ use std::ffi::c_void;
 mod attention;
 mod f32act;
 mod gguf;
+#[cfg(target_arch = "x86_64")]
+mod gguf_gemm;
 mod image;
 mod llm;
 mod llm_f32;
@@ -315,6 +317,25 @@ mod tests {
                 (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
             })
             .collect()
+    }
+
+    /// Gives every `bytes`-byte block of `raw` finite scales that differ from block to block:
+    /// FP16 scales at `scales_at`, and IQ1_M's, which is spread over the top four bits of four
+    /// words. Any bytes are then a block of any GGUF block type.
+    pub(crate) fn finite_scales(raw: &mut [u8], ggml_type: u32, bytes: usize, scales_at: &[usize]) {
+        for (b, blk) in raw.chunks_exact_mut(bytes).enumerate() {
+            for (i, &at) in scales_at.iter().enumerate() {
+                let d = half::f16::from_f32(0.004 + 0.0001 * ((b + i) % 50) as f32);
+                blk[at..at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            }
+            if ggml_type == dinkster_safetensors::gguf::GGML_TYPE_IQ1_M {
+                let d = half::f16::from_f32(0.004 + 0.0001 * (b % 50) as f32).to_bits();
+                for word in 0..4 {
+                    let high = &mut blk[48 + 2 * word + 1];
+                    *high = (*high & 0x0F) | ((((d >> (4 * word)) & 0x0F) as u8) << 4);
+                }
+            }
+        }
     }
 
     pub(crate) fn as_bf16(v: &[f32]) -> Vec<u16> {

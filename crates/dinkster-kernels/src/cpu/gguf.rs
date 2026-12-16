@@ -4,8 +4,10 @@
 use super::llm::{fused_activation, fused_epilogue};
 use super::{for_each_run, to_bf, Shared, SharedConst};
 use dinkster_safetensors::gguf::{
-    dequant_one_block_f32, ggml_type_block_info, is_quantized_ggml_type, GGML_TYPE_IQ4_NL,
-    GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    dequant_one_block_f32, ggml_type_block_info, is_quantized_ggml_type, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S,
+    GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL,
+    GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
 };
 use std::ffi::c_void;
 
@@ -160,9 +162,11 @@ pub(crate) unsafe fn dk_gguf_gemv_fused_bf16(
 }
 
 /// `out[m, n] = x[m, k] @ W[n, k]^T + beta * out (+ bias_f32[n])` over FP32 `x` and `out`,
-/// with `W` in `ggml_type` blocks and the rows of `out` `out_stride` elements apart. Each
-/// thread decodes a tile of weight rows to FP32 and multiplies it, so a decoded value is
-/// neither rounded nor written anywhere but the cache of the core that uses it. Returns
+/// with `W` in `ggml_type` blocks and the rows of `out` `out_stride` elements apart. Many
+/// rows over a type that has an integer product are multiplied as integers (`gguf_gemm`).
+/// Otherwise each thread decodes a tile of weight rows to FP32 and multiplies it, so a
+/// decoded value is neither rounded nor written anywhere but the cache of the core that
+/// uses it. Returns
 /// `false`, having written nothing, for a type or shape it does not take and when `out`
 /// overlaps `x`.
 #[allow(clippy::too_many_arguments)]
@@ -193,6 +197,10 @@ pub(crate) unsafe fn dk_gguf_gemm_f32(
     let (x_begin, out_begin) = (x as usize, out_f32 as usize);
     if x_begin < out_begin + ((m - 1) * out_stride + n) * 4 && out_begin < x_begin + m * k * 4 {
         return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if super::gguf_gemm::gemm_f32(x, raw_blocks, ggml_type, elems, bytes, bias_f32, out_f32, out_stride, m, n, k, beta) {
+        return true;
     }
     let row_bytes = k / elems * bytes;
     let decode = block_decoder(ggml_type);
@@ -241,10 +249,10 @@ type RowDot = unsafe fn(row: *const u8, ints: *const i16, scales: *const f32, su
 
 /// The input of a one-row product in the form the packed products read: 16-bit integers with
 /// a scale for each group of them, so `x[i]` is `ints[i] * scales[i / group]` to within
-/// `max|x| / 65534` over its group, and the sum of each 32 values of `x`. The weights are
-/// multiplied 16 at a time as integers without being decoded to memory. A group is the
-/// values one weight scale covers, 16 for Q6_K and 32 for the other types, so one large
-/// input coarsens only its own group. `x` is finite.
+/// `max|x| / 65534` over its group, and the sum of each group of `x`. The weights are
+/// multiplied 16 at a time as integers without being decoded to FP32. A group is the values
+/// one weight scale covers, 16 or 32 by the type, so one large input coarsens only its own
+/// group. `x` is finite.
 pub(super) struct PackedInput {
     ints: Vec<i16>,
     scales: Vec<f32>,
@@ -254,8 +262,9 @@ pub(super) struct PackedInput {
 
 impl PackedInput {
     /// `x` for the packed product of `ggml_type`, where this processor has one
-    /// (`avx2::available`): Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS. The other types
-    /// decode each block and multiply it (`dequant_one_block_f32`).
+    /// (`avx2::available`): Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS and the
+    /// codebook types (IQ1, IQ2 and IQ3). The other types decode each block and multiply it
+    /// (`dequant_one_block_f32`).
     pub(super) fn new(ggml_type: u32, x: &[f32]) -> Option<Self> {
         #[cfg(target_arch = "x86_64")]
         if avx2::available() {
@@ -265,6 +274,15 @@ impl PackedInput {
                 GGML_TYPE_Q4_K => (32, avx2::row_dot_q4_k),
                 GGML_TYPE_Q5_K => (32, avx2::row_dot_q5_k),
                 GGML_TYPE_Q6_K => (16, avx2::row_dot_q6_k),
+                GGML_TYPE_Q2_K => (16, super::gguf_gemm::row_dot_q2_k),
+                GGML_TYPE_Q3_K => (16, super::gguf_gemm::row_dot_q3_k),
+                GGML_TYPE_IQ2_XXS => (32, super::gguf_gemm::row_dot_iq2_xxs),
+                GGML_TYPE_IQ3_XXS => (32, super::gguf_gemm::row_dot_iq3_xxs),
+                GGML_TYPE_IQ3_S => (32, super::gguf_gemm::row_dot_iq3_s),
+                GGML_TYPE_IQ1_S => (32, super::gguf_gemm::row_dot_iq1_s),
+                GGML_TYPE_IQ2_XS => (16, super::gguf_gemm::row_dot_iq2_xs),
+                GGML_TYPE_IQ2_S => (16, super::gguf_gemm::row_dot_iq2_s),
+                GGML_TYPE_IQ1_M => (16, super::gguf_gemm::row_dot_iq1_m),
                 GGML_TYPE_IQ4_NL => (32, avx2::row_dot_iq4_nl),
                 GGML_TYPE_IQ4_XS => (32, avx2::row_dot_iq4_xs),
                 _ => return None,
@@ -273,7 +291,7 @@ impl PackedInput {
             let mut scales = vec![0f32; x.len() / group];
             // SAFETY: the processor has what `avx2` needs, and `x` is whole groups.
             unsafe { avx2::to_i16_groups(x, group, &mut ints, &mut scales) };
-            let sums = x.chunks_exact(32).map(|c| c.iter().sum()).collect();
+            let sums = x.chunks_exact(group).map(|c| c.iter().sum()).collect();
             return Some(Self { ints, scales, sums, dot });
         }
         let _ = (ggml_type, x);
@@ -312,24 +330,24 @@ pub(super) unsafe fn row_dot(
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+pub(super) mod avx2 {
     use std::arch::x86_64::*;
 
     /// Whether this processor runs this module: AVX2, FMA and F16C.
-    pub(super) fn available() -> bool {
+    pub(in crate::cpu) fn available() -> bool {
         std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
             && std::arch::is_x86_feature_detected!("f16c")
     }
 
     #[inline(always)]
-    unsafe fn f16_at(p: *const u8) -> f32 {
+    pub(in crate::cpu) unsafe fn f16_at(p: *const u8) -> f32 {
         let bits = u16::from_le_bytes([*p, *p.add(1)]);
         _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
     }
 
     #[inline(always)]
-    unsafe fn hsum(v: __m256) -> f32 {
+    pub(in crate::cpu) unsafe fn hsum(v: __m256) -> f32 {
         let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)))
@@ -373,7 +391,7 @@ mod avx2 {
     /// The eight 6-bit scales and the eight 6-bit minimums a Q4_K block packs into twelve
     /// bytes, each as eight floats.
     #[inline(always)]
-    unsafe fn q4_k_scales(s: *const u8) -> (__m256, __m256) {
+    pub(in crate::cpu) unsafe fn q4_k_scales(s: *const u8) -> (__m256, __m256) {
         let lo = (s as *const u32).read_unaligned();
         let hi = (s.add(4) as *const u32).read_unaligned();
         let ext = (s.add(8) as *const u32).read_unaligned();
@@ -441,7 +459,7 @@ mod avx2 {
 
     /// The low nibbles of sixteen bytes, then their high nibbles.
     #[inline(always)]
-    unsafe fn nibbles32(p: *const u8) -> __m256i {
+    pub(in crate::cpu) unsafe fn nibbles32(p: *const u8) -> __m256i {
         let v = _mm_loadu_si128(p as *const __m128i);
         let nibble = _mm256_set1_epi8(0x0F);
         _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v), nibble)
@@ -449,7 +467,7 @@ mod avx2 {
 
     /// Each IQ4 code of `codes` as the signed byte it stands for.
     #[inline(always)]
-    unsafe fn iq4_values(codes: __m256i) -> __m256i {
+    pub(in crate::cpu) unsafe fn iq4_values(codes: __m256i) -> __m256i {
         let table = _mm256_broadcastsi128_si256(_mm_setr_epi8(
             -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
         ));
@@ -460,7 +478,7 @@ mod avx2 {
     /// at `blk + 48`, with a fifth bit for each from bits `2c` and `2c + 1` of the 32 bytes
     /// `fifth` at `blk + 16`.
     #[inline(always)]
-    unsafe fn q5_k_pair(blk: *const u8, fifth: __m256i, c: usize) -> (__m256i, __m256i) {
+    pub(in crate::cpu) unsafe fn q5_k_pair(blk: *const u8, fifth: __m256i, c: usize) -> (__m256i, __m256i) {
         let nibble = _mm256_set1_epi8(0x0F);
         let one = _mm256_set1_epi8(1);
         let v = _mm256_loadu_si256(blk.add(48 + 32 * c) as *const __m256i);
@@ -554,7 +572,7 @@ mod avx2 {
     /// scale `ib` are nibble `ib` of the four bytes at `blk + 4` and its top two bits are
     /// bits `2 ib` and `2 ib + 1` of the two bytes at `blk + 2`.
     #[inline(always)]
-    unsafe fn iq4_xs_scales(blk: *const u8) -> [f32; 8] {
+    pub(in crate::cpu) unsafe fn iq4_xs_scales(blk: *const u8) -> [f32; 8] {
         let high = (blk.add(2) as *const u16).read_unaligned() as u32;
         let low = (blk.add(4) as *const u32).read_unaligned();
         std::array::from_fn(|ib| {
@@ -798,7 +816,7 @@ pub(super) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{as_bf16, pattern};
+    use super::super::tests::{as_bf16, finite_scales, pattern};
     use super::super::{bf, dk_bf16_gemv_fused};
     use super::*;
 
@@ -822,18 +840,26 @@ mod tests {
     /// among them.
     #[test]
     fn packed_row_products_match_the_decoded_rows() {
-        for (ggml_type, elems, bytes, scales_at) in PACKED_TYPES {
+        // Q2_K, Q3_K and the codebook types have a packed product and no vector decoder to
+        // FP32.
+        let more = [
+            (GGML_TYPE_Q2_K, 256, 84, &[80usize, 82][..]),
+            (GGML_TYPE_Q3_K, 256, 110, &[108usize][..]),
+            (GGML_TYPE_IQ2_XXS, 256, 66, &[0usize][..]),
+            (GGML_TYPE_IQ2_XS, 256, 74, &[0usize][..]),
+            (GGML_TYPE_IQ2_S, 256, 82, &[0usize][..]),
+            (GGML_TYPE_IQ3_XXS, 256, 98, &[0usize][..]),
+            (GGML_TYPE_IQ3_S, 256, 110, &[0usize][..]),
+            (GGML_TYPE_IQ1_S, 256, 50, &[0usize][..]),
+            (GGML_TYPE_IQ1_M, 256, 56, &[][..]),
+        ];
+        for (ggml_type, elems, bytes, scales_at) in PACKED_TYPES.into_iter().chain(more) {
             let k = 768usize;
             let mut row: Vec<u8> = pattern(k / elems * bytes, 71 + ggml_type)
                 .iter()
                 .map(|v| ((v + 0.5) * 255.9) as u8)
                 .collect();
-            for (b, blk) in row.chunks_exact_mut(bytes).enumerate() {
-                for (i, &at) in scales_at.iter().enumerate() {
-                    let d = half::f16::from_f32(0.004 + 0.001 * (b + i) as f32);
-                    blk[at..at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
-                }
-            }
+            finite_scales(&mut row, ggml_type, bytes, scales_at);
             let mut x = pattern(k, 72);
             for v in x.iter_mut().step_by(97) {
                 *v *= 100.0;

@@ -580,7 +580,7 @@ fn iq_signs(index: u32) -> u8 {
 /// Group `g` of the 32 groups of eight elements in a block of an IQ2 or IQ3 type: its scale,
 /// its eight magnitudes (byte `j` is element `j`'s), and its sign bits (bit `j` set makes
 /// element `j` negative). Four groups share each of a block's scales.
-#[inline]
+#[inline(always)]
 fn iq2_iq3_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, u8) {
     let (ib, l) = (g / 4, g % 4);
     let d = f16_le(blk[0], blk[1]);
@@ -639,7 +639,7 @@ fn iq2_iq3_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, u8) {
 /// Group `g` of the 32 groups of eight elements in a block of IQ1_S or IQ1_M: its scale, its
 /// eight values of -1, 0 or 1 (byte `j`, signed, is element `j`'s), and the shift added to
 /// each value before the scale multiplies it.
-#[inline]
+#[inline(always)]
 fn iq1_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, f32) {
     const DELTA: f32 = 0.125;
     let (ib, l) = (g / 4, g % 4);
@@ -669,6 +669,75 @@ fn iq1_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, f32) {
             if nibble & 8 != 0 { -DELTA } else { DELTA },
         )
     }
+}
+
+/// For each byte of sign bits, a mask whose byte `j` is all ones where bit `j` is set.
+const SIGN_BYTES: [u64; 256] = {
+    let mut masks = [0u64; 256];
+    let mut signs = 0;
+    while signs < 256 {
+        let mut j = 0;
+        while j < 8 {
+            if (signs >> j) & 1 != 0 {
+                masks[signs] |= 0xFF << (8 * j);
+            }
+            j += 1;
+        }
+        signs += 1;
+    }
+    masks
+};
+
+/// Eight magnitudes, a byte each and below 128, with the ones `signs` marks negated: byte
+/// `j` of the result, signed, is element `j`.
+#[inline(always)]
+fn negate_marked(magnitudes: u64, signs: u8) -> u64 {
+    // A byte is negated by inverting it and adding one, with no carry into the next byte.
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mask = SIGN_BYTES[signs as usize];
+    let (inverted, one) = (magnitudes ^ mask, mask & 0x0101_0101_0101_0101);
+    ((inverted & LOW7) + one) ^ (inverted & !LOW7)
+}
+
+/// One 256-element block of a codebook type (IQ1, IQ2 or IQ3) as signed bytes with a scale
+/// for each `group` of them: element `i` is `scales[i / group] * bytes[i]`, the value
+/// `dequant_one_block_f32` gives it. Returns `group`, 16 or 32, or `None` for another type.
+/// Inlined so that a caller with one type in hand gets that type's decoder alone.
+#[inline(always)]
+pub fn codebook_block_as_bytes(
+    ggml_type: u32,
+    blk: &[u8],
+    bytes: &mut [i8; 256],
+    scales: &mut [f32; 16],
+) -> Option<usize> {
+    let bytes: &mut [u8; 256] = bytemuck::cast_mut(bytes);
+    let group = match ggml_type {
+        GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S | GGML_TYPE_IQ1_S => 32,
+        GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ1_M => 16,
+        _ => return None,
+    };
+    for (g, out) in bytes.chunks_exact_mut(8).enumerate() {
+        let (scale, values) = if matches!(ggml_type, GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M) {
+            // `scale * (v + delta)` with `v` in -1, 0, 1 and `delta` an eighth either way is
+            // `scale / 8 * (8 v + 8 delta)`: the bytes are -9, -8, -7, -1, 0, 1, 7, 8 or 9.
+            let (scale, grid, delta) = iq1_group(ggml_type, blk, g);
+            let mut eighths = [0u8; 8];
+            for (j, e) in eighths.iter_mut().enumerate() {
+                *e = (8 * ((grid >> (8 * j)) as u8 as i8) + (8.0 * delta) as i8) as u8;
+            }
+            (scale * 0.125, u64::from_le_bytes(eighths))
+        } else {
+            let (scale, magnitudes, signs) = iq2_iq3_group(ggml_type, blk, g);
+            (scale, negate_marked(magnitudes, signs))
+        };
+        out.copy_from_slice(&values.to_le_bytes());
+        // Every group of eight under one scale computes the same scale; it is kept from the
+        // first, and the others' is then never computed.
+        if g * 8 % group == 0 {
+            scales[g * 8 / group] = scale;
+        }
+    }
+    Some(group)
 }
 
 /// Decodes one block of a quantized `ggml_type` into FP32: `blk` holds the block's bytes and
