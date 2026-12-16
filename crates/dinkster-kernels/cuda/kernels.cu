@@ -6778,6 +6778,9 @@ namespace {
 
 constexpr int MGPU_RING_SLOTS = 8;
 constexpr int MGPU_FLAG_STRIDE = 16; // 16 * 8 = 128-byte cache-line isolation per rank
+// 64-bit words from the barrier's ready flags to the rank failure flags in the control block of
+// `MultiGpuCommClique` (`barrier_ptrs` at word 256, `mark_rank_failed` at word 408).
+constexpr int MGPU_BARRIER_READY_TO_FAILURE_WORDS = 152;
 
 struct MgpuPeerPtrs8 {
     void* p[8];
@@ -6877,8 +6880,18 @@ __global__ void mgpu_system_barrier_kernel(
         uint64_t seq = (*local_seq_dev) + 1ULL;
         *local_seq_dev = seq;
         ready_flags[rank * MGPU_FLAG_STRIDE] = seq;
+        // A rank that failed on the host never reaches this barrier. Its failure flag ends the
+        // wait, so the host of every other rank gets its stream back and can return the error.
+        volatile uint32_t* failure_flags =
+            reinterpret_cast<volatile uint32_t*>(ready_flags + MGPU_BARRIER_READY_TO_FAILURE_WORDS);
         for (int p = 0; p < world_size; ++p) {
+            uint32_t spins = 0;
             while (ready_flags[p * MGPU_FLAG_STRIDE] < seq) {
+                if ((++spins & 255u) == 0) {
+                    for (int r = 0; r < world_size; ++r) {
+                        if (failure_flags[r] != 0) return;
+                    }
+                }
                 __nanosleep(32);
             }
         }

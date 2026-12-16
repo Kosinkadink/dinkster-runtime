@@ -299,6 +299,14 @@ def main() -> None:
     ):
         if float(up[fp_key]) < 0.9990:
             failures.append(f"Mode C {fp_key} = {up[fp_key]:.6f} < 0.9990")
+    rf = mode_c["rank_failure"]
+    if float(rf["barrier_released_after_s"]) > 5.0:
+        failures.append(
+            f"Mode C barrier waited {rf['barrier_released_after_s']:.1f} s for a failed rank"
+        )
+    for k in ("u2_r1_bf16_video_cos_after_stopped_passes", "u2_r1_bf16_audio_cos_after_stopped_passes"):
+        if float(rf[k]) < 0.99999:
+            failures.append(f"Mode C {k} = {rf[k]:.6f} < 0.99999")
 
     dit_sp = mode_c["dit_step_speed_benchmark"]
     best_dit_speedup = max(
