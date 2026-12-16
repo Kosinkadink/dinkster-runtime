@@ -24,9 +24,9 @@
 //!   `cos >= 0.9999` on both workflows).
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
-use dinkster_hal::{ComputeBackend, CudaBackend, HostRamPool, PoolUse};
-use dinkster_kernels::AttentionPrecisionPolicy;
+use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
+use dinkster_hal::{is_cancelled_error, ComputeBackend, CudaBackend, HostRamPool, PoolUse};
+use dinkster_kernels::{dk_mgpu_system_barrier, AttentionPrecisionPolicy};
 use dinkster_models::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use dinkster_models::minimax_h3::{
     parse_h3_pdd_sigmas, pdd_simple_scheduler_sigmas, pytorch_cpu_randn_f32,
@@ -43,7 +43,7 @@ use dinkster_samplers::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const VIDEO_CHANNELS: usize = 24;
 const AUDIO_CHANNELS: usize = 32;
@@ -1606,7 +1606,73 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
     eprintln!("[mode-c] (1,2) Ring BF16 cos=({u1r2_bf16_v:.6}, {u1r2_bf16_a:.6}); running (1,2) Ring FP8...");
     let (u1r2_fp8_v, u1r2_fp8_a) =
         eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(1, 2, true)?)?;
-    eprintln!("[mode-c] (1,2) Ring FP8 cos=({u1r2_fp8_v:.6}, {u1r2_fp8_a:.6}); running 4-rank (2,2)...");
+    eprintln!("[mode-c] (1,2) Ring FP8 cos=({u1r2_fp8_v:.6}, {u1r2_fp8_a:.6}); stopping a rank...");
+
+    // A rank that fails must end the pass on every rank and leave the clique usable.
+    // First the device side alone: rank 0 waits in the barrier kernel for a rank 1 that fails
+    // instead of arriving.
+    let barrier_released_s = {
+        let meet = RankRendezvous::new(2);
+        let rank0 = Arc::clone(ctx2_0.backend());
+        let t0 = Instant::now();
+        std::thread::scope(|s| -> Result<()> {
+            let waiting = s.spawn(|| -> Result<()> {
+                let be = &rank0;
+                be.bind_thread();
+                let (seq, ready) = clique_2.barrier_ptrs(0);
+                unsafe { dk_mgpu_system_barrier(seq, ready, 0, 2, be.compute_stream()) };
+                be.sync_compute()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            drop(RankPassGuard::new(&clique_2, &meet, 1));
+            waiting.join().map_err(|_| anyhow::anyhow!("the waiting rank panicked"))?
+        })?;
+        let waited = t0.elapsed().as_secs_f64();
+        clique_2.reset_sequences_sync()?;
+        waited
+    };
+    // Then through the model: rank 1 is cancelled before the pass and at three points early
+    // in it. Every pass must return, and one cancelled before it starts must return the
+    // cancellation.
+    let mut stopped_passes = Vec::new();
+    for trip_after_ms in [None, Some(2u64), Some(10), Some(40)] {
+        let rank1 = Arc::clone(ctx2_1.backend());
+        if trip_after_ms.is_none() {
+            rank1.trip_cancel();
+        }
+        let t0 = Instant::now();
+        let res = std::thread::scope(|s| {
+            if let Some(ms) = trip_after_ms {
+                let rank1 = Arc::clone(&rank1);
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    rank1.trip_cancel();
+                });
+            }
+            eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)
+        });
+        let wall_s = t0.elapsed().as_secs_f64();
+        rank1.clear_cancel();
+        let returned_cancellation = match &res {
+            Ok(_) => false,
+            Err(e) if is_cancelled_error(e) => true,
+            Err(e) => bail!("a pass with rank 1 cancelled returned another error: {e:#}"),
+        };
+        if trip_after_ms.is_none() && !returned_cancellation {
+            bail!("a pass with rank 1 cancelled before it started did not return the cancellation");
+        }
+        stopped_passes.push(serde_json::json!({
+            "rank_1_cancelled_after_ms": trip_after_ms,
+            "returned_cancellation": returned_cancellation,
+            "wall_s": wall_s,
+        }));
+    }
+    let (after_stop_v, after_stop_a) =
+        eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)?;
+    eprintln!(
+        "[mode-c] barrier released after {barrier_released_s:.3} s; (2,1) BF16 after stopped passes \
+         cos=({after_stop_v:.6}, {after_stop_a:.6}); running 4-rank (2,2)..."
+    );
 
     // 4-rank 2x2 mesh `(U=2, R=2)` across 2 lanes on GPU 0 + 2 lanes on GPU 1
     let (u2r2_bf16_v, u2r2_bf16_a, u2r2_fp8_v, u2r2_fp8_a) = {
@@ -1836,6 +1902,12 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
             "u2_r2_4rank_bf16_audio_cos": u2r2_bf16_a,
             "u2_r2_4rank_fp8_video_cos": u2r2_fp8_v,
             "u2_r2_4rank_fp8_audio_cos": u2r2_fp8_a,
+        },
+        "rank_failure": {
+            "barrier_released_after_s": barrier_released_s,
+            "stopped_passes": stopped_passes,
+            "u2_r1_bf16_video_cos_after_stopped_passes": after_stop_v,
+            "u2_r1_bf16_audio_cos_after_stopped_passes": after_stop_a,
         },
         "dit_step_speed_benchmark": {
             "shape": [vid_t_bench, lat_h_bench, lat_w_bench, aud_t_bench],
