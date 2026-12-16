@@ -281,6 +281,9 @@ pub(crate) enum ContextPassKind<'a> {
         arena_epoch: u64,
         ws_ptr: usize,
     },
+    /// On a backend that computes in host memory: every block held where it was packed for
+    /// the length of the pass.
+    HostInPlace { ws_ptr: usize, blocks: ResidentPtrs },
 }
 
 /// Guard holding either a lock-free `AddressLease` for parallel dual-stream resident execution or
@@ -297,6 +300,7 @@ impl<'a> ContextPassGuard<'a> {
         match &self.kind {
             ContextPassKind::ParallelResident { ws_ptr, .. } => *ws_ptr,
             ContextPassKind::SerializedPaged { ws_ptr, .. } => *ws_ptr,
+            ContextPassKind::HostInPlace { ws_ptr, .. } => *ws_ptr,
         }
     }
 
@@ -324,7 +328,7 @@ impl<'a> ContextPassGuard<'a> {
         drop(stem_ptrs);
         match kind {
             ContextPassKind::ParallelResident { .. } => Ok(()),
-            ContextPassKind::SerializedPaged { .. } => {
+            ContextPassKind::SerializedPaged { .. } | ContextPassKind::HostInPlace { .. } => {
                 ctx.backend().sync_compute()?;
                 ctx.leave_workspace_idle();
                 Ok(())
@@ -3639,8 +3643,21 @@ impl BlockStreamer {
         ctx.backend().bind_thread();
         ctx.check_cancelled()?;
         self.ensure_arena_linear_scratch_unlocked(ctx.backend())?;
+        if matches!(self.resident_storage, ResidentStorage::Host(_)) {
+            // Nothing is placed: the blocks are read where they were packed, and the pass
+            // keeps them in host memory.
+            let stem_ptrs = self.hold_stem()?;
+            let blocks = self.all_resident_ptrs().ok_or_else(|| {
+                anyhow::anyhow!("the weights could not all be brought into host memory for a pass")
+            })?;
+            let ws_ptr = ctx.fit_workspace(ws_bytes)?;
+            return Ok(ContextPassGuard {
+                kind: ContextPassKind::HostInPlace { ws_ptr, blocks },
+                stem_ptrs,
+            });
+        }
         let ResidentStorage::Paged(a_arc) = &self.resident_storage else {
-            bail!("enter_context_pass requires a WeightArena-backed BlockStreamer");
+            bail!("enter_context_pass requires blocks in a weight arena or read in place in host memory");
         };
 
         // 1. Try lock-free ParallelResident fast path when all blocks (and any attached stem)
@@ -3878,6 +3895,20 @@ impl BlockStreamer {
         }
         prewarm_attention_kernels();
 
+        if let ContextPassKind::HostInPlace { blocks, .. } = &guard.kind {
+            for i in 0..self.num_blocks {
+                be.check_cancelled()?;
+                if crate::runtime_ext::is_block_skipped(i) {
+                    continue;
+                }
+                let _blk_guard = crate::AttentionBlockGuard::new(i);
+                let ptr = blocks.get(i).copied().ok_or_else(|| {
+                    anyhow::anyhow!("weight block {i} is not held for the pass")
+                })?;
+                run_block(i, ptr, &be)?;
+            }
+            return Ok(());
+        }
         let (arena_id, mut arena_epoch, ctx_ws_ptr, mut num_resident, arena_opt, res_ptrs_opt) =
             match &guard.kind {
                 ContextPassKind::ParallelResident {
@@ -3901,6 +3932,7 @@ impl BlockStreamer {
                     ws_ptr,
                     ..
                 } => (*arena_id, *arena_epoch, *ws_ptr, 0, Some(arena), None),
+                ContextPassKind::HostInPlace { .. } => unreachable!("returned above"),
             };
 
         let (_arena_pass, _paged_lease) = if let Some(a) = arena_opt {
