@@ -10,16 +10,15 @@
 //! fails unless
 //! - every kernel entry the CPU encode called has a CPU implementation,
 //! - the CPU's hidden states, refined conditioning and first-step video and audio velocities
-//!   are each as accurate as CUDA's, and
+//!   each agree with the FP32 reference at `--min-cosine` or better, and
 //! - with `--host-ram-cap-gib`, the host memory pool never held more than the cap.
 //!
 //! Accuracy is measured against the reference, not between the backends. The encoder keeps
 //! its hidden states in BF16 on every backend, and over its 50 layers each backend drifts
 //! from FP32 by more than the two differ from each other at any one layer, so the backends'
 //! distance from each other says how much rounding there is and not which of them is right.
-//! A quantity passes when the CPU's cosine with the reference is at or above `--min-cosine`,
-//! or when its distance from the reference (one minus the cosine) is at most
-//! `MAX_DISTANCE_RATIO` times CUDA's.
+//! CUDA's cosine with the reference is reported beside the CPU's, so a failure shows whether
+//! the CPU backend or the encoder's BF16 hidden states are short of the floor.
 //!
 //! `--write-prompt-ids <file>` writes the prompt's token ids for the reference script and
 //! does nothing else.
@@ -51,11 +50,6 @@ const AUDIO_CHANNELS: usize = 32;
 const VID_T: usize = 3;
 const LAT_HW: usize = 16;
 const AUD_T: usize = 16;
-/// How much further from the FP32 reference than CUDA's the CPU's result may be before it
-/// counts as less accurate. Two backends that round differently are two draws of the same
-/// noise: over the encoder's depth the ratio of their distances was measured between 0.73
-/// and 1.15.
-const MAX_DISTANCE_RATIO: f64 = 1.5;
 const PROMPT: &str = "A sweeping golden-hour aerial tracking shot over rugged coastal cliffs where emerald ocean waves crash against basalt sea stacks, gulls wheel in the spray and a lighthouse beam turns slowly through the mist.";
 
 struct Args {
@@ -377,10 +371,9 @@ fn main() -> Result<()> {
 
     let mut failed: Vec<String> = Vec::new();
     for (what, cpu, cuda, _) in quantities {
-        let as_accurate = (1.0 - cpu) <= MAX_DISTANCE_RATIO * (1.0 - cuda);
-        if !(cpu >= args.min_cosine || as_accurate) {
+        if cpu < args.min_cosine {
             failed.push(format!(
-                "{what}: the CPU's cosine with the FP32 reference is {cpu:.6}, below {} and further from the reference than {MAX_DISTANCE_RATIO} times CUDA's {cuda:.6}",
+                "{what}: the CPU's cosine with the FP32 reference is {cpu:.6}, below {} (CUDA's is {cuda:.6})",
                 args.min_cosine
             ));
         }
@@ -419,7 +412,6 @@ fn main() -> Result<()> {
         "dit_ckpt": args.dit,
         "tokens": ids.len(),
         "min_cosine": args.min_cosine,
-        "max_distance_ratio": MAX_DISTANCE_RATIO,
         "reference_prefix": reference_prefix,
         "cosines": quantities.iter().map(|(what, cpu, cuda, between)| json!({
             "quantity": what,
