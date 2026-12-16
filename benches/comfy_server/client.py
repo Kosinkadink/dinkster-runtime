@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
@@ -381,6 +382,8 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
         if ballast is not None:
             ballast.stdin.close()
             ballast.wait()
+        # What the workflow saved (a video or an image per prompt) is not read by any test.
+        shutil.rmtree(out_dir, ignore_errors=True)
     return {
         "side": side,
         "device_memory_left_bytes": free_before,
