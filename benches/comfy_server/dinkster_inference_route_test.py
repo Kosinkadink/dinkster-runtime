@@ -12,10 +12,12 @@ and satisfy all pool invariants (`refused == 0`, `unclassified_bytes == 0`,
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -245,6 +247,8 @@ def main() -> None:
     import torch
 
     tmp = Path(tempfile.mkdtemp(prefix="dk_inference_route_"))
+    # The workers' output tensors, about 70 MiB a run, are compared below and not kept.
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     failures: list[str] = []
 
     def run_level(tag: str, left_gib: float | None):

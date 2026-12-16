@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import hashlib
 import json
 import os
@@ -152,6 +153,8 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
     from dinkster_runtime.patcher import DinksterBackend, DinksterH3Engine
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="dk_lora_symlink_"))
+    # Holds two copies of the LoRA file; removed when this worker process ends, pass or fail.
+    atexit.register(shutil.rmtree, tmp_dir, ignore_errors=True)
     ckpt_link = tmp_dir / "ckpt_link.safetensors"
     os.symlink(Path(ckpt).resolve(), ckpt_link)
 
@@ -689,6 +692,7 @@ def write_model_paths_yaml(args) -> tuple[Path, Path, Path]:
     the models directory and the directories of both LoRAs. Returns the temporary directory
     it is in, its path and the models directory."""
     tmp_cfg = Path(tempfile.mkdtemp(prefix="dk_lora_paths_"))
+    atexit.register(shutil.rmtree, tmp_cfg, ignore_errors=True)
     lora_dirs = sorted(
         {
             str(Path(args.models_dir).resolve() / "loras"),
