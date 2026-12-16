@@ -2542,7 +2542,7 @@ impl LlmParallelMode {
 
 /// The shards of one model on several GPUs, loaded together and generating together: the
 /// ranks of a tensor parallel workgroup, or the stages of a pipeline.
-pub struct Qwen3MultiGpuEngine {
+pub struct Qwen3LlmWorkgroup {
     mode: LlmParallelMode,
     /// What connects the shards' devices.
     clique: Option<Arc<MultiGpuCommClique>>,
@@ -2550,7 +2550,7 @@ pub struct Qwen3MultiGpuEngine {
     load_s: f64,
 }
 
-impl Qwen3MultiGpuEngine {
+impl Qwen3LlmWorkgroup {
     /// Loads the model across the first `num_gpus` devices, each with `per_gpu_budget_bytes`:
     /// as tensor parallel ranks that each hold a slice of every layer, or as pipeline stages
     /// that each hold an equal share of the layers.

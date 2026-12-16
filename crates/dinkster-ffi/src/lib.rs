@@ -12,7 +12,7 @@ use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
-    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
         refine_minimax_h3_text_embeds, refine_minimax_h3_text_embeds_with_hooks, H3Conditioning,
@@ -2701,7 +2701,7 @@ impl_window_plan_ffi!(
 // ============================================================================
 
 pub struct DkMgpuLlmHandle {
-    pub engine: Qwen3MultiGpuEngine,
+    pub engine: Qwen3LlmWorkgroup,
 }
 
 pub struct DkMgpuFluxHandle {
@@ -2754,7 +2754,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
             max_prefill_len: max_prefill_len.max(64),
             ..Default::default()
         };
-        let engine = Qwen3MultiGpuEngine::load(
+        let engine = Qwen3LlmWorkgroup::load(
             num_gpus,
             per_gpu_budget_bytes,
             LlmParallelMode::parse(mode_s),
