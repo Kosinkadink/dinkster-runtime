@@ -252,6 +252,9 @@ pub struct KernelVtable {
     pub dk_ulysses_scatter_heads_to_seq_p2p_fp8: unsafe fn(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void),
     pub dk_mgpu_allreduce_1cta_f32_to_bf16: unsafe fn(local_src_f32: *const f32, residual_bf16: *const c_void, out_bf16: *mut c_void, ring_bases_host: *const *mut c_void, local_seq_dev: *mut u64, ready_flags_dev: *mut u64, ack_flags_dev: *mut u64, rank: i32, world_size: i32, slot_stride_f32_elems: i32, count: i32, stream: *mut c_void),
     pub dk_mgpu_reduce_peers_f32_to_bf16: unsafe fn(peer_srcs_f32_host: *const *mut c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, world_size: i32, count: i64, stream: *mut c_void),
+    /// Decodes row `token_ids_dev[t]` of a `[vocab_size, dim]` table of `ggml_type` blocks into
+    /// `out_bf16[t, :]`, a token id clamped into the table. `false` when not supported.
+    pub dk_llm_embed_gather_gguf_bf16: unsafe fn(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool,
 }
 
 pub(crate) mod cpu_stubs {
@@ -1481,6 +1484,8 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_mgpu_allreduce_1cta_f32_to_bf16(_ls: *const f32, _rb: *const c_void, _ob: *mut c_void, _rbh: *const *mut c_void, _lsd: *mut u64, _rfd: *mut u64, _afd: *mut u64, _r: i32, _ws: i32, _ss: i32, _c: i32, _st: *mut c_void) {}
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_mgpu_reduce_peers_f32_to_bf16(_ps: *const *mut c_void, _rb: *const c_void, _ob: *mut c_void, _ws: i32, _c: i64, _st: *mut c_void) {}
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_embed_gather_gguf_bf16(_raw_blocks: *const u8, _ggml_type: u32, _token_ids_dev: *const i32, _out_bf16: *mut c_void, _num_tokens: i32, _vocab_size: i32, _dim: i32, _stream: *mut c_void) -> bool { false }
 }
 
 pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
@@ -1691,6 +1696,7 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_ulysses_scatter_heads_to_seq_p2p_fp8: cpu_stubs::dk_ulysses_scatter_heads_to_seq_p2p_fp8,
     dk_mgpu_allreduce_1cta_f32_to_bf16: cpu_stubs::dk_mgpu_allreduce_1cta_f32_to_bf16,
     dk_mgpu_reduce_peers_f32_to_bf16: cpu_stubs::dk_mgpu_reduce_peers_f32_to_bf16,
+    dk_llm_embed_gather_gguf_bf16: cpu_stubs::dk_llm_embed_gather_gguf_bf16,
 };
 
 #[cfg(dk_has_cuda_kernels)]
@@ -1715,6 +1721,7 @@ mod cuda_ffi {
         fn dk_ulysses_scatter_heads_to_seq_p2p_fp8(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
         fn dk_mgpu_allreduce_1cta_f32_to_bf16(local_src_f32: *const f32, residual_bf16: *const c_void, out_bf16: *mut c_void, ring_bases_host: *const *mut c_void, local_seq_dev: *mut u64, ready_flags_dev: *mut u64, ack_flags_dev: *mut u64, rank: i32, world_size: i32, slot_stride_f32_elems: i32, count: i32, stream: *mut c_void);
         fn dk_mgpu_reduce_peers_f32_to_bf16(peer_srcs_f32_host: *const *mut c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, world_size: i32, count: i64, stream: *mut c_void);
+        fn dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool;
         fn cutlass_int8_selected_config(m: i64, n: i64, k: i64) -> i32;
         fn dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize);
         fn launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
@@ -2635,6 +2642,9 @@ mod cuda_ffi {
     unsafe fn w_dk_mgpu_reduce_peers_f32_to_bf16(ps: *const *mut c_void, rb: *const c_void, ob: *mut c_void, ws: i32, c: i64, st: *mut c_void) {
         dk_mgpu_reduce_peers_f32_to_bf16(ps, rb, ob, ws, c, st)
     }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool { dk_llm_embed_gather_gguf_bf16(raw_blocks, ggml_type, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream) }
 
     pub static VTABLE: KernelVtable = KernelVtable {
         kind: BackendKind::Cuda,
@@ -2844,6 +2854,7 @@ mod cuda_ffi {
         dk_ulysses_scatter_heads_to_seq_p2p_fp8: w_dk_ulysses_scatter_heads_to_seq_p2p_fp8,
         dk_mgpu_allreduce_1cta_f32_to_bf16: w_dk_mgpu_allreduce_1cta_f32_to_bf16,
         dk_mgpu_reduce_peers_f32_to_bf16: w_dk_mgpu_reduce_peers_f32_to_bf16,
+        dk_llm_embed_gather_gguf_bf16: w_dk_llm_embed_gather_gguf_bf16,
     };
 }
 
@@ -4576,6 +4587,44 @@ mod vulkan_vtable {
     };
 }
 
+/// The CPU backend's kernels: the entries in `crate::cpu::IMPLEMENTED`, and the stub for
+/// every other entry.
+pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
+    kind: BackendKind::Cpu,
+    dk_swiglu_bf16: crate::cpu::dk_swiglu_bf16,
+    dk_add_inplace_bf16: crate::cpu::dk_add_inplace_bf16,
+    dk_rms_norm_bf16: crate::cpu::dk_rms_norm_bf16,
+    dk_qk_rms_rope_split_half_bf16: crate::cpu::dk_qk_rms_rope_split_half_bf16,
+    dk_fa2_fwd: crate::cpu::dk_fa2_fwd,
+    dk_bf16_gemv_fused: crate::cpu::dk_bf16_gemv_fused,
+    dk_llm_embed_gather_bf16: crate::cpu::dk_llm_embed_gather_bf16,
+    dk_qk_rms_rope_decode_bf16: crate::cpu::dk_qk_rms_rope_decode_bf16,
+    dk_kv_cache_write_prefill_bf16: crate::cpu::dk_kv_cache_write_prefill_bf16,
+    dk_gqa_decode_fallback_bf16: crate::cpu::dk_gqa_decode_fallback_bf16,
+    dk_llm_sample_token_bf16: crate::cpu::dk_llm_sample_token_bf16,
+    dk_copy_2d_strided_bf16: crate::cpu::dk_copy_2d_strided_bf16,
+    dk_gguf_dequant_tile: crate::cpu::dk_gguf_dequant_tile,
+    dk_gguf_gemv_fused_bf16: crate::cpu::dk_gguf_gemv_fused_bf16,
+    dk_llm_embed_gather_gguf_bf16: crate::cpu::dk_llm_embed_gather_gguf_bf16,
+    dk_add_emb_nhwc_bf16: crate::cpu::dk_add_emb_nhwc_bf16,
+    dk_bias_add_residual_bf16: crate::cpu::dk_bias_add_residual_bf16,
+    dk_cast_bf16_to_f32: crate::cpu::dk_cast_bf16_to_f32,
+    dk_concat_last_dim_bf16: crate::cpu::dk_concat_last_dim_bf16,
+    dk_geglu_bf16: crate::cpu::dk_geglu_bf16,
+    dk_groupnorm_silu_nhwc_bf16: crate::cpu::dk_groupnorm_silu_nhwc_bf16,
+    dk_im2col_2d_slice_nhwc_bf16: crate::cpu::dk_im2col_2d_slice_nhwc_bf16,
+    dk_layernorm_adaln_bf16: crate::cpu::dk_layernorm_adaln_bf16,
+    dk_masked_biased_sdpa_bf16: crate::cpu::dk_masked_biased_sdpa_bf16,
+    dk_nchw_to_nhwc_bf16: crate::cpu::dk_nchw_to_nhwc_bf16,
+    dk_nhwc_bf16_to_nchw: crate::cpu::dk_nhwc_bf16_to_nchw,
+    dk_quick_gelu_bf16: crate::cpu::dk_quick_gelu_bf16,
+    dk_silu_bf16: crate::cpu::dk_silu_bf16,
+    dk_softmax_rows_bf16: crate::cpu::dk_softmax_rows_bf16,
+    dk_transpose_to_bf16: crate::cpu::dk_transpose_to_bf16,
+    dk_upsample2x_nearest_nhwc_bf16: crate::cpu::dk_upsample2x_nearest_nhwc_bf16,
+    ..CPU_STUB_KERNEL_VTABLE
+};
+
 static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
     // 0: Cuda
     {
@@ -4633,7 +4682,7 @@ static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
         }
     },
     // 5: Cpu
-    AtomicPtr::new((&CPU_STUB_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
+    AtomicPtr::new((&CPU_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
 ];
 
 pub unsafe fn install_external_kernel_vtable(kind: BackendKind, vtable: &'static KernelVtable) {

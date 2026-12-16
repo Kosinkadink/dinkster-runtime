@@ -11,7 +11,7 @@ use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
-    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3LlmWorkgroup},
     ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
@@ -2287,7 +2287,7 @@ fn run_bench_multigpu(
 
         // 1b. Multi-GPU Tensor Parallel (`TP = num_gpus`)
         let (tp_tps, tp_gbps, tp_prefill_ms, tp_graph, tp_ids, tp_load_s) = {
-            let mut mtp = Qwen3MultiGpuEngine::load(
+            let mut mtp = Qwen3LlmWorkgroup::load(
                 num_gpus,
                 budget_bytes,
                 LlmParallelMode::TensorParallel,
@@ -2314,7 +2314,7 @@ fn run_bench_multigpu(
             6usize << 30 // 6 GiB/GPU fits 8.5 GB INT8 8B model 100% resident across 2 GPUs!
         };
         let (pp_tps, pp_prefill_ms, pp_graph, pp_ids, pp_res_layers) = {
-            let mut mpp = Qwen3MultiGpuEngine::load(
+            let mut mpp = Qwen3LlmWorkgroup::load(
                 num_gpus,
                 pp_tight_budget,
                 LlmParallelMode::PipelineParallel,

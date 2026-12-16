@@ -157,6 +157,11 @@ impl HostSliceHandle {
     pub fn is_registered(&self) -> bool {
         self.buf.is_registered()
     }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.as_slice().as_ptr()
+    }
 }
 
 pub struct DiskBlockRepacker {
@@ -1238,6 +1243,95 @@ mod tests {
         backend.sync_all()?;
         ws.release()?;
         Ok(out)
+    }
+
+    /// A backend that computes in host memory reads a model's blocks where they were
+    /// packed: they hold the file's bytes, no device memory is taken, a pass keeps them from
+    /// being given back while it reads them, and blocks given back between passes are
+    /// packed again from the checkpoint.
+    #[test]
+    fn blocks_read_in_place_on_the_cpu_are_given_back_between_passes_and_packed_again() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        HostRamPool::global().reset_stats();
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+
+        let num_blocks = 5usize;
+        // Not a whole number of pages, so a block's last page is part padding.
+        let block_bytes = (3 << 20) + 517;
+        let salt = 0x3Cu8;
+        let caps = vec![block_bytes + 4096; num_blocks];
+        let ckpt = make_temp_ckpt("cpu_in_place", num_blocks, block_bytes, salt);
+        let expected: Vec<Vec<u8>> = (0..num_blocks)
+            .map(|i| {
+                (0..block_bytes)
+                    .map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ salt)
+                    .collect()
+            })
+            .collect();
+
+        let held_before = HostRamPool::global().stats().held_host_bytes;
+        let (lens, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            &be,
+            &ckpt,
+            "test.cpu_in_place",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(lens, vec![block_bytes; num_blocks]);
+        assert_eq!(streamer.mapped_vmm_bytes(), 0, "blocks read in place took device memory");
+        let held = || HostRamPool::global().stats().held_host_bytes - held_before;
+        let one_copy = num_blocks * block_bytes;
+        assert!(
+            held() >= one_copy && held() < 2 * one_copy,
+            "expected one host copy of {one_copy} bytes, the pool holds {}",
+            held()
+        );
+
+        // `release_during` asks for every idle byte back while the pass is at block 0.
+        let read_pass = |streamer: &mut BlockStreamer, release_during: bool| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            streamer
+                .run_all(None, |i, ptr, _be| {
+                    if release_during && i == 0 {
+                        HostRamPool::global().release(usize::MAX >> 1);
+                    }
+                    out.push(
+                        unsafe { std::slice::from_raw_parts(ptr as *const u8, block_bytes) }
+                            .to_vec(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            out
+        };
+        assert!(read_pass(&mut streamer, false) == expected, "blocks read wrong after the load");
+
+        // Idle between passes, every block can be given back, and the next pass packs them
+        // again from the checkpoint.
+        let freed = HostRamPool::global().release(usize::MAX >> 1);
+        assert!(freed >= one_copy, "idle blocks were not given back: {freed} bytes freed");
+        assert_eq!(held(), 0);
+        assert!(read_pass(&mut streamer, false) == expected, "blocks packed again read wrong");
+        assert!(held() >= one_copy);
+
+        // A pass that is reading keeps its blocks.
+        assert!(read_pass(&mut streamer, true) == expected, "blocks were given back under a pass");
+        assert!(held() >= one_copy, "a pass's blocks were given back while it read them");
+
+        // Parking frees nothing, as nothing is on a device, and the next pass needs no resume.
+        assert_eq!(streamer.park_to_pinned_host().unwrap(), 0);
+        assert!(read_pass(&mut streamer, false) == expected, "blocks read wrong after a park");
+
+        drop(streamer);
+        assert_eq!(held(), 0, "dropping the model left host memory held");
+        let _ = std::fs::remove_file(&ckpt);
     }
 
     #[test]

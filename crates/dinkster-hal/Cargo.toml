@@ -15,5 +15,7 @@ vulkan = ["dep:ash"]
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+gemm.workspace = true
 half.workspace = true
+rayon.workspace = true
 ash = { version = "0.38", optional = true }
