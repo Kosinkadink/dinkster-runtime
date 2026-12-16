@@ -22,9 +22,12 @@
 #include <cfloat>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #ifdef COMFY_HAVE_CONVROT_BF16
 namespace comfy {
@@ -2143,6 +2146,26 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
 } // namespace comfy
 
 #ifndef COMFY_BUILD_CONVROT_FAST
+// Raises the dynamic shared memory limit of `kernel` on the current device to at least `bytes`.
+// CUDA keeps one limit per kernel and device, not per launch, so a launch that set its own size
+// would lower the limit under a wider launch of the same kernel from another stream.
+template <typename Kernel>
+static cudaError_t raise_dynamic_smem_limit(Kernel kernel, size_t bytes) {
+    static std::mutex lock;
+    static std::map<std::pair<const void*, int>, size_t> limits;
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) return err;
+    const void* entry = reinterpret_cast<const void*>(kernel);
+    std::lock_guard<std::mutex> guard(lock);
+    size_t& limit = limits[{entry, device}];
+    if (bytes <= limit) return cudaSuccess;
+    err = cudaFuncSetAttribute(entry, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(bytes));
+    if (err == cudaSuccess) limit = bytes;
+    return err;
+}
+
 extern "C" {
 
 void launch_quantize_int8_rowwise_kernel(
@@ -2267,9 +2290,7 @@ void launch_quantize_int8_rowwise_convrot_kernel(
 
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
         auto launch = [&](auto kernel) {
-            cudaError_t attr_err = cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem_bytes));
+            cudaError_t attr_err = raise_dynamic_smem_limit(kernel, smem_bytes);
             if (attr_err != cudaSuccess) {
                 throw std::runtime_error(
                     std::string("convrot fused kernel shared memory request (") +
@@ -3225,9 +3246,7 @@ void launch_dequantize_int8_convrot_kernel(
         (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
 
     auto launch = [&](auto kernel, auto* output_typed) {
-        cudaError_t attr_err = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(smem_bytes));
+        cudaError_t attr_err = raise_dynamic_smem_limit(kernel, smem_bytes);
         if (attr_err != cudaSuccess) {
             throw std::runtime_error(
                 std::string("convrot dequant kernel shared memory request (") +

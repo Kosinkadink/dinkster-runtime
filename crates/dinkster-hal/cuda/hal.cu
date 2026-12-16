@@ -129,6 +129,7 @@ struct WinCuDriverApi {
     using FnMemMap = CUresult (CUDAAPI *)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
     using FnMemUnmap = CUresult (CUDAAPI *)(CUdeviceptr, size_t);
     using FnMemSetAccess = CUresult (CUDAAPI *)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+    using FnModuleGetLoadingMode = CUresult (CUDAAPI *)(CUmoduleLoadingMode*);
 
     FnInit init = nullptr;
     FnDeviceGetCount device_get_count = nullptr;
@@ -150,6 +151,7 @@ struct WinCuDriverApi {
     FnMemMap vmm_map = nullptr;
     FnMemUnmap vmm_unmap = nullptr;
     FnMemSetAccess vmm_set_access = nullptr;
+    FnModuleGetLoadingMode module_get_loading_mode = nullptr;
 };
 
 static const WinCuDriverApi& get_win_cu_driver() {
@@ -185,6 +187,7 @@ static const WinCuDriverApi& get_win_cu_driver() {
         api.vmm_map = reinterpret_cast<WinCuDriverApi::FnMemMap>(load_dyn_symbol(lib, "cuMemMap"));
         api.vmm_unmap = reinterpret_cast<WinCuDriverApi::FnMemUnmap>(load_dyn_symbol(lib, "cuMemUnmap"));
         api.vmm_set_access = reinterpret_cast<WinCuDriverApi::FnMemSetAccess>(load_dyn_symbol(lib, "cuMemSetAccess"));
+        api.module_get_loading_mode = reinterpret_cast<WinCuDriverApi::FnModuleGetLoadingMode>(load_dyn_symbol(lib, "cuModuleGetLoadingMode"));
     });
     return api;
 }
@@ -216,6 +219,7 @@ static const WinCuDriverApi& get_win_cu_driver() {
 #define cuMemMap(p, sz, o, h, f) (get_win_cu_driver().vmm_map ? get_win_cu_driver().vmm_map(p, sz, o, h, f) : CUDA_ERROR_OUT_OF_MEMORY)
 #define cuMemUnmap(p, sz) (get_win_cu_driver().vmm_unmap ? get_win_cu_driver().vmm_unmap(p, sz) : CUDA_ERROR_INVALID_VALUE)
 #define cuMemSetAccess(p, sz, d, c) (get_win_cu_driver().vmm_set_access ? get_win_cu_driver().vmm_set_access(p, sz, d, c) : CUDA_ERROR_INVALID_VALUE)
+#define cuModuleGetLoadingMode(m) (get_win_cu_driver().module_get_loading_mode ? get_win_cu_driver().module_get_loading_mode(m) : CUDA_ERROR_NOT_SUPPORTED)
 #endif
 
 // ============================================================================
@@ -1819,6 +1823,22 @@ int dk_cuda_enable_p2p_clique(DkCudaContext** ctxs, int num_ctxs, int* out_all_p
     if (out_all_p2p) *out_all_p2p = (num_ctxs <= 1) ? 1 : 0;
     if (!ctxs || num_ctxs <= 0) return -1;
     if (num_ctxs == 1) return 0;
+
+    // The ranks of a workgroup wait for each other in kernels (`dk_mgpu_system_barrier`, the
+    // AllReduce kernels). When CUDA loads kernels on first use, the first launch or attribute
+    // query of a kernel holds back every kernel start on its device until the kernels running
+    // there end. A rank that waits in a kernel for a rank on the same device then waits forever
+    // once that rank's stream reaches such a kernel, so two ranks on one device are refused
+    // unless every kernel was loaded with its module. A driver without the query has no lazy
+    // loading.
+    CUmoduleLoadingMode loading = CU_MODULE_EAGER_LOADING;
+    if (cuModuleGetLoadingMode(&loading) == CUDA_SUCCESS && loading == CU_MODULE_LAZY_LOADING) {
+        for (int i = 0; i < num_ctxs; ++i) {
+            for (int j = i + 1; j < num_ctxs; ++j) {
+                if (ctxs[i] && ctxs[j] && ctxs[i]->cu_dev == ctxs[j]->cu_dev) return -2;
+            }
+        }
+    }
 
     bool all_ok = true;
     for (int i = 0; i < num_ctxs; ++i) {

@@ -1155,16 +1155,9 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 head_dim,
                 stream,
             );
-            // Barrier so regions 5..7 are free before any Ring FP8 send writes into them!
-            if r_deg > 1 {
-                dk_mgpu_system_barrier(
-                    bar_seq,
-                    bar_ready,
-                    uc.rank as i32,
-                    world_size as i32,
-                    stream,
-                );
-            }
+            // Barrier so every rank has read its regions 5..7 before a peer writes into them
+            // again: a Ring FP8 send when `R > 1`, and the reverse scatter into region 5.
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
         }
         (
             uc.peer_region(uc.rank, 0) as *const c_void,
