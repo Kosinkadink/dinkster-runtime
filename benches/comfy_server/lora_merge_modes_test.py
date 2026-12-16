@@ -65,6 +65,8 @@ def same_values(a, b) -> dict[str, object]:
     denom = float(bf.pow(2).mean().sqrt().item()) or 1.0
     rel = float((af - bf).pow(2).mean().sqrt().item()) / denom
     return {"equal": diff == 0.0, "max_abs_difference": diff, "relative_rms_error": rel}
+
+
 from memory_system_test import (  # noqa: E402
     HELD,
     SOURCE_COUNTS,
@@ -586,6 +588,80 @@ async def run_stock_loader_gives_host_memory_back(args, paths_yaml: Path, log_di
     }
 
 
+async def run_on_arrival_after_model_left_device(args, paths_yaml: Path, log_dir: Path) -> dict:
+    """Runs a workflow with a LoRA merged on arrival with one text and then with another,
+    with `--on-arrival-return-left-gib` of device memory left: too little for the diffusion
+    model beside the text encoder, so the diffusion model gives the device up whole while
+    the second text is encoded and then comes back. A fresh server then runs the second
+    text alone, where the model's weights are placed once. Both outputs for the second text
+    must be equal: the LoRA is merged into the weights that come back as it is into the
+    weights first placed. The server's log must say that the engine gave the device up,
+    so a memory level at which it does not cannot pass the check."""
+    spec = json.loads((HERE / "workflows" / "minimax_h3.json").read_text())
+    spec["prompt"]["sigmas"]["inputs"]["steps"] = 1
+    spec["prompt"]["unet"]["inputs"]["unet_name"] = "minimax_h3_fl2va_int8_convrot.safetensors"
+    prompt = mixed_lora_prompt(
+        spec, "runtime", (Path(args.secondary_lora).name, 1.0), None, lora_merge_mode="on_arrival"
+    )
+    text_inputs = [
+        (nid, name)
+        for nid, node in prompt.items()
+        for name, value in node["inputs"].items()
+        if name == "prompt" and isinstance(value, str)
+    ]
+    if not text_inputs:
+        raise RuntimeError("the workflow has no text input named prompt")
+    other = json.loads(json.dumps(prompt))
+    for nid, name in text_inputs:
+        other[nid]["inputs"][name] = "A red fox walks through fresh snow at dawn."
+
+    class SideArgs:
+        comfy_dir = args.comfy_dir
+        ffi_lib = args.ffi_lib
+        runtime_python = str(REPO / "python")
+        python = args.python
+        port = args.port + 50
+
+    left_gib = args.on_arrival_return_left_gib
+    log_path = log_dir / "on_arrival_after_model_left_device.log"
+    async with serving(SideArgs(), paths_yaml, log_path, "runtime", left_gib) as (session, base, out_dir):
+        await run_prompt(session, base, prompt)
+        first = saved_tensors(out_dir)
+        await run_prompt(session, base, other)
+        after_return = saved_tensors(out_dir)
+    gave_device_up = "engine parked for ComfyUI" in log_path.read_text(errors="replace")
+    fresh_log_path = log_dir / "on_arrival_placed_once.log"
+    async with serving(SideArgs(), paths_yaml, fresh_log_path, "runtime", left_gib) as (session, base, out_dir):
+        await run_prompt(session, base, other)
+        placed_once = saved_tensors(out_dir)
+    return {
+        "device_memory_left_gib": left_gib,
+        "engine_gave_device_up": gave_device_up,
+        "other_text_vs_first": [same_values(first[i], after_return[i]) for i in range(len(first))],
+        "after_return_vs_placed_once": [
+            same_values(placed_once[i], after_return[i]) for i in range(len(placed_once))
+        ],
+    }
+
+
+def on_arrival_after_model_left_device_failures(result: dict) -> list[str]:
+    failures = []
+    if not result["engine_gave_device_up"]:
+        failures.append(
+            "on_arrival after the model left the device: the engine did not give the device up "
+            f"with {result['device_memory_left_gib']} GiB left, so nothing was checked"
+        )
+    if all(eq["equal"] for eq in result["other_text_vs_first"]):
+        failures.append("on_arrival after the model left the device: another text gave the first text's output")
+    for idx, eq in enumerate(result["after_return_vs_placed_once"]):
+        if not eq["equal"]:
+            failures.append(
+                f"on_arrival after the model left the device: tensor {idx} differs from the same "
+                f"workflow on a server that placed the model once: {eq}"
+            )
+    return failures
+
+
 def make_turbo_lora_workflow(base_workflow: Path, lora_name: str, dst: Path) -> Path:
     spec = json.loads(base_workflow.read_text())
     prompt = spec["prompt"]
@@ -608,6 +684,34 @@ def make_turbo_lora_workflow(base_workflow: Path, lora_name: str, dst: Path) -> 
     return dst
 
 
+def write_model_paths_yaml(args) -> tuple[Path, Path, Path]:
+    """Writes the extra model paths file the servers of this test start with, which names
+    the models directory and the directories of both LoRAs. Returns the temporary directory
+    it is in, its path and the models directory."""
+    tmp_cfg = Path(tempfile.mkdtemp(prefix="dk_lora_paths_"))
+    lora_dirs = sorted(
+        {
+            str(Path(args.models_dir).resolve() / "loras"),
+            str(Path(args.turbo_lora).resolve().parent),
+            str(Path(args.secondary_lora).resolve().parent),
+        }
+    )
+    paths_yaml = tmp_cfg / "extra_model_paths.yaml"
+    models_root = Path(args.models_dir).resolve()
+    paths_yaml.write_text(
+        "dinkster_bench:\n"
+        f"  base_path: {models_root}\n"
+        "  diffusion_models: diffusion_models\n"
+        "  checkpoints: checkpoints\n"
+        "  text_encoders: text_encoders\n"
+        "  vae: vae\n"
+        "  loras: |\n"
+        + "".join(f"    {d}\n" for d in lora_dirs)
+        + f"dinkster_custom:\n  custom_nodes: {HERE / 'custom_nodes'}\n"
+    )
+    return tmp_cfg, paths_yaml, models_root
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--comfy-dir", required=True)
@@ -624,7 +728,18 @@ def main() -> None:
     )
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--port", type=int, default=8580)
+    ap.add_argument(
+        "--on-arrival-return-left-gib",
+        type=float,
+        default=8.0,
+        help="device memory left for the check of a LoRA merged on arrival after the model left the device",
+    )
     ap.add_argument("--worker-storage-modes", action="store_true")
+    ap.add_argument(
+        "--only-on-arrival-after-model-left-device",
+        action="store_true",
+        help="run that server check alone and print its result",
+    )
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--worker-out", default="")
     args = ap.parse_args()
@@ -638,6 +753,15 @@ def main() -> None:
     log_dir = out_dir / "minimax_h3_lora_merge_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
+
+    if args.only_on_arrival_after_model_left_device:
+        _, paths_yaml, _ = write_model_paths_yaml(args)
+        result = asyncio.run(run_on_arrival_after_model_left_device(args, paths_yaml, log_dir))
+        print(json.dumps(result, indent=1))
+        failures = on_arrival_after_model_left_device_failures(result)
+        for failure in failures:
+            print(failure)
+        sys.exit(1 if failures else 0)
 
     counts = lora_source_counts()
     for name, n in counts.items():
@@ -748,27 +872,7 @@ def main() -> None:
             failures.append(f"storage-modes pool {k} = {storage['end_pool'][k]}")
 
     # 2. Extra model paths YAML exposing both loras directories for ComfyUI server runs
-    tmp_cfg = Path(tempfile.mkdtemp(prefix="dk_lora_paths_"))
-    lora_dirs = sorted(
-        {
-            str(Path(args.models_dir).resolve() / "loras"),
-            str(Path(args.turbo_lora).resolve().parent),
-            str(Path(args.secondary_lora).resolve().parent),
-        }
-    )
-    paths_yaml = tmp_cfg / "extra_model_paths.yaml"
-    models_root = Path(args.models_dir).resolve()
-    paths_yaml.write_text(
-        "dinkster_bench:\n"
-        f"  base_path: {models_root}\n"
-        "  diffusion_models: diffusion_models\n"
-        "  checkpoints: checkpoints\n"
-        "  text_encoders: text_encoders\n"
-        "  vae: vae\n"
-        "  loras: |\n"
-        + "".join(f"    {d}\n" for d in lora_dirs)
-        + f"dinkster_custom:\n  custom_nodes: {HERE / 'custom_nodes'}\n"
-    )
+    tmp_cfg, paths_yaml, models_root = write_model_paths_yaml(args)
 
     # 3. Mixed per-LoRA ComfyUI server fidelity (`Load LoRA` + `Load LoRA (Bypass)`)
     mixed = asyncio.run(run_mixed_server_fidelity(args, paths_yaml, log_dir))
@@ -821,6 +925,11 @@ def main() -> None:
             failures.append(
                 f"merged_host with ComfyUI's LoRA loader: tensor {idx} differs after host memory was given back: {eq}"
             )
+
+    # A LoRA merged on arrival is merged again when the diffusion model comes back to the
+    # device after another model took its place.
+    oa_return = asyncio.run(run_on_arrival_after_model_left_device(args, paths_yaml, log_dir))
+    failures.extend(on_arrival_after_model_left_device_failures(oa_return))
 
     # 4. Real ComfyUI server step-time benchmark (`client.py`, 8-step turbo LoRA)
     # Symlink turbo LoRA into a temporary models tree so `client.py`'s own `extra_model_paths.yaml` sees it.
@@ -958,6 +1067,7 @@ def main() -> None:
             "equality": mixed["equality"],
         },
         "merged_host_with_comfyui_lora_loader": stock_loader,
+        "on_arrival_after_model_left_device": oa_return,
         "server_step_times_turbo_8step": server_speeds,
         "failures": failures,
         "passed": not failures,
