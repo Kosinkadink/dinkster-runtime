@@ -7,13 +7,17 @@
 //! error is not read as the next one's, and fails unless
 //! - CLIP-L's last hidden state, the UNet's output for the first step and the VAE decoder's
 //!   image each agree with the reference (cosine similarity),
-//! - the process never held more memory than `--max-peak-rss-ratio` times the checkpoint, and
+//! - with the three models loaded, the process holds no more memory than
+//!   `--max-loaded-rss-ratio` times the checkpoint, which is what holding the weights once
+//!   comes to, and
 //! - every kernel entry the run called has a CPU implementation.
 //!
 //! It then runs prompt to pixels on its own outputs (four Euler steps with classifier-free
 //! guidance, then the decode) and reports how close the image is to the reference's and how
 //! long it took. `--backend default` runs the same on the default hardware backend, for the
-//! numbers the CPU's are read beside; the kernel entry check is then skipped.
+//! numbers the CPU's are read beside; the kernel entry check is then skipped. The receipt
+//! also carries the peak resident memory and how far it is above the loaded models, which
+//! is the working memory of the run and follows the image size, not the checkpoint.
 //!
 //! It prints one JSON receipt, writes it to `--out-json` when given, and exits non-zero on a
 //! failed check.
@@ -44,7 +48,7 @@ struct Args {
     on_cpu: bool,
     budget_gib: f64,
     min_cosine: f64,
-    max_peak_rss_ratio: f64,
+    max_loaded_rss_ratio: f64,
     out_json: Option<PathBuf>,
     out_image: Option<PathBuf>,
 }
@@ -58,7 +62,7 @@ fn parse_args() -> Result<Args> {
         on_cpu: true,
         budget_gib: 0.0,
         min_cosine: 0.9999,
-        max_peak_rss_ratio: 1.25,
+        max_loaded_rss_ratio: 1.25,
         out_json: None,
         out_image: None,
     };
@@ -82,7 +86,7 @@ fn parse_args() -> Result<Args> {
             }
             "--budget-gib" => a.budget_gib = value.parse()?,
             "--min-cosine" => a.min_cosine = value.parse()?,
-            "--max-peak-rss-ratio" => a.max_peak_rss_ratio = value.parse()?,
+            "--max-loaded-rss-ratio" => a.max_loaded_rss_ratio = value.parse()?,
             "--out-json" => a.out_json = Some(PathBuf::from(value)),
             "--out-image" => a.out_image = Some(PathBuf::from(value)),
             other => bail!("Unknown argument: {other}"),
@@ -281,10 +285,14 @@ fn main() -> Result<()> {
     if !own_image.iter().all(|v| v.is_finite()) {
         failed.push("the prompt to pixels image is not finite".into());
     }
-    match peak_rss_ratio {
-        Some(r) if args.on_cpu && r > args.max_peak_rss_ratio => failed.push(format!(
-            "peak resident memory is {r:.3}x the checkpoint, above {}x",
-            args.max_peak_rss_ratio
+    let loaded_rss_ratio = match (rss_start, rss_loaded) {
+        (Some(start), Some(loaded)) => Some(loaded.saturating_sub(start) as f64 / ckpt_bytes as f64),
+        _ => None,
+    };
+    match loaded_rss_ratio {
+        Some(r) if args.on_cpu && r > args.max_loaded_rss_ratio => failed.push(format!(
+            "resident memory with the models loaded is {r:.3}x the checkpoint, above {}x",
+            args.max_loaded_rss_ratio
         )),
         _ => {}
     }
@@ -322,8 +330,13 @@ fn main() -> Result<()> {
         "rss_peak_bytes": rss_peak,
         "rss_anon_end_bytes": proc_status_bytes("RssAnon"),
         "rss_file_end_bytes": proc_status_bytes("RssFile"),
+        "loaded_rss_over_ckpt": loaded_rss_ratio,
+        "max_loaded_rss_ratio": args.max_loaded_rss_ratio,
         "peak_rss_over_ckpt": peak_rss_ratio,
-        "max_peak_rss_ratio": args.max_peak_rss_ratio,
+        "working_memory_bytes_above_loaded": match (rss_loaded, rss_peak) {
+            (Some(loaded), Some(peak)) => Some(peak.saturating_sub(loaded)),
+            _ => None,
+        },
         "kernel_entries_called": called,
         "kernel_entries_unsupported": unsupported,
     });
