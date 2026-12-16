@@ -560,26 +560,57 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         }
     }
 
+    // The codebook types: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S and IQ1_M, with a
+    // block's bytes. Any bytes are a block once its scale is finite.
+    let codebook_types: [(&str, u32, usize); 7] = [
+        ("iq2xxs", 16, 66),
+        ("iq2xs", 17, 74),
+        ("iq3xxs", 18, 98),
+        ("iq1s", 19, 50),
+        ("iq3s", 21, 110),
+        ("iq2s", 22, 82),
+        ("iq1m", 29, 56),
+    ];
+    let codebook_raw: Vec<Vec<u8>> = codebook_types
+        .iter()
+        .map(|&(_, ggml_type, bytes)| {
+            let mut raw: Vec<u8> = (0..n_blk256 * bytes)
+                .map(|i| ((i * 101 + (i / bytes) * 37 + ggml_type as usize * 13) % 251) as u8)
+                .collect();
+            for blk in raw.chunks_exact_mut(bytes) {
+                if ggml_type == 29 {
+                    // IQ1_M spreads its scale over the high four bits of its last four words.
+                    let d = u16::from_le_bytes(d_pos);
+                    for i in 0..4 {
+                        let at = 48 + 2 * i + 1;
+                        blk[at] = (blk[at] & 0x0F) | ((((d >> (4 * i)) & 0xF) as u8) << 4);
+                    }
+                } else {
+                    blk[..2].copy_from_slice(&d_pos);
+                }
+            }
+            raw
+        })
+        .collect();
+
     let w_gg_f32: Vec<f32> = (0..(n * k))
         .map(|i| ((i % 29) as f32 - 14.0) * 0.03125 + delta)
         .collect();
 
     let dyn_gguf_path = dir.join("unsloth_dynamic_mix.gguf");
-    write_gguf_v3(
-        &dyn_gguf_path,
-        &[
-            (
-                "f32.weight",
-                0,
-                &[k as u64, n as u64],
-                bytemuck::cast_slice(&w_gg_f32),
-            ),
-            ("q2k.weight", 10, &[k as u64, n as u64], &q2k_raw),
-            ("q3k.weight", 11, &[k as u64, n as u64], &q3k_raw),
-            ("iq4nl.weight", 20, &[k as u64, n as u64], &iq4nl_raw),
-            ("iq4xs.weight", 23, &[k as u64, n as u64], &iq4xs_raw),
-        ],
-    );
+    let codebook_names: Vec<String> = codebook_types.iter().map(|(name, _, _)| format!("{name}.weight")).collect();
+    let dims = [k as u64, n as u64];
+    let mut tensors: Vec<(&str, u32, &[u64], &[u8])> = vec![
+        ("f32.weight", 0, &dims, bytemuck::cast_slice(&w_gg_f32)),
+        ("q2k.weight", 10, &dims, &q2k_raw),
+        ("q3k.weight", 11, &dims, &q3k_raw),
+        ("iq4nl.weight", 20, &dims, &iq4nl_raw),
+        ("iq4xs.weight", 23, &dims, &iq4xs_raw),
+    ];
+    for ((name, raw), &(_, ggml_type, _)) in codebook_names.iter().zip(&codebook_raw).zip(&codebook_types) {
+        tensors.push((name, ggml_type, &dims, raw));
+    }
+    write_gguf_v3(&dyn_gguf_path, &tensors);
 
     let ref_q2k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(10, &q2k_raw, n * k).unwrap();
     let ref_q3k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(11, &q3k_raw, n * k).unwrap();
@@ -596,6 +627,26 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     let s_q3k = pack_linear(&dyn_st, "q3k", DType::BF16, None, &mut dyn_b).unwrap();
     let s_iq4nl = pack_linear(&dyn_st, "iq4nl", DType::BF16, None, &mut dyn_b).unwrap();
     let s_iq4xs = pack_linear(&dyn_st, "iq4xs", DType::BF16, None, &mut dyn_b).unwrap();
+    // A codebook layer is multiplied from its blocks, not stored dense.
+    let codebook_specs: Vec<LinearSpec> = codebook_types
+        .iter()
+        .map(|&(name, ggml_type, _)| {
+            let spec = pack_linear(&dyn_st, name, DType::BF16, None, &mut dyn_b).unwrap();
+            assert!(
+                matches!(spec.encoding, LinearEncoding::Gguf { ggml_type: t, .. } if t == ggml_type),
+                "{name} packed as {:?}",
+                spec.encoding
+            );
+            spec
+        })
+        .collect();
+    let codebook_refs: Vec<Vec<f32>> = codebook_types
+        .iter()
+        .zip(&codebook_raw)
+        .map(|(&(_, ggml_type, _), raw)| {
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(ggml_type, raw, n * k).unwrap()
+        })
+        .collect();
     let s_comb = pack_combined_linears(
         &dyn_st,
         &["f32", "q2k", "q3k", "iq4nl", "iq4xs"],
@@ -629,12 +680,16 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         ("iq4nl", &s_iq4nl, &ref_iq4nl),
         ("iq4xs", &s_iq4xs, &ref_iq4xs),
     ];
+    let mut each_type: Vec<(&str, &LinearSpec, &[f32])> = cases.to_vec();
+    for (((name, _, _), spec), w_ref) in codebook_types.iter().zip(&codebook_specs).zip(&codebook_refs) {
+        each_type.push((name, spec, w_ref));
+    }
 
     for &m in &[1usize, 16usize, 32usize] {
         let x_bf: Vec<bf16> = (0..(m * k))
             .map(|i| bf16::from_f32(((i % 23) as f32 - 11.0) * 0.08))
             .collect();
-        for (tag, spec, w_ref) in cases {
+        for &(tag, spec, w_ref) in &each_type {
             let y = run_spec_m(&be, spec, &dyn_vmm, &x_bf, m, k);
             let mut ref_y = vec![0.0f32; m * n];
             for mi in 0..m {

@@ -699,7 +699,7 @@ pub fn estimate_packed_linear_bytes(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, blk_bytes) = ggml_type_block_info(ggml_type)?;
-            if k % blk_elems == 0 {
+            if gguf_blocks_run_in_place(ggml_type) && k % blk_elems == 0 {
                 align(n * (k / blk_elems) * blk_bytes) + 256
             } else {
                 align(n * k * compute_dtype.byte_size())
@@ -1722,6 +1722,24 @@ pub fn pack_linear_to_vmm_at(
 }
 
 /// Packs a linear layer from `.safetensors` (+ optional LoRA merge) into any `BlobSink`.
+/// Whether a linear layer of `ggml_type` is multiplied from its GGUF blocks on the backend
+/// this thread is bound to. The CUDA and CPU backends decode every quantized type; the others
+/// lack the codebook types (IQ1, IQ2 and IQ3), and a layer in one of those is stored dense.
+fn gguf_blocks_run_in_place(ggml_type: u32) -> bool {
+    use dinkster_safetensors::gguf::{
+        GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS,
+    };
+    match ggml_type {
+        GGML_TYPE_IQ1_M | GGML_TYPE_IQ1_S | GGML_TYPE_IQ2_S | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_XXS
+        | GGML_TYPE_IQ3_S | GGML_TYPE_IQ3_XXS => matches!(
+            dinkster_hal::active_thread_backend_kind(),
+            dinkster_hal::BackendKind::Cuda | dinkster_hal::BackendKind::Cpu
+        ),
+        other => dinkster_safetensors::gguf::is_quantized_ggml_type(other),
+    }
+}
+
 pub fn pack_linear(
     st: &SafetensorsFile,
     prefix: &str,
@@ -2090,10 +2108,8 @@ fn pack_linear_pieces(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, _) = ggml_type_block_info(ggml_type)?;
-            let gpu_supported = matches!(
-                ggml_type,
-                2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23
-            ) && (in_features % blk_elems == 0)
+            let gpu_supported = gguf_blocks_run_in_place(ggml_type)
+                && (in_features % blk_elems == 0)
                 && lora_pair.is_none();
             if !gpu_supported {
                 // Static LoRA merge or exotic GGUF type fallback: dequantize on CPU into Dense
@@ -2745,7 +2761,7 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             })
         }
         QuantSpec::Gguf { ggml_type }
-            if matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23)
+            if gguf_blocks_run_in_place(ggml_type)
                 && prefixes.iter().all(|p| {
                     matches!(st.module_quant_spec(p), Ok(QuantSpec::Gguf { ggml_type: gt }) if gt == ggml_type)
                 }) =>
