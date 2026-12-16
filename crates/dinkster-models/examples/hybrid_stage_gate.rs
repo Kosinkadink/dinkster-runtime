@@ -5,11 +5,24 @@
 //! The gate encodes a prompt with the text encoder on the CPU, then loads the diffusion model
 //! on CUDA while the encoder is still loaded, refines the conditioning and evaluates the first
 //! step's velocity. It then encodes the same prompt with the text encoder on CUDA and repeats
-//! the refinement and the step, and fails unless
+//! the refinement and the step, and does both once more from the hidden states of the FP32
+//! reference (`benches/minimax_h3_text_encoder_fp32_reference.py`, `--reference-prefix`). It
+//! fails unless
 //! - every kernel entry the CPU encode called has a CPU implementation,
 //! - the CPU's hidden states, refined conditioning and first-step video and audio velocities
-//!   each agree with CUDA's (cosine similarity at or above `--min-cosine`), and
+//!   are each as accurate as CUDA's, and
 //! - with `--host-ram-cap-gib`, the host memory pool never held more than the cap.
+//!
+//! Accuracy is measured against the reference, not between the backends. The encoder keeps
+//! its hidden states in BF16 on every backend, and over its 50 layers each backend drifts
+//! from FP32 by more than the two differ from each other at any one layer, so the backends'
+//! distance from each other says how much rounding there is and not which of them is right.
+//! A quantity passes when the CPU's cosine with the reference is at or above `--min-cosine`,
+//! or when its distance from the reference (one minus the cosine) is at most
+//! `MAX_DISTANCE_RATIO` times CUDA's.
+//!
+//! `--write-prompt-ids <file>` writes the prompt's token ids for the reference script and
+//! does nothing else.
 //!
 //! It reports the encode time on each backend, the resident memory after the CPU encoder
 //! loaded and at its peak split into anonymous and file-backed pages, and the pool's counters.
@@ -27,6 +40,7 @@ use dinkster_models::qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder};
 use dinkster_nn::runtime_ext::AttentionConfig;
 use dinkster_nn::ExecutionContext;
 use dinkster_safetensors::SafetensorsFile;
+use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +51,11 @@ const AUDIO_CHANNELS: usize = 32;
 const VID_T: usize = 3;
 const LAT_HW: usize = 16;
 const AUD_T: usize = 16;
+/// How much further from the FP32 reference than CUDA's the CPU's result may be before it
+/// counts as less accurate. Two backends that round differently are two draws of the same
+/// noise: over the encoder's depth the ratio of their distances was measured between 0.73
+/// and 1.15.
+const MAX_DISTANCE_RATIO: f64 = 1.5;
 const PROMPT: &str = "A sweeping golden-hour aerial tracking shot over rugged coastal cliffs where emerald ocean waves crash against basalt sea stacks, gulls wheel in the spray and a lighthouse beam turns slowly through the mist.";
 
 struct Args {
@@ -47,7 +66,15 @@ struct Args {
     budget_gib: f64,
     host_ram_cap_gib: Option<f64>,
     min_cosine: f64,
+    reference_prefix: Option<String>,
+    write_prompt_ids: Option<PathBuf>,
     out_json: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    prompt_ids: Vec<i64>,
+    hidden_size: usize,
 }
 
 fn parse_args() -> Result<Args> {
@@ -61,6 +88,8 @@ fn parse_args() -> Result<Args> {
         budget_gib: 0.0,
         host_ram_cap_gib: None,
         min_cosine: 0.9999,
+        reference_prefix: None,
+        write_prompt_ids: None,
         out_json: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -79,6 +108,8 @@ fn parse_args() -> Result<Args> {
             "--budget-gib" => a.budget_gib = value.parse()?,
             "--host-ram-cap-gib" => a.host_ram_cap_gib = Some(value.parse()?),
             "--min-cosine" => a.min_cosine = value.parse()?,
+            "--reference-prefix" => a.reference_prefix = Some(value.clone()),
+            "--write-prompt-ids" => a.write_prompt_ids = Some(PathBuf::from(value)),
             "--out-json" => a.out_json = Some(PathBuf::from(value)),
             other => bail!("Unknown argument: {other}"),
         }
@@ -86,6 +117,9 @@ fn parse_args() -> Result<Args> {
     }
     a.text_encoder = text_encoder.context("--text-encoder-ckpt is required")?;
     a.dit = dit.context("--dit-ckpt is required")?;
+    if a.write_prompt_ids.is_none() && a.reference_prefix.is_none() {
+        bail!("--reference-prefix is required: the gate measures accuracy against the FP32 reference");
+    }
     if a.tokens == 0 {
         bail!("--tokens must be at least 1");
     }
@@ -203,7 +237,33 @@ fn main() -> Result<()> {
         ids = tokenizer.encode_t2va(&text)?.0;
     }
     ids.truncate(args.tokens);
+    if let Some(path) = &args.write_prompt_ids {
+        std::fs::write(path, serde_json::to_string(&ids)? + "\n")
+            .with_context(|| format!("writing {}", path.display()))?;
+        return Ok(());
+    }
     let tags = vec![1i64; ids.len()];
+    let reference_prefix = args.reference_prefix.as_deref().unwrap_or_default();
+    let reference: Reference = serde_json::from_str(
+        &std::fs::read_to_string(format!("{reference_prefix}.json"))
+            .with_context(|| format!("reading {reference_prefix}.json"))?,
+    )?;
+    if reference.prompt_ids != ids {
+        bail!("{reference_prefix}.json was made for other token ids than this prompt's");
+    }
+    let reference_hidden: Vec<f32> = std::fs::read(format!("{reference_prefix}.hidden.f32"))
+        .with_context(|| format!("reading {reference_prefix}.hidden.f32"))?
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if reference_hidden.len() != ids.len() * reference.hidden_size {
+        bail!(
+            "{reference_prefix}.hidden.f32 holds {} values, not {} tokens of {}",
+            reference_hidden.len(),
+            ids.len(),
+            reference.hidden_size
+        );
+    }
 
     let text_encoder_bytes = std::fs::metadata(&args.text_encoder)?.len();
     let budget_bytes = if args.budget_gib > 0.0 {
@@ -220,6 +280,12 @@ fn main() -> Result<()> {
     let cpu_encoder = Qwen3VlEncoder::load(&cpu_backend, &args.text_encoder)?;
     let cpu_load_s = t.elapsed().as_secs_f64();
     let hidden_size = cpu_encoder.arch().hidden_size;
+    if hidden_size != reference.hidden_size {
+        bail!(
+            "the reference's hidden states are {} wide, the text encoder's {hidden_size}",
+            reference.hidden_size
+        );
+    }
     let mut cpu_ctx = ExecutionContext::new_lane(&cpu_backend)?;
     let t = Instant::now();
     let cpu_hidden = cpu_encoder
@@ -277,23 +343,46 @@ fn main() -> Result<()> {
     let cuda_encode_s = t.elapsed().as_secs_f64();
     drop(cuda_encoder);
     let from_cuda = first_step(&dit, &mut cuda_ctx, &cuda_hidden, &tags, sigma0)?;
+    let from_reference = first_step(&dit, &mut cuda_ctx, &reference_hidden, &tags, sigma0)?;
     let pool_end = pool.stats();
 
-    let hidden_cosine = cosine(&cpu_hidden, &cuda_hidden);
-    let hidden_per_token_cosine = per_token_mean_cosine(&cpu_hidden, &cuda_hidden, hidden_size);
-    let refined_cosine = cosine(&from_cpu.refined, &from_cuda.refined);
-    let video_cosine = cosine(&from_cpu.video_velocity, &from_cuda.video_velocity);
-    let audio_cosine = cosine(&from_cpu.audio_velocity, &from_cuda.audio_velocity);
+    // Each quantity as (name, CPU against the reference, CUDA against the reference, CPU
+    // against CUDA). The hidden states are compared token by token.
+    let quantities = [
+        (
+            "text encoder hidden states, mean over tokens",
+            per_token_mean_cosine(&cpu_hidden, &reference_hidden, hidden_size),
+            per_token_mean_cosine(&cuda_hidden, &reference_hidden, hidden_size),
+            per_token_mean_cosine(&cpu_hidden, &cuda_hidden, hidden_size),
+        ),
+        (
+            "refined conditioning",
+            cosine(&from_cpu.refined, &from_reference.refined),
+            cosine(&from_cuda.refined, &from_reference.refined),
+            cosine(&from_cpu.refined, &from_cuda.refined),
+        ),
+        (
+            "first step video velocity",
+            cosine(&from_cpu.video_velocity, &from_reference.video_velocity),
+            cosine(&from_cuda.video_velocity, &from_reference.video_velocity),
+            cosine(&from_cpu.video_velocity, &from_cuda.video_velocity),
+        ),
+        (
+            "first step audio velocity",
+            cosine(&from_cpu.audio_velocity, &from_reference.audio_velocity),
+            cosine(&from_cuda.audio_velocity, &from_reference.audio_velocity),
+            cosine(&from_cpu.audio_velocity, &from_cuda.audio_velocity),
+        ),
+    ];
 
     let mut failed: Vec<String> = Vec::new();
-    for (what, cos) in [
-        ("text encoder hidden states, mean over tokens", hidden_per_token_cosine),
-        ("refined conditioning", refined_cosine),
-        ("first step video velocity", video_cosine),
-        ("first step audio velocity", audio_cosine),
-    ] {
-        if !(cos >= args.min_cosine) {
-            failed.push(format!("{what}: cosine {cos:.6} is below {}", args.min_cosine));
+    for (what, cpu, cuda, _) in quantities {
+        let as_accurate = (1.0 - cpu) <= MAX_DISTANCE_RATIO * (1.0 - cuda);
+        if !(cpu >= args.min_cosine || as_accurate) {
+            failed.push(format!(
+                "{what}: the CPU's cosine with the FP32 reference is {cpu:.6}, below {} and further from the reference than {MAX_DISTANCE_RATIO} times CUDA's {cuda:.6}",
+                args.min_cosine
+            ));
         }
     }
     if !unsupported.is_empty() {
@@ -330,11 +419,14 @@ fn main() -> Result<()> {
         "dit_ckpt": args.dit,
         "tokens": ids.len(),
         "min_cosine": args.min_cosine,
-        "hidden_cosine": hidden_cosine,
-        "hidden_per_token_mean_cosine": hidden_per_token_cosine,
-        "refined_conditioning_cosine": refined_cosine,
-        "first_step_video_velocity_cosine": video_cosine,
-        "first_step_audio_velocity_cosine": audio_cosine,
+        "max_distance_ratio": MAX_DISTANCE_RATIO,
+        "reference_prefix": reference_prefix,
+        "cosines": quantities.iter().map(|(what, cpu, cuda, between)| json!({
+            "quantity": what,
+            "cpu_against_fp32_reference": cpu,
+            "cuda_against_fp32_reference": cuda,
+            "cpu_against_cuda": between,
+        })).collect::<Vec<_>>(),
         "cpu_text_encoder_load_s": cpu_load_s,
         "cpu_text_encoder_encode_s": cpu_encode_s,
         "cuda_text_encoder_load_s": cuda_load_s,
