@@ -2198,12 +2198,7 @@ impl BlockStreamer {
                 if let (Ok(ws_m), Ok(df_m)) = (&ws_res, &df_res) {
                     if let Some((be, _, df_ref, oa)) = ctrl.on_arrival_plan_mut() {
                         if (!df_was_active || *df_m || !prev_uploaded) && df_need > 0 {
-                            let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
-                            up = df_ref
-                                .copy_from_host_async(0, p_slice, be.compute_stream())
-                                .map(|()| {
-                                    oa.dev_factors_uploaded = true;
-                                });
+                            up = oa.upload_factors(be, df_ref);
                         } else {
                             oa.dev_factors_uploaded = prev_uploaded || df_need == 0;
                         }

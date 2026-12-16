@@ -2915,7 +2915,7 @@ impl WeightArena {
             Some(source) => source.verify().and_then(|()| {
                 let dirty = ctrl.merged_host_dirty().clone();
                 let only: std::collections::HashSet<usize> = lost.iter().copied().collect();
-                ctrl.compute_merged_host_updates(&source.ckpt, &source.hooks, &dirty, Some(&only))
+                ctrl.compute_merged_host_updates(&source.ckpt, &source.loras.hooks, &dirty, Some(&only))
             }),
             None => Err(anyhow::anyhow!(
                 "merged weight blocks were given back and what they were merged from was not kept"

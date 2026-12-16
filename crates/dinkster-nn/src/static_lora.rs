@@ -18,10 +18,13 @@
 //!    are kept, and before the model next runs the block is read from the checkpoint and
 //!    merged again.
 
-use crate::adapter_hooks::{open_lora_sources, AdapterHookSpec};
+use crate::adapter_hooks::{open_lora_sources, AdapterHookSpec, OpenedLoraSource};
+use crate::shared_host::{AccountedHostBuffer, DiskSourceStamp, NEXT_SHARED_HOST_ID};
 use crate::{par_copy_bytes, read_fp8_weight_scale_vec, LinearEncoding, LinearSpec};
-use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
+use anyhow::{bail, Context, Result};
+use dinkster_hal::{
+    CudaBackend, DType, HostRamPool, HostRamReclaimer, ManagedWorkspace, PinnedHostBuffer,
+};
 use dinkster_kernels::{dk_dequant_convrot_i8_to_bf16, dk_rotate_quant_bf16_to_i8};
 use dinkster_safetensors::{
     deterministic_layer_seed, release_open_file_pages, LoraPair,
@@ -32,7 +35,8 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Row chunk height used for in-place INT8 GPU LoRA merging. At `MERGE_ROW_CHUNK = 4096` and
 /// `K <= 7168`, `w_bf16` scratch is `42..56 MiB`, staying hot inside L2 cache across dequant,
@@ -138,6 +142,8 @@ fn extract_unfolded_bf16_b_and_at(pair: &LoraPair<'_>, dst_b: &mut [u8], dst_at:
 
 #[derive(Debug, Clone)]
 pub(crate) struct FactorSlice {
+    /// Which of the plan's LoRAs the pair comes from.
+    pub hook: usize,
     pub rank: usize,
     pub scale: f32,
     pub b_off: usize,
@@ -154,8 +160,166 @@ pub(crate) struct ActiveOnArrivalSite {
     pub factors: Vec<FactorSlice>,
 }
 
+/// The LoRAs something was made from, and the size and modification time of their files then.
+#[derive(Clone)]
+pub(crate) struct LoraSource {
+    pub(crate) hooks: Vec<AdapterHookSpec>,
+    files: Vec<DiskSourceStamp>,
+}
+
+impl LoraSource {
+    /// Fails when a LoRA file cannot be found.
+    pub(crate) fn capture(hooks: &[AdapterHookSpec]) -> Result<Self> {
+        let files = hooks
+            .iter()
+            .flat_map(|h| match &h.file_pairs {
+                Some(pairs) => pairs.files().to_vec(),
+                None => vec![h.path.clone()],
+            })
+            .map(|path| DiskSourceStamp::capture(&path))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            hooks: hooks.to_vec(),
+            files,
+        })
+    }
+
+    /// Fails when a LoRA file changed since `capture`. One `stat` per file.
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.files.iter().try_for_each(|f| f.verify())
+    }
+}
+
+/// The host copy of an `OnArrivalPlan`'s LoRA factors, which the device copy is made from.
+/// It is kept while host memory allows. `HostRamPool` counts it and takes it when host
+/// memory is short, and the plan builds it again from the LoRA files at its next upload.
+pub(crate) struct HostFactors {
+    id: usize,
+    last_tick: AtomicU64,
+    held_bytes: AtomicUsize,
+    /// Locked for as long as an upload reads the copy, so the pool never takes it mid-copy.
+    buf: Mutex<Option<Arc<AccountedHostBuffer>>>,
+}
+
+impl HostFactors {
+    fn new(buf: PinnedHostBuffer) -> Arc<Self> {
+        let pool = HostRamPool::global();
+        let this = Arc::new(Self {
+            id: NEXT_SHARED_HOST_ID.fetch_add(1, Ordering::Relaxed),
+            last_tick: AtomicU64::new(pool.next_tick()),
+            held_bytes: AtomicUsize::new(buf.host_mapped_bytes()),
+            buf: Mutex::new(Some(AccountedHostBuffer::new(buf))),
+        });
+        let as_reclaimer: Arc<dyn HostRamReclaimer> = this.clone();
+        pool.register_holder(Arc::downgrade(&as_reclaimer));
+        this
+    }
+}
+
+impl HostRamReclaimer for HostFactors {
+    fn host_holder_id(&self) -> usize {
+        self.id
+    }
+
+    fn last_used_tick(&self) -> u64 {
+        self.last_tick.load(Ordering::Relaxed)
+    }
+
+    fn is_active_in_dma(&self) -> bool {
+        self.buf.try_lock().is_err()
+    }
+
+    fn can_evict_to_disk(&self) -> bool {
+        true
+    }
+
+    fn held_host_bytes(&self) -> usize {
+        self.held_bytes.load(Ordering::Acquire)
+    }
+
+    fn registered_pinned_bytes(&self) -> usize {
+        match self.buf.try_lock().as_deref() {
+            Ok(Some(buf)) if buf.is_registered() => buf.accounted_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize {
+        match self.buf.try_lock().as_deref() {
+            Ok(Some(buf)) if target_bytes > 0 && buf.is_registered() => buf.inner().unregister_shared(),
+            _ => 0,
+        }
+    }
+
+    fn evict_host_to_disk(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let Ok(mut held) = self.buf.try_lock() else {
+            return 0;
+        };
+        match held.take() {
+            Some(buf) => {
+                self.held_bytes.store(0, Ordering::Release);
+                buf.accounted_bytes()
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Builds the host copy of the factors of `sites_by_block`: each pair read from its LoRA and
+/// written at the offsets its `FactorSlice` names, as BF16 `B` and `A^T`.
+fn build_host_factors(
+    backend: &CudaBackend,
+    sources: &[OpenedLoraSource],
+    sites_by_block: &[Vec<ActiveOnArrivalSite>],
+    bytes: usize,
+) -> Result<PinnedHostBuffer> {
+    struct Job<'a> {
+        pair: LoraPair<'a>,
+        b_off: usize,
+        b_len: usize,
+        at_off: usize,
+        at_len: usize,
+    }
+    let mut jobs: Vec<Job<'_>> = Vec::new();
+    for site in sites_by_block.iter().flatten() {
+        let (n, k) = (site.spec.out_features, site.spec.in_features);
+        for f in &site.factors {
+            let pair = sources[f.hook]
+                .get_pair(&site.checkpoint_prefix)?
+                .filter(|p| p.rank == f.rank && p.out_features == n && p.in_features == k)
+                .with_context(|| {
+                    format!("a LoRA no longer holds the pair it gave for '{}'", site.checkpoint_prefix)
+                })?;
+            jobs.push(Job {
+                pair,
+                b_off: f.b_off,
+                b_len: n * f.rank * 2,
+                at_off: f.at_off,
+                at_len: k * f.rank * 2,
+            });
+        }
+    }
+    let mut pinned = PinnedHostBuffer::alloc_huge_unpinned(bytes)?;
+    let base_addr = pinned.as_mut_slice().as_mut_ptr() as usize;
+    jobs.par_iter().try_for_each(|job| -> Result<()> {
+        unsafe {
+            let dst_b = std::slice::from_raw_parts_mut((base_addr + job.b_off) as *mut u8, job.b_len);
+            let dst_at = std::slice::from_raw_parts_mut((base_addr + job.at_off) as *mut u8, job.at_len);
+            extract_unfolded_bf16_b_and_at(&job.pair, dst_b, dst_at)
+        }
+    })?;
+    backend.bind_thread();
+    pinned.try_register_cuda();
+    Ok(pinned)
+}
+
 pub(crate) struct OnArrivalPlan {
-    pub pinned: PinnedHostBuffer,
+    host: Arc<HostFactors>,
+    /// The LoRAs the factors come from, to build the host copy again.
+    source: LoraSource,
     pub factors_bytes_len: usize,
     pub dev_factors_uploaded: bool,
     pub sites_by_block: Vec<Vec<ActiveOnArrivalSite>>,
@@ -164,6 +328,49 @@ pub(crate) struct OnArrivalPlan {
     /// Indexed by `site_idx`: last `OpPaging` page generation merged for this site.
     pub op_merged_gen: Vec<u64>,
     pub max_scratch_bytes: usize,
+}
+
+impl OnArrivalPlan {
+    /// Copies the factors to `dev` and waits for the copy, so the host copy is free to be
+    /// given back at any time afterwards. Builds the host copy again from the LoRA files
+    /// when it was given back.
+    pub(crate) fn upload_factors(&mut self, backend: &CudaBackend, dev: &ManagedWorkspace) -> Result<()> {
+        let pool = HostRamPool::global();
+        let mut held = self.host.buf.lock().unwrap();
+        if held.is_none() {
+            self.source
+                .verify()
+                .context("a LoRA file changed since its factors were read for the merge on arrival")?;
+            pool.ensure_host_ram_budget(self.factors_bytes_len, self.host.id);
+            let began = std::time::Instant::now();
+            let (sources, opened_files) = open_lora_sources(&self.source.hooks)?;
+            let buf = build_host_factors(backend, &sources, &self.sites_by_block, self.factors_bytes_len)?;
+            drop(sources);
+            if opened_files {
+                release_open_file_pages();
+            }
+            if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
+                eprintln!(
+                    "[lora] read {} MiB of factors from the LoRA files again in {:.0} ms",
+                    self.factors_bytes_len >> 20,
+                    began.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            pool.note_reload(buf.host_mapped_bytes());
+            self.host.held_bytes.store(buf.host_mapped_bytes(), Ordering::Release);
+            *held = Some(AccountedHostBuffer::new(buf));
+        }
+        self.host.last_tick.store(pool.next_tick(), Ordering::Relaxed);
+        let buf = held.as_ref().expect("the host copy was just made");
+        dev.copy_from_host_async(
+            0,
+            &buf.as_slice()[..self.factors_bytes_len],
+            backend.compute_stream(),
+        )?;
+        backend.sync_compute()?;
+        self.dev_factors_uploaded = true;
+        Ok(())
+    }
 }
 
 fn scratch_bytes_for_site(spec: &LinearSpec, _factors: &[FactorSlice]) -> usize {
@@ -316,9 +523,7 @@ pub(crate) fn ensure_dev_factors_ready(
     let was_active = dev_factors.take_active();
     let moved = dev_factors.fit(oa.factors_bytes_len)?;
     if !was_active || moved || !oa.dev_factors_uploaded {
-        let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
-        dev_factors.copy_from_host_async(0, p_slice, backend.compute_stream())?;
-        oa.dev_factors_uploaded = true;
+        oa.upload_factors(backend, dev_factors)?;
     }
     Ok(())
 }
@@ -354,35 +559,23 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
 #[derive(Clone)]
 pub(crate) struct MergedHostSource {
     pub(crate) ckpt: std::path::PathBuf,
-    pub(crate) hooks: Vec<AdapterHookSpec>,
-    lora_files: Vec<crate::shared_host::DiskSourceStamp>,
+    pub(crate) loras: LoraSource,
 }
 
 impl MergedHostSource {
-    /// Notes the size and modification time of each LoRA file. Fails when one cannot be found.
+    /// Fails when a LoRA file cannot be found.
     pub(crate) fn capture(ckpt: &Path, hooks: &[AdapterHookSpec]) -> Result<Self> {
-        let lora_files = hooks
-            .iter()
-            .flat_map(|h| match &h.file_pairs {
-                Some(pairs) => pairs.files().to_vec(),
-                None => vec![h.path.clone()],
-            })
-            .map(|path| crate::shared_host::DiskSourceStamp::capture(&path))
-            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             ckpt: ckpt.to_path_buf(),
-            hooks: hooks.to_vec(),
-            lora_files,
+            loras: LoraSource::capture(hooks)?,
         })
     }
 
     /// Fails when a LoRA file changed since the merge: blocks that kept the merge would no
     /// longer match blocks merged again.
     pub(crate) fn verify(&self) -> Result<()> {
-        use anyhow::Context;
-        self.lora_files
-            .iter()
-            .try_for_each(|f| f.verify())
+        self.loras
+            .verify()
             .context("a LoRA file changed since it was merged into weights that were given back")
     }
 }
@@ -497,21 +690,15 @@ impl StaticLoraArenaController {
         if hooks.is_empty() || self.sites.is_empty() {
             return Ok((None, 0));
         }
+        // The files are noted before they are read, so a file that changes while it is read
+        // is caught when the factors are read again.
+        let source = LoraSource::capture(hooks)?;
         let (sources, opened_files) = open_lora_sources(hooks)?;
         let align = |v: usize| (v + 255) & !255;
-
-        struct RawJob<'a> {
-            pair: LoraPair<'a>,
-            b_off: usize,
-            b_len: usize,
-            at_off: usize,
-            at_len: usize,
-        }
 
         let mut total_bytes = 0usize;
         let mut active_sites_by_block: Vec<Vec<ActiveOnArrivalSite>> =
             (0..self.num_blocks).map(|_| Vec::new()).collect();
-        let mut jobs: Vec<RawJob<'_>> = Vec::new();
         let mut matched_sites = 0usize;
         let mut max_scratch = 0usize;
 
@@ -522,7 +709,7 @@ impl StaticLoraArenaController {
             let n = site.spec.out_features;
             let k = site.spec.in_features;
             let mut factors = Vec::new();
-            for (src, h) in sources.iter().zip(hooks.iter()) {
+            for (hook, (src, h)) in sources.iter().zip(hooks.iter()).enumerate() {
                 if h.strength_model == 0.0 {
                     continue;
                 }
@@ -539,17 +726,11 @@ impl StaticLoraArenaController {
                         let at_off = total_bytes;
                         total_bytes = align(at_off + at_len);
                         factors.push(FactorSlice {
+                            hook,
                             rank: pair.rank,
                             scale,
                             b_off,
                             at_off,
-                        });
-                        jobs.push(RawJob {
-                            pair,
-                            b_off,
-                            b_len,
-                            at_off,
-                            at_len,
                         });
                     }
                 }
@@ -575,19 +756,9 @@ impl StaticLoraArenaController {
             return Ok((None, 0));
         }
 
-        let mut pinned = PinnedHostBuffer::alloc_huge_unpinned(total_bytes.max(4096))?;
-        let base_addr = pinned.as_mut_slice().as_mut_ptr() as usize;
-        jobs.par_iter().try_for_each(|job| -> Result<()> {
-            unsafe {
-                let dst_b = std::slice::from_raw_parts_mut((base_addr + job.b_off) as *mut u8, job.b_len);
-                let dst_at = std::slice::from_raw_parts_mut((base_addr + job.at_off) as *mut u8, job.at_len);
-                extract_unfolded_bf16_b_and_at(&job.pair, dst_b, dst_at)
-            }
-        })?;
-        self.backend.bind_thread();
-        pinned.try_register_cuda();
-
-        drop(jobs);
+        let factors_bytes_len = total_bytes.max(4096);
+        HostRamPool::global().ensure_host_ram_budget(factors_bytes_len, usize::MAX);
+        let pinned = build_host_factors(&self.backend, &sources, &active_sites_by_block, factors_bytes_len)?;
         drop(sources);
         if opened_files {
             release_open_file_pages();
@@ -595,8 +766,9 @@ impl StaticLoraArenaController {
 
         Ok((
             Some(OnArrivalPlan {
-                pinned,
-                factors_bytes_len: total_bytes.max(4096),
+                host: HostFactors::new(pinned),
+                source,
+                factors_bytes_len,
                 dev_factors_uploaded: false,
                 sites_by_block: active_sites_by_block,
                 resident_merged: vec![false; self.sites.len()],
@@ -625,14 +797,13 @@ impl StaticLoraArenaController {
         only_blocks: Option<&HashSet<usize>>,
     ) -> Result<(usize, HashSet<usize>, Vec<(usize, usize, Vec<u8>)>)> {
         self.backend.bind_thread();
-        let (plan_opt, matched) = self.compile_on_arrival(hooks)?;
+        let (mut plan_opt, matched) = self.compile_on_arrival(hooks)?;
         let mut new_dirty = HashSet::new();
         let mut site_factors: Vec<Option<Vec<FactorSlice>>> = vec![None; self.sites.len()];
         let stream = self.backend.compute_stream();
-        if let Some(ref plan) = plan_opt {
-            let p_slice = &plan.pinned.as_slice()[..plan.factors_bytes_len];
-            self.dev_factors.fit(p_slice.len())?;
-            self.dev_factors.copy_from_host_async(0, p_slice, stream)?;
+        if let Some(plan) = plan_opt.as_mut() {
+            self.dev_factors.fit(plan.factors_bytes_len)?;
+            plan.upload_factors(&self.backend, &self.dev_factors)?;
             for blk_sites in &plan.sites_by_block {
                 for s in blk_sites {
                     new_dirty.insert(s.site_idx);

@@ -320,6 +320,16 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
     except RuntimeError:
         pair_without_file_refused = True
 
+    # Merged on arrival, the LoRA's factors are kept on the host for the next upload to the
+    # device. They are counted with the weights, given back with them when host memory is
+    # asked for, and read from the LoRA file again before the model next runs.
+    engine.set_static_lora_merge(
+        "on_arrival", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
+    )
+    oa_factors_out = eval_once()
+    oa_factors_given_back = give_all_host_copies_back()
+    oa_factors_again_out = eval_once()
+
     engine.clear_static_lora_merge()
     mh_cleared_out = eval_once()
 
@@ -372,6 +382,14 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
                     ),
                 },
                 "pair_without_file_refused": pair_without_file_refused,
+                "on_arrival_factors": {
+                    "lora_file_bytes": os.path.getsize(lora_path),
+                    "vs_first_on_arrival_max_abs_diff": float((oa_factors_out - oa_half_out).abs().max().item()),
+                    "given_back": oa_factors_given_back,
+                    "after_given_back_vs_before_max_abs_diff": float(
+                        (oa_factors_again_out - oa_factors_out).abs().max().item()
+                    ),
+                },
                 "merged_host_clear_vs_base_max_abs_diff": float((mh_cleared_out - base_out).abs().max().item()),
                 "end_pool": pool,
             },
@@ -659,6 +677,16 @@ def main() -> None:
         )
     if not storage["merged_host_changed_lora_file_refused"]:
         failures.append("merged_host merged a changed LoRA file again into blocks given back")
+    oa_factors = storage["on_arrival_factors"]
+    if oa_factors["given_back"]["held_host_bytes_parked"] < one_copy + oa_factors["lora_file_bytes"] // 4:
+        failures.append(
+            f"on_arrival LoRA factors are not counted with the host copies: {oa_factors['given_back']} "
+            f"for a model of {one_copy}"
+        )
+    if oa_factors["given_back"]["held_host_bytes_after"]:
+        failures.append(f"on_arrival LoRA factors were not given back when asked for: {oa_factors['given_back']}")
+    if oa_factors["vs_first_on_arrival_max_abs_diff"] != 0.0 or oa_factors["after_given_back_vs_before_max_abs_diff"] != 0.0:
+        failures.append(f"on_arrival after its factors were given back changed the model's output: {oa_factors}")
     if not storage["pair_without_file_refused"]:
         failures.append("a LoRA pair that names no file was accepted")
     if not storage["merged_host_pairs_held_in_tensors"]["written_to_one_file_of_its_own"]:

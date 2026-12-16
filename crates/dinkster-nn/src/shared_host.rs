@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::UNIX_EPOCH;
 
-static NEXT_SHARED_HOST_ID: AtomicUsize = AtomicUsize::new(1);
+/// The next `HostRamReclaimer::host_holder_id` of this crate's holders of host memory.
+pub(crate) static NEXT_SHARED_HOST_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// Fast (`< 5 us`) file identity stamp checked before reloading any `EvictedToDisk` block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
