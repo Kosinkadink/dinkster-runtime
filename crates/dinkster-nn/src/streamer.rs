@@ -2198,12 +2198,7 @@ impl BlockStreamer {
                 if let (Ok(ws_m), Ok(df_m)) = (&ws_res, &df_res) {
                     if let Some((be, _, df_ref, oa)) = ctrl.on_arrival_plan_mut() {
                         if (!df_was_active || *df_m || !prev_uploaded) && df_need > 0 {
-                            let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
-                            up = df_ref
-                                .copy_from_host_async(0, p_slice, be.compute_stream())
-                                .map(|()| {
-                                    oa.dev_factors_uploaded = true;
-                                });
+                            up = oa.upload_factors(be, df_ref);
                         } else {
                             oa.dev_factors_uploaded = prev_uploaded || df_need == 0;
                         }
@@ -2241,23 +2236,6 @@ impl BlockStreamer {
             bail!("static LoRA arena merge requires WeightArena storage");
         };
         let arc_a = Arc::clone(a);
-        // A LoRA lent out of the caller's memory cannot be read again, so host copies merged
-        // with it could never be given back. It is merged as weights arrive on the device,
-        // which leaves the host copies as the checkpoint gives them.
-        let mode = match mode {
-            Some(crate::static_lora::StaticLoraStorageMode::MergedHost)
-                if !hooks
-                    .iter()
-                    .all(crate::adapter_hooks::AdapterHookSpec::can_be_read_again) =>
-            {
-                eprintln!(
-                    "static LoRA merge: a LoRA was passed from memory with no file to read it \
-                     from again, so it is merged on arrival and not into the host copies"
-                );
-                Some(crate::static_lora::StaticLoraStorageMode::OnArrival)
-            }
-            other => other,
-        };
         let clear_merged_host_if_dirty = |arc_a: &Arc<SharedArena>| -> Result<()> {
             let (mut ctrl, prev_dirty) = {
                 let mut guard = arc_a.0.lock().unwrap();
@@ -2382,8 +2360,13 @@ impl BlockStreamer {
                 let ckpt = ckpt_path.ok_or_else(|| {
                     anyhow::anyhow!("checkpoint path required for MergedHost LoRA merge")
                 })?;
-                let res = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty, None);
-                let (matched, new_dirty, updates) = match res {
+                // The files are noted before they are read, so a file that changes while it
+                // is read is caught when a block is merged again.
+                let res = crate::static_lora::MergedHostSource::capture(ckpt, hooks).and_then(|source| {
+                    let updates = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty, None)?;
+                    Ok((source, updates))
+                });
+                let (source, (matched, new_dirty, updates)) = match res {
                     Ok(v) => v,
                     Err(e) => {
                         ctrl.set_merged_host_dirty(prev_dirty);
@@ -2391,14 +2374,9 @@ impl BlockStreamer {
                         return Err(e);
                     }
                 };
-                let source = if new_dirty.is_empty() {
-                    None
-                } else {
-                    crate::static_lora::MergedHostSource::capture(ckpt, hooks)
-                };
-                let comes_back = source.is_some();
+                let comes_back = !new_dirty.is_empty();
                 ctrl.set_merged_host_dirty(new_dirty);
-                ctrl.set_merged_host_source(source);
+                ctrl.set_merged_host_source(comes_back.then_some(source));
                 {
                     let mut guard = arc_a.0.lock().unwrap();
                     guard.static_lora = Some(ctrl);

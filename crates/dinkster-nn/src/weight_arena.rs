@@ -1535,6 +1535,9 @@ impl WeightArena {
                     oa.op_merged_gen.fill(0);
                 }
             }
+            // The weights are placed, so an arena that was parked is no longer: the merge
+            // on arrival below does nothing for a parked arena.
+            self.parked = false;
             self.sync_on_arrival_resident(false)?;
             // Said at each such change, traced or not: whoever runs a model whose step time
             // changed should be able to tell why.
@@ -1606,6 +1609,8 @@ impl WeightArena {
             );
         }
         self.place_tails(plan)?;
+        // As above: placed weights are merged, a parked arena's are not.
+        self.parked = false;
         self.sync_on_arrival_resident(false)?;
         self.settle();
         if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
@@ -2915,7 +2920,7 @@ impl WeightArena {
             Some(source) => source.verify().and_then(|()| {
                 let dirty = ctrl.merged_host_dirty().clone();
                 let only: std::collections::HashSet<usize> = lost.iter().copied().collect();
-                ctrl.compute_merged_host_updates(&source.ckpt, &source.hooks, &dirty, Some(&only))
+                ctrl.compute_merged_host_updates(&source.ckpt, &source.loras.hooks, &dirty, Some(&only))
             }),
             None => Err(anyhow::anyhow!(
                 "merged weight blocks were given back and what they were merged from was not kept"
