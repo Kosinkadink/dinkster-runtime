@@ -28,6 +28,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -133,7 +134,8 @@ def saved_tensors(out_dir: Path) -> list[torch.Tensor]:
 @contextlib.asynccontextmanager
 async def serving(args, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = ""):
     """Runs a fresh server for the side and yields `(session, base, out_dir)` once it
-    answers; `out_dir` is where its workflows save. With `left_gib`, another process holds
+    answers; `out_dir` is where its workflows save, and is removed when the server stops, so
+    read what a prompt saved before leaving the block. With `left_gib`, another process holds
     the rest of the card meanwhile."""
     env = dict(os.environ)
     if side == "runtime":
@@ -183,6 +185,8 @@ async def serving(args, paths_yaml: Path, log_path: Path, side: str, left_gib: f
         if ballast is not None:
             ballast.stdin.close()
             ballast.wait()
+        # Each run saves a latent of about 0.7 GiB here.
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = "") -> tuple[list[torch.Tensor], dict | None]:
@@ -195,7 +199,8 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
         if side == "runtime" and args.pool_stats:
             async with session.get(f"{base}/dinkster_runtime/pool_stats") as resp:
                 pool = await resp.json()
-    return saved_tensors(out_dir), pool
+        tensors = saved_tensors(out_dir)
+    return tensors, pool
 
 
 def main() -> None:
