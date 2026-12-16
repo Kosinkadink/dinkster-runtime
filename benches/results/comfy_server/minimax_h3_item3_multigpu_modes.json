@@ -1,7 +1,7 @@
 {
   "gate": "foundation_item3_universal_multigpu_modes",
-  "timestamp_utc": "2026-12-16T00:56:07.987840+00:00",
-  "git_head": "337be5a255b8772a6056fae156e67e7300702181",
+  "timestamp_utc": "2026-12-16T07:10:58.883367+00:00",
+  "git_head": "68600b371a16814f8bfc3081a550105747ec5e42",
   "passed": true,
   "failures": [],
   "source_counts": {
@@ -14,14 +14,14 @@
     "bespoke_multigpu_structs": []
   },
   "zero_pytorch_binary_ldd": {
-    "binary": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/multigpu_modes_gate",
+    "binary": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/bin/multigpu_modes_gate",
     "linked_libraries_count": 5,
     "linked_libraries": [
-      "linux-vdso.so.1 (0x0000731180d17000)",
-      "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000731180cca000)",
-      "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000731180317000)",
-      "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000731180000000)",
-      "/lib64/ld-linux-x86-64.so.2 (0x0000731180d19000)"
+      "linux-vdso.so.1 (0x0000758d007f5000)",
+      "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000758d007a8000)",
+      "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000758d006bf000)",
+      "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000758cffa00000)",
+      "/lib64/ld-linux-x86-64.so.2 (0x0000758d007f7000)"
     ],
     "forbidden_links": []
   },
@@ -46,7 +46,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 51136172032,
+      "vm_rss_bytes": 51121807360,
       "weight_ring_bytes": 0,
       "weights_bytes": 29873930240,
       "workspace_bytes": 123731968
@@ -67,7 +67,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 51136172032,
+      "vm_rss_bytes": 51121807360,
       "weight_ring_bytes": 0,
       "weights_bytes": 19511902208,
       "workspace_bytes": 264241152
@@ -81,8 +81,8 @@
       "video_frames_max_abs_diff": 0.0,
       "video_latent_cos": 1.0000000000000002
     },
-    "prompt1_wall_s": 0.885903266,
-    "prompt2_wall_s": 0.880138276,
+    "prompt1_wall_s": 0.882836905,
+    "prompt2_wall_s": 0.868033094,
     "qwen_resident_layers_gpu0": 50
   },
   "mode_b_dit_block_sharded_2x12gib": {
@@ -103,7 +103,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 21109469184,
+      "vm_rss_bytes": 21110452224,
       "weight_ring_bytes": 0,
       "weights_bytes": 9760145408,
       "workspace_bytes": 264241152
@@ -125,7 +125,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 21109469184,
+      "vm_rss_bytes": 21110452224,
       "weight_ring_bytes": 0,
       "weights_bytes": 9760145408,
       "workspace_bytes": 264241152
@@ -141,7 +141,7 @@
       "audio_latent_cos": 0.9997919955654097,
       "video_latent_cos": 0.9998564207220978
     },
-    "sample_wall_bf16_p2p_s": 0.447067506,
+    "sample_wall_bf16_p2p_s": 0.444978907,
     "solo_1gpu_dit_weights_bytes": 19511902208,
     "stage0_resident_blocks": 25,
     "stage1_resident_blocks": 25,
@@ -173,7 +173,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 76505747456,
+        "vm_rss_bytes": 76529790976,
         "weight_ring_bytes": 1308622848,
         "weights_bytes": 12706643968,
         "workspace_bytes": 123731968
@@ -194,7 +194,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 76505747456,
+        "vm_rss_bytes": 76529790976,
         "weight_ring_bytes": 939524096,
         "weights_bytes": 12922650624,
         "workspace_bytes": 264241152
@@ -220,7 +220,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 26161467392,
+        "vm_rss_bytes": 26191499264,
         "weight_ring_bytes": 0,
         "weights_bytes": 12268339200,
         "workspace_bytes": 230686720
@@ -242,7 +242,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 26161467392,
+        "vm_rss_bytes": 26191499264,
         "weight_ring_bytes": 0,
         "weights_bytes": 12268339200,
         "workspace_bytes": 230686720
@@ -252,16 +252,16 @@
       "hidden_states_per_token_cos": 1.0
     },
     "prompt_tokens": 1536,
-    "solo_1gpu_16gib_te_encode_s": 0.323993062,
+    "solo_1gpu_16gib_te_encode_s": 0.32214605,
     "solo_1gpu_te_weights_bytes": 24536678400,
-    "solo_1gpu_whole_card_te_encode_s": 0.176999261,
+    "solo_1gpu_whole_card_te_encode_s": 0.175336866,
     "tp2": {
       "bf16_tp2_vs_bf16_1gpu_non_bos_per_token_cos": 0.9997730177328406,
       "bf16_tp2_vs_bf16_1gpu_per_token_cos": 0.9997739040337726,
       "bf16_tp2_vs_bf16_1gpu_raw_flat_cos": 0.9999409037971282,
       "bf16_tp2_vs_bf16_1gpu_refined_conditioning_cos": 0.9997500725355146,
       "bf16_tp2_vs_bf16_1gpu_step0_dit_video_vel_cos": 0.9972983761590324,
-      "encode_s": 0.178674357,
+      "encode_s": 0.177551395,
       "gpu0_pool": {
         "allocated_vram_bytes": 13778288640,
         "budget_vram_bytes": 17179869184,
@@ -278,7 +278,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 26409648128,
+        "vm_rss_bytes": 26384969728,
         "weight_ring_bytes": 0,
         "weights_bytes": 12373196800,
         "workspace_bytes": 562036736
@@ -300,7 +300,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 26409648128,
+        "vm_rss_bytes": 26384969728,
         "weight_ring_bytes": 0,
         "weights_bytes": 12373196800,
         "workspace_bytes": 562036736
@@ -310,8 +310,8 @@
       "int8_1gpu_vs_bf16_gt_cos": 0.998068023250506,
       "int8_tp2_vs_bf16_gt_cos": 0.9991897481004309,
       "int8_tp2_vs_int8_1gpu_cos": 0.9906696665807471,
-      "speedup_over_1gpu_16gib": 1.8133159533351504,
-      "speedup_over_1gpu_whole_card": 0.9906248662196109
+      "speedup_over_1gpu_16gib": 1.8143819709217155,
+      "speedup_over_1gpu_whole_card": 0.9875273917166351
     }
   },
   "mode_c_1x_ram_usp2d_and_multigpu_video_vae": {
@@ -322,15 +322,15 @@
         80,
         80
       ],
-      "solo_1gpu_step_s": 1.776695312,
-      "usp_u1_r2_ring_bf16_speedup": 1.3256867140866635,
-      "usp_u1_r2_ring_bf16_step_s": 1.3402075265,
-      "usp_u1_r2_ring_fp8_speedup": 1.6460295628152752,
-      "usp_u1_r2_ring_fp8_step_s": 1.079382383,
-      "usp_u2_r1_bf16_speedup": 1.023698354176246,
-      "usp_u2_r1_bf16_step_s": 1.7355652715,
-      "usp_u2_r1_fp8_speedup": 1.0432959299608315,
-      "usp_u2_r1_fp8_step_s": 1.702963906
+      "solo_1gpu_step_s": 1.7593585065,
+      "usp_u1_r2_ring_bf16_speedup": 1.3209088253396415,
+      "usp_u1_r2_ring_bf16_step_s": 1.331930314,
+      "usp_u1_r2_ring_fp8_speedup": 1.6455583467027695,
+      "usp_u1_r2_ring_fp8_step_s": 1.0691559555,
+      "usp_u2_r1_bf16_speedup": 1.0230456718219345,
+      "usp_u2_r1_bf16_step_s": 1.7197262595,
+      "usp_u2_r1_fp8_speedup": 1.033111835553619,
+      "usp_u2_r1_fp8_step_s": 1.7029700425
     },
     "gpu0_pool": {
       "allocated_vram_bytes": 9632219136,
@@ -348,7 +348,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 7968116736,
+      "vm_rss_bytes": 9349996544,
       "weight_ring_bytes": 0,
       "weights_bytes": 4999610368,
       "workspace_bytes": 2950692864
@@ -369,7 +369,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 7968116736,
+      "vm_rss_bytes": 9349996544,
       "weight_ring_bytes": 0,
       "weights_bytes": 4999610368,
       "workspace_bytes": 1669332992
@@ -379,9 +379,9 @@
       "host_held_1gpu_bytes": 19511902208,
       "host_held_2gpu_bytes": 19511902208,
       "host_held_ratio_2gpu_over_1gpu": 1.0,
-      "vm_rss_1gpu_bytes": 20238053376,
-      "vm_rss_2gpu_bytes": 20415938560,
-      "vm_rss_ratio_2gpu_over_1gpu": 1.0087896390376632
+      "vm_rss_1gpu_bytes": 21547454464,
+      "vm_rss_2gpu_bytes": 21725409280,
+      "vm_rss_ratio_2gpu_over_1gpu": 1.008258739625013
     },
     "usp2d_unaligned_parity": {
       "prompt_tokens": 23,
@@ -408,7 +408,7 @@
         32,
         48
       ],
-      "multigpu_2gpu_s": 1.096587048,
+      "multigpu_2gpu_s": 1.079887818,
       "output_shape": [
         1,
         60,
@@ -416,12 +416,12 @@
         768,
         3
       ],
-      "solo_1gpu_s": 1.6217951240000001,
-      "speedup_over_1gpu": 1.4789479111192276
+      "solo_1gpu_s": 1.598538544,
+      "speedup_over_1gpu": 1.480282041666665
     }
   },
   "mode_d_heterogeneous_concurrent_2gpu_plus_1gpu": {
-    "concurrent_wall_s": 1.83564463,
+    "concurrent_wall_s": 1.831253909,
     "gpu0_pool": {
       "allocated_vram_bytes": 50590973952,
       "budget_vram_bytes": 18446744073709551615,
@@ -438,7 +438,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 51359985664,
+      "vm_rss_bytes": 51353784320,
       "weight_ring_bytes": 0,
       "weights_bytes": 49385832448,
       "workspace_bytes": 278921216
@@ -459,7 +459,7 @@
       "refused": 0,
       "spare_bytes": 0,
       "unclassified_bytes": 0,
-      "vm_rss_bytes": 51359985664,
+      "vm_rss_bytes": 51353784320,
       "weight_ring_bytes": 0,
       "weights_bytes": 49385832448,
       "workspace_bytes": 538968064

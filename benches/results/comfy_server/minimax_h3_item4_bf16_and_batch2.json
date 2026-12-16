@@ -1,7 +1,7 @@
 {
   "gate": "foundation_item4_unpruned_bf16_and_batch2",
-  "timestamp_utc": "2026-12-16T00:25:04.174263+00:00",
-  "git_head": "337be5a255b8772a6056fae156e67e7300702181",
+  "timestamp_utc": "2026-12-16T07:07:05.873144+00:00",
+  "git_head": "68600b371a16814f8bfc3081a550105747ec5e42",
   "passed": true,
   "failures": [],
   "source_counts": {
@@ -11,14 +11,14 @@
     "budget, allocated or free counters read on the arena's path": 0
   },
   "zero_pytorch_binary_ldd": {
-    "binary": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/bf16_and_batch2_gate",
+    "binary": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/bin/bf16_and_batch2_gate",
     "linked_libraries_count": 5,
     "linked_libraries": [
-      "linux-vdso.so.1 (0x000071eac66f9000)",
-      "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000071eac66ac000)",
-      "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000071eac65c3000)",
-      "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000071eac5a00000)",
-      "/lib64/ld-linux-x86-64.so.2 (0x000071eac66fb000)"
+      "linux-vdso.so.1 (0x00007883e2a63000)",
+      "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007883e2a16000)",
+      "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007883e292d000)",
+      "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007883e1e00000)",
+      "/lib64/ld-linux-x86-64.so.2 (0x00007883e2a65000)"
     ],
     "forbidden_links": []
   },
@@ -26,7 +26,7 @@
     "equal_length_prompt_tokens": 32,
     "mode": "batch2",
     "streaming_8gib": {
-      "batched_b2_s": 0.457845892,
+      "batched_b2_s": 0.457727479,
       "pool": {
         "allocated_vram_bytes": 8501854208,
         "budget_vram_bytes": 8589934592,
@@ -43,13 +43,13 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 20846620672,
+        "vm_rss_bytes": 20824764416,
         "weight_ring_bytes": 536870912,
         "weights_bytes": 6928990208,
         "workspace_bytes": 264241152
       },
-      "sequential_2x_b1_s": 1.034393109,
-      "speedup_over_2x_b1": 2.2592604347316065,
+      "sequential_2x_b1_s": 1.0327377,
+      "speedup_over_2x_b1": 2.256228317898301,
       "steady_driver_calls_delta": 0,
       "unequal_cfg_lane0_audio_cos": 1.0,
       "unequal_cfg_lane0_video_cos": 1.0,
@@ -81,7 +81,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 20728541184,
+        "vm_rss_bytes": 20731031552,
         "weight_ring_bytes": 0,
         "weights_bytes": 19511902208,
         "workspace_bytes": 264241152
@@ -114,7 +114,7 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 40661078016,
+        "vm_rss_bytes": 40728580096,
         "weight_ring_bytes": 0,
         "weights_bytes": 19407044608,
         "workspace_bytes": 264241152
@@ -136,13 +136,13 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 40661078016,
+        "vm_rss_bytes": 40728580096,
         "weight_ring_bytes": 0,
         "weights_bytes": 19407044608,
         "workspace_bytes": 264241152
       },
       "gpu1_weight_ring_bytes": 0,
-      "sample_wall_s": 0.803037036,
+      "sample_wall_s": 0.800188253,
       "stage0_resident_blocks": 25,
       "stage1_resident_blocks": 25,
       "steady_driver_calls_delta_gpu0": 0,
@@ -167,26 +167,26 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 40327766016,
+        "vm_rss_bytes": 40397217792,
         "weight_ring_bytes": 637534208,
         "weights_bytes": 14478737408,
         "workspace_bytes": 264241152
       },
       "resident_blocks": 0,
-      "sample_wall_s": 7.29406131,
+      "sample_wall_s": 7.264425693,
       "steady_driver_calls_delta": 0,
       "video_latent_cos_vs_2x20gib": 1.0
     },
     "single_gpu_8gib_streaming": {
       "audio_latent_cos_vs_2x20gib": 1.0,
       "batch2_unequal_cfg_on_bf16_8gib": {
-        "batched_b2_s": 1.163679137,
+        "batched_b2_s": 1.164146442,
         "lane0_audio_cos": 0.9998601902901388,
         "lane0_video_cos": 0.9998532737002604,
         "lane1_audio_cos": 0.9998929320354822,
         "lane1_video_cos": 0.9999426988392119,
-        "sequential_2x_b1_s": 2.330124963,
-        "speedup_over_2x_b1": 2.0023775359650537
+        "sequential_2x_b1_s": 2.3305448650000002,
+        "speedup_over_2x_b1": 2.001934448209223
       },
       "budget_gib": 8.0,
       "pool": {
@@ -205,13 +205,13 @@
         "refused": 0,
         "spare_bytes": 0,
         "unclassified_bytes": 0,
-        "vm_rss_bytes": 40336617472,
+        "vm_rss_bytes": 40397750272,
         "weight_ring_bytes": 1342177280,
         "weights_bytes": 6257901568,
         "workspace_bytes": 264241152
       },
       "resident_blocks": 0,
-      "sample_wall_s": 9.729550396,
+      "sample_wall_s": 9.730988317,
       "steady_driver_calls_delta": 0,
       "video_latent_cos_vs_2x20gib": 1.0
     },

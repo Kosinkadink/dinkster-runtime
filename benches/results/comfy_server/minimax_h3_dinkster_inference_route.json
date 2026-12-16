@@ -1,10 +1,10 @@
 {
  "test": "MiniMax-H3 end-to-end route through dinkster-inference on the device memory system",
- "date_utc": "2026-12-16T00:21:43Z",
- "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/bin/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/accept_s/route.json",
- "dinkster_runtime_commit": "337be5a255b8772a6056fae156e67e7300702181",
+ "date_utc": "2026-12-16T07:03:47Z",
+ "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/foundation-audit-T01a2779a-20261215/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/bin/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/route.json",
+ "dinkster_runtime_commit": "68600b371a16814f8bfc3081a550105747ec5e42",
  "dinkster_inference_commit": "c0914e66b24fa06d34cd41aaa5e075de4a6767c5",
- "ffi_lib_sha256": "ad8c441adaca6450ef29a7453c28e177709a5c915a17eed04b1d12046dec3b64",
+ "ffi_lib_sha256": "46b832c623312a7e6236233fecce99053790750917fdb845327641a2f3f06a49",
  "levels": {
   "whole_card": {
    "model_patcher_module": "dinkster_inference.model_patcher",
@@ -15,7 +15,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 50,
-   "sample_s": 3.1085062278434634,
+   "sample_s": 3.1674986409489065,
    "output_shapes": {
     "conditioning": [
      1,
@@ -114,7 +114,7 @@
    ],
    "shared_single_backend": true,
    "num_resident_dit_blocks": 0,
-   "sample_s": 4.699105588952079,
+   "sample_s": 4.753164218971506,
    "output_shapes": {
     "conditioning": [
      1,
