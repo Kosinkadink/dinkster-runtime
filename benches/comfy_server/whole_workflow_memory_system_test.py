@@ -65,7 +65,7 @@ PIECE_FLOORS_NO_KEYFRAMES = {
 }
 
 PIECE_FLOORS_KEYFRAMES = {
-    "text_encoder": 0.9980,
+    "text_encoder": 0.9999,
     "video_vae": 0.9990,
     "audio_vae": 0.9999,
     "video_vae_keyframes": 0.99995,

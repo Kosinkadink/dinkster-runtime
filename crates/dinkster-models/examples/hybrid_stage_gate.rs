@@ -9,16 +9,18 @@
 //! reference (`benches/minimax_h3_text_encoder_fp32_reference.py`, `--reference-prefix`). It
 //! fails unless
 //! - every kernel entry the CPU encode called has a CPU implementation,
-//! - the CPU's hidden states, refined conditioning and first-step video and audio velocities
-//!   each agree with the FP32 reference at `--min-cosine` or better, and
+//! - the CPU's hidden states and refined conditioning each agree with the FP32 reference at
+//!   `--min-cosine` or better,
+//! - its first-step video and audio velocities agree with the reference's at
+//!   `--min-velocity-cosine` or better, and
 //! - with `--host-ram-cap-gib`, the host memory pool never held more than the cap.
 //!
-//! Accuracy is measured against the reference, not between the backends. The encoder keeps
-//! its hidden states in BF16 on every backend, and over its 50 layers each backend drifts
-//! from FP32 by more than the two differ from each other at any one layer, so the backends'
-//! distance from each other says how much rounding there is and not which of them is right.
-//! CUDA's cosine with the reference is reported beside the CPU's, so a failure shows whether
-//! the CPU backend or the encoder's BF16 hidden states are short of the floor.
+//! Accuracy is measured against the reference, not between the backends, and CUDA's cosine
+//! with the reference is reported beside the CPU's. The velocities have a floor of their own
+//! because the diffusion model rounds its activations to 16 or 8 bits: from two conditionings
+//! that agree to 0.99998 its first-step video velocities agree to 0.9996 with BF16 weights
+//! and to between 0.993 and 0.998 with INT8 weights. That floor catches a conditioning that
+//! reached the diffusion model wrong, not the text encoder's rounding.
 //!
 //! `--write-prompt-ids <file>` writes the prompt's token ids for the reference script and
 //! does nothing else.
@@ -60,6 +62,7 @@ struct Args {
     budget_gib: f64,
     host_ram_cap_gib: Option<f64>,
     min_cosine: f64,
+    min_velocity_cosine: f64,
     reference_prefix: Option<String>,
     write_prompt_ids: Option<PathBuf>,
     out_json: Option<PathBuf>,
@@ -82,6 +85,7 @@ fn parse_args() -> Result<Args> {
         budget_gib: 0.0,
         host_ram_cap_gib: None,
         min_cosine: 0.9999,
+        min_velocity_cosine: 0.98,
         reference_prefix: None,
         write_prompt_ids: None,
         out_json: None,
@@ -102,6 +106,7 @@ fn parse_args() -> Result<Args> {
             "--budget-gib" => a.budget_gib = value.parse()?,
             "--host-ram-cap-gib" => a.host_ram_cap_gib = Some(value.parse()?),
             "--min-cosine" => a.min_cosine = value.parse()?,
+            "--min-velocity-cosine" => a.min_velocity_cosine = value.parse()?,
             "--reference-prefix" => a.reference_prefix = Some(value.clone()),
             "--write-prompt-ids" => a.write_prompt_ids = Some(PathBuf::from(value)),
             "--out-json" => a.out_json = Some(PathBuf::from(value)),
@@ -340,29 +345,33 @@ fn main() -> Result<()> {
     let from_reference = first_step(&dit, &mut cuda_ctx, &reference_hidden, &tags, sigma0)?;
     let pool_end = pool.stats();
 
-    // Each quantity as (name, CPU against the reference, CUDA against the reference, CPU
-    // against CUDA). The hidden states are compared token by token.
+    // Each quantity as (name, floor, CPU against the reference, CUDA against the reference,
+    // CPU against CUDA). The hidden states are compared token by token.
     let quantities = [
         (
             "text encoder hidden states, mean over tokens",
+            args.min_cosine,
             per_token_mean_cosine(&cpu_hidden, &reference_hidden, hidden_size),
             per_token_mean_cosine(&cuda_hidden, &reference_hidden, hidden_size),
             per_token_mean_cosine(&cpu_hidden, &cuda_hidden, hidden_size),
         ),
         (
             "refined conditioning",
+            args.min_cosine,
             cosine(&from_cpu.refined, &from_reference.refined),
             cosine(&from_cuda.refined, &from_reference.refined),
             cosine(&from_cpu.refined, &from_cuda.refined),
         ),
         (
             "first step video velocity",
+            args.min_velocity_cosine,
             cosine(&from_cpu.video_velocity, &from_reference.video_velocity),
             cosine(&from_cuda.video_velocity, &from_reference.video_velocity),
             cosine(&from_cpu.video_velocity, &from_cuda.video_velocity),
         ),
         (
             "first step audio velocity",
+            args.min_velocity_cosine,
             cosine(&from_cpu.audio_velocity, &from_reference.audio_velocity),
             cosine(&from_cuda.audio_velocity, &from_reference.audio_velocity),
             cosine(&from_cpu.audio_velocity, &from_cuda.audio_velocity),
@@ -370,11 +379,10 @@ fn main() -> Result<()> {
     ];
 
     let mut failed: Vec<String> = Vec::new();
-    for (what, cpu, cuda, _) in quantities {
-        if cpu < args.min_cosine {
+    for (what, floor, cpu, cuda, _) in quantities {
+        if cpu < floor {
             failed.push(format!(
-                "{what}: the CPU's cosine with the FP32 reference is {cpu:.6}, below {} (CUDA's is {cuda:.6})",
-                args.min_cosine
+                "{what}: the CPU's cosine with the FP32 reference is {cpu:.6}, below {floor} (CUDA's is {cuda:.6})"
             ));
         }
     }
@@ -412,9 +420,11 @@ fn main() -> Result<()> {
         "dit_ckpt": args.dit,
         "tokens": ids.len(),
         "min_cosine": args.min_cosine,
+        "min_velocity_cosine": args.min_velocity_cosine,
         "reference_prefix": reference_prefix,
-        "cosines": quantities.iter().map(|(what, cpu, cuda, between)| json!({
+        "cosines": quantities.iter().map(|(what, floor, cpu, cuda, between)| json!({
             "quantity": what,
+            "floor": floor,
             "cpu_against_fp32_reference": cpu,
             "cuda_against_fp32_reference": cuda,
             "cpu_against_cuda": between,

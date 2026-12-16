@@ -4,6 +4,8 @@
 //! - Supports `BF16`, `FP8 E4M3`, `INT8 ConvRot`, `W4A8 ConvRot`, `NVFP4`, `NVFP4-AWQ` (`pre_quant_scale`),
 //!   and `SVDQuant` checkpoints with exact tight per-layer VMM byte reservation (`~12.0 GiB` for 32B `NVFP4-AWQ`,
 //!   keeping all `50/50` layers 100% resident inside a single `24 GiB` GPU).
+//! - Activations in FP32 over weights as the checkpoint stores them, as PyTorch computes a text
+//!   encoder, where `keeps_f32_activations` holds; BF16 activations elsewhere.
 //! - Direct zero-VRAM CPU mmap gather on `embed_tokens.weight` across `BF16`/`F16`/`F32`, `FP8 E4M3`, and `INT8 ConvRot`.
 //! - Persistent `Qwen3VlEncoder` with `Qwen3VlPrefixCache` (`cache_prefix` + `encode_with_prefix` for sub-30 ms
 //!   prefix-cached prompt conditioning) and `ParkableStage` integration with `VramOrchestrator`.
@@ -1091,23 +1093,29 @@ impl Qwen3VlEncoder {
             move |st_file, i, sw| pack_qwen_block(st_file, &arch_for_pack, i, sw),
         )
         .context("Failed to stream-build layer-range Qwen3-VL encoder blocks")?;
+        let tp = TpShardConfig {
+            rank: 0,
+            world_size: 1,
+        };
         Ok(Self {
             backend: Arc::clone(backend),
             ckpt_path: ckpt_buf,
             st,
             arch,
-            tp: TpShardConfig {
-                rank: 0,
-                world_size: 1,
-            },
+            tp,
             layer_range: (start_layer, end_layer),
-            // Stages of a pipeline hand each other BF16 activations.
-            f32_acts: false,
+            f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
             streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
+    }
+
+    /// Makes this encoder round every activation to BF16, as a tensor-parallel encoder does,
+    /// for comparing the two.
+    pub fn round_activations_to_bf16(&mut self) {
+        self.f32_acts = false;
     }
 
     #[inline]
@@ -1813,8 +1821,9 @@ impl Qwen3VlEncoder {
     }
 
     /// Evaluates Pipeline-Parallel (`PP = 2..8`, contiguous layer shards `0..K`, `K..N`) prompt
-    /// encoding across `stages_and_ctxs`, transferring `[seq_len, hidden_size]` BF16 hidden states
-    /// directly between GPUs via `MultiGpuCommClique` (`p2p_handoff_bf16_activation`).
+    /// encoding across `stages_and_ctxs`, transferring the `[seq_len, hidden_size]` hidden states
+    /// directly between GPUs via `MultiGpuCommClique` (`p2p_handoff_bf16_activation`): in FP32
+    /// when every stage keeps its activations in FP32 and `p2p_fp8` is off, else in BF16.
     pub fn encode_pp_stages(
         stages_and_ctxs: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
         clique: &MultiGpuCommClique,
@@ -1848,6 +1857,10 @@ impl Qwen3VlEncoder {
             bail!(
                 "encode_pp_stages: layer ranges end at {expected_start}, expected {total_layers}"
             );
+        }
+
+        if !p2p_fp8 && stages_and_ctxs.iter().all(|(stage, _)| stage.f32_acts) {
+            return Self::encode_pp_stages_f32(stages_and_ctxs, clique, token_ids, token_tags);
         }
 
         let seq_len = token_ids.len();
@@ -2106,6 +2119,104 @@ impl Qwen3VlEncoder {
                 ctx.leave_workspace_idle();
             } else {
                 // Synchronize compute stream while `ctx.ws` stays mapped for P2P handoff to `s_idx + 1`.
+                be_lane.sync_compute()?;
+                drop(guard);
+                prev_stage_idx = Some(s_idx);
+            }
+        }
+
+        Ok(TextEncodeOutput {
+            token_ids: token_ids.to_vec(),
+            token_tags: token_tags.to_vec(),
+            hidden_states,
+            seq_len,
+        })
+    }
+
+    /// `encode_pp_stages` with activations in FP32: the stages hand each other the FP32
+    /// residual stream as it is.
+    fn encode_pp_stages_f32(
+        stages_and_ctxs: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
+        clique: &MultiGpuCommClique,
+        token_ids: &[i64],
+        token_tags: &[i64],
+    ) -> Result<TextEncodeOutput> {
+        let seq_len = token_ids.len();
+        let arch = stages_and_ctxs[0].0.arch.clone();
+        let d = arch.hidden_size;
+        let lay = F32PassLayout::plan(&arch, seq_len, 0, 0);
+        let (cos_tab, sin_tab) =
+            build_rope_tables_1d_range(0, seq_len, arch.head_dim, arch.rope_theta);
+        let num_stages = stages_and_ctxs.len();
+        let mut hidden_states = Vec::new();
+
+        // Only the current stage's pass is open, and during a handoff the next stage's
+        // workspace beside it.
+        let mut prev_stage_idx: Option<usize> = None;
+        for s_idx in 0..num_stages {
+            {
+                let (enc, ctx) = &mut stages_and_ctxs[s_idx];
+                ctx.backend().bind_thread();
+                ctx.check_cancelled()?;
+                ctx.fit_workspace(lay.total)?;
+                let stream = ctx.backend().compute_stream();
+                if s_idx == 0 {
+                    let embed = gather_embeddings_f32(&enc.st, &enc.arch, token_ids)?;
+                    ctx.ws.upload_slice(lay.off_h, &embed, stream)?;
+                }
+                ctx.ws.upload_slice(lay.off_cos, &cos_tab, stream)?;
+                ctx.ws.upload_slice(lay.off_sin, &sin_tab, stream)?;
+            }
+            if let Some(prev_idx) = prev_stage_idx.take() {
+                let (left, right) = stages_and_ctxs.split_at_mut(s_idx);
+                let (_, prev_ctx) = &mut left[prev_idx];
+                let (_, curr_ctx) = &mut right[0];
+                let src_h = prev_ctx.ws.ptr_offset(lay.off_h) as *const c_void;
+                let dst_h = curr_ctx.ws.ptr_offset(lay.off_h);
+                unsafe {
+                    // An FP32 value crosses as two 16-bit ones, uncompressed.
+                    p2p_handoff_bf16_activation(
+                        clique,
+                        prev_idx,
+                        prev_ctx,
+                        src_h,
+                        s_idx,
+                        curr_ctx,
+                        dst_h,
+                        seq_len,
+                        2 * d,
+                        false,
+                    )?;
+                }
+                prev_ctx.leave_workspace_idle();
+            }
+
+            let (enc, ctx) = &mut stages_and_ctxs[s_idx];
+            let guard = enc.streamer.enter_context_pass(ctx, lay.total)?;
+            let be_lane = Arc::clone(ctx.backend());
+            let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
+            let specs_ref = &enc.specs;
+            let arch_ref = &enc.arch;
+            enc.streamer
+                .run_all_in_context_pass(&guard, ctx, None, |i, blob_ptr, be| unsafe {
+                    run_layer_f32(
+                        be,
+                        &specs_ref[i],
+                        blob_ptr,
+                        arch_ref,
+                        ws_base,
+                        &lay,
+                        seq_len,
+                        None,
+                    )
+                })?;
+
+            if s_idx + 1 == num_stages {
+                hidden_states = ctx.ws.download_vec::<f32>(lay.off_h, seq_len * d)?;
+                guard.finish_pass(ctx)?;
+                ctx.leave_workspace_idle();
+            } else {
+                // The workspace stays mapped for the handoff to the next stage.
                 be_lane.sync_compute()?;
                 drop(guard);
                 prev_stage_idx = Some(s_idx);
