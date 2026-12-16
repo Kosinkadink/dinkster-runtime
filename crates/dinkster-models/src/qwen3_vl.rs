@@ -21,7 +21,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
-    estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp,
+    estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp, prewarm_linear_row_tp,
     linear_f32_acts_scratch_bytes, linear_runs_over_f32_activations, p2p_handoff_bf16_activation,
     pack_combined_linears, pack_combined_linears_sharded, pack_linear_sharded, prewarm_linear,
     BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearShardMode, LinearSpec,
@@ -1546,26 +1546,10 @@ impl Qwen3VlEncoder {
         ctx.ws.upload_slice(off_cos, cos_slice, stream)?;
         ctx.ws.upload_slice(off_sin, sin_slice, stream)?;
 
-        // Only block on `ready_bar` during the one-time prewarm pass so steady-state TP calls
-        // have zero OS-thread condvar wake latency before queueing GPU kernels.
-        if ctx.mark_prewarmed(((seq_len as u64) << 16) | (p as u64)) {
-            for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
-                if m == 0 {
-                    continue;
-                }
-                for sp in [
-                    &self.specs[0].qkv,
-                    &self.specs[0].o_proj,
-                    &self.specs[0].gate_up,
-                    &self.specs[0].down_proj,
-                ] {
-                    prewarm_linear(&be_lane, sp, m)?;
-                }
-            }
-            if let Some(bar) = ready_bar {
-                bar.wait();
-            }
-        }
+        // A context's first pass over a prompt of this length launches the first layer's
+        // products once before any rank waits for another (`prewarm_linear_row_tp`), and the
+        // ranks then meet at `ready_bar`. Later passes queue their kernels without meeting.
+        let prewarms = ctx.mark_prewarmed(((seq_len as u64) << 16) | (p as u64));
 
         let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
         let ws_at = |off: usize| -> *mut c_void { unsafe { ws_base.add(off) as *mut c_void } };
@@ -1590,6 +1574,101 @@ impl Qwen3VlEncoder {
                 let attn_out_ptr = ws_at(off_attn_out);
                 let mlp_mid_ptr = ws_at(off_mlp_mid);
                 let partial_ptr = ws_at(off_partial);
+
+                if i == 0 && prewarms {
+                    // What these write is written again by the layer itself.
+                    for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
+                        if m == 0 {
+                            continue;
+                        }
+                        exec_linear(
+                            be,
+                            &sp.qkv,
+                            blob_ptr,
+                            h_ptr,
+                            m,
+                            DType::BF16,
+                            InputAct::RmsNorm,
+                            base_u8.add(sp.in_norm_off) as *const c_void,
+                            RMS_EPS,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            qkv_ptr,
+                            &scratch,
+                        )?;
+                        prewarm_linear_row_tp(
+                            be,
+                            clique,
+                            rank,
+                            &sp.o_proj,
+                            blob_ptr,
+                            attn_out_ptr,
+                            m,
+                            InputAct::None,
+                            std::ptr::null(),
+                            0.0,
+                            partial_ptr,
+                            &scratch,
+                        )?;
+                        exec_linear(
+                            be,
+                            &sp.gate_up,
+                            blob_ptr,
+                            h_ptr,
+                            m,
+                            DType::BF16,
+                            InputAct::RmsNorm,
+                            base_u8.add(sp.post_norm_off) as *const c_void,
+                            RMS_EPS,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            mlp_mid_ptr,
+                            &scratch,
+                        )?;
+                        prewarm_linear_row_tp(
+                            be,
+                            clique,
+                            rank,
+                            &sp.down_proj,
+                            blob_ptr,
+                            mlp_mid_ptr,
+                            m,
+                            InputAct::SwiGlu,
+                            std::ptr::null(),
+                            0.0,
+                            partial_ptr,
+                            &scratch,
+                        )?;
+                    }
+                    flash_attn_bf16_checked(
+                        qkv_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        (qkv_ptr as *const u8).add(q_dim * 2) as *const c_void,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        attn_out_ptr,
+                        1,
+                        seq_len,
+                        seq_len,
+                        local_q_heads,
+                        local_kv_heads,
+                        head_dim,
+                        true,
+                        s_ptr,
+                    )?;
+                    be.sync_compute()?;
+                    if let Some(bar) = ready_bar {
+                        bar.wait();
+                    }
+                }
 
                 for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
                     let m = (seq_len - t0).min(TP_TOKEN_CHUNK);
