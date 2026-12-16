@@ -845,6 +845,14 @@ impl CudaBackend {
                 &mut all_p2p,
             )
         };
+        if rc == -2 {
+            bail!(
+                "this workgroup puts two ranks on one GPU, and this process started CUDA loading \
+                 each kernel on first use: a rank waiting in a kernel for the other rank on its \
+                 GPU could then wait forever. Set CUDA_MODULE_LOADING=EAGER in the environment \
+                 before the process first uses CUDA"
+            );
+        }
         if rc != 0 {
             bail!("enable_p2p_clique failed: {rc}");
         }
