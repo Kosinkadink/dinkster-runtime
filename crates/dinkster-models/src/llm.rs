@@ -582,6 +582,10 @@ fn decode_graph_key(sampling: &LlmSamplingParams, layers: &[*const c_void], othe
     )
 }
 
+/// The bytes of the sampled token, and of the cache position, that the last stage of a
+/// pipeline feeds back to the stages before it: one `i32` each.
+const TOKEN_FEEDBACK_BYTES: usize = std::mem::size_of::<i32>();
+
 /// The signature the streamer keys its per-block graphs of the decode layers by, for a shard
 /// that decodes block by block.
 const DECODE_BLOCK_GRAPH_SIG: u64 = 0xDEC0_DE01;
@@ -2102,7 +2106,8 @@ impl Qwen3LlmModel {
     /// Copies `bytes` from `src` on stage `from` to `dst` on stage `to`. With `chained` the
     /// copy is queued on the source stage's stream behind its work, directly between the two
     /// devices, and nothing waits for it; otherwise the source stage's work is finished
-    /// first.
+    /// first. Stages without a clique copy through host memory, which is where a backend
+    /// that computes in host memory has the bytes already.
     #[allow(clippy::too_many_arguments)]
     unsafe fn copy_between_stages(
         stages: &[Qwen3LlmModel],
@@ -2118,8 +2123,32 @@ impl Qwen3LlmModel {
         if chained {
             return d2d_peer_copy_async(dst, dst_be, src, src_be, bytes, src_be.compute_stream());
         }
-        let clique = clique.context("the stages of a pipeline have no clique to copy through")?;
-        clique.copy_between_ranks(dst, to, src, from, bytes, None)
+        if let Some(clique) = clique {
+            return clique.copy_between_ranks(dst, to, src, from, bytes, None);
+        }
+        match (
+            src_be.computes_in_host_memory(),
+            dst_be.computes_in_host_memory(),
+        ) {
+            (true, true) => {
+                src_be.sync_compute()?;
+                std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes);
+                Ok(())
+            }
+            (true, false) => {
+                src_be.sync_compute()?;
+                dst_be.h2d_copy_sync(dst, std::slice::from_raw_parts(src as *const u8, bytes))
+            }
+            // The copy is queued behind the source stage's work and waited for.
+            (false, true) => {
+                src_be.d2h_copy_sync(std::slice::from_raw_parts_mut(dst as *mut u8, bytes), src)
+            }
+            (false, false) => {
+                let mut bounce = vec![0u8; bytes];
+                src_be.d2h_copy_sync(&mut bounce, src)?;
+                dst_be.h2d_copy_sync(dst, &bounce)
+            }
+        }
     }
 
     /// Carries the token the last stage sampled to the first stage, and the cache position
@@ -2139,7 +2168,7 @@ impl Qwen3LlmModel {
             stages[0].core.cur_tok_ptr() as *mut c_void,
             last,
             sampled.cur_tok_ptr() as *const c_void,
-            4,
+            TOKEN_FEEDBACK_BYTES,
         )?;
         for (r, st) in stages[..last].iter().enumerate() {
             Self::copy_between_stages(
@@ -2150,7 +2179,7 @@ impl Qwen3LlmModel {
                 st.core.cache_pos_ptr() as *mut c_void,
                 last,
                 sampled.cache_pos_ptr() as *const c_void,
-                4,
+                TOKEN_FEEDBACK_BYTES,
             )?;
         }
         Ok(())
@@ -2540,11 +2569,13 @@ impl LlmParallelMode {
     }
 }
 
-/// The shards of one model on several GPUs, loaded together and generating together: the
-/// ranks of a tensor parallel workgroup, or the stages of a pipeline.
+/// The shards of one model on several backends, loaded together and generating together:
+/// the ranks of a tensor parallel workgroup, or the stages of a pipeline.
 pub struct Qwen3LlmWorkgroup {
     mode: LlmParallelMode,
-    /// What connects the shards' devices.
+    /// What connects the shards' devices. A pipeline has none when it is one stage, and
+    /// when its stages are not on distinct devices of one kind: such stages hand over
+    /// through host memory.
     clique: Option<Arc<MultiGpuCommClique>>,
     shards: Vec<Qwen3LlmModel>,
     load_s: f64,
@@ -2567,11 +2598,6 @@ impl Qwen3LlmWorkgroup {
         }
         let ckpt_path = ckpt_path.as_ref();
         let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
-
-        let max_seq_len = opts.max_seq_len.max(256);
-        let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
-        let large_cap = (max_prefill * cfg.hidden_size * 2 + (4 << 20)).max(16 << 20);
-
         let avail = CudaBackend::device_count();
         if avail < num_gpus {
             bail!("a language model workgroup of {num_gpus} GPUs was asked for, only {avail} visible");
@@ -2580,36 +2606,108 @@ impl Qwen3LlmWorkgroup {
         for ord in 0..num_gpus {
             backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
         }
-        let clique =
-            MultiGpuCommClique::new(backends.clone(), cfg.hidden_size.max(8192), large_cap)?;
 
-        let mut parts = Vec::with_capacity(num_gpus);
-        for rank in 0..num_gpus {
-            parts.push(match mode {
-                LlmParallelMode::TensorParallel => ShardPart::TpRank {
-                    tp: TpShardConfig::new(rank, num_gpus)?,
-                    clique: Arc::clone(&clique),
-                },
-                LlmParallelMode::PipelineParallel => {
-                    if cfg.num_layers < num_gpus {
-                        bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
-                    }
-                    ShardPart::Stage {
-                        index: rank,
-                        of: num_gpus,
-                        layers: (rank * cfg.num_layers) / num_gpus
-                            ..((rank + 1) * cfg.num_layers) / num_gpus,
-                    }
+        let mut group = match mode {
+            LlmParallelMode::TensorParallel => {
+                let clique = Self::clique_for(&backends, &cfg, opts)?;
+                let mut parts = Vec::with_capacity(num_gpus);
+                for rank in 0..num_gpus {
+                    parts.push(ShardPart::TpRank {
+                        tp: TpShardConfig::new(rank, num_gpus)?,
+                        clique: Arc::clone(&clique),
+                    });
                 }
-            });
+                Self {
+                    mode,
+                    clique: Some(clique),
+                    shards: Self::load_parts(&backends, ckpt_path, opts, parts)?,
+                    load_s: 0.0,
+                }
+            }
+            LlmParallelMode::PipelineParallel => {
+                if cfg.num_layers < num_gpus {
+                    bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
+                }
+                let stages: Vec<(Arc<CudaBackend>, usize)> = backends
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, be)| {
+                        let first = (rank * cfg.num_layers) / num_gpus;
+                        (be, ((rank + 1) * cfg.num_layers) / num_gpus - first)
+                    })
+                    .collect();
+                Self::load_pipeline(&stages, ckpt_path, opts)?
+            }
+        };
+        group.load_s = t0.elapsed().as_secs_f64();
+        Ok(group)
+    }
+
+    /// Loads the model as a pipeline of the given stages, in order: each runs the number of
+    /// layers given with it, which follow the layers of the stage before, on its backend.
+    /// The backends may be of different kinds. A stage on a backend that computes in host
+    /// memory reads its weights where the checkpoint's are, and only the hidden states and
+    /// the sampled token and position cross between it and a device.
+    pub fn load_pipeline(
+        stages: &[(Arc<CudaBackend>, usize)],
+        ckpt_path: impl AsRef<Path>,
+        opts: &LlmLoadOptions,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let ckpt_path = ckpt_path.as_ref();
+        let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
+        let total: usize = stages.iter().map(|(_, layers)| layers).sum();
+        if stages.is_empty() || total != cfg.num_layers || stages.iter().any(|(_, n)| *n == 0) {
+            bail!(
+                "a pipeline's stages must each hold at least 1 layer and together the model's {}; {} stages were given with {total}",
+                cfg.num_layers,
+                stages.len()
+            );
         }
-        let shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
+        let backends: Vec<Arc<CudaBackend>> =
+            stages.iter().map(|(be, _)| Arc::clone(be)).collect();
+        let distinct_devices_of_one_kind = backends.iter().enumerate().all(|(r, be)| {
+            !be.computes_in_host_memory()
+                && be.kind() == backends[0].kind()
+                && backends[..r]
+                    .iter()
+                    .all(|other| other.device_ordinal() != be.device_ordinal())
+        });
+        let clique = if backends.len() > 1 && distinct_devices_of_one_kind {
+            Some(Self::clique_for(&backends, &cfg, opts)?)
+        } else {
+            None
+        };
+
+        let mut parts = Vec::with_capacity(stages.len());
+        let mut first = 0usize;
+        for (index, (_, layers)) in stages.iter().enumerate() {
+            parts.push(ShardPart::Stage {
+                index,
+                of: stages.len(),
+                layers: first..first + layers,
+            });
+            first += layers;
+        }
         Ok(Self {
-            mode,
-            clique: Some(clique),
-            shards,
+            mode: LlmParallelMode::PipelineParallel,
+            clique,
+            shards: Self::load_parts(&backends, ckpt_path, opts, parts)?,
             load_s: t0.elapsed().as_secs_f64(),
         })
+    }
+
+    /// The clique of `backends`, with rings for one row of hidden states and buffers for
+    /// the rows of the longest prefill.
+    fn clique_for(
+        backends: &[Arc<CudaBackend>],
+        cfg: &LlmArchConfig,
+        opts: &LlmLoadOptions,
+    ) -> Result<Arc<MultiGpuCommClique>> {
+        let max_seq_len = opts.max_seq_len.max(256);
+        let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
+        let large_cap = (max_prefill * cfg.hidden_size * 2 + (4 << 20)).max(16 << 20);
+        MultiGpuCommClique::new(backends.to_vec(), cfg.hidden_size.max(8192), large_cap)
     }
 
     /// Loads `parts` at the same time, part `r` on `backends[r]` from a thread bound to it.
@@ -2652,6 +2750,40 @@ impl Qwen3LlmWorkgroup {
 
     pub fn load_seconds(&self) -> f64 {
         self.load_s
+    }
+
+    /// The bytes that cross between host memory and a device for each decoded token of a
+    /// pipeline: the row of hidden states a stage hands to the next, and the token and the
+    /// position the last stage feeds back, wherever exactly one of the two stages computes
+    /// in host memory. Weights are not among them: each stage reads its own where they are.
+    pub fn host_device_bytes_per_token(&self) -> usize {
+        if self.mode != LlmParallelMode::PipelineParallel {
+            return 0;
+        }
+        let on_host = |r: usize| self.shards[r].backend.computes_in_host_memory();
+        let last = self.shards.len() - 1;
+        let mut bytes = 0usize;
+        for r in 0..last {
+            if on_host(r) != on_host(r + 1) {
+                bytes += self.shards[r].core.h_row_bytes();
+            }
+            // The cache position goes to every stage before the last, the token to the first.
+            if on_host(last) != on_host(r) {
+                bytes += TOKEN_FEEDBACK_BYTES * if r == 0 { 2 } else { 1 };
+            }
+        }
+        bytes
+    }
+
+    /// `Qwen3LlmModel::last_logits_f32` of the shard that samples.
+    pub fn last_logits_f32(&mut self) -> Result<Vec<f32>> {
+        let sampler = match self.mode {
+            LlmParallelMode::TensorParallel => self.shards.first_mut(),
+            LlmParallelMode::PipelineParallel => self.shards.last_mut(),
+        };
+        sampler
+            .context("the workgroup has no shards")?
+            .last_logits_f32()
     }
 
     pub fn generate(
