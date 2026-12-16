@@ -2443,9 +2443,10 @@ impl Qwen3LlmModel {
         })
     }
 
-    /// Runs a single prefill pass over `prefix_ids` (e.g. a VLM / upsampler system template) and snapshots
-    /// all layers' `[prefix_len, num_kv_heads * head_dim]` `BF16` KV cache so subsequent calls via
-    /// `generate_with_prefix_kv` only prefill `suffix_ids`. Only for the whole model.
+    /// Prefills `prefix_ids`, such as a system template shared by many prompts, and returns
+    /// every layer's `[prefix_len, num_kv_heads * head_dim]` BF16 keys and values, so that
+    /// `generate_with_prefix_kv` prefills only what follows the prefix. Only for the whole
+    /// model.
     pub fn capture_prefix_kv(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
         self.require_whole_model("capture_prefix_kv")?;
         self.take_scratch()?;
@@ -2521,8 +2522,8 @@ impl Qwen3LlmModel {
         self.backend.sync_all()
     }
 
-    /// Restores `snap`'s prefix KV cache onto GPU, prefills ONLY `suffix_ids`, and generates `sampling.max_new_tokens`.
-    /// Only for the whole model.
+    /// Writes `snap`'s keys and values back to the KV cache, prefills `suffix_ids` behind
+    /// them, and generates up to `sampling.max_new_tokens` tokens. Only for the whole model.
     pub fn generate_with_prefix_kv(
         &mut self,
         snap: &LlmPrefixKvSnapshot,
