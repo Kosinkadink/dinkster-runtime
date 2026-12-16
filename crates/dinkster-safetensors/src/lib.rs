@@ -3084,6 +3084,15 @@ static LOADS_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 const READ_AHEAD_THREADS: usize = 8;
 const READ_AHEAD_CHUNK: usize = 8 << 20;
 
+/// The buffer a thread that reads ahead reads into, in a mapping of its own, which goes back
+/// to the system when the thread ends. A heap allocation of this size can stay with the
+/// allocator once freed, and the process would then hold `READ_AHEAD_THREADS` buffers its
+/// loads have no further use for.
+#[cfg(unix)]
+fn read_ahead_buffer() -> Option<memmap2::MmapMut> {
+    MmapOptions::new().len(READ_AHEAD_CHUNK).map_anon().ok()
+}
+
 /// Reads the file in chunks, each thread taking the next chunk not yet taken, and discards
 /// what it reads: the pages stay in the file cache for the mapping.
 #[cfg(unix)]
@@ -3093,7 +3102,9 @@ fn read_whole_file_ahead(path: &Path, len: u64, next: &std::sync::atomic::Atomic
         return;
     };
     let chunk = READ_AHEAD_CHUNK as u64;
-    let mut buf = vec![0u8; READ_AHEAD_CHUNK];
+    let Some(mut buf) = read_ahead_buffer() else {
+        return;
+    };
     loop {
         // A load that is reading has the disk before a file read on speculation.
         while LOADS_READING.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -3140,7 +3151,9 @@ fn read_ahead_of_readers(
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering::Relaxed;
     let mut opened: Vec<Option<File>> = files.iter().map(|_| None).collect();
-    let mut buf = vec![0u8; READ_AHEAD_CHUNK];
+    let Some(mut buf) = read_ahead_buffer() else {
+        return;
+    };
     while !stop.load(Relaxed) {
         // Pages read ahead and not yet used, over every file: these are what a full file
         // cache would have to give up. Each thread may always have one chunk on its way.
