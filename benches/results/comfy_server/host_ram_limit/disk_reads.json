@@ -1,0 +1,14 @@
+{
+  "what": "Bytes the ComfyUI server process read from disk (read_bytes in /proc/<pid>/io, sampled every 0.2 s) over the MiniMax-H3 whole workflow, 2 steps, two prompts, 15 GiB of device memory left, model files out of the file cache at the start, RipperPC, one run each",
+  "model_files_gib": 39.55,
+  "host_memory_limit_30_gib": {
+    "stock_comfyui": {"first_prompt_gib": 37.9, "both_prompts_gib": 39.7},
+    "runtime_6753109": {"first_prompt_gib": 103.7, "both_prompts_gib": 152.4},
+    "runtime_6753109_read_ahead_switched_off": {"first_prompt_gib": 41.9, "both_prompts_gib": 76.6},
+    "runtime_e3e7df2": {"first_prompt_gib": 44.1, "both_prompts_gib": 44.1}
+  },
+  "no_host_memory_limit": {
+    "runtime_6753109": {"both_prompts_gib": 39.4, "read_calls_gib": 160.1},
+    "runtime_e3e7df2": {"both_prompts_gib": 39.5, "read_calls_gib": 96.5}
+  }
+}

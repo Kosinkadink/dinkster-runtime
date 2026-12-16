@@ -11,6 +11,8 @@
 //!   explicit host-RAM cap is exceeded or live OS available RAM drops below ComfyUI's
 //!   platform floor (`2.0 GiB` `MemAvailable`/cgroup floor on Linux; `1.0 GiB` physical
 //!   available or `>= 5.0%` swap/pagefile growth on Windows), with `256 MiB` hysteresis.
+//!   A host application raises the floor with `set_headroom_bytes` (or
+//!   `DK_HOST_RAM_HEADROOM_MIB`) and asks for memory back with `release`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -49,6 +51,7 @@ pub struct HostRamPoolStats {
     pub held_host_bytes: usize,
     pub peak_held_host_bytes: usize,
     pub explicit_cap_bytes: usize,
+    pub headroom_bytes: usize,
     pub high_ram: bool,
     pub os_total_ram_bytes: usize,
     pub os_avail_ram_bytes: usize,
@@ -71,6 +74,9 @@ pub struct HostRamPool {
     held_bytes: AtomicUsize,
     peak_held_bytes: AtomicUsize,
     explicit_cap_bytes: AtomicUsize,
+    headroom_bytes: AtomicUsize,
+    announced_load_bytes: AtomicUsize,
+    loading_bytes: AtomicUsize,
     high_ram: AtomicBool,
     clock: AtomicU64,
     baseline_swap_bp: AtomicUsize,
@@ -82,6 +88,19 @@ pub struct HostRamPool {
     holders: Mutex<Vec<Weak<dyn HostRamReclaimer>>>,
 }
 
+/// A model load in progress, counted in `HostRamPool::expected_load_bytes` until dropped.
+pub struct LoadInProgress {
+    bytes: usize,
+}
+
+impl Drop for LoadInProgress {
+    fn drop(&mut self) {
+        HostRamPool::global()
+            .loading_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 impl HostRamPool {
     pub fn global() -> &'static Self {
         static POOL: OnceLock<HostRamPool> = OnceLock::new();
@@ -91,12 +110,19 @@ impl HostRamPool {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|&mib| mib > 0)
                 .map_or(0, |mib| mib << 20);
+            let headroom_from_env = std::env::var("DK_HOST_RAM_HEADROOM_MIB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map_or(0, |mib| mib << 20);
             let high_ram = std::env::var("DK_HIGH_RAM").as_deref() == Ok("1");
             let snap = query_os_host_memory_snapshot();
             HostRamPool {
                 held_bytes: AtomicUsize::new(0),
                 peak_held_bytes: AtomicUsize::new(0),
                 explicit_cap_bytes: AtomicUsize::new(cap_from_env),
+                headroom_bytes: AtomicUsize::new(headroom_from_env),
+                announced_load_bytes: AtomicUsize::new(0),
+                loading_bytes: AtomicUsize::new(0),
                 high_ram: AtomicBool::new(high_ram),
                 clock: AtomicU64::new(1),
                 baseline_swap_bp: AtomicUsize::new(snap.swap_used_bp),
@@ -129,6 +155,68 @@ impl HostRamPool {
     pub fn explicit_cap_bytes(&self) -> Option<usize> {
         let v = self.explicit_cap_bytes.load(Ordering::Acquire);
         (v > 0).then_some(v)
+    }
+
+    /// Sets how much host memory the pool leaves available to the rest of the system, for a
+    /// host application that needs more than the platform's own floor: one that drops its
+    /// caches when available memory falls under a threshold sets that threshold here.
+    /// `None` returns to the platform floor.
+    pub fn set_headroom_bytes(&self, headroom: Option<usize>) {
+        self.headroom_bytes
+            .store(headroom.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Host memory the pool leaves available: the platform floor, or what the host
+    /// application asked for when that is more.
+    pub fn headroom_bytes(&self) -> usize {
+        let platform_floor = if cfg!(target_os = "windows") {
+            WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES
+        } else {
+            LINUX_MIN_AVAIL_HOST_RAM_BYTES
+        };
+        self.headroom_bytes
+            .load(Ordering::Acquire)
+            .max(platform_floor)
+    }
+
+    /// Says that a model of about `bytes` is about to load, for a host application that makes
+    /// room for a model before the model's load starts. Weights parked until that load starts
+    /// are kept on the host only while they fit beside it. The next load takes the
+    /// announcement over; `0` withdraws it.
+    pub fn announce_load_bytes(&self, bytes: usize) {
+        self.announced_load_bytes.store(bytes, Ordering::Release);
+    }
+
+    /// Counts a load of `bytes` as expected until the returned value is dropped, in place of
+    /// what the host application announced.
+    pub fn begin_load(&self, bytes: usize) -> LoadInProgress {
+        self.announced_load_bytes.store(0, Ordering::Release);
+        self.loading_bytes.fetch_add(bytes, Ordering::AcqRel);
+        LoadInProgress { bytes }
+    }
+
+    /// Bytes of the models that are loading or announced. A load reads its checkpoint
+    /// through the file cache and keeps on the host what the device does not hold, so
+    /// memory given to another model's idle copy in the meantime is taken back during the
+    /// load, after the time spent copying it.
+    pub fn expected_load_bytes(&self) -> usize {
+        self.announced_load_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.loading_bytes.load(Ordering::Acquire))
+    }
+
+    /// How many bytes of file cache the system can take on before available memory falls
+    /// under the pool's floor. File cache already held counts as available, so this is also
+    /// how much a loader may read ahead of itself without pushing out pages it has not used.
+    pub fn file_cache_room_bytes(&self) -> usize {
+        if self.high_ram.load(Ordering::Acquire) {
+            return usize::MAX;
+        }
+        let snap = query_os_host_memory_snapshot();
+        if snap.total_bytes == 0 {
+            return usize::MAX;
+        }
+        snap.avail_bytes.saturating_sub(self.headroom_bytes())
     }
 
     pub fn set_high_ram(&self, enabled: bool) {
@@ -201,6 +289,7 @@ impl HostRamPool {
             held_host_bytes: self.held_bytes.load(Ordering::Relaxed),
             peak_held_host_bytes: self.peak_held_bytes.load(Ordering::Relaxed),
             explicit_cap_bytes: self.explicit_cap_bytes.load(Ordering::Relaxed),
+            headroom_bytes: self.headroom_bytes(),
             high_ram: self.high_ram.load(Ordering::Relaxed),
             os_total_ram_bytes: snap.total_bytes,
             os_avail_ram_bytes: snap.avail_bytes,
@@ -258,6 +347,11 @@ impl HostRamPool {
         if need_bytes == 0 {
             return 0;
         }
+        self.shortfall_beside(need_bytes)
+    }
+
+    /// How far what is held on the host, with `need_bytes` more, is past the budget.
+    fn shortfall_beside(&self, need_bytes: usize) -> usize {
         let held = self.held_bytes.load(Ordering::Relaxed);
         let cap = self.explicit_cap_bytes.load(Ordering::Acquire);
         let cap_shortfall = if cap > 0 {
@@ -273,10 +367,11 @@ impl HostRamPool {
             if snap.total_bytes == 0 {
                 0
             } else {
-                // Never hold more packed host weights in RAM than physical RAM minus a 2 GiB OS
+                // Never hold more packed host weights in RAM than physical RAM minus the OS
                 // reserve (e.g. 30 GiB ceiling on a 32 GiB PC), preventing 50+ GiB multi-stage
                 // workflows from pushing Windows into pagefile.sys thrash or commit exhaustion.
-                let phys_ceiling = snap.total_bytes.saturating_sub(2 << 30);
+                let headroom = self.headroom_bytes();
+                let phys_ceiling = snap.total_bytes.saturating_sub(headroom.max(2 << 30));
                 let phys_shortfall = if phys_ceiling > 0 {
                     held.saturating_add(need_bytes).saturating_sub(phys_ceiling)
                 } else {
@@ -285,8 +380,7 @@ impl HostRamPool {
                 let avail_shortfall = if cfg!(target_os = "windows") {
                     let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
                     let swap_growth = snap.swap_used_bp.saturating_sub(base_swap);
-                    let emergency =
-                        WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                    let emergency = headroom.saturating_add(need_bytes);
                     if snap.avail_bytes < emergency {
                         emergency - snap.avail_bytes
                     } else if swap_growth >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP
@@ -297,7 +391,7 @@ impl HostRamPool {
                         0
                     }
                 } else {
-                    let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                    let floor = headroom.saturating_add(need_bytes);
                     floor.saturating_sub(snap.avail_bytes)
                 };
                 if avail_shortfall > 0 {
@@ -306,11 +400,10 @@ impl HostRamPool {
                     crate::flush_async_host_decommits();
                     let snap2 = query_os_host_memory_snapshot();
                     let avail2 = if cfg!(target_os = "windows") {
-                        let emergency =
-                            WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                        let emergency = headroom.saturating_add(need_bytes);
                         emergency.saturating_sub(snap2.avail_bytes)
                     } else {
-                        let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                        let floor = headroom.saturating_add(need_bytes);
                         floor.saturating_sub(snap2.avail_bytes)
                     };
                     phys_shortfall.max(avail2)
@@ -330,6 +423,39 @@ impl HostRamPool {
         if shortfall == 0 {
             return 0;
         }
+        self.evict_idle_host_bytes(shortfall, exclude_id)
+    }
+
+    /// Brings what idle holders keep on the host back within the budget, beside the models
+    /// that are loading or announced. A model that runs holds on the host whatever the device
+    /// does not, over the budget if it must; this is for when it stops. Returns the bytes
+    /// freed.
+    pub fn settle_idle(&self) -> usize {
+        match self.over_budget_bytes() {
+            0 => 0,
+            over => self.evict_idle_host_bytes(over, usize::MAX),
+        }
+    }
+
+    /// How far what is held on the host is past the budget, counting the models that are
+    /// loading or announced.
+    pub fn over_budget_bytes(&self) -> usize {
+        self.shortfall_beside(self.expected_load_bytes())
+    }
+
+    /// Gives `bytes` of host memory back to the system on a host application's request, from
+    /// weights that are not in use and can be read from their checkpoint again. Returns the
+    /// bytes freed, which is less than asked when the idle holders do not have that much.
+    pub fn release(&self, bytes: usize) -> usize {
+        if bytes == 0 {
+            return 0;
+        }
+        let freed = self.evict_idle_host_bytes(bytes, usize::MAX);
+        crate::flush_async_host_decommits();
+        freed
+    }
+
+    fn evict_idle_host_bytes(&self, shortfall: usize, exclude_id: usize) -> usize {
         let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
         let holders = self.snapshot_holders_lru();
         let mut trimmed_ram = 0usize;
@@ -503,6 +629,10 @@ fn query_linux_cgroup_memory() -> Option<(usize, usize)> {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0);
+        // Only the inactive list counts as available, as in the working set that container
+        // runtimes and ComfyUI compute, so this pool and its host agree on what is free. A
+        // loader keeps the pages it has finished with off the active list
+        // (`release_open_file_pages`), or a checkpoint just read would count as memory in use.
         let inactive_key = if is_v2 {
             "inactive_file"
         } else {

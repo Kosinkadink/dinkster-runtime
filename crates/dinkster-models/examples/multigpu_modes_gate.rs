@@ -2137,6 +2137,11 @@ fn main() -> Result<()> {
         }
     }
 
+    // Mode C puts two ranks on each GPU, which `MultiGpuCommClique` accepts only when CUDA loads
+    // every kernel with its module. CUDA reads the setting when it starts, below.
+    if mode == "mode-c" && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
     let ckpts = resolve_checkpoints(&models_dir)?;
     let report = match mode.as_str() {
         "mode-a" => run_mode_a(&ckpts, steps)?,

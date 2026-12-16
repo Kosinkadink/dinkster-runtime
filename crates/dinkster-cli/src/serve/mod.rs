@@ -24,7 +24,8 @@ use dinkster_models::{
     flux::FluxEngine,
     ltx_media::{LtxAudioVaeEngine, LtxLatentUpscalerEngine, LtxVideoVaeEngine},
     minimax_h3::{H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3ControlHook, MiniMaxH3Model},
-    minimax_video_vae::decode_minimax_image_vae,
+    minimax_audio_vae::decode_minimax_audio_vae,
+    minimax_video_vae::{decode_minimax_image_vae, decode_minimax_video_vae},
     nextdit::NextDiTEngine,
     qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder, Qwen3VlPrefixCache},
     qwen_image::QwenImageEngine,
@@ -3537,6 +3538,58 @@ impl DaemonState {
                     "output_shape": out_shape,
                     "asset_digest": digest,
                     "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "minimax_video_vae" => {
+                let freed = self.park_all()?;
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (t_lat, lat_h, lat_w) = match z_shape.as_slice() {
+                    [_, t, h, w] => (*t, *h, *w),
+                    [_, _, t, h, w] => (*t, *h, *w),
+                    other => bail!(
+                        "minimax_video_vae 'latent' expected 4D [C,T,H,W] or 5D [1,C,T,H,W], got {:?}",
+                        other
+                    ),
+                };
+                let t_exec = Instant::now();
+                let dec = decode_minimax_video_vae(&be, &canon, &z, t_lat, lat_h, lat_w)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("rgb", "comfy.IMAGE", dec.shape.to_vec(), &dec.frames);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "minimax_video_vae",
+                    "asset_digest": digest,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "minimax_audio_vae" => {
+                let freed = self.park_all()?;
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let t_aud = match z_shape.as_slice() {
+                    [_, _, t] => *t,
+                    [_, _, _, t] => *t,
+                    other => bail!(
+                        "minimax_audio_vae 'latent' expected 3D [C,2,T] or 4D [1,C,2,T], got {:?}",
+                        other
+                    ),
+                };
+                let t_exec = Instant::now();
+                let dec = decode_minimax_audio_vae(&be, &canon, &z, t_aud)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("waveform", "comfy.AUDIO", dec.shape.to_vec(), &dec.waveform);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "minimax_audio_vae",
+                    "asset_digest": digest,
                     "parked_other_bytes": freed,
                     "allocated_vmm_bytes": be.allocated_vram_bytes(),
                     "exec_ms": exec_ms,

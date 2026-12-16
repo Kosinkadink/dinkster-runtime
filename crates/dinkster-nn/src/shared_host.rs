@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::UNIX_EPOCH;
 
-static NEXT_SHARED_HOST_ID: AtomicUsize = AtomicUsize::new(1);
+/// The next `HostRamReclaimer::host_holder_id` of this crate's holders of host memory.
+pub(crate) static NEXT_SHARED_HOST_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// Fast (`< 5 us`) file identity stamp checked before reloading any `EvictedToDisk` block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,6 +178,9 @@ struct SharedBlockSlot {
     pieces: Vec<SharedHostPiece>,
     evicted_to_disk: bool,
     dirty_host_mutation: bool,
+    /// The block holds bytes a merge wrote and has been given back: what the checkpoint
+    /// repacks lacks the merge until the arena's owner has merged again.
+    merge_lost: bool,
 }
 
 impl SharedBlockSlot {
@@ -251,6 +255,10 @@ pub struct SharedHostWeights {
     save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
     repacker: RwLock<Option<Arc<DiskBlockRepacker>>>,
+    merges_can_be_made_again: std::sync::atomic::AtomicBool,
+    /// Set when a block is given back with a merge in it, so a pass that lost none does not
+    /// look at every block.
+    any_merge_lost: std::sync::atomic::AtomicBool,
 }
 
 impl SharedHostWeights {
@@ -267,6 +275,7 @@ impl SharedHostWeights {
                     pieces: Vec::new(),
                     evicted_to_disk: false,
                     dirty_host_mutation: false,
+                    merge_lost: false,
                 })
             })
             .collect();
@@ -279,6 +288,8 @@ impl SharedHostWeights {
             save_mu: Mutex::new(()),
             blocks,
             repacker: RwLock::new(None),
+            merges_can_be_made_again: std::sync::atomic::AtomicBool::new(false),
+            any_merge_lost: std::sync::atomic::AtomicBool::new(false),
         });
         let as_reclaimer: Arc<dyn HostRamReclaimer> = arc.clone();
         HostRamPool::global().register_holder(Arc::downgrade(&as_reclaimer));
@@ -338,6 +349,34 @@ impl SharedHostWeights {
                 Err(next) => cur = next,
             }
         }
+    }
+
+    /// Drops every host copy when no arena reads these weights any more, leaving each block
+    /// to be read from the checkpoint by the next arena that attaches. Returns whether the
+    /// copies were dropped. A buffer that another `SharedHostWeights` holds too lives on
+    /// there. Blocks with a merge written into them are kept.
+    pub fn drop_copies_when_unread(&self) -> bool {
+        if self.attached_arenas.load(Ordering::Acquire) != 0
+            || !self.has_disk_repacker()
+            || self.active_users.load(Ordering::Acquire) > 0
+        {
+            return false;
+        }
+        let _save_guard = self.lock_save();
+        for blk in &self.blocks {
+            let mut slot = blk.lock().unwrap();
+            if slot.packed_len == 0 || slot.dirty_host_mutation {
+                continue;
+            }
+            slot.pieces.clear();
+            slot.evicted_to_disk = true;
+        }
+        true
+    }
+
+    /// Whether more than one arena reads these host copies, each for a device of its own.
+    pub fn is_shared_between_arenas(&self) -> bool {
+        self.attached_arenas.load(Ordering::Acquire) > 1
     }
 
     pub fn set_gpu_resident_prefixes(&self, prefixes: &[usize]) {
@@ -461,11 +500,49 @@ impl SharedHostWeights {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.pieces.clear();
         slot.evicted_to_disk = true;
+        slot.merge_lost = slot.dirty_host_mutation;
+        if slot.merge_lost {
+            self.any_merge_lost.store(true, Ordering::Release);
+        }
     }
 
+    /// Whether block `i` can be given back without a host copy: its bytes come from the
+    /// checkpoint again, and a merge written into them can be made again.
     #[inline]
     pub fn can_block_evict_directly_on_park(&self, i: usize) -> bool {
-        self.has_disk_repacker() && !self.blocks[i].lock().unwrap().dirty_host_mutation
+        self.has_disk_repacker()
+            && (!self.blocks[i].lock().unwrap().dirty_host_mutation
+                || self.merges_can_be_made_again.load(Ordering::Acquire))
+    }
+
+    /// Says whether the owner of the arena can merge again into a block that was given back
+    /// while it held merged bytes. Without that such a block is never given back.
+    pub fn set_merges_can_be_made_again(&self, yes: bool) {
+        self.merges_can_be_made_again.store(yes, Ordering::Release);
+    }
+
+    /// The blocks that held merged bytes when they were given back and have not had the
+    /// merge made again.
+    pub fn merge_lost_blocks(&self) -> Vec<usize> {
+        if !self.any_merge_lost.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        // Cleared before the blocks are looked at, so one given back meanwhile is not missed.
+        self.any_merge_lost.store(false, Ordering::Release);
+        let lost: Vec<usize> = (0..self.blocks.len())
+            .filter(|&i| self.blocks[i].lock().unwrap().merge_lost)
+            .collect();
+        if !lost.is_empty() {
+            self.any_merge_lost.store(true, Ordering::Release);
+        }
+        lost
+    }
+
+    /// Records that the merge was made again into `blocks`.
+    pub fn clear_merge_lost(&self, blocks: &[usize]) {
+        for &i in blocks {
+            self.blocks[i].lock().unwrap().merge_lost = false;
+        }
     }
 
     #[inline]
@@ -478,24 +555,33 @@ impl SharedHostWeights {
     }
 
     pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
-        let has_repacker = self.has_disk_repacker();
+        let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut slot = self.blocks[i].lock().unwrap();
+        let comes_back =
+            self.has_disk_repacker() && (!slot.dirty_host_mutation || merges_come_back);
         if slot.evicted_to_disk {
-            if slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+            if slot.packed_len > 0 && start + len < slot.packed_len && comes_back {
                 // Tail `start + len .. packed_len` is already evicted to disk; keep the block
                 // marked `EvictedToDisk` rather than publishing an incomplete middle slice.
                 return;
             }
+            // The device held the rest of the block as it was before it was given back, a
+            // merge included.
             slot.pieces.clear();
             slot.evicted_to_disk = false;
+            slot.merge_lost = false;
         }
         let cur_start = slot.host_start();
         if !slot.pieces.is_empty() && start >= cur_start {
             // Another concurrent GPU arena already populated `start..cur_start`; drop duplicate.
             return;
         }
-        if slot.pieces.is_empty() && slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+        if slot.pieces.is_empty() && slot.packed_len > 0 && start + len < slot.packed_len && comes_back {
             slot.evicted_to_disk = true;
+            slot.merge_lost = slot.dirty_host_mutation;
+            if slot.merge_lost {
+                self.any_merge_lost.store(true, Ordering::Release);
+            }
             return;
         }
         let eff_len = if !slot.pieces.is_empty() {
@@ -521,6 +607,16 @@ impl SharedHostWeights {
     /// re-pinning any already-resident blocks that were Tier-1 unregistered while idle so the
     /// active streaming stage runs at full direct PCIe DMA bandwidth.
     pub fn ensure_ranges_in_ram(&self, reqs: &[(usize, usize, usize)]) -> Result<()> {
+        self.ensure_ranges_in_ram_for(reqs, false)
+    }
+
+    /// `ensure_ranges_in_ram`, which refuses a block that was given back with a merge in it
+    /// unless `merging_again`: what the checkpoint repacks lacks the merge.
+    fn ensure_ranges_in_ram_for(
+        &self,
+        reqs: &[(usize, usize, usize)],
+        merging_again: bool,
+    ) -> Result<()> {
         self.touch();
         let mut missing: Vec<(usize, usize, usize)> = Vec::new();
         let mut to_repin: Vec<Arc<AccountedHostBuffer>> = Vec::new();
@@ -535,6 +631,11 @@ impl SharedHostWeights {
                 to
             };
             if from < req_to && !slot.covers(from, req_to) {
+                if slot.merge_lost && !merging_again {
+                    bail!(
+                        "weight block {i} was given back with a merge in it and is read before the merge was made again"
+                    );
+                }
                 let need_from = if slot.evicted_to_disk || slot.pieces.is_empty() {
                     from
                 } else {
@@ -701,8 +802,13 @@ impl SharedHostWeights {
             dst_slot.packed_len = src_slot.packed_len;
             dst_slot.evicted_to_disk = src_slot.evicted_to_disk;
             dst_slot.dirty_host_mutation = src_slot.dirty_host_mutation;
+            dst_slot.merge_lost = src_slot.merge_lost;
             dst_slot.pieces = src_slot.pieces.clone();
         }
+        forked.set_merges_can_be_made_again(self.merges_can_be_made_again.load(Ordering::Acquire));
+        forked
+            .any_merge_lost
+            .store(self.any_merge_lost.load(Ordering::Acquire), Ordering::Release);
         Ok(forked)
     }
 
@@ -720,9 +826,15 @@ impl SharedHostWeights {
             if off >= end {
                 continue;
             }
+            if slot.evicted_to_disk && !mark_dirty {
+                // What the checkpoint repacks is the block without a merge already.
+                slot.dirty_host_mutation = false;
+                slot.merge_lost = false;
+                continue;
+            }
             if slot.evicted_to_disk {
                 drop(slot);
-                self.ensure_ranges_in_ram(&[(i, 0, end)])?;
+                self.ensure_ranges_in_ram_for(&[(i, 0, end)], true)?;
                 slot = self.blocks[i].lock().unwrap();
             }
             let slice = &data[..end - off];
@@ -759,7 +871,9 @@ impl SharedHostWeights {
 
     pub fn clear_dirty_host_mutations(&self) {
         for blk in &self.blocks {
-            blk.lock().unwrap().dirty_host_mutation = false;
+            let mut slot = blk.lock().unwrap();
+            slot.dirty_host_mutation = false;
+            slot.merge_lost = false;
         }
     }
 }
@@ -929,13 +1043,14 @@ impl HostRamReclaimer for SharedHostWeights {
         if self.is_active_in_dma() {
             return 0;
         }
+        let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut freed = 0usize;
         for blk in self.blocks.iter().rev() {
             if freed >= target_bytes {
                 break;
             }
             let mut slot = blk.lock().unwrap();
-            if slot.dirty_host_mutation || slot.pieces.is_empty() {
+            if slot.pieces.is_empty() || (slot.dirty_host_mutation && !merges_come_back) {
                 continue;
             }
             // Skip any block currently referenced by an in-flight `HostSliceHandle`.
@@ -945,6 +1060,10 @@ impl HostRamReclaimer for SharedHostWeights {
             let blk_bytes = slot.held_bytes();
             slot.pieces.clear();
             slot.evicted_to_disk = true;
+            slot.merge_lost = slot.dirty_host_mutation;
+            if slot.merge_lost {
+                self.any_merge_lost.store(true, Ordering::Release);
+            }
             freed += blk_bytes;
         }
         freed
@@ -1122,7 +1241,66 @@ mod tests {
     }
 
     #[test]
+    fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.set_budget_bytes(be.allocated_vram_bytes() + (256 << 20));
+        let num_blocks = 6usize;
+        let block_bytes = 8 << 20;
+        let caps = vec![block_bytes + 4096; num_blocks];
+        let ckpt = make_temp_ckpt("given_back", num_blocks, block_bytes, 0x77);
+
+        // A host limit already reached: the load leaves every block on the device alone.
+        let held_before = HostRamPool::global().stats().held_host_bytes;
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before.max(1)));
+        let (_, mut s) = BlockStreamer::build_streaming_from_checkpoint(
+            &be,
+            &ckpt,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        let sh = s.shared_host_weights().unwrap();
+        let reference = read_back_all_blocks(&be, &mut s, block_bytes).unwrap();
+        assert_eq!(sh.held_host_bytes(), 0, "a load without host memory to spare kept host copies");
+
+        // The idle model gives a third of its device memory to another user. Blocks leave
+        // the device whole and in part, and none is copied to the host, not even to be pushed
+        // out again.
+        let evicted_before = HostRamPool::global().stats().tier2_evicted_bytes;
+        assert!(
+            be.reclaim_vram(2 * (block_bytes + 4096), true) > 0,
+            "the idle model gave no device memory back"
+        );
+        assert_eq!(sh.held_host_bytes(), 0, "weights that left the device were copied to the host");
+        assert_eq!(
+            HostRamPool::global().stats().tier2_evicted_bytes,
+            evicted_before,
+            "weights that left the device were copied to the host and pushed out again"
+        );
+
+        // The next pass reads from the checkpoint what it finds missing.
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        drop(s);
+        let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
+    }
+
+    #[test]
     fn shared_checkpoint_uses_1x_host_ram_and_tier1_tier2_eviction_roundtrip() {
+        let _device = dinkster_hal::device_test_guard();
         HostRamPool::global().set_explicit_cap_bytes(None);
         HostRamPool::global().reset_stats();
 
@@ -1130,13 +1308,22 @@ mod tests {
         let block_bytes = 8 << 20; // 8 MiB per block = 48 MiB total
         let caps = vec![block_bytes + 4096; num_blocks];
 
-        // Tight 96 MiB GPU budget forces streaming when `DK_ARENA_PAGE_MIB` / ring is active, or
-        // park-then-resume exercises host backing regardless of initial fit.
-        let Ok(be0) = CudaBackend::new_on_device(0, 256 << 20) else {
+        // 256 MiB of device memory beside what the backend itself holds: the models fit, and
+        // park-then-resume exercises their host backing.
+        if CudaBackend::device_count() == 0 {
             return;
+        }
+        let small_backend = |device: usize| {
+            let be = CudaBackend::new_on_device(device, 8 << 30).unwrap();
+            be.set_budget_bytes(be.allocated_vram_bytes() + (256 << 20));
+            be
         };
+        let be0 = small_backend(0);
+        if be0.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
         let be1 = if CudaBackend::device_count() >= 2 {
-            CudaBackend::new_on_device(1, 256 << 20).unwrap_or_else(|_| Arc::clone(&be0))
+            small_backend(1)
         } else {
             Arc::clone(&be0)
         };
@@ -1159,6 +1346,38 @@ mod tests {
         .unwrap();
 
         let ref_blocks = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
+        // With host memory to spare the load leaves a host copy of every block, so the park
+        // makes none.
+        let held_after_load = HostRamPool::global().stats().held_host_bytes;
+        assert!(
+            held_after_load >= num_blocks * block_bytes,
+            "expected host copies from the load in HostRamPool, got {held_after_load}"
+        );
+        // Copies of what the device holds are given back first when host memory is asked
+        // for, and the next park makes them again.
+        HostRamPool::global().release(usize::MAX >> 1);
+        assert_eq!(
+            HostRamPool::global().stats().held_host_bytes,
+            0,
+            "host copies a load made of blocks the device holds were not given back"
+        );
+        assert_eq!(ref_blocks, read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap());
+        s_a0.park_to_pinned_host().unwrap();
+        assert!(HostRamPool::global().stats().held_host_bytes >= num_blocks * block_bytes);
+        s_a0.resume_from_pinned_host(0).unwrap();
+        let held_after_resume = HostRamPool::global().stats().held_host_bytes;
+        s_a0.park_to_pinned_host().unwrap();
+        let held_after_one = HostRamPool::global().stats().held_host_bytes;
+        assert_eq!(held_after_resume, held_after_one, "the park made host copies that were there");
+        s_a0.resume_from_pinned_host(0).unwrap();
+        HostRamPool::global().release(usize::MAX >> 1);
+        assert_eq!(
+            HostRamPool::global().stats().held_host_bytes,
+            0,
+            "host copies of blocks the device holds were not given back"
+        );
+        assert_eq!(HostRamPool::global().stats().tier2_evicted_bytes, 0);
+        assert_eq!(ref_blocks, read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap());
         s_a0.park_to_pinned_host().unwrap();
         let held_after_one = HostRamPool::global().stats().held_host_bytes;
         assert!(
@@ -1207,6 +1426,47 @@ mod tests {
         let after_tier1 = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
         assert_eq!(ref_blocks, after_tier1);
         s_a0.park_to_pinned_host().unwrap();
+
+        // Announced load check: with host memory for all of `ckpt_c` but not for it beside a
+        // load announced before the park, the park keeps only the blocks that fit beside
+        // that load, and the rest read back from the checkpoint.
+        let ckpt_c = make_temp_ckpt("c", num_blocks, block_bytes, 0x3C);
+        // No host memory to spare while it loads, so the load leaves no host copies.
+        let held_before_load = HostRamPool::global().stats().held_host_bytes;
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before_load));
+        let (_, mut s_c) = BlockStreamer::build_streaming_from_checkpoint(
+            &be0,
+            &ckpt_c,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let ref_c = read_back_all_blocks(&be0, &mut s_c, block_bytes).unwrap();
+        let sh_c = s_c.shared_host_weights().unwrap();
+        assert_eq!(sh_c.held_host_bytes(), 0, "a load without host memory to spare kept host copies");
+        let held_before_park = HostRamPool::global().stats().held_host_bytes;
+        let all_of_c = num_blocks * (block_bytes + 4096);
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before_park + all_of_c));
+        HostRamPool::global().announce_load_bytes(4 * block_bytes);
+        s_c.park_to_pinned_host().unwrap();
+        HostRamPool::global().announce_load_bytes(0);
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let kept = sh_c.held_host_bytes();
+        assert!(
+            kept >= block_bytes && kept <= 3 * block_bytes,
+            "expected 1 to 3 of {num_blocks} blocks kept beside the announced load, kept {kept} bytes"
+        );
+        s_c.resume_from_pinned_host(0).unwrap();
+        assert_eq!(ref_c, read_back_all_blocks(&be0, &mut s_c, block_bytes).unwrap());
+        drop(s_c);
+        let _ = std::fs::remove_dir_all(ckpt_c.parent().unwrap());
 
         // Tier 2 check: enforce a 32 MiB host-RAM cap and load + park `ckpt_b` (48 MiB) so idle
         // `ckpt_a` blocks are evicted to `EvictedToDisk`, then resume `s_a0` and verify reload.

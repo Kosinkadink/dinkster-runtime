@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -122,6 +123,14 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_host_ram_pool_reset_stats.restype = None
         lib.dk_host_ram_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
         lib.dk_host_ram_pool_stats.restype = ctypes.c_int32
+    if hasattr(lib, "dk_host_ram_pool_release"):
+        lib.dk_host_ram_pool_set_headroom_bytes.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_set_headroom_bytes.restype = None
+        lib.dk_host_ram_pool_release.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_release.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_host_ram_pool_announce_load_bytes"):
+        lib.dk_host_ram_pool_announce_load_bytes.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_announce_load_bytes.restype = None
 
     if hasattr(lib, "dk_report_inproc_external_vram_bytes"):
         lib.dk_report_inproc_external_vram_bytes.argtypes = [ctypes.c_int32, ctypes.c_size_t]
@@ -1142,6 +1151,8 @@ class DinksterBackend:
             "tier2_eviction_events",
             "tier2_reload_events",
         )
+        if hasattr(self._lib, "dk_host_ram_pool_release"):
+            names += ("headroom_bytes",)
         values = (ctypes.c_size_t * len(names))()
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
@@ -1150,6 +1161,19 @@ class DinksterBackend:
     def set_host_ram_cap_bytes(self, cap_bytes: int | None) -> None:
         if hasattr(self._lib, "dk_host_ram_pool_set_cap_bytes"):
             self._lib.dk_host_ram_pool_set_cap_bytes(int(cap_bytes or 0))
+
+    def set_host_ram_headroom_bytes(self, headroom_bytes: int | None) -> None:
+        """Sets how much host memory the runtime leaves available to the rest of the system;
+        `None` returns to the platform's own floor."""
+        if hasattr(self._lib, "dk_host_ram_pool_set_headroom_bytes"):
+            self._lib.dk_host_ram_pool_set_headroom_bytes(int(headroom_bytes or 0))
+
+    def release_host_ram(self, nbytes: int) -> int:
+        """Gives `nbytes` of host memory back to the system from weights that are not in use
+        and can be read from their checkpoint again. Returns the bytes freed."""
+        if not hasattr(self._lib, "dk_host_ram_pool_release"):
+            return 0
+        return int(self._lib.dk_host_ram_pool_release(max(int(nbytes), 0)))
 
     def reset_host_ram_pool_stats(self) -> None:
         if hasattr(self._lib, "dk_host_ram_pool_reset_stats"):
@@ -1188,7 +1212,7 @@ class _DinksterUnifiedEngineMixin:
 
     def _init_unified_state(self) -> None:
         self._pending_adapter_hooks: list[dict[str, Any]] | None = None
-        self._pending_static_lora_merge: tuple[str, list[dict[str, Any]], list[Any] | None] | None = None
+        self._pending_static_lora_merge: tuple[str, list[dict[str, Any]]] | None = None
         self._pending_window_plan: dict[str, Any] | None = None
         self._last_matched_hook_sites: int = 0
         self._last_matched_merge_sites: int = 0
@@ -1199,9 +1223,9 @@ class _DinksterUnifiedEngineMixin:
             self._pending_window_plan = None
             self.set_window_plan(plan)
         if getattr(self, "_pending_static_lora_merge", None) is not None and hasattr(self, "set_static_lora_merge"):
-            m_mode, m_hooks, m_keep = self._pending_static_lora_merge
+            m_mode, m_hooks = self._pending_static_lora_merge
             self._pending_static_lora_merge = None
-            self.set_static_lora_merge(m_mode, m_hooks, keepalive=m_keep)
+            self.set_static_lora_merge(m_mode, m_hooks)
         if getattr(self, "_pending_adapter_hooks", None) is not None:
             hooks = self._pending_adapter_hooks
             self._pending_adapter_hooks = None
@@ -1220,26 +1244,17 @@ class _DinksterUnifiedEngineMixin:
             # parking frees the scratch buffers too, and they are allocated again after this.
             self.resume_on_gpu(1280 << 20)
 
-    def attach_adapter_hooks(
-        self,
-        hooks: list[dict[str, Any]],
-        keepalive: list[Any] | None = None,
-    ) -> int:
+    def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
         if not hooks:
             self.clear_adapter_hooks()
             return 0
         if getattr(self, "_handle", None) is None:
             self._pending_adapter_hooks = list(hooks)
-            self._pending_adapter_keepalive = list(keepalive) if keepalive else None
             return 0
-        # Keep any materialized CPU contiguous tensors alive across the synchronous FFI pack call.
-        _pin_refs = (keepalive, getattr(self, "_pending_adapter_keepalive", None))
-        self._pending_adapter_keepalive = None
         js_b = json.dumps(hooks).encode("utf-8")
         matched = ctypes.c_size_t(0)
         fn = getattr(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
         rc = fn(self._handle, js_b, ctypes.byref(matched))
-        del _pin_refs
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
         self._last_matched_hook_sites = int(matched.value)
@@ -1247,7 +1262,6 @@ class _DinksterUnifiedEngineMixin:
 
     def clear_adapter_hooks(self) -> None:
         self._pending_adapter_hooks = None
-        self._pending_adapter_keepalive = None
         self._pending_explicit_hook_strengths = None
         self._last_matched_hook_sites = 0
         if getattr(self, "_handle", None) is not None:
@@ -1410,7 +1424,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._lora_b = str(lora_path).encode("utf-8") if lora_path else None
         self._lora_strength = float(lora_strength)
-        self._refiner_lora_state: tuple[Any, bytes, list[Any]] | None = None
+        self._refiner_lora_state: tuple[Any, bytes] | None = None
         self._init_cap_s_len = int(init_cap_s_len)
         self._init_max_embed_rows = int(init_max_embed_rows)
         self._init_max_t_slots = int(init_max_t_slots)
@@ -1504,30 +1518,19 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
 
-    def set_static_lora_merge(
-        self,
-        mode: str,
-        hooks: list[dict[str, Any]],
-        keepalive: list[Any] | None = None,
-    ) -> int:
+    def set_static_lora_merge(self, mode: str, hooks: list[dict[str, Any]]) -> int:
         if not hooks or mode in ("", "bypass", "none", "off"):
             self.clear_static_lora_merge()
             return 0
         if getattr(self, "_handle", None) is None:
-            self._pending_static_lora_merge = (
-                str(mode),
-                list(hooks),
-                list(keepalive) if keepalive else None,
-            )
+            self._pending_static_lora_merge = (str(mode), list(hooks))
             return 0
-        _pin_refs = keepalive
         mode_b = str(mode).encode("utf-8")
         js_b = json.dumps(hooks).encode("utf-8")
         matched = ctypes.c_size_t(0)
         rc = self._lib.dk_h3_set_static_lora_merge(
             self._handle, mode_b, js_b, ctypes.byref(matched)
         )
-        del _pin_refs
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_set_static_lora_merge")
         self._last_matched_merge_sites = int(matched.value)
@@ -1556,11 +1559,10 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             return
         if isinstance(refiner_entries, str):
             js_b = json.dumps([{"path": refiner_entries, "strength_model": 1.0, "force_bypass": True}]).encode("utf-8")
-            self._refiner_lora_state = ((refiner_entries, 1.0, True), js_b, [])
+            self._refiner_lora_state = ((refiner_entries, 1.0, True), js_b)
             return
         specs: list[dict[str, Any]] = []
         sigs: list[Any] = []
-        keepalive: list[Any] = []
         for item in refiner_entries:
             if len(item) == 3:
                 src, sm, force_bypass = item
@@ -1572,8 +1574,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             sp["force_bypass"] = bool(force_bypass)
             specs.append(sp)
             sigs.append((src.sig_key, float(sm), bool(force_bypass)))
-            keepalive.extend(src.keepalive)
-        self._refiner_lora_state = (tuple(sigs), json.dumps(specs).encode("utf-8"), keepalive)
+        self._refiner_lora_state = (tuple(sigs), json.dumps(specs).encode("utf-8"))
 
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
@@ -1594,7 +1595,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
         if self._refiner_lora_state is not None:
-            _sig, hooks_js_b, _keep = self._refiner_lora_state
+            _sig, hooks_js_b = self._refiner_lora_state
             rc = self._lib.dk_h3_refine_text_with_hooks(
                 self.backend._handle,
                 self._ckpt_b,
@@ -3026,14 +3027,13 @@ def apply_dinkster_spatial_tiling(
 
 
 class _LoraHookSource:
-    """Descriptor for either a disk-backed LoRA path or borrowed in-memory ComfyUI tensor pairs."""
+    """Descriptor for a LoRA file path or for pairs given as byte ranges of files."""
 
-    __slots__ = ("sig_key", "spec", "keepalive")
+    __slots__ = ("sig_key", "spec")
 
-    def __init__(self, sig_key: Any, spec: dict[str, Any], keepalive: list[Any] | None = None) -> None:
+    def __init__(self, sig_key: Any, spec: dict[str, Any]) -> None:
         self.sig_key = sig_key
         self.spec = spec
-        self.keepalive: list[Any] = keepalive or []
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _LoraHookSource) and self.sig_key == other.sig_key
@@ -3042,24 +3042,95 @@ class _LoraHookSource:
         return hash(self.sig_key)
 
 
-def _tensor_for_in_memory_lora(t: Any, keepalive: list[Any]) -> tuple[int, int, str, list[int]]:
+_LORA_PAIR_DTYPE_NAMES = {"torch.bfloat16": "BF16", "torch.float16": "F16", "torch.float32": "F32"}
+
+
+def _path_of_open_file(file_ref: Any) -> str | None:
+    """The path of the file behind the `file_ref` of a `TensorFileSlice`: an open file object,
+    or the handle of a file comfy-aimdo mapped. `None` for a file that has no path."""
+    if not isinstance(file_ref, int):
+        name = getattr(file_ref, "name", None)
+        return name if isinstance(name, str) and os.path.isfile(name) else None
+    try:
+        if os.name == "nt":
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetFinalPathNameByHandleW(
+                ctypes.c_void_p(file_ref), buf, len(buf), 0
+            )
+            path = buf.value if 0 < n < len(buf) else None
+        else:
+            path = os.readlink(f"/proc/self/fd/{file_ref}")
+    except (OSError, AttributeError):
+        return None
+    return path if path and os.path.isfile(path) else None
+
+
+def _tensor_file_source(t: Any) -> tuple[str, int, int, str, list[int]] | None:
+    """`(path, offset, length, dtype, shape)` when `t` is exactly one tensor of a file.
+
+    ComfyUI and dinkster-inference record on each tensor they load which bytes of which file
+    it is (`_comfy_tensor_file_slice`). The runtime reads such a tensor from the file itself,
+    which lets it read the tensor again later."""
+    dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
+    if dt_name is None or t.device.type != "cpu" or not t.is_contiguous() or t.storage_offset() != 0:
+        return None
+    info = getattr(t.untyped_storage(), "_comfy_tensor_file_slice", None)
+    size = int(t.numel() * t.element_size())
+    if info is None or int(info.size) != size or size == 0:
+        return None
+    path = _path_of_open_file(info.file_ref)
+    if path is None:
+        return None
+    return path, int(info.offset), size, dt_name, [int(d) for d in t.shape]
+
+
+_SPILLED_LORA_DIR: str | None = None
+# LoRAs written to a file of `_SPILLED_LORA_DIR`, by the `id()` of their tensors in pair order:
+# weak references to those tensors, the file, and each tensor's (offset, length, dtype, shape).
+_SPILLED_LORAS: dict[tuple[int, ...], tuple[list[Any], str, list[tuple[int, int, str, list[int]]]]] = {}
+
+
+def _write_lora_pairs_to_file(
+    raw_pairs: list[tuple[str, Any, Any, Any]],
+) -> list[tuple[tuple[str, int, int, str, list[int]], tuple[str, int, int, str, list[int]]]]:
+    """Writes the factors of `raw_pairs` to one file and returns, per pair, the
+    `(path, offset, length, dtype, shape)` of its down and of its up factor.
+
+    The runtime reads a LoRA from files only, so that it can read it again after giving
+    memory back. A LoRA ComfyUI holds in tensors with no file behind them, such as one a
+    node computed, is therefore written out once. The file is reused while the same tensor
+    objects are passed again, and the directory is removed when the process exits."""
     import torch
 
-    dt_map = {
-        torch.bfloat16: "BF16",
-        torch.float16: "F16",
-        torch.float32: "F32",
-    }
-    dt_name = dt_map.get(t.dtype)
-    if dt_name is None:
-        c = t.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        dt_name = "F32"
-    elif t.device.type != "cpu" or not t.is_contiguous():
-        c = t.detach().to(device="cpu").contiguous()
-    else:
-        c = t
-    keepalive.append(c)
-    return int(c.data_ptr()), int(c.numel() * c.element_size()), dt_name, [int(d) for d in c.shape]
+    global _SPILLED_LORA_DIR
+    tensors = [t for _, up_t, down_t, _ in raw_pairs for t in (down_t, up_t)]
+    key = tuple(id(t) for t in tensors)
+    held = _SPILLED_LORAS.get(key)
+    if held is None or not all(ref() is t for ref, t in zip(held[0], tensors)):
+        for dead in [k for k, v in _SPILLED_LORAS.items() if any(ref() is None for ref in v[0])]:
+            del _SPILLED_LORAS[dead]
+        if _SPILLED_LORA_DIR is None:
+            _SPILLED_LORA_DIR = tempfile.mkdtemp(prefix="dinkster-runtime-lora-")
+            atexit.register(shutil.rmtree, _SPILLED_LORA_DIR, ignore_errors=True)
+        fd, path = tempfile.mkstemp(suffix=".lora", dir=_SPILLED_LORA_DIR)
+        slices: list[tuple[int, int, str, list[int]]] = []
+        offset = 0
+        with os.fdopen(fd, "wb") as f:
+            for t in tensors:
+                dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
+                c = t.detach().to(device="cpu")
+                if dt_name is None:
+                    c, dt_name = c.to(dtype=torch.float32), "F32"
+                c = c.contiguous()
+                size = int(c.numel() * c.element_size())
+                if size:
+                    f.write((ctypes.c_ubyte * size).from_address(c.data_ptr()))
+                slices.append((offset, size, dt_name, [int(d) for d in c.shape]))
+                offset += size
+        held = ([weakref.ref(t) for t in tensors], path, slices)
+        _SPILLED_LORAS[key] = held
+    _, path, slices = held
+    return [((path, *slices[2 * i]), (path, *slices[2 * i + 1])) for i in range(len(raw_pairs))]
 
 
 def _scalar_alpha(alpha_v: Any) -> float | None:
@@ -3070,43 +3141,42 @@ def _scalar_alpha(alpha_v: Any) -> float | None:
     return float(alpha_v)
 
 
-def _build_in_memory_lora_source(
+def _build_lora_source(
     sig_prefix: Any,
     raw_pairs: list[tuple[str, Any, Any, Any]],
 ) -> _LoraHookSource | None:
-    """Builds a zero-copy `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples."""
+    """Builds a `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples, with the
+    pairs as byte ranges of files: of the files the tensors were loaded from when every pair
+    is two tensors of one file, otherwise of a file the tensors are written to."""
     if not raw_pairs:
         return None
-    keepalive: list[Any] = []
+    sources: list[Any] = [
+        (_tensor_file_source(down_t), _tensor_file_source(up_t)) for _, up_t, down_t, _ in raw_pairs
+    ]
+    if any(a is None or b is None or a[0] != b[0] for a, b in sources):
+        sources = _write_lora_pairs_to_file(raw_pairs)
     pair_descs: list[dict[str, Any]] = []
     ident: list[Any] = []
-    for base_k, up_t, down_t, alpha_v in raw_pairs:
-        a_ptr, a_len, a_dt, a_sh = _tensor_for_in_memory_lora(down_t, keepalive)
-        b_ptr, b_len, b_dt, b_sh = _tensor_for_in_memory_lora(up_t, keepalive)
+    for (base_k, _, _, alpha_v), (a_src, b_src) in zip(raw_pairs, sources):
         alpha_f = _scalar_alpha(alpha_v)
         entry: dict[str, Any] = {
             "module": base_k,
-            "a_ptr": a_ptr,
-            "a_len": a_len,
-            "a_dtype": a_dt,
-            "a_shape": a_sh,
-            "b_ptr": b_ptr,
-            "b_len": b_len,
-            "b_dtype": b_dt,
-            "b_shape": b_sh,
+            "file": a_src[0],
+            "a_offset": a_src[1],
+            "a_len": a_src[2],
+            "a_dtype": a_src[3],
+            "a_shape": a_src[4],
+            "b_offset": b_src[1],
+            "b_len": b_src[2],
+            "b_dtype": b_src[3],
+            "b_shape": b_src[4],
         }
         if alpha_f is not None:
             entry["alpha"] = alpha_f
         pair_descs.append(entry)
-        # Key by original tensor storage address + shape + alpha so repeated prompts reuse compiled hooks.
-        ident.append((
-            base_k,
-            int(down_t.data_ptr()) if down_t.device.type == "cpu" else id(down_t),
-            int(up_t.data_ptr()) if up_t.device.type == "cpu" else id(up_t),
-            alpha_f,
-        ))
-    sig_key = ("in_mem", sig_prefix, len(pair_descs), hash(tuple(ident)))
-    return _LoraHookSource(sig_key, {"pairs": pair_descs}, keepalive)
+        ident.append((base_k, a_src[0], a_src[1], b_src[1], alpha_f))
+    sig_key = ("file_pairs", sig_prefix, len(pair_descs), hash(tuple(ident)))
+    return _LoraHookSource(sig_key, {"pairs": pair_descs})
 
 
 def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
@@ -3156,7 +3226,7 @@ def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
             up_t = ups.get(base_k)
             if up_t is not None:
                 raw_pairs.append((base_k, up_t, down_t, alphas.get(base_k)))
-        return _build_in_memory_lora_source(sig_prefix, raw_pairs)
+        return _build_lora_source(sig_prefix, raw_pairs)
 
     for target_k, patch_data in weights.items():
         w_tup = getattr(patch_data, "weights", None)
@@ -3166,7 +3236,7 @@ def _resolve_weight_hook_source(hook: Any) -> _LoraHookSource | None:
             base_k = str(target_k)[:-7] if str(target_k).endswith(".weight") else str(target_k)
             if isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor):
                 raw_pairs.append((base_k, up_t, down_t, alpha_v))
-    return _build_in_memory_lora_source(sig_prefix, raw_pairs)
+    return _build_lora_source(sig_prefix, raw_pairs)
 
 
 def _group_adapter_pairs_by_strength(
@@ -3192,7 +3262,7 @@ def _group_adapter_pairs_by_strength(
     out: list[tuple[_LoraHookSource, float]] = []
     for slot_idx, (s_val, b_map) in enumerate(buckets):
         pairs = [(bk, u, d, a) for bk, (u, d, a) in b_map.items()]
-        src = _build_in_memory_lora_source((sig_tag, slot_idx, s_val), pairs)
+        src = _build_lora_source((sig_tag, slot_idx, s_val), pairs)
         if src is not None:
             out.append((src, float(s_val)))
     return out
@@ -3572,6 +3642,39 @@ def _host_model_reclaimer(mm: Any) -> Any:
     return _free_host_models
 
 
+def _share_host_ram_with_application(mm: Any) -> None:
+    """Has the runtime treat the host memory its weights hold as ComfyUI treats its pinned copies.
+
+    ComfyUI keeps page-locked copies of weights while `max(RAM_CACHE_HEADROOM / 2, 2 GiB)` of
+    host memory stays available (`ensure_pin_budget`), and when available memory falls under
+    `RAM_CACHE_HEADROOM` its executor frees those copies (`free_pins`) before it drops cached
+    node outputs. The runtime's host copies of weights take the same two rules: it keeps the
+    same amount available, and `free_pins` also takes memory from the runtime's idle weights
+    when ComfyUI's own pins did not free enough. Without the second rule a workflow whose
+    weights the runtime holds loses its cached conditioning under memory pressure and encodes
+    the prompt again.
+    """
+    lib = _get_ffi()
+    if not hasattr(lib, "dk_host_ram_pool_release"):
+        return
+    memory_management = sys.modules.get(mm.__name__.rpartition(".")[0] + ".memory_management")
+    cache_headroom = int(getattr(memory_management, "RAM_CACHE_HEADROOM", 0) or 0)
+    lib.dk_host_ram_pool_set_headroom_bytes(max(cache_headroom // 2, 0))
+
+    free_pins = getattr(mm, "free_pins", None)
+    if free_pins is None or getattr(free_pins, "frees_dinkster_runtime_weights", False):
+        return
+
+    def free_pins_and_runtime_weights(size: Any, *args: Any, **kwargs: Any) -> Any:
+        freed = free_pins(size, *args, **kwargs)
+        if freed < size:
+            freed += int(lib.dk_host_ram_pool_release(int(size - freed)))
+        return freed
+
+    free_pins_and_runtime_weights.frees_dinkster_runtime_weights = True
+    mm.free_pins = free_pins_and_runtime_weights
+
+
 _SHARED_DEVICE_BACKENDS: dict[int, DinksterBackend] = {}
 
 
@@ -3581,6 +3684,7 @@ def shared_device_backend(mm: Any, device: Any | None = None) -> DinksterBackend
     before the first engine places weights on that device."""
     import torch
 
+    _share_host_ram_with_application(mm)
     if device is None:
         device = mm.get_torch_device()
     dev = torch.device(device)
@@ -3646,6 +3750,7 @@ def patch_dinkster_model(
             f"Unsupported lora_merge_mode={default_lora_merge_mode!r}; expected 'bypass', 'on_arrival', or 'merged_host'"
         )
     mm, pe, sh = _resolve_host_modules(model_patcher)
+    _share_host_ram_with_application(mm)
     read_file_ahead(checkpoint_path)
 
     if backend is not None:
@@ -3783,7 +3888,6 @@ def patch_dinkster_model(
             m_mode = hook_state["merge_mode"]
             m_specs: list[dict[str, Any]] = []
             m_sig_items: list[tuple[Any, float]] = []
-            m_keepalive: list[Any] = []
             if m_mode in ("on_arrival", "merged_host"):
                 for src, sm in hook_state["merge_entries"]:
                     sp = dict(src.spec)
@@ -3791,11 +3895,10 @@ def patch_dinkster_model(
                     sp["force_bypass"] = False
                     m_specs.append(sp)
                     m_sig_items.append((src.sig_key, float(sm)))
-                    m_keepalive.extend(src.keepalive)
             m_sig = (m_mode if m_specs else "bypass", tuple(m_sig_items))
             if m_sig != hook_state["compiled_merge_sig"]:
                 if m_specs:
-                    engine.set_static_lora_merge(m_mode, m_specs, keepalive=m_keepalive)
+                    engine.set_static_lora_merge(m_mode, m_specs)
                 elif hook_state["compiled_merge_sig"] and hook_state["compiled_merge_sig"][0] != "bypass":
                     engine.clear_static_lora_merge()
                 hook_state["compiled_merge_sig"] = m_sig
@@ -3804,24 +3907,21 @@ def patch_dinkster_model(
             return
         specs: list[dict[str, Any]] = []
         sig_items: list[tuple[Any, float]] = []
-        keepalive: list[Any] = []
         for src, sm in hook_state["static_entries"]:
             sp = dict(src.spec)
             sp["strength_model"] = float(sm)
             specs.append(sp)
             sig_items.append((src.sig_key, float(sm)))
-            keepalive.extend(src.keepalive)
         for wh, src in hook_state["weight_hooks"]:
             # Base scale is 1.0 in Rust; exact per-step/per-lane `wh.strength_model` is uploaded via `set_explicit_hook_strengths`.
             sp = dict(src.spec)
             sp["strength_model"] = 1.0
             specs.append(sp)
             sig_items.append((src.sig_key, 1.0))
-            keepalive.extend(src.keepalive)
         sig = tuple(sig_items)
         if sig != hook_state["compiled_sig"]:
             if specs:
-                engine.attach_adapter_hooks(specs, keepalive=keepalive)
+                engine.attach_adapter_hooks(specs)
             elif hook_state["compiled_sig"]:
                 engine.clear_adapter_hooks()
             hook_state["compiled_sig"] = sig
@@ -4197,6 +4297,11 @@ def patch_dinkster_model(
         # when memory is short they are unloaded as before.
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
         engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
+        # An engine that has not loaded yet reads its checkpoint after the models unloaded here
+        # have gone to the host. Told of it now, the runtime keeps host copies of those models
+        # only while they fit beside the checkpoint.
+        if getattr(engine, "_handle", True) is None and hasattr(_get_ffi(), "dk_host_ram_pool_announce_load_bytes"):
+            _get_ffi().dk_host_ram_pool_announce_load_bytes(os.path.getsize(checkpoint_path))
         mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
         # Memory torch cached for the previous node or prompt's decode is of no use while the
         # engine runs, and keeping it cached under WDDM steals physical device memory from the
@@ -5048,13 +5153,21 @@ def decode_minimax_image_vae(
 
 
 class DinksterMiniMaxAudioVaeDecoder:
-    """The MiniMax-H3 audio VAE decoder, loaded once: its weights give way to other users of
-    the device between decodes."""
+    """The MiniMax-H3 audio VAE decoder, loaded at its first use and kept: its weights give
+    way to other users of the device between uses. Loading it when the workflow names it would
+    put it on the device ahead of the text encoder and the diffusion model, which then push
+    it off again."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
-        self._handle = self._lib.dk_minimax_audio_vae_create(backend._handle, str(checkpoint_path).encode("utf-8"))
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle:
+            return
+        self._handle = self._lib.dk_minimax_audio_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_audio_vae_create")
 
@@ -5070,6 +5183,7 @@ class DinksterMiniMaxAudioVaeDecoder:
         """Decodes a latent `[1, 32, 2, T]` to a waveform `[1, 800 * T, 2]`, float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2):
             raise ValueError(f"MiniMax-H3 audio latent has shape {tuple(lat.shape)}, expected [1, 32, 2, T]")
@@ -5089,13 +5203,19 @@ class DinksterMiniMaxAudioVaeDecoder:
 
     @property
     def mapped_vmm_bytes(self) -> int:
+        if not self._handle:
+            return 0
         return int(self._lib.dk_minimax_audio_vae_mapped_vmm_bytes(self._handle))
 
     @property
     def is_parked(self) -> bool:
+        if not self._handle:
+            return False
         return bool(self._lib.dk_minimax_audio_vae_is_parked(self._handle) != 0)
 
     def park_to_host(self) -> int:
+        if not self._handle:
+            return 0
         freed = ctypes.c_size_t(0)
         rc = self._lib.dk_minimax_audio_vae_park_to_host(self._handle, ctypes.byref(freed))
         if rc != 0:
@@ -5104,13 +5224,21 @@ class DinksterMiniMaxAudioVaeDecoder:
 
 
 class DinksterMiniMaxVideoVaeDecoder:
-    """The MiniMax-H3 video VAE decoder, loaded once: its weights give way to other users of
-    the device between decodes."""
+    """The MiniMax-H3 video VAE decoder, loaded at its first use and kept: its weights give
+    way to other users of the device between uses. Loading it when the workflow names it would
+    put it on the device ahead of the text encoder and the diffusion model, which then push
+    it off again."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
-        self._handle = self._lib.dk_minimax_video_vae_create(backend._handle, str(checkpoint_path).encode("utf-8"))
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle:
+            return
+        self._handle = self._lib.dk_minimax_video_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_video_vae_create")
 
@@ -5127,6 +5255,7 @@ class DinksterMiniMaxVideoVaeDecoder:
         `[1, 24, 1, H / 16, W / 16]`, float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         px = pixels.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if px.ndim != 3 or px.shape[0] != 3 or px.shape[1] % 16 or px.shape[2] % 16:
             raise ValueError(f"MiniMax-H3 frame has shape {tuple(px.shape)}, expected [3, H, W] with sides a multiple of 16")
@@ -5149,6 +5278,7 @@ class DinksterMiniMaxVideoVaeDecoder:
         float32 on the host."""
         import torch
 
+        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if lat.ndim != 5 or lat.shape[:2] != (1, 24):
             raise ValueError(f"MiniMax-H3 video latent has shape {tuple(lat.shape)}, expected [1, 24, T, H, W]")
@@ -5173,13 +5303,19 @@ class DinksterMiniMaxVideoVaeDecoder:
 
     @property
     def mapped_vmm_bytes(self) -> int:
+        if not self._handle:
+            return 0
         return int(self._lib.dk_minimax_video_vae_mapped_vmm_bytes(self._handle))
 
     @property
     def is_parked(self) -> bool:
+        if not self._handle:
+            return False
         return bool(self._lib.dk_minimax_video_vae_is_parked(self._handle) != 0)
 
     def park_to_host(self) -> int:
+        if not self._handle:
+            return 0
         freed = ctypes.c_size_t(0)
         rc = self._lib.dk_minimax_video_vae_park_to_host(self._handle, ctypes.byref(freed))
         if rc != 0:

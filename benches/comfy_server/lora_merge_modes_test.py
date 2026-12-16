@@ -11,7 +11,9 @@ Verifies every owner ruling on LoRAs (`docs/memory_system_handoff.md`):
      (proven by unlinking a checkpoint symlink after load and exercising attach -> swap -> clear).
    - `merged_host`: merges into `WeightArena`'s host copy and frees LoRA factors immediately,
      re-reading only affected weights from the checkpoint on LoRA change/clear, and producing
-     bit-identical outputs (`max_abs_difference == 0.0`) to `on_arrival`.
+     bit-identical outputs (`max_abs_difference == 0.0`) to `on_arrival`. Its merged blocks
+     are given back when host memory is asked for and merged again before the model next
+     runs, with bit-identical outputs.
 3. Per-LoRA selection in the real ComfyUI server:
    - Workflow chaining `LoraLoaderModelOnly` (8-step turbo LoRA, follows `lora_merge_mode`) and
      `LoraLoaderBypassModelOnly` (rank-16 LoRA, always bypasses) across `bypass` (default),
@@ -26,10 +28,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import hashlib
 import json
 import os
 import shlex
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 from client import GIB, routed, tolerance_ms, verdict  # noqa: E402
-from fidelity import ancestors, run_side  # noqa: E402
+from fidelity import ancestors, run_prompt, run_side, saved_tensors, serving  # noqa: E402
 
 
 def compare(a, b) -> dict[str, float]:
@@ -61,6 +66,8 @@ def same_values(a, b) -> dict[str, object]:
     denom = float(bf.pow(2).mean().sqrt().item()) or 1.0
     rel = float((af - bf).pow(2).mean().sqrt().item()) / denom
     return {"equal": diff == 0.0, "max_abs_difference": diff, "relative_rms_error": rel}
+
+
 from memory_system_test import (  # noqa: E402
     HELD,
     SOURCE_COUNTS,
@@ -105,6 +112,40 @@ def lora_source_counts() -> dict[str, int]:
     return counts
 
 
+def lora_pairs_of_file(lora_path: str) -> list[dict]:
+    """Every low-rank pair of a safetensors LoRA as the byte ranges of its two factors, read
+    from the file's header."""
+    with open(lora_path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len))
+        data_start = 8 + header_len
+        pairs = []
+        for name, down in header.items():
+            if not name.endswith(".lora_down.weight"):
+                continue
+            module = name[: -len(".lora_down.weight")]
+            up = header[module + ".lora_up.weight"]
+            pair = {
+                "module": module,
+                "file": lora_path,
+                "a_offset": data_start + down["data_offsets"][0],
+                "a_len": down["data_offsets"][1] - down["data_offsets"][0],
+                "a_dtype": down["dtype"],
+                "a_shape": down["shape"],
+                "b_offset": data_start + up["data_offsets"][0],
+                "b_len": up["data_offsets"][1] - up["data_offsets"][0],
+                "b_dtype": up["dtype"],
+                "b_shape": up["shape"],
+            }
+            alpha = header.get(module + ".alpha")
+            if alpha is not None:
+                f.seek(data_start + alpha["data_offsets"][0])
+                fmt = {"F32": "<f", "F16": "<e", "F64": "<d"}[alpha["dtype"]]
+                pair["alpha"] = struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+            pairs.append(pair)
+    return pairs
+
+
 def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str) -> None:
     os.environ["DINKSTER_FFI_LIB"] = ffi_lib
     sys.path[:0] = [str(REPO / "python")]
@@ -112,6 +153,8 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
     from dinkster_runtime.patcher import DinksterBackend, DinksterH3Engine
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="dk_lora_symlink_"))
+    # Holds two copies of the LoRA file; removed when this worker process ends, pass or fail.
+    atexit.register(shutil.rmtree, tmp_dir, ignore_errors=True)
     ckpt_link = tmp_dir / "ckpt_link.safetensors"
     os.symlink(Path(ckpt).resolve(), ckpt_link)
 
@@ -189,6 +232,130 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
         "merged_host", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
     )
     mh_half_out = eval_once()
+
+    # Merged blocks are given back like any others when host memory is asked for, and are
+    # read from the checkpoint and merged again before the model next runs.
+    engine.park_to_host()
+    held_parked = backend.host_ram_pool_stats()["held_host_bytes"]
+    given_back = backend.release_host_ram(held_parked)
+    held_given_back = backend.host_ram_pool_stats()["held_host_bytes"]
+    mh_half_again_out = eval_once()
+
+    # A LoRA file that changed since it was merged is not merged again into blocks given
+    # back, which would no longer match the blocks that kept the merge. Setting the merge
+    # anew then writes every merged block.
+    lora_copy = tmp_dir / "lora_copy.safetensors"
+    shutil.copyfile(lora_path, lora_copy)
+    engine.set_static_lora_merge(
+        "merged_host", [{"path": str(lora_copy), "strength_model": 0.5, "force_bypass": False}]
+    )
+    engine.park_to_host()
+    backend.release_host_ram(backend.host_ram_pool_stats()["held_host_bytes"])
+    os.utime(lora_copy, ns=(1_000_000_000, 1_000_000_000))
+    changed_lora_refused = False
+    try:
+        eval_once()
+    except RuntimeError:
+        changed_lora_refused = True
+    engine.set_static_lora_merge(
+        "merged_host", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
+    )
+    mh_half_set_anew_out = eval_once()
+
+    def give_all_host_copies_back() -> dict[str, int]:
+        engine.park_to_host()
+        held = backend.host_ram_pool_stats()["held_host_bytes"]
+        backend.release_host_ram(held)
+        return {
+            "held_host_bytes_parked": held,
+            "held_host_bytes_after": backend.host_ram_pool_stats()["held_host_bytes"],
+        }
+
+    # The same LoRA with its pairs named by the caller, as an application passes them that
+    # matched the LoRA to the model itself. Given as byte ranges of the LoRA file, the merge
+    # is the one made from the path, and merged blocks are given back and merged again.
+    file_pairs = lora_pairs_of_file(lora_path)
+    matched_file_pairs = engine.set_static_lora_merge(
+        "merged_host", [{"pairs": file_pairs, "strength_model": 0.5, "force_bypass": False}]
+    )
+    file_pairs_out = eval_once()
+    file_pairs_given_back = give_all_host_copies_back()
+    file_pairs_again_out = eval_once()
+
+    # A LoRA an application holds in tensors with no file behind them is written to a file
+    # by the wrapper, so it is merged, given back and merged again like any other.
+    import torch
+    from dinkster_runtime.patcher import _build_lora_source
+
+    torch_dtypes = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    lora_bytes = bytearray(Path(lora_path).read_bytes())
+
+    def held_tensor(offset: int, length: int, dtype: str, shape: list[int]):
+        dt = torch_dtypes[dtype]
+        count = length // torch.empty((), dtype=dt).element_size()
+        return torch.frombuffer(lora_bytes, dtype=dt, count=count, offset=offset).reshape(shape).clone()
+
+    held_source = _build_lora_source(
+        "held_in_tensors",
+        [
+            (
+                pair["module"],
+                held_tensor(pair["b_offset"], pair["b_len"], pair["b_dtype"], pair["b_shape"]),
+                held_tensor(pair["a_offset"], pair["a_len"], pair["a_dtype"], pair["a_shape"]),
+                pair.get("alpha"),
+            )
+            for pair in file_pairs
+        ],
+    )
+    held_files = {pair["file"] for pair in held_source.spec["pairs"]}
+    matched_held_pairs = engine.set_static_lora_merge(
+        "merged_host", [{**held_source.spec, "strength_model": 0.5, "force_bypass": False}]
+    )
+    held_pairs_out = eval_once()
+    held_pairs_given_back = give_all_host_copies_back()
+    held_pairs_again_out = eval_once()
+
+    # The runtime takes no LoRA that does not name the file it comes from.
+    pair_without_file = {k: v for k, v in file_pairs[0].items() if k != "file"}
+    pair_without_file_refused = False
+    try:
+        engine.set_static_lora_merge(
+            "merged_host", [{"pairs": [pair_without_file], "strength_model": 0.5, "force_bypass": False}]
+        )
+    except RuntimeError:
+        pair_without_file_refused = True
+
+    # Merged on arrival, the LoRA's factors are kept on the host for the next upload to the
+    # device. They are counted with the weights and given back with them when host memory is
+    # asked for. Once the device's copy is gone as well, the next run reads them from the
+    # LoRA file again, and refuses a file that changed since they were first read.
+    oa_lora_copy = tmp_dir / "lora_copy_on_arrival.safetensors"
+    shutil.copyfile(lora_path, oa_lora_copy)
+    engine.set_static_lora_merge(
+        "on_arrival", [{"path": str(oa_lora_copy), "strength_model": 0.5, "force_bypass": False}]
+    )
+    oa_factors_out = eval_once()
+    # A model that left the device and comes back from its host copies is merged again.
+    engine.park_to_host()
+    oa_after_park_out = eval_once()
+    oa_factors_given_back = give_all_host_copies_back()
+    backend.reclaim_vram(total_bytes)
+    oa_reloads_before = backend.host_ram_pool_stats()["tier2_reloaded_bytes"]
+    oa_factors_again_out = eval_once()
+    oa_reloaded_bytes = backend.host_ram_pool_stats()["tier2_reloaded_bytes"] - oa_reloads_before
+    give_all_host_copies_back()
+    backend.reclaim_vram(total_bytes)
+    os.utime(oa_lora_copy, ns=(1_000_000_000, 1_000_000_000))
+    oa_changed_lora_refused = False
+    try:
+        eval_once()
+    except RuntimeError:
+        oa_changed_lora_refused = True
+    engine.set_static_lora_merge(
+        "on_arrival", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
+    )
+    oa_set_anew_out = eval_once()
+
     engine.clear_static_lora_merge()
     mh_cleared_out = eval_once()
 
@@ -211,6 +378,48 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
                 "on_arrival_clear_vs_base_max_abs_diff": float((oa_cleared_out - base_out).abs().max().item()),
                 "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff": float((mh_1_out - oa_1_out).abs().max().item()),
                 "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff": float((mh_half_out - oa_half_out).abs().max().item()),
+                "merged_host_given_back": {
+                    "held_host_bytes_parked": held_parked,
+                    "given_back_bytes": given_back,
+                    "held_host_bytes_after": held_given_back,
+                },
+                "merged_host_0.5_after_given_back_vs_before_max_abs_diff": float(
+                    (mh_half_again_out - mh_half_out).abs().max().item()
+                ),
+                "merged_host_changed_lora_file_refused": changed_lora_refused,
+                "merged_host_0.5_set_anew_vs_before_max_abs_diff": float(
+                    (mh_half_set_anew_out - mh_half_out).abs().max().item()
+                ),
+                "merged_host_file_pairs": {
+                    "matched_sites": matched_file_pairs,
+                    "vs_path_max_abs_diff": float((file_pairs_out - mh_half_out).abs().max().item()),
+                    "given_back": file_pairs_given_back,
+                    "after_given_back_vs_before_max_abs_diff": float(
+                        (file_pairs_again_out - file_pairs_out).abs().max().item()
+                    ),
+                },
+                "merged_host_pairs_held_in_tensors": {
+                    "matched_sites": matched_held_pairs,
+                    "written_to_one_file_of_its_own": len(held_files) == 1 and lora_path not in held_files,
+                    "vs_path_max_abs_diff": float((held_pairs_out - mh_half_out).abs().max().item()),
+                    "given_back": held_pairs_given_back,
+                    "after_given_back_vs_before_max_abs_diff": float(
+                        (held_pairs_again_out - held_pairs_out).abs().max().item()
+                    ),
+                },
+                "pair_without_file_refused": pair_without_file_refused,
+                "on_arrival_factors": {
+                    "lora_file_bytes": os.path.getsize(lora_path),
+                    "vs_first_on_arrival_max_abs_diff": float((oa_factors_out - oa_half_out).abs().max().item()),
+                    "given_back": oa_factors_given_back,
+                    "after_given_back_vs_before_max_abs_diff": float(
+                        (oa_factors_again_out - oa_factors_out).abs().max().item()
+                    ),
+                    "after_park_vs_before_max_abs_diff": float((oa_after_park_out - oa_factors_out).abs().max().item()),
+                    "host_bytes_read_again_with_device_copy_gone": oa_reloaded_bytes,
+                    "changed_lora_file_refused": oa_changed_lora_refused,
+                    "set_anew_vs_before_max_abs_diff": float((oa_set_anew_out - oa_factors_out).abs().max().item()),
+                },
                 "merged_host_clear_vs_base_max_abs_diff": float((mh_cleared_out - base_out).abs().max().item()),
                 "end_pool": pool,
             },
@@ -342,6 +551,120 @@ async def run_mixed_server_fidelity(args, paths_yaml: Path, log_dir: Path) -> di
     return {"comparisons": modes_out, "equality": equality, "pools": pools}
 
 
+async def run_stock_loader_gives_host_memory_back(args, paths_yaml: Path, log_dir: Path) -> dict:
+    """Runs a workflow whose LoRA comes from ComfyUI's own `LoraLoaderModelOnly` with the
+    runtime in `merged_host` mode, has the server unload its models and give back all host
+    memory the runtime's weights hold, and runs the workflow again. ComfyUI hands such a
+    LoRA over as tensors, which the runtime reads from the LoRA file they were loaded from,
+    so the merged weights can be given back and are merged again for the second run."""
+    spec = json.loads((HERE / "workflows" / "minimax_h3.json").read_text())
+    spec["prompt"]["sigmas"]["inputs"]["steps"] = 1
+    spec["prompt"]["unet"]["inputs"]["unet_name"] = "minimax_h3_fl2va_int8_convrot.safetensors"
+    prompt = mixed_lora_prompt(
+        spec, "runtime", (Path(args.secondary_lora).name, 1.0), None, lora_merge_mode="merged_host"
+    )
+
+    class SideArgs:
+        comfy_dir = args.comfy_dir
+        ffi_lib = args.ffi_lib
+        runtime_python = str(REPO / "python")
+        python = args.python
+        port = args.port + 50
+
+    log_path = log_dir / "stock_loader_merged_host_given_back.log"
+    async with serving(SideArgs(), paths_yaml, log_path, "runtime") as (session, base, out_dir):
+        await run_prompt(session, base, prompt)
+        first = saved_tensors(out_dir)
+        async with session.post(f"{base}/dinkster_runtime/give_host_memory_back") as resp:
+            given_back = await resp.json()
+        # ComfyUI runs the sampler again only for changed inputs. This strength differs from
+        # the first as a 64-bit number, which is what ComfyUI compares, and is the same 32-bit
+        # number, which is what the LoRA is merged with.
+        again = json.loads(json.dumps(prompt))
+        again["mixed_static_lora"]["inputs"]["strength_model"] = 1.0 + 1e-10
+        await run_prompt(session, base, again)
+        second = saved_tensors(out_dir)
+    return {
+        "given_back": given_back,
+        "second_run_vs_first": [same_values(first[i], second[i]) for i in range(len(first))],
+        "merged_as_weights_arrive_instead": "merged on arrival and not into the host copies" in log_path.read_text(),
+    }
+
+
+async def run_on_arrival_after_model_left_device(args, paths_yaml: Path, log_dir: Path) -> dict:
+    """Runs a workflow with a LoRA merged on arrival with one text and then with another,
+    with `--on-arrival-return-left-gib` of device memory left: too little for the diffusion
+    model beside the text encoder, so the diffusion model gives the device up whole while
+    the second text is encoded and then comes back. A fresh server then runs the second
+    text alone, where the model's weights are placed once. Both outputs for the second text
+    must be equal: the LoRA is merged into the weights that come back as it is into the
+    weights first placed. The server's log must say that the engine gave the device up,
+    so a memory level at which it does not cannot pass the check."""
+    spec = json.loads((HERE / "workflows" / "minimax_h3.json").read_text())
+    spec["prompt"]["sigmas"]["inputs"]["steps"] = 1
+    spec["prompt"]["unet"]["inputs"]["unet_name"] = "minimax_h3_fl2va_int8_convrot.safetensors"
+    prompt = mixed_lora_prompt(
+        spec, "runtime", (Path(args.secondary_lora).name, 1.0), None, lora_merge_mode="on_arrival"
+    )
+    text_inputs = [
+        (nid, name)
+        for nid, node in prompt.items()
+        for name, value in node["inputs"].items()
+        if name == "prompt" and isinstance(value, str)
+    ]
+    if not text_inputs:
+        raise RuntimeError("the workflow has no text input named prompt")
+    other = json.loads(json.dumps(prompt))
+    for nid, name in text_inputs:
+        other[nid]["inputs"][name] = "A red fox walks through fresh snow at dawn."
+
+    class SideArgs:
+        comfy_dir = args.comfy_dir
+        ffi_lib = args.ffi_lib
+        runtime_python = str(REPO / "python")
+        python = args.python
+        port = args.port + 50
+
+    left_gib = args.on_arrival_return_left_gib
+    log_path = log_dir / "on_arrival_after_model_left_device.log"
+    async with serving(SideArgs(), paths_yaml, log_path, "runtime", left_gib) as (session, base, out_dir):
+        await run_prompt(session, base, prompt)
+        first = saved_tensors(out_dir)
+        await run_prompt(session, base, other)
+        after_return = saved_tensors(out_dir)
+    gave_device_up = "engine parked for ComfyUI" in log_path.read_text(errors="replace")
+    fresh_log_path = log_dir / "on_arrival_placed_once.log"
+    async with serving(SideArgs(), paths_yaml, fresh_log_path, "runtime", left_gib) as (session, base, out_dir):
+        await run_prompt(session, base, other)
+        placed_once = saved_tensors(out_dir)
+    return {
+        "device_memory_left_gib": left_gib,
+        "engine_gave_device_up": gave_device_up,
+        "other_text_vs_first": [same_values(first[i], after_return[i]) for i in range(len(first))],
+        "after_return_vs_placed_once": [
+            same_values(placed_once[i], after_return[i]) for i in range(len(placed_once))
+        ],
+    }
+
+
+def on_arrival_after_model_left_device_failures(result: dict) -> list[str]:
+    failures = []
+    if not result["engine_gave_device_up"]:
+        failures.append(
+            "on_arrival after the model left the device: the engine did not give the device up "
+            f"with {result['device_memory_left_gib']} GiB left, so nothing was checked"
+        )
+    if all(eq["equal"] for eq in result["other_text_vs_first"]):
+        failures.append("on_arrival after the model left the device: another text gave the first text's output")
+    for idx, eq in enumerate(result["after_return_vs_placed_once"]):
+        if not eq["equal"]:
+            failures.append(
+                f"on_arrival after the model left the device: tensor {idx} differs from the same "
+                f"workflow on a server that placed the model once: {eq}"
+            )
+    return failures
+
+
 def make_turbo_lora_workflow(base_workflow: Path, lora_name: str, dst: Path) -> Path:
     spec = json.loads(base_workflow.read_text())
     prompt = spec["prompt"]
@@ -364,6 +687,35 @@ def make_turbo_lora_workflow(base_workflow: Path, lora_name: str, dst: Path) -> 
     return dst
 
 
+def write_model_paths_yaml(args) -> tuple[Path, Path, Path]:
+    """Writes the extra model paths file the servers of this test start with, which names
+    the models directory and the directories of both LoRAs. Returns the temporary directory
+    it is in, its path and the models directory."""
+    tmp_cfg = Path(tempfile.mkdtemp(prefix="dk_lora_paths_"))
+    atexit.register(shutil.rmtree, tmp_cfg, ignore_errors=True)
+    lora_dirs = sorted(
+        {
+            str(Path(args.models_dir).resolve() / "loras"),
+            str(Path(args.turbo_lora).resolve().parent),
+            str(Path(args.secondary_lora).resolve().parent),
+        }
+    )
+    paths_yaml = tmp_cfg / "extra_model_paths.yaml"
+    models_root = Path(args.models_dir).resolve()
+    paths_yaml.write_text(
+        "dinkster_bench:\n"
+        f"  base_path: {models_root}\n"
+        "  diffusion_models: diffusion_models\n"
+        "  checkpoints: checkpoints\n"
+        "  text_encoders: text_encoders\n"
+        "  vae: vae\n"
+        "  loras: |\n"
+        + "".join(f"    {d}\n" for d in lora_dirs)
+        + f"dinkster_custom:\n  custom_nodes: {HERE / 'custom_nodes'}\n"
+    )
+    return tmp_cfg, paths_yaml, models_root
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--comfy-dir", required=True)
@@ -380,7 +732,18 @@ def main() -> None:
     )
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--port", type=int, default=8580)
+    ap.add_argument(
+        "--on-arrival-return-left-gib",
+        type=float,
+        default=8.0,
+        help="device memory left for the check of a LoRA merged on arrival after the model left the device",
+    )
     ap.add_argument("--worker-storage-modes", action="store_true")
+    ap.add_argument(
+        "--only-on-arrival-after-model-left-device",
+        action="store_true",
+        help="run that server check alone and print its result",
+    )
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--worker-out", default="")
     args = ap.parse_args()
@@ -394,6 +757,15 @@ def main() -> None:
     log_dir = out_dir / "minimax_h3_lora_merge_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
+
+    if args.only_on_arrival_after_model_left_device:
+        _, paths_yaml, _ = write_model_paths_yaml(args)
+        result = asyncio.run(run_on_arrival_after_model_left_device(args, paths_yaml, log_dir))
+        print(json.dumps(result, indent=1))
+        failures = on_arrival_after_model_left_device_failures(result)
+        for failure in failures:
+            print(failure)
+        sys.exit(1 if failures else 0)
 
     counts = lora_source_counts()
     for name, n in counts.items():
@@ -446,10 +818,55 @@ def main() -> None:
         failures.append("merged_host did not re-read checkpoint on change")
     if storage["lora_effect_max_diff_from_unmerged"] < 1e-3:
         failures.append("merged LoRA did not change model output")
+    given_back = storage["merged_host_given_back"]
+    if not given_back["held_host_bytes_parked"] or given_back["held_host_bytes_after"]:
+        failures.append(f"merged_host weights were not all given back when asked for: {given_back}")
+    # After everything was given back, the host holds the model once. The first merge must
+    # not hold more: the copies it was made from are not kept beside the merged ones.
+    one_copy = storage["merged_host_file_pairs"]["given_back"]["held_host_bytes_parked"]
+    if given_back["held_host_bytes_parked"] > 1.1 * one_copy:
+        failures.append(
+            f"merged_host held {given_back['held_host_bytes_parked']} bytes on the host for a model of {one_copy}"
+        )
+    if not storage["merged_host_changed_lora_file_refused"]:
+        failures.append("merged_host merged a changed LoRA file again into blocks given back")
+    oa_factors = storage["on_arrival_factors"]
+    if oa_factors["given_back"]["held_host_bytes_parked"] < one_copy + oa_factors["lora_file_bytes"] // 4:
+        failures.append(
+            f"on_arrival LoRA factors are not counted with the host copies: {oa_factors['given_back']} "
+            f"for a model of {one_copy}"
+        )
+    if oa_factors["given_back"]["held_host_bytes_after"]:
+        failures.append(f"on_arrival LoRA factors were not given back when asked for: {oa_factors['given_back']}")
+    if oa_factors["vs_first_on_arrival_max_abs_diff"] != 0.0 or oa_factors["after_given_back_vs_before_max_abs_diff"] != 0.0:
+        failures.append(f"on_arrival after its factors were given back changed the model's output: {oa_factors}")
+    if oa_factors["after_park_vs_before_max_abs_diff"] != 0.0:
+        failures.append(
+            f"on_arrival after the model left the device and came back changed the model's output: {oa_factors}"
+        )
+    if not oa_factors["changed_lora_file_refused"]:
+        failures.append("on_arrival read its factors again from a LoRA file that had changed")
+    if oa_factors["set_anew_vs_before_max_abs_diff"] != 0.0:
+        failures.append(f"on_arrival set anew after a refused LoRA file changed the model's output: {oa_factors}")
+    if not storage["pair_without_file_refused"]:
+        failures.append("a LoRA pair that names no file was accepted")
+    if not storage["merged_host_pairs_held_in_tensors"]["written_to_one_file_of_its_own"]:
+        failures.append("a LoRA held in tensors was not written to a file of its own")
+    same_as = "vs_path_max_abs_diff"
+    for key in ("merged_host_file_pairs", "merged_host_pairs_held_in_tensors"):
+        got = storage[key]
+        if got["matched_sites"] != storage["matched_sites"]["merged_host_0.5"]:
+            failures.append(f"{key} matched {got['matched_sites']} sites")
+        if got[same_as] != 0.0 or got["after_given_back_vs_before_max_abs_diff"] != 0.0:
+            failures.append(f"{key} changed the model's output: {got}")
+        if not got["given_back"]["held_host_bytes_parked"] or got["given_back"]["held_host_bytes_after"]:
+            failures.append(f"{key}: weights were not all given back when asked for: {got['given_back']}")
     for k in (
         "on_arrival_clear_vs_base_max_abs_diff",
         "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff",
         "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff",
+        "merged_host_0.5_after_given_back_vs_before_max_abs_diff",
+        "merged_host_0.5_set_anew_vs_before_max_abs_diff",
         "merged_host_clear_vs_base_max_abs_diff",
     ):
         if storage[k] != 0.0:
@@ -459,27 +876,7 @@ def main() -> None:
             failures.append(f"storage-modes pool {k} = {storage['end_pool'][k]}")
 
     # 2. Extra model paths YAML exposing both loras directories for ComfyUI server runs
-    tmp_cfg = Path(tempfile.mkdtemp(prefix="dk_lora_paths_"))
-    lora_dirs = sorted(
-        {
-            str(Path(args.models_dir).resolve() / "loras"),
-            str(Path(args.turbo_lora).resolve().parent),
-            str(Path(args.secondary_lora).resolve().parent),
-        }
-    )
-    paths_yaml = tmp_cfg / "extra_model_paths.yaml"
-    models_root = Path(args.models_dir).resolve()
-    paths_yaml.write_text(
-        "dinkster_bench:\n"
-        f"  base_path: {models_root}\n"
-        "  diffusion_models: diffusion_models\n"
-        "  checkpoints: checkpoints\n"
-        "  text_encoders: text_encoders\n"
-        "  vae: vae\n"
-        "  loras: |\n"
-        + "".join(f"    {d}\n" for d in lora_dirs)
-        + f"dinkster_custom:\n  custom_nodes: {HERE / 'custom_nodes'}\n"
-    )
+    tmp_cfg, paths_yaml, models_root = write_model_paths_yaml(args)
 
     # 3. Mixed per-LoRA ComfyUI server fidelity (`Load LoRA` + `Load LoRA (Bypass)`)
     mixed = asyncio.run(run_mixed_server_fidelity(args, paths_yaml, log_dir))
@@ -514,6 +911,29 @@ def main() -> None:
         for k in ("refused", "kernel_fallback_bytes", "unclassified_bytes"):
             if pool[k]:
                 failures.append(f"mixed server {tag}: pool {k} = {pool[k]}")
+
+    # A LoRA from ComfyUI's own loader, merged into the host copies, is given back with them.
+    stock_loader = asyncio.run(run_stock_loader_gives_host_memory_back(args, paths_yaml, log_dir))
+    given_back = stock_loader["given_back"]
+    if not given_back["held_host_bytes_parked"] or given_back["held_host_bytes_after"]:
+        failures.append(f"merged_host with ComfyUI's LoRA loader: weights were not all given back: {given_back}")
+    if given_back["held_host_bytes_parked"] > 1.1 * one_copy:
+        failures.append(
+            f"merged_host with ComfyUI's LoRA loader held {given_back['held_host_bytes_parked']} bytes "
+            f"on the host for a model of {one_copy}"
+        )
+    if stock_loader["merged_as_weights_arrive_instead"]:
+        failures.append("merged_host with ComfyUI's LoRA loader: the LoRA was not read from its file")
+    for idx, eq in enumerate(stock_loader["second_run_vs_first"]):
+        if not eq["equal"]:
+            failures.append(
+                f"merged_host with ComfyUI's LoRA loader: tensor {idx} differs after host memory was given back: {eq}"
+            )
+
+    # A LoRA merged on arrival is merged again when the diffusion model comes back to the
+    # device after another model took its place.
+    oa_return = asyncio.run(run_on_arrival_after_model_left_device(args, paths_yaml, log_dir))
+    failures.extend(on_arrival_after_model_left_device_failures(oa_return))
 
     # 4. Real ComfyUI server step-time benchmark (`client.py`, 8-step turbo LoRA)
     # Symlink turbo LoRA into a temporary models tree so `client.py`'s own `extra_model_paths.yaml` sees it.
@@ -650,6 +1070,8 @@ def main() -> None:
             "comparisons": mixed["comparisons"],
             "equality": mixed["equality"],
         },
+        "merged_host_with_comfyui_lora_loader": stock_loader,
+        "on_arrival_after_model_left_device": oa_return,
         "server_step_times_turbo_8step": server_speeds,
         "failures": failures,
         "passed": not failures,

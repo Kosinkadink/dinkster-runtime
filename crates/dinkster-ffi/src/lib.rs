@@ -35,8 +35,8 @@ use dinkster_models::{
 };
 use dinkster_nn::{
     adapter_hooks::{
-        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive,
-        InMemoryLoraPairEntry,
+        AdapterHookSpec, ConditioningScope, FileLoraPairEntry, FileLoraPairs, FileTensorSlice,
+        HookKeyframe, HookKeyframeGroup,
     },
     orchestrator::ParkableStage,
     runtime_ext::{
@@ -346,18 +346,26 @@ fn parse_lora_dtype_name(s: &str) -> Result<DType> {
         "BF16" | "bfloat16" => Ok(DType::BF16),
         "F16" | "float16" => Ok(DType::F16),
         "F32" | "float32" => Ok(DType::F32),
-        other => bail!("Unsupported in-memory LoRA dtype '{other}'"),
+        other => bail!("Unsupported LoRA pair dtype '{other}'"),
     }
 }
 
+/// One low-rank pair the caller matched to `module`: its factors are the byte ranges
+/// `a_offset..+a_len` and `b_offset..+b_len` of `file`. The runtime reads them from the file,
+/// at the merge and again whenever weights it gave back are merged again, so a pair always
+/// names the file it comes from.
 #[derive(Deserialize)]
-struct FfiInMemoryLoraPairDesc {
+struct FfiLoraPairDesc {
     module: String,
-    a_ptr: usize,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    a_offset: Option<u64>,
+    #[serde(default)]
+    b_offset: Option<u64>,
     a_len: usize,
     a_dtype: String,
     a_shape: Vec<usize>,
-    b_ptr: usize,
     b_len: usize,
     b_dtype: String,
     b_shape: Vec<usize>,
@@ -365,12 +373,56 @@ struct FfiInMemoryLoraPairDesc {
     alpha: Option<f32>,
 }
 
+/// The pairs as byte ranges of files. Fails for a pair that does not name its file.
+fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<FileLoraPairs> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut entries = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let (Some(file), Some(a_offset), Some(b_offset)) = (&p.file, p.a_offset, p.b_offset) else {
+            bail!(
+                "LoRA pair '{}' does not name the file and byte offsets of its factors; \
+                 a LoRA is read from the file it comes from",
+                p.module
+            );
+        };
+        let path = PathBuf::from(file);
+        let file = match files.iter().position(|f| *f == path) {
+            Some(at) => at,
+            None => {
+                files.push(path);
+                files.len() - 1
+            }
+        };
+        entries.push((
+            p.module.clone(),
+            FileLoraPairEntry {
+                lora_a: FileTensorSlice {
+                    file,
+                    offset: a_offset,
+                    len: p.a_len,
+                    dtype: parse_lora_dtype_name(&p.a_dtype)?,
+                    shape: p.a_shape.clone(),
+                },
+                lora_b: FileTensorSlice {
+                    file,
+                    offset: b_offset,
+                    len: p.b_len,
+                    dtype: parse_lora_dtype_name(&p.b_dtype)?,
+                    shape: p.b_shape.clone(),
+                },
+                alpha: p.alpha,
+            },
+        ));
+    }
+    FileLoraPairs::new(files, entries)
+}
+
 #[derive(Deserialize)]
 struct FfiAdapterHookDesc {
     #[serde(default)]
     path: String,
     #[serde(default)]
-    pairs: Vec<FfiInMemoryLoraPairDesc>,
+    pairs: Vec<FfiLoraPairDesc>,
     #[serde(default = "default_one_f32")]
     strength_model: f32,
     #[serde(default)]
@@ -403,25 +455,7 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
             Some(mask) => ConditioningScope::LaneBitmask(mask),
         };
         let base_spec = if !d.pairs.is_empty() {
-            let mut entries = Vec::with_capacity(d.pairs.len());
-            for p in d.pairs {
-                entries.push((
-                    p.module,
-                    InMemoryLoraPairEntry {
-                        lora_a_ptr: p.a_ptr,
-                        lora_a_len: p.a_len,
-                        lora_a_dtype: parse_lora_dtype_name(&p.a_dtype)?,
-                        lora_a_shape: p.a_shape,
-                        lora_b_ptr: p.b_ptr,
-                        lora_b_len: p.b_len,
-                        lora_b_dtype: parse_lora_dtype_name(&p.b_dtype)?,
-                        lora_b_shape: p.b_shape,
-                        alpha: p.alpha,
-                    },
-                ));
-            }
-            let arch = std::sync::Arc::new(InMemoryLoraArchive::new(entries, 1.0));
-            AdapterHookSpec::new_in_memory(arch, d.strength_model)
+            AdapterHookSpec::new_file_pairs(std::sync::Arc::new(file_lora_pairs(&d.pairs)?), d.strength_model)
         } else {
             AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
         };
@@ -4748,6 +4782,30 @@ pub unsafe extern "C" fn dk_host_ram_pool_set_cap_bytes(cap_bytes: usize) {
     pool.set_explicit_cap_bytes((cap_bytes > 0).then_some(cap_bytes));
 }
 
+/// Sets how much host memory the pool leaves available to the rest of the system; `0` returns
+/// to the platform's own floor. An application that drops its caches when available memory
+/// falls under a threshold passes that threshold.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_set_headroom_bytes(headroom_bytes: usize) {
+    dinkster_hal::HostRamPool::global()
+        .set_headroom_bytes((headroom_bytes > 0).then_some(headroom_bytes));
+}
+
+/// Says that a model of about `bytes` is about to load, before the application makes room
+/// for it. Weights parked until that load starts are kept on the host only while they fit
+/// beside it. The next load takes the announcement over; `0` withdraws it.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_announce_load_bytes(bytes: usize) {
+    dinkster_hal::HostRamPool::global().announce_load_bytes(bytes);
+}
+
+/// Gives `bytes` of host memory back to the system from weights that are not in use and can
+/// be read from their checkpoint again. Returns the bytes freed.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_release(bytes: usize) -> usize {
+    dinkster_hal::HostRamPool::global().release(bytes)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_set_high_ram(enabled: i32) {
     dinkster_hal::HostRamPool::global().set_high_ram(enabled != 0);
@@ -4775,11 +4833,11 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes 11 `usize` fields of `HostRamPoolStats`:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them or 12 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -4798,6 +4856,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[8] = st.tier2_reloaded_bytes;
     dst[9] = st.tier2_eviction_events;
     dst[10] = st.tier2_reload_events;
+    if len >= 12 {
+        *out_stats.add(11) = st.headroom_bytes;
+    }
     0
 }
 

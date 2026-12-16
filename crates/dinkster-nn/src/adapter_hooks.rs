@@ -16,10 +16,8 @@ use crate::{BlockPass, BlockStreamer, ResidentPtrs};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
-pub use dinkster_safetensors::{InMemoryLoraArchive, InMemoryLoraPairEntry};
-use dinkster_safetensors::{
-    release_file_backed_ranges, release_open_file_pages, LoraArchive, LoraPair,
-};
+pub use dinkster_safetensors::{FileLoraPairEntry, FileLoraPairs, FileTensorSlice};
+use dinkster_safetensors::{release_open_file_pages, LoraArchive, LoraPair};
 use half::bf16;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -271,10 +269,45 @@ impl ConditioningScope {
     }
 }
 
+/// The LoRA of one `AdapterHookSpec`, open for reading.
+pub(crate) enum OpenedLoraSource {
+    File(LoraArchive),
+    FilePairs(dinkster_safetensors::OpenedFileLoraPairs),
+}
+
+impl OpenedLoraSource {
+    pub(crate) fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        match self {
+            Self::File(arch) => arch.get_pair(module_prefix),
+            Self::FilePairs(pairs) => pairs.get_pair(module_prefix),
+        }
+    }
+}
+
+/// Opens the LoRA of each hook. Also returns whether a LoRA file was opened by path, for
+/// releasing its file pages afterwards.
+pub(crate) fn open_lora_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<OpenedLoraSource>, bool)> {
+    let mut opened_files = false;
+    let mut out = Vec::with_capacity(hooks.len());
+    for h in hooks {
+        out.push(match &h.file_pairs {
+            Some(pairs) => OpenedLoraSource::FilePairs(pairs.open()?),
+            None => {
+                opened_files = true;
+                OpenedLoraSource::File(LoraArchive::open(&h.path, 1.0)?)
+            }
+        });
+    }
+    Ok((out, opened_files))
+}
+
+/// One LoRA and how it applies. The LoRA is the file at `path`, unless `file_pairs` gives
+/// pairs as byte ranges of files. Either way the runtime reads it from files, so it can read
+/// it again at any later time.
 #[derive(Debug, Clone)]
 pub struct AdapterHookSpec {
     pub path: PathBuf,
-    pub in_memory: Option<Arc<InMemoryLoraArchive>>,
+    pub file_pairs: Option<Arc<FileLoraPairs>>,
     pub strength_model: f32,
     pub keyframes: HookKeyframeGroup,
     pub scope: ConditioningScope,
@@ -285,7 +318,7 @@ impl AdapterHookSpec {
     pub fn new_bypass(path: impl Into<PathBuf>, strength_model: f32) -> Self {
         Self {
             path: path.into(),
-            in_memory: None,
+            file_pairs: None,
             strength_model,
             keyframes: HookKeyframeGroup::new(),
             scope: ConditioningScope::AllConditioning,
@@ -293,14 +326,10 @@ impl AdapterHookSpec {
         }
     }
 
-    pub fn new_in_memory(archive: Arc<InMemoryLoraArchive>, strength_model: f32) -> Self {
+    pub fn new_file_pairs(pairs: Arc<FileLoraPairs>, strength_model: f32) -> Self {
         Self {
-            path: PathBuf::new(),
-            in_memory: Some(archive),
-            strength_model,
-            keyframes: HookKeyframeGroup::new(),
-            scope: ConditioningScope::AllConditioning,
-            force_bypass: true,
+            file_pairs: Some(pairs),
+            ..Self::new_bypass(PathBuf::new(), strength_model)
         }
     }
 
@@ -445,7 +474,7 @@ impl AdapterHookRuntime {
 
     fn compile_as(
         backend: &Arc<CudaBackend>,
-        mut hooks: Vec<AdapterHookSpec>,
+        hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
         paged: bool,
     ) -> Result<Option<Self>> {
@@ -459,34 +488,7 @@ impl AdapterHookRuntime {
             );
         }
 
-        enum HookLoraSource {
-            File(LoraArchive),
-            InMemory(Arc<InMemoryLoraArchive>),
-        }
-        impl HookLoraSource {
-            fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
-                match self {
-                    Self::File(arch) => arch.get_pair(module_prefix),
-                    Self::InMemory(mem) => unsafe { mem.get_pair(module_prefix) },
-                }
-            }
-        }
-
-        let mut opened_files = false;
-        let mut in_mem_ranges: Vec<(usize, usize)> = Vec::new();
-        let sources: Vec<HookLoraSource> = hooks
-            .iter()
-            .map(|h| match &h.in_memory {
-                Some(mem) => {
-                    in_mem_ranges.extend(mem.source_byte_ranges());
-                    Ok(HookLoraSource::InMemory(Arc::clone(mem)))
-                }
-                None => {
-                    opened_files = true;
-                    Ok(HookLoraSource::File(LoraArchive::open(&h.path, 1.0)?))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (sources, opened_files) = open_lora_sources(&hooks)?;
 
         struct SitePiece<'a> {
             adapter_k: usize,
@@ -590,9 +592,6 @@ impl AdapterHookRuntime {
         }
 
         if sites.is_empty() {
-            for h in &mut hooks {
-                h.in_memory = None;
-            }
             return Ok(None);
         }
 
@@ -720,14 +719,8 @@ impl AdapterHookRuntime {
         // past `compile_as`.
         drop(plans);
         drop(sources);
-        for h in &mut hooks {
-            h.in_memory = None;
-        }
         if opened_files {
             release_open_file_pages();
-        }
-        if !in_mem_ranges.is_empty() {
-            release_file_backed_ranges(&in_mem_ranges);
         }
 
         let scale_elems = MAX_HOOK_LANES * hooks.len();
