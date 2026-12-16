@@ -110,7 +110,7 @@ pub struct SafetensorsFile {
     ggml_types: HashMap<String, u32>,
     gguf_spiece_vocab: Option<Vec<(String, f32, u32)>>,
     has_non_f32_weights: bool,
-    /// What readers have taken from the mapping, once the file is listed as open.
+    /// What readers have taken from the file, once it is listed as open.
     mapping_use: Option<std::sync::Arc<MappingUse>>,
 }
 
@@ -161,18 +161,32 @@ impl SafetensorsFile {
         Self::open_inner(path.as_ref(), Some(cache_dir.as_ref())).map(|(st, hit)| (st.listed(), hit))
     }
 
-    /// Lists the file's mapping for `release_open_file_pages` and the read-ahead.
+    /// Lists the file's mapping for `release_open_file_pages` and the read-ahead. A file
+    /// that is already open shares its record of what readers took with this mapping.
     fn listed(mut self) -> Self {
         if !self.mmap.is_empty() {
-            let mapping_use = std::sync::Arc::new(MappingUse::new(
-                self.mmap.as_ptr() as usize,
-                self.mmap.len(),
-                self.path.clone(),
-            ));
-            OPEN_MAPPINGS
-                .lock()
-                .unwrap()
-                .push(std::sync::Arc::clone(&mapping_use));
+            let identity = file_identity(&self.path);
+            let mut open = OPEN_MAPPINGS.lock().unwrap();
+            let mapping_use = open
+                .iter()
+                .find(|m| {
+                    identity.is_some()
+                        && m.used.identity == identity
+                        && m.used.len == self.mmap.len()
+                })
+                .map(|m| std::sync::Arc::clone(&m.used))
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(MappingUse::new(
+                        self.mmap.len(),
+                        self.path.clone(),
+                        identity,
+                    ))
+                });
+            open.push(OpenMapping {
+                addr: self.mmap.as_ptr() as usize,
+                used: std::sync::Arc::clone(&mapping_use),
+            });
+            drop(open);
             self.mapping_use = Some(mapping_use);
             #[cfg(unix)]
             if let Ok(mut unopened) = READ_AHEAD_UNOPENED.lock() {
@@ -2420,6 +2434,64 @@ mod tests {
         drop((read, idle));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Mappings of one file that are open at the same time share the record of what readers
+    /// took, whichever path each was opened by, so a read-ahead skips through one mapping
+    /// what a reader took through another. A mapping opened once all others are closed
+    /// starts a record of its own.
+    #[test]
+    #[cfg(unix)]
+    fn mappings_of_one_file_open_together_share_what_readers_took() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::env::temp_dir().join(format!("dk_shared_use_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tensor = vec![3u8; READ_AHEAD_CHUNK];
+        let entries: Vec<RawSafetensorEntry<'_>> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| RawSafetensorEntry {
+                name,
+                dtype: "U8",
+                shape: &[READ_AHEAD_CHUNK],
+                data: &tensor,
+            })
+            .collect();
+        let path = dir.join("weights.safetensors");
+        write_raw_safetensors(&path, &[], &entries).unwrap();
+        let states = |st: &SafetensorsFile| -> Vec<u8> {
+            let mapping = st.mapping_use.as_ref().unwrap();
+            mapping.chunks.iter().map(|c| c.load(Relaxed)).collect()
+        };
+
+        let first = SafetensorsFile::open(&path).unwrap();
+        let second = SafetensorsFile::open(dir.join(".").join("weights.safetensors")).unwrap();
+        let meta = first.meta("b").unwrap();
+        let taken = (first.header_offset + meta.data_start) / READ_AHEAD_CHUNK
+            ..=(first.header_offset + meta.data_end - 1) / READ_AHEAD_CHUNK;
+        let _ = first.bytes("b").unwrap();
+        // Another test's read-ahead may mark the chunks no reader took, so only the chunks
+        // handed out are looked at.
+        let handed_out = |st: &SafetensorsFile| -> Vec<usize> {
+            let states = states(st);
+            (0..states.len()).filter(|&c| states[c] == CHUNK_HANDED_OUT).collect()
+        };
+        let expected: Vec<usize> = taken.collect();
+        assert_eq!(handed_out(&second), expected, "a second mapping does not see what the first handed out");
+
+        drop(first);
+        let third = SafetensorsFile::open(&path).unwrap();
+        assert_eq!(handed_out(&third), expected, "a mapping opened beside an open one started anew");
+
+        drop((second, third));
+        let alone = SafetensorsFile::open(&path).unwrap();
+        assert!(
+            handed_out(&alone).is_empty(),
+            "a mapping opened after the file was closed kept the old record"
+        );
+        drop(alone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 impl Drop for SafetensorsFile {
@@ -2432,14 +2504,40 @@ impl Drop for SafetensorsFile {
     }
 }
 
-/// The mapping of one open weight file and what readers have taken from it. The read-ahead
-/// follows the readers with it: it reads the file only once a reader has started on it, from
-/// where the last reader was, and no further ahead than memory can hold.
-struct MappingUse {
+/// One mapping of an open weight file.
+struct OpenMapping {
     addr: usize,
+    used: std::sync::Arc<MappingUse>,
+}
+
+/// The device and inode numbers of the file at `path`: what tells whether two mappings are
+/// of one file. `None` where the system gives no such numbers.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// What readers have taken from one open weight file. The read-ahead follows the readers
+/// with it: it reads the file only once a reader has started on it, from where the last
+/// reader was, and no further ahead than memory can hold.
+///
+/// Mappings of the same file that are open at the same time share one of these. A model
+/// whose parts are loaded by loaders that each open the checkpoint reads the file once in
+/// all, and the read-ahead of one part must not read what another part already took.
+struct MappingUse {
+    /// The length of the file, and of each of its mappings.
     len: usize,
     #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
+    identity: Option<(u64, u64)>,
     /// Bytes of tensors handed to readers since the file was opened.
     handed_out_bytes: std::sync::atomic::AtomicU64,
     /// Bytes of those that their reader fetches itself, past the file cache
@@ -2467,11 +2565,11 @@ const CHUNK_READ_AHEAD: u8 = 1;
 const CHUNK_HANDED_OUT: u8 = 2;
 
 impl MappingUse {
-    fn new(addr: usize, len: usize, path: PathBuf) -> Self {
+    fn new(len: usize, path: PathBuf, identity: Option<(u64, u64)>) -> Self {
         Self {
-            addr,
             len,
             path,
+            identity,
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
             last_handed_out_end: std::sync::atomic::AtomicU64::new(0),
@@ -2737,16 +2835,16 @@ mod direct_read {
             return false;
         }
         let addr = src.as_ptr() as usize;
-        let mapping: Option<Arc<MappingUse>> = OPEN_MAPPINGS
+        let mapping: Option<(usize, Arc<MappingUse>)> = OPEN_MAPPINGS
             .lock()
             .unwrap()
             .iter()
-            .find(|m| m.addr <= addr && addr + src.len() <= m.addr + m.len)
-            .cloned();
-        let Some(mapping) = mapping else {
+            .find(|m| m.addr <= addr && addr + src.len() <= m.addr + m.used.len)
+            .map(|m| (m.addr, Arc::clone(&m.used)));
+        let Some((mapping_addr, mapping)) = mapping else {
             return false;
         };
-        let file_off = addr - mapping.addr;
+        let file_off = addr - mapping_addr;
         if src.len() < CHUNK {
             // Too short for a request past the file cache: read from the cache when it is
             // there, and otherwise left to the caller's copy, which the system reads ahead.
@@ -2779,7 +2877,7 @@ mod direct_read {
 }
 
 /// Every open weight file's mapping.
-static OPEN_MAPPINGS: std::sync::Mutex<Vec<std::sync::Arc<MappingUse>>> =
+static OPEN_MAPPINGS: std::sync::Mutex<Vec<OpenMapping>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Drops the file pages that open weight files have brought into this process. A loader calls
@@ -2799,13 +2897,14 @@ pub fn release_open_file_pages() {
         let open = OPEN_MAPPINGS.lock().unwrap();
         for mapping in open.iter() {
             unsafe {
+                let (addr, len) = (mapping.addr as *mut std::ffi::c_void, mapping.used.len);
                 // Cold first, while the pages are still mapped: that moves them to the
                 // kernel's inactive list, where a memory-limited container counts them as
                 // reclaimable. Pages only unmapped stay on the active list and count as the
                 // container's working set.
                 #[cfg(target_os = "linux")]
-                let _ = madvise(mapping.addr as *mut std::ffi::c_void, mapping.len, MADV_COLD);
-                let _ = madvise(mapping.addr as *mut std::ffi::c_void, mapping.len, MADV_DONTNEED);
+                let _ = madvise(addr, len, MADV_COLD);
+                let _ = madvise(addr, len, MADV_DONTNEED);
             }
         }
     }
@@ -2957,22 +3056,21 @@ impl OpenFileReadAhead {
         let threads = Vec::new();
         #[cfg(unix)]
         let threads = {
-            let files: std::sync::Arc<Vec<FollowedFile>> = std::sync::Arc::new(
-                OPEN_MAPPINGS
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|m| {
-                        m.forget_read_ahead();
-                        use std::sync::atomic::Ordering::Relaxed;
-                        FollowedFile {
-                            mapping: std::sync::Arc::clone(m),
-                            handed_out_at_start: m.handed_out_bytes.load(Relaxed),
-                            reader_fetched_at_start: m.reader_fetched_bytes.load(Relaxed),
-                        }
-                    })
-                    .collect(),
-            );
+            // One entry for each open file, however many mappings of it are open.
+            let mut files: Vec<FollowedFile> = Vec::new();
+            for m in OPEN_MAPPINGS.lock().unwrap().iter() {
+                use std::sync::atomic::Ordering::Relaxed;
+                if files.iter().any(|f| std::sync::Arc::ptr_eq(&f.mapping, &m.used)) {
+                    continue;
+                }
+                m.used.forget_read_ahead();
+                files.push(FollowedFile {
+                    mapping: std::sync::Arc::clone(&m.used),
+                    handed_out_at_start: m.used.handed_out_bytes.load(Relaxed),
+                    reader_fetched_at_start: m.used.reader_fetched_bytes.load(Relaxed),
+                });
+            }
+            let files = std::sync::Arc::new(files);
             let room = std::sync::Arc::new(FileCacheRoom::default());
             LOADS_READING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (0..READ_AHEAD_THREADS)
