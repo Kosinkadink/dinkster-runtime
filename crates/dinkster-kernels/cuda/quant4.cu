@@ -4098,6 +4098,27 @@ __device__ __forceinline__ uint32_t word_of_q4(const uint4& v, int i) {
     return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
 
+// Four IQ4 codes, a byte each, as the four signed bytes they stand for: the values
+// `-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113`.
+__device__ __forceinline__ int iq4nl_values_q4(uint32_t codes) {
+    constexpr uint64_t LOW = 0xF6EADDCFBFAD9881ull;
+    constexpr uint64_t HIGH = 0x7159453526190D01ull;
+    uint32_t r = 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t c = (codes >> (8 * i)) & 15u;
+        const uint64_t t = (c & 8u) ? HIGH : LOW;
+        r |= (static_cast<uint32_t>(t >> ((c & 7u) * 8u)) & 0xFFu) << (8 * i);
+    }
+    return static_cast<int>(r);
+}
+
+// Whether `gguf_gemv_k_kernel` has rows of `ggml_type`.
+__host__ __device__ __forceinline__ bool gguf_k_kernel_has_type(uint32_t ggml_type) {
+    return ggml_type == 2u || ggml_type == 8u || ggml_type == 12u || ggml_type == 13u
+        || ggml_type == 14u || ggml_type == 20u || ggml_type == 23u;
+}
+
 // Input `c` of a row product after its prologue, as `gguf_gemv_fused_kernel` computes it:
 // rounded to `A` wherever that kernel rounds, which for FP32 is nowhere.
 template <int ACT_MODE, typename X, typename A>
@@ -4121,12 +4142,13 @@ __device__ __forceinline__ float gguf_k_input(
 // The largest magnitude of an input's 15-bit integer: `127 * 128`.
 constexpr float GGUF_K_INPUT_MAX = 16256.0f;
 
-// `gguf_gemv_fused_kernel` for Q4_K (`TYPE` 12) and Q6_K (`TYPE` 14) rows, with the products
-// in integers. Each 16 inputs become 15-bit integers of a step of their own, a 16256th of the
-// largest of them, kept as two signed bytes each, `128 * hi + lo`; a weight's few bits times
-// those is two `dp4a` for four elements, and the sum over 16 elements is exact. What is lost
-// of an input is under a 32000th of the largest of its 16. A lane reads sixteen bytes of
-// packed weights at a time, 32 or 64 elements.
+// `gguf_gemv_fused_kernel` with the products in integers, for rows of the types
+// `gguf_k_kernel_has_type` names: Q4_0 (`TYPE` 2), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14),
+// IQ4_NL (20) and IQ4_XS (23). Each 16 inputs become 15-bit integers of a step of their own, a
+// 16256th of the largest of them, kept as two signed bytes each, `128 * hi + lo`; a weight's
+// few bits times those is two `dp4a` for four elements, and the sum over 16 elements is exact.
+// What is lost of an input is under a 32000th of the largest of its 16. A lane reads sixteen
+// bytes of packed weights at a time, 16 to 64 elements.
 // Grid: `ceil(N / 16)` blocks of 16 warps, a row each. Shared memory: `2 K` bytes of inputs
 // and 8 bytes for each 16 of them.
 template <int TYPE, int ACT_MODE, typename X, typename A>
@@ -4147,8 +4169,8 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
     // Four inputs to a word: their high bytes, then their low bytes.
     uint32_t* s_hi = reinterpret_cast<uint32_t*>(s_x_k_raw);
     uint32_t* s_lo = s_hi + (K >> 2);
-    // For each 16 inputs their step, then for Q4_K their sum and for Q6_K the sum of their
-    // integers.
+    // For each 16 inputs their step, then their sum for the types whose elements have a
+    // minimum taken off (Q4_K, Q5_K) and the sum of their integers for the others.
     float2* s_grp = reinterpret_cast<float2*>(s_lo + (K >> 2));
     __shared__ float s_red[WARPS];
 
@@ -4205,7 +4227,7 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
             // An input that is not finite makes its 16 not a number, as it would the sum.
             const bool finite = (__float_as_uint(sum) & 0x7F800000u) != 0x7F800000u;
             const float step = finite ? mx * (1.0f / GGUF_K_INPUT_MAX) : __uint_as_float(0x7FC00000u);
-            s_grp[qd >> 2] = make_float2(step, TYPE == 12 ? sum : static_cast<float>(isum));
+            s_grp[qd >> 2] = make_float2(step, (TYPE == 12 || TYPE == 13) ? sum : static_cast<float>(isum));
         }
     }
     __syncthreads();
@@ -4256,6 +4278,150 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
             acc += d * (sc1 * xa.x * static_cast<float>(ah * 128 + al)
                       + sc2 * xb.x * static_cast<float>(bh * 128 + bl))
                  - dmin * (m1 * xa.y + m2 * xb.y);
+        }
+    } else if constexpr (TYPE == 13) {
+        // Block: d, dmin (FP16) and 12 bytes of scales as in Q4_K, 32 bytes of fifth bits,
+        // then 128 bytes of nibbles laid out as in Q4_K. Byte `l` of the fifth bits holds, at
+        // bits `2c` and `2c + 1`, the top bit of element `l` of sub-blocks `2c` and `2c + 1`.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 176;
+        #pragma unroll 2
+        for (int p = lane; p < n_blk * 8; p += 32) {
+            const int bi = p >> 3;
+            const int c = (p >> 1) & 3;
+            const uint8_t* blk = row + bi * 176;
+            const uint4 hdr = load_16_bytes_q4(blk);
+            const uint4 fifth = load_16_bytes_q4(blk + 16 + (p & 1) * 16);
+            const uint4 q = load_16_bytes_q4(blk + 48 + (p & 7) * 16);
+            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr.x & 0xFFFFu)));
+            const float dmin = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr.x >> 16)));
+            float sc1, m1, sc2, m2;
+            scale_min_k4_words(2 * c, hdr.y, hdr.z, hdr.w, sc1, m1);
+            scale_min_k4_words(2 * c + 1, hdr.y, hdr.z, hdr.w, sc2, m2);
+            const int ga = bi * 16 + c * 4 + (p & 1);
+            const int gb = ga + 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + gb * 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + gb * 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(q, w);
+                const uint32_t f = word_of_q4(fifth, w) >> (2 * c);
+                const int qa = static_cast<int>((v & 0x0F0F0F0Fu) | ((f & 0x01010101u) << 4));
+                const int qb = static_cast<int>(((v >> 4) & 0x0F0F0F0Fu) | ((f & 0x02020202u) << 3));
+                ah = __dp4a(qa, static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(qa, static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(qb, static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(qb, static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            const float2 xa = s_grp[ga];
+            const float2 xb = s_grp[gb];
+            acc += d * (sc1 * xa.x * static_cast<float>(ah * 128 + al)
+                      + sc2 * xb.x * static_cast<float>(bh * 128 + bl))
+                 - dmin * (m1 * xa.y + m2 * xb.y);
+        }
+    } else if constexpr (TYPE == 8) {
+        // Block: d (FP16), then 32 signed bytes, an element each.
+        const int per_row = K >> 5;
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * per_row * 34;
+        #pragma unroll 2
+        for (int p = lane; p < per_row; p += 32) {
+            const uint8_t* blk = row + p * 34;
+            const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+            const uint4 qa = load_16_bytes_q4(blk + 2);
+            const uint4 qb = load_16_bytes_q4(blk + 18);
+            const int ga = p * 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + ga * 4 + 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + ga * 4 + 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const int a = static_cast<int>(word_of_q4(qa, w));
+                const int b = static_cast<int>(word_of_q4(qb, w));
+                ah = __dp4a(a, static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(a, static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(b, static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(b, static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            acc += d * (s_grp[ga].x * static_cast<float>(ah * 128 + al)
+                      + s_grp[ga + 1].x * static_cast<float>(bh * 128 + bl));
+        }
+    } else if constexpr (TYPE == 2 || TYPE == 20) {
+        // Block: d (FP16), then 16 bytes whose low nibbles are elements `0..16` and whose high
+        // nibbles are elements `16..32`. A Q4_0 element is `d * (nibble - 8)`: 8 times the sum
+        // of the inputs' integers comes off. An IQ4_NL element is `d` times the value its
+        // nibble stands for.
+        const int per_row = K >> 5;
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * per_row * 18;
+        #pragma unroll 2
+        for (int p = lane; p < per_row; p += 32) {
+            const uint8_t* blk = row + p * 18;
+            const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+            const uint4 q = load_16_bytes_q4(blk + 2);
+            const int ga = p * 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + ga * 4 + 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + ga * 4 + 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(q, w);
+                int a = static_cast<int>(v & 0x0F0F0F0Fu);
+                int b = static_cast<int>((v >> 4) & 0x0F0F0F0Fu);
+                if constexpr (TYPE == 20) {
+                    a = iq4nl_values_q4(static_cast<uint32_t>(a));
+                    b = iq4nl_values_q4(static_cast<uint32_t>(b));
+                }
+                ah = __dp4a(a, static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(a, static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(b, static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(b, static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            const float2 xa = s_grp[ga];
+            const float2 xb = s_grp[ga + 1];
+            const float off = TYPE == 2 ? 8.0f : 0.0f;
+            acc += d * (xa.x * (static_cast<float>(ah * 128 + al) - off * xa.y)
+                      + xb.x * (static_cast<float>(bh * 128 + bl) - off * xb.y));
+        }
+    } else if constexpr (TYPE == 23) {
+        // Block: d (FP16), 16 bits holding the top two bits of eight 6-bit scales, four bytes
+        // holding their low four, then 128 bytes of nibbles. Sub-block `ib` of 32 elements is
+        // 16 of those bytes, low nibbles first, and each element is
+        // `d * (scale - 32)` times the value its nibble stands for.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 136;
+        #pragma unroll 2
+        for (int p = lane; p < n_blk * 8; p += 32) {
+            const int bi = p >> 3;
+            const int ib = p & 7;
+            const uint8_t* blk = row + bi * 136;
+            const uint32_t h0 = load_u32_unaligned_q4(blk);
+            const uint32_t h1 = load_u32_unaligned_q4(blk + 4);
+            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(h0 & 0xFFFFu)));
+            const int ls = static_cast<int>(((h1 >> (4 * ib)) & 15u) | ((((h0 >> 16) >> (2 * ib)) & 3u) << 4));
+            const uint4 q = load_16_bytes_q4(blk + 8 + ib * 16);
+            const int ga = bi * 16 + ib * 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + ga * 4 + 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + ga * 4 + 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(q, w);
+                const int a = iq4nl_values_q4(v & 0x0F0F0F0Fu);
+                const int b = iq4nl_values_q4((v >> 4) & 0x0F0F0F0Fu);
+                ah = __dp4a(a, static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(a, static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(b, static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(b, static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            acc += d * static_cast<float>(ls - 32)
+                 * (s_grp[ga].x * static_cast<float>(ah * 128 + al)
+                  + s_grp[ga + 1].x * static_cast<float>(bh * 128 + bl));
         }
     } else {
         // Block: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, d
@@ -4320,8 +4486,11 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
     }
 }
 
-// Launches `gguf_gemv_k_kernel` for a Q4_K or Q6_K matrix whose input fits a block's shared
-// memory. Returns false, having launched nothing, for any other.
+// The types `gguf_gemv_k_kernel` has rows of, each handed to `DO`.
+#define DK_GGUF_K_TYPES(DO) DO(2) DO(8) DO(12) DO(13) DO(14) DO(20) DO(23)
+
+// Launches `gguf_gemv_k_kernel` for a matrix of a type it has rows of whose input fits a
+// block's shared memory. Returns false, having launched nothing, for any other.
 //
 // A block may use more than 48 KiB of shared memory only once its kernel has been told so,
 // which a stream that records a graph must not do. The first launch on a device outside a
@@ -4342,7 +4511,7 @@ static bool launch_gguf_gemv_k(
     int act_mode,
     cudaStream_t cu_s
 ) {
-    if ((ggml_type != 12u && ggml_type != 14u) || (k & 255) != 0) {
+    if (!gguf_k_kernel_has_type(ggml_type) || (k & 255) != 0) {
         return false;
     }
     const size_t smem_bytes = (size_t)k * 2 + (size_t)k / 2;
@@ -4361,14 +4530,13 @@ static bool launch_gguf_gemv_k(
                 told = told && cudaFuncSetAttribute(
                     kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
             };
-            tell(gguf_gemv_k_kernel<12, 0, X, A>);
-            tell(gguf_gemv_k_kernel<12, 1, X, A>);
-            tell(gguf_gemv_k_kernel<12, 2, X, A>);
-            tell(gguf_gemv_k_kernel<12, 3, X, A>);
-            tell(gguf_gemv_k_kernel<14, 0, X, A>);
-            tell(gguf_gemv_k_kernel<14, 1, X, A>);
-            tell(gguf_gemv_k_kernel<14, 2, X, A>);
-            tell(gguf_gemv_k_kernel<14, 3, X, A>);
+#define DK_GGUF_K_TELL(T) \
+            tell(gguf_gemv_k_kernel<T, 0, X, A>); \
+            tell(gguf_gemv_k_kernel<T, 1, X, A>); \
+            tell(gguf_gemv_k_kernel<T, 2, X, A>); \
+            tell(gguf_gemv_k_kernel<T, 3, X, A>);
+            DK_GGUF_K_TYPES(DK_GGUF_K_TELL)
+#undef DK_GGUF_K_TELL
             limit = told ? (size_t)bytes : 48 * 1024;
         }
     }
@@ -4389,20 +4557,19 @@ static bool launch_gguf_gemv_k(
             k
         );
     };
-    if (ggml_type == 12u) {
-        switch (act_mode) {
-            case 1:  launch(gguf_gemv_k_kernel<12, 1, X, A>); break;
-            case 2:  launch(gguf_gemv_k_kernel<12, 2, X, A>); break;
-            case 3:  launch(gguf_gemv_k_kernel<12, 3, X, A>); break;
-            default: launch(gguf_gemv_k_kernel<12, 0, X, A>); break;
-        }
-    } else {
-        switch (act_mode) {
-            case 1:  launch(gguf_gemv_k_kernel<14, 1, X, A>); break;
-            case 2:  launch(gguf_gemv_k_kernel<14, 2, X, A>); break;
-            case 3:  launch(gguf_gemv_k_kernel<14, 3, X, A>); break;
-            default: launch(gguf_gemv_k_kernel<14, 0, X, A>); break;
-        }
+    switch (ggml_type) {
+#define DK_GGUF_K_LAUNCH(T) \
+        case T##u: \
+            switch (act_mode) { \
+                case 1:  launch(gguf_gemv_k_kernel<T, 1, X, A>); break; \
+                case 2:  launch(gguf_gemv_k_kernel<T, 2, X, A>); break; \
+                case 3:  launch(gguf_gemv_k_kernel<T, 3, X, A>); break; \
+                default: launch(gguf_gemv_k_kernel<T, 0, X, A>); break; \
+            } \
+            break;
+        DK_GGUF_K_TYPES(DK_GGUF_K_LAUNCH)
+#undef DK_GGUF_K_LAUNCH
+        default: return false;
     }
     return true;
 }
@@ -4635,8 +4802,8 @@ bool dk_gguf_gemv_fused_bf16(
 }
 
 // `dk_gguf_gemv_fused_bf16` over FP32 activations: `x` is FP32, or FP16 when `x_is_f16`, and the
-// residual and the output are FP32. A Q4_K or Q6_K product reads its input as 15-bit integers
-// (`gguf_gemv_k_kernel`); nothing else between the input and the output is rounded.
+// residual and the output are FP32. A product over a type `gguf_gemv_k_kernel` has rows of
+// reads its input as 15-bit integers; nothing else between the input and the output is rounded.
 bool dk_gguf_gemv_fused_f32(
     const void* x,
     int x_is_f16,
