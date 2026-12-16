@@ -1962,13 +1962,20 @@ impl Qwen3LlmModel {
     }
 
     /// Checks that a call that prefills `rows` tokens behind `prefix_len` cached ones and
-    /// generates `max_new` fits the lengths the shard was loaded for.
-    fn check_call_lengths(&self, prefix_len: usize, rows: usize, max_new: usize) -> Result<()> {
+    /// generates `max_new` fits the lengths the shard was loaded for. A call behind a prefix
+    /// (`behind_prefix`) may ask for no tokens: it prefills and returns none.
+    fn check_call_lengths(
+        &self,
+        prefix_len: usize,
+        rows: usize,
+        max_new: usize,
+        behind_prefix: bool,
+    ) -> Result<()> {
         let wsl = &self.core.wsl;
         if rows == 0 {
             bail!("prompt_ids must contain at least 1 token");
         }
-        if max_new == 0 {
+        if max_new == 0 && !behind_prefix {
             bail!("max_new_tokens must be >= 1");
         }
         if rows > wsl.max_prefill {
@@ -2052,7 +2059,7 @@ impl Qwen3LlmModel {
         };
         // A call the ranks would all refuse is refused here: past this point every rank
         // that runs reaches the first meeting.
-        ranks[0].check_call_lengths(0, prompt_ids.len(), sampling.max_new_tokens)?;
+        ranks[0].check_call_lengths(0, prompt_ids.len(), sampling.max_new_tokens, false)?;
         let barrier = std::sync::Barrier::new(n);
         let results: Vec<Result<LlmGenerateResult>> = std::thread::scope(|s| {
             let (barrier, clique) = (&barrier, &*clique);
@@ -2358,7 +2365,7 @@ impl Qwen3LlmModel {
         let rows = prompt_ids.len();
         let prefix_len = prefix.map_or(0, |snap| snap.prefix_ids.len());
         let max_new = sampling.max_new_tokens;
-        stages[0].check_call_lengths(prefix_len, rows, max_new)?;
+        stages[0].check_call_lengths(prefix_len, rows, max_new, prefix.is_some())?;
 
         // Everything a call sets up before it is timed: scratch, head, decode graphs, and
         // the KV cache of a prefix.
@@ -2383,7 +2390,7 @@ impl Qwen3LlmModel {
         // When every stage has its graph and the devices copy to each other directly, a
         // stage's stream waits for the stage before it through an event, and the host waits
         // for nothing until the last token.
-        let decode_steps = max_new - 1;
+        let decode_steps = max_new.saturating_sub(1);
         let t_dec0 = Instant::now();
         let chained = n > 1 && all_graphed && clique.is_some_and(|c| c.has_direct_p2p());
         let decoded =
