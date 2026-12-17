@@ -967,22 +967,26 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     long_tok.truncate(1536);
     let long_tags = vec![1i64; long_tok.len()];
 
-    // 0. True BF16 ground-truth reference + BF16 TP=2 exact parity check (`cos >= 0.99999`)!
-    //    In `Int8ConvRot`, `RowShardAllReduce` (`o_proj`, `down_proj`) computes 2 finer dynamic
-    //    sub-row INT8 activation scales (`K/2` per GPU) instead of 1 whole-row scale (`K`), so
-    //    comparing BOTH 1-GPU INT8 and TP=2 INT8 against 1-GPU BF16 ground truth verifies TP=2
-    //    INT8 is at least as accurate as 1-GPU INT8, while BF16 TP=2 matches 1-GPU BF16 to 1.0!
+    // INT8 uses separate activation scales on each shard. Compare both configurations
+    // to the same unquantized encoder rather than assuming identical rounding.
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
     let check_tok = &long_tok[..256];
     let check_tags = &long_tags[..256];
-    let bf16_gt_hidden = {
+    // The tensor-parallel encoder rounds its activations to BF16, so its parity is measured
+    // against one GPU doing the same; the ground truth keeps them in FP32.
+    let (bf16_gt_hidden, bf16_acts_1gpu_hidden) = {
         let be = CudaBackend::new_on_device(0, usize::MAX)?;
-        let q_bf16 = Qwen3VlEncoder::load(&be, &ckpts.qwen_bf16)?;
+        let mut q_bf16 = Qwen3VlEncoder::load(&be, &ckpts.qwen_bf16)?;
         let mut ctx = ExecutionContext::new_lane(&be)?;
-        q_bf16
+        let gt = q_bf16
             .encode_with_context(&mut ctx, check_tok, check_tags)?
-            .hidden_states
+            .hidden_states;
+        q_bf16.round_activations_to_bf16();
+        let rounded = q_bf16
+            .encode_with_context(&mut ctx, check_tok, check_tags)?
+            .hidden_states;
+        (gt, rounded)
     };
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
@@ -992,6 +996,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         tp2_bf16_non_bos_per_token_cos,
         tp2_bf16_refined_cond_cos,
         tp2_bf16_step0_video_vel_cos,
+        activation_comparison,
     ) = {
         let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
         let be1 = CudaBackend::new_on_device(1, usize::MAX)?;
@@ -1019,57 +1024,81 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
         let out = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
         let hd = q0.arch().hidden_size;
-        let flat_cos = cosine_and_max_diff(&out.hidden_states, &bf16_gt_hidden).0;
-        let per_tok_cos = per_token_mean_cosine(&out.hidden_states, &bf16_gt_hidden, hd);
-        let non_bos_cos = per_token_mean_cosine(&out.hidden_states[hd..], &bf16_gt_hidden[hd..], hd);
-        let ref_gt_bytes =
-            d_full.refine_text_embeds_with_context(&mut ctx0, &bf16_gt_hidden, check_tok.len())?;
-        let ref_tp_bytes = d_full.refine_text_embeds_with_context(
-            &mut ctx0,
-            &out.hidden_states,
-            check_tok.len(),
-        )?;
-        let ref_gt = bf16_bytes_to_f32(&ref_gt_bytes);
-        let ref_tp = bf16_bytes_to_f32(&ref_tp_bytes);
-        let cond_cos = cosine_and_max_diff(&ref_tp, &ref_gt).0;
+        let flat_cos = cosine_and_max_diff(&out.hidden_states, &bf16_acts_1gpu_hidden).0;
+        let per_tok_cos = per_token_mean_cosine(&out.hidden_states, &bf16_acts_1gpu_hidden, hd);
+        let non_bos_cos =
+            per_token_mean_cosine(&out.hidden_states[hd..], &bf16_acts_1gpu_hidden[hd..], hd);
         let chk_nv = pytorch_cpu_randn_f32(303, VIDEO_CHANNELS * 3 * 16 * 16);
         let chk_na = pytorch_cpu_randn_f32(30300, AUDIO_CHANNELS * 2 * 16);
-        let (vv_gt, _) = d_full.forward_raw_velocity_with_context(
-            &mut ctx0,
-            &ref_gt_bytes,
-            check_tags,
-            &chk_nv,
-            &chk_na,
-            3,
-            16,
-            16,
-            16,
-            sigmas[0],
-            &H3Conditioning::default(),
-            &AttentionConfig::default(),
-        )?;
-        let (vv_tp, _) = d_full.forward_raw_velocity_with_context(
-            &mut ctx0,
-            &ref_tp_bytes,
-            check_tags,
-            &chk_nv,
-            &chk_na,
-            3,
-            16,
-            16,
-            16,
-            sigmas[0],
-            &H3Conditioning::default(),
-            &AttentionConfig::default(),
-        )?;
-        let step0_v_cos = cosine_and_max_diff(&vv_tp, &vv_gt).0;
+        let mut predict = |hidden: &[f32]| -> Result<_> {
+            let embeds =
+                d_full.refine_text_embeds_with_context(&mut ctx0, hidden, check_tok.len())?;
+            let (video, audio) = d_full.forward_raw_velocity_with_context(
+                &mut ctx0,
+                &embeds,
+                check_tags,
+                &chk_nv,
+                &chk_na,
+                3,
+                16,
+                16,
+                16,
+                sigmas[0],
+                &H3Conditioning::default(),
+                &AttentionConfig::default(),
+            )?;
+            Ok((bf16_bytes_to_f32(&embeds), video, audio))
+        };
+        let (rounded, vv_rounded, av_rounded) = predict(&bf16_acts_1gpu_hidden)?;
+        let (tp, vv_tp, av_tp) = predict(&out.hidden_states)?;
+        let (reference, vv_ref, av_ref) = predict(&bf16_gt_hidden)?;
+        let cond_cos = cosine_and_max_diff(&tp, &rounded).0;
+        let step0_v_cos = cosine_and_max_diff(&vv_tp, &vv_rounded).0;
+        let vs_reference = |hidden: &[f32], refined: &[f32], video: &[f32], audio: &[f32]| {
+            serde_json::json!({
+                "per_token_cos": per_token_mean_cosine(hidden, &bf16_gt_hidden, hd),
+                "refined_conditioning_cos": cosine_and_max_diff(refined, &reference).0,
+                "step0_video_cos": cosine_and_max_diff(video, &vv_ref).0,
+                "step0_audio_cos": cosine_and_max_diff(audio, &av_ref).0,
+            })
+        };
         (
             flat_cos,
             per_tok_cos,
             non_bos_cos,
             cond_cos,
             step0_v_cos,
+            serde_json::json!({
+                "tokens": check_tok.len(),
+                "sigma": sigmas[0],
+                "bf16_1gpu_vs_fp32_1gpu": vs_reference(&bf16_acts_1gpu_hidden, &rounded, &vv_rounded, &av_rounded),
+                "bf16_tp2_vs_fp32_1gpu": vs_reference(&out.hidden_states, &tp, &vv_tp, &av_tp),
+                "bf16_tp2_vs_bf16_1gpu_step0_audio_cos": cosine_and_max_diff(&av_tp, &av_rounded).0,
+            }),
         )
+    };
+
+    // The BF16 checkpoint with layers 0..25 on GPU 0 and 25..50 on GPU 1. Its stages keep
+    // their activations in FP32 and hand the FP32 residual stream over, so the result is one
+    // GPU's.
+    dinkster_nn::clear_shared_checkpoint_registry();
+    HostRamPool::global().reset_stats();
+    let pp2_f32_per_token_cos = {
+        let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
+        let be1 = CudaBackend::new_on_device(1, usize::MAX)?;
+        let s0 = Qwen3VlEncoder::load_block_range(&be0, &ckpts.qwen_bf16, 0, 25)?;
+        let s1 = Qwen3VlEncoder::load_block_range(&be1, &ckpts.qwen_bf16, 25, 50)?;
+        let mut ctx0 = ExecutionContext::new_lane(&be0)?;
+        let mut ctx1 = ExecutionContext::new_lane(&be1)?;
+        let clique = MultiGpuCommClique::new(
+            vec![Arc::clone(ctx0.backend()), Arc::clone(ctx1.backend())],
+            16384,
+            64 << 20,
+        )?;
+        let mut stages = [(&s0, &mut ctx0), (&s1, &mut ctx1)];
+        let out =
+            Qwen3VlEncoder::encode_pp_stages(&mut stages, &clique, false, check_tok, check_tags)?;
+        per_token_mean_cosine(&out.hidden_states, &bf16_gt_hidden, s0.arch().hidden_size)
     };
 
     // 1. 1-GPU Qwen3-VL 32B INT8 baseline (resident whole_card + 16.0 GiB card budget!)
@@ -1391,6 +1420,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
 
     Ok(serde_json::json!({
         "mode": "mode-b2",
+        "encoder_activation_precision": activation_comparison,
         "prompt_tokens": long_tok.len(),
         "solo_1gpu_te_weights_bytes": solo_te_weights_bytes,
         "solo_1gpu_whole_card_te_encode_s": solo_te_encode_s,
@@ -1416,6 +1446,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         "pp2": {
             "hidden_states_bf16_p2p_cos": pp2_cos,
             "hidden_states_per_token_cos": pp2_per_tok_cos,
+            "bf16_f32_activations_vs_1gpu_per_token_cos": pp2_f32_per_token_cos,
             "gpu0_weights_ratio_over_1gpu": pp2_weights_ratio_gpu0,
             "gpu1_weights_ratio_over_1gpu": pp2_weights_ratio_gpu1,
             "gpu0_pool": pp2_snap0,

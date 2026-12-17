@@ -98,12 +98,22 @@ pub struct AccountedHostBuffer {
 
 impl AccountedHostBuffer {
     pub fn new(buf: PinnedHostBuffer) -> Arc<Self> {
+        Arc::new(Self::owned(buf))
+    }
+
+    fn for_repack(bytes: usize) -> Result<Self> {
+        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
+        buf.use_ordinary_pages();
+        Ok(Self::owned(buf))
+    }
+
+    fn owned(buf: PinnedHostBuffer) -> Self {
         let accounted_bytes = buf.host_mapped_bytes();
         HostRamPool::global().note_alloc(accounted_bytes);
-        Arc::new(Self {
+        Self {
             buf,
             accounted_bytes,
-        })
+        }
     }
 
     #[inline]
@@ -700,29 +710,29 @@ impl SharedHostWeights {
         HostRamPool::global().ensure_host_ram_budget(est_need, self.id);
 
         let st = SafetensorsFile::open(&repacker.stamp.canonical_path)?;
-        let repacked: Vec<Result<(usize, usize, usize, PinnedHostBuffer)>> = missing
+        // Charge each mapping before packing: parallel readers can hold a whole
+        // checkpoint here before any of the finished blocks enter their slots.
+        let repacked: Vec<Result<(usize, usize, usize, AccountedHostBuffer)>> = missing
             .par_iter()
             .map(|&(i, need_from, cap_i)| {
-                let mut tmp = PinnedHostBuffer::alloc_huge_unpinned(cap_i.max(4096))?;
-                tmp.use_ordinary_pages();
-                let mut sw = SliceBlobWriter::new(&mut tmp.as_mut_slice()[..cap_i]);
+                let mut tmp = AccountedHostBuffer::for_repack(cap_i)?;
+                let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap_i]);
                 (repacker.repack_fn)(&st, i, &mut sw)?;
                 let written_len = sw.len();
                 if need_from == 0 {
-                    self.try_register_with_tier1(&tmp);
+                    self.try_register_with_tier1(tmp.inner());
                     Ok((i, 0, written_len, tmp))
                 } else {
                     let keep_len = written_len.saturating_sub(need_from);
-                    let mut tail = PinnedHostBuffer::alloc_huge_unpinned(keep_len.max(4096))?;
-                    tail.use_ordinary_pages();
+                    let mut tail = AccountedHostBuffer::for_repack(keep_len)?;
                     if keep_len > 0 {
                         crate::par_copy_bytes(
-                            &mut tail.as_mut_slice()[..keep_len],
+                            &mut tail.buf.as_mut_slice()[..keep_len],
                             &tmp.as_slice()[need_from..written_len],
                         );
                     }
                     drop(tmp);
-                    self.try_register_with_tier1(&tail);
+                    self.try_register_with_tier1(tail.inner());
                     Ok((i, need_from, written_len, tail))
                 }
             })
@@ -742,7 +752,7 @@ impl SharedHostWeights {
             slot.pieces = vec![SharedHostPiece {
                 start: need_from,
                 len: piece_len,
-                buf: AccountedHostBuffer::new(buf),
+                buf: Arc::new(buf),
             }];
             slot.evicted_to_disk = false;
             total_reloaded += piece_len;
@@ -1081,6 +1091,8 @@ impl HostRamReclaimer for SharedHostWeights {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SharedCheckpointKey {
+    // In-place readers need contiguous blocks. A paged arena may retain only their tails.
+    pub host_in_place: bool,
     pub stamp: DiskSourceStamp,
     pub role_tag: String,
     pub block_caps: Vec<usize>,
@@ -1117,27 +1129,22 @@ impl CachedCheckpointEntry {
     }
 }
 
-static SHARED_CHECKPOINT_REGISTRY: OnceLock<
-    Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>>,
-> = OnceLock::new();
+type CheckpointSlot = Arc<Mutex<Weak<CachedCheckpointEntry>>>;
 
-fn registry() -> &'static Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>> {
-    SHARED_CHECKPOINT_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<HashMap<SharedCheckpointKey, CheckpointSlot>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<SharedCheckpointKey, CheckpointSlot>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn lookup_shared_checkpoint(key: &SharedCheckpointKey) -> Option<Arc<CachedCheckpointEntry>> {
+// Concurrent ranks must agree on a slot before packing. Never wait for a
+// loader under the registry lock: unrelated checkpoints can load in parallel.
+pub(crate) fn checkpoint_slot(key: SharedCheckpointKey) -> CheckpointSlot {
     let mut map = registry().lock().unwrap();
-    map.retain(|_, w| w.strong_count() > 0);
-    map.get(key).and_then(Weak::upgrade)
-}
-
-pub fn insert_shared_checkpoint(
-    key: SharedCheckpointKey,
-    entry: &Arc<CachedCheckpointEntry>,
-) {
-    let mut map = registry().lock().unwrap();
-    map.retain(|_, w| w.strong_count() > 0);
-    map.insert(key, Arc::downgrade(entry));
+    map.retain(|_, slot| match Arc::get_mut(slot) {
+        Some(idle) => idle.get_mut().unwrap_or_else(|e| e.into_inner()).strong_count() > 0,
+        None => true,
+    });
+    Arc::clone(map.entry(key).or_default())
 }
 
 pub fn clear_shared_checkpoint_registry() {
@@ -1335,6 +1342,60 @@ mod tests {
     }
 
     #[test]
+    fn holding_a_cpu_checkpoint_block_reports_a_changed_source_after_eviction() {
+        let _device = dinkster_hal::device_test_guard();
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let path = make_temp_ckpt("cpu_changed", 1, 4097, 0x35);
+        let st = SafetensorsFile::open(&path).unwrap();
+        let mut layout = crate::WindowBlobSink::measure();
+        layout.push_aligned(st.bytes("blk.0.raw").unwrap());
+        let baseline = HostRamPool::global().stats().held_host_bytes;
+        let packs = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&packs);
+        let (_, weights, bytes) = BlockStreamer::build_checkpoint_block(
+            &be, &st, "test.cpu_changed", layout, move |st, writer| {
+                if count.fetch_add(1, Ordering::Relaxed) != 0 {
+                    assert!(HostRamPool::global().stats().held_host_bytes >= baseline + 4352);
+                }
+                Ok(writer.push_aligned(st.bytes("blk.0.raw")?))
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, 4352);
+        let host = weights.shared_host_weights().unwrap();
+        let (_, second) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, st.path(), "test.cpu_changed", &[bytes], 0,
+            |_, _, _| -> Result<usize> { panic!("repacked a shared CPU checkpoint") },
+        )
+        .unwrap();
+        drop(st);
+        let held = second.hold_all().unwrap();
+        assert_eq!(held[0], weights.hold_all().unwrap()[0]);
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        drop(held);
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let start = &start;
+            let reader = scope.spawn(move || {
+                start.wait();
+                weights.hold_all().unwrap()
+            });
+            start.wait();
+            let held = second.hold_all().unwrap();
+            assert_eq!(reader.join().unwrap()[0], held[0]);
+        });
+        assert_eq!(packs.load(Ordering::Relaxed), 2);
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        assert_eq!(HostRamPool::global().stats().held_host_bytes, baseline);
+        std::fs::write(&path, b"replaced").unwrap();
+        let err = second.hold_all().err().expect("accepted a changed checkpoint");
+        assert!(format!("{err:#}").contains("changed on disk while weights were evicted"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
@@ -1424,6 +1485,28 @@ mod tests {
 
         let ckpt_a = make_temp_ckpt("a", num_blocks, block_bytes, 0x5A);
         let ckpt_b = make_temp_ckpt("b", num_blocks, block_bytes, 0xA5);
+
+        if !Arc::ptr_eq(&be0, &be1) {
+            let start = std::sync::Barrier::new(2);
+            let load = |be: &Arc<CudaBackend>| {
+                be.bind_thread();
+                start.wait();
+                BlockStreamer::build_streaming_from_checkpoint(
+                    be, &ckpt_a, "test.concurrent", &caps, 0, |st, i, sw| {
+                        Ok(sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?))
+                    },
+                ).unwrap().1
+            };
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| load(&be1));
+                let first = load(&be0);
+                let second = other.join().unwrap();
+                assert!(Arc::ptr_eq(
+                    &first.shared_host_weights().unwrap(),
+                    &second.shared_host_weights().unwrap(),
+                ));
+            });
+        }
 
         let (_, mut s_a0) = BlockStreamer::build_streaming_from_checkpoint(
             &be0,

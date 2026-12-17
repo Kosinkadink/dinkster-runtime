@@ -2,8 +2,8 @@
 //!
 //! Each entry does the arithmetic its CUDA counterpart does, with the same points at which a
 //! value is rounded to its storage type, and runs to completion before it returns: the
-//! `stream` argument is ignored. Rows of a matrix are shared out over
-//! `dinkster_hal::cpu::thread_pool()` once the work is large enough to pay for it.
+//! `stream` argument is ignored. Rows of a matrix are shared out over the CPU backend's
+//! threads (`dinkster_hal::cpu::parallel_for`) once the work is large enough to pay for it.
 //!
 //! `IMPLEMENTED` lists the entries the CPU table fills. Every other entry of
 //! `CPU_KERNEL_VTABLE` is the stub, so a model that calls one outside this list is not
@@ -12,45 +12,75 @@
 use std::ffi::c_void;
 
 mod attention;
+mod f32act;
 mod gguf;
+#[cfg(target_arch = "x86_64")]
+mod gguf_gemm;
 mod image;
 mod llm;
+mod llm_f32;
 mod simd;
 
 pub(crate) use attention::*;
+pub(crate) use f32act::*;
 pub(crate) use gguf::*;
 pub(crate) use image::*;
 pub(crate) use llm::*;
+pub(crate) use llm_f32::*;
 
 /// The kernel entries `CPU_KERNEL_VTABLE` implements. Prewarm and workspace entries, which
 /// have nothing to do on a CPU, are not listed.
 pub const IMPLEMENTED: &[&str] = &[
+    "dk_accum_modulated_control_bf16",
+    "dk_act_f32_split",
     "dk_add_emb_nhwc_bf16",
     "dk_add_inplace_bf16",
+    "dk_add_inplace_f32",
+    "dk_avgpool2x_nhwc_bf16",
     "dk_bf16_gemv_fused",
     "dk_bias_add_residual_bf16",
     "dk_cast_bf16_to_f32",
+    "dk_cast_f16_to_f32",
+    "dk_cast_f32_to_f16",
     "dk_concat_last_dim_bf16",
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
+    "dk_flux_mlp_act_strided_bf16",
+    "dk_gated_residual_adaln_bf16",
     "dk_geglu_bf16",
+    "dk_gelu_exact_bf16",
+    "dk_gelu_tanh_bf16",
+    "dk_gemv_fused_f32",
     "dk_gguf_dequant_tile",
+    "dk_gguf_gemm_f32",
     "dk_gguf_gemv_fused_bf16",
+    "dk_gguf_gemv_fused_f32",
     "dk_gqa_decode_fallback_bf16",
+    "dk_gqa_decode_fallback_f16",
     "dk_groupnorm_silu_nhwc_bf16",
     "dk_im2col_2d_slice_nhwc_bf16",
     "dk_kv_cache_write_prefill_bf16",
+    "dk_layer_norm_bf16",
     "dk_layernorm_adaln_bf16",
     "dk_llm_embed_gather_bf16",
+    "dk_llm_embed_gather_bf16_table_f32",
     "dk_llm_embed_gather_gguf_bf16",
+    "dk_llm_embed_gather_gguf_f32",
     "dk_llm_sample_token_bf16",
+    "dk_llm_sample_token_f32",
+    "dk_llm_sample_sorted",
     "dk_masked_biased_sdpa_bf16",
     "dk_nchw_to_nhwc_bf16",
     "dk_nhwc_bf16_to_nchw",
     "dk_qk_rms_rope_decode_bf16",
     "dk_qk_rms_rope_split_half_bf16",
+    "dk_qk_rms_rope_split_half_f32_w16",
+    "dk_qkv_rms_rope_decode_f32_to_f16",
     "dk_quick_gelu_bf16",
+    "dk_relu_bf16",
     "dk_rms_norm_bf16",
+    "dk_rms_rope_2x2_strided_bf16",
+    "dk_scaled_add_bf16",
     "dk_silu_bf16",
     "dk_softmax_rows_bf16",
     "dk_swiglu_bf16",
@@ -68,6 +98,7 @@ pub const NOTHING_TO_DO: &[&str] = &[
     "dk_has_cudnn_sdpa",
     "dk_has_sage3_nvfp4",
     "dk_implicit_gemm_conv2d_nhwc_bf16",
+    "dk_llm_decode_attn_f32",
     "dk_prewarm_ck_int8",
     "dk_prewarm_cudnn_sdpa",
     "dk_prewarm_fa_tma_ws",
@@ -125,12 +156,18 @@ pub(crate) struct SharedConst<T>(pub *const T);
 unsafe impl<T> Send for SharedConst<T> {}
 unsafe impl<T> Sync for SharedConst<T> {}
 
-/// Multiply-adds below which an entry stays on the calling thread: handing rows to the pool
-/// costs more than this much arithmetic.
+/// Multiply-adds below which an entry stays on the calling thread: handing rows to the other
+/// threads costs more than this much arithmetic.
 pub(crate) const PARALLEL_MIN_WORK: usize = 1 << 18;
 
-/// Runs `body(first, count)` over `0..items` in runs of at least `min_run`, on the pool when
-/// `work` is large enough and there is more than one run, else on the calling thread.
+/// Runs of rows an entry makes for each thread. The threads take runs as they come free, so
+/// with several each a thread the scheduler holds up delays the entry by a part of its share
+/// and not all of it.
+const RUNS_PER_THREAD: usize = 4;
+
+/// Runs `body(first, count)` over `0..items` in runs of at least `min_run`, on the CPU
+/// backend's threads when `work` is large enough and there is more than one run, else on the
+/// calling thread.
 pub(crate) fn for_each_run(
     items: usize,
     min_run: usize,
@@ -141,24 +178,27 @@ pub(crate) fn for_each_run(
         return;
     }
     let threads = dinkster_hal::cpu::num_threads();
-    let run = items.div_ceil(threads).max(min_run.max(1));
-    if work < PARALLEL_MIN_WORK || run >= items || threads == 1 {
+    let min_run = min_run.max(1);
+    if work < PARALLEL_MIN_WORK || threads == 1 || items <= min_run {
         body(0, items);
         return;
     }
-    use rayon::prelude::*;
+    let run = items.div_ceil(threads * RUNS_PER_THREAD).max(min_run);
     let runs = items.div_ceil(run);
-    dinkster_hal::cpu::thread_pool().install(|| {
-        (0..runs).into_par_iter().for_each(|r| {
-            let first = r * run;
-            body(first, run.min(items - first));
-        })
+    dinkster_hal::cpu::parallel_for(runs, &|r| {
+        let first = r * run;
+        body(first, run.min(items - first));
     });
 }
 
 /// `dst[i] = round(dst[i] + src[i])` over `n` elements.
-pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, _stream: *mut c_void) {
-    if n <= 0 {
+pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, stream: *mut c_void) {
+    dk_scaled_add_bf16(dst, src, 1.0, n, stream);
+}
+
+#[inline]
+pub(crate) unsafe fn dk_scaled_add_bf16(dst: *mut c_void, src: *const c_void, scale: f32, n: i64, _stream: *mut c_void) {
+    if n <= 0 || scale == 0.0 {
         return;
     }
     let n = n as usize;
@@ -168,7 +208,7 @@ pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n
         let d = std::slice::from_raw_parts_mut(dst.0.add(first), count);
         let s = std::slice::from_raw_parts(src.0.add(first), count);
         for (o, &v) in d.iter_mut().zip(s) {
-            *o = to_bf(bf(*o) + bf(v));
+            *o = to_bf(bf(*o) + scale * bf(v));
         }
     });
 }
@@ -295,6 +335,25 @@ mod tests {
             .collect()
     }
 
+    /// Gives every `bytes`-byte block of `raw` finite scales that differ from block to block:
+    /// FP16 scales at `scales_at`, and IQ1_M's, which is spread over the top four bits of four
+    /// words. Any bytes are then a block of any GGUF block type.
+    pub(crate) fn finite_scales(raw: &mut [u8], ggml_type: u32, bytes: usize, scales_at: &[usize]) {
+        for (b, blk) in raw.chunks_exact_mut(bytes).enumerate() {
+            for (i, &at) in scales_at.iter().enumerate() {
+                let d = half::f16::from_f32(0.004 + 0.0001 * ((b + i) % 50) as f32);
+                blk[at..at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            }
+            if ggml_type == dinkster_safetensors::gguf::GGML_TYPE_IQ1_M {
+                let d = half::f16::from_f32(0.004 + 0.0001 * (b % 50) as f32).to_bits();
+                for word in 0..4 {
+                    let high = &mut blk[48 + 2 * word + 1];
+                    *high = (*high & 0x0F) | ((((d >> (4 * word)) & 0x0F) as u8) << 4);
+                }
+            }
+        }
+    }
+
     pub(crate) fn as_bf16(v: &[f32]) -> Vec<u16> {
         v.iter().map(|&x| to_bf(x)).collect()
     }
@@ -394,6 +453,107 @@ mod tests {
             );
         }
         assert_eq!(sum, want);
+        let mut dst = as_bf16(&[1.0, -2.0, 7.0]);
+        let src = as_bf16(&[4.0, -3.0, f32::NAN]);
+        unsafe {
+            let add = crate::vtable::CPU_KERNEL_VTABLE.dk_scaled_add_bf16;
+            add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), -0.5, 2, std::ptr::null_mut());
+            add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), 0.0, 3, std::ptr::null_mut());
+        }
+        assert_eq!(dst, as_bf16(&[-1.0, -0.5, 7.0]));
+    }
+
+    #[test]
+    fn rotary_pairs_use_the_selected_rms_width_and_preserve_padding() {
+        let rotate = crate::vtable::CPU_KERNEL_VTABLE.dk_rms_rope_2x2_strided_bf16;
+        let freq = [0.0f32, -1., 1., 0., 1., 0., 0., -1.];
+        let w = as_bf16(&[2., 3., 4., 5.]);
+        for (mode, expected) in [
+            (0, [-1., 1., -7., 7., 99., 1., -1., 7., -7., 99.]),
+            (1, [-3., 2., -3., 2., 99., 2., -3., 2., -3., 99.]),
+            (2, [-0.6, 0.4, -7., 5.6, 99., 0.4, -0.6, 5.6, -7., 99.]),
+        ] {
+            let mut x = as_bf16(&[1., 1., 7., 7., 99., 1., 1., 7., 7., 99.]);
+            unsafe {
+                rotate(
+                    x.as_ptr().cast(), 5, 5, w.as_ptr().cast(), freq.as_ptr(), 2, 1,
+                    x.as_mut_ptr().cast(), 5, 5, 2, 1, 2, 2, mode, 0., std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(x, as_bf16(&expected));
+        }
+    }
+
+    #[test]
+    fn residual_gate_repeats_within_each_batch() {
+        let gate = as_bf16(&[1., 2., 3., 4.]);
+        let base = as_bf16(&[-1.]);
+        let branch = as_bf16(&[2., 9., 3., 9., 4., 9., 5., 9., 6., 9., 7.]);
+        let mut dst = [to_bf(1.); 6];
+        unsafe {
+            (crate::vtable::CPU_KERNEL_VTABLE.dk_gated_residual_adaln_bf16)(
+                dst.as_mut_ptr().cast(), branch.as_ptr().cast(), 6, 2, gate.as_ptr().cast(),
+                2, 1, base.as_ptr().cast(), 2, 2, 3, 1, std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(dst.map(bf), [1., 4., 1., 11., 19., 15.]);
+    }
+
+    #[test]
+    fn adapter_pooling_and_masked_control_preserve_batch_boundaries() {
+        let k = &crate::vtable::CPU_KERNEL_VTABLE;
+        let stream = std::ptr::null_mut();
+        let mut x = as_bf16(&[-1., 2., 9., 4., 6., 9., 9., 9., 9., 8., 2., 9., 4., 6., 9., 9., 9., 9.]);
+        let mut pool = [0u16; 2];
+        unsafe {
+            (k.dk_relu_bf16)(x.as_ptr().cast(), x.as_mut_ptr().cast(), 18, stream);
+            (k.dk_avgpool2x_nhwc_bf16)(x.as_ptr().cast(), pool.as_mut_ptr().cast(), 2, 3, 3, 1, stream);
+        }
+        assert_eq!(pool.map(bf), [3., 5.]);
+
+        let src = as_bf16(&[2., 4., 6., 8., 10., 12.]);
+        let mut dst = [to_bf(1.); 16];
+        unsafe {
+            (k.dk_accum_modulated_control_bf16)(
+                src.as_ptr().cast(), 6, dst.as_mut_ptr().cast(), 8, 1,
+                [1., 0., -0.5, 0.5].as_ptr(), [3., 2.].as_ptr(), 1, 9., [0., 1.].as_ptr(),
+                2, 1, 2, 1, 3, 1, 1, 1, 2, 1, stream,
+            );
+        }
+        assert_eq!(dst.map(bf), [1., 1., 5., 13., 1., 1., 1., 1., 1., 1., -1., -5., 1., 6., 13., 1.]);
+    }
+
+    #[test]
+    fn strided_mlp_preserves_padding_and_gate_order() {
+        let src = as_bf16(&[-1., 2., 3., -2., 99., 1., -3., -2., 1.]);
+        for (mode, expected) in [
+            (0, [-0.158808, 1.954598, 9., 0.841192, -0.00363739]),
+            (1, [-0.806824, -3.523188, 9., -1.462117, -0.142278]),
+            (2, [-2.857722, -0.476812, 9., -0.238406, -2.193176]),
+        ] {
+            let mut dst = as_bf16(&[9.; 5]);
+            unsafe {
+                (crate::vtable::CPU_KERNEL_VTABLE.dk_flux_mlp_act_strided_bf16)(
+                    src.as_ptr().cast(), 5, dst.as_mut_ptr().cast(), 3, 2, 2, mode, std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(dst, as_bf16(&expected));
+        }
+    }
+
+    #[test]
+    fn gelu_variants_run_in_place_on_bf16_projections() {
+        let table = &crate::vtable::CPU_KERNEL_VTABLE;
+        for (kernel, expected) in [
+            (table.dk_gelu_tanh_bf16, [-0.00363739, -0.158808, 0., 0.841192, 2.996363]),
+            (table.dk_gelu_exact_bf16, [-0.00404969, -0.158655, 0., 0.841345, 2.995950]),
+        ] {
+            let mut x = as_bf16(&[-3., -1., 0., 1., 3.]);
+            unsafe {
+                kernel(x.as_ptr().cast(), x.as_mut_ptr().cast(), 5, std::ptr::null_mut());
+            }
+            assert_eq!(x, as_bf16(&expected));
+        }
     }
 
     #[test]

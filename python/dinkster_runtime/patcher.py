@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import time
 import uuid
 import weakref
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 _LIB_CACHE: ctypes.CDLL | None = None
@@ -386,6 +388,9 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_llm_engine_create.restype = ctypes.c_void_p
 
+    lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
+
     lib.dk_llm_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_destroy.restype = None
 
@@ -403,6 +408,8 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double),
     ]
     lib.dk_llm_generate.restype = ctypes.c_int32
+    lib.dk_llm_generate_with_penalties.argtypes = lib.dk_llm_generate.argtypes + [ctypes.c_float] * 3
+    lib.dk_llm_generate_with_penalties.restype = ctypes.c_int32
 
     # ConvUNet (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`) + Native `AnimateDiff-Evolved`
     lib.dk_unet_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -1400,6 +1407,40 @@ class _DinksterUnifiedEngineMixin:
         return int(mapped.value)
 
 
+def _f32_input(view: memoryview) -> Any:
+    if view.format != "f" or not view.c_contiguous:
+        raise ValueError("Expected contiguous native float32 input")
+    rows = ctypes.c_float * (view.nbytes // 4)
+    if view.readonly:
+        return rows.from_buffer_copy(view)
+    values = rows.from_buffer(view)
+    if ctypes.addressof(values) % ctypes.alignment(ctypes.c_float):
+        raise ValueError("Expected aligned float32 input")
+    return values
+
+
+def _text_rows(data: Any, width: int) -> tuple[Any, int]:
+    view = memoryview(data)
+    if view.ndim != 2 or not view.shape[0] or view.shape[1] != width:
+        raise ValueError(f"Expected nonempty [tokens, {width}] text features, got {view.shape}")
+    return _f32_input(view), view.shape[0]
+
+
+def _bf16_rows(data: Any, width: int) -> tuple[Any, int]:
+    view = memoryview(data)
+    if (view.ndim != 2 or not view.shape[0] or view.shape[1] != width
+            or view.format != "H" or not view.c_contiguous):
+        raise ValueError(f"Expected contiguous BF16 bits [tokens, {width}]")
+    raw = ctypes.c_uint8 * view.nbytes
+    return (raw.from_buffer_copy(view) if view.readonly else raw.from_buffer(view)), view.shape[0]
+
+
+def _velocity_buffers(video: memoryview, audio: memoryview | None):
+    out_v = memoryview(bytearray(video.nbytes)).cast("f", video.shape)
+    out_a = memoryview(bytearray(audio.nbytes)).cast("f", audio.shape) if audio is not None else None
+    return out_v, out_a
+
+
 class DinksterH3Engine(_DinksterUnifiedEngineMixin):
     """Persistent MiniMax H3 engine wrapping `MiniMaxH3Engine` over C-ABI."""
 
@@ -1433,8 +1474,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._queued_sigmas: set[float] = set()
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
-        self._cached_ctx_entry: dict[Any, tuple[Any, int]] = {}
-        self._cached_tags_entry: dict[Any, Any] = {}
         self._refined_text_cache: dict[Any, Any] = {}
         self._init_unified_state()
 
@@ -1579,30 +1618,36 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
 
+        if qwen_hidden_torch.ndim == 3 and qwen_hidden_torch.shape[0] > 1:
+            return torch.cat([self.refine_text(sample) for sample in qwen_hidden_torch])
         t_bf16 = qwen_hidden_torch.detach().to(device="cpu", dtype=torch.bfloat16)
-        t_cpu = t_bf16.to(dtype=torch.float32).contiguous()
-        if t_cpu.ndim == 3:
-            t_cpu = t_cpu[0]
-        flat = t_bf16.reshape(-1).view(torch.uint16)
-        n_el = int(flat.numel())
-        head_b = flat[: min(16, n_el)].numpy().tobytes()
-        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
+        if t_bf16.ndim == 3 and t_bf16.shape[0] == 1:
+            t_bf16 = t_bf16[0]
+        digest = hashlib.sha256(t_bf16.contiguous().view(torch.uint8).numpy()).digest()
         ref_sig = self._refiner_lora_state[0] if self._refiner_lora_state is not None else None
-        cache_key = (tuple(t_cpu.shape), head_b, tail_b, ref_sig, self._lora_b)
+        cache_key = (tuple(t_bf16.shape), digest, ref_sig, self._lora_b)
         if cache_key in self._refined_text_cache:
-            return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device)
+            return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device, copy=True)
 
-        text_len = int(t_cpu.shape[0])
-        out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
+        refined = self.refine_text_buffer(t_bf16.float().contiguous().numpy())
+        refined_cpu = torch.frombuffer(refined, dtype=torch.bfloat16).reshape(1, *refined.shape)
+        if len(self._refined_text_cache) >= 16:
+            self._refined_text_cache.pop(next(iter(self._refined_text_cache)))
+        self._refined_text_cache[cache_key] = refined_cpu
+        return refined_cpu.to(device=qwen_hidden_torch.device, copy=True)
+
+    def refine_text_buffer(self, features: Any) -> memoryview:
+        """Borrow contiguous f32 [tokens, 5120]; return owned BF16 bits [tokens, 5376]."""
+        rows, text_len = _text_rows(features, 5120)
+        output = bytearray(text_len * 5376 * 2)
+        out = (ctypes.c_uint8 * len(output)).from_buffer(output)
         if self._refiner_lora_state is not None:
             _sig, hooks_js_b = self._refiner_lora_state
             rc = self._lib.dk_h3_refine_text_with_hooks(
                 self.backend._handle,
                 self._ckpt_b,
                 hooks_js_b,
-                ctypes.cast(t_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                text_len,
-                ctypes.cast(out_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                rows, text_len, out,
             )
             if rc != 0:
                 _raise_last_err(self._lib, "dk_h3_refine_text_with_hooks")
@@ -1612,26 +1657,70 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
                 self._ckpt_b,
                 self._lora_b,
                 self._lora_strength,
-                ctypes.cast(t_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                text_len,
-                ctypes.cast(out_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                rows, text_len, out,
             )
             if rc != 0:
                 _raise_last_err(self._lib, "dk_h3_refine_text_standalone")
         else:
-            rc = self._lib.dk_h3_refine_text(
-                self._handle,
-                ctypes.cast(t_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                text_len,
-                ctypes.cast(out_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
-            )
+            rc = self._lib.dk_h3_refine_text(self._handle, rows, text_len, out)
             if rc != 0:
                 _raise_last_err(self._lib, "dk_h3_refine_text")
-        refined_cpu = out_u8.view(torch.bfloat16).reshape(1, text_len, 5376)
-        if len(self._refined_text_cache) >= 16:
-            self._refined_text_cache.pop(next(iter(self._refined_text_cache)))
-        self._refined_text_cache[cache_key] = refined_cpu
-        return refined_cpu.to(device=qwen_hidden_torch.device)
+        return memoryview(output).cast("H", (text_len, 5376))
+
+    def _prepare_velocity(self, vid_t, orig_h, orig_w, aud_t, text_len, window_meta, references):
+        eff_t = min(vid_t, int(window_meta["context_length"]) + 1) if window_meta else vid_t
+        tokens = eff_t * ((orig_h + 1) // 2) * ((orig_w + 1) // 2) + aud_t + text_len
+        capacity = ((tokens + 4096 + 127) // 128) * 128
+        self._ensure_loaded(
+            req_s_len=capacity,
+            req_embed_rows=capacity,
+            req_t_slots=max(8, 4 + 2 * references),
+            window_meta=window_meta,
+            vid_t=vid_t,
+        )
+        self._ensure_resumed_for_forward()
+
+    def forward_velocity_buffer(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: Any,
+        sigma: float,
+        *,
+        token_tags: list[int] | None = None,
+    ) -> tuple[memoryview, memoryview | None]:
+        """One text-conditioned step. Return owned f32 velocities matching the input shapes.
+
+        Borrow writable contiguous host buffers until return; copy read-only inputs.
+        Context holds the native unsigned short BF16 bits from refine_text_buffer.
+        """
+        video = memoryview(video_x)
+        if video.ndim != 5 or video.shape[:2] != (1, 24) or not video.nbytes:
+            raise ValueError("Expected nonempty video [1, 24, T, H, W]")
+        vx = _f32_input(video)
+        vid_t, height, width = video.shape[2:]
+        audio = memoryview(audio_x) if audio_x is not None else None
+        if audio is not None and (audio.ndim != 4 or audio.shape[:3] != (1, 32, 2) or not audio.nbytes):
+            raise ValueError("Expected nonempty audio [1, 32, 2, T]")
+        ax = _f32_input(audio) if audio is not None else None
+        aud_t = audio.shape[-1] if audio is not None else 0
+        context, text_len = _bf16_rows(context_bf16, 5376)
+        if token_tags is None:
+            token_tags = [1] * text_len
+        if len(token_tags) != text_len:
+            raise ValueError("Expected one tag per text token")
+        tags = (ctypes.c_int64 * text_len)(*token_tags)
+        self._prepare_velocity(vid_t, height, width, aud_t, text_len, None, 0)
+        out_v, out_a = _velocity_buffers(video, audio)
+        rc = self._lib.dk_h3_forward_velocity(
+            self._handle, context, len(context), tags, text_len, vx, ax,
+            vid_t, height, width, aud_t, float(sigma), 0,
+            b"{}", None, None, 0, json.dumps(self._attn_meta).encode(), None,
+            _f32_input(out_v), _f32_input(out_a) if out_a is not None else None,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_h3_forward_velocity")
+        return out_v, out_a
 
     def forward_velocity(
         self,
@@ -1653,29 +1742,19 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        if ctx_id in self._cached_ctx_entry:
-            ctx_u8, text_len = self._cached_ctx_entry[ctx_id]
-        else:
-            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-            if ctx_cpu.ndim == 3:
-                ctx_cpu = ctx_cpu[0]
-            text_len = int(ctx_cpu.shape[0])
-            ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
-            if len(self._cached_ctx_entry) >= 16:
-                self._cached_ctx_entry.pop(next(iter(self._cached_ctx_entry)))
-            self._cached_ctx_entry[ctx_id] = (ctx_u8, text_len)
+        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        if ctx_cpu.ndim == 3:
+            ctx_cpu = ctx_cpu[0]
+        if ctx_cpu.ndim != 2 or not ctx_cpu.shape[0] or ctx_cpu.shape[1] != 5376:
+            raise ValueError("Expected refined text [tokens, 5376]")
+        text_len = int(ctx_cpu.shape[0])
+        ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
 
         tags_t = payload.get("text_token_tags")
         if tags_t is not None:
-            t_id = (int(tags_t.data_ptr()), int(tags_t.numel()))
-            if t_id in self._cached_tags_entry:
-                tags_cpu = self._cached_tags_entry[t_id]
-            else:
-                tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
-                if len(self._cached_tags_entry) >= 16:
-                    self._cached_tags_entry.pop(next(iter(self._cached_tags_entry)))
-                self._cached_tags_entry[t_id] = tags_cpu
+            tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
+            if tags_cpu.numel() != text_len:
+                raise ValueError("Expected one tag per text token")
         else:
             tags_cpu = torch.ones((text_len,), dtype=torch.int64, device="cpu")
 
@@ -1772,18 +1851,10 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         attn_b = json.dumps(attn_meta).encode("utf-8")
         win_b = json.dumps(window_meta).encode("utf-8") if window_meta else None
 
-        eff_t = min(int(vid_t), int(window_meta["context_length"]) + 1) if window_meta else int(vid_t)
-        est_s_len = ((eff_t * ((orig_h + 1) // 2) * ((orig_w + 1) // 2) + aud_t + text_len + 4096 + 127) // 128) * 128
-        self._ensure_loaded(
-            req_s_len=est_s_len,
-            req_embed_rows=est_s_len,
-            req_t_slots=max(8, 4 + 2 * (len(kf_descs) + len(ref_descs))),
-            window_meta=window_meta,
-            vid_t=int(vid_t),
+        self._prepare_velocity(
+            int(vid_t), int(orig_h), int(orig_w), aud_t, text_len, window_meta, len(kf_descs) + len(ref_descs)
         )
-        self._ensure_resumed_for_forward()
 
-        # Zero-Copy GPU Device-Pointer fast path whenever `video_x` is on CUDA and non-windowed!
         dt_code = _torch_dtype_code(vid_dtype)
         if video_x.is_cuda and window_meta is None and dt_code >= 0:
             vx_dev = video_x.detach().contiguous()
@@ -1898,7 +1969,6 @@ class DinksterLtx2Engine:
         self._init_ctx_tok = int(init_ctx_tok)
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
-        self._cached_ctx_entries: dict[Any, tuple[Any, Any, int]] = {}
         self._preproc_text_cache: dict[Any, Any] = {}
         self._pending_sigmas: list[float] | None = None
 
@@ -1948,33 +2018,40 @@ class DinksterLtx2Engine:
         return int(self._lib.dk_ltx2_engine_num_resident(self._handle))
 
     def preprocess_text(self, context_torch: Any) -> Any:
-        import math
         import torch
 
+        if context_torch.ndim == 3 and context_torch.shape[0] > 1:
+            return torch.cat([self.preprocess_text(sample) for sample in context_torch])
         c_cpu = context_torch.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        if c_cpu.ndim == 3:
+        if c_cpu.ndim == 3 and c_cpu.shape[0] == 1:
             c_cpu = c_cpu[0]
-        flat = c_cpu.reshape(-1)
-        n_el = int(flat.numel())
-        head_b = flat[: min(16, n_el)].numpy().tobytes()
-        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
-        cache_key = (tuple(c_cpu.shape), head_b, tail_b)
+        cache_key = (tuple(c_cpu.shape), hashlib.sha256(c_cpu.numpy()).digest())
         if cache_key in self._preproc_text_cache:
-            return self._preproc_text_cache[cache_key].to(device=context_torch.device)
+            return self._preproc_text_cache[cache_key].to(device=context_torch.device, copy=True)
 
-        t_in = int(c_cpu.shape[0])
-        s_conn = math.ceil(max(1024, t_in) / 128) * 128
-        out_v_u8 = torch.empty((s_conn * 4096 * 2,), dtype=torch.uint8, device="cpu")
-        out_a_u8 = torch.empty((s_conn * 2048 * 2,), dtype=torch.uint8, device="cpu")
+        video, audio = self.preprocess_text_buffer(c_cpu.numpy())
+        v_bf16 = torch.frombuffer(video, dtype=torch.bfloat16).reshape(1, *video.shape)
+        a_bf16 = torch.frombuffer(audio, dtype=torch.bfloat16).reshape(1, *audio.shape)
+        cat_cpu = torch.cat((v_bf16, a_bf16), dim=-1)
+        if len(self._preproc_text_cache) >= 16:
+            self._preproc_text_cache.pop(next(iter(self._preproc_text_cache)))
+        self._preproc_text_cache[cache_key] = cat_cpu
+        return cat_cpu.to(device=context_torch.device, copy=True)
+
+    def preprocess_text_buffer(self, features: Any) -> tuple[memoryview, memoryview]:
+        """Borrow f32 [tokens, 6144]; return owned BF16 video and audio rows, padded by the connector."""
+        rows, t_in = _text_rows(features, 6144)
+        s_conn = (max(1024, t_in) + 127) // 128 * 128
+        video = bytearray(s_conn * 4096 * 2)
+        audio = bytearray(s_conn * 2048 * 2)
+        out_v = (ctypes.c_uint8 * len(video)).from_buffer(video)
+        out_a = (ctypes.c_uint8 * len(audio)).from_buffer(audio)
         s_out = ctypes.c_size_t(0)
         if self._handle is None:
             rc = self._lib.dk_ltx2_preprocess_text_standalone(
                 self.backend._handle,
                 self._ckpt_b,
-                ctypes.cast(c_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                t_in,
-                ctypes.cast(out_v_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
-                ctypes.cast(out_a_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                rows, t_in, out_v, out_a,
                 ctypes.byref(s_out),
             )
             if rc != 0:
@@ -1982,21 +2059,57 @@ class DinksterLtx2Engine:
         else:
             rc = self._lib.dk_ltx2_preprocess_text(
                 self._handle,
-                ctypes.cast(c_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                t_in,
-                ctypes.cast(out_v_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
-                ctypes.cast(out_a_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                rows, t_in, out_v, out_a,
                 ctypes.byref(s_out),
             )
             if rc != 0:
                 _raise_last_err(self._lib, "dk_ltx2_preprocess_text")
-        v_bf16 = out_v_u8.view(torch.bfloat16).reshape(1, s_conn, 4096)
-        a_bf16 = out_a_u8.view(torch.bfloat16).reshape(1, s_conn, 2048)
-        cat_cpu = torch.cat((v_bf16, a_bf16), dim=-1)
-        if len(self._preproc_text_cache) >= 16:
-            self._preproc_text_cache.pop(next(iter(self._preproc_text_cache)))
-        self._preproc_text_cache[cache_key] = cat_cpu
-        return cat_cpu.to(device=context_torch.device)
+        if s_out.value != s_conn:
+            raise RuntimeError(f"Expected {s_conn} connector rows, got {s_out.value}")
+        return memoryview(video).cast("H", (s_conn, 4096)), memoryview(audio).cast("H", (s_conn, 2048))
+
+    def forward_velocity_buffer(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: tuple[memoryview, memoryview],
+        v_sigma: float,
+        a_sigma: float,
+        frame_rate: float,
+    ) -> tuple[memoryview, memoryview | None]:
+        """Use the two preprocess_text_buffer outputs directly, returning owned f32 velocities.
+
+        Borrow writable contiguous host buffers until return; copy read-only inputs.
+        """
+        video = memoryview(video_x)
+        if video.ndim != 5 or video.shape[:2] != (1, 128) or not video.nbytes:
+            raise ValueError("Expected nonempty video [1, 128, T, H, W]")
+        vx = _f32_input(video)
+        frames, height, width = video.shape[2:]
+        audio = memoryview(audio_x) if audio_x is not None else None
+        if audio is not None and (
+            audio.ndim != 4 or audio.shape[:2] != (1, 8) or audio.shape[-1] != 16 or not audio.nbytes
+        ):
+            raise ValueError("Expected nonempty audio [1, 8, T, 16]")
+        ax = _f32_input(audio) if audio is not None else None
+        aud_t = audio.shape[2] if audio is not None else 0
+        video_ctx, audio_ctx = context_bf16
+        vc, tokens = _bf16_rows(video_ctx, 4096)
+        ac, audio_tokens = _bf16_rows(audio_ctx, 2048)
+        if tokens != audio_tokens:
+            raise ValueError("Video and audio context lengths must match")
+        if self.is_parked:
+            self.resume_on_gpu()
+        self._ensure_loaded(frames * height * width, aud_t, tokens)
+        out_v, out_a = _velocity_buffers(video, audio)
+        rc = self._lib.dk_ltx2_forward_velocity(
+            self._handle, vc, ac, tokens, vx, ax, frames, height, width, aud_t,
+            float(v_sigma), float(a_sigma), float(frame_rate), json.dumps(self._attn_meta).encode(),
+            _f32_input(out_v), _f32_input(out_a) if out_a is not None else None,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_ltx2_forward_velocity")
+        return out_v, out_a
 
     @property
     def mapped_vmm_bytes(self) -> int:
@@ -2019,23 +2132,15 @@ class DinksterLtx2Engine:
         return int(mapped.value)
 
     def _context_bytes(self, context_bf16: Any) -> tuple[Any, Any, int]:
-        """The video and audio halves of one sample's text context as host bytes, cached."""
+        """The video and audio halves of one sample's text context as host bytes."""
         import torch
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        cached = self._cached_ctx_entries.get(ctx_id)
-        if cached is not None:
-            return cached
         ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         if ctx_cpu.ndim == 3:
             ctx_cpu = ctx_cpu[0]
         ctx_tok = int(ctx_cpu.shape[0])
         v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
         a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
-        # One entry per batch lane; the oldest goes first.
-        if len(self._cached_ctx_entries) >= 16:
-            self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
-        self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
         return v_ctx_u8, a_ctx_u8, ctx_tok
 
     def forward_velocity_lanes(
@@ -2222,7 +2327,7 @@ class DinksterLtx2Engine:
 
 
 class DinksterLlmEngine:
-    """SOTA Autoregressive LLM / VLM Decode Engine wrapping `Qwen3LlmModel` over C-ABI."""
+    """Runs autoregressive decoding through the native `Qwen3LlmModel` API."""
 
     def __init__(
         self,
@@ -2232,6 +2337,8 @@ class DinksterLlmEngine:
         max_prefill_len: int = 1024,
         rope_theta_override: float = 0.0,
     ) -> None:
+        # Encoders with different tokenizers can share this decoder's KV cache and scratch.
+        self._lock = Lock()
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
@@ -2245,10 +2352,16 @@ class DinksterLlmEngine:
         if not self._handle:
             _raise_last_err(self._lib, "dk_llm_engine_create")
 
+    @property
+    def resident_ram_bytes(self) -> int:
+        with self._lock:
+            return self._lib.dk_llm_engine_resident_ram_bytes(self._handle)
+
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self._lib.dk_llm_engine_destroy(self._handle)
-            self._handle = None
+        with self._lock:
+            if getattr(self, "_handle", None):
+                self._lib.dk_llm_engine_destroy(self._handle)
+                self._handle = None
 
     def __del__(self) -> None:
         self.close()
@@ -2263,26 +2376,33 @@ class DinksterLlmEngine:
         top_k: int = 50,
         top_p: float = 0.9,
         seed: int = 42,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
     ) -> tuple[list[int], dict[str, Any]]:
         p_len = len(prompt_ids)
         p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
         out_arr = (ctypes.c_int32 * max_new_tokens)()
         m_arr = (ctypes.c_double * 8)()
-        rc = self._lib.dk_llm_generate(
-            self._handle,
-            ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
-            p_len,
-            int(max_new_tokens),
-            1 if do_sample else 0,
-            float(temperature),
-            int(top_k),
-            float(top_p),
-            int(seed),
-            ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
-            ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
-        )
+        with self._lock:
+            rc = self._lib.dk_llm_generate_with_penalties(
+                self._handle,
+                ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
+                p_len,
+                int(max_new_tokens),
+                1 if do_sample else 0,
+                float(temperature),
+                int(top_k),
+                float(top_p),
+                int(seed),
+                ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
+                ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
+                float(min_p),
+                float(repetition_penalty),
+                float(presence_penalty),
+            )
         if rc != 0:
-            _raise_last_err(self._lib, "dk_llm_generate")
+            _raise_last_err(self._lib, "dk_llm_generate_with_penalties")
         metrics = {
             "load_s": float(m_arr[0]),
             "prefill_ms": float(m_arr[1]),
@@ -2972,8 +3092,7 @@ def create_dinkster_lora_hook(
     keyframes: Any = None,
 ) -> Any:
     """Creates a ComfyUI `HookGroup` containing a `WeightHook` backed directly by `lora_path` on disk.
-    Avoids loading LoRA tensors into Python RAM when `strength_clip == 0` while remaining 100% compatible
-    with `comfy.hooks.set_hooks_for_conditioning`, `HookKeyframeGroup`, and `ConditioningSetProperties`."""
+    The hook does not load LoRA tensors into Python when `strength_clip == 0`."""
     try:
         import comfy.hooks as c_hooks
         import comfy.utils as c_utils
@@ -4340,9 +4459,7 @@ def patch_dinkster_model(
             engine._ensure_loaded()
             return model.model, conds, aux_models
 
-        # Pre-refine / pre-connect text conditioning BEFORE loading all DiT blocks into VMM so transient
-        # connector/refiner VMM buffers (1.0-1.6 GiB) run when VMM usage is 0 MiB and never collide with
-        # full 50/50 or 48/48 DiT block residency under a 24 GiB budget!
+        # Run the text connector or refiner before loading DiT blocks to reduce peak device memory.
         if isinstance(conds, dict):
             for cond_list in conds.values():
                 if not isinstance(cond_list, (list, tuple)):
@@ -4424,9 +4541,7 @@ def patch_dinkster_model(
         if control is not None or t_opts.get("patches") or t_opts.get("patches_replace"):
             return _stock_forward(executor, x, timesteps, context, y, control, t_opts, **kwargs)
         cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
-        # Collapse ComfyUI's frame-repeated `[B_cond * F, L, D]` context back to `[B_cond, L, D]`
-        # whenever each conditioning lane has a uniform (`shape[0] == 1`) text embedding, enabling
-        # 100% static `K_ctx/V_ctx` hoisting + zero-copy `k_stride_b = 0` broadcast across all windows!
+        # Uniform lanes can share one text embedding across frames and windows.
         if (
             run_state["single_cond_pair"]
             and run_state["uniform_frame_ctx"]
@@ -5324,7 +5439,7 @@ class DinksterMiniMaxVideoVaeDecoder:
 
 
 class DinksterQwen3VlPrefixCache:
-    """Opaque device-resident prefix KV cache handle for `DinksterQwen3VlEncoder`."""
+    """Host snapshot of one encoder's hidden states, keys and values. Release with close()."""
 
     def __init__(self, lib: ctypes.CDLL, handle: int, prefix_len: int) -> None:
         self._lib = lib
@@ -5341,7 +5456,7 @@ class DinksterQwen3VlPrefixCache:
 
 
 class DinksterQwen3VlEncoder:
-    """Native 4-bit / 8-bit / BF16 Qwen3-VL encoder with `< 30 ms` persistent prefix KV caching & VMM stage parking."""
+    """Qwen3-VL encoder with reusable prefixes bound to this encoder instance."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
@@ -5362,25 +5477,33 @@ class DinksterQwen3VlEncoder:
     def __del__(self) -> None:
         self.close()
 
+    @staticmethod
+    def _token_buffers(ids: list[int], tags: list[int] | None) -> tuple[Any, Any]:
+        # The native call takes one length for both arrays. Empty suffixes still need
+        # valid pointers for Rust's zero-length slices.
+        n = len(ids)
+        if tags is not None and len(tags) != n:
+            raise ValueError("Expected one modality tag per token")
+        tokens = ctypes.c_int64 * n
+        return tokens(*ids), tokens(*([1] * n if tags is None else tags))
+
     def encode(self, token_ids: list[int], modality_tags: list[int] | None = None) -> Any:
         import torch
 
+        features = self.encode_buffer(token_ids, modality_tags)
+        return torch.frombuffer(features, dtype=torch.float32).reshape(features.shape)
+
+    def encode_buffer(self, token_ids: list[int], modality_tags: list[int] | None = None) -> memoryview:
+        """Return owned contiguous f32 [tokens, hidden_size] independent of the encoder."""
         n = len(token_ids)
-        tags = modality_tags if modality_tags is not None else [1] * n
-        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
-        out = torch.empty((n, self.hidden_size), dtype=torch.float32)
-        rc = self._lib.dk_qwen3vl_encoder_encode(
-            self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            n,
-            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            out.numel(),
-        )
+        if not n:
+            raise ValueError("Expected at least one token")
+        ids, tags = self._token_buffers(token_ids, modality_tags)
+        out = (ctypes.c_float * (n * self.hidden_size))()
+        rc = self._lib.dk_qwen3vl_encoder_encode(self._handle, ids, tags, n, out, len(out))
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode")
-        return out
+        return memoryview(out).cast("B").cast("f", (n, self.hidden_size))
 
     def encode_images(
         self,
@@ -5397,8 +5520,7 @@ class DinksterQwen3VlEncoder:
         import torch
 
         n = len(token_ids)
-        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(modality_tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(token_ids, modality_tags)
         count = len(images)
         size_array = ctypes.c_size_t * count
         index = size_array(*[int(im[0]) for im in images])
@@ -5410,8 +5532,8 @@ class DinksterQwen3VlEncoder:
         out = torch.empty((n, self.hidden_size), dtype=torch.float32)
         rc = self._lib.dk_qwen3vl_encoder_encode_images(
             self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             n,
             count,
             index,
@@ -5431,16 +5553,12 @@ class DinksterQwen3VlEncoder:
         prefix_ids: list[int],
         prefix_tags: list[int] | None = None,
     ) -> DinksterQwen3VlPrefixCache:
-        import torch
-
         n = len(prefix_ids)
-        tags = prefix_tags if prefix_tags is not None else [1] * n
-        ids_t = torch.tensor(prefix_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(prefix_ids, prefix_tags)
         ph = self._lib.dk_qwen3vl_encoder_cache_prefix(
             self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             n,
         )
         if not ph:
@@ -5457,15 +5575,13 @@ class DinksterQwen3VlEncoder:
 
         sn = len(suffix_ids)
         total_n = prefix.prefix_len + sn
-        tags = suffix_tags if suffix_tags is not None else [1] * sn
-        ids_t = torch.tensor(suffix_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(suffix_ids, suffix_tags)
         out = torch.empty((total_n, self.hidden_size), dtype=torch.float32)
         rc = self._lib.dk_qwen3vl_encoder_encode_with_prefix(
             self._handle,
             prefix._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             sn,
             ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
             out.numel(),

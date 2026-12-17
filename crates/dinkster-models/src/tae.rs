@@ -11,48 +11,19 @@ use crate::autoencoder_kl::{
     IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, VmmAllocation};
 use dinkster_kernels::{
     dk_concat_last_dim_bf16, dk_groupnorm_silu_nhwc_bf16, dk_nchw_to_nhwc_bf16,
     dk_nhwc_bf16_to_nchw, dk_relu_bf16, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16,
     dk_upsample2x_nearest_nhwc_bf16,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::{BlobBuilder, BlobSink, ResidentWeights};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
-
-fn upload_blob_vmm(
-    backend: &Arc<CudaBackend>,
-    st: &SafetensorsFile,
-    builder: BlobBuilder,
-) -> Result<ResidentWeights> {
-    let blob_vec = builder.finish_vec();
-    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
-    if !blob_vec.is_empty() {
-        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-    }
-    if backend.memory_telemetry().is_integrated {
-        let _ = st.evict_os_page_cache();
-    }
-    Ok(weights_vmm)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaeVariantKind {
@@ -127,7 +98,6 @@ struct Tae2dEncoderSpec {
     in_channels: usize,
     z_raw_channels: usize,
     patch_size: usize,
-    act: TaeAct,
     conv_in: Conv2dNhwcSpec,
     first_block: TaeTinyBlockSpec,
     stages: Vec<Tae2dEncoderStage>,
@@ -205,8 +175,6 @@ pub fn pack_conv_transpose2d_k4s2p1_as_ps2_conv3x3_nhwc_bf16(
     }
     let c_in = meta.shape[0];
     let c_out = meta.shape[1];
-    let w_f32 = st.read_f32_vec(&w_key)?;
-
     // Output channels ordered as `[co, sub_y (0..2), sub_x (0..2)]` for standard `PixelShuffle(2)`.
     // For `(sub_y, sub_x)`:
     //   sub=0: dy=-1 -> ky=3, dy=0 -> ky=1, dy=+1 -> none
@@ -223,31 +191,36 @@ pub fn pack_conv_transpose2d_k4s2p1_as_ps2_conv3x3_nhwc_bf16(
 
     let ps_c_out = c_out * 4;
     let row_elems = 9 * c_in;
-    let mut nhwc_bf16 = vec![0u16; ps_c_out * row_elems];
-    for co in 0..c_out {
-        for sy in 0..2usize {
-            for sx in 0..2usize {
-                let out_ch = (co * 2 + sy) * 2 + sx;
-                let dst_row = &mut nhwc_bf16[out_ch * row_elems..(out_ch + 1) * row_elems];
-                for dy_i in 0..3usize {
-                    let Some(ky) = map_k(sy, dy_i) else {
-                        continue;
-                    };
-                    for dx_i in 0..3usize {
-                        let Some(kx) = map_k(sx, dx_i) else {
+    let (w_bf16_off, dst) = builder.alloc_aligned_slice(ps_c_out * row_elems * 2);
+    if !dst.is_empty() {
+        let w_f32 = st.read_f32_vec(&w_key)?;
+        let nhwc_bf16: &mut [u16] = bytemuck::cast_slice_mut(dst);
+        nhwc_bf16.fill(0);
+        for co in 0..c_out {
+            for sy in 0..2usize {
+                for sx in 0..2usize {
+                    let out_ch = (co * 2 + sy) * 2 + sx;
+                    let dst_row = &mut nhwc_bf16[out_ch * row_elems..(out_ch + 1) * row_elems];
+                    for dy_i in 0..3usize {
+                        let Some(ky) = map_k(sy, dy_i) else {
                             continue;
                         };
-                        let k3_idx = dy_i * 3 + dx_i;
-                        for ci in 0..c_in {
-                            let src_idx = ((ci * c_out + co) * 4 + ky) * 4 + kx;
-                            dst_row[k3_idx * c_in + ci] = bf16::from_f32(w_f32[src_idx]).to_bits();
+                        for dx_i in 0..3usize {
+                            let Some(kx) = map_k(sx, dx_i) else {
+                                continue;
+                            };
+                            let k3_idx = dy_i * 3 + dx_i;
+                            for ci in 0..c_in {
+                                let src_idx = ((ci * c_out + co) * 4 + ky) * 4 + kx;
+                                dst_row[k3_idx * c_in + ci] =
+                                    bf16::from_f32(w_f32[src_idx]).to_bits();
+                            }
                         }
                     }
                 }
             }
         }
     }
-    let w_bf16_off = builder.push_aligned(bytemuck::cast_slice::<_, u8>(&nhwc_bf16));
 
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
@@ -357,20 +330,24 @@ fn pack_taehv_mem_block(
     })
 }
 
-pub struct TinyAutoEncoderEngine {
-    backend: Arc<CudaBackend>,
+#[derive(Clone)]
+struct TaeSpec {
     variant: TaeVariantKind,
     z_channels: usize,
     spatial_ratio: usize,
     temporal_ratio: usize,
-    vae_scale: f32,
-    vae_shift: f32,
-    per_ch_mean: Option<Vec<f32>>,
-    per_ch_std: Option<Vec<f32>>,
     dec_2d: Option<Tae2dDecoderSpec>,
     enc_2d: Option<Tae2dEncoderSpec>,
     dec_3d: Option<TaehvDecoderSpec>,
-    weights_vmm: ResidentWeights,
+}
+
+pub struct TinyAutoEncoderEngine {
+    backend: Arc<CudaBackend>,
+    spec: TaeSpec,
+    vae_scale: f32,
+    vae_shift: f32,
+    weights: BlockStreamer,
+    weight_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 }
@@ -388,93 +365,109 @@ impl TinyAutoEncoderEngine {
     ) -> Result<Self> {
         let path = ckpt_path.as_ref();
         let st = SafetensorsFile::open(path)?;
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let (spec, weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            &st,
+            "tiny_autoencoder.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+
+        // Aliases can select different latent conventions for the same packed weights.
         let fname_lower = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut builder = BlobBuilder::with_capacity(32 << 20);
+        let (scale, shift) = match spec.variant {
+            TaeVariantKind::FalFlux2Tiny => (1.0, 0.0),
+            TaeVariantKind::VideoTaehv3d => match spec.z_channels {
+                32 => (1.03682, 0.0),
+                16 if fname_lower.contains("taehv") => (0.476986, 0.0),
+                _ => (1.0, 0.0),
+            },
+            TaeVariantKind::ComfyTaesd2d => {
+                let (scale, shift) = match spec.z_channels {
+                    128 => (1.0, 0.0),
+                    16 if fname_lower.contains("sd3") => (1.5305, 0.0609),
+                    16 => (0.3611, 0.1159),
+                    _ if fname_lower.contains("xl") => (0.13025, 0.0),
+                    _ => (0.18215, 0.0),
+                };
+                let scalar = |key: &str| st.read_f32_vec(key).ok().and_then(|v| v.first().copied());
+                (
+                    scalar("vae_scale").unwrap_or(scale),
+                    scalar("vae_shift").unwrap_or(shift),
+                )
+            }
+        };
+        Ok(Self {
+            backend: Arc::clone(backend),
+            spec,
+            weights,
+            weight_bytes,
+            vae_scale: scale_override.unwrap_or(scale),
+            vae_shift: shift_override.unwrap_or(shift),
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
 
-        // Case 1: HuggingFace `fal/FLUX.2-Tiny-AutoEncoder.safetensors`
+    fn pack(st: &SafetensorsFile, builder: &mut impl BlobSink) -> Result<TaeSpec> {
         if st.contains("extra_decoder.weight") && st.contains("tiny_vae.decoder.layers.0.weight") {
             let extra_dec = pack_conv_transpose2d_k4s2p1_as_ps2_conv3x3_nhwc_bf16(
-                &st,
+                st,
                 "extra_decoder",
-                &mut builder,
+                builder,
             )?;
-            let res_dec_conv0 = pack_conv2d_nhwc_bf16(&st, "residual_decoder.0", &mut builder)?;
-            let res_dec_gn = pack_gn_spec(&st, "residual_decoder.1", 8, 1e-5, &mut builder)?;
-            let res_dec_conv3 = pack_conv2d_nhwc_bf16(&st, "residual_decoder.3", &mut builder)?;
+            let res_dec_conv0 = pack_conv2d_nhwc_bf16(st, "residual_decoder.0", builder)?;
+            let res_dec_gn = pack_gn_spec(st, "residual_decoder.1", 8, 1e-5, builder)?;
+            let res_dec_conv3 = pack_conv2d_nhwc_bf16(st, "residual_decoder.3", builder)?;
 
             let (extra_enc, re0, regn, re3) = if st.contains("extra_encoder.weight") {
                 (
-                    Some(pack_conv2d_nhwc_bf16(&st, "extra_encoder", &mut builder)?),
-                    Some(pack_conv2d_nhwc_bf16(
-                        &st,
-                        "residual_encoder.0",
-                        &mut builder,
-                    )?),
-                    Some(pack_gn_spec(
-                        &st,
-                        "residual_encoder.1",
-                        8,
-                        1e-5,
-                        &mut builder,
-                    )?),
-                    Some(pack_conv2d_nhwc_bf16(
-                        &st,
-                        "residual_encoder.3",
-                        &mut builder,
-                    )?),
+                    Some(pack_conv2d_nhwc_bf16(st, "extra_encoder", builder)?),
+                    Some(pack_conv2d_nhwc_bf16(st, "residual_encoder.0", builder)?),
+                    Some(pack_gn_spec(st, "residual_encoder.1", 8, 1e-5, builder)?),
+                    Some(pack_conv2d_nhwc_bf16(st, "residual_encoder.3", builder)?),
                 )
             } else {
                 (None, None, None, None)
             };
 
             let dp = "tiny_vae.decoder.layers";
-            let conv_in = pack_conv2d_nhwc_bf16(&st, &format!("{dp}.0"), &mut builder)?;
+            let conv_in = pack_conv2d_nhwc_bf16(st, &format!("{dp}.0"), builder)?;
             let stages = vec![
                 Tae2dDecoderStage {
                     blocks: vec![
-                        pack_tiny_block(&st, &format!("{dp}.2"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.3"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.4"), TaeAct::Silu, &mut builder)?,
+                        pack_tiny_block(st, &format!("{dp}.2"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.3"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.4"), TaeAct::Silu, builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                        &st,
-                        &format!("{dp}.6"),
-                        &mut builder,
-                    )?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dp}.6"), builder)?),
                 },
                 Tae2dDecoderStage {
                     blocks: vec![
-                        pack_tiny_block(&st, &format!("{dp}.7"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.8"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.9"), TaeAct::Silu, &mut builder)?,
+                        pack_tiny_block(st, &format!("{dp}.7"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.8"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.9"), TaeAct::Silu, builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                        &st,
-                        &format!("{dp}.11"),
-                        &mut builder,
-                    )?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dp}.11"), builder)?),
                 },
                 Tae2dDecoderStage {
                     blocks: vec![
-                        pack_tiny_block(&st, &format!("{dp}.12"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.13"), TaeAct::Silu, &mut builder)?,
-                        pack_tiny_block(&st, &format!("{dp}.14"), TaeAct::Silu, &mut builder)?,
+                        pack_tiny_block(st, &format!("{dp}.12"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.13"), TaeAct::Silu, builder)?,
+                        pack_tiny_block(st, &format!("{dp}.14"), TaeAct::Silu, builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                        &st,
-                        &format!("{dp}.16"),
-                        &mut builder,
-                    )?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dp}.16"), builder)?),
                 },
             ];
-            let final_block =
-                pack_tiny_block(&st, &format!("{dp}.17"), TaeAct::Silu, &mut builder)?;
-            let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("{dp}.18"), &mut builder)?;
+            let final_block = pack_tiny_block(st, &format!("{dp}.17"), TaeAct::Silu, builder)?;
+            let conv_out = pack_conv2d_nhwc_bf16(st, &format!("{dp}.18"), builder)?;
 
             let enc_2d = if st.contains("tiny_vae.encoder.layers.0.weight") {
                 let ep = "tiny_vae.encoder.layers";
@@ -482,98 +475,47 @@ impl TinyAutoEncoderEngine {
                     in_channels: 3,
                     z_raw_channels: 32,
                     patch_size: 1,
-                    act: TaeAct::Silu,
-                    conv_in: pack_conv2d_nhwc_bf16(&st, &format!("{ep}.0"), &mut builder)?,
-                    first_block: pack_tiny_block(
-                        &st,
-                        &format!("{ep}.1"),
-                        TaeAct::Silu,
-                        &mut builder,
-                    )?,
+                    conv_in: pack_conv2d_nhwc_bf16(st, &format!("{ep}.0"), builder)?,
+                    first_block: pack_tiny_block(st, &format!("{ep}.1"), TaeAct::Silu, builder)?,
                     stages: vec![
                         Tae2dEncoderStage {
                             downsample_conv: Some(pack_conv2d_nhwc_bf16(
-                                &st,
+                                st,
                                 &format!("{ep}.2"),
-                                &mut builder,
+                                builder,
                             )?),
                             blocks: vec![
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.3"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.4"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.5"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
+                                pack_tiny_block(st, &format!("{ep}.3"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.4"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.5"), TaeAct::Silu, builder)?,
                             ],
                         },
                         Tae2dEncoderStage {
                             downsample_conv: Some(pack_conv2d_nhwc_bf16(
-                                &st,
+                                st,
                                 &format!("{ep}.6"),
-                                &mut builder,
+                                builder,
                             )?),
                             blocks: vec![
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.7"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.8"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.9"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
+                                pack_tiny_block(st, &format!("{ep}.7"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.8"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.9"), TaeAct::Silu, builder)?,
                             ],
                         },
                         Tae2dEncoderStage {
                             downsample_conv: Some(pack_conv2d_nhwc_bf16(
-                                &st,
+                                st,
                                 &format!("{ep}.10"),
-                                &mut builder,
+                                builder,
                             )?),
                             blocks: vec![
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.11"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.12"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
-                                pack_tiny_block(
-                                    &st,
-                                    &format!("{ep}.13"),
-                                    TaeAct::Silu,
-                                    &mut builder,
-                                )?,
+                                pack_tiny_block(st, &format!("{ep}.11"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.12"), TaeAct::Silu, builder)?,
+                                pack_tiny_block(st, &format!("{ep}.13"), TaeAct::Silu, builder)?,
                             ],
                         },
                     ],
-                    conv_out: pack_conv2d_nhwc_bf16(&st, &format!("{ep}.14"), &mut builder)?,
+                    conv_out: pack_conv2d_nhwc_bf16(st, &format!("{ep}.14"), builder)?,
                 })
             } else {
                 None
@@ -601,28 +543,19 @@ impl TinyAutoEncoderEngine {
                 }),
             };
 
-            return Self::finish_build(
-                backend,
-                &st,
-                builder,
-                TaeVariantKind::FalFlux2Tiny,
-                128,
-                16,
-                1,
-                scale_override.unwrap_or(1.0),
-                shift_override.unwrap_or(0.0),
-                None,
-                None,
-                Some(dec_2d),
+            return Ok(TaeSpec {
+                variant: TaeVariantKind::FalFlux2Tiny,
+                z_channels: 128,
+                spatial_ratio: 16,
+                temporal_ratio: 1,
+                dec_2d: Some(dec_2d),
                 enc_2d,
-                None,
-            );
+                dec_3d: None,
+            });
         }
 
-        // Case 2: Video `TAEHV` / `TAEW2_1` / `lighttaew2_2` / `lighttaehy1_5` / `TAELTX`
-        // Detected by `decoder.7.conv.weight` (`TGrow`) + `decoder.3.conv.0.weight` with `2*256 = 512` input channels!
         if st.contains("decoder.7.conv.weight") && st.contains("decoder.3.conv.0.weight") {
-            let conv_in = pack_conv2d_nhwc_bf16(&st, "decoder.1", &mut builder)?;
+            let conv_in = pack_conv2d_nhwc_bf16(st, "decoder.1", builder)?;
             let z_ch = conv_in.c_in;
             let is_hy15 = z_ch == 32;
             let act = if is_hy15 {
@@ -638,18 +571,17 @@ impl TinyAutoEncoderEngine {
                 let mut mbs = Vec::with_capacity(3);
                 for k in 0..3 {
                     mbs.push(pack_taehv_mem_block(
-                        &st,
+                        st,
                         &format!("decoder.{}", mb_start + k),
                         act,
-                        &mut builder,
+                        builder,
                     )?);
                 }
                 let tgrow =
-                    pack_conv2d_nhwc_bf16(&st, &format!("decoder.{tgrow_idx}.conv"), &mut builder)?;
+                    pack_conv2d_nhwc_bf16(st, &format!("decoder.{tgrow_idx}.conv"), builder)?;
                 let tf = (tgrow.c_out / tgrow.c_in).max(1);
                 t_upscale_total *= tf;
-                let sconv =
-                    pack_conv2d_nhwc_bf16(&st, &format!("decoder.{sconv_idx}"), &mut builder)?;
+                let sconv = pack_conv2d_nhwc_bf16(st, &format!("decoder.{sconv_idx}"), builder)?;
                 stages.push(TaehvUpStage {
                     mem_blocks: mbs,
                     tgrow_conv: tgrow,
@@ -663,10 +595,10 @@ impl TinyAutoEncoderEngine {
             let mut cursor = 21usize;
             while st.contains(&format!("decoder.{cursor}.conv.0.weight")) {
                 tail_mbs.push(pack_taehv_mem_block(
-                    &st,
+                    st,
                     &format!("decoder.{cursor}"),
                     act,
-                    &mut builder,
+                    builder,
                 )?);
                 cursor += 1;
             }
@@ -675,19 +607,10 @@ impl TinyAutoEncoderEngine {
             } else {
                 cursor + 1
             };
-            let conv_out =
-                pack_conv2d_nhwc_bf16(&st, &format!("decoder.{conv_out_idx}"), &mut builder)?;
+            let conv_out = pack_conv2d_nhwc_bf16(st, &format!("decoder.{conv_out_idx}"), builder)?;
             let patch_sq = (conv_out.c_out / 3).max(1);
             let patch_size = (patch_sq as f64).sqrt().round() as usize;
             let spatial_ratio = 8 * patch_size;
-
-            let default_scale = if is_hy15 {
-                1.03682
-            } else if z_ch == 16 && fname_lower.contains("taehv") {
-                0.476986
-            } else {
-                1.0
-            };
 
             let dec_3d = TaehvDecoderSpec {
                 z_channels: z_ch,
@@ -701,25 +624,17 @@ impl TinyAutoEncoderEngine {
                 conv_out,
             };
 
-            return Self::finish_build(
-                backend,
-                &st,
-                builder,
-                TaeVariantKind::VideoTaehv3d,
-                z_ch,
+            return Ok(TaeSpec {
+                variant: TaeVariantKind::VideoTaehv3d,
+                z_channels: z_ch,
                 spatial_ratio,
-                t_upscale_total,
-                scale_override.unwrap_or(default_scale),
-                shift_override.unwrap_or(0.0),
-                None,
-                None,
-                None,
-                None,
-                Some(dec_3d),
-            );
+                temporal_ratio: t_upscale_total,
+                dec_2d: None,
+                enc_2d: None,
+                dec_3d: Some(dec_3d),
+            });
         }
 
-        // Case 3: ComfyUI 2D `TAESD` / `TAESDXL` / `TAESD3` / `TAEF1` / `TAEF2` / `TAEQI2_1`
         let dec_pfx = if st.contains("taesd_decoder.1.weight") {
             "taesd_decoder."
         } else if st.contains("decoder.1.weight") {
@@ -727,80 +642,47 @@ impl TinyAutoEncoderEngine {
         } else if st.contains("1.weight") {
             ""
         } else {
-            bail!("Unrecognized TAE* checkpoint layout in {}", path.display());
+            bail!(
+                "Unrecognized TAE* checkpoint layout in {}",
+                st.path().display()
+            );
         };
 
-        let conv_in = pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}1"), &mut builder)?;
+        let conv_in = pack_conv2d_nhwc_bf16(st, &format!("{dec_pfx}1"), builder)?;
         let z_raw = conv_in.c_in;
         let stages = vec![
             Tae2dDecoderStage {
                 blocks: vec![
-                    pack_tiny_block(&st, &format!("{dec_pfx}3"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}4"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}5"), TaeAct::Relu, &mut builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}3"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}4"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}5"), TaeAct::Relu, builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                    &st,
-                    &format!("{dec_pfx}7"),
-                    &mut builder,
-                )?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dec_pfx}7"), builder)?),
             },
             Tae2dDecoderStage {
                 blocks: vec![
-                    pack_tiny_block(&st, &format!("{dec_pfx}8"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}9"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}10"), TaeAct::Relu, &mut builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}8"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}9"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}10"), TaeAct::Relu, builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                    &st,
-                    &format!("{dec_pfx}12"),
-                    &mut builder,
-                )?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dec_pfx}12"), builder)?),
             },
             Tae2dDecoderStage {
                 blocks: vec![
-                    pack_tiny_block(&st, &format!("{dec_pfx}13"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}14"), TaeAct::Relu, &mut builder)?,
-                    pack_tiny_block(&st, &format!("{dec_pfx}15"), TaeAct::Relu, &mut builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}13"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}14"), TaeAct::Relu, builder)?,
+                    pack_tiny_block(st, &format!("{dec_pfx}15"), TaeAct::Relu, builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(
-                    &st,
-                    &format!("{dec_pfx}17"),
-                    &mut builder,
-                )?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(st, &format!("{dec_pfx}17"), builder)?),
             },
         ];
-        let final_block =
-            pack_tiny_block(&st, &format!("{dec_pfx}18"), TaeAct::Relu, &mut builder)?;
-        let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}19"), &mut builder)?;
+        let final_block = pack_tiny_block(st, &format!("{dec_pfx}18"), TaeAct::Relu, builder)?;
+        let conv_out = pack_conv2d_nhwc_bf16(st, &format!("{dec_pfx}19"), builder)?;
 
         let has_gn_pool = stages[0].blocks[0].pool_gn.is_some();
         let patch_size = if z_raw == 32 && has_gn_pool { 2 } else { 1 };
         let z_ext = z_raw * patch_size * patch_size;
         let spatial_ratio = 8 * patch_size;
-
-        let ckpt_scale = st
-            .contains("vae_scale")
-            .then(|| st.read_f32_vec("vae_scale").ok())
-            .flatten()
-            .and_then(|v| v.first().copied());
-        let ckpt_shift = st
-            .contains("vae_shift")
-            .then(|| st.read_f32_vec("vae_shift").ok())
-            .flatten()
-            .and_then(|v| v.first().copied());
-
-        let (def_scale, def_shift) = if z_ext == 128 {
-            (1.0, 0.0)
-        } else if z_ext == 16 && fname_lower.contains("sd3") {
-            (1.5305, 0.0609)
-        } else if z_ext == 16 {
-            (0.3611, 0.1159)
-        } else if fname_lower.contains("xl") {
-            (0.13025, 0.0)
-        } else {
-            (0.18215, 0.0)
-        };
 
         let dec_2d = Tae2dDecoderSpec {
             z_raw_channels: z_raw,
@@ -815,75 +697,31 @@ impl TinyAutoEncoderEngine {
             fal_extra: None,
         };
 
-        Self::finish_build(
-            backend,
-            &st,
-            builder,
-            TaeVariantKind::ComfyTaesd2d,
-            z_ext,
+        Ok(TaeSpec {
+            variant: TaeVariantKind::ComfyTaesd2d,
+            z_channels: z_ext,
             spatial_ratio,
-            1,
-            scale_override.or(ckpt_scale).unwrap_or(def_scale),
-            shift_override.or(ckpt_shift).unwrap_or(def_shift),
-            None,
-            None,
-            Some(dec_2d),
-            None,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_build(
-        backend: &Arc<CudaBackend>,
-        st: &SafetensorsFile,
-        builder: BlobBuilder,
-        variant: TaeVariantKind,
-        z_channels: usize,
-        spatial_ratio: usize,
-        temporal_ratio: usize,
-        vae_scale: f32,
-        vae_shift: f32,
-        per_ch_mean: Option<Vec<f32>>,
-        per_ch_std: Option<Vec<f32>>,
-        dec_2d: Option<Tae2dDecoderSpec>,
-        enc_2d: Option<Tae2dEncoderSpec>,
-        dec_3d: Option<TaehvDecoderSpec>,
-    ) -> Result<Self> {
-        let weights_vmm = upload_blob_vmm(backend, st, builder)?;
-        Ok(Self {
-            backend: Arc::clone(backend),
-            variant,
-            z_channels,
-            spatial_ratio,
-            temporal_ratio,
-            vae_scale,
-            vae_shift,
-            per_ch_mean,
-            per_ch_std,
-            dec_2d,
-            enc_2d,
-            dec_3d,
-            weights_vmm,
-            scratch_vmm: None,
-            scratch_cap: 0,
+            temporal_ratio: 1,
+            dec_2d: Some(dec_2d),
+            enc_2d: None,
+            dec_3d: None,
         })
     }
 
     pub fn variant(&self) -> TaeVariantKind {
-        self.variant
+        self.spec.variant
     }
 
     pub fn z_channels(&self) -> usize {
-        self.z_channels
+        self.spec.z_channels
     }
 
     pub fn spatial_ratio(&self) -> usize {
-        self.spatial_ratio
+        self.spec.spatial_ratio
     }
 
     pub fn temporal_ratio(&self) -> usize {
-        self.temporal_ratio
+        self.spec.temporal_ratio
     }
 
     fn ensure_scratch(&mut self, needed_bytes: usize) -> Result<*mut u8> {
@@ -904,7 +742,7 @@ impl TinyAutoEncoderEngine {
         latent: &[f32],
         shape: &[usize],
     ) -> Result<(Vec<f32>, Vec<usize>)> {
-        match self.variant {
+        match self.spec.variant {
             TaeVariantKind::FalFlux2Tiny | TaeVariantKind::ComfyTaesd2d => {
                 let (b, c, h, w) = match shape {
                     &[b, c, h, w] => (b, c, h, w),
@@ -914,14 +752,19 @@ impl TinyAutoEncoderEngine {
                         other
                     ),
                 };
-                if c != self.z_channels {
-                    bail!("TAE expected z_channels={}, got {c}", self.z_channels);
+                if c != self.spec.z_channels {
+                    bail!("TAE expected z_channels={}, got {c}", self.spec.z_channels);
                 }
                 let out = self.decode_2d_inner(latent, b, h, w)?;
-                let out_c = self.dec_2d.as_ref().unwrap().out_channels;
+                let out_c = self.spec.dec_2d.as_ref().unwrap().out_channels;
                 Ok((
                     out,
-                    vec![b, out_c, h * self.spatial_ratio, w * self.spatial_ratio],
+                    vec![
+                        b,
+                        out_c,
+                        h * self.spec.spatial_ratio,
+                        w * self.spec.spatial_ratio,
+                    ],
                 ))
             }
             TaeVariantKind::VideoTaehv3d => {
@@ -930,8 +773,11 @@ impl TinyAutoEncoderEngine {
                     &[b, c, h, w] => (b, c, 1usize, h, w),
                     other => bail!("3D Video TAE decode expected [B,C,T,H,W], got {:?}", other),
                 };
-                if c != self.z_channels {
-                    bail!("Video TAE expected z_channels={}, got {c}", self.z_channels);
+                if c != self.spec.z_channels {
+                    bail!(
+                        "Video TAE expected z_channels={}, got {c}",
+                        self.spec.z_channels
+                    );
                 }
                 self.decode_3d_inner(latent, b, t, h, w)
             }
@@ -1104,7 +950,7 @@ impl TinyAutoEncoderEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<Vec<f32>> {
-        let dec = self.dec_2d.as_ref().unwrap().clone();
+        let dec = self.spec.dec_2d.as_ref().unwrap().clone();
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1139,13 +985,8 @@ impl TinyAutoEncoderEngine {
             }
         } else {
             z_pre.reserve(latent.len());
-            for (idx, &val) in latent.iter().enumerate() {
-                let c = (idx / (h_lat * w_lat)) % self.z_channels;
-                let unnorm = if let (Some(m), Some(sd)) = (&self.per_ch_mean, &self.per_ch_std) {
-                    val * sd[c] + m[c]
-                } else {
-                    (val - self.vae_shift) * self.vae_scale
-                };
+            for &val in latent {
+                let unnorm = (val - self.vae_shift) * self.vae_scale;
                 let clamped = if dec.clamp_before_conv_in {
                     (unnorm / 3.0).tanh() * 3.0
                 } else {
@@ -1155,8 +996,8 @@ impl TinyAutoEncoderEngine {
             }
         }
 
-        let out_h = h_lat * self.spatial_ratio;
-        let out_w = w_lat * self.spatial_ratio;
+        let out_h = h_lat * self.spec.spatial_ratio;
+        let out_w = w_lat * self.spec.spatial_ratio;
         let max_feat_elems = b * out_h * out_w * 256;
         let align = |x: usize| (x + 4095) & !4095;
         let slot_bytes = align(max_feat_elems * 2);
@@ -1165,9 +1006,9 @@ impl TinyAutoEncoderEngine {
         let out_f32_bytes = align(b * dec.out_channels * out_h * out_w * 4);
         let total_ws = slot_bytes * 4 + im2col_bytes + in_f32_bytes.max(out_f32_bytes);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         unsafe {
@@ -1484,7 +1325,7 @@ impl TinyAutoEncoderEngine {
         h_img: usize,
         w_img: usize,
     ) -> Result<(Vec<f32>, Vec<usize>)> {
-        let Some(enc) = self.enc_2d.as_ref().cloned() else {
+        let Some(enc) = self.spec.enc_2d.as_ref().cloned() else {
             bail!("This TAE checkpoint only bundles decoder weights (`encode_2d_nchw_01` unavailable)");
         };
         let expected = b * enc.in_channels * h_img * w_img;
@@ -1499,12 +1340,12 @@ impl TinyAutoEncoderEngine {
                 w_img
             );
         }
-        if h_img % self.spatial_ratio != 0 || w_img % self.spatial_ratio != 0 {
+        if h_img % self.spec.spatial_ratio != 0 || w_img % self.spec.spatial_ratio != 0 {
             bail!(
                 "TAE 2D encode: (H={}, W={}) must be divisible by spatial_ratio={}",
                 h_img,
                 w_img,
-                self.spatial_ratio
+                self.spec.spatial_ratio
             );
         }
         let backend = Arc::clone(&self.backend);
@@ -1513,12 +1354,13 @@ impl TinyAutoEncoderEngine {
         let max_c = 256usize;
         let slot_bytes = ((b * h_img * w_img * max_c * 2) + 255) & !255;
         let im2col_bytes = ((IM2COL_TILE_CAP_BYTES + 255) & !255).max(8 << 20);
-        let io_f32_bytes = ((expected.max(b * self.z_channels * h_img * w_img) * 4) + 255) & !255;
+        let io_f32_bytes =
+            ((expected.max(b * self.spec.z_channels * h_img * w_img) * 4) + 255) & !255;
         let total_ws = slot_bytes * 4 + im2col_bytes + io_f32_bytes;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         let mut cur_h = h_img;
         let mut cur_w = w_img;
@@ -1560,7 +1402,6 @@ impl TinyAutoEncoderEngine {
                 1,
             )?;
             std::mem::swap(&mut cur, &mut nxt);
-            let _ = enc.act;
 
             Self::exec_tiny_block(
                 &backend,
@@ -1633,7 +1474,7 @@ impl TinyAutoEncoderEngine {
             )?;
             std::mem::swap(&mut cur, &mut nxt);
 
-            if let Some(fal) = self.dec_2d.as_ref().and_then(|d| d.fal_extra.as_ref()) {
+            if let Some(fal) = self.spec.dec_2d.as_ref().and_then(|d| d.fal_extra.as_ref()) {
                 if let (Some(ex_enc), Some(re0), Some(regn), Some(re3)) = (
                     &fal.extra_encoder,
                     &fal.res_enc_conv0,
@@ -1732,7 +1573,7 @@ impl TinyAutoEncoderEngine {
             if enc.patch_size == 2 {
                 let oh = cur_h / 2;
                 let ow = cur_w / 2;
-                let mut z_out = vec![0.0f32; b * self.z_channels * oh * ow];
+                let mut z_out = vec![0.0f32; b * self.spec.z_channels * oh * ow];
                 for bi in 0..b {
                     for co in 0..enc.z_raw_channels {
                         for py in 0..2 {
@@ -1744,25 +1585,20 @@ impl TinyAutoEncoderEngine {
                                             + (2 * y + py))
                                             * cur_w
                                             + (2 * x + px)];
-                                        z_out[((bi * self.z_channels + ci) * oh + y) * ow + x] =
-                                            v / self.vae_scale + self.vae_shift;
+                                        z_out[((bi * self.spec.z_channels + ci) * oh + y) * ow
+                                            + x] = v / self.vae_scale + self.vae_shift;
                                     }
                                 }
                             }
                         }
                     }
                 }
-                Ok((z_out, vec![b, self.z_channels, oh, ow]))
+                Ok((z_out, vec![b, self.spec.z_channels, oh, ow]))
             } else {
-                for (idx, val) in z_raw.iter_mut().enumerate() {
-                    let c = (idx / (cur_h * cur_w)) % self.z_channels;
-                    if let (Some(m), Some(sd)) = (&self.per_ch_mean, &self.per_ch_std) {
-                        *val = (*val - m[c]) / sd[c];
-                    } else {
-                        *val = *val / self.vae_scale + self.vae_shift;
-                    }
+                for val in &mut z_raw {
+                    *val = *val / self.vae_scale + self.vae_shift;
                 }
-                Ok((z_raw, vec![b, self.z_channels, cur_h, cur_w]))
+                Ok((z_raw, vec![b, self.spec.z_channels, cur_h, cur_w]))
             }
         }
     }
@@ -1909,7 +1745,7 @@ impl TinyAutoEncoderEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<(Vec<f32>, Vec<usize>)> {
-        let dec = self.dec_3d.as_ref().unwrap().clone();
+        let dec = self.spec.dec_3d.as_ref().unwrap().clone();
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1941,9 +1777,9 @@ impl TinyAutoEncoderEngine {
         let slot_bytes = align(max_elems * 2);
         let im2col_bytes = align(IM2COL_TILE_CAP_BYTES);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(slot_bytes * 5 + im2col_bytes)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         let (mut cur_t, mut cur_h, mut cur_w) = (t_lat, h_lat, w_lat);
@@ -2187,14 +2023,13 @@ impl TinyAutoEncoderEngine {
             }
         }
 
-        let _ = &self.enc_2d;
         Ok((vid, vec![b, 3, t_out, h_px, w_px]))
     }
 
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "tiny_autoencoder_tae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes.max(self.scratch_cap),
             Vec::new(),
         )
@@ -2207,7 +2042,7 @@ impl ParkableStage for TinyAutoEncoderEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -2216,11 +2051,11 @@ impl ParkableStage for TinyAutoEncoderEngine {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }

@@ -3262,8 +3262,9 @@ mod tests {
             Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, WindowPlanLayer,
         };
 
+        #[derive(Default)]
         struct ToyWindowEval {
-            calls: usize,
+            calls: Vec<(usize, f32, bool, usize)>,
         }
         impl WindowedVelocityEvaluator for ToyWindowEval {
             fn num_resident_blocks(&self) -> usize {
@@ -3280,16 +3281,20 @@ mod tests {
                 x_win_primary: &[f32],
                 x_win_secondary: &[f32],
                 sigma: f32,
-                _step_idx: usize,
+                step_idx: usize,
                 is_negative: bool,
-                _window: &JointWindow,
+                window: &JointWindow,
                 _warmup_carry: Option<&SequentialWindowCarry<'_>>,
             ) -> Result<(Vec<f32>, Vec<f32>)> {
-                self.calls += 1;
+                self.calls
+                    .push((step_idx, sigma, is_negative, window.joint_idx));
                 let target = if is_negative { 1.0f32 } else { 3.0f32 };
                 let inv_s = 1.0 / sigma.max(1e-6);
                 Ok((
-                    x_win_primary.iter().map(|&v| (v - target) * inv_s).collect(),
+                    x_win_primary
+                        .iter()
+                        .map(|&v| (v - target) * inv_s)
+                        .collect(),
                     x_win_secondary
                         .iter()
                         .map(|&v| (v - target * 0.5) * inv_s)
@@ -3326,7 +3331,7 @@ mod tests {
             sampler: SamplerKind::Euler,
             ..Default::default()
         };
-        let mut ev1 = ToyWindowEval { calls: 0 };
+        let mut ev1 = ToyWindowEval::default();
         let res2d = guider
             .sample_windowed(
                 &mut ev1,
@@ -3337,9 +3342,32 @@ mod tests {
                 &geo2d,
             )
             .unwrap();
-        assert_eq!(ev1.calls, 6 * 4 * 2);
+        assert_eq!(ev1.calls.len(), 6 * 4 * 2);
         for &v in &res2d.final_video_latent {
             assert!((v - 5.0).abs() < 1e-4, "expected 5.0, got {v}");
+        }
+
+        // At equal log-sigma intervals from 1 to 1/8, the two substages are 1/2 and 1/4.
+        let mut staged = guider.clone_with_cfg_scale(2.0);
+        staged.sampler = SamplerKind::Res3s;
+        let mut tiles = ToyWindowEval::default();
+        staged
+            .sample_windowed(
+                &mut tiles,
+                &spatial_plan,
+                &[0.5; 128],
+                &[],
+                &[1.0, 0.125, 0.0],
+                &geo2d,
+            )
+            .unwrap();
+        assert_eq!(tiles.calls.len(), 4 * 4 * 2);
+        for (step, sigma) in [(0, 1.0), (0, 0.5), (0, 0.25), (1, 0.125)] {
+            for negative in [false, true] {
+                for tile in 0..4 {
+                    assert!(tiles.calls.contains(&(step, sigma, negative, tile)));
+                }
+            }
         }
 
         let h3_plan = CompositeWindowPlan::compile(
@@ -3364,7 +3392,7 @@ mod tests {
             secondary_spatial_per_t: 1,
             aud_t: 92,
         };
-        let mut ev2 = ToyWindowEval { calls: 0 };
+        let mut ev2 = ToyWindowEval::default();
         let res_h3 = guider
             .sample_windowed(
                 &mut ev2,

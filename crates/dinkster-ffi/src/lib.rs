@@ -1739,6 +1739,11 @@ pub unsafe extern "C" fn dk_llm_engine_create(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_resident_ram_bytes(h: *const DkLlmEngineHandle) -> usize {
+    h.as_ref().map_or(0, |handle| handle.engine.resident_ram_bytes())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_destroy(h: *mut DkLlmEngineHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
@@ -1760,6 +1765,30 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
+    dk_llm_generate_with_penalties(
+        h, prompt_ids_ptr, prompt_len, max_new_tokens, do_sample, temperature, top_k, top_p,
+        seed, out_gen_ids_ptr, out_metrics_f64_8, 0.0, 1.0, 0.0,
+    )
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_llm_generate_with_penalties(
+    h: *mut DkLlmEngineHandle,
+    prompt_ids_ptr: *const i32,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    do_sample: i32,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    out_gen_ids_ptr: *mut i32,
+    out_metrics_f64_8: *mut f64,
+    min_p: f32,
+    repetition_penalty: f32,
+    presence_penalty: f32,
+) -> i32 {
     let res = (|| -> Result<()> {
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
             bail!("Null pointer passed to dk_llm_generate");
@@ -1771,6 +1800,9 @@ pub unsafe extern "C" fn dk_llm_generate(
             temperature,
             top_k,
             top_p,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
@@ -2786,6 +2818,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_generate(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let r = (*h).engine.generate(prompt, &samp)?;
         let copy_n = r.generated_ids.len().min(max_new_tokens);

@@ -14,7 +14,6 @@ use crate::{BackendCapabilities, BackendKind, RawCudaCtx};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
 /// Least alignment of every allocation, a cache line and an AVX-512 vector. Linux allocates
 /// whole pages, which are aligned further.
@@ -84,29 +83,8 @@ fn physical_cores() -> usize {
     logical
 }
 
-/// The threads CPU kernels run on: one per physical core, or `DK_CPU_THREADS` of them. Its
-/// threads are bound to the CPU backend.
-pub fn thread_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("DK_CPU_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(physical_cores);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("dk-cpu-{i}"))
-            .start_handler(|_| crate::vtable::bind_thread_backend_kind(BackendKind::Cpu))
-            .build()
-            .expect("starting the CPU backend's threads")
-    })
-}
-
-/// How many threads `thread_pool` has.
-pub fn num_threads() -> usize {
-    thread_pool().current_num_threads()
-}
+mod workers;
+pub use workers::{num_threads, parallel_for, parallel_for_balanced};
 
 pub(crate) unsafe fn device_count() -> i32 {
     1
@@ -571,16 +549,148 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     (bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) >> 16) as u16
 }
 
-/// Rows of the weight matrix one task multiplies: about `256 KiB` of it widened to FP32, so
-/// a task's working set stays in a core's own cache.
-fn weight_rows_per_task(k: usize) -> usize {
-    ((256usize << 10) / (4 * k.max(1))).clamp(4, 1024)
+/// Rows of an `[n, k]` weight matrix one task multiplies: about `WEIGHT_TILE_BYTES` of it as
+/// FP32, so a task's weights stay in a core's own cache, and fewer where that many would
+/// leave threads without a task. A multiple of 8, which is a whole number of the widest
+/// multiply kernel's columns.
+fn weight_rows_per_task(n: usize, k: usize) -> usize {
+    let by_cache = (WEIGHT_TILE_BYTES / (4 * k.max(1))).max(8) & !7;
+    let by_threads = (n.div_ceil(num_threads()) + 7) & !7;
+    by_cache.min(by_threads).clamp(8, 1024)
+}
+
+/// FP32 bytes of weight rows one task multiplies at a time.
+const WEIGHT_TILE_BYTES: usize = 256 << 10;
+
+thread_local! {
+    /// A task's tile of weight rows as FP32, and its tile of `C` when `C` is not FP32.
+    static TILES: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// `A` as FP32 when it is not FP32 already or `C` is written over it.
+    static WIDENED_A: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `v[..len]`, grown when it is shorter. What it holds is not kept.
+fn scratch(v: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if v.len() < len {
+        *v = vec![0f32; len];
+    }
+    &mut v[..len]
+}
+
+/// Row-major `C[M, N] = alpha * (A[M, K] @ W[N, K]^T) + beta * C[M, N] (+ bias[N])` over FP32
+/// `A`, with the rows of `W` handed over as FP32 a tile at a time: `fill(r0, tile)` writes
+/// rows `r0 .. r0 + tile.len() / k`. `C` and the bias are `out_elem`, the rows of `C` are
+/// `c_stride` elements apart, and `C` does not overlap `A`. The sum is rounded once, after
+/// the bias.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_by_weight_tiles(
+    a: *const f32,
+    bias: *const c_void,
+    c: *mut c_void,
+    c_stride: usize,
+    out_elem: Elem,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+    fill: &(dyn Fn(usize, &mut [f32]) + Sync),
+) {
+    let (a_addr, bias_addr, c_addr) = (a as usize, bias as usize, c as usize);
+    let rows_per_task = weight_rows_per_task(n, k);
+    let run_task = move |task: usize| {
+        let n0 = task * rows_per_task;
+        let nt = rows_per_task.min(n - n0);
+        TILES.with(|tiles| {
+            let mut tiles = tiles.borrow_mut();
+            let (w_tile, c_tile) = &mut *tiles;
+            let w_tile = scratch(w_tile, nt * k);
+            fill(n0, w_tile);
+            // Where the product goes: `C` itself when it is FP32, else a tile of it that is
+            // rounded into `C` afterwards.
+            let direct = out_elem == Elem::F32;
+            let (dst, dst_stride) = if direct {
+                ((c_addr + n0 * 4) as *mut f32, c_stride)
+            } else {
+                let c_tile = scratch(c_tile, m * nt);
+                if beta != 0.0 {
+                    for i in 0..m {
+                        let src = (c_addr + (i * c_stride + n0) * out_elem.bytes()) as *const u8;
+                        out_elem.widen(src, &mut c_tile[i * nt..(i + 1) * nt]);
+                    }
+                }
+                (c_tile.as_mut_ptr(), nt)
+            };
+            gemm::gemm(
+                m,
+                nt,
+                k,
+                dst,
+                1,
+                dst_stride as isize,
+                beta != 0.0,
+                a_addr as *const f32,
+                1,
+                k as isize,
+                w_tile.as_ptr(),
+                k as isize,
+                1,
+                beta,
+                alpha,
+                false,
+                false,
+                false,
+                gemm::Parallelism::None,
+            );
+            if bias_addr != 0 {
+                // The bias as FP32 goes where the weights were: they are multiplied.
+                let bias_f32 = &mut w_tile[..nt];
+                out_elem.widen((bias_addr + n0 * out_elem.bytes()) as *const u8, bias_f32);
+                for i in 0..m {
+                    let row = std::slice::from_raw_parts_mut(dst.add(i * dst_stride), nt);
+                    for (x, &bv) in row.iter_mut().zip(bias_f32.iter()) {
+                        *x += bv;
+                    }
+                }
+            }
+            if !direct {
+                for i in 0..m {
+                    let row = std::slice::from_raw_parts(dst.add(i * nt), nt);
+                    out_elem.narrow(row, (c_addr + (i * c_stride + n0) * out_elem.bytes()) as *mut u8);
+                }
+            }
+        });
+    };
+    // Each task multiplies its weights by the whole of `A`, which every thread reads.
+    parallel_for_balanced(n.div_ceil(rows_per_task), &run_task);
+}
+
+/// Row-major `C[M, N] = A[M, K] @ W[N, K]^T + beta * C[M, N] (+ bias[N])` over FP32 `A`, `C`
+/// and bias, with the rows of `W` decoded to FP32 a tile at a time on the thread that
+/// multiplies them: `fill(r0, tile)` writes rows `r0 .. r0 + tile.len() / k`. The rows of `C`
+/// are `c_stride` elements apart, and `C` does not overlap `A`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_f32_by_weight_rows(
+    a: *const f32,
+    bias: *const f32,
+    c: *mut f32,
+    c_stride: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    beta: f32,
+    fill: &(dyn Fn(usize, &mut [f32]) + Sync),
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    gemm_by_weight_tiles(a, bias as *const c_void, c as *mut c_void, c_stride, Elem::F32, m, n, k, 1.0, beta, fill);
 }
 
 /// Row-major `C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N])`.
 ///
-/// `dtype_code` is `0` FP32, `1` FP16, `2` BF16, or `5` for BF16 operands with an FP32 `C`
-/// and bias. The half-precision types are widened to FP32 a tile of `B`'s rows at a time and
+/// `dtype_code` is `0` FP32, `1` FP16, `2` BF16, `5` for BF16 operands with an FP32 `C` and
+/// bias, or `7` for an FP32 `A` and a BF16 `B` with an FP32 `C` and bias. The half-precision types are widened to FP32 a tile of `B`'s rows at a time and
 /// the sum is rounded once, after the bias. `C` may be `A`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm_float(
@@ -596,81 +706,34 @@ pub(crate) unsafe fn gemm_float(
     alpha: f32,
     beta: f32,
 ) -> i32 {
-    let (in_elem, out_elem) = match dtype_code {
-        0 => (Elem::F32, Elem::F32),
-        1 => (Elem::F16, Elem::F16),
-        2 => (Elem::Bf16, Elem::Bf16),
-        5 => (Elem::Bf16, Elem::F32),
+    let (a_elem, b_elem, out_elem) = match dtype_code {
+        0 => (Elem::F32, Elem::F32, Elem::F32),
+        1 => (Elem::F16, Elem::F16, Elem::F16),
+        2 => (Elem::Bf16, Elem::Bf16, Elem::Bf16),
+        5 => (Elem::Bf16, Elem::Bf16, Elem::F32),
+        7 => (Elem::F32, Elem::Bf16, Elem::F32),
         _ => return -1,
     };
     if m <= 0 || n <= 0 || k <= 0 {
         return 0;
     }
     let (m, n, k) = (m as usize, n as usize, k as usize);
-
-    // `A` is read whole before any of `C` is written, which is what lets `C` be `A`.
-    let mut a_f32 = vec![0f32; m * k];
-    in_elem.widen(a as *const u8, &mut a_f32);
-
-    let (b_addr, bias_addr, c_addr) = (b as usize, bias as usize, c as usize);
-    let rows_per_task = weight_rows_per_task(k);
-    let tasks = n.div_ceil(rows_per_task);
-    let a_f32 = &a_f32;
-    let run_task = move |task: usize| {
-        let n0 = task * rows_per_task;
-        let nt = rows_per_task.min(n - n0);
-        let mut b_f32 = vec![0f32; nt * k];
-        in_elem.widen((b_addr + n0 * k * in_elem.bytes()) as *const u8, &mut b_f32);
-        // The tile of `C`, column `j` of it being column `n0 + j` of `C`.
-        let mut c_f32 = vec![0f32; m * nt];
-        if beta != 0.0 {
-            let mut row = vec![0f32; nt];
-            for i in 0..m {
-                let src = (c_addr + (i * n + n0) * out_elem.bytes()) as *const u8;
-                out_elem.widen(src, &mut row);
-                c_f32[i * nt..(i + 1) * nt].copy_from_slice(&row);
-            }
-        }
-        gemm::gemm(
-            m,
-            nt,
-            k,
-            c_f32.as_mut_ptr(),
-            1,
-            nt as isize,
-            beta != 0.0,
-            a_f32.as_ptr(),
-            1,
-            k as isize,
-            b_f32.as_ptr(),
-            k as isize,
-            1,
-            beta,
-            alpha,
-            false,
-            false,
-            false,
-            gemm::Parallelism::None,
-        );
-        if bias_addr != 0 {
-            let mut bias_f32 = vec![0f32; nt];
-            out_elem.widen((bias_addr + n0 * out_elem.bytes()) as *const u8, &mut bias_f32);
-            for row in c_f32.chunks_exact_mut(nt) {
-                for (x, &bv) in row.iter_mut().zip(&bias_f32) {
-                    *x += bv;
-                }
-            }
-        }
-        for i in 0..m {
-            let dst = (c_addr + (i * n + n0) * out_elem.bytes()) as *mut u8;
-            out_elem.narrow(&c_f32[i * nt..(i + 1) * nt], dst);
-        }
+    let b_addr = b as usize;
+    let fill = move |r0: usize, tile: &mut [f32]| {
+        b_elem.widen((b_addr + r0 * k * b_elem.bytes()) as *const u8, tile);
     };
-    if tasks == 1 {
-        run_task(0);
+    // FP32 `A` is read where it is unless `C` is written over it.
+    let (a_begin, c_begin) = (a as usize, c as usize);
+    let overlaps = a_begin < c_begin + m * n * out_elem.bytes() && c_begin < a_begin + m * k * a_elem.bytes();
+    if a_elem == Elem::F32 && !overlaps {
+        gemm_by_weight_tiles(a as *const f32, bias, c, n, out_elem, m, n, k, alpha, beta, &fill);
     } else {
-        use rayon::prelude::*;
-        thread_pool().install(|| (0..tasks).into_par_iter().for_each(run_task));
+        WIDENED_A.with(|a_f32| {
+            let mut a_f32 = a_f32.borrow_mut();
+            let a_f32 = scratch(&mut a_f32, m * k);
+            a_elem.widen(a as *const u8, a_f32);
+            gemm_by_weight_tiles(a_f32.as_ptr(), bias, c, n, out_elem, m, n, k, alpha, beta, &fill);
+        });
     }
     0
 }

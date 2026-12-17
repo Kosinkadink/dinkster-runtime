@@ -2,9 +2,27 @@
 
 use super::*;
 
-// ============================================================================
-// Blanket Multi-GPU Engine (`UniversalMultiGpuEngine`) across ALL Families!
-// ============================================================================
+#[cfg(test)]
+mod tests;
+
+// A window changes the model prediction, so it takes precedence over splitting CFG.
+fn split_guidance<T>(
+    mode: MultiGpuDiffusionMode,
+    workers: usize,
+    cfg_scale: f32,
+    negative: Option<&T>,
+    has_windows: bool,
+) -> Result<Option<&T>> {
+    match mode {
+        MultiGpuDiffusionMode::Sequence => {
+            bail!("Unified diffusion workers cannot split attention sequences")
+        }
+        MultiGpuDiffusionMode::Window => Ok(None),
+        MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
+            Ok(negative.filter(|_| workers >= 2 && !has_windows && (cfg_scale - 1.0).abs() > 1e-6))
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct UniversalRankTaskCond {
@@ -127,8 +145,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
     }
 }
 
-/// Blanket persistent Multi-GPU engine supporting `Auto`, `Guidance` (split-CFG), and `Window`
-/// (MultiDiffusion / temporal context-window scatter-gather) for **every** `DiffusionModel` family!
+/// Persistent replicas that distribute guidance branches or independent windows.
 pub struct UniversalMultiGpuEngine {
     workgroup: PersistentDiffusionWorkgroup<UniversalDiffusionRank>,
     family_kind: DiffusionFamilyKind,
@@ -295,28 +312,6 @@ impl UniversalMultiGpuEngine {
         cfg_scale: f32,
         window_layers: &[WindowPlanLayer],
     ) -> Result<Vec<f32>> {
-        let p_ranks = self.world_size();
-        let out_shape_5d = DiffusionTensorShape {
-            c: self.out_channels,
-            ..shape
-        }
-        .to_canonical_5d(self.family_kind);
-        let plan_opt = if !window_layers.is_empty() {
-            let pl = CompositeWindowPlan::compile(
-                self.media_desc.clone(),
-                out_shape_5d,
-                0,
-                window_layers.to_vec(),
-            )?;
-            if pl.is_active() {
-                Some(Arc::new(pl))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let pos_rc = UniversalRankTaskCond {
             cond: pos_cond.clone(),
             batch_size: shape.b,
@@ -337,71 +332,55 @@ impl UniversalMultiGpuEngine {
         });
         let geo = shape.to_latent_geometry(self.out_channels);
 
-        let effective_mode = match mode {
-            MultiGpuDiffusionMode::Auto => {
-                if plan_opt.is_some() {
-                    MultiGpuDiffusionMode::Window
-                } else if p_ranks >= 2 && neg_rc.is_some() && (cfg_scale - 1.0).abs() > 1e-6 {
-                    MultiGpuDiffusionMode::Guidance
-                } else {
-                    MultiGpuDiffusionMode::Window
-                }
-            }
-            other => other,
+        let (vp, _) = if let Some(neg) = split_guidance(
+            mode,
+            self.world_size(),
+            cfg_scale,
+            neg_rc.as_ref(),
+            !window_layers.is_empty(),
+        )? {
+            self.workgroup.eval_step_guidance(
+                cfg_scale,
+                &pos_rc,
+                neg,
+                x_f32,
+                &[],
+                sigma,
+                step_idx,
+                geo,
+            )?
+        } else {
+            let plan = Arc::new(self.window_plan(shape, window_layers)?);
+            self.workgroup.eval_step_window_parallel(
+                &plan,
+                cfg_scale,
+                &pos_rc,
+                neg_rc.as_ref(),
+                x_f32,
+                &[],
+                sigma,
+                step_idx,
+                geo,
+            )?
         };
+        Ok(vp)
+    }
 
-        match effective_mode {
-            MultiGpuDiffusionMode::Window if plan_opt.is_some() => {
-                let (vp, _) = self.workgroup.eval_step_window_parallel(
-                    plan_opt.as_ref().unwrap(),
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-            MultiGpuDiffusionMode::Guidance
-                if p_ranks >= 2 && neg_rc.is_some() && (cfg_scale - 1.0).abs() > 1e-6 =>
-            {
-                let (vp, _) = self.workgroup.eval_step_guidance(
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref().unwrap(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-            _ => {
-                // Single-window / 1-rank fallback via identity 1-window plan on rank 0
-                let id_plan = Arc::new(CompositeWindowPlan::compile(
-                    self.media_desc.clone(),
-                    out_shape_5d,
-                    0,
-                    Vec::new(),
-                )?);
-                let (vp, _) = self.workgroup.eval_step_window_parallel(
-                    &id_plan,
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-        }
+    fn window_plan(
+        &self,
+        shape: DiffusionTensorShape,
+        layers: &[WindowPlanLayer],
+    ) -> Result<CompositeWindowPlan> {
+        let output = DiffusionTensorShape {
+            c: self.out_channels,
+            ..shape
+        };
+        CompositeWindowPlan::compile(
+            self.media_desc.clone(),
+            output.to_canonical_5d(self.family_kind),
+            0,
+            layers.to_vec(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,63 +424,34 @@ impl UniversalMultiGpuEngine {
             sampler,
             ..Default::default()
         };
-        let out_shape_5d = DiffusionTensorShape {
-            c: self.out_channels,
-            ..shape
-        }
-        .to_canonical_5d(self.family_kind);
-
-        let effective_mode = match mode {
-            MultiGpuDiffusionMode::Auto => {
-                if !window_layers.is_empty() {
-                    MultiGpuDiffusionMode::Window
-                } else if self.world_size() >= 2
-                    && neg_rc.is_some()
-                    && (cfg_scale - 1.0).abs() > 1e-6
-                {
-                    MultiGpuDiffusionMode::Guidance
-                } else {
-                    MultiGpuDiffusionMode::Window
-                }
-            }
-            other => other,
-        };
-
-        match effective_mode {
-            MultiGpuDiffusionMode::Guidance
-                if self.world_size() >= 2
-                    && neg_rc.is_some()
-                    && (cfg_scale - 1.0).abs() > 1e-6
-                    && window_layers.is_empty() =>
-            {
-                self.workgroup.sample_guidance(
-                    &guider,
-                    &pos_rc,
-                    neg_rc.as_ref().unwrap(),
-                    init_latent_f32,
-                    Vec::new(),
-                    sigmas,
-                    geo,
-                )
-            }
-            _ => {
-                let plan = CompositeWindowPlan::compile(
-                    self.media_desc.clone(),
-                    out_shape_5d,
-                    0,
-                    window_layers.to_vec(),
-                )?;
-                self.workgroup.sample_window_parallel(
-                    &guider,
-                    &plan,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    init_latent_f32,
-                    Vec::new(),
-                    sigmas,
-                    geo,
-                )
-            }
+        if let Some(neg) = split_guidance(
+            mode,
+            self.world_size(),
+            cfg_scale,
+            neg_rc.as_ref(),
+            !window_layers.is_empty(),
+        )? {
+            self.workgroup.sample_guidance(
+                &guider,
+                &pos_rc,
+                neg,
+                init_latent_f32,
+                Vec::new(),
+                sigmas,
+                geo,
+            )
+        } else {
+            let plan = self.window_plan(shape, window_layers)?;
+            self.workgroup.sample_window_parallel(
+                &guider,
+                &plan,
+                &pos_rc,
+                neg_rc.as_ref(),
+                init_latent_f32,
+                Vec::new(),
+                sigmas,
+                geo,
+            )
         }
     }
 }
@@ -525,9 +475,18 @@ pub fn sample_diffusion_gang_borrowed_f32(
     if ranks.is_empty() {
         bail!("sample_diffusion_gang_borrowed_f32 requires >= 1 leased GPU model");
     }
-    if ranks.len() == 1 {
-        return sample_diffusion_model_dual_f32(
-            ranks[0],
+    let Some(negative) = split_guidance(
+        mode,
+        ranks.len(),
+        guider_template.cfg_scale,
+        neg_cond,
+        !window_layers.is_empty(),
+    )?
+    else {
+        let (first, peers) = ranks.split_first_mut().unwrap();
+        return sample_with_window_ranks(
+            *first,
+            peers,
             guider_template,
             init_latent_f32,
             init_secondary_f32,
@@ -538,7 +497,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
             neg_cond,
             window_layers,
         );
-    }
+    };
     if sigmas.len() < 2 {
         bail!("sigmas schedule requires at least 2 entries");
     }
@@ -555,10 +514,6 @@ pub fn sample_diffusion_gang_borrowed_f32(
     let out_channels = ranks[0].out_channels();
     let sec_channels = ranks[0].secondary_channels();
     let sec_spatial = ranks[0].secondary_spatial_per_t();
-    let sec_outer = sec_channels * sec_spatial;
-    let family_kind = ranks[0].family_kind();
-    let media_desc = ranks[0].media_descriptor();
-    let patch_size = ranks[0].patch_size().max(1);
     let num_res_min = ranks
         .iter()
         .map(|r| r.num_resident_blocks())
@@ -566,48 +521,19 @@ pub fn sample_diffusion_gang_borrowed_f32(
         .unwrap_or(0);
 
     let geo = shape.to_dual_latent_geometry(out_channels, sec_channels, sec_spatial, eff_aud_t);
-    let out_shape_5d = DiffusionTensorShape {
-        c: out_channels,
-        ..shape
-    }
-    .to_canonical_5d(family_kind);
-    let plan =
-        CompositeWindowPlan::compile(media_desc, out_shape_5d, eff_aud_t, window_layers.to_vec())?;
-    let plan_active = plan.is_active();
     let max_sigma = sigmas[0];
     let cfg_scale = guider_template.cfg_scale;
 
-    let tagged_neg = neg_cond.map(|nc| {
-        let mut c = nc.clone();
-        c.is_uncond_lane = true;
-        c
-    });
-
-    let use_guidance = match mode {
-        MultiGpuDiffusionMode::Guidance => {
-            ranks.len() >= 2 && tagged_neg.is_some() && (cfg_scale - 1.0).abs() > 1e-6
-        }
-        MultiGpuDiffusionMode::Auto => {
-            !plan_active
-                && ranks.len() >= 2
-                && tagged_neg.is_some()
-                && (cfg_scale - 1.0).abs() > 1e-6
-        }
-        _ => false,
-    };
+    let tagged_neg = negative.clone().as_uncond_lane(true);
 
     struct BorrowedGangModel<'r, 'm, 'c> {
         ranks: &'r mut [&'m mut dyn DiffusionModel],
-        plan: CompositeWindowPlan,
-        use_guidance: bool,
         shape: DiffusionTensorShape,
         aud_t: usize,
-        sec_outer: usize,
-        patch_size: usize,
         max_sigma: f32,
         cfg_scale: f32,
         pos_cond: &'c DiffusionConditioning,
-        neg_cond: Option<&'c DiffusionConditioning>,
+        neg_cond: &'c DiffusionConditioning,
         num_res_min: usize,
     }
 
@@ -627,297 +553,102 @@ pub fn sample_diffusion_gang_borrowed_f32(
             x_primary: &[f32],
             x_secondary: &[f32],
             sigma: f32,
-            step_idx: usize,
+            _step_idx: usize,
             _cond: &Self::Cond<'_>,
         ) -> Result<(Vec<f32>, Vec<f32>)> {
             let shape = self.shape;
             let aud_t = self.aud_t;
             let max_sigma = self.max_sigma;
             let pos_c = self.pos_cond;
-            let neg_c = self.neg_cond;
+            let neg_ref = self.neg_cond;
             let cfg_w = self.cfg_scale;
             let attn_ctx = dinkster_nn::current_attention_step_context();
 
-            if self.use_guidance {
-                let (first, rest) = self.ranks.split_at_mut(1);
-                let r_pos: &mut dyn DiffusionModel = first[0];
-                let r_neg: &mut dyn DiffusionModel = rest[0];
-                let neg_ref = neg_c.unwrap();
+            let (first, rest) = self.ranks.split_at_mut(1);
+            let r_pos: &mut dyn DiffusionModel = first[0];
+            let r_neg: &mut dyn DiffusionModel = rest[0];
 
-                let (res_pos, res_neg) = std::thread::scope(|s| {
-                    let h_pos = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
-                        let _attn_guard = attn_ctx.install();
-                        r_pos.backend().bind_thread();
-                        let _ = r_pos.update_hook_step_scales(
+            let (res_pos, res_neg) = std::thread::scope(|s| {
+                let h_pos = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                    let _attn_guard = attn_ctx.install();
+                    r_pos.backend().bind_thread();
+                    let _ =
+                        r_pos.update_hook_step_scales(sigma, max_sigma, shape.b.max(1), None)?;
+                    r_pos.update_control_step(
+                        sigma,
+                        max_sigma,
+                        None,
+                        Some(shape.f.max(1)),
+                        None,
+                        (0.0, 1.0),
+                        (0.0, 1.0),
+                    )?;
+                    r_pos.eval_dual_velocity_host_f32(
+                        x_primary,
+                        x_secondary,
+                        shape,
+                        aud_t,
+                        sigma,
+                        pos_c,
+                        (0.0, 0.0),
+                        None,
+                    )
+                });
+                let h_neg = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                    let _attn_guard = attn_ctx.install();
+                    r_neg.backend().bind_thread();
+                    let ovr = if shape.b == 1 {
+                        Some([0.0f32, 1.0f32])
+                    } else {
+                        None
+                    };
+                    if let Some(ref o) = ovr {
+                        let _ = r_neg.update_hook_step_scales(sigma, max_sigma, 2, Some(o))?;
+                    } else {
+                        let _ = r_neg.update_hook_step_scales(
                             sigma,
                             max_sigma,
                             shape.b.max(1),
                             None,
                         )?;
-                        r_pos.update_control_step(
-                            sigma,
-                            max_sigma,
-                            None,
-                            Some(shape.f.max(1)),
-                            None,
-                            (0.0, 1.0),
-                            (0.0, 1.0),
-                        )?;
-                        r_pos.eval_dual_velocity_host_f32(
-                            x_primary,
-                            x_secondary,
-                            shape,
-                            aud_t,
-                            sigma,
-                            pos_c,
-                            (0.0, 0.0),
-                            None,
-                        )
-                    });
-                    let h_neg = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
-                        let _attn_guard = attn_ctx.install();
-                        r_neg.backend().bind_thread();
-                        let ovr = if shape.b == 1 {
-                            Some([0.0f32, 1.0f32])
-                        } else {
-                            None
-                        };
-                        if let Some(ref o) = ovr {
-                            let _ = r_neg.update_hook_step_scales(sigma, max_sigma, 2, Some(o))?;
-                        } else {
-                            let _ = r_neg.update_hook_step_scales(
-                                sigma,
-                                max_sigma,
-                                shape.b.max(1),
-                                None,
-                            )?;
-                        }
-                        r_neg.update_control_step(
-                            sigma,
-                            max_sigma,
-                            None,
-                            Some(shape.f.max(1)),
-                            None,
-                            (0.0, 1.0),
-                            (0.0, 1.0),
-                        )?;
-                        r_neg.eval_dual_velocity_host_f32(
-                            x_primary,
-                            x_secondary,
-                            shape,
-                            aud_t,
-                            sigma,
-                            neg_ref,
-                            (0.0, 0.0),
-                            None,
-                        )
-                    });
-                    let p = h_pos
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("Guidance rank 0 thread panicked"))?;
-                    let n = h_neg
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("Guidance rank 1 thread panicked"))?;
-                    Ok::<_, anyhow::Error>((p?, n?))
-                })?;
-
-                let ((mut vp, mut vs), (un_p, un_s)) = (res_pos, res_neg);
-                for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
-                    *c = u + cfg_w * (*c - u);
-                }
-                for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
-                    *c = u + cfg_w * (*c - u);
-                }
-                return Ok((vp, vs));
-            }
-
-            // Multi-GPU Joint-Window Scatter + Canonical 0..W Gather across borrowed `self.ranks`:
-            let windows = self.plan.windows_for_step(step_idx)?;
-            let num_wins = windows.len();
-            let p_ranks = self.ranks.len();
-            let plan_ref = &self.plan;
-            let sec_outer = self.sec_outer;
-            let p_sz = self.patch_size;
-
-            let rank_batches: Vec<Vec<(usize, Vec<f32>, Vec<f32>)>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(p_ranks);
-                for (r_idx, r_mod_slot) in self.ranks.iter_mut().enumerate() {
-                    let r_mod: &mut dyn DiffusionModel = *r_mod_slot;
-                    let win_ref = &windows;
-                    handles.push(s.spawn(move || -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
-                        let _attn_guard = attn_ctx.install();
-                        r_mod.backend().bind_thread();
-                        let mut outs = Vec::new();
-                        for (wi, jw) in win_ref.iter().enumerate() {
-                            if wi % p_ranks != r_idx {
-                                continue;
-                            }
-                            let sub_p = plan_ref.gather_cpu_f32(x_primary, jw)?;
-                            let sub_s = if plan_ref.secondary_t_extent > 0 && !x_secondary.is_empty()
-                            {
-                                plan_ref.gather_secondary_cpu_f32(x_secondary, sec_outer, jw)?
-                            } else {
-                                Vec::new()
-                            };
-                            let sub_f = jw.eval_t_indices.len().max(1);
-                            let sub_h = jw.h_indices.len().max(1);
-                            let sub_w = jw.w_indices.len().max(1);
-                            let sub_aud_t = jw.secondary_t_indices.len();
-                            let fhw = (sub_f * sub_h * sub_w).max(1);
-                            let c_act =
-                                (sub_p.len() / (shape.b.max(1) * fhw)).max(r_mod.out_channels());
-                            let sub_shape = DiffusionTensorShape {
-                                b: shape.b,
-                                c: c_act,
-                                f: sub_f,
-                                h: sub_h,
-                                w: sub_w,
-                            };
-                            let y0 = jw.h_indices.first().copied().unwrap_or(0);
-                            let x0 = jw.w_indices.first().copied().unwrap_or(0);
-                            let fh = shape.h.max(1) as f32;
-                            let fw = shape.w.max(1) as f32;
-                            let yn = (
-                                (y0 as f32 / fh).clamp(0.0, 1.0),
-                                ((y0 + sub_h) as f32 / fh).clamp(0.0, 1.0),
-                            );
-                            let xn = (
-                                (x0 as f32 / fw).clamp(0.0, 1.0),
-                                ((x0 + sub_w) as f32 / fw).clamp(0.0, 1.0),
-                            );
-                            let tile_off = ((y0 / p_sz) as f32, (x0 / p_sz) as f32);
-                            let full_hw = if num_wins > 1 {
-                                Some((shape.h, shape.w))
-                            } else {
-                                None
-                            };
-
-                            let _ = r_mod.update_hook_step_scales(
-                                sigma,
-                                max_sigma,
-                                shape.b.max(1),
-                                None,
-                            )?;
-                            r_mod.update_control_step(
-                                sigma,
-                                max_sigma,
-                                None,
-                                Some(shape.f.max(1)),
-                                if num_wins > 1 {
-                                    Some(jw.eval_t_indices.as_slice())
-                                } else {
-                                    None
-                                },
-                                yn,
-                                xn,
-                            )?;
-                            let t0 = jw.eval_t_indices.first().copied().unwrap_or(0);
-                            let a0 = jw.secondary_t_indices.first().copied().unwrap_or(0);
-                            r_mod.set_active_window_temporal_offset(t0, a0);
-                            let crop_h3 = |c_in: &DiffusionConditioning| -> Option<DiffusionConditioning> {
-                                if sub_f < shape.f.max(1) {
-                                    if let Some(ref ext) = c_in.h3_ext {
-                                        let mut c_ext = (**ext).clone();
-                                        let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
-                                            video_indices: jw.t_indices.clone(),
-                                            causal_anchor: if jw.t_skip_front > 0 {
-                                                Some(jw.eval_t_indices[0])
-                                            } else {
-                                                None
-                                            },
-                                            eval_video_indices: jw.eval_t_indices.clone(),
-                                            audio_indices: jw.secondary_t_indices.clone(),
-                                            audio_overlap: 0,
-                                        };
-                                        c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                            &c_ext.h3_cond,
-                                            &pw,
-                                            shape.f.max(1),
-                                            plan_ref.secondary_t_extent,
-                                        );
-                                        let mut cc = c_in.clone();
-                                        cc.h3_ext = Some(Arc::new(c_ext));
-                                        return Some(cc);
-                                    }
-                                }
-                                None
-                            };
-                            let pos_crop = crop_h3(pos_c);
-                            let eff_pos_c = pos_crop.as_ref().unwrap_or(pos_c);
-                            let (mut vp, mut vs) = r_mod.eval_dual_velocity_host_f32(
-                                &sub_p,
-                                &sub_s,
-                                sub_shape,
-                                sub_aud_t,
-                                sigma,
-                                eff_pos_c,
-                                tile_off,
-                                full_hw,
-                            )?;
-                            if let Some(nc) = neg_c {
-                                if (cfg_w - 1.0).abs() > 1e-6 {
-                                    if shape.b == 1 {
-                                        let _ = r_mod.update_hook_step_scales(
-                                            sigma,
-                                            max_sigma,
-                                            2,
-                                            Some(&[0.0f32, 1.0f32]),
-                                        )?;
-                                    }
-                                    let neg_crop = crop_h3(nc);
-                                    let eff_neg_c = neg_crop.as_ref().unwrap_or(nc);
-                                    let (un_p, un_s) = r_mod.eval_dual_velocity_host_f32(
-                                        &sub_p,
-                                        &sub_s,
-                                        sub_shape,
-                                        sub_aud_t,
-                                        sigma,
-                                        eff_neg_c,
-                                        tile_off,
-                                        full_hw,
-                                    )?;
-                                    for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
-                                        *c = u + cfg_w * (*c - u);
-                                    }
-                                    for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
-                                        *c = u + cfg_w * (*c - u);
-                                    }
-                                }
-                            }
-                            r_mod.set_active_window_temporal_offset(0, 0);
-                            outs.push((wi, vp, vs));
-                        }
-                        Ok(outs)
-                    }));
-                }
-                let mut gathered = Vec::with_capacity(handles.len());
-                for (ri, h) in handles.into_iter().enumerate() {
-                    let batch = h
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("Window rank {ri} thread panicked"))??;
-                    gathered.push(batch);
-                }
-                Ok::<_, anyhow::Error>(gathered)
+                    }
+                    r_neg.update_control_step(
+                        sigma,
+                        max_sigma,
+                        None,
+                        Some(shape.f.max(1)),
+                        None,
+                        (0.0, 1.0),
+                        (0.0, 1.0),
+                    )?;
+                    r_neg.eval_dual_velocity_host_f32(
+                        x_primary,
+                        x_secondary,
+                        shape,
+                        aud_t,
+                        sigma,
+                        neg_ref,
+                        (0.0, 0.0),
+                        None,
+                    )
+                });
+                let p = h_pos
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Guidance rank 0 thread panicked"))?;
+                let n = h_neg
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Guidance rank 1 thread panicked"))?;
+                Ok::<_, anyhow::Error>((p?, n?))
             })?;
 
-            let mut p_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
-            let mut s_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
-            for batch in rank_batches {
-                for (wi, vp, vs) in batch {
-                    p_slots[wi] = vp;
-                    s_slots[wi] = vs;
-                }
+            let ((mut vp, mut vs), (un_p, un_s)) = (res_pos, res_neg);
+            for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
+                *c = u + cfg_w * (*c - u);
             }
-            let p_refs: Vec<&[f32]> = p_slots.iter().map(|v| v.as_slice()).collect();
-            let fused_p = self.plan.fuse_cpu_f32(&windows, &p_refs)?;
-            let fused_s = if self.plan.secondary_t_extent > 0 && !x_secondary.is_empty() {
-                let s_refs: Vec<&[f32]> = s_slots.iter().map(|v| v.as_slice()).collect();
-                self.plan
-                    .fuse_secondary_cpu_f32(self.sec_outer, &windows, &s_refs)?
-            } else {
-                Vec::new()
-            };
-            Ok((fused_p, fused_s))
+            for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
+                *c = u + cfg_w * (*c - u);
+            }
+            Ok((vp, vs))
         }
     }
 
@@ -928,16 +659,12 @@ pub fn sample_diffusion_gang_borrowed_f32(
     }
     let mut gang_model = BorrowedGangModel {
         ranks,
-        plan,
-        use_guidance,
         shape,
         aud_t: eff_aud_t,
-        sec_outer,
-        patch_size,
         max_sigma,
         cfg_scale,
         pos_cond,
-        neg_cond: tagged_neg.as_ref(),
+        neg_cond: &tagged_neg,
         num_res_min,
     };
     precombined.sample_from_state(
@@ -951,4 +678,119 @@ pub fn sample_diffusion_gang_borrowed_f32(
         0,
         true,
     )
+}
+
+pub(super) struct WindowRanks<'a, E> {
+    pub workers: Vec<E>,
+    pub plan: &'a CompositeWindowPlan,
+    pub sec_outer: usize,
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl<E: dinkster_samplers::WindowedVelocityEvaluator + Send>
+    dinkster_samplers::WindowedVelocityEvaluator for WindowRanks<'_, E>
+{
+    fn num_resident_blocks(&self) -> usize {
+        self.workers
+            .iter()
+            .map(|w| w.num_resident_blocks())
+            .min()
+            .unwrap()
+    }
+    fn load_seconds(&self) -> f64 {
+        0.0
+    }
+    fn has_negative_cond(&self) -> bool {
+        self.workers[0].has_negative_cond()
+    }
+
+    fn forward_window_velocity(
+        &mut self,
+        video: &[f32],
+        audio: &[f32],
+        sigma: f32,
+        step: usize,
+        negative: bool,
+        window: &JointWindow,
+        carry: Option<&dinkster_samplers::SequentialWindowCarry<'_>>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        // Warmup windows depend on the preceding window's result.
+        self.workers[0].forward_window_velocity(video, audio, sigma, step, negative, window, carry)
+    }
+
+    fn forward_joint_windows_override(
+        &mut self,
+        x_primary: &[f32],
+        x_secondary: &[f32],
+        sigma: f32,
+        step_idx: usize,
+        negative: bool,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let attn_ctx = dinkster_nn::current_attention_step_context();
+        let windows = self.plan.windows_for_step(step_idx)?;
+        let num_wins = windows.len();
+        let p_ranks = self.workers.len();
+        let plan_ref = self.plan;
+        let sec_outer = self.sec_outer;
+        let cancel = self.cancel;
+
+        let rank_batches: Vec<Vec<(usize, Vec<f32>, Vec<f32>)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(p_ranks);
+            for (r_idx, worker) in self.workers.iter_mut().take(num_wins).enumerate() {
+                let win_ref = &windows;
+                handles.push(
+                    s.spawn(move || -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+                        let _attn_guard = attn_ctx.install();
+                        let mut outs = Vec::new();
+                        for (wi, jw) in win_ref.iter().enumerate().skip(r_idx).step_by(p_ranks) {
+                            if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                            {
+                                return Err(dinkster_hal::RequestCancelledError.into());
+                            }
+                            let sub_p = plan_ref.gather_cpu_f32(x_primary, jw)?;
+                            let sub_s =
+                                if plan_ref.secondary_t_extent > 0 && !x_secondary.is_empty() {
+                                    plan_ref.gather_secondary_cpu_f32(x_secondary, sec_outer, jw)?
+                                } else {
+                                    Vec::new()
+                                };
+                            let (vp, vs) = worker.forward_window_velocity(
+                                &sub_p, &sub_s, sigma, step_idx, negative, jw, None,
+                            )?;
+                            outs.push((wi, vp, vs));
+                        }
+                        Ok(outs)
+                    }),
+                );
+            }
+            let mut gathered = Vec::with_capacity(handles.len());
+            for (ri, h) in handles.into_iter().enumerate() {
+                let batch = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Window rank {ri} thread panicked"))??;
+                gathered.push(batch);
+            }
+            Ok::<_, anyhow::Error>(gathered)
+        })?;
+
+        let mut p_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
+        let mut s_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
+        for batch in rank_batches {
+            for (wi, vp, vs) in batch {
+                p_slots[wi] = vp;
+                s_slots[wi] = vs;
+            }
+        }
+        let p_refs: Vec<&[f32]> = p_slots.iter().map(|v| v.as_slice()).collect();
+        let fused_p = self.plan.fuse_cpu_f32(&windows, &p_refs)?;
+        let fused_s = if self.plan.secondary_t_extent > 0 && !x_secondary.is_empty() {
+            let s_refs: Vec<&[f32]> = s_slots.iter().map(|v| v.as_slice()).collect();
+            self.plan
+                .fuse_secondary_cpu_f32(self.sec_outer, &windows, &s_refs)?
+        } else {
+            Vec::new()
+        };
+        Ok(Some((fused_p, fused_s)))
+    }
 }

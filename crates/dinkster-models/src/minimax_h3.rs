@@ -14,7 +14,8 @@
 use anyhow::{bail, Context, Result};
 use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{
-    ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer,
+    ComputeBackend, CudaBackend, DType, GpuEvent, HostRamPool, HostRamReclaimer, ManagedWorkspace,
+    PinnedHostBuffer,
 };
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
@@ -51,7 +52,8 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const HIDDEN_SIZE: usize = 5376;
@@ -1588,29 +1590,168 @@ fn adaln_cached_key<V>(cache: &BTreeMap<u32, V>, t: f32) -> Option<u32> {
         .find(|c| cache.contains_key(c))
 }
 
-enum AdalnBackend {
-    /// Curve-pruned checkpoints (`adaln_t_table` [1025, 8]): ~154 MiB in host RAM, evaluates ANY `unique_t` in <1.5 ms!
-    Curve {
-        table: Vec<f32>,
-        grid_n: usize,
-        t_dim: usize,
-        block_weights: Vec<(Vec<f32>, Vec<f32>)>, // 50 x ([96768, 8], [96768])
-        final_weight: Vec<f32>,                   // [10752, 8]
-        final_bias: Vec<f32>,                     // [10752]
-    },
-    /// Unpruned 32 GB checkpoints (`adaln_proj` is 13 GB): streams & hoists `t_vals` on demand, caching by `t_bits`.
-    Unpruned {
-        ckpt_path: PathBuf,
-        cache: Mutex<BTreeMap<u32, (Vec<f32>, Vec<f32>)>>, // t_val.to_bits() -> (50 * 18 * 5376, 2 * 5376)
-    },
+struct CurveWeights {
+    table: Vec<f32>,
+    grid_n: usize,
+    t_dim: usize,
+    block_weights: Vec<(Vec<f32>, Vec<f32>)>, // 50 x ([96768, 8], [96768])
+    final_weight: Vec<f32>,                   // [10752, 8]
+    final_bias: Vec<f32>,                     // [10752]
+}
+
+impl CurveWeights {
+    fn bytes(&self) -> usize {
+        (self.table.capacity()
+            + self.final_weight.capacity()
+            + self.final_bias.capacity()
+            + self
+                .block_weights
+                .iter()
+                .map(|(w, b)| w.capacity() + b.capacity())
+                .sum::<usize>())
+            * size_of::<f32>()
+    }
+}
+
+impl Drop for CurveWeights {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(self.bytes());
+    }
+}
+
+const ADALN_ROW_BYTES: usize = (NUM_LAYERS * 18 + 2) * HIDDEN_SIZE * size_of::<f32>();
+
+struct AdalnRow {
+    blocks: Vec<f32>,
+    final_layer: Vec<f32>,
+}
+
+impl Drop for AdalnRow {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(ADALN_ROW_BYTES);
+    }
+}
+
+#[derive(Default)]
+struct AdalnRows {
+    schedule: BTreeMap<u32, f32>,
+    values: BTreeMap<u32, AdalnRow>,
+}
+
+enum AdalnData {
+    Curve(Mutex<Option<Arc<CurveWeights>>>),
+    Unpruned(Mutex<AdalnRows>),
+}
+
+struct AdalnBackend {
+    source: crate::DiskSourceStamp,
+    data: AdalnData,
+    last_use: AtomicU64,
+}
+
+impl HostRamReclaimer for AdalnBackend {
+    fn host_holder_id(&self) -> usize {
+        self as *const Self as usize
+    }
+    fn last_used_tick(&self) -> u64 {
+        self.last_use.load(Ordering::Relaxed)
+    }
+    fn is_active_in_dma(&self) -> bool {
+        false
+    }
+    fn registered_pinned_bytes(&self) -> usize {
+        0
+    }
+    fn unregister_pinned_bytes(&self, _: usize) -> usize {
+        0
+    }
+    fn can_evict_to_disk(&self) -> bool {
+        matches!(self.data, AdalnData::Curve(_))
+    }
+    fn held_host_bytes(&self) -> usize {
+        match &self.data {
+            AdalnData::Curve(slot) => slot
+                .try_lock()
+                .ok()
+                .and_then(|s| s.as_ref().map(|w| w.bytes()))
+                .unwrap_or(0),
+            AdalnData::Unpruned(rows) => rows
+                .try_lock()
+                .map(|r| r.values.len() * ADALN_ROW_BYTES)
+                .unwrap_or(0),
+        }
+    }
+    fn discard_cached_results(&self, target: usize) -> usize {
+        let AdalnData::Unpruned(cache) = &self.data else {
+            return 0;
+        };
+        let Ok(mut rows) = cache.try_lock() else {
+            return 0;
+        };
+        let count = rows.values.len().min(target.div_ceil(ADALN_ROW_BYTES));
+        for _ in 0..count {
+            rows.values.pop_first();
+        }
+        count * ADALN_ROW_BYTES
+    }
+    fn evict_host_to_disk(&self, target: usize) -> usize {
+        let AdalnData::Curve(slot) = &self.data else {
+            return 0;
+        };
+        let Ok(mut slot) = slot.try_lock() else {
+            return 0;
+        };
+        let Some(weights) = slot.as_ref() else {
+            return 0;
+        };
+        if target == 0 || Arc::strong_count(weights) > 1 {
+            return 0;
+        }
+        let bytes = weights.bytes();
+        *slot = None;
+        bytes
+    }
 }
 
 impl AdalnBackend {
-    fn from_safetensors(st: &SafetensorsFile) -> Result<Self> {
-        if st.contains("adaln_t_table") {
+    fn from_safetensors(st: &SafetensorsFile) -> Result<Arc<Self>> {
+        static BANKS: crate::HostRegistry<AdalnBackend> = OnceLock::new();
+        let bank = crate::shared_host_owner(&BANKS, st.path(), |source| Self {
+            source,
+            data: if st.contains("adaln_t_table") {
+                AdalnData::Curve(Mutex::default())
+            } else {
+                AdalnData::Unpruned(Mutex::default())
+            },
+            last_use: AtomicU64::new(HostRamPool::global().next_tick()),
+        })?;
+        bank.curve(Some(st))?;
+        Ok(bank)
+    }
+
+    fn curve(&self, initial: Option<&SafetensorsFile>) -> Result<Option<Arc<CurveWeights>>> {
+        let AdalnData::Curve(slot) = &self.data else {
+            return Ok(None);
+        };
+        let mut slot = slot.lock().unwrap();
+        if slot.is_none() {
+            self.source.verify()?;
+            let reopened;
+            let st = match initial {
+                Some(st) => st,
+                None => {
+                    reopened = SafetensorsFile::open(&self.source.canonical_path)?;
+                    &reopened
+                }
+            };
             let table = st.read_f32_vec("adaln_t_table")?;
             let grid_n = st.meta("adaln_t_table")?.shape[0];
             let t_dim = st.meta("adaln_t_table")?.shape[1];
+            let pool = HostRamPool::global();
+            pool.ensure_host_ram_budget(
+                table.len() * 4 + (t_dim + 1) * ADALN_ROW_BYTES,
+                self.host_holder_id(),
+            );
             let block_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..NUM_LAYERS)
                 .into_par_iter()
                 .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
@@ -1621,34 +1762,51 @@ impl AdalnBackend {
                 .collect::<Result<Vec<_>>>()?;
             let final_weight = st.read_f32_vec("final_layer.adaln_proj.linear.weight")?;
             let final_bias = st.read_f32_vec("final_layer.adaln_proj.linear.bias")?;
-            Ok(Self::Curve {
+            let weights = Arc::new(CurveWeights {
                 table,
                 grid_n,
                 t_dim,
                 block_weights,
                 final_weight,
                 final_bias,
-            })
-        } else {
-            Ok(Self::Unpruned {
-                ckpt_path: st.path().to_path_buf(),
-                cache: Mutex::new(BTreeMap::new()),
-            })
+            });
+            pool.note_alloc(weights.bytes());
+            if initial.is_none() {
+                pool.note_reload(weights.bytes());
+            }
+            *slot = Some(weights);
         }
+        Ok(slot.clone())
+    }
+
+    fn prehoist(&self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
+        let AdalnData::Unpruned(cache) = &self.data else {
+            return Ok(());
+        };
+        let mut rows = cache.lock().unwrap();
+        rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
+        let AdalnRows { schedule, values } = &mut *rows;
+        values.retain(|k, _| schedule.contains_key(k));
+        let need = (schedule.len() - values.len()).saturating_mul(ADALN_ROW_BYTES);
+        if HostRamPool::global().compute_tier2_shortfall(need) > 0 {
+            return Ok(());
+        }
+        self.fill_rows(backend, t_vals, values)
     }
 
     /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
     /// `adaln_proj` matrices stream ONCE before `BlockStreamer` allocates resident VRAM).
-    fn prehoist(&self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
-        let Self::Unpruned { ckpt_path, cache } = self else {
-            return Ok(());
-        };
+    fn fill_rows(
+        &self,
+        backend: &Arc<CudaBackend>,
+        t_vals: &[f32],
+        guard: &mut BTreeMap<u32, AdalnRow>,
+    ) -> Result<()> {
         let mut missing: Vec<f32> = {
-            let guard = cache.lock().unwrap();
             t_vals
                 .iter()
                 .copied()
-                .filter(|&t| adaln_cached_key(&guard, t).is_none())
+                .filter(|&t| adaln_cached_key(guard, t).is_none())
                 .collect()
         };
         missing.sort_by(|a, b| adaln_t_key(*a).cmp(&adaln_t_key(*b)));
@@ -1657,7 +1815,8 @@ impl AdalnBackend {
             return Ok(());
         }
 
-        let st = SafetensorsFile::open(ckpt_path)?;
+        self.source.verify()?;
+        let st = SafetensorsFile::open(&self.source.canonical_path)?;
         let m_rows = missing.len();
         let freq_dim = 256usize;
         let half = freq_dim / 2;
@@ -1723,16 +1882,13 @@ impl AdalnBackend {
             .map(|i| Ok(estimate_packed_linear_bytes(&st, &name(i), DType::BF16)? + (8 << 20)))
             .collect::<Result<Vec<usize>>>()?;
         let ws = ManagedWorkspace::with_bytes(backend, ws_bytes)?;
-        let (specs, mut weights) = BlockStreamer::build_streaming_with_caps(
+        let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "minimax_h3.adaln_projections",
             &caps,
             0,
-            |i, sw| pack_linear(&st, &name(i), DType::BF16, None, sw),
-            |i| {
-                let mut b = BlobBuilder::with_capacity(caps[i]);
-                let sp = pack_linear(&st, &name(i), DType::BF16, None, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, i, sw| pack_linear(st, &name(i), DType::BF16, None, sw),
         )
         .context("Failed to load the MiniMax H3 adaln_proj weights")?;
         let stream = backend.compute_stream();
@@ -1791,12 +1947,15 @@ impl AdalnBackend {
         drop(ws);
 
         {
-            let mut guard = cache.lock().unwrap();
             for (r, &tv) in missing.iter().enumerate() {
                 let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
+                HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
                 guard.insert(
                     adaln_t_key(tv),
-                    (std::mem::take(&mut per_row_blocks[r]), fvec),
+                    AdalnRow {
+                        blocks: std::mem::take(&mut per_row_blocks[r]),
+                        final_layer: fvec,
+                    },
                 );
             }
         }
@@ -1816,15 +1975,19 @@ impl AdalnBackend {
         let mut block_mods = vec![0.0f32; NUM_LAYERS * block_mod_stride];
         let mut final_mods = vec![0.0f32; 2 * m * HIDDEN_SIZE]; // [shift (m * D), scale (m * D)]
 
-        match self {
-            Self::Curve {
-                table,
-                grid_n,
-                t_dim,
-                block_weights,
-                final_weight,
-                final_bias,
-            } => {
+        self.last_use
+            .store(HostRamPool::global().next_tick(), Ordering::Relaxed);
+        match &self.data {
+            AdalnData::Curve(_) => {
+                let curve = self.curve(None)?.unwrap();
+                let CurveWeights {
+                    table,
+                    grid_n,
+                    t_dim,
+                    block_weights,
+                    final_weight,
+                    final_bias,
+                } = curve.as_ref();
                 let td = *t_dim;
                 let gn = *grid_n;
                 let mut t_emb = vec![0.0f32; m * td];
@@ -1886,17 +2049,35 @@ impl AdalnBackend {
                         .copy_from_slice(&f_row[HIDDEN_SIZE..2 * HIDDEN_SIZE]);
                 }
             }
-            Self::Unpruned { .. } => {
-                self.prehoist(backend, unique_t)?;
-                let Self::Unpruned { cache, .. } = self else {
-                    unreachable!()
-                };
-                let guard = cache.lock().unwrap();
+            AdalnData::Unpruned(cache) => {
+                // Pin the rows through assembly. The pool can ask for memory
+                // while the projection pass allocates its own workspace.
+                let mut rows = cache.lock().unwrap();
+                let AdalnRows { schedule, values } = &mut *rows;
+                let wanted: Vec<_> = unique_t
+                    .iter()
+                    .map(|&t| adaln_cached_key(schedule, t).map_or(t, |k| schedule[&k]))
+                    .collect();
+                let hits: Vec<_> = wanted
+                    .iter()
+                    .filter_map(|&t| adaln_cached_key(values, t))
+                    .collect();
+                values.retain(|k, _| schedule.contains_key(k) || hits.contains(k));
+                if HostRamPool::global()
+                    .compute_tier2_shortfall((wanted.len() - hits.len()) * ADALN_ROW_BYTES)
+                    > 0
+                {
+                    values.retain(|k, _| hits.contains(k));
+                }
+                self.fill_rows(backend, &wanted, values)?;
                 let out_dim = 18 * HIDDEN_SIZE;
-                for (t_slot, &tv) in unique_t.iter().enumerate() {
-                    let key = adaln_cached_key(&guard, tv)
+                for (t_slot, &tv) in wanted.iter().enumerate() {
+                    let key = adaln_cached_key(values, tv)
                         .expect("prehoist cached every timestep of the step");
-                    let (b_raw, f_raw) = &guard[&key];
+                    let AdalnRow {
+                        blocks: b_raw,
+                        final_layer: f_raw,
+                    } = &values[&key];
                     for bi in 0..NUM_LAYERS {
                         let dst_blk =
                             &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
@@ -1922,9 +2103,7 @@ impl AdalnBackend {
     }
 }
 
-/// Runs `condition_proj` + 2-layer `TokenRefiner` once on GPU and immediately drops all refiner VRAM!
-/// `lora_hooks` are applied beside the refiner's weights through adapter hooks, each adapter's
-/// product added before the linear rounds its output.
+/// Releases the projection and token refiner before the denoiser needs the device memory.
 fn run_hoisted_token_refiner(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
@@ -1932,6 +2111,12 @@ fn run_hoisted_token_refiner(
     qwen_hidden: &[f32],
     text_len: usize,
 ) -> Result<Vec<u8>> {
+    if text_len == 0 || text_len.checked_mul(TEXT_DIM) != Some(qwen_hidden.len()) {
+        bail!(
+            "MiniMax H3 requires nonempty text shaped [{text_len}, {TEXT_DIM}], got {} values",
+            qwen_hidden.len()
+        );
+    }
     backend.bind_thread();
     let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
     for i in 0..REFINER_LAYERS {
@@ -1975,17 +2160,13 @@ fn run_hoisted_token_refiner(
         Ok((cond_proj, ref_blocks, final_norm_off))
     }
     let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
-    // The refiner's weights are one block of a weight arena of their own.
-    let (mut packed, mut weights) = BlockStreamer::build_streaming_with_caps(
+    let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
         backend,
+        st.path(),
+        "minimax_h3.token_refiner",
         &[ref_cap],
         0,
-        |_, sw| pack_refiner(st, sw),
-        |_| {
-            let mut b = BlobBuilder::with_capacity(ref_cap);
-            let sp = pack_refiner(st, &mut b)?;
-            Ok((sp, b.finish_vec()))
-        },
+        |st, _, sw| pack_refiner(st, sw),
     )
     .context("Failed to load the MiniMax H3 token refiner")?;
     let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
@@ -2536,108 +2717,34 @@ fn h3_cond_fingerprint(
     aud_t: usize,
     cond: &H3Conditioning,
 ) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |acc: &mut u64, v: u64| {
-        *acc ^= v;
-        *acc = acc.wrapping_mul(0x1000_0000_01b3);
-    };
-    mix(&mut h, text_len as u64);
-    mix(&mut h, vid_t as u64);
-    mix(&mut h, orig_h as u64);
-    mix(&mut h, orig_w as u64);
-    mix(&mut h, aud_t as u64);
-    mix(&mut h, cond.seed);
-    mix(&mut h, cond.visual_cond_noise_aug.to_bits() as u64);
-    mix(&mut h, cond.audio_cond_noise_aug.to_bits() as u64);
-    if let Some(((yp, xp), (fh, fw))) = cond.spatial_tile_view {
-        mix(
-            &mut h,
-            ((yp as u64) << 48) | ((xp as u64) << 32) | ((fh as u64) << 16) | (fw as u64),
-        );
-    } else {
-        mix(&mut h, u64::MAX);
-    }
-    mix(&mut h, cond.keyframes.len() as u64);
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let key = |v: &Option<Vec<f32>>| v.as_deref().map(crate::conditioning_key);
+    (text_len, vid_t, orig_h, orig_w, aud_t).hash(&mut h);
+    cond.seed.hash(&mut h);
+    cond.visual_cond_noise_aug.to_bits().hash(&mut h);
+    cond.audio_cond_noise_aug.to_bits().hash(&mut h);
+    cond.spatial_tile_view.hash(&mut h);
+    cond.keyframes.len().hash(&mut h);
     for kf in &cond.keyframes {
-        mix(&mut h, kf.resolved_frame_index.to_bits());
-        mix(
-            &mut h,
-            ((kf.vt as u64) << 32) | ((kf.lat_h as u64) << 16) | (kf.lat_w as u64),
-        );
-        mix(&mut h, kf.rt as u64);
-        if let Some(ref vl) = kf.video_latent {
-            mix(&mut h, vl.len() as u64);
-            if !vl.is_empty() {
-                mix(
-                    &mut h,
-                    (vl[0].to_bits() as u64) << 32 | (vl[vl.len() / 2].to_bits() as u64),
-                );
-            }
-        }
-        if let Some(ref al) = kf.audio_latent {
-            mix(&mut h, al.len() as u64);
-            if !al.is_empty() {
-                mix(&mut h, al[0].to_bits() as u64);
-            }
-        }
+        kf.resolved_frame_index.to_bits().hash(&mut h);
+        (kf.vt, kf.lat_h, kf.lat_w, kf.rt).hash(&mut h);
+        key(&kf.video_latent).hash(&mut h);
+        key(&kf.audio_latent).hash(&mut h);
     }
-    mix(&mut h, cond.refs.len() as u64);
+    cond.refs.len().hash(&mut h);
     for r in &cond.refs {
-        mix(&mut h, r.kind as u64);
-        mix(
-            &mut h,
-            ((r.latent_t as u64) << 32) | ((r.latent_h as u64) << 16) | (r.latent_w as u64),
-        );
-        mix(&mut h, r.ref_audio_t as u64);
-        match r.sparse_prune_ratio {
-            Some(pr) => {
-                mix(&mut h, 1);
-                mix(&mut h, pr.to_bits() as u64);
-            }
-            None => mix(&mut h, 0),
-        }
-        match &r.keep_token_indices {
-            Some(keep) => {
-                mix(&mut h, (keep.len() as u64) | (1u64 << 62));
-                let step = (keep.len() / 32).max(1);
-                for &idx in keep.iter().step_by(step) {
-                    mix(&mut h, idx as u64);
-                }
-            }
-            None => mix(&mut h, 0),
-        }
-        if let Some(ref vl) = r.video_latent {
-            mix(&mut h, vl.len() as u64);
-            let step = (vl.len() / 16).max(1);
-            for &v in vl.iter().step_by(step) {
-                mix(&mut h, v.to_bits() as u64);
-            }
-        }
-        if let Some(ref al) = r.audio_latent {
-            mix(&mut h, al.len() as u64);
-            let step = (al.len() / 16).max(1);
-            for &v in al.iter().step_by(step) {
-                mix(&mut h, v.to_bits() as u64);
-            }
-        }
+        (r.kind as u8).hash(&mut h);
+        (r.latent_t, r.latent_h, r.latent_w, r.ref_audio_t).hash(&mut h);
+        r.sparse_prune_ratio.map(f32::to_bits).hash(&mut h);
+        r.keep_token_indices.hash(&mut h);
+        key(&r.video_latent).hash(&mut h);
+        key(&r.audio_latent).hash(&mut h);
     }
-    mix(
-        &mut h,
-        ((cond.denoise_mask_h as u64) << 16) | (cond.denoise_mask_w as u64),
-    );
-    if let Some(ref dm) = cond.denoise_mask {
-        mix(&mut h, dm.len() as u64);
-        if !dm.is_empty() {
-            mix(
-                &mut h,
-                (dm[0].to_bits() as u64) << 32 | (dm[dm.len() - 1].to_bits() as u64),
-            );
-        }
-    }
-    if let Some(ref adm) = cond.audio_denoise_mask {
-        mix(&mut h, adm.len() as u64);
-    }
-    h
+    (cond.denoise_mask_h, cond.denoise_mask_w).hash(&mut h);
+    key(&cond.denoise_mask).hash(&mut h);
+    key(&cond.audio_denoise_mask).hash(&mut h);
+    h.finish()
 }
 
 /// Pure single-step conditioning payload passed into `MiniMaxH3Model` via `DiffusionVelocityModel` / `CFGGuider`.
@@ -2662,7 +2769,7 @@ pub struct MiniMaxH3Model {
     lora_path: Option<PathBuf>,
     lora_strength: f32,
     inv_freq: Vec<f32>,
-    adaln: AdalnBackend,
+    adaln: Arc<AdalnBackend>,
     parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: Option<LinearSpec>,
@@ -3227,18 +3334,6 @@ impl MiniMaxH3Model {
         self.a_patch_spec.is_none()
     }
 
-    pub fn adaln_curve_table(&self) -> Option<(&[f32], usize, usize)> {
-        match &self.adaln {
-            AdalnBackend::Curve {
-                table,
-                grid_n,
-                t_dim,
-                ..
-            } => Some((table.as_slice(), *grid_n, *t_dim)),
-            AdalnBackend::Unpruned { .. } => None,
-        }
-    }
-
     pub unsafe fn set_control_hooks(&mut self, hooks: Vec<*mut dyn MiniMaxH3ControlHook>) {
         let same = self.control_hooks.len() == hooks.len()
             && self
@@ -3455,23 +3550,6 @@ impl MiniMaxH3Model {
         t_vals
     }
 
-    /// Copies prehoisted unpruned AdaLN cache entries from `other` (`< 5 ms` host-RAM clone,
-    /// avoiding a duplicate `24 GiB` `adaln_proj` streaming pass across multi-GPU block shards).
-    pub fn share_adaln_cache_from(&self, other: &Self) {
-        if let (
-            AdalnBackend::Unpruned { cache: dst, .. },
-            AdalnBackend::Unpruned { cache: src, .. },
-        ) = (&self.adaln, &other.adaln)
-        {
-            let src_map = src.lock().unwrap().clone();
-            let mut dst_map = dst.lock().unwrap();
-            for (k, v) in src_map {
-                dst_map.entry(k).or_insert(v);
-            }
-        }
-    }
-
-    /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
     /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
     /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
     /// the default conditioning timesteps, the same set the native sampler prehoists.
@@ -3481,22 +3559,7 @@ impl MiniMaxH3Model {
     }
 
     pub fn prehoist_timesteps(&mut self, t_vals: &[f32]) -> Result<()> {
-        if t_vals.is_empty() || !matches!(self.adaln, AdalnBackend::Unpruned { .. }) {
-            return Ok(());
-        }
         self.backend.bind_thread();
-        let need_repack = match &self.adaln {
-            AdalnBackend::Unpruned { cache, .. } => {
-                let guard = cache.lock().unwrap();
-                t_vals
-                    .iter()
-                    .any(|&t| adaln_cached_key(&guard, t).is_none())
-            }
-            _ => false,
-        };
-        if !need_repack {
-            return Ok(());
-        }
         self.adaln.prehoist(&self.backend, t_vals)
     }
 
@@ -5063,15 +5126,10 @@ impl MiniMaxH3Model {
                     _ => {}
                 }
             }
-            let curve_opt = match &self.adaln {
-                AdalnBackend::Curve {
-                    table,
-                    grid_n,
-                    t_dim,
-                    ..
-                } => Some((table.as_slice(), *grid_n, *t_dim)),
-                AdalnBackend::Unpruned { .. } => None,
-            };
+            let curve = self.adaln.curve(None)?;
+            let curve_opt = curve
+                .as_ref()
+                .map(|w| (w.table.as_slice(), w.grid_n, w.t_dim));
             for &hk in &self.control_hooks {
                 unsafe {
                     (&mut *hk).on_precompute_step(
@@ -7838,8 +7896,7 @@ pub fn sample_minimax_h3_with_options(
     let t_total0 = Instant::now();
     let text_len = token_tags.len();
 
-    // 1. Open `.safetensors` (+ optional LoRA) ONCE, detect PDD schedule if `MiniMax-H3-Image`,
-    //    and run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
+    // Finish text refinement before allocating the denoiser's resident weights.
     let ckpt_buf = dit_ckpt.as_ref().to_path_buf();
     let st = SafetensorsFile::open(&ckpt_buf)?;
     let sigmas = if let Some(pdd_grid) = parse_h3_pdd_sigmas(&st) {

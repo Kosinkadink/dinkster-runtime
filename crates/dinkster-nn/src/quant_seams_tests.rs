@@ -489,8 +489,12 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     );
     let pure_st = SafetensorsFile::open(&pure_f32_path).unwrap();
     assert!(!pure_st.has_mixed_non_f32_weights());
+    let mut layout = WindowBlobSink::measure();
+    pack_linear(&pure_st, "lin", DType::BF16, None, &mut layout).unwrap();
+    assert_eq!(layout.len(), n * k * 2);
     let mut pure_b = BlobBuilder::with_capacity(0);
     let pure_spec = pack_linear(&pure_st, "lin", DType::BF16, None, &mut pure_b).unwrap();
+    assert_eq!(layout.next_offset(), pure_b.next_offset());
     assert!(matches!(
         pure_spec.encoding,
         LinearEncoding::Dense {
@@ -560,26 +564,57 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         }
     }
 
+    // The codebook types: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S and IQ1_M, with a
+    // block's bytes. Any bytes are a block once its scale is finite.
+    let codebook_types: [(&str, u32, usize); 7] = [
+        ("iq2xxs", 16, 66),
+        ("iq2xs", 17, 74),
+        ("iq3xxs", 18, 98),
+        ("iq1s", 19, 50),
+        ("iq3s", 21, 110),
+        ("iq2s", 22, 82),
+        ("iq1m", 29, 56),
+    ];
+    let codebook_raw: Vec<Vec<u8>> = codebook_types
+        .iter()
+        .map(|&(_, ggml_type, bytes)| {
+            let mut raw: Vec<u8> = (0..n_blk256 * bytes)
+                .map(|i| ((i * 101 + (i / bytes) * 37 + ggml_type as usize * 13) % 251) as u8)
+                .collect();
+            for blk in raw.chunks_exact_mut(bytes) {
+                if ggml_type == 29 {
+                    // IQ1_M spreads its scale over the high four bits of its last four words.
+                    let d = u16::from_le_bytes(d_pos);
+                    for i in 0..4 {
+                        let at = 48 + 2 * i + 1;
+                        blk[at] = (blk[at] & 0x0F) | ((((d >> (4 * i)) & 0xF) as u8) << 4);
+                    }
+                } else {
+                    blk[..2].copy_from_slice(&d_pos);
+                }
+            }
+            raw
+        })
+        .collect();
+
     let w_gg_f32: Vec<f32> = (0..(n * k))
         .map(|i| ((i % 29) as f32 - 14.0) * 0.03125 + delta)
         .collect();
 
     let dyn_gguf_path = dir.join("unsloth_dynamic_mix.gguf");
-    write_gguf_v3(
-        &dyn_gguf_path,
-        &[
-            (
-                "f32.weight",
-                0,
-                &[k as u64, n as u64],
-                bytemuck::cast_slice(&w_gg_f32),
-            ),
-            ("q2k.weight", 10, &[k as u64, n as u64], &q2k_raw),
-            ("q3k.weight", 11, &[k as u64, n as u64], &q3k_raw),
-            ("iq4nl.weight", 20, &[k as u64, n as u64], &iq4nl_raw),
-            ("iq4xs.weight", 23, &[k as u64, n as u64], &iq4xs_raw),
-        ],
-    );
+    let codebook_names: Vec<String> = codebook_types.iter().map(|(name, _, _)| format!("{name}.weight")).collect();
+    let dims = [k as u64, n as u64];
+    let mut tensors: Vec<(&str, u32, &[u64], &[u8])> = vec![
+        ("f32.weight", 0, &dims, bytemuck::cast_slice(&w_gg_f32)),
+        ("q2k.weight", 10, &dims, &q2k_raw),
+        ("q3k.weight", 11, &dims, &q3k_raw),
+        ("iq4nl.weight", 20, &dims, &iq4nl_raw),
+        ("iq4xs.weight", 23, &dims, &iq4xs_raw),
+    ];
+    for ((name, raw), &(_, ggml_type, _)) in codebook_names.iter().zip(&codebook_raw).zip(&codebook_types) {
+        tensors.push((name, ggml_type, &dims, raw));
+    }
+    write_gguf_v3(&dyn_gguf_path, &tensors);
 
     let ref_q2k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(10, &q2k_raw, n * k).unwrap();
     let ref_q3k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(11, &q3k_raw, n * k).unwrap();
@@ -596,6 +631,26 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     let s_q3k = pack_linear(&dyn_st, "q3k", DType::BF16, None, &mut dyn_b).unwrap();
     let s_iq4nl = pack_linear(&dyn_st, "iq4nl", DType::BF16, None, &mut dyn_b).unwrap();
     let s_iq4xs = pack_linear(&dyn_st, "iq4xs", DType::BF16, None, &mut dyn_b).unwrap();
+    // A codebook layer is multiplied from its blocks, not stored dense.
+    let codebook_specs: Vec<LinearSpec> = codebook_types
+        .iter()
+        .map(|&(name, ggml_type, _)| {
+            let spec = pack_linear(&dyn_st, name, DType::BF16, None, &mut dyn_b).unwrap();
+            assert!(
+                matches!(spec.encoding, LinearEncoding::Gguf { ggml_type: t, .. } if t == ggml_type),
+                "{name} packed as {:?}",
+                spec.encoding
+            );
+            spec
+        })
+        .collect();
+    let codebook_refs: Vec<Vec<f32>> = codebook_types
+        .iter()
+        .zip(&codebook_raw)
+        .map(|(&(_, ggml_type, _), raw)| {
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(ggml_type, raw, n * k).unwrap()
+        })
+        .collect();
     let s_comb = pack_combined_linears(
         &dyn_st,
         &["f32", "q2k", "q3k", "iq4nl", "iq4xs"],
@@ -629,12 +684,16 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         ("iq4nl", &s_iq4nl, &ref_iq4nl),
         ("iq4xs", &s_iq4xs, &ref_iq4xs),
     ];
+    let mut each_type: Vec<(&str, &LinearSpec, &[f32])> = cases.to_vec();
+    for (((name, _, _), spec), w_ref) in codebook_types.iter().zip(&codebook_specs).zip(&codebook_refs) {
+        each_type.push((name, spec, w_ref));
+    }
 
     for &m in &[1usize, 16usize, 32usize] {
         let x_bf: Vec<bf16> = (0..(m * k))
             .map(|i| bf16::from_f32(((i % 23) as f32 - 11.0) * 0.08))
             .collect();
-        for (tag, spec, w_ref) in cases {
+        for &(tag, spec, w_ref) in &each_type {
             let y = run_spec_m(&be, spec, &dyn_vmm, &x_bf, m, k);
             let mut ref_y = vec![0.0f32; m * n];
             for mi in 0..m {
@@ -669,6 +728,80 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
             cs_all > 0.9999,
             "Dynamic GGUF 5-way MixedSiblings M={m} cos={cs_all} < 0.9999"
         );
+    }
+
+    // A prompt's product over FP32 activations, as one product of 16-bit floats: rows a
+    // millionth of, level with and far above what FP16 holds all come out finite and within
+    // FP16's rounding of the FP64 product, with and without a residual.
+    let m = 3usize;
+    let row_size = [1.0e-6f32, 1.0, 3.0e5];
+    let x_f32: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 7 + i / k) % 23) as f32 - 11.0) * 0.08 * row_size[i / k])
+        .collect();
+    let residual: Vec<f32> = (0..m * n).map(|i| ((i % 13) as f32 - 6.0) * row_size[i / n]).collect();
+    let x_vmm = VmmAllocation::alloc(&be, (m * k * 4).max(256)).unwrap();
+    let y_vmm = VmmAllocation::alloc(&be, (m * n * 4).max(256)).unwrap();
+    let ws_vmm = VmmAllocation::alloc(&be, 64 << 20).unwrap();
+    x_vmm
+        .copy_from_host_async(0, bytemuck::cast_slice(&x_f32), be.compute_stream())
+        .unwrap();
+    let ws_base = ws_vmm.as_ptr() as *mut u8;
+    let scratch = unsafe {
+        LinearScratch {
+            q_act_i8: ws_base as *mut i8,
+            row_scales: ws_base.add(1 << 20) as *mut f32,
+            c_i32: ws_base.add(2 << 20) as *mut i32,
+            act_buf: ws_base.add(50 << 20) as *mut c_void,
+        }
+    };
+    for &(tag, spec, w_ref) in &each_type[1..] {
+        for with_residual in [false, true] {
+            if with_residual {
+                y_vmm
+                    .copy_from_host_async(0, bytemuck::cast_slice(&residual), be.compute_stream())
+                    .unwrap();
+            }
+            unsafe {
+                exec_linear_over_f32(
+                    &be,
+                    spec,
+                    dyn_vmm.as_ptr(),
+                    x_vmm.as_ptr(),
+                    m,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    if with_residual { EpilogueMode::AddResidual } else { EpilogueMode::None },
+                    if with_residual { y_vmm.ptr_offset(0) } else { std::ptr::null_mut() },
+                    y_vmm.ptr_offset(0),
+                    &scratch,
+                    F32ProductInput::RoundedTo16Bits,
+                )
+                .unwrap();
+            }
+            be.sync_compute().unwrap();
+            let y = y_vmm.download_vec::<f32>(0, m * n).unwrap();
+            for mi in 0..m {
+                let row = &y[mi * n..(mi + 1) * n];
+                let want: Vec<f32> = (0..n)
+                    .map(|ni| {
+                        let mut acc = if with_residual { residual[mi * n + ni] as f64 } else { 0.0 };
+                        for ki in 0..k {
+                            acc += x_f32[mi * k + ki] as f64 * w_ref[ni * k + ki] as f64;
+                        }
+                        acc as f32
+                    })
+                    .collect();
+                assert!(row.iter().all(|v| v.is_finite()), "{tag} row {mi} residual={with_residual} is not finite");
+                let cs = cos_sim(row, &want);
+                assert!(cs > 0.999_999_5, "{tag} row {mi} residual={with_residual} cos={cs}");
+                // Cosine alone cannot detect a missing or incorrect inverse row scale.
+                let error_sq: f32 = row.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+                let reference_sq: f32 = want.iter().map(|v| v * v).sum();
+                let relative_error = (error_sq / reference_sq).sqrt();
+                assert!(relative_error < 0.002, "{tag} row {mi} residual={with_residual} relative error={relative_error}");
+            }
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

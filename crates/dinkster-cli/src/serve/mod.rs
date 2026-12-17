@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use dinkster_hal::{
     is_cancelled_error, CancelScope, CancelToken, ComputeBackend, CudaBackend, CudaIpcScope, DType,
-    VmmAllocation,
+    HostRamPool, HostRamReclaimer, VmmAllocation,
 };
 use dinkster_models::{
     audio_music::{AudioOobleckVaeEngine, MusicDcaeVocoderEngine},
@@ -42,7 +42,7 @@ use dinkster_models::{
     upscale::{PixelUpscaleEngine, SeedVr2ColorFixMode, SeedVr2RestorerEngine},
     video_vae_ext::{HunyuanVideoVaeEngine, SeedVr2VaeEngine},
     vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
-    vision_preprocessors::{VisionPreprocessParams, VisionPreprocessorEngine},
+    vision_preprocessors::{VisionPreprocessParams, VisionPreprocessorEngine, VisionPreprocessorKind},
     wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
@@ -127,18 +127,80 @@ struct CachedStage<E> {
     engine: E,
 }
 
-struct PrefixKvEntry {
-    key_hash: u64,
-    prefix_ids: Vec<i64>,
-    prefix_tags: Vec<i64>,
-    cache: Qwen3VlPrefixCache,
+#[derive(Default)]
+struct IdlePrefixes {
+    entries: Mutex<VecDeque<Qwen3VlPrefixCache>>,
+    last_use: AtomicU64,
+}
+
+impl IdlePrefixes {
+    fn new() -> Arc<Self> {
+        let cache = Arc::new(Self::default());
+        let holder: Arc<dyn HostRamReclaimer> = cache.clone();
+        HostRamPool::global().register_holder(Arc::downgrade(&holder));
+        cache
+    }
+
+    // Remove the entry while encoding: the encoder can itself ask the pool for RAM.
+    fn take(&self, ids: &[i64], tags: &[i64]) -> Option<Qwen3VlPrefixCache> {
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries.iter().position(|entry| entry.matches(ids, tags))?;
+        entries.remove(index)
+    }
+
+    fn insert(&self, cache: Qwen3VlPrefixCache) {
+        let pool = HostRamPool::global();
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == MAX_PREFIX_CACHE_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(cache);
+        self.last_use.store(pool.next_tick(), Ordering::Relaxed);
+        drop(entries);
+        self.discard_cached_results(pool.over_budget_bytes());
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        let entries = self.entries.lock().unwrap();
+        (entries.len(), entries.iter().map(Qwen3VlPrefixCache::host_bytes).sum())
+    }
+}
+
+impl HostRamReclaimer for IdlePrefixes {
+    fn host_holder_id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    fn last_used_tick(&self) -> u64 {
+        self.last_use.load(Ordering::Relaxed)
+    }
+
+    fn held_host_bytes(&self) -> usize {
+        self.stats().1
+    }
+
+    fn discard_cached_results(&self, target_bytes: usize) -> usize {
+        let mut entries = self.entries.lock().unwrap();
+        let mut freed = 0;
+        while freed < target_bytes {
+            let Some(entry) = entries.pop_front() else { break };
+            freed += entry.host_bytes();
+        }
+        freed
+    }
+
+    fn is_active_in_dma(&self) -> bool { false }
+    fn can_evict_to_disk(&self) -> bool { false }
+    fn registered_pinned_bytes(&self) -> usize { 0 }
+    fn unregister_pinned_bytes(&self, _: usize) -> usize { 0 }
+    fn evict_host_to_disk(&self, _: usize) -> usize { 0 }
 }
 
 struct CachedQwen3Vl {
     path: PathBuf,
     digest: String,
     engine: Qwen3VlEncoder,
-    prefixes: VecDeque<PrefixKvEntry>,
+    prefixes: Arc<IdlePrefixes>,
 }
 
 #[derive(Default)]
@@ -942,14 +1004,15 @@ impl DaemonState {
         }
         let mut total_prefix_entries = 0usize;
         for s in self.qwen3vl_engines.values() {
-            total_prefix_entries += s.prefixes.len();
+            let (count, bytes) = s.prefixes.stats();
+            total_prefix_entries += count;
             push_info(
                 &mut stages,
                 "qwen3_vl",
                 &s.digest,
                 &s.path,
                 s.engine.is_parked(),
-                json!({ "cached_prefixes": s.prefixes.len() }),
+                json!({ "cached_prefixes": count, "cached_prefix_bytes": bytes }),
             );
         }
         for s in self.unet_engines.values() {
@@ -1525,7 +1588,7 @@ impl DaemonState {
                             path: canon.clone(),
                             digest: digest.clone(),
                             engine: eng,
-                            prefixes: VecDeque::new(),
+                            prefixes: IdlePrefixes::new(),
                         },
                     );
                 } else if let Some(st) = self.qwen3vl_engines.get_mut(&digest) {
@@ -1583,6 +1646,9 @@ impl DaemonState {
                         (full_ids, full_tags, split)
                     };
 
+                if tags.len() != ids.len() {
+                    bail!("expected one modality tag per token");
+                }
                 let st = self.qwen3vl_engines.get_mut(&digest).unwrap();
                 let d_model = st.engine.arch().hidden_size;
                 let t_exec = Instant::now();
@@ -1596,31 +1662,16 @@ impl DaemonState {
                     let pfx_tags = &tags[..split_at];
                     let sfx_ids = &ids[split_at..];
                     let sfx_tags = &tags[split_at..];
-                    let h = hash_token_prefix(pfx_ids, pfx_tags);
                     prefix_cached_tokens = split_at;
-
-                    if let Some(pos) = st.prefixes.iter().position(|e| {
-                        e.key_hash == h && e.prefix_ids == pfx_ids && e.prefix_tags == pfx_tags
-                    }) {
-                        prefix_cache_hit = true;
-                        let out = st
-                            .engine
-                            .encode_with_prefix(&st.prefixes[pos].cache, sfx_ids, sfx_tags)?;
-                        out.hidden_states
-                    } else {
-                        let cache = st.engine.cache_prefix(pfx_ids, pfx_tags)?;
-                        let out = st.engine.encode_with_prefix(&cache, sfx_ids, sfx_tags)?;
-                        if st.prefixes.len() >= MAX_PREFIX_CACHE_ENTRIES {
-                            st.prefixes.pop_front();
-                        }
-                        st.prefixes.push_back(PrefixKvEntry {
-                            key_hash: h,
-                            prefix_ids: pfx_ids.to_vec(),
-                            prefix_tags: pfx_tags.to_vec(),
-                            cache,
-                        });
-                        out.hidden_states
-                    }
+                    let cached = st.prefixes.take(pfx_ids, pfx_tags);
+                    prefix_cache_hit = cached.is_some();
+                    let cache = match cached {
+                        Some(cache) => cache,
+                        None => st.engine.cache_prefix(pfx_ids, pfx_tags)?,
+                    };
+                    let out = st.engine.encode_with_prefix(&cache, sfx_ids, sfx_tags)?;
+                    st.prefixes.insert(cache);
+                    out.hidden_states
                 } else {
                     st.engine.encode(&ids, &tags)?.hidden_states
                 };
@@ -2185,11 +2236,16 @@ impl DaemonState {
                 }
                 let aud_t = if a_shape.len() == 3 { a_shape[2] } else { 0 };
                 let (qh_shape, qwen_hidden) = pview.require_f32("qwen_hidden")?;
-                let text_len = qh_shape[0];
+                let [text_len, 5120] = qh_shape[..] else {
+                    bail!("MiniMax-H3 qwen_hidden expected [tokens, 5120], got {qh_shape:?}");
+                };
                 let tags = pview
                     .optional_i64("modality_tags")?
                     .map(|(_, t)| t)
                     .unwrap_or_else(|| vec![0i64; text_len]);
+                if tags.len() != text_len || text_len == 0 {
+                    bail!("MiniMax-H3 needs nonempty text and one modality tag per token");
+                }
                 let sigma = req
                     .get("sigma")
                     .and_then(|v| v.as_f64())
@@ -2235,7 +2291,7 @@ impl DaemonState {
                 }
 
                 let t_exec = Instant::now();
-                let mut h3_tables: Vec<ControlScheduleDeviceTable> = Vec::new();
+                let mut active_controls = Vec::new();
                 if let Some(cs_val) = req.get("control_slots") {
                     let mut ipc_scope = CudaIpcScope::new(&be);
                     let parsed_slots =
@@ -2315,10 +2371,9 @@ impl DaemonState {
                             }
                         }
                         let c_in = match spec.hint_shape.as_slice() {
-                            &[c, _, _, _] => c,
-                            &[1, c, _, _, _] => c,
+                            &[c, t, h, w] | &[1, c, t, h, w] if (t, h, w) == (vid_t, lat_h, lat_w) => c,
                             other => bail!(
-                                "MiniMax-H3 Fun control 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                                "MiniMax-H3 Fun hint expected [C, {vid_t}, {lat_h}, {lat_w}] with optional leading 1, got {:?}",
                                 other
                             ),
                         };
@@ -2361,39 +2416,14 @@ impl DaemonState {
                             let mut tbl = ControlScheduleDeviceTable::new(&be, 64 << 10)?;
                             tbl.set_host_b_lanes(1);
                             tbl.upload(&lf2, &bw, spec.envelope.weight_mask.as_ref())?;
-                            h3_tables.push(tbl);
+                            // Repeated checkpoints share weights but need independent hints and skips.
+                            let stage = self.h3_fun_control_engines.remove(&c_dig).unwrap();
+                            active_controls.push((stage, tbl));
                         }
                     }
                 }
 
                 let st = self.h3_engines.get_mut(&digest).unwrap();
-                st.engine.clear_control_hooks();
-                if !h3_tables.is_empty() {
-                    let mut hooks: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
-                    let mut ti = 0usize;
-                    if let Some(cs_val) = req.get("control_slots").and_then(|v| v.as_array()) {
-                        for item in cs_val {
-                            if let Some(cp) = item.get("ckpt_path").and_then(|v| v.as_str()) {
-                                let (_, c_dig) = compute_asset_digest(Path::new(cp))?;
-                                if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
-                                    if ti < h3_tables.len() {
-                                        unsafe {
-                                            cst.engine.set_schedule_table(
-                                                &h3_tables[ti] as *const ControlScheduleDeviceTable,
-                                            );
-                                        }
-                                        hooks.push(&mut cst.engine as *mut dyn MiniMaxH3ControlHook);
-                                        ti += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    unsafe {
-                        st.engine.set_control_hooks(hooks);
-                    }
-                }
-
                 let qwen_fp = {
                     let mut h = 0xcbf29ce484222325u64 ^ (qwen_hidden.len() as u64);
                     for &v in &qwen_hidden {
@@ -2415,7 +2445,13 @@ impl DaemonState {
                     self.h3_refined_text_cache.insert(cache_key, r.clone());
                     r
                 };
-                let st = self.h3_engines.get_mut(&digest).unwrap();
+                // Neither the engines nor their schedules move until the hooks are cleared.
+                let mut hooks = Vec::with_capacity(active_controls.len());
+                for (stage, table) in &mut active_controls {
+                    unsafe { stage.engine.set_schedule_table(table) };
+                    hooks.push(&mut stage.engine as *mut dyn MiniMaxH3ControlHook);
+                }
+                unsafe { st.engine.set_control_hooks(hooks) };
                 let cond = H3Conditioning::default();
                 let fwd_res = st.engine.forward_raw_velocity(
                     &refined_bf16,
@@ -2431,7 +2467,10 @@ impl DaemonState {
                     &attn_cfg,
                 );
                 st.engine.clear_control_hooks();
-                drop(h3_tables);
+                for (mut stage, _) in active_controls {
+                    unsafe { stage.engine.set_schedule_table(std::ptr::null()) };
+                    self.h3_fun_control_engines.entry(stage.digest.clone()).or_insert(stage);
+                }
                 let (vel_v, vel_a) = fwd_res?;
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 resp_payload.push_f32("velocity_video", "comfy.LATENT.video", v_shape, &vel_v);
@@ -4734,11 +4773,12 @@ impl DaemonState {
         t_req: Instant,
     ) -> Result<Value> {
         let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let cache_hit = self.vision_preprocessor_engines.contains_key(&digest);
+        let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+        VisionPreprocessorKind::supported(&st_arc)?;
         let be = self.ensure_backend()?;
         let mut freed = self.park_lru_for_stage("vision_preprocessor", &digest, Some(&canon))?;
-        let cache_hit = self.vision_preprocessor_engines.contains_key(&digest);
         if !cache_hit {
-            let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
             let eng = match VisionPreprocessorEngine::from_archive(&be, &st_arc) {
                 Ok(e) => e,
                 Err(_first_err) => {
@@ -4770,61 +4810,15 @@ impl DaemonState {
             .get("target_size")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        let score_threshold = req
-            .get("score_threshold")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32);
-        let mut point_prompts_norm = Vec::new();
-        if let Some(arr) = req.get("point_prompts").and_then(|v| v.as_array()) {
-            for pt in arr {
-                if let Some(pa) = pt.as_array() {
-                    if pa.len() >= 2 {
-                        let px = pa[0].as_f64().unwrap_or(0.5) as f32;
-                        let py = pa[1].as_f64().unwrap_or(0.5) as f32;
-                        point_prompts_norm.push([px, py]);
-                    }
-                }
-            }
-        }
-        let box_prompt_norm = req.get("box_prompt").and_then(|v| v.as_array()).and_then(|a| {
-            if a.len() >= 4 {
-                Some([
-                    a[0].as_f64()? as f32,
-                    a[1].as_f64()? as f32,
-                    a[2].as_f64()? as f32,
-                    a[3].as_f64()? as f32,
-                ])
-            } else {
-                None
-            }
-        });
-        let params = VisionPreprocessParams {
-            target_size,
-            score_threshold,
-            point_prompts_norm,
-            box_prompt_norm,
-        };
+        let params = VisionPreprocessParams { target_size };
 
         let t_exec = Instant::now();
         let st = self.vision_preprocessor_engines.get_mut(&digest).unwrap();
         let out = st.engine.forward_image_f32(&img, &img_shape, &params)?;
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
-        if let Some((pm, psh)) = out.primary_map {
-            resp_payload.push_f32("primary_map", "comfy.IMAGE", psh, &pm);
-        }
-        if let Some((sm, ssh)) = out.secondary_map {
-            resp_payload.push_f32("secondary_map", "comfy.MASK", ssh, &sm);
-        }
-        if let Some((det, dsh)) = out.detections {
-            resp_payload.push_f32("detections", "comfy.DETECTIONS", dsh, &det);
-        }
-        if let Some((kps, ksh)) = out.keypoints {
-            resp_payload.push_f32("keypoints", "comfy.KEYPOINTS", ksh, &kps);
-        }
-        if let Some((pv, vsh)) = out.params_vec {
-            resp_payload.push_f32("params_vec", "comfy.PARAMS", vsh, &pv);
-        }
+        let (map, shape) = out.primary_map;
+        resp_payload.push_f32("primary_map", "comfy.IMAGE", shape, &map);
 
         Ok(json!({
             "ok": true,
@@ -5543,4 +5537,3 @@ fn parse_devices_arg(devices_opt: Option<&str>) -> Result<Option<Vec<usize>>> {
     out.sort_unstable();
     Ok(Some(out))
 }
-

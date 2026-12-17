@@ -7,8 +7,7 @@
 use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
-    multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, DType, PinnedHostBuffer,
-    VmmAllocation,
+    multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, DType, VmmAllocation,
 };
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
@@ -21,14 +20,13 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -464,7 +462,7 @@ pub struct KontextRefDeviceSlot {
 
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: ResidentWeights,
+    stem_head: BlockStreamer,
     parked: bool,
     in_channels: usize,
     out_channels: usize,
@@ -578,230 +576,250 @@ impl FluxEngine {
             txt_ids_dims
         };
 
-        let mut stem_builder = BlobBuilder::with_capacity(128 << 20);
-        let img_in = pack_linear(
+        let cap = crate::stem_capacity(
             st,
-            &format!("{pfx}img_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+            pfx,
+            &[
+                "img_in.",
+                "txt_norm.",
+                "txt_in.",
+                "distilled_guidance_layer.",
+                "time_in.",
+                "vector_in.",
+                "guidance_in.",
+                "double_stream_modulation_img.",
+                "double_stream_modulation_txt.",
+                "single_stream_modulation.",
+                "final_layer.",
+            ],
         )?;
+        let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "flux.stem_head",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, writer)?;
+
+                let txt_norm_off = if has_txt_norm {
+                    Some(pack_rmsnorm_weight_bf16(
+                        st,
+                        &format!("{pfx}txt_norm"),
+                        writer,
+                    )?)
+                } else {
+                    None
+                };
+                let txt_in = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, writer)?;
+
+                let (time_in, chroma_approx) = if is_chroma {
+                    let in_proj = pack_linear(
+                        st,
+                        &format!("{pfx}distilled_guidance_layer.in_proj"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let approx_hidden_dim = in_proj.out_features;
+                    let mut layers = Vec::new();
+                    let mut li = 0usize;
+                    while st.contains(&format!(
+                        "{pfx}distilled_guidance_layer.layers.{li}.in_layer.weight"
+                    )) {
+                        let norm_off = pack_rmsnorm_weight_bf16(
+                            st,
+                            &format!("{pfx}distilled_guidance_layer.norms.{li}"),
+                            writer,
+                        )?;
+                        let il = pack_linear(
+                            st,
+                            &format!("{pfx}distilled_guidance_layer.layers.{li}.in_layer"),
+                            DType::BF16,
+                            None,
+                            writer,
+                        )?;
+                        let ol = pack_linear(
+                            st,
+                            &format!("{pfx}distilled_guidance_layer.layers.{li}.out_layer"),
+                            DType::BF16,
+                            None,
+                            writer,
+                        )?;
+                        layers.push((
+                            norm_off,
+                            MlpEmbedderSpec {
+                                in_layer: il,
+                                out_layer: ol,
+                            },
+                        ));
+                        li += 1;
+                    }
+                    let out_proj = pack_linear(
+                        st,
+                        &format!("{pfx}distilled_guidance_layer.out_proj"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    (
+                        None,
+                        Some(ChromaApproximatorSpec {
+                            in_proj,
+                            layers,
+                            out_proj,
+                            approx_hidden_dim,
+                        }),
+                    )
+                } else {
+                    (
+                        Some(MlpEmbedderSpec {
+                            in_layer: pack_linear(
+                                st,
+                                &format!("{pfx}time_in.in_layer"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                            out_layer: pack_linear(
+                                st,
+                                &format!("{pfx}time_in.out_layer"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                        }),
+                        None,
+                    )
+                };
+                let vector_in = if st.contains(&format!("{pfx}vector_in.in_layer.weight")) {
+                    let il = pack_linear(
+                        st,
+                        &format!("{pfx}vector_in.in_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let ol = pack_linear(
+                        st,
+                        &format!("{pfx}vector_in.out_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    Some(MlpEmbedderSpec {
+                        in_layer: il,
+                        out_layer: ol,
+                    })
+                } else {
+                    None
+                };
+                let guidance_in = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
+                    Some(MlpEmbedderSpec {
+                        in_layer: pack_linear(
+                            st,
+                            &format!("{pfx}guidance_in.in_layer"),
+                            DType::BF16,
+                            None,
+                            writer,
+                        )?,
+                        out_layer: pack_linear(
+                            st,
+                            &format!("{pfx}guidance_in.out_layer"),
+                            DType::BF16,
+                            None,
+                            writer,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+
+                let (global_double_mod_img, global_double_mod_txt, global_single_mod) =
+                    if global_modulation {
+                        (
+                            Some(pack_linear(
+                                st,
+                                &format!("{pfx}double_stream_modulation_img.lin"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?),
+                            Some(pack_linear(
+                                st,
+                                &format!("{pfx}double_stream_modulation_txt.lin"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?),
+                            Some(pack_linear(
+                                st,
+                                &format!("{pfx}single_stream_modulation.lin"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+
+                let final_adaln = if is_chroma {
+                    None
+                } else {
+                    Some(pack_linear(
+                        st,
+                        &format!("{pfx}final_layer.adaLN_modulation.1"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?)
+                };
+                let final_linear = pack_linear(
+                    st,
+                    &format!("{pfx}final_layer.linear"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                Ok((
+                    img_in,
+                    txt_norm_off,
+                    txt_in,
+                    time_in,
+                    chroma_approx,
+                    vector_in,
+                    guidance_in,
+                    (
+                        global_double_mod_img,
+                        global_double_mod_txt,
+                        global_single_mod,
+                    ),
+                    final_adaln,
+                    final_linear,
+                ))
+            },
+        )?;
+        let (
+            img_in,
+            txt_norm_off,
+            txt_in,
+            time_in,
+            chroma_approx,
+            vector_in,
+            guidance_in,
+            (global_double_mod_img, global_double_mod_txt, global_single_mod),
+            final_adaln,
+            final_linear,
+        ) = specs.pop().context("missing Flux stem")?;
         let hidden_size = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
         let head_dim: usize = axes_dim.iter().sum();
         let num_heads = hidden_size / head_dim;
-
-        let txt_norm_off = if has_txt_norm {
-            Some(pack_rmsnorm_weight_bf16(
-                st,
-                &format!("{pfx}txt_norm"),
-                &mut stem_builder,
-            )?)
-        } else {
-            None
-        };
-        let txt_in = pack_linear(
-            st,
-            &format!("{pfx}txt_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
         let context_in_dim = txt_in.in_features;
-
-        let (time_in, chroma_approx) = if is_chroma {
-            let in_proj = pack_linear(
-                st,
-                &format!("{pfx}distilled_guidance_layer.in_proj"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let approx_hidden_dim = in_proj.out_features;
-            let mut layers = Vec::new();
-            let mut li = 0usize;
-            while st.contains(&format!(
-                "{pfx}distilled_guidance_layer.layers.{li}.in_layer.weight"
-            )) {
-                let norm_off = pack_rmsnorm_weight_bf16(
-                    st,
-                    &format!("{pfx}distilled_guidance_layer.norms.{li}"),
-                    &mut stem_builder,
-                )?;
-                let il = pack_linear(
-                    st,
-                    &format!("{pfx}distilled_guidance_layer.layers.{li}.in_layer"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?;
-                let ol = pack_linear(
-                    st,
-                    &format!("{pfx}distilled_guidance_layer.layers.{li}.out_layer"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?;
-                layers.push((
-                    norm_off,
-                    MlpEmbedderSpec {
-                        in_layer: il,
-                        out_layer: ol,
-                    },
-                ));
-                li += 1;
-            }
-            let out_proj = pack_linear(
-                st,
-                &format!("{pfx}distilled_guidance_layer.out_proj"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            (
-                None,
-                Some(ChromaApproximatorSpec {
-                    in_proj,
-                    layers,
-                    out_proj,
-                    approx_hidden_dim,
-                }),
-            )
-        } else {
-            (
-                Some(MlpEmbedderSpec {
-                    in_layer: pack_linear(
-                        st,
-                        &format!("{pfx}time_in.in_layer"),
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                    out_layer: pack_linear(
-                        st,
-                        &format!("{pfx}time_in.out_layer"),
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                }),
-                None,
-            )
-        };
-        let (vec_in_dim, vector_in) = if st.contains(&format!("{pfx}vector_in.in_layer.weight")) {
-            let il = pack_linear(
-                st,
-                &format!("{pfx}vector_in.in_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let ol = pack_linear(
-                st,
-                &format!("{pfx}vector_in.out_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            (
-                Some(il.in_features),
-                Some(MlpEmbedderSpec {
-                    in_layer: il,
-                    out_layer: ol,
-                }),
-            )
-        } else {
-            (None, None)
-        };
-        let guidance_embed = is_chroma || st.contains(&format!("{pfx}guidance_in.in_layer.weight"));
-        let guidance_in = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
-            Some(MlpEmbedderSpec {
-                in_layer: pack_linear(
-                    st,
-                    &format!("{pfx}guidance_in.in_layer"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?,
-                out_layer: pack_linear(
-                    st,
-                    &format!("{pfx}guidance_in.out_layer"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?,
-            })
-        } else {
-            None
-        };
-
-        let (global_double_mod_img, global_double_mod_txt, global_single_mod) = if global_modulation
-        {
-            (
-                Some(pack_linear(
-                    st,
-                    &format!("{pfx}double_stream_modulation_img.lin"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?),
-                Some(pack_linear(
-                    st,
-                    &format!("{pfx}double_stream_modulation_txt.lin"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?),
-                Some(pack_linear(
-                    st,
-                    &format!("{pfx}single_stream_modulation.lin"),
-                    DType::BF16,
-                    None,
-                    &mut stem_builder,
-                )?),
-            )
-        } else {
-            (None, None, None)
-        };
-
-        let final_adaln = if is_chroma {
-            None
-        } else {
-            Some(pack_linear(
-                st,
-                &format!("{pfx}final_layer.adaLN_modulation.1"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?)
-        };
-        let final_linear = pack_linear(
-            st,
-            &format!("{pfx}final_layer.linear"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
+        let vec_in_dim = vector_in.as_ref().map(|v| v.in_layer.in_features);
+        let guidance_embed = is_chroma || guidance_in.is_some();
         let out_channels = final_linear.out_features / (patch_size * patch_size);
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
-        {
-            let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
-            let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-            let stream = backend.compute_stream();
-            let mut off = 0usize;
-            while off < stem_vec.len() {
-                let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(
-                    &mut pinned.as_mut_slice()[..take],
-                    &stem_vec[off..off + take],
-                );
-                stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-                backend.sync_compute()?;
-                off += take;
-            }
-        }
 
         let mut depth_double = 0usize;
         while st.contains(&format!(
@@ -893,14 +911,15 @@ impl FluxEngine {
             };
             block_caps.push(cap_b);
         }
-        // Reserve activation headroom (1.25 GiB if budget >= 4 GiB, else 25% of budget)
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "flux.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
+            move |st, idx, writer| {
                 if idx < depth_double {
                     Ok(FluxBlockSpec::Double(pack_double_block(
                         st,
@@ -923,33 +942,6 @@ impl FluxEngine {
                         writer,
                     )?))
                 }
-            },
-            |idx| {
-                let cap_hint = block_caps[idx];
-                let mut b = BlobBuilder::with_capacity(cap_hint);
-                let sp = if idx < depth_double {
-                    FluxBlockSpec::Double(pack_double_block(
-                        st,
-                        pfx,
-                        idx,
-                        no_block_mod,
-                        mlp_silu_act,
-                        yak_mlp,
-                        &mut b,
-                    )?)
-                } else {
-                    FluxBlockSpec::Single(pack_single_block(
-                        st,
-                        pfx,
-                        idx - depth_double,
-                        hidden_size,
-                        no_block_mod,
-                        mlp_silu_act,
-                        yak_mlp,
-                        &mut b,
-                    )?)
-                };
-                Ok((sp, b.finish_vec()))
             },
         )?;
 
@@ -1330,7 +1322,7 @@ impl FluxEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_head_vmm,
+            stem_head,
             parked: false,
             in_channels,
             out_channels,
@@ -1565,7 +1557,7 @@ impl FluxEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_head_vmm.mapped_bytes()
+        self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -2201,7 +2193,7 @@ impl FluxEngine {
         x_patch_off: f32,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -2347,7 +2339,7 @@ impl FluxEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
@@ -4184,7 +4176,7 @@ impl FluxEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "flux_engine",
-            self.stem_head_vmm.len_bytes(),
+            self.stem_head.block_caps_bytes()[0],
             scratch_estimate_bytes,
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -4219,7 +4211,7 @@ impl FluxEngine {
             self.resume_on_gpu(512 << 20)?;
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         if self.num_heads % world_size != 0 {
             bail!(
                 "Flux Ulysses SP={world_size} requires num_heads ({}) divisible by {world_size}",
@@ -4382,7 +4374,7 @@ impl FluxEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -5673,7 +5665,7 @@ impl ParkableStage for FluxEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += self.stem_head_vmm.park()?;
+        freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5684,7 +5676,7 @@ impl ParkableStage for FluxEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_head_vmm.resume()?;
+        mapped += self.stem_head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

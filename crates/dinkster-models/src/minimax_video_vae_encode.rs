@@ -17,7 +17,7 @@ use crate::minimax_video_vae::{DEFAULT_H3_LATENTS_MEAN, DEFAULT_H3_LATENTS_STD};
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{CudaBackend, ManagedWorkspace};
 use dinkster_kernels::{dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16};
-use dinkster_nn::{BlobBuilder, BlobSink, BlockStreamer};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
@@ -32,18 +32,21 @@ const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const TILE_SIZE: usize = 256;
 const TILE_OVERLAP_MIN: usize = 64;
 
+#[derive(Clone)]
 struct ResBlockSpec {
     /// `None` for a block pruned to its shortcut.
     body: Option<(GroupNormSpec, Conv2dNhwcSpec, GroupNormSpec, Conv2dNhwcSpec)>,
     shortcut: Option<Conv2dNhwcSpec>,
 }
 
+#[derive(Clone)]
 enum Layer {
     Res(ResBlockSpec),
     /// A stride-2 convolution over an input padded on the bottom and right.
     Down(Conv2dNhwcSpec),
 }
 
+#[derive(Clone)]
 struct EncoderSpec {
     conv_in: Conv2dNhwcSpec,
     layers: Vec<Layer>,
@@ -270,24 +273,20 @@ impl MiniMaxVideoVaeFrameEncoder {
         } else {
             DEFAULT_H3_LATENTS_STD.to_vec()
         };
-        let mut b = BlobBuilder::with_capacity(160 << 20);
-        let spec = pack_encoder(&st, &mut b)?;
+        let mut layout = WindowBlobSink::measure();
+        let spec = pack_encoder(&st, &mut layout)?;
         ensure!(
             spec.quant.c_out == 2 * l_mean.len() && l_std.len() == l_mean.len(),
             "the video VAE encoder returns {} channels for a latent of {}",
             spec.quant.c_out,
             l_mean.len()
         );
-        let blob = b.finish_vec();
-        let (_, weights) = BlockStreamer::build_streaming_with_caps(
+        let (spec, weights, _) = BlockStreamer::build_checkpoint_block(
             backend,
-            &[blob.len() + 4096],
-            0,
-            |_, sw| {
-                sw.push_aligned(&blob);
-                Ok(())
-            },
-            |_| Ok(((), blob.clone())),
+            &st,
+            "minimax_h3.video_frame_encoder",
+            layout,
+            |st, sw| pack_encoder(st, sw),
         )
         .context("Failed to load the MiniMax H3 video VAE encoder")?;
         Ok(Self {
@@ -474,13 +473,7 @@ impl MiniMaxVideoVaeFrameEncoder {
         // the order it sums in, so a batch chosen by free memory would change the latents.
         let batch = 1usize;
 
-        let held = if self.weights.in_weight_arena() {
-            self.weights.hold_resident()?
-        } else {
-            self.weights
-                .all_resident_ptrs()
-                .context("the MiniMax H3 video VAE encoder weights are not on the device")?
-        };
+        let held = self.weights.hold_all()?;
         self.ws.fit(total(batch))?;
         let ws = &self.ws;
         let be: &CudaBackend = &self.backend;

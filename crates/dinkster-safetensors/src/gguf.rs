@@ -1,5 +1,6 @@
 //! Zero-copy GGUF v2/v3 memory-mapped archive parser & block dequantizer (`F32`, `F16`, `BF16`,
-//! `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
+//! `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`,
+//! `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`).
 //.
 //! GGUF stores tensor dimensions innermost-first (`ne[0] = in_features, ne[1] = out_features`),
 //! which has the exact same row-major byte order in memory as PyTorch/Safetensors `[out_features, in_features]`.
@@ -14,6 +15,9 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
+mod iq_grids;
+use iq_grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
+
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
@@ -26,11 +30,18 @@ pub const GGML_TYPE_Q3_K: u32 = 11;
 pub const GGML_TYPE_Q4_K: u32 = 12;
 pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
+pub const GGML_TYPE_IQ2_XXS: u32 = 16;
+pub const GGML_TYPE_IQ2_XS: u32 = 17;
+pub const GGML_TYPE_IQ3_XXS: u32 = 18;
+pub const GGML_TYPE_IQ1_S: u32 = 19;
 pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ3_S: u32 = 21;
+pub const GGML_TYPE_IQ2_S: u32 = 22;
 pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_I8: u32 = 24;
 pub const GGML_TYPE_I16: u32 = 25;
 pub const GGML_TYPE_I32: u32 = 26;
+pub const GGML_TYPE_IQ1_M: u32 = 29;
 pub const GGML_TYPE_BF16: u32 = 30;
 
 const KVALUES_IQ4NL: [i8; 16] = [
@@ -56,8 +67,15 @@ pub fn ggml_type_block_info(ggml_type: u32) -> Result<(usize, usize)> {
         GGML_TYPE_Q4_K => Ok((256, 144)),
         GGML_TYPE_Q5_K => Ok((256, 176)),
         GGML_TYPE_Q6_K => Ok((256, 210)),
+        GGML_TYPE_IQ2_XXS => Ok((256, 66)),
+        GGML_TYPE_IQ2_XS => Ok((256, 74)),
+        GGML_TYPE_IQ3_XXS => Ok((256, 98)),
+        GGML_TYPE_IQ1_S => Ok((256, 50)),
         GGML_TYPE_IQ4_NL => Ok((32, 18)),
+        GGML_TYPE_IQ3_S => Ok((256, 110)),
+        GGML_TYPE_IQ2_S => Ok((256, 82)),
         GGML_TYPE_IQ4_XS => Ok((256, 136)),
+        GGML_TYPE_IQ1_M => Ok((256, 56)),
         other => bail!("Unsupported GGUF ggml_type={other}"),
     }
 }
@@ -75,8 +93,15 @@ pub fn is_quantized_ggml_type(ggml_type: u32) -> bool {
             | GGML_TYPE_Q4_K
             | GGML_TYPE_Q5_K
             | GGML_TYPE_Q6_K
+            | GGML_TYPE_IQ2_XXS
+            | GGML_TYPE_IQ2_XS
+            | GGML_TYPE_IQ3_XXS
+            | GGML_TYPE_IQ1_S
             | GGML_TYPE_IQ4_NL
+            | GGML_TYPE_IQ3_S
+            | GGML_TYPE_IQ2_S
             | GGML_TYPE_IQ4_XS
+            | GGML_TYPE_IQ1_M
     )
 }
 
@@ -535,6 +560,212 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+#[inline]
+fn u16_le(blk: &[u8], at: usize) -> u32 {
+    u16::from_le_bytes([blk[at], blk[at + 1]]) as u32
+}
+
+#[inline]
+fn u32_le(blk: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([blk[at], blk[at + 1], blk[at + 2], blk[at + 3]])
+}
+
+/// The sign bits of eight elements for a 7-bit sign index: the index, with its parity as the
+/// eighth bit, so that an even number of the eight are negative.
+#[inline]
+fn iq_signs(index: u32) -> u8 {
+    (index | ((index.count_ones() & 1) << 7)) as u8
+}
+
+/// Group `g` of the 32 groups of eight elements in a block of an IQ2 or IQ3 type: its scale,
+/// its eight magnitudes (byte `j` is element `j`'s), and its sign bits (bit `j` set makes
+/// element `j` negative). Four groups share each of a block's scales.
+#[inline(always)]
+fn iq2_iq3_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, u8) {
+    let (ib, l) = (g / 4, g % 4);
+    let d = f16_le(blk[0], blk[1]);
+    // IQ2_XS and IQ2_S hold two 4-bit scales for each four groups, one for each pair.
+    let pair_scale = |scales_at: usize| -> f32 {
+        let s = blk[scales_at + ib];
+        d * (0.5 + (if l < 2 { s & 0x0F } else { s >> 4 }) as f32) * 0.25
+    };
+    match ggml_type {
+        // d, then for each four groups: four 8-bit grid indices, four 7-bit sign indices
+        // and a 4-bit scale.
+        GGML_TYPE_IQ2_XXS => {
+            let aux = u32_le(blk, 2 + 8 * ib + 4);
+            (
+                d * (0.5 + (aux >> 28) as f32) * 0.25,
+                IQ2XXS_GRID[blk[2 + 8 * ib + l] as usize],
+                iq_signs((aux >> (7 * l)) & 127),
+            )
+        }
+        // d, 32 words of a 9-bit grid index under a 7-bit sign index, 8 bytes of scales.
+        GGML_TYPE_IQ2_XS => {
+            let q = u16_le(blk, 2 + 2 * g);
+            (pair_scale(66), IQ2XS_GRID[(q & 511) as usize], iq_signs(q >> 9))
+        }
+        // d, 32 low bytes of grid indices, 32 bytes of sign bits, 8 bytes holding two more
+        // index bits for each of four groups, 8 bytes of scales.
+        GGML_TYPE_IQ2_S => {
+            let high = ((blk[66 + ib] as usize) << (8 - 2 * l)) & 0x300;
+            (pair_scale(74), IQ2S_GRID[blk[2 + g] as usize | high], blk[34 + g])
+        }
+        // d, 64 grid indices (two to a group, four elements each), then for each four
+        // groups: four 7-bit sign indices and a 4-bit scale.
+        GGML_TYPE_IQ3_XXS => {
+            let aux = u32_le(blk, 66 + 4 * ib);
+            let low = IQ3XXS_GRID[blk[2 + 2 * g] as usize] as u64;
+            let high = IQ3XXS_GRID[blk[2 + 2 * g + 1] as usize] as u64;
+            (
+                d * (0.5 + (aux >> 28) as f32) * 0.5,
+                low | (high << 32),
+                iq_signs((aux >> (7 * l)) & 127),
+            )
+        }
+        // d, 64 low bytes of grid indices (two to a group), 8 bytes holding a ninth index
+        // bit for each, 32 bytes of sign bits, 4 bytes of 4-bit scales.
+        GGML_TYPE_IQ3_S => {
+            let ninth = blk[66 + ib] as usize;
+            let low = IQ3S_GRID[blk[2 + 2 * g] as usize | ((ninth << (8 - 2 * l)) & 256)] as u64;
+            let high = IQ3S_GRID[blk[2 + 2 * g + 1] as usize | ((ninth << (7 - 2 * l)) & 256)] as u64;
+            let s = (blk[106 + ib / 2] >> (4 * (ib & 1))) & 0x0F;
+            (d * (1 + 2 * s as u32) as f32, low | (high << 32), blk[74 + g])
+        }
+        _ => unreachable!("not an IQ2 or IQ3 type: {ggml_type}"),
+    }
+}
+
+/// Group `g` of the 32 groups of eight elements in a block of IQ1_S or IQ1_M: its scale, its
+/// eight values of -1, 0 or 1 (byte `j`, signed, is element `j`'s), and the shift added to
+/// each value before the scale multiplies it.
+#[inline(always)]
+fn iq1_group(ggml_type: u32, blk: &[u8], g: usize) -> (f32, u64, f32) {
+    const DELTA: f32 = 0.125;
+    let (ib, l) = (g / 4, g % 4);
+    if ggml_type == GGML_TYPE_IQ1_S {
+        // d, 32 low bytes of grid indices, then a word for each four groups: three more
+        // index bits for each group, a 3-bit scale and the sign of the shift.
+        let d = f16_le(blk[0], blk[1]);
+        let qh = u16_le(blk, 34 + 2 * ib);
+        let index = blk[2 + g] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
+        (
+            d * (2 * ((qh >> 12) & 7) + 1) as f32,
+            IQ1S_GRID[index],
+            if qh & 0x8000 != 0 { -DELTA } else { DELTA },
+        )
+    } else {
+        // 32 low bytes of grid indices, a nibble for each group of three more index bits and
+        // the sign of the shift, then four words: a 3-bit scale for each pair of groups in
+        // their low 12 bits, and the block's FP16 scale spread over their high 4 bits.
+        let sc = |i: usize| u16_le(blk, 48 + 2 * i);
+        let d_bits = (sc(0) >> 12) | ((sc(1) >> 8) & 0x00F0) | ((sc(2) >> 4) & 0x0F00) | (sc(3) & 0xF000);
+        let d = f16::from_bits(d_bits as u16).to_f32();
+        let nibble = (blk[32 + 2 * ib + l / 2] >> (4 * (l % 2))) as usize;
+        let s = (sc(ib / 2) >> (6 * (ib % 2) + 3 * (l / 2))) & 7;
+        (
+            d * (2 * s + 1) as f32,
+            IQ1S_GRID[blk[g] as usize | ((nibble & 7) << 8)],
+            if nibble & 8 != 0 { -DELTA } else { DELTA },
+        )
+    }
+}
+
+/// For each byte of sign bits, a mask whose byte `j` is all ones where bit `j` is set.
+const SIGN_BYTES: [u64; 256] = {
+    let mut masks = [0u64; 256];
+    let mut signs = 0;
+    while signs < 256 {
+        let mut j = 0;
+        while j < 8 {
+            if (signs >> j) & 1 != 0 {
+                masks[signs] |= 0xFF << (8 * j);
+            }
+            j += 1;
+        }
+        signs += 1;
+    }
+    masks
+};
+
+/// Eight magnitudes, a byte each and below 128, with the ones `signs` marks negated: byte
+/// `j` of the result, signed, is element `j`.
+#[inline(always)]
+fn negate_marked(magnitudes: u64, signs: u8) -> u64 {
+    // A byte is negated by inverting it and adding one, with no carry into the next byte.
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mask = SIGN_BYTES[signs as usize];
+    let (inverted, one) = (magnitudes ^ mask, mask & 0x0101_0101_0101_0101);
+    ((inverted & LOW7) + one) ^ (inverted & !LOW7)
+}
+
+/// Decode 32 consecutive IQ1/IQ2/IQ3 values for a vector product. The four little-endian
+/// words hold signed bytes in order. Negate byte `i` if bit `i` is set, then multiply by
+/// `scales[i / 16]`. `ib` is the sub-block index (0..8). Other types return `None`.
+#[inline(always)]
+pub fn codebook_sub_block(ggml_type: u32, blk: &[u8], ib: usize) -> Option<([u64; 4], u32, [f32; 2])> {
+    let iq1 = match ggml_type {
+        GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M => true,
+        GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S => false,
+        _ => return None,
+    };
+    let (mut groups, mut negate, mut scales) = ([0u64; 4], 0u32, [0f32; 2]);
+    for (l, group) in groups.iter_mut().enumerate() {
+        let scale = if iq1 {
+            // `scale * (v + delta)` with `v` in -1, 0, 1 and `delta` an eighth either way is
+            // `scale / 8 * (8 v + 8 delta)`: the bytes are -9, -8, -7, -1, 0, 1, 7, 8 or 9.
+            const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+            let (scale, grid, delta) = iq1_group(ggml_type, blk, 4 * ib + l);
+            let eights = (grid << 3) & 0xF8F8_F8F8_F8F8_F8F8;
+            let shift = if delta < 0.0 { u64::MAX } else { 0x0101_0101_0101_0101 };
+            // The bytes are added one by one, with no carry into the next.
+            *group = ((eights & LOW7) + (shift & LOW7)) ^ ((eights ^ shift) & !LOW7);
+            scale * 0.125
+        } else {
+            let (scale, magnitudes, signs) = iq2_iq3_group(ggml_type, blk, 4 * ib + l);
+            *group = magnitudes;
+            negate |= (signs as u32) << (8 * l);
+            scale
+        };
+        // Each pair of groups shares a scale.
+        if l % 2 == 0 {
+            scales[l / 2] = scale;
+        }
+    }
+    Some((groups, negate, scales))
+}
+
+/// One 256-element block of a codebook type (IQ1, IQ2 or IQ3) as signed bytes with a scale
+/// for each `group` of them: element `i` is `scales[i / group] * bytes[i]`, the value
+/// `dequant_one_block_f32` gives it. Returns `group`, 16 or 32, or `None` for another type.
+/// Inlined so that a caller with one type in hand gets that type's decoder alone.
+#[inline(always)]
+pub fn codebook_block_as_bytes(
+    ggml_type: u32,
+    blk: &[u8],
+    bytes: &mut [i8; 256],
+    scales: &mut [f32; 16],
+) -> Option<usize> {
+    let bytes: &mut [u8; 256] = bytemuck::cast_mut(bytes);
+    let group = match ggml_type {
+        GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S | GGML_TYPE_IQ1_S => 32,
+        GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ1_M => 16,
+        _ => return None,
+    };
+    for (ib, out) in bytes.chunks_exact_mut(32).enumerate() {
+        let (groups, negate, halves) = codebook_sub_block(ggml_type, blk, ib)?;
+        for (l, (out, values)) in out.chunks_exact_mut(8).zip(groups).enumerate() {
+            out.copy_from_slice(&negate_marked(values, (negate >> (8 * l)) as u8).to_le_bytes());
+        }
+        if group == 32 {
+            scales[ib] = halves[0];
+        } else {
+            scales[2 * ib..2 * ib + 2].copy_from_slice(&halves);
+        }
+    }
+    Some(group)
+}
+
 /// Decodes one block of a quantized `ggml_type` into FP32: `blk` holds the block's bytes and
 /// `out` its elements, both of the sizes `ggml_type_block_info` gives. Other types leave
 /// `out` as it is.
@@ -733,6 +964,23 @@ pub fn dequant_one_block_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S => {
+            for (g, vals) in out.chunks_exact_mut(8).enumerate() {
+                let (scale, magnitudes, signs) = iq2_iq3_group(ggml_type, blk, g);
+                for (j, v) in vals.iter_mut().enumerate() {
+                    let magnitude = scale * ((magnitudes >> (8 * j)) & 0xFF) as f32;
+                    *v = if (signs >> j) & 1 != 0 { -magnitude } else { magnitude };
+                }
+            }
+        }
+        GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M => {
+            for (g, vals) in out.chunks_exact_mut(8).enumerate() {
+                let (scale, grid, delta) = iq1_group(ggml_type, blk, g);
+                for (j, v) in vals.iter_mut().enumerate() {
+                    *v = scale * ((grid >> (8 * j)) as u8 as i8 as f32 + delta);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -747,21 +995,7 @@ pub fn dequantize_gguf_to_f32(ggml_type: u32, raw: &[u8], numel: usize) -> Resul
             n_blocks * blk_bytes
         );
     }
-    if !matches!(
-        ggml_type,
-        GGML_TYPE_Q8_0
-            | GGML_TYPE_Q4_0
-            | GGML_TYPE_Q4_1
-            | GGML_TYPE_Q5_0
-            | GGML_TYPE_Q5_1
-            | GGML_TYPE_Q2_K
-            | GGML_TYPE_Q3_K
-            | GGML_TYPE_Q4_K
-            | GGML_TYPE_Q5_K
-            | GGML_TYPE_Q6_K
-            | GGML_TYPE_IQ4_NL
-            | GGML_TYPE_IQ4_XS
-    ) {
+    if !is_quantized_ggml_type(ggml_type) {
         bail!("CPU dequantization not implemented for GGUF ggml_type={ggml_type}");
     }
     let mut dst = vec![0.0f32; numel];
@@ -824,6 +1058,57 @@ pub fn write_gguf_bf16_into(ggml_type: u32, raw: &[u8], numel: usize, dst: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocks of the IQ1, IQ2 and IQ3 types decode to the values gguf-py (llama.cpp c4b6890)
+    /// decodes them to. Three blocks of each type hold bytes from a fixed generator under
+    /// block scales of 0.0123, 0.0246 and 0.0369. The sum of the values, of their magnitudes
+    /// and of each value times its place are gguf-py's: a wrong scale, sign, codebook entry
+    /// or element order changes at least one.
+    #[test]
+    fn iq_blocks_decode_to_the_values_gguf_py_gives() {
+        const BLOCKS: usize = 3;
+        for (ggml_type, bytes, want) in [
+            (GGML_TYPE_IQ2_XXS, 66, [7.628811645508e+01, 7.174255981445e+02, 5.315904736710e+04]),
+            (GGML_TYPE_IQ2_XS, 74, [-4.215800857544e+01, 6.650474662781e+02, -3.286276954651e+04]),
+            (GGML_TYPE_IQ2_S, 82, [3.405785369873e+01, 7.139051284790e+02, 2.096414012527e+04]),
+            (GGML_TYPE_IQ3_XXS, 98, [1.037385559082e+02, 2.132562164307e+03, 5.064516914368e+04]),
+            (GGML_TYPE_IQ3_S, 110, [-3.072186279297e+01, 1.999257812500e+03, 8.212551635742e+03]),
+            (GGML_TYPE_IQ1_S, 50, [-2.533508300781e+00, 9.413028717041e+01, 1.658955993652e+03]),
+            (GGML_TYPE_IQ1_M, 56, [3.824859619141e+00, 1.054357604980e+02, 1.576629272461e+03]),
+        ] {
+            assert_eq!(ggml_type_block_info(ggml_type).unwrap(), (256, bytes));
+            let mut state = ggml_type * 7919 + 1;
+            let mut raw: Vec<u8> = (0..bytes * BLOCKS)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state >> 11) as u8
+                })
+                .collect();
+            for (b, blk) in raw.chunks_exact_mut(bytes).enumerate() {
+                let d = f16::from_f64(0.0123 * (b + 1) as f64).to_bits();
+                if ggml_type == GGML_TYPE_IQ1_M {
+                    // The block scale is the high four bits of each of the last four words.
+                    for i in 0..4 {
+                        let at = 48 + 2 * i + 1;
+                        blk[at] = (blk[at] & 0x0F) | ((((d >> (4 * i)) & 0xF) as u8) << 4);
+                    }
+                } else {
+                    blk[..2].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+            let got = dequantize_gguf_to_f32(ggml_type, &raw, 256 * BLOCKS).unwrap();
+            let sums = [
+                got.iter().map(|&v| v as f64).sum::<f64>(),
+                got.iter().map(|&v| v.abs() as f64).sum::<f64>(),
+                got.iter().enumerate().map(|(i, &v)| (i + 1) as f64 * v as f64).sum::<f64>(),
+            ];
+            for (got, want) in sums.iter().zip(want) {
+                assert!((got - want).abs() <= 1e-9 * want.abs().max(1.0), "type {ggml_type}: {sums:?} vs {want:?}");
+            }
+        }
+    }
 
     /// Every tensor name of a llama.cpp Qwen3 file maps to the name the engines read, and a
     /// name that is already in that naming is left alone.

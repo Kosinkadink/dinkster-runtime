@@ -57,8 +57,126 @@ pub(crate) unsafe fn dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, _str
     map_bf16(x, y, n, silu);
 }
 
+pub(crate) unsafe fn dk_relu_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
+    map_bf16(x, y, n, |v| v.max(0.0));
+}
+
+pub(crate) unsafe fn dk_accum_modulated_control_bf16(
+    src: *const c_void, src_stride: i64, dst: *mut c_void, dst_stride: i64, offset: i64,
+    scales: *const f32, weights: *const f32, block: i32, scalar: f32, mask: *const f32,
+    lanes: i32, src_b: i32, frames: i32, h: i32, w: i32, c: i32,
+    mf: i32, mh: i32, mw: i32, accumulate: i32, _stream: *mut c_void,
+) {
+    if lanes <= 0 || frames <= 0 || h <= 0 || w <= 0 || c <= 0 {
+        return;
+    }
+    let weight = if weights.is_null() { scalar } else { *weights.add(block as usize) };
+    let (h, w, c, frames) = (h as usize, w as usize, c as usize, frames as usize);
+    let tokens = frames * h * w;
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    let (scales, mask) = (SharedConst(scales), SharedConst(mask));
+    let total = lanes as usize * tokens;
+    for_each_run(total, 16, total * c, move |first, count| {
+        let (src, dst, scales, mask) = (src, dst, scales, mask);
+        for p in first..first + count {
+            let (lane, tok) = (p / tokens, p % tokens);
+            let frame = tok / (h * w);
+            let mut scale = weight;
+            if !scales.0.is_null() {
+                scale *= *scales.0.add(lane * frames + frame);
+            }
+            if !mask.0.is_null() && mf > 0 && mh > 0 && mw > 0 {
+                let (mh, mw) = (mh as usize, mw as usize);
+                let plane = mask.0.add((frame % mf as usize) * mh * mw);
+                // Sample at pixel centers, clamping the border as in CUDA.
+                let axis = |i: usize, from: usize, to: usize| {
+                    let v = ((i as f32 + 0.5) * (from as f32 / to as f32) - 0.5).max(0.0);
+                    let lo = (v as usize).min(from - 1);
+                    (lo, (lo + 1).min(from - 1), v - lo as f32)
+                };
+                let (x0, x1, dx) = axis(tok % w, mw, w);
+                let (y0, y1, dy) = axis(tok / w % h, mh, h);
+                let row = |y| {
+                    let a = *plane.add(y * mw + x0);
+                    a + dx * (*plane.add(y * mw + x1) - a)
+                };
+                let top = row(y0);
+                scale *= top + dy * (row(y1) - top);
+            }
+            if accumulate != 0 && scale == 0.0 {
+                continue;
+            }
+            let input = src.0.add((lane % src_b.max(1) as usize) * src_stride as usize + tok * c);
+            let output = dst.0.add(lane * dst_stride as usize + (offset as usize + tok) * c);
+            for k in 0..c {
+                let value = scale * bf(*input.add(k));
+                *output.add(k) = to_bf(if accumulate != 0 { value + bf(*output.add(k)) } else { value });
+            }
+        }
+    });
+}
+
+pub(crate) unsafe fn dk_avgpool2x_nhwc_bf16(
+    src: *const c_void, dst: *mut c_void, n: i32, h: i32, w: i32, c: i32, _stream: *mut c_void,
+) {
+    if n <= 0 || h < 2 || w < 2 || c <= 0 {
+        return;
+    }
+    let (h, w, c) = (h as usize, w as usize, c as usize);
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    let pixels = n as usize * (h / 2) * (w / 2);
+    for_each_run(pixels, 16, pixels * c * 4, move |first, count| {
+        let (src, dst) = (src, dst);
+        for p in first..first + count {
+            let row = p / (w / 2);
+            let y = row / (h / 2) * h + 2 * (row % (h / 2));
+            let top = src.0.add((y * w + 2 * (p % (w / 2))) * c);
+            let bottom = top.add(w * c);
+            for k in 0..c {
+                let a = bf(*top.add(k)) + bf(*top.add(c + k));
+                let b = bf(*bottom.add(k)) + bf(*bottom.add(c + k));
+                *dst.0.add(p * c + k) = to_bf((a + b) * 0.25);
+            }
+        }
+    });
+}
+
 pub(crate) unsafe fn dk_quick_gelu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, _stream: *mut c_void) {
     map_bf16(x_bf16, out_bf16, n, |v| v / (1.0 + (-1.702 * v).exp()));
+}
+
+pub(crate) unsafe fn dk_gelu_exact_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
+    map_bf16(x, y, n, gelu_exact);
+}
+
+pub(crate) unsafe fn dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
+    map_bf16(x, y, n, gelu_tanh);
+}
+
+pub(crate) unsafe fn dk_flux_mlp_act_strided_bf16(
+    src: *const c_void, src_stride: i64, dst: *mut c_void, dst_stride: i64,
+    rows: i64, dim: i32, act_type: i32, _stream: *mut c_void,
+) {
+    if rows <= 0 || dim <= 0 {
+        return;
+    }
+    let (rows, dim) = (rows as usize, dim as usize);
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    for_each_run(rows, 4, rows * dim * 8, move |first, count| {
+        let (src, dst) = (src, dst);
+        for r in first..first + count {
+            let input = src.0.add(r * src_stride as usize);
+            let output = dst.0.add(r * dst_stride as usize);
+            for c in 0..dim {
+                let x = bf(*input.add(c));
+                *output.add(c) = to_bf(match act_type {
+                    1 => silu(x) * bf(*input.add(dim + c)),
+                    2 => silu(bf(*input.add(dim + c))) * x,
+                    _ => gelu_tanh(x),
+                });
+            }
+        }
+    });
 }
 
 pub(crate) unsafe fn dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, _stream: *mut c_void) {
@@ -469,6 +587,127 @@ pub(crate) unsafe fn dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: 
     });
 }
 
+/// Rotate adjacent pairs in place or into a strided destination. RMS weights span
+/// one head in mode 1 and the entire row in mode 2.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_rms_rope_2x2_strided_bf16(
+    src: *const c_void, src_b: i64, src_s: i64, weight: *const c_void,
+    freqs: *const f32, freqs_b: i32, rot_pairs: i32,
+    dst: *mut c_void, dst_b: i64, dst_s: i64,
+    batch: i32, seq: i32, heads: i32, head_dim: i32, mode: i32, eps: f32, _stream: *mut c_void,
+) {
+    if batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0 {
+        return;
+    }
+    let (seq, hd) = (seq as usize, head_dim as usize);
+    let rows = batch as usize * seq;
+    let dim = heads as usize * hd;
+    let width = if mode == 1 { hd } else { dim };
+    let (src, dst) = (SharedConst(src.cast::<u16>()), Shared(dst.cast::<u16>()));
+    let (freqs, weight) = (SharedConst(freqs), SharedConst(weight.cast::<u16>()));
+    for_each_run(rows, 4, rows * dim * 4, move |first, count| {
+        let (src, dst, freqs, weight) = (src, dst, freqs, weight);
+        for row in first..first + count {
+            let (b, s) = ((row / seq) as i64, (row % seq) as i64);
+            let x = src.0.offset((b * src_b + s * src_s) as isize);
+            let out = dst.0.offset((b * dst_b + s * dst_s) as isize);
+            let freq_row = (row / seq % freqs_b.max(1) as usize) * seq + row % seq;
+            for start in (0..dim).step_by(width) {
+                let inv = if mode == 1 || mode == 2 {
+                    let sum = (0..width).map(|i| bf(*x.add(start + i)).powi(2)).sum::<f32>();
+                    1.0 / (sum / width as f32 + eps).sqrt()
+                } else {
+                    1.0
+                };
+                let read = |i: usize| {
+                    let v = bf(*x.add(start + i)) * inv;
+                    if (mode == 1 || mode == 2) && !weight.0.is_null() {
+                        v * bf(*weight.0.add(i))
+                    } else {
+                        v
+                    }
+                };
+                for pair in 0..width / 2 {
+                    let i = pair * 2;
+                    let (a, b) = (read(i), read(i + 1));
+                    let p = (i % hd) / 2;
+                    let (u, v) = if !freqs.0.is_null() && (p as i32) < rot_pairs {
+                        let f = freqs.0.add((freq_row * rot_pairs as usize + p) * 4);
+                        (a.mul_add(*f, b * *f.add(1)), a.mul_add(*f.add(2), b * *f.add(3)))
+                    } else {
+                        (a, b)
+                    };
+                    *out.add(start + i) = to_bf(u);
+                    *out.add(start + i + 1) = to_bf(v);
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_gated_residual_adaln_bf16(
+    x: *mut c_void,
+    branch: *const c_void,
+    branch_b_stride: i64,
+    branch_s_stride: i64,
+    gate: *const c_void,
+    gate_b_stride: i64,
+    gate_s_stride: i64,
+    base_gate: *const c_void,
+    mod_s: i32,
+    b_count: i32,
+    s_count: i32,
+    dim: i32,
+    _stream: *mut c_void,
+) {
+    if b_count <= 0 || s_count <= 0 || dim <= 0 {
+        return;
+    }
+    let (s_count, dim) = (s_count as usize, dim as usize);
+    let rows = b_count as usize * s_count;
+    let (x, branch) = (Shared(x.cast::<u16>()), SharedConst(branch.cast::<u16>()));
+    let (gate, base) = (SharedConst(gate.cast::<u16>()), SharedConst(base_gate.cast::<u16>()));
+    for_each_run(rows, 4, rows * dim * 6, move |first, count| {
+        let (x, branch, gate, base) = (x, branch, gate, base);
+        for row in first..first + count {
+            let (b, s) = ((row / s_count) as i64, (row % s_count) as i64);
+            let ms = s % i64::from(mod_s.max(1));
+            let src = branch.0.offset((b * branch_b_stride + s * branch_s_stride) as isize);
+            let dst = x.0.add(row * dim);
+            for c in 0..dim {
+                let mut g = if gate.0.is_null() {
+                    if base.0.is_null() { 1.0 } else { 0.0 }
+                } else {
+                    bf(*gate.0.offset((b * gate_b_stride + ms * gate_s_stride) as isize).add(c))
+                };
+                if !base.0.is_null() {
+                    g += bf(*base.0.add(c));
+                }
+                *dst.add(c) = to_bf(bf(*src.add(c)).mul_add(g, bf(*dst.add(c))));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_layer_norm_bf16(
+    x: *const c_void,
+    w: *const c_void,
+    b: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: i64,
+    eps: f32,
+    stream: *mut c_void,
+) {
+    use std::ptr::null;
+    dk_layernorm_adaln_bf16(
+        x, w, b, null(), 0, 0, null(), 0, 0, null(), null(), 1, out,
+        1, rows, dim, eps, stream,
+    );
+}
+
 /// LayerNorm of each of `b_count * s_count` rows with BF16 weight and bias, then
 /// `y * (1 + scale) + shift` when any of the four modulation tensors is given. `shift` and
 /// `scale` are read at `b * b_stride + (s % mod_s) * s_stride`; the base tensors are one row.
@@ -489,11 +728,12 @@ pub(crate) unsafe fn dk_layernorm_adaln_bf16(
     mod_s: i32,
     out_bf16: *mut c_void,
     b_count: i32,
-    s_count: i32,
-    dim: i32,
+    s_count: impl Into<i64>,
+    dim: impl Into<i64>,
     eps: f32,
     _stream: *mut c_void,
 ) {
+    let (s_count, dim) = (s_count.into(), dim.into());
     if b_count <= 0 || s_count <= 0 || dim <= 0 {
         return;
     }

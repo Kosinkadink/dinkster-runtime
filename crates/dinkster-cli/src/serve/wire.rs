@@ -520,7 +520,7 @@ pub(super) fn parse_control_slots_from_request(
             .unwrap_or_else(|| format!("control_slot_{i}_hint"));
         let (hint_shape, hint_f32) =
             match pview.optional_f32_or_ipc(&hint_name, Some((be, ipc_scope)))? {
-                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                Some((sh, vec)) => (sh, Some(dinkster_models::unified::ConditioningBuffer::shared(vec))),
                 None => (Vec::new(), None),
             };
 
@@ -531,7 +531,7 @@ pub(super) fn parse_control_slots_from_request(
             .unwrap_or_else(|| format!("control_slot_{i}_uncond_hint"));
         let (uncond_hint_shape, uncond_hint_f32) =
             match pview.optional_f32_or_ipc(&uc_name, Some((be, ipc_scope)))? {
-                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                Some((sh, vec)) => (sh, Some(dinkster_models::unified::ConditioningBuffer::shared(vec))),
                 None => (Vec::new(), None),
             };
 
@@ -1314,21 +1314,3 @@ pub fn compute_asset_digest(path: &Path) -> Result<(PathBuf, String)> {
 
     Ok((canon, format!("{h:016x}")))
 }
-
-pub(super) fn hash_token_prefix(ids: &[i64], tags: &[i64]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64 ^ ((ids.len() as u64) << 32) ^ (tags.len() as u64);
-    for &id in ids {
-        for b in id.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    for &tg in tags {
-        for b in tg.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
-}
-

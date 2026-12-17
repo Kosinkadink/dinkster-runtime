@@ -244,6 +244,10 @@ def main() -> None:
         failures.append(
             f"Mode B2 PP2 per-token cos = {pp2['hidden_states_per_token_cos']:.6f} < 0.9999"
         )
+    if float(pp2["bf16_f32_activations_vs_1gpu_per_token_cos"]) < 0.99999:
+        failures.append(
+            f"Mode B2 PP2 with FP32 activations, per-token cos = {pp2['bf16_f32_activations_vs_1gpu_per_token_cos']:.6f} < 0.99999"
+        )
     if float(tt["tp2_turn_taking_vs_resident_tp2_cos"]) < 0.99999:
         failures.append(
             f"Mode B2 turn-taking TP2 vs resident TP2 cos low: {tt['tp2_turn_taking_vs_resident_tp2_cos']}"

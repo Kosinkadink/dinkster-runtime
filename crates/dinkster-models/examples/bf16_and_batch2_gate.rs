@@ -691,7 +691,6 @@ fn run_unpruned_bf16_gate(ckpts: &Checkpoints, steps: usize) -> Result<serde_jso
             &attn,
             None,
         )?;
-        d1.share_adaln_cache_from(&d0);
         let rp = d0.refine_text_embeds_with_context(&mut ctx0, &q_pos, pos_ids.len())?;
         let rn = d0.refine_text_embeds_with_context(&mut ctx0, &q_neg, neg_ids.len())?;
         let sc = StepCond {

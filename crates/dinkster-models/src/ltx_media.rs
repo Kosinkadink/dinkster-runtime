@@ -21,7 +21,7 @@ use crate::autoencoder_kl::{
     GroupNormSpec, IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_f32, dk_bias_add_residual_bf16, dk_clamp_scale_f32, dk_conv1d_f32,
     dk_conv_transpose1d_f32, dk_groupnorm_silu_nhwc_bf16, dk_nchw_to_nhwc_bf16,
@@ -29,8 +29,7 @@ use dinkster_kernels::{
     dk_upsample2x_nearest_nhwc_bf16,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
-use dinkster_nn::{BlobBuilder, BlobSink};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::TorchCpuGenerator;
 use half::bf16;
@@ -43,34 +42,12 @@ use std::sync::Arc;
 // Shared LTX Helpers (`LinearBf16`, `Conv3dBf16`, `PixelNorm`, `Patchify(4,1)`)
 // ============================================================================
 
-fn upload_blob_vmm(
-    backend: &Arc<CudaBackend>,
-    st: &SafetensorsFile,
-    builder: BlobBuilder,
-) -> Result<ResidentWeights> {
-    let blob_vec = builder.finish_vec();
-    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
-    if !blob_vec.is_empty() {
-        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let _ = stream;
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
+fn pack_f32(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
+    let (offset, dst) = sink.alloc_aligned_slice(st.meta(key)?.numel() * 4);
+    if !dst.is_empty() {
+        dst.copy_from_slice(bytemuck::cast_slice(&st.read_f32_vec(key)?));
     }
-    if backend.memory_telemetry().is_integrated {
-        let _ = st.evict_os_page_cache();
-    }
-    Ok(weights_vmm)
+    Ok(offset)
 }
 
 #[derive(Debug, Clone)]
@@ -93,13 +70,11 @@ fn pack_linear_bf16(
         &[o, i, 1, 1] | &[o, i, 1, 1, 1] => (o, i),
         other => bail!("Unexpected Linear weight shape at {w_key}: {:?}", other),
     };
-    let len = st.bf16_byte_len(&w_key)?;
-    let (w_bf16_off, dst) = builder.alloc_aligned_slice(len);
-    st.write_bf16_into(&w_key, dst)?;
+    let w_bf16_off = pack_bf16(st, &w_key, builder)?;
 
     let b_key = format!("{prefix}.bias");
     let b_f32_off = if st.contains(&b_key) {
-        Some(builder.push_pod(&st.read_f32_vec(&b_key)?))
+        Some(pack_f32(st, &b_key, builder)?)
     } else {
         None
     };
@@ -130,14 +105,13 @@ fn pack_swiglu_cat_bf16(
     }
     let mlp_dim = gm.shape[0];
     let in_dim = gm.shape[1];
-    let g_bytes = st.read_bf16_bytes(&g_key)?;
-    let u_bytes = st.read_bf16_bytes(&u_key)?;
-    // `dk_swiglu_bf16` expects `[rows, 2 * mlp_dim]` where first `mlp_dim` is `gate` (`silu(gate) * up`)!
-    // Interleave rows? Wait: `dk_swiglu_bf16(x, out, rows, half_dim)` reads `gate = row[0..half_dim]`,
-    // `up = row[half_dim..2*half_dim]`, which equals stacking `[W_gate; W_up]` (`[2 * mlp_dim, in_dim]`)!
-    let (w_bf16_off, dst) = builder.alloc_aligned_slice(g_bytes.len() + u_bytes.len());
-    dst[..g_bytes.len()].copy_from_slice(&g_bytes);
-    dst[g_bytes.len()..].copy_from_slice(&u_bytes);
+    // The fused kernel reads the gate and up projections as consecutive halves.
+    let len = st.bf16_byte_len(&g_key)?;
+    let (w_bf16_off, dst) = builder.alloc_aligned_slice(2 * len);
+    if !dst.is_empty() {
+        st.write_bf16_into(&g_key, &mut dst[..len])?;
+        st.write_bf16_into(&u_key, &mut dst[len..])?;
+    }
     Ok((
         LinearBf16Spec {
             in_dim,
@@ -250,24 +224,27 @@ fn pack_conv3d_ndhwc_bf16(
     );
     let k_vol = kt * kh * kw;
     let k_col = k_vol * c_in;
-    let raw = st.read_bf16_bytes(&w_key)?;
     let (w_bf16_off, dst_bytes) = builder.alloc_aligned_slice(c_out * k_col * 2);
-    let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
-    dst_u16
-        .par_chunks_mut(k_col)
-        .enumerate()
-        .for_each(|(co, row)| {
-            let src_co = &raw[co * k_col * 2..(co + 1) * k_col * 2];
-            for ci in 0..c_in {
-                let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
-                for kv in 0..k_vol {
-                    row[kv * c_in + ci] = u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+    if !dst_bytes.is_empty() {
+        let raw = st.read_bf16_bytes(&w_key)?;
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        dst_u16
+            .par_chunks_mut(k_col)
+            .enumerate()
+            .for_each(|(co, row)| {
+                let src_co = &raw[co * k_col * 2..(co + 1) * k_col * 2];
+                for ci in 0..c_in {
+                    let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
+                    for kv in 0..k_vol {
+                        row[kv * c_in + ci] =
+                            u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+                    }
                 }
-            }
-        });
+            });
+    }
     let b_key = format!("{eff}.bias");
     let b_f32_off = if st.contains(&b_key) {
-        Some(builder.push_pod(&st.read_f32_vec(&b_key)?))
+        Some(pack_f32(st, &b_key, builder)?)
     } else {
         None
     };
@@ -621,14 +598,12 @@ enum LtxVideoDecoderVariant {
     Conv3d(LtxConv3dDecoderSpec),
 }
 
-fn pack_rms_weight_bf16(
-    st: &SafetensorsFile,
-    key: &str,
-    builder: &mut impl BlobSink,
-) -> Result<usize> {
+fn pack_bf16(st: &SafetensorsFile, key: &str, builder: &mut impl BlobSink) -> Result<usize> {
     let len = st.bf16_byte_len(key)?;
     let (off, dst) = builder.alloc_aligned_slice(len);
-    st.write_bf16_into(key, dst)?;
+    if !dst.is_empty() {
+        st.write_bf16_into(key, dst)?;
+    }
     Ok(off)
 }
 
@@ -638,12 +613,12 @@ fn pack_det_na_block(
     kernel: [usize; 3],
     builder: &mut impl BlobSink,
 ) -> Result<DetNaBlockSpec> {
-    let norm1_bf16_off = pack_rms_weight_bf16(st, &format!("{prefix}.norm1.weight"), builder)?;
+    let norm1_bf16_off = pack_bf16(st, &format!("{prefix}.norm1.weight"), builder)?;
     let qkv = pack_linear_bf16(st, &format!("{prefix}.attn.qkv"), builder)?;
     let dim = qkv.in_dim;
     let heads = dim / 64;
     let proj = pack_linear_bf16(st, &format!("{prefix}.attn.proj"), builder)?;
-    let norm2_bf16_off = pack_rms_weight_bf16(st, &format!("{prefix}.norm2.weight"), builder)?;
+    let norm2_bf16_off = pack_bf16(st, &format!("{prefix}.norm2.weight"), builder)?;
     let (w_gate_up, mlp_dim) = pack_swiglu_cat_bf16(
         st,
         &format!("{prefix}.mlp.w_gate"),
@@ -914,7 +889,8 @@ pub struct LtxVideoVaeEngine {
     latent_std: [f32; 128],
     decoder: LtxVideoDecoderVariant,
     encoder: Option<LtxConv3dEncoderSpec>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 }
@@ -924,6 +900,39 @@ impl LtxVideoVaeEngine {
         let path = ckpt_path.as_ref();
         let st = SafetensorsFile::open(path)
             .with_context(|| format!("Failed to open LTX Video VAE {:?}", path))?;
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let ((latent_mean, latent_std, decoder, encoder), weights, weight_bytes) =
+            BlockStreamer::build_checkpoint_block(
+                backend,
+                &st,
+                "ltx_video_vae.weights",
+                layout,
+                |st, writer| Self::pack(st, writer),
+            )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            latent_mean,
+            latent_std,
+            decoder,
+            encoder,
+            weights,
+            weight_bytes,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(
+        [f32; 128],
+        [f32; 128],
+        LtxVideoDecoderVariant,
+        Option<LtxConv3dEncoderSpec>,
+    )> {
+        let path = st.path();
         let pfx = if st.contains("per_channel_statistics.mean-of-means") {
             ""
         } else if st.contains("vae.per_channel_statistics.mean-of-means") {
@@ -949,12 +958,8 @@ impl LtxVideoVaeEngine {
         latent_mean.copy_from_slice(&mean_v);
         latent_std.copy_from_slice(&std_v);
 
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-
-        // Pack Shared 3D Causal Encoder if present
-        let encoder = if has_conv_pfx(&st, &format!("{pfx}encoder.conv_in")) {
-            let conv_in =
-                pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
+        let encoder = if has_conv_pfx(st, &format!("{pfx}encoder.conv_in")) {
+            let conv_in = pack_conv3d_ndhwc_bf16(st, &format!("{pfx}encoder.conv_in"), builder)?;
             let stride_table: &[(usize, [usize; 3], usize)] = &[
                 (1, [1, 2, 2], 256),
                 (3, [2, 1, 1], 512),
@@ -967,22 +972,22 @@ impl LtxVideoVaeEngine {
             loop {
                 let res0 = format!("{pfx}encoder.down_blocks.{si}.res_blocks.0.conv1");
                 let ds_conv = format!("{pfx}encoder.down_blocks.{si}.conv");
-                if has_conv_pfx(&st, &res0) {
+                if has_conv_pfx(st, &res0) {
                     let mut rbs = Vec::new();
                     let mut ri = 0usize;
                     while has_conv_pfx(
-                        &st,
+                        st,
                         &format!("{pfx}encoder.down_blocks.{si}.res_blocks.{ri}.conv1"),
                     ) {
                         let c1 = pack_conv3d_ndhwc_bf16(
-                            &st,
+                            st,
                             &format!("{pfx}encoder.down_blocks.{si}.res_blocks.{ri}.conv1"),
-                            &mut builder,
+                            builder,
                         )?;
                         let c2 = pack_conv3d_ndhwc_bf16(
-                            &st,
+                            st,
                             &format!("{pfx}encoder.down_blocks.{si}.res_blocks.{ri}.conv2"),
-                            &mut builder,
+                            builder,
                         )?;
                         cur_c = c2.c_out;
                         rbs.push(LtxResBlock3dSpec {
@@ -993,11 +998,11 @@ impl LtxVideoVaeEngine {
                         ri += 1;
                     }
                     stages.push(LtxConv3dEncStage::ResBlocks(rbs));
-                } else if has_conv_pfx(&st, &ds_conv) {
+                } else if has_conv_pfx(st, &ds_conv) {
                     let conv = pack_conv3d_ndhwc_bf16(
-                        &st,
+                        st,
                         &format!("{pfx}encoder.down_blocks.{si}.conv"),
-                        &mut builder,
+                        builder,
                     )?;
                     let (_, stride, out_c) = stride_table
                         .iter()
@@ -1016,8 +1021,7 @@ impl LtxVideoVaeEngine {
                 }
                 si += 1;
             }
-            let conv_out =
-                pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
+            let conv_out = pack_conv3d_ndhwc_bf16(st, &format!("{pfx}encoder.conv_out"), builder)?;
             Some(LtxConv3dEncoderSpec {
                 conv_in,
                 stages,
@@ -1029,7 +1033,7 @@ impl LtxVideoVaeEngine {
 
         // Pack Decoder (`NADiffusionDecoder` in LTX-2.4/2.5 vs `Conv3d` in LTX-2.3)
         let decoder = if st.contains(&format!("{pfx}decoder.det_stages.0.0.attn.qkv.weight")) {
-            let conv_in = pack_linear_bf16(&st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
+            let conv_in = pack_linear_bf16(st, &format!("{pfx}decoder.conv_in"), builder)?;
             let stage_cfg: &[([usize; 3], [usize; 3])] = &[
                 ([3, 7, 7], [1, 2, 2]),
                 ([3, 7, 7], [2, 1, 1]),
@@ -1044,18 +1048,15 @@ impl LtxVideoVaeEngine {
                     "{pfx}decoder.det_stages.{si}.{bi}.attn.qkv.weight"
                 )) {
                     blks.push(pack_det_na_block(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.det_stages.{si}.{bi}"),
                         kern,
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
-                let proj = pack_linear_bf16(
-                    &st,
-                    &format!("{pfx}decoder.upsamples.{si}.proj"),
-                    &mut builder,
-                )?;
+                let proj =
+                    pack_linear_bf16(st, &format!("{pfx}decoder.upsamples.{si}.proj"), builder)?;
                 let p_vol = stride[0] * stride[1] * stride[2];
                 let c_out = proj.out_dim / p_vol;
                 det_stages.push((
@@ -1068,22 +1069,20 @@ impl LtxVideoVaeEngine {
                 ));
             }
 
-            let conv_in_x_t =
-                pack_linear_bf16(&st, &format!("{pfx}decoder.conv_in_x_t"), &mut builder)?;
-            let shared_mod_t1000 = precompute_na_diff_shared_mod_t1000(&st, pfx)?;
+            let conv_in_x_t = pack_linear_bf16(st, &format!("{pfx}decoder.conv_in_x_t"), builder)?;
+            let shared_mod_t1000 = precompute_na_diff_shared_mod_t1000(st, pfx)?;
 
             let mut diff_blocks = Vec::new();
             let mut di = 0usize;
             while st.contains(&format!("{pfx}decoder.diff_blocks.{di}.attn.qkv.weight")) {
                 let dp = format!("{pfx}decoder.diff_blocks.{di}");
-                let context_proj =
-                    pack_linear_bf16(&st, &format!("{dp}.context_proj"), &mut builder)?;
+                let context_proj = pack_linear_bf16(st, &format!("{dp}.context_proj"), builder)?;
                 let sst_vec = st.read_f32_vec(&format!("{dp}.scale_shift_table"))?;
                 let mut sst = [[0.0f32; 256]; 7];
                 for r in 0..7 {
                     sst[r].copy_from_slice(&sst_vec[r * 256..(r + 1) * 256]);
                 }
-                let det = pack_det_na_block(&st, &dp, [11, 11, 11], &mut builder)?;
+                let det = pack_det_na_block(st, &dp, [11, 11, 11], builder)?;
                 diff_blocks.push(DiffNaBlockSpec {
                     context_proj,
                     scale_shift_table: sst,
@@ -1092,8 +1091,8 @@ impl LtxVideoVaeEngine {
                 di += 1;
             }
             let norm_out_bf16_off =
-                pack_rms_weight_bf16(&st, &format!("{pfx}decoder.norm_out.weight"), &mut builder)?;
-            let conv_out = pack_linear_bf16(&st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+                pack_bf16(st, &format!("{pfx}decoder.norm_out.weight"), builder)?;
+            let conv_out = pack_linear_bf16(st, &format!("{pfx}decoder.conv_out"), builder)?;
 
             LtxVideoDecoderVariant::NaDiffusion(NaDiffusionDecoderSpec {
                 conv_in,
@@ -1104,9 +1103,8 @@ impl LtxVideoVaeEngine {
                 norm_out_bf16_off,
                 conv_out,
             })
-        } else if has_conv_pfx(&st, &format!("{pfx}decoder.up_blocks.0.res_blocks.0.conv1")) {
-            let conv_in =
-                pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
+        } else if has_conv_pfx(st, &format!("{pfx}decoder.up_blocks.0.res_blocks.0.conv1")) {
+            let conv_in = pack_conv3d_ndhwc_bf16(st, &format!("{pfx}decoder.conv_in"), builder)?;
             let up_table: &[(usize, [usize; 3], usize)] = &[
                 (1, [2, 2, 2], 2),
                 (3, [2, 2, 2], 1),
@@ -1119,22 +1117,22 @@ impl LtxVideoVaeEngine {
             loop {
                 let res0 = format!("{pfx}decoder.up_blocks.{si}.res_blocks.0.conv1");
                 let up_conv = format!("{pfx}decoder.up_blocks.{si}.conv");
-                if has_conv_pfx(&st, &res0) {
+                if has_conv_pfx(st, &res0) {
                     let mut rbs = Vec::new();
                     let mut ri = 0usize;
                     while has_conv_pfx(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up_blocks.{si}.res_blocks.{ri}.conv1"),
                     ) {
                         let c1 = pack_conv3d_ndhwc_bf16(
-                            &st,
+                            st,
                             &format!("{pfx}decoder.up_blocks.{si}.res_blocks.{ri}.conv1"),
-                            &mut builder,
+                            builder,
                         )?;
                         let c2 = pack_conv3d_ndhwc_bf16(
-                            &st,
+                            st,
                             &format!("{pfx}decoder.up_blocks.{si}.res_blocks.{ri}.conv2"),
-                            &mut builder,
+                            builder,
                         )?;
                         cur_c = c2.c_out;
                         rbs.push(LtxResBlock3dSpec {
@@ -1145,11 +1143,11 @@ impl LtxVideoVaeEngine {
                         ri += 1;
                     }
                     stages.push(LtxConv3dDecStage::ResBlocks(rbs));
-                } else if has_conv_pfx(&st, &up_conv) {
+                } else if has_conv_pfx(st, &up_conv) {
                     let conv = pack_conv3d_ndhwc_bf16(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up_blocks.{si}.conv"),
-                        &mut builder,
+                        builder,
                     )?;
                     let (_, stride, mult) = up_table
                         .iter()
@@ -1171,8 +1169,7 @@ impl LtxVideoVaeEngine {
                 }
                 si += 1;
             }
-            let conv_out =
-                pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+            let conv_out = pack_conv3d_ndhwc_bf16(st, &format!("{pfx}decoder.conv_out"), builder)?;
             LtxVideoDecoderVariant::Conv3d(LtxConv3dDecoderSpec {
                 conv_in,
                 stages,
@@ -1185,18 +1182,7 @@ impl LtxVideoVaeEngine {
             );
         };
 
-        let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            latent_mean,
-            latent_std,
-            decoder,
-            encoder,
-            weights_vmm,
-            scratch_vmm: None,
-            scratch_cap: 0,
-        })
+        Ok((latent_mean, latent_std, decoder, encoder))
     }
 
     pub fn latent_mean(&self) -> &[f32; 128] {
@@ -1492,12 +1478,12 @@ impl LtxVideoVaeEngine {
         let ctx_bytes = align(max_rows * 256 * 2);
         let total_ws = max_x_bytes * 2 + max_big_bytes * 2 + ctx_bytes;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)?;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         unsafe {
@@ -1779,10 +1765,10 @@ impl LtxVideoVaeEngine {
             .max(b * t_lat * h_lat * w_lat * 4096 * 2)
             .max(16 << 20);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_out_bytes)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         cur = exec_conv3d_ndhwc_tiled_gpu(
             &self.backend,
@@ -1977,10 +1963,10 @@ impl LtxVideoVaeEngine {
             .max(b * cur_t * (cur_h / 2).max(1) * (cur_w / 2).max(1) * 512 * 2)
             .max(16 << 20);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_out_bytes)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         cur = exec_conv3d_ndhwc_tiled_gpu(
             &self.backend,
@@ -2173,7 +2159,7 @@ impl LtxVideoVaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "ltx_video_vae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes.max(self.scratch_cap),
             Vec::new(),
         )
@@ -2186,7 +2172,7 @@ impl ParkableStage for LtxVideoVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -2195,12 +2181,12 @@ impl ParkableStage for LtxVideoVaeEngine {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -2230,35 +2216,70 @@ pub struct LtxLatentUpscalerEngine {
     mid: LtxMidUpsampler,
     post_blocks: Vec<LtxUpscalerResBlock>,
     final_conv: Conv3dNdhwcSpec,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
 }
 
 impl LtxLatentUpscalerEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let (
+            (initial_conv, initial_norm, pre_blocks, mid, post_blocks, final_conv),
+            weights,
+            weight_bytes,
+        ) = BlockStreamer::build_checkpoint_block(
+            backend,
+            &st,
+            "ltx_latent_upscaler.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            initial_conv,
+            initial_norm,
+            pre_blocks,
+            mid,
+            post_blocks,
+            final_conv,
+            weights,
+            weight_bytes,
+        })
+    }
 
-        let initial_conv = pack_conv3d_ndhwc_bf16(&st, "initial_conv", &mut builder)?;
-        let initial_norm = pack_groupnorm_f32(&st, "initial_norm", 32, 1e-5, &mut builder)?;
+    fn pack<B: BlobSink>(
+        st: &SafetensorsFile,
+        builder: &mut B,
+    ) -> Result<(
+        Conv3dNdhwcSpec,
+        GroupNormSpec,
+        Vec<LtxUpscalerResBlock>,
+        LtxMidUpsampler,
+        Vec<LtxUpscalerResBlock>,
+        Conv3dNdhwcSpec,
+    )> {
+        let initial_conv = pack_conv3d_ndhwc_bf16(st, "initial_conv", builder)?;
+        let initial_norm = pack_groupnorm_f32(st, "initial_norm", 32, 1e-5, builder)?;
 
-        let pack_rb_list =
-            |list_name: &str, b: &mut BlobBuilder| -> Result<Vec<LtxUpscalerResBlock>> {
-                let mut out = Vec::new();
-                let mut i = 0usize;
-                while st.contains(&format!("{list_name}.{i}.conv1.weight")) {
-                    let p = format!("{list_name}.{i}");
-                    out.push(LtxUpscalerResBlock {
-                        conv1: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv1"), b)?,
-                        norm1: pack_groupnorm_f32(&st, &format!("{p}.norm1"), 32, 1e-5, b)?,
-                        conv2: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv2"), b)?,
-                        norm2: pack_groupnorm_f32(&st, &format!("{p}.norm2"), 32, 1e-5, b)?,
-                    });
-                    i += 1;
-                }
-                Ok(out)
-            };
+        let pack_rb_list = |list_name: &str, b: &mut B| -> Result<Vec<LtxUpscalerResBlock>> {
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while st.contains(&format!("{list_name}.{i}.conv1.weight")) {
+                let p = format!("{list_name}.{i}");
+                out.push(LtxUpscalerResBlock {
+                    conv1: pack_conv3d_ndhwc_bf16(st, &format!("{p}.conv1"), b)?,
+                    norm1: pack_groupnorm_f32(st, &format!("{p}.norm1"), 32, 1e-5, b)?,
+                    conv2: pack_conv3d_ndhwc_bf16(st, &format!("{p}.conv2"), b)?,
+                    norm2: pack_groupnorm_f32(st, &format!("{p}.norm2"), 32, 1e-5, b)?,
+                });
+                i += 1;
+            }
+            Ok(out)
+        };
 
-        let pre_blocks = pack_rb_list("res_blocks", &mut builder)?;
+        let pre_blocks = pack_rb_list("res_blocks", builder)?;
         let up_pfx = if st.contains("upsampler.0.weight") {
             "upsampler.0"
         } else if st.contains("upsampler.conv.weight") {
@@ -2268,25 +2289,21 @@ impl LtxLatentUpscalerEngine {
         };
         let up_meta = st.meta(&format!("{up_pfx}.weight"))?;
         let mid = if up_meta.shape.len() == 4 {
-            LtxMidUpsampler::Spatial2x(pack_conv2d_nhwc_bf16(&st, up_pfx, &mut builder)?)
+            LtxMidUpsampler::Spatial2x(pack_conv2d_nhwc_bf16(st, up_pfx, builder)?)
         } else {
-            LtxMidUpsampler::Temporal2x(pack_conv3d_ndhwc_bf16(&st, up_pfx, &mut builder)?)
+            LtxMidUpsampler::Temporal2x(pack_conv3d_ndhwc_bf16(st, up_pfx, builder)?)
         };
-        let post_blocks = pack_rb_list("post_upsample_res_blocks", &mut builder)?;
-        let final_conv = pack_conv3d_ndhwc_bf16(&st, "final_conv", &mut builder)?;
+        let post_blocks = pack_rb_list("post_upsample_res_blocks", builder)?;
+        let final_conv = pack_conv3d_ndhwc_bf16(st, "final_conv", builder)?;
 
-        let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
+        Ok((
             initial_conv,
             initial_norm,
             pre_blocks,
             mid,
             post_blocks,
             final_conv,
-            weights_vmm,
-        })
+        ))
     }
 
     pub fn is_temporal(&self) -> bool {
@@ -2334,11 +2351,11 @@ impl LtxLatentUpscalerEngine {
         };
         let max_vox = (b * f_out * h_out * w_out).max(b * f_in * h_in * w_in);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, (max_vox * 4096 * 2).max(16 << 20))?;
         let gn_vmm = VmmAllocation::alloc(&self.backend, (max_vox * 1024 * 2).max(4 << 20))?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
 
         let run_gn = |buf: &[u16],
@@ -2561,7 +2578,7 @@ impl LtxLatentUpscalerEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "ltx_latent_upscaler",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -2574,15 +2591,15 @@ impl ParkableStage for LtxLatentUpscalerEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        self.weights_vmm.park()
+        self.weights.park_to_pinned_host()
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -2703,7 +2720,7 @@ fn pack_vocoder_snake_act1d(
     st: &SafetensorsFile,
     pfx: &str,
     ch: usize,
-    b: &mut BlobBuilder,
+    b: &mut impl BlobSink,
 ) -> Result<VocoderSnakeAct1dSpec> {
     let alpha_key = if st.contains(&format!("{pfx}.act.alpha")) {
         format!("{pfx}.act.alpha")
@@ -2715,8 +2732,8 @@ fn pack_vocoder_snake_act1d(
     } else {
         format!("{pfx}.beta")
     };
-    let alpha_f32_off = b.push_pod(&st.read_f32_vec(&alpha_key)?);
-    let beta_f32_off = b.push_pod(&st.read_f32_vec(&beta_key)?);
+    let alpha_f32_off = pack_f32(st, &alpha_key, b)?;
+    let beta_f32_off = pack_f32(st, &beta_key, b)?;
 
     let up_f = st.read_f32_vec(&format!("{pfx}.upsample.filter"))?;
     let up_k = up_f.len();
@@ -2752,12 +2769,12 @@ fn pack_vocoder_snake_act1d(
 fn pack_bigvgan_net(
     st: &SafetensorsFile,
     pfx: &str,
-    b: &mut BlobBuilder,
+    b: &mut impl BlobSink,
 ) -> Result<BigVGanNetSpec> {
     let pre_meta = st.meta(&format!("{pfx}.conv_pre.weight"))?;
     let initial_ch = pre_meta.shape[0];
-    let conv_pre_w = b.push_pod(&st.read_f32_vec(&format!("{pfx}.conv_pre.weight"))?);
-    let conv_pre_b = b.push_pod(&st.read_f32_vec(&format!("{pfx}.conv_pre.bias"))?);
+    let conv_pre_w = pack_f32(st, &format!("{pfx}.conv_pre.weight"), b)?;
+    let conv_pre_b = pack_f32(st, &format!("{pfx}.conv_pre.bias"), b)?;
 
     let mut stages = Vec::new();
     let mut cur_ch = initial_ch;
@@ -2781,8 +2798,8 @@ fn pack_bigvgan_net(
             4 => 2,
             other => other / 2,
         };
-        let up_w_off = b.push_pod(&st.read_f32_vec(&up_w_key)?);
-        let up_b_off = b.push_pod(&st.read_f32_vec(&format!("{up_pfx}.bias"))?);
+        let up_w_off = pack_f32(st, &up_w_key, b)?;
+        let up_b_off = pack_f32(st, &format!("{up_pfx}.bias"), b)?;
 
         let res_ks = [3usize, 7, 11];
         let mut rbs_vec = Vec::with_capacity(3);
@@ -2793,12 +2810,12 @@ fn pack_bigvgan_net(
             let mut convs2 = [(0usize, 0usize); 3];
             for d_i in 0..3 {
                 convs1[d_i] = (
-                    b.push_pod(&st.read_f32_vec(&format!("{rp}.convs1.{d_i}.weight"))?),
-                    b.push_pod(&st.read_f32_vec(&format!("{rp}.convs1.{d_i}.bias"))?),
+                    pack_f32(st, &format!("{rp}.convs1.{d_i}.weight"), b)?,
+                    pack_f32(st, &format!("{rp}.convs1.{d_i}.bias"), b)?,
                 );
                 convs2[d_i] = (
-                    b.push_pod(&st.read_f32_vec(&format!("{rp}.convs2.{d_i}.weight"))?),
-                    b.push_pod(&st.read_f32_vec(&format!("{rp}.convs2.{d_i}.bias"))?),
+                    pack_f32(st, &format!("{rp}.convs2.{d_i}.weight"), b)?,
+                    pack_f32(st, &format!("{rp}.convs2.{d_i}.bias"), b)?,
                 );
             }
             let act_pfx = |idx: usize| {
@@ -2852,9 +2869,9 @@ fn pack_bigvgan_net(
         format!("{pfx}.activation_post")
     };
     let act_post = pack_vocoder_snake_act1d(st, &post_act_pfx, cur_ch, b)?;
-    let conv_post_w = b.push_pod(&st.read_f32_vec(&format!("{pfx}.conv_post.weight"))?);
+    let conv_post_w = pack_f32(st, &format!("{pfx}.conv_post.weight"), b)?;
     let conv_post_b = if st.contains(&format!("{pfx}.conv_post.bias")) {
-        Some(b.push_pod(&st.read_f32_vec(&format!("{pfx}.conv_post.bias"))?))
+        Some(pack_f32(st, &format!("{pfx}.conv_post.bias"), b)?)
     } else {
         None
     };
@@ -2884,7 +2901,8 @@ pub struct LtxAudioVaeEngine {
     backend: Arc<CudaBackend>,
     audio_vae: LtxAudioVae2dSpec,
     vocoder: Option<VocoderBweSpec>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
 }
 
 impl LtxAudioVaeEngine {
@@ -2892,9 +2910,32 @@ impl LtxAudioVaeEngine {
         let path = ckpt_path.as_ref();
         let st = SafetensorsFile::open(path)
             .with_context(|| format!("Failed to open LTX Audio VAE {:?}", path))?;
-        let ap = if has_conv_pfx(&st, "audio_vae.decoder.conv_in") {
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let ((audio_vae, vocoder), weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            &st,
+            "ltx_audio_vae.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            audio_vae,
+            vocoder,
+            weights,
+            weight_bytes,
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(LtxAudioVae2dSpec, Option<VocoderBweSpec>)> {
+        let path = st.path();
+        let ap = if has_conv_pfx(st, "audio_vae.decoder.conv_in") {
             "audio_vae."
-        } else if has_conv_pfx(&st, "decoder.conv_in") {
+        } else if has_conv_pfx(st, "decoder.conv_in") {
             ""
         } else {
             bail!(
@@ -2913,63 +2954,59 @@ impl LtxAudioVaeEngine {
         mean_of_means.copy_from_slice(&mm);
         std_of_means.copy_from_slice(&sm);
 
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
-        let dec_conv_in =
-            pack_conv2d_audio_bf16(&st, &format!("{ap}decoder.conv_in"), &mut builder)?;
-        let dec_mid1 = pack_audio_res2d(&st, &format!("{ap}decoder.mid.block_1"), &mut builder)?;
-        let dec_mid2 = pack_audio_res2d(&st, &format!("{ap}decoder.mid.block_2"), &mut builder)?;
+        let dec_conv_in = pack_conv2d_audio_bf16(st, &format!("{ap}decoder.conv_in"), builder)?;
+        let dec_mid1 = pack_audio_res2d(st, &format!("{ap}decoder.mid.block_1"), builder)?;
+        let dec_mid2 = pack_audio_res2d(st, &format!("{ap}decoder.mid.block_2"), builder)?;
 
         let mut num_up = 0usize;
-        while has_conv_pfx(&st, &format!("{ap}decoder.up.{num_up}.block.0.conv1")) {
+        while has_conv_pfx(st, &format!("{ap}decoder.up.{num_up}.block.0.conv1")) {
             num_up += 1;
         }
         let mut dec_ups = Vec::with_capacity(num_up);
         for lvl in (0..num_up).rev() {
             let mut blks = Vec::new();
             let mut bi = 0usize;
-            while has_conv_pfx(&st, &format!("{ap}decoder.up.{lvl}.block.{bi}.conv1")) {
+            while has_conv_pfx(st, &format!("{ap}decoder.up.{lvl}.block.{bi}.conv1")) {
                 blks.push(pack_audio_res2d(
-                    &st,
+                    st,
                     &format!("{ap}decoder.up.{lvl}.block.{bi}"),
-                    &mut builder,
+                    builder,
                 )?);
                 bi += 1;
             }
-            let up_conv = if has_conv_pfx(&st, &format!("{ap}decoder.up.{lvl}.upsample.conv")) {
+            let up_conv = if has_conv_pfx(st, &format!("{ap}decoder.up.{lvl}.upsample.conv")) {
                 Some(pack_conv2d_audio_bf16(
-                    &st,
+                    st,
                     &format!("{ap}decoder.up.{lvl}.upsample.conv"),
-                    &mut builder,
+                    builder,
                 )?)
             } else {
                 None
             };
             dec_ups.push((blks, up_conv));
         }
-        let dec_conv_out =
-            pack_conv2d_audio_bf16(&st, &format!("{ap}decoder.conv_out"), &mut builder)?;
+        let dec_conv_out = pack_conv2d_audio_bf16(st, &format!("{ap}decoder.conv_out"), builder)?;
 
-        let enc = if has_conv_pfx(&st, &format!("{ap}encoder.conv_in")) {
-            let conv_in =
-                pack_conv2d_audio_bf16(&st, &format!("{ap}encoder.conv_in"), &mut builder)?;
+        let enc = if has_conv_pfx(st, &format!("{ap}encoder.conv_in")) {
+            let conv_in = pack_conv2d_audio_bf16(st, &format!("{ap}encoder.conv_in"), builder)?;
             let mut downs = Vec::new();
             let mut lvl = 0usize;
-            while has_conv_pfx(&st, &format!("{ap}encoder.down.{lvl}.block.0.conv1")) {
+            while has_conv_pfx(st, &format!("{ap}encoder.down.{lvl}.block.0.conv1")) {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while has_conv_pfx(&st, &format!("{ap}encoder.down.{lvl}.block.{bi}.conv1")) {
+                while has_conv_pfx(st, &format!("{ap}encoder.down.{lvl}.block.{bi}.conv1")) {
                     blks.push(pack_audio_res2d(
-                        &st,
+                        st,
                         &format!("{ap}encoder.down.{lvl}.block.{bi}"),
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
-                let ds = if has_conv_pfx(&st, &format!("{ap}encoder.down.{lvl}.downsample.conv")) {
+                let ds = if has_conv_pfx(st, &format!("{ap}encoder.down.{lvl}.downsample.conv")) {
                     Some(pack_conv2d_audio_bf16(
-                        &st,
+                        st,
                         &format!("{ap}encoder.down.{lvl}.downsample.conv"),
-                        &mut builder,
+                        builder,
                     )?)
                 } else {
                     None
@@ -2977,10 +3014,9 @@ impl LtxAudioVaeEngine {
                 downs.push((blks, ds));
                 lvl += 1;
             }
-            let mid1 = pack_audio_res2d(&st, &format!("{ap}encoder.mid.block_1"), &mut builder)?;
-            let mid2 = pack_audio_res2d(&st, &format!("{ap}encoder.mid.block_2"), &mut builder)?;
-            let conv_out =
-                pack_conv2d_audio_bf16(&st, &format!("{ap}encoder.conv_out"), &mut builder)?;
+            let mid1 = pack_audio_res2d(st, &format!("{ap}encoder.mid.block_1"), builder)?;
+            let mid2 = pack_audio_res2d(st, &format!("{ap}encoder.mid.block_2"), builder)?;
+            let conv_out = pack_conv2d_audio_bf16(st, &format!("{ap}encoder.conv_out"), builder)?;
             Some(LtxAudioEnc2dSpec {
                 conv_in,
                 downs,
@@ -2993,12 +3029,11 @@ impl LtxAudioVaeEngine {
         };
 
         let vocoder = if st.contains("vocoder.vocoder.conv_pre.weight") {
-            let base_16k = pack_bigvgan_net(&st, "vocoder.vocoder", &mut builder)?;
+            let base_16k = pack_bigvgan_net(st, "vocoder.vocoder", builder)?;
             let (bwe_48k, stft_off, mel_b, res_off, res_k) =
                 if st.contains("vocoder.bwe_generator.conv_pre.weight") {
-                    let bwe = pack_bigvgan_net(&st, "vocoder.bwe_generator", &mut builder)?;
-                    let stft = builder
-                        .push_pod(&st.read_f32_vec("vocoder.mel_stft.stft_fn.forward_basis")?);
+                    let bwe = pack_bigvgan_net(st, "vocoder.bwe_generator", builder)?;
+                    let stft = pack_f32(st, "vocoder.mel_stft.stft_fn.forward_basis", builder)?;
                     let mb = st.read_f32_vec("vocoder.mel_stft.mel_basis")?;
                     let rf: Vec<f32> = if st.contains("vocoder.resampler.filter") {
                         st.read_f32_vec("vocoder.resampler.filter")?
@@ -3045,11 +3080,8 @@ impl LtxAudioVaeEngine {
             None
         };
 
-        let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            audio_vae: LtxAudioVae2dSpec {
+        Ok((
+            LtxAudioVae2dSpec {
                 mean_of_means,
                 std_of_means,
                 dec_conv_in,
@@ -3060,8 +3092,7 @@ impl LtxAudioVaeEngine {
                 enc,
             },
             vocoder,
-            weights_vmm,
-        })
+        ))
     }
 
     /// Executes a 2D Causal Conv (`causality_axis = height = T_mel`: `pad = (left=1, right=1, top=2, bottom=0)` for `3x3`)
@@ -3273,7 +3304,7 @@ impl LtxAudioVaeEngine {
         let max_f = 64usize;
         let slot_bytes = ((b * max_t * max_f * 512 * 2) + 4095) & !4095;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws = VmmAllocation::alloc(
             &self.backend,
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 8 * max_t * max_f * 4),
@@ -3281,7 +3312,7 @@ impl LtxAudioVaeEngine {
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         let target_t = (t_lat * 4).saturating_sub(3).max(1);
         let mel_out = unsafe {
@@ -3871,8 +3902,8 @@ impl LtxAudioVaeEngine {
         let stream = backend.compute_stream();
         let _ = stream;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let w_base = weights.as_ptr() as *const u8;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
 
         unsafe {
             let (x_low, t_low) = Self::exec_bigvgan_net_gpu(
@@ -4057,7 +4088,7 @@ impl LtxAudioVaeEngine {
         let max_t = t_mel + 8;
         let slot_bytes = ((b * max_t * 64 * 512 * 2) + 4095) & !4095;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws = VmmAllocation::alloc(
             &self.backend,
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 16 * max_t * 64 * 4),
@@ -4065,7 +4096,7 @@ impl LtxAudioVaeEngine {
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         unsafe {
             let mut cur = ws.ptr_offset(0);
@@ -4209,7 +4240,7 @@ impl LtxAudioVaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "ltx_audio_vae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -4222,14 +4253,14 @@ impl ParkableStage for LtxAudioVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        self.weights_vmm.park()
+        self.weights.park_to_pinned_host()
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }

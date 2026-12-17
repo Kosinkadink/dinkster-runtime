@@ -3,7 +3,7 @@
 use super::*;
 pub use crate::weight_arena::AddressLease;
 use crate::shared_host::{
-    insert_shared_checkpoint, lookup_shared_checkpoint, CachedCheckpointEntry, DiskBlockRepacker,
+    checkpoint_slot, CachedCheckpointEntry, DiskBlockRepacker,
     DiskSourceStamp, HostSliceHandle, SharedCheckpointKey, SharedHostWeights,
 };
 use crate::weight_arena::{PagingScope, SharedArena, WeightArena};
@@ -74,6 +74,8 @@ impl HostBlocks {
     fn hold(&self) -> Result<HostBlocksHold> {
         let mut held = self.held.lock().unwrap();
         if held.readers == 0 {
+            // Two CPU handles may start together after eviction. Only one should rebuild the blocks.
+            let _save = self.host.lock_save();
             let n = self.host.num_blocks();
             let whole: Vec<(usize, usize, usize)> =
                 (0..n).map(|i| (i, 0, self.host.packed_len(i))).collect();
@@ -690,6 +692,34 @@ impl BlockStreamer {
         ))
     }
 
+    /// A checkpoint read as a single block by `hold_all`. Include the final padding
+    /// counted by `SliceBlobWriter` even when the last tensor ends mid-alignment.
+    pub fn build_checkpoint_block<Spec: Clone + Send + Sync + 'static>(
+        backend: &Arc<CudaBackend>,
+        st: &SafetensorsFile,
+        role: &str,
+        layout: WindowBlobSink<'_>,
+        pack: impl Fn(&SafetensorsFile, &mut SliceBlobWriter<'_>) -> Result<Spec>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<(Spec, Self, usize)> {
+        let bytes = layout.next_offset();
+        let (mut specs, weights) = Self::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            role,
+            &[bytes],
+            0,
+            move |st, _, writer| pack(st, writer),
+        )?;
+        Ok((
+            specs.pop().context("missing checkpoint block")?,
+            weights,
+            bytes,
+        ))
+    }
+
     /// Checkpoint-backed `BlockStreamer` constructor that:
     /// 1. Deduplicates packed host backing (`1x` `Arc<SharedHostWeights>`) across multiple GPUs
     ///    and concurrent model handles loading the same checkpoint & role in this process.
@@ -712,26 +742,37 @@ impl BlockStreamer {
             + 'static,
     {
         let stamp = DiskSourceStamp::capture(ckpt_path.as_ref())?;
+        let host_in_place = backend.computes_in_host_memory();
         let key = SharedCheckpointKey {
+            host_in_place,
             stamp: stamp.clone(),
             role_tag: role_tag.to_string(),
             block_caps: block_caps_bytes.to_vec(),
         };
         let pack_arc = Arc::new(pack_fn);
 
-        if backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated {
-            if let Some(cached) = lookup_shared_checkpoint(&key) {
-                if let Some(specs_ref) = cached.specs_any.downcast_ref::<Vec<Spec>>() {
-                    let specs = specs_ref.clone();
-                    let streamer = Self::attach_to_cached_checkpoint(
-                        backend,
-                        block_caps_bytes,
-                        headroom_bytes,
-                        Arc::clone(&cached),
-                        &pack_arc,
-                    )?;
+        let slot = (host_in_place
+            || (backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated))
+            .then(|| checkpoint_slot(key));
+        // Only a complete entry is published. A failed pack leaves the slot reusable.
+        let loading = slot.as_ref().map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(cached) = loading.as_ref().and_then(|entry| entry.upgrade()) {
+            if let Some(specs) = cached.specs_any.downcast_ref::<Vec<Spec>>() {
+                drop(loading);
+                let specs = specs.clone();
+                if host_in_place {
+                    let mut streamer = Self::from_host_blocks(backend, Arc::clone(&cached.host))?;
+                    streamer._cached_checkpoint = Some(cached);
                     return Ok((specs, streamer));
                 }
+                let streamer = Self::attach_to_cached_checkpoint(
+                    backend,
+                    block_caps_bytes,
+                    headroom_bytes,
+                    cached,
+                    &pack_arc,
+                )?;
+                return Ok((specs, streamer));
             }
         }
 
@@ -749,25 +790,11 @@ impl BlockStreamer {
             }
         };
 
-        if let Some((specs, streamer)) =
+        let built = if let Some((specs, streamer)) =
             Self::build_host_in_place(backend, block_caps_bytes, &pack_for_st)?
         {
-            drop(st);
-            dinkster_safetensors::release_open_file_pages();
-            if let Some(shared_host) = streamer.shared_host_weights() {
-                let p_for_repack = Arc::clone(&pack_arc);
-                shared_host.set_disk_repacker(Arc::new(DiskBlockRepacker {
-                    stamp,
-                    repack_fn: Box::new(move |st_file, idx, sw| {
-                        let _ = p_for_repack(st_file, idx, sw)?;
-                        Ok(())
-                    }),
-                }));
-            }
-            return Ok((specs, streamer));
-        }
-
-        if let Some((specs, mut streamer, block_ops, linear_scratch_shapes)) =
+            Some((specs, streamer, Vec::new(), Vec::new()))
+        } else {
             Self::build_paged_inner(
                 backend,
                 block_caps_bytes,
@@ -776,7 +803,8 @@ impl BlockStreamer {
                 false,
                 &pack_for_st,
             )?
-        {
+        };
+        if let Some((specs, mut streamer, block_ops, linear_scratch_shapes)) = built {
             drop(st);
             dinkster_safetensors::release_open_file_pages();
             if let Some(shared_host) = streamer.shared_host_weights() {
@@ -795,7 +823,9 @@ impl BlockStreamer {
                     linear_scratch_shapes,
                     specs_any: Arc::new(specs.clone()),
                 });
-                insert_shared_checkpoint(key, &entry);
+                if let Some(mut slot) = loading {
+                    *slot = Arc::downgrade(&entry);
+                }
                 streamer._cached_checkpoint = Some(entry);
             }
             return Ok((specs, streamer));
@@ -1095,6 +1125,14 @@ impl BlockStreamer {
         }
     }
 
+    /// Snapshot of packed RAM backing this stream and its stem. Other model
+    /// handles can share the same bytes, and pressure can release them later.
+    pub fn held_checkpoint_bytes(&self) -> usize {
+        use dinkster_hal::HostRamReclaimer;
+        self.shared_host_weights().map_or(0, |h| h.held_host_bytes())
+            + self.stem.as_ref().map_or(0, |s| s.held_checkpoint_bytes())
+    }
+
     /// Keeps blocks that are read in place in host memory there for a pass.
     fn hold_host_blocks(&self) -> Result<Option<HostBlocksHold>> {
         match &self.resident_storage {
@@ -1157,6 +1195,11 @@ impl BlockStreamer {
             host.set_host_block(idx, len, buf);
             specs.push(sp);
         }
+        Ok(Some((specs, Self::from_host_blocks(backend, host)?)))
+    }
+
+    fn from_host_blocks(backend: &Arc<CudaBackend>, host: Arc<SharedHostWeights>) -> Result<Self> {
+        let num_blocks = host.num_blocks();
         let dma_done = [
             GpuEvent::new_on(backend)?,
             GpuEvent::new_on(backend)?,
@@ -1167,29 +1210,26 @@ impl BlockStreamer {
             GpuEvent::new_on(backend)?,
             GpuEvent::new_on(backend)?,
         ];
-        Ok(Some((
-            specs,
-            Self {
-                backend: Arc::clone(backend),
-                num_blocks,
-                num_resident: num_blocks,
-                resident_storage: ResidentStorage::Host(HostBlocks::new(host)),
-                stream_slots: Vec::new(),
-                host_slots: None,
-                offloaded_pinned: None,
-                offloaded_blobs: Vec::new(),
-                parked_mirror: None,
-                dma_done,
-                compute_done,
-                graph_buckets: Vec::new(),
-                graph_tick: 0,
-                residency_epoch: 0,
-                skip_next_entry_govern: false,
-                arena_epoch: 0,
-                _cached_checkpoint: None,
-                stem: None,
-            },
-        )))
+        Ok(Self {
+            backend: Arc::clone(backend),
+            num_blocks,
+            num_resident: num_blocks,
+            resident_storage: ResidentStorage::Host(HostBlocks::new(host)),
+            stream_slots: Vec::new(),
+            host_slots: None,
+            offloaded_pinned: None,
+            offloaded_blobs: Vec::new(),
+            parked_mirror: None,
+            dma_done,
+            compute_done,
+            graph_buckets: Vec::new(),
+            graph_tick: 0,
+            residency_epoch: 0,
+            skip_next_entry_govern: false,
+            arena_epoch: 0,
+            _cached_checkpoint: None,
+            stem: None,
+        })
     }
 
     /// Builds the streamer on a `WeightArena` when the device can map pages into a reserved
@@ -2298,8 +2338,9 @@ impl BlockStreamer {
         if self.in_weight_arena() {
             self.hold_resident()
         } else {
-            self.all_resident_ptrs()
-                .ok_or_else(|| anyhow::anyhow!("the weights are not all where the backend reads them"))
+            self.try_resident_ptrs()?.ok_or_else(|| {
+                anyhow::anyhow!("the weights are not all where the backend reads them")
+            })
         }
     }
 
@@ -3313,21 +3354,25 @@ impl BlockStreamer {
     /// that would otherwise take weights off the device is answered by other holders or
     /// refused. Drop it before allocating a workspace that the weights should make room for.
     pub fn all_resident_ptrs(&self) -> Option<ResidentPtrs> {
+        // A failed probe falls back to a pass, which reports the reload error.
+        self.try_resident_ptrs().ok().flatten()
+    }
+
+    /// Distinguishes a streamed pass from a failed reload on a host-memory backend.
+    pub fn try_resident_ptrs(&self) -> Result<Option<ResidentPtrs>> {
         // The lease is taken first, so the arena cannot shrink between the check and it.
         let lease = self.hold_addresses();
-        // Blocks read in place that cannot be brought into host memory are not resident;
-        // the pass that follows reports why.
-        let host = self.hold_host_blocks().ok()?;
+        let host = self.hold_host_blocks()?;
         if self.num_resident() == self.num_blocks {
-            Some(ResidentPtrs {
+            Ok(Some(ResidentPtrs {
                 ptrs: (0..self.num_blocks)
                     .map(|i| self.resident_storage.block_ptr(i))
                     .collect(),
                 _lease: lease,
                 _host: host,
-            })
+            }))
         } else {
-            None
+            Ok(None)
         }
     }
 

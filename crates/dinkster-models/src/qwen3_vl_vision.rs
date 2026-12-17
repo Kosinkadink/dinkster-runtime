@@ -20,7 +20,7 @@ use dinkster_kernels::{
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_nn::{weights_in_use, BlobSink, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
-use half::bf16;
+use half::{bf16, f16};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -280,6 +280,82 @@ fn vision_block_caps(st: &SafetensorsFile, arch: &Qwen3VlVisionArch) -> Result<V
     Ok(caps)
 }
 
+/// Bilinear interpolation of the learned position grid `table`, `[side * side, d]`, to `grid_h`
+/// by `grid_w`, in the order of the patches: `MERGE_SIZE` by `MERGE_SIZE` groups, row-major
+/// within a group.
+///
+/// The reference interpolates in the type the checkpoint stores the table in and widens the
+/// result: over a 16-bit table it rounds each corner's weight, each weighted corner and each
+/// partial sum to 16 bits. `dtype` is that type and the same is done here, since the
+/// embeddings the tower returns move by a hundredth of their size when a BF16 table is
+/// interpolated in 32-bit floats.
+fn interpolate_position_grid(
+    table: &[f32],
+    side: usize,
+    d: usize,
+    dtype: DType,
+    grid_h: usize,
+    grid_w: usize,
+) -> Vec<f32> {
+    // `torch.linspace(0, side - 1, n)` in f32, as the reference computes it.
+    let line = |n: usize| -> Vec<(usize, usize, f32)> {
+        (0..n)
+            .map(|i| {
+                let v = if n == 1 {
+                    0.0f32
+                } else {
+                    let step = (side - 1) as f32 / (n - 1) as f32;
+                    // linspace fills the second half from the end, which keeps the
+                    // last point exact.
+                    if i < n / 2 {
+                        i as f32 * step
+                    } else {
+                        (side - 1) as f32 - (n - 1 - i) as f32 * step
+                    }
+                };
+                let lo = v as usize;
+                let hi = (lo + 1).min(side - 1);
+                (lo, hi, v - lo as f32)
+            })
+            .collect()
+    };
+    let rows = line(grid_h);
+    let cols = line(grid_w);
+    let round: fn(f32) -> f32 = match dtype {
+        DType::BF16 => |v| bf16::from_f32(v).to_f32(),
+        DType::F16 => |v| f16::from_f32(v).to_f32(),
+        _ => |v| v,
+    };
+    let mut out = vec![0.0f32; grid_h * grid_w * d];
+    let mut at = 0usize;
+    for br in 0..grid_h / MERGE_SIZE {
+        for bc in 0..grid_w / MERGE_SIZE {
+            for ir in 0..MERGE_SIZE {
+                for ic in 0..MERGE_SIZE {
+                    let (r0, r1, dh) = rows[br * MERGE_SIZE + ir];
+                    let (c0, c1, dw) = cols[bc * MERGE_SIZE + ic];
+                    let corners = [
+                        (r0 * side + c0, (1.0 - dh) * (1.0 - dw)),
+                        (r0 * side + c1, (1.0 - dh) * dw),
+                        (r1 * side + c0, dh * (1.0 - dw)),
+                        (r1 * side + c1, dh * dw),
+                    ];
+                    let dst = &mut out[at * d..(at + 1) * d];
+                    for (idx, w) in corners {
+                        let w = round(w);
+                        let src = &table[idx * d..(idx + 1) * d];
+                        for (o, s) in dst.iter_mut().zip(src) {
+                            *o = round(*o + round(s * w));
+                        }
+                    }
+                    at += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What the vision tower returns for one image or frame pair of `grid_h` by `grid_w`
 /// patches: one row of the language model's width per `MERGE_SIZE` by `MERGE_SIZE` patches.
 #[derive(Debug, Clone)]
@@ -299,6 +375,8 @@ pub struct Qwen3VlVisionTower {
     /// The learned position embeddings, `[pos_grid_side^2, hidden_size]`. They are
     /// interpolated on the host for each grid, so they hold no device memory.
     pos_embed: Vec<f32>,
+    /// The type the checkpoint stores `pos_embed` in. PyTorch interpolates the table in it.
+    pos_embed_dtype: DType,
     specs: Vec<VisionBlockSpec>,
     streamer: BlockStreamer,
     ws: ManagedWorkspace,
@@ -312,7 +390,9 @@ impl Qwen3VlVisionTower {
         let Some(arch) = Qwen3VlVisionArch::detect(&st)? else {
             return Ok(None);
         };
-        let pos_embed = st.read_f32_vec(&format!("{}pos_embed.weight", arch.key_prefix))?;
+        let pos_embed_key = format!("{}pos_embed.weight", arch.key_prefix);
+        let pos_embed = st.read_f32_vec(&pos_embed_key)?;
+        let pos_embed_dtype = st.meta(&pos_embed_key)?.dtype;
         let caps = vision_block_caps(&st, &arch)?;
         let arch_for_pack = arch.clone();
         let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
@@ -328,6 +408,7 @@ impl Qwen3VlVisionTower {
             backend: Arc::clone(backend),
             arch,
             pos_embed,
+            pos_embed_dtype,
             specs,
             streamer,
             ws: ManagedWorkspace::new(backend),
@@ -343,62 +424,15 @@ impl Qwen3VlVisionTower {
         self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
     }
 
-    /// Bilinear interpolation of the learned position grid to `grid_h` by `grid_w`, in the
-    /// order of the patches: `MERGE_SIZE` by `MERGE_SIZE` groups, row-major within a group.
     fn position_embeddings(&self, grid_h: usize, grid_w: usize) -> Vec<f32> {
-        let side = self.arch.pos_grid_side;
-        let d = self.arch.hidden_size;
-        // `torch.linspace(0, side - 1, n)` in f32, as the reference computes it.
-        let line = |n: usize| -> Vec<(usize, usize, f32)> {
-            (0..n)
-                .map(|i| {
-                    let v = if n == 1 {
-                        0.0f32
-                    } else {
-                        let step = (side - 1) as f32 / (n - 1) as f32;
-                        // linspace fills the second half from the end, which keeps the
-                        // last point exact.
-                        if i < n / 2 {
-                            i as f32 * step
-                        } else {
-                            (side - 1) as f32 - (n - 1 - i) as f32 * step
-                        }
-                    };
-                    let lo = v as usize;
-                    let hi = (lo + 1).min(side - 1);
-                    (lo, hi, v - lo as f32)
-                })
-                .collect()
-        };
-        let rows = line(grid_h);
-        let cols = line(grid_w);
-        let mut out = vec![0.0f32; grid_h * grid_w * d];
-        let mut at = 0usize;
-        for br in 0..grid_h / MERGE_SIZE {
-            for bc in 0..grid_w / MERGE_SIZE {
-                for ir in 0..MERGE_SIZE {
-                    for ic in 0..MERGE_SIZE {
-                        let (r0, r1, dh) = rows[br * MERGE_SIZE + ir];
-                        let (c0, c1, dw) = cols[bc * MERGE_SIZE + ic];
-                        let corners = [
-                            (r0 * side + c0, (1.0 - dh) * (1.0 - dw)),
-                            (r0 * side + c1, (1.0 - dh) * dw),
-                            (r1 * side + c0, dh * (1.0 - dw)),
-                            (r1 * side + c1, dh * dw),
-                        ];
-                        let dst = &mut out[at * d..(at + 1) * d];
-                        for (idx, w) in corners {
-                            let src = &self.pos_embed[idx * d..(idx + 1) * d];
-                            for (o, s) in dst.iter_mut().zip(src) {
-                                *o += s * w;
-                            }
-                        }
-                        at += 1;
-                    }
-                }
-            }
-        }
-        out
+        interpolate_position_grid(
+            &self.pos_embed,
+            self.arch.pos_grid_side,
+            self.arch.hidden_size,
+            self.pos_embed_dtype,
+            grid_h,
+            grid_w,
+        )
     }
 
     /// Rotary tables `[patches, head_dim / 2]`: the first half of a row turns by the
@@ -702,4 +736,28 @@ pub(crate) fn to_bf16_bytes(values: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&bf16::from_f32(*v).to_bits().to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expected rows are `Qwen35VisionModel.fast_pos_embed_interpolate` of the reference
+    /// over this table as a BF16 tensor, for a grid of 2 by 4.
+    #[test]
+    fn position_grid_is_interpolated_in_the_tables_type() {
+        let table = [
+            -2.453125f32, 1.1875, 5.78125, -0.98828125, 0.59375, 2.34375, 3.125, -2.171875,
+            -2.546875, -3.65625, -5.4375, -1.0390625, -6.1875, 2.015625, -3.96875, -4.09375,
+            -2.59375, -1.6953125,
+        ];
+        let in_bf16 = [
+            -2.453125f32, 1.1875, 3.03125, -0.263671875, -6.1875, 2.015625, -4.71875, -2.0625,
+            4.0625, 0.12109375, 0.59375, 2.34375, -3.53125, -3.296875, -2.59375, -1.6953125,
+        ];
+        assert_eq!(interpolate_position_grid(&table, 3, 2, DType::BF16, 2, 4), in_bf16);
+        // The same table in 32-bit floats lands between BF16 values.
+        let in_f32 = interpolate_position_grid(&table, 3, 2, DType::F32, 2, 4);
+        assert!((in_f32[2] - 3.0364585).abs() < 1e-5, "{}", in_f32[2]);
+    }
 }

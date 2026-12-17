@@ -431,6 +431,12 @@ pub unsafe fn allreduce_tp_sum_f32_to_bf16(
     Ok(())
 }
 
+/// Where a rank's part of a row-sharded linear's output is, before the ranks add theirs up.
+enum RowTpPartial {
+    F32(*mut f32),
+    Bf16(*mut c_void),
+}
+
 /// Executes a `RowShardAllReduce` linear layer (`o_proj` or `down_proj`) on `be`, writing the
 /// local partial GEMM directly into `clique.large_rank_ptr(rank)` (non-P2P mapped DDR) or
 /// `slot_ptr(rank, rank)` (direct P2P HBM) when it fits (zero intermediate D2D copy!) and summing
@@ -453,8 +459,7 @@ pub unsafe fn exec_linear_row_tp(
     scratch: &LinearScratch,
 ) -> Result<()> {
     let count = m * spec.out_features;
-    let world_size = clique.world_size();
-    if world_size <= 1 {
+    if clique.world_size() <= 1 {
         let epilogue = if residual_bf16.is_null() {
             EpilogueMode::None
         } else {
@@ -478,6 +483,87 @@ pub unsafe fn exec_linear_row_tp(
             scratch,
         );
     }
+    let partial = exec_linear_row_tp_partial(
+        be,
+        clique,
+        rank,
+        spec,
+        blob_base,
+        x,
+        m,
+        input_act,
+        norm_w,
+        eps,
+        partial_fallback_buf,
+        scratch,
+    )?;
+    match partial {
+        RowTpPartial::F32(part) => {
+            allreduce_tp_sum_f32_to_bf16(be, clique, rank, part, residual_bf16, dst, count)
+        }
+        RowTpPartial::Bf16(part) => {
+            allreduce_tp_sum_bf16(be, clique, rank, part, residual_bf16, dst, count)
+        }
+    }
+}
+
+/// Launches a rank's part of a row-sharded linear once, as `exec_linear_row_tp` launches it,
+/// and nothing that waits for another rank. A product's first launch on a device sets up its
+/// kernels, and that must not happen while the device's stream waits for another rank whose
+/// thread is copying between the devices: the two calls block each other in the driver. A
+/// tensor parallel pass therefore launches its products with this, waits for them, and only
+/// then meets the other ranks.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn prewarm_linear_row_tp(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    spec: &LinearSpec,
+    blob_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    input_act: InputAct,
+    norm_w: *const c_void,
+    eps: f32,
+    partial_fallback_buf: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    exec_linear_row_tp_partial(
+        be,
+        clique,
+        rank,
+        spec,
+        blob_base,
+        x,
+        m,
+        input_act,
+        norm_w,
+        eps,
+        partial_fallback_buf,
+        scratch,
+    )
+    .map(|_| ())
+}
+
+/// Queues this rank's part of a row-sharded linear's output for a clique of more than one
+/// rank, and returns where it is written.
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_linear_row_tp_partial(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    spec: &LinearSpec,
+    blob_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    input_act: InputAct,
+    norm_w: *const c_void,
+    eps: f32,
+    partial_fallback_buf: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<RowTpPartial> {
+    let count = m * spec.out_features;
+    let world_size = clique.world_size();
 
     // For Dense BF16 layers (`o_proj`, `down_proj`), always reduce FP32 partials across peers
     // (`allreduce_tp_sum_f32_to_bf16`) before rounding to BF16 ONCE:
@@ -563,15 +649,7 @@ pub unsafe fn exec_linear_row_tp(
             };
             let partial_f32_dst = f32_ring_or_slot.unwrap_or(f32_fallback);
             be.gemm_bf16_f32_raw(x_eff, w_ptr, bias_f32, partial_f32_dst, m, n, k, 1.0, 0.0)?;
-            return allreduce_tp_sum_f32_to_bf16(
-                be,
-                clique,
-                rank,
-                partial_f32_dst,
-                residual_bf16,
-                dst,
-                count,
-            );
+            return Ok(RowTpPartial::F32(partial_f32_dst));
         } else {
             exec_linear(
                 be,
@@ -597,15 +675,7 @@ pub unsafe fn exec_linear_row_tp(
                 count as i64,
                 stream,
             );
-            return allreduce_tp_sum_f32_to_bf16(
-                be,
-                clique,
-                rank,
-                partial_f32_dst,
-                residual_bf16,
-                dst,
-                count,
-            );
+            return Ok(RowTpPartial::F32(partial_f32_dst));
         }
     }
 
@@ -640,7 +710,7 @@ pub unsafe fn exec_linear_row_tp(
         partial_dst,
         scratch,
     )?;
-    allreduce_tp_sum_bf16(be, clique, rank, partial_dst, residual_bf16, dst, count)
+    Ok(RowTpPartial::Bf16(partial_dst))
 }
 
 // ============================================================================
