@@ -93,9 +93,8 @@ struct Spare {
 struct State {
     held: [usize; USES],
     spare: Vec<Spare>,
-    /// Context of the request in progress and the bytes it still wants; pages that context
-    /// unmaps meanwhile are kept as spares up to this much.
-    wanted: Option<(usize, usize)>,
+    // Includes handles taken from the list until the driver maps or releases them.
+    spare_bytes: usize,
     /// Active `PoolRequest` nesting depth per context `(ctx, depth)`, so nested requests
     /// inside a reclaimer do not release an outer request's spare handles prematurely.
     request_depth: Vec<(usize, usize)>,
@@ -104,7 +103,7 @@ struct State {
 
 impl State {
     fn total(&self) -> usize {
-        self.held.iter().sum::<usize>() + self.spare.iter().map(|s| s.bytes).sum::<usize>()
+        self.held.iter().sum::<usize>() + self.spare_bytes
     }
 }
 
@@ -137,6 +136,9 @@ static POOLS: Mutex<Vec<Weak<PhysicalVmmPool>>> = Mutex::new(Vec::new());
 static KERNEL_FALLBACK_PROBE: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
 thread_local! {
+    // Reclaim callbacks are synchronous. An unrelated lane returning pages to
+    // the driver must not donate them to a concurrent allocation instead.
+    static WANTED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     static ELASTIC_REFIT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ELASTIC_FAIL_USED_BYTES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
@@ -331,7 +333,8 @@ impl PhysicalVmmPool {
         let beside = beside_local.max(beside_pool);
         let safety = headroom.saturating_add(256 << 20);
         let from_budget = if tel.local_budget_bytes > 0 {
-            tel.local_budget_bytes.saturating_sub(beside.saturating_add(safety))
+            tel.local_budget_bytes
+                .saturating_sub(beside.saturating_add(safety))
         } else {
             usize::MAX
         };
@@ -376,7 +379,7 @@ impl PhysicalVmmPool {
     pub fn stats(&self) -> PoolStats {
         let (held, spare_bytes, peak_bytes) = {
             let st = self.state.lock().unwrap();
-            (st.held, st.spare.iter().map(|s| s.bytes).sum(), st.peak)
+            (st.held, st.spare_bytes, st.peak)
         };
         PoolStats {
             held,
@@ -463,12 +466,7 @@ impl PhysicalVmmPool {
     /// application is asked first: what it keeps loaded is not in use, and giving it up
     /// costs the running model nothing. With the device idle it is the host that asks, so
     /// only the registered holders are asked, newest first.
-    pub(crate) fn reclaim(
-        &self,
-        bytes: usize,
-        idle: bool,
-        only_be: Option<&CudaBackend>,
-    ) -> usize {
+    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_be: Option<&CudaBackend>) -> usize {
         let only_ctx = only_be.map(ctx_key);
         let holders: Vec<Arc<dyn VramReclaimer>> = {
             let list = self.holders.lock().unwrap();
@@ -661,14 +659,14 @@ impl PhysicalVmmPool {
         keep: usize,
         only_be: Option<&CudaBackend>,
     ) -> usize {
-        let prev_wanted = {
-            let mut st = self.state.lock().unwrap();
-            std::mem::replace(&mut st.wanted, Some((ctx_key(be), keep)))
-        };
-        let freed = self.reclaim(short, false, only_be);
-        // Restore any enclosing request's `wanted` target.
-        self.state.lock().unwrap().wanted = prev_wanted;
-        freed
+        struct Restore(Option<(usize, usize)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WANTED.set(self.0);
+            }
+        }
+        let _restore = Restore(WANTED.replace(Some((ctx_key(be), keep))));
+        self.reclaim(short, false, only_be)
     }
 
     fn take_spare(&self, be: &CudaBackend, bytes: usize) -> Option<u64> {
@@ -691,18 +689,28 @@ impl PhysicalVmmPool {
                 .map(|at| st.spare.swap_remove(at))
         };
         if let Some(s) = other {
-            self.release_handle(be, s.bytes, s.handle);
-            true
+            self.release_handle(be, s.bytes, s.handle)
         } else {
             false
         }
     }
 
-    fn release_handle(&self, be: &CudaBackend, bytes: usize, handle: u64) {
-        unsafe {
-            (be.hal.vmm_page_unmap)(be.raw.as_ptr(), std::ptr::null_mut(), bytes, handle, 1);
-        }
+    fn release_handle(&self, be: &CudaBackend, bytes: usize, handle: u64) -> bool {
+        let rc = unsafe {
+            (be.hal.vmm_page_unmap)(be.raw.as_ptr(), std::ptr::null_mut(), bytes, handle, 1)
+        };
         self.count_calls(1);
+        let mut st = self.state.lock().unwrap();
+        if rc == 0 {
+            st.spare_bytes -= bytes;
+        } else {
+            st.spare.push(Spare {
+                ctx: ctx_key(be),
+                bytes,
+                handle,
+            });
+        }
+        rc == 0
     }
 
     fn finish_request(&self, be: &CudaBackend) {
@@ -733,9 +741,6 @@ impl PhysicalVmmPool {
             let mut st = self.state.lock().unwrap();
             if st.request_depth.iter().any(|e| e.0 == ctx && e.1 > 0) {
                 return;
-            }
-            if st.wanted.is_some_and(|(c, _)| c == ctx) {
-                st.wanted = None;
             }
             let (mine, rest) = std::mem::take(&mut st.spare)
                 .into_iter()
@@ -801,7 +806,9 @@ impl PhysicalVmmPool {
                 let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
                 self.count_calls(2);
                 if rc == 0 {
-                    self.add_held(usage, bytes);
+                    let mut st = self.state.lock().unwrap();
+                    st.spare_bytes -= bytes;
+                    st.held[usage as usize] += bytes;
                     return Ok(handle);
                 }
                 self.release_handle(be, bytes, spare);
@@ -905,24 +912,30 @@ impl PhysicalVmmPool {
     ) {
         // Only a span of the pool's page size can back the request in progress: a span of
         // another size kept as a spare would be memory neither free nor usable.
-        let page = self.page_bytes(be);
-        let keep = {
-            let mut st = self.state.lock().unwrap();
-            let held = &mut st.held[usage as usize];
-            *held = held.saturating_sub(bytes);
-            match st.wanted {
-                Some((ctx, left)) if ctx == ctx_key(be) && left >= bytes && bytes == page => {
-                    st.wanted = Some((ctx, left - bytes));
-                    st.spare.push(Spare { ctx, bytes, handle });
-                    true
-                }
-                _ => false,
-            }
+        let keep = WANTED.get().filter(|&(ctx, left)| {
+            ctx == ctx_key(be) && left >= bytes && bytes == self.page_bytes(be)
+        });
+        let rc = unsafe {
+            (be.hal.vmm_page_unmap)(
+                be.raw.as_ptr(),
+                ptr,
+                bytes,
+                handle,
+                i32::from(keep.is_none()),
+            )
         };
-        let _ = unsafe {
-            (be.hal.vmm_page_unmap)(be.raw.as_ptr(), ptr, bytes, handle, i32::from(!keep))
-        };
-        self.count_calls(if keep { 1 } else { 2 });
+        self.count_calls(if keep.is_some() { 1 } else { 2 });
+        if rc != 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        let held = &mut st.held[usage as usize];
+        *held = held.saturating_sub(bytes);
+        if let Some((ctx, left)) = keep {
+            WANTED.set(Some((ctx, left - bytes)));
+            st.spare_bytes += bytes;
+            st.spare.push(Spare { ctx, bytes, handle });
+        }
     }
 
     /// An allocation of `bytes` in one piece the driver places, on a device that does not
@@ -1221,13 +1234,19 @@ mod tests {
         assert_eq!(a.allocated_vram_bytes() - a0, wa.mapped_bytes());
         assert_eq!(b.allocated_vram_bytes() - b0, wb.mapped_bytes());
         let stats = pool.stats();
-        assert_eq!(stats.held_bytes() - held, wa.mapped_bytes() + wb.mapped_bytes());
+        assert_eq!(
+            stats.held_bytes() - held,
+            wa.mapped_bytes() + wb.mapped_bytes()
+        );
         assert!(stats.held_for(PoolUse::Weights) >= wb.mapped_bytes());
         drop(wa);
         assert_eq!(pool.stats().held_bytes() - held, wb.mapped_bytes());
         drop(wb);
         assert_eq!(pool.stats().held_bytes(), held);
-        assert_eq!((a.allocated_vram_bytes(), b.allocated_vram_bytes()), (a0, b0));
+        assert_eq!(
+            (a.allocated_vram_bytes(), b.allocated_vram_bytes()),
+            (a0, b0)
+        );
     }
 
     /// Cloned execution lanes share one device budget ledger and pool without duplicating
@@ -1264,6 +1283,30 @@ mod tests {
         drop(lane_a);
         drop(lane_b);
         assert_eq!(base.allocated_vram_bytes(), before);
+    }
+
+    #[test]
+    fn only_pages_returned_by_the_request_become_spares() {
+        let _device = crate::device_test_guard();
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let before = be.allocated_vram_bytes();
+        let pool = be.pool();
+        let page = pool.page_bytes(&be);
+        let other = Mutex::new(VmmAllocation::alloc_for(&be, page, PoolUse::Workspace).unwrap());
+        let own = Mutex::new(VmmAllocation::alloc_for(&be, page, PoolUse::Weights).unwrap());
+        be.set_host_reclaimer(Some(Arc::new(move |_| {
+            std::thread::scope(|s| s.spawn(|| other.lock().unwrap().unmap()).join().unwrap());
+            own.lock().unwrap().unmap()
+        })));
+        let request = pool.request_with_page(&be, be.vram_budget_bytes(), page);
+        be.set_host_reclaimer(None);
+        assert_eq!(pool.stats().spare_bytes, page);
+        assert_eq!(be.allocated_vram_bytes(), before + page);
+        drop(request);
+        assert_eq!(pool.stats().spare_bytes, 0);
+        assert_eq!(be.allocated_vram_bytes(), before);
     }
 
     /// A workspace that does not fit beside the weights on the device is granted out of
@@ -1387,7 +1430,10 @@ mod tests {
                 }
             }
         }
-        assert!(hit_refusal, "expected ceiling refusal once physical VRAM / budget was exhausted");
+        assert!(
+            hit_refusal,
+            "expected ceiling refusal once physical VRAM / budget was exhausted"
+        );
         assert_eq!(weights.range.lock().unwrap().mapped_bytes(), 0);
         let tel_ceil = be.memory_telemetry();
         assert_eq!(

@@ -1809,13 +1809,12 @@ int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout
 int dk_vmm_page_unmap(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t handle, int release) {
     if (!ctx || bytes == 0) return 0;
     bind_ctx(ctx);
-    int rc = 0;
-    if (ptr && cuMemUnmap(reinterpret_cast<CUdeviceptr>(ptr), bytes) != CUDA_SUCCESS) rc = -1;
+    if (ptr && cuMemUnmap(reinterpret_cast<CUdeviceptr>(ptr), bytes) != CUDA_SUCCESS) return -1;
     if (release != 0 && handle != 0) {
-        if (cuMemRelease((CUmemGenericAllocationHandle)handle) != CUDA_SUCCESS) rc = -1;
+        if (cuMemRelease((CUmemGenericAllocationHandle)handle) != CUDA_SUCCESS) return -2;
         vmm_unadmit(ctx, bytes);
     }
-    return rc;
+    return 0;
 }
 
 
