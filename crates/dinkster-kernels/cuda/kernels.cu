@@ -6778,9 +6778,27 @@ namespace {
 
 constexpr int MGPU_RING_SLOTS = 8;
 constexpr int MGPU_FLAG_STRIDE = 16; // 16 * 8 = 128-byte cache-line isolation per rank
-// 64-bit words from the barrier's ready flags to the rank failure flags in the control block of
-// `MultiGpuCommClique` (`barrier_ptrs` at word 256, `mark_rank_failed` at word 408).
-constexpr int MGPU_BARRIER_READY_TO_FAILURE_WORDS = 152;
+// Word offsets in MultiGpuCommClique's mapped control block.
+constexpr int MGPU_BARRIER_WORD = 256;
+constexpr int MGPU_FAILURE_WORD = 408;
+
+__device__ __forceinline__ bool mgpu_wait_for_peers(
+    volatile uint64_t* flags, uint64_t target, int world_size, volatile uint64_t* control
+) {
+    auto* failed = reinterpret_cast<volatile uint32_t*>(control + MGPU_FAILURE_WORD);
+    for (int p = 0; p < world_size; ++p) {
+        uint32_t spins = 0;
+        while (flags[p * MGPU_FLAG_STRIDE] < target) {
+            if ((++spins & 255u) == 0) {
+                for (int r = 0; r < world_size; ++r) {
+                    if (failed[r] != 0) return false;
+                }
+            }
+            __nanosleep(32);
+        }
+    }
+    return true;
+}
 
 struct MgpuPeerPtrs8 {
     void* p[8];
@@ -6804,23 +6822,19 @@ __global__ void mgpu_allreduce_1cta_bf16_kernel(
 ) {
     __shared__ uint64_t s_seq;
     __shared__ int s_slot;
-
+    bool aborted = false;
     if (threadIdx.x == 0) {
         uint64_t seq = (*local_seq_dev) + 1ULL;
         *local_seq_dev = seq;
         // Wait if any peer is still reading this ring slot from 8 steps ago
         if (seq > (uint64_t)MGPU_RING_SLOTS) {
             uint64_t need_ack = seq - (uint64_t)MGPU_RING_SLOTS;
-            for (int p = 0; p < world_size; ++p) {
-                while (ack_flags[p * MGPU_FLAG_STRIDE] < need_ack) {
-                    __nanosleep(32);
-                }
-            }
+            aborted = !mgpu_wait_for_peers(ack_flags, need_ack, world_size, ready_flags);
         }
         s_seq = seq;
         s_slot = (int)(seq & (uint64_t)(MGPU_RING_SLOTS - 1));
     }
-    __syncthreads();
+    if (__syncthreads_or(aborted)) return;
 
     const int slot = s_slot;
     const size_t slot_off = (size_t)slot * (size_t)slot_stride_elems;
@@ -6842,14 +6856,10 @@ __global__ void mgpu_allreduce_1cta_bf16_kernel(
         __threadfence_system();
         const uint64_t seq = s_seq;
         ready_flags[rank * MGPU_FLAG_STRIDE] = seq;
-        for (int p = 0; p < world_size; ++p) {
-            while (ready_flags[p * MGPU_FLAG_STRIDE] < seq) {
-                __nanosleep(32);
-            }
-        }
+        aborted = !mgpu_wait_for_peers(ready_flags, seq, world_size, ready_flags);
         __threadfence_system();
     }
-    __syncthreads();
+    if (__syncthreads_or(aborted)) return;
 
     // Sum across all `world_size` ranks in FP32 + optional `residual_bf16`
     for (int i = threadIdx.x; i < count; i += blockDim.x) {
@@ -6880,21 +6890,7 @@ __global__ void mgpu_system_barrier_kernel(
         uint64_t seq = (*local_seq_dev) + 1ULL;
         *local_seq_dev = seq;
         ready_flags[rank * MGPU_FLAG_STRIDE] = seq;
-        // A rank that failed on the host never reaches this barrier. Its failure flag ends the
-        // wait, so the host of every other rank gets its stream back and can return the error.
-        volatile uint32_t* failure_flags =
-            reinterpret_cast<volatile uint32_t*>(ready_flags + MGPU_BARRIER_READY_TO_FAILURE_WORDS);
-        for (int p = 0; p < world_size; ++p) {
-            uint32_t spins = 0;
-            while (ready_flags[p * MGPU_FLAG_STRIDE] < seq) {
-                if ((++spins & 255u) == 0) {
-                    for (int r = 0; r < world_size; ++r) {
-                        if (failure_flags[r] != 0) return;
-                    }
-                }
-                __nanosleep(32);
-            }
-        }
+        if (!mgpu_wait_for_peers(ready_flags, seq, world_size, ready_flags - MGPU_BARRIER_WORD)) return;
         __threadfence_system();
     }
 }
@@ -6975,6 +6971,7 @@ __global__ void mgpu_allreduce_1cta_f32_to_bf16_kernel(
 ) {
     __shared__ uint64_t s_seq;
     __shared__ int s_slot;
+    bool aborted = false;
     if (threadIdx.x == 0) {
         uint64_t seq = (*local_seq_dev) + 1ULL;
         *local_seq_dev = seq;
@@ -6982,14 +6979,10 @@ __global__ void mgpu_allreduce_1cta_f32_to_bf16_kernel(
         s_slot = (int)(seq & (uint64_t)(MGPU_RING_SLOTS - 1));
         if (seq > (uint64_t)MGPU_RING_SLOTS) {
             uint64_t need_ack = seq - (uint64_t)MGPU_RING_SLOTS;
-            for (int p = 0; p < world_size; ++p) {
-                while (ack_flags[p * MGPU_FLAG_STRIDE] < need_ack) {
-                    __nanosleep(32);
-                }
-            }
+            aborted = !mgpu_wait_for_peers(ack_flags, need_ack, world_size, ready_flags);
         }
     }
-    __syncthreads();
+    if (__syncthreads_or(aborted)) return;
 
     const int slot_off = s_slot * slot_stride_f32_elems;
     float* my_ring = reinterpret_cast<float*>(ring_bases.p[rank]) + slot_off;
@@ -7001,14 +6994,10 @@ __global__ void mgpu_allreduce_1cta_f32_to_bf16_kernel(
     if (threadIdx.x == 0) {
         __threadfence_system();
         ready_flags[rank * MGPU_FLAG_STRIDE] = s_seq;
-        for (int p = 0; p < world_size; ++p) {
-            while (ready_flags[p * MGPU_FLAG_STRIDE] < s_seq) {
-                __nanosleep(32);
-            }
-        }
+        aborted = !mgpu_wait_for_peers(ready_flags, s_seq, world_size, ready_flags);
         __threadfence_system();
     }
-    __syncthreads();
+    if (__syncthreads_or(aborted)) return;
 
     for (int i = threadIdx.x; i < count; i += blockDim.x) {
         float acc = residual_bf16 ? __bfloat162float(residual_bf16[i]) : 0.0f;

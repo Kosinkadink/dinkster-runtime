@@ -29,6 +29,8 @@ pub struct MultiGpuCommClique {
     /// - `[392 .. 408)`: `tok_ring` (`8` `i32`s)
     /// - `[408 .. 424)`: `rank_failure_flags` (`8` `u32`s, `0` = healthy, `1` = rank failed)
     ctrl_mapped: MappedPortableBuffer,
+    // Host observers can still be polling when the last worker resets the control block.
+    host_flags: std::sync::Mutex<()>,
     /// Per-rank local GPU sequence counters (`[0]=allreduce_seq, [1]=barrier_seq, [2]=tok_seq`).
     rank_seq_vmms: Vec<VmmAllocation>,
     /// 8-slot small-message AllReduce ring per rank (`MGPU_RING_SLOTS * small_ring_elems * 2` bytes).
@@ -136,6 +138,7 @@ impl MultiGpuCommClique {
             backends,
             all_p2p,
             ctrl_mapped,
+            host_flags: std::sync::Mutex::new(()),
             rank_seq_vmms,
             p2p_rings,
             mapped_rings,
@@ -206,13 +209,23 @@ impl MultiGpuCommClique {
         self.large_ptrs_dev[rank]
     }
 
-    /// Resets all GPU/host sequence counters and failure flags (call when all streams are idle).
+    /// Snapshot of rank zero's published short-reduction and barrier sequences.
+    pub fn collective_progress(&self) -> (u64, u64) {
+        let _lock = self.host_flags.lock().unwrap();
+        let base = self.ctrl_mapped.host_ptr().cast::<u64>();
+        unsafe { (base.read_volatile(), base.add(256).read_volatile()) }
+    }
+
+    /// Resets all GPU/host sequence counters and failure flags after draining the rank streams.
     pub fn reset_sequences_sync(&self) -> Result<()> {
         for be in &self.backends {
             be.bind_thread();
             be.sync_compute()?;
         }
-        self.ctrl_mapped.zero_host();
+        {
+            let _lock = self.host_flags.lock().unwrap();
+            self.ctrl_mapped.zero_host();
+        }
         for (r, be) in self.backends.iter().enumerate() {
             be.bind_thread();
             self.rank_seq_vmms[r].zero_async(be.compute_stream())?;
@@ -222,11 +235,10 @@ impl MultiGpuCommClique {
         Ok(())
     }
 
-    /// Marks rank `rank` as failed (`status = 1`) in slot-0 failure metadata (matching `58b51618` contract).
-    /// `dk_mgpu_system_barrier` reads these flags at a fixed distance from the ready flags
-    /// `barrier_ptrs` returns, and stops waiting once one is set.
+    /// Release peers waiting in system barriers or short reductions, including ring reuse.
     pub fn mark_rank_failed(&self, rank: usize) {
         if rank < MAX_WORKGROUP_RANKS {
+            let _lock = self.host_flags.lock().unwrap();
             unsafe {
                 let flags = (self.ctrl_mapped.host_ptr() as *mut u64).add(408) as *mut u32;
                 std::ptr::write_volatile(flags.add(rank), 1u32);
@@ -236,6 +248,7 @@ impl MultiGpuCommClique {
 
     /// Checks whether any rank flagged a failure.
     pub fn any_rank_failed(&self) -> bool {
+        let _lock = self.host_flags.lock().unwrap();
         unsafe {
             let flags = (self.ctrl_mapped.host_ptr() as *const u64).add(408) as *const u32;
             for r in 0..self.backends.len() {
@@ -586,6 +599,9 @@ impl Drop for RankPassGuard<'_> {
         if !self.finished {
             self.clique.mark_rank_failed(self.rank);
             self.rendezvous.fail();
+            // Drain before releasing the pass's weight lease. The joined reset checks
+            // every stream again and reports sync errors to the caller.
+            let _ = self.clique.backend(self.rank).sync_compute();
         }
     }
 }

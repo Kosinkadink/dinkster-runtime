@@ -940,6 +940,44 @@ fn run_mode_b(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
 // ============================================================================
 // Mode B2: Qwen3-VL 32B Text Encoder TP=2 & PP=2 + 4-Piece Stage Turn-Taking
 // ============================================================================
+fn check_encoder_recovery(
+    ranks: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
+    clique: &MultiGpuCommClique,
+    tokens: &[i64],
+    tags: &[i64],
+    expected: &[f32],
+) -> Result<()> {
+    let second = Arc::clone(ranks[1].1.backend());
+    let initial = clique.collective_progress();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            while clique.collective_progress() == initial {
+                if start.elapsed() > Duration::from_secs(10) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            second.trip_cancel();
+        });
+        Qwen3VlEncoder::encode_tp_workgroup(ranks, clique, tokens, tags)
+    });
+    second.clear_cancel();
+    match result {
+        Err(err) if is_cancelled_error(&err) => {}
+        Err(err) => return Err(err),
+        Ok(_) => bail!("encoder did not report cancellation during the pass"),
+    }
+    if clique.any_rank_failed() || clique.collective_progress() != (0, 0) {
+        bail!("cancelled encoder left stale collective state");
+    }
+    let retry = Qwen3VlEncoder::encode_tp_workgroup(ranks, clique, tokens, tags)?;
+    if retry.hidden_states != expected {
+        bail!("encoder output changed after cancelling a rank");
+    }
+    Ok(())
+}
+
 fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     if CudaBackend::device_count() < 2 {
         bail!("Mode B2 requires 2 visible GPUs");
@@ -1022,6 +1060,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         )?;
         let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
         let precise = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
+        check_encoder_recovery(&mut wg, &clique, check_tok, check_tags, &precise.hidden_states)?;
         q0.round_activations_to_bf16();
         q1.round_activations_to_bf16();
         let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
@@ -1175,6 +1214,11 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             }
         }
         ctx1.clear_cancel();
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            let one = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, &short_tok[..1], &short_tags[..1])?;
+            check_encoder_recovery(&mut wg, &clique, &short_tok[..1], &short_tags[..1], &one.hidden_states)?;
+        }
         let tp_short = {
             let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
             Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags)?

@@ -14,6 +14,7 @@
 
 use crate::streamer::GraphBucket;
 use anyhow::Result;
+use dinkster_hal::multigpu::{MultiGpuCommClique, PeerRankFailedError};
 use dinkster_hal::{ComputeBackend, CudaBackend, ManagedWorkspace, PinnedHostBuffer};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,6 +123,27 @@ impl ExecutionContext {
     /// unless the pages are reclaimed before the next `fit_workspace`).
     pub fn leave_workspace_idle(&mut self) {
         self.ws.leave_idle();
+    }
+
+    /// After joining the workers, drain a failed group before reclaiming scratch. Report
+    /// the original failure rather than a peer's notification that it stopped waiting.
+    pub fn finish_rank_pass<M, T>(
+        ranks: &mut [(&M, &mut Self)],
+        clique: &MultiGpuCommClique,
+        results: Vec<Result<T>>,
+    ) -> Result<T> {
+        if results.iter().any(Result::is_err) {
+            clique.reset_sequences_sync()?;
+            for (_, ctx) in ranks {
+                ctx.leave_workspace_idle();
+            }
+            let cause = results
+                .into_iter()
+                .filter_map(Result::err)
+                .find(|err| !err.is::<PeerRankFailedError>());
+            return Err(cause.unwrap_or_else(|| PeerRankFailedError.into()));
+        }
+        results.into_iter().next().expect("a clique has at least one rank")
     }
 
     /// Records which `WeightArena` is about to write scratch data into `self.ws`; when a

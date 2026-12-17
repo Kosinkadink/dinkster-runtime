@@ -182,6 +182,44 @@ pub unsafe fn allreduce_tp_add_f32(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn failed_peer_releases_short_reductions_and_ring_reuse() -> Result<()> {
+    use dinkster_hal::{BackendKind, BackendRegistry, PoolUse, VmmAllocation};
+    if CudaBackend::device_count() < 2
+        || BackendRegistry::resolve_default_kind()? != BackendKind::Cuda
+    {
+        return Ok(());
+    }
+    let clique = MultiGpuCommClique::from_visible_devices(2, 2 << 30, 1 << 20)?;
+    let be = clique.backend(1);
+    be.bind_thread();
+    let input = VmmAllocation::alloc_for(be, 4096, PoolUse::Workspace)?;
+    let output = VmmAllocation::alloc_for(be, 4096, PoolUse::Workspace)?;
+    input.zero_async(be.compute_stream())?;
+    for fp32 in [false, true] {
+        // Sequence 1 waits for peer data. Sequence 9 must first wait for slot 1's reader.
+        for previous in [0_u64, dinkster_hal::multigpu::MGPU_RING_SLOTS as u64] {
+            be.bind_thread();
+            unsafe {
+                let (seq, _, _) = clique.allreduce_1cta_ptrs(1);
+                be.h2d_copy_sync(seq.cast(), &previous.to_ne_bytes())?;
+                let src = input.as_mut_ptr();
+                let dst = output.as_mut_ptr();
+                if fp32 {
+                    allreduce_tp_sum_f32_to_bf16(be, &clique, 1, src.cast(), std::ptr::null(), dst, 64)?;
+                } else {
+                    allreduce_tp_sum_bf16(be, &clique, 1, src, std::ptr::null(), dst, 64)?;
+                }
+            }
+            clique.mark_rank_failed(0);
+            clique.reset_sequences_sync()?;
+            assert!(!clique.any_rank_failed());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn fp32_reduction_keeps_small_partials_and_reuses_tiles() -> Result<()> {
     use dinkster_hal::{BackendKind, BackendRegistry, PoolUse, VmmAllocation};

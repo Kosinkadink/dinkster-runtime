@@ -2,7 +2,7 @@
 //! states, keys and values of a shared prompt prefix so only its suffix needs encoding.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
+use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
 use dinkster_hal::{BackendKind, ComputeBackend, CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f16_to_f32,
@@ -697,10 +697,10 @@ fn f32_pass_inputs(
 }
 
 struct EncoderGroup<'a> {
+    pass: RankPassGuard<'a>,
     clique: &'a MultiGpuCommClique,
-    ready: Option<&'a std::sync::Barrier>,
-    done: Option<&'a std::sync::Barrier>,
-    inputs: Option<(&'a [u8], &'a [f32], &'a [f32])>,
+    rendezvous: &'a RankRendezvous,
+    inputs: (&'a [u8], &'a [f32], &'a [f32]),
 }
 
 #[derive(Clone, Copy)]
@@ -1469,62 +1469,19 @@ impl Qwen3VlEncoder {
         })
     }
 
-    /// Evaluates one Tensor-Parallel (`TP`) rank of `Qwen3VlEncoder` on `ctx`, synchronizing
-    /// `o_proj` and `down_proj` row-sharded partial products across `clique` via P2P `AllReduce`.
-    pub fn encode_tp_with_context(
+    fn encode_tp_rank(
         &self,
         ctx: &mut ExecutionContext,
-        clique: &MultiGpuCommClique,
-        ready_bar: Option<&std::sync::Barrier>,
-        done_bar: Option<&std::sync::Barrier>,
+        group: EncoderGroup<'_>,
         token_ids: &[i64],
         token_tags: &[i64],
     ) -> Result<TextEncodeOutput> {
-        self.encode_tp_with_context_precomputed(
-            ctx, clique, ready_bar, done_bar, None, token_ids, token_tags,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_tp_with_context_precomputed(
-        &self,
-        ctx: &mut ExecutionContext,
-        clique: &MultiGpuCommClique,
-        ready_bar: Option<&std::sync::Barrier>,
-        done_bar: Option<&std::sync::Barrier>,
-        precomputed: Option<(&[u8], &[f32], &[f32])>,
-        token_ids: &[i64],
-        token_tags: &[i64],
-    ) -> Result<TextEncodeOutput> {
-        if !self.tp.is_sharded() {
-            return self.encode_with_context(ctx, token_ids, token_tags);
-        }
-        if clique.world_size() != self.tp.world_size {
-            bail!(
-                "encode_tp_with_context: clique world_size={} != encoder tp.world_size={}",
-                clique.world_size(),
-                self.tp.world_size
-            );
-        }
         ctx.backend().bind_thread();
         ctx.check_cancelled()?;
-        if token_ids.is_empty() {
-            bail!("Qwen3VlEncoder::encode_tp_with_context requires at least 1 token");
-        }
         if self.f32_acts {
-            return self.encode_f32_with_context(
-                ctx,
-                token_ids,
-                token_tags,
-                &[],
-                Some(EncoderGroup {
-                    clique,
-                    ready: ready_bar,
-                    done: done_bar,
-                    inputs: precomputed,
-                }),
-            );
+            return self.encode_f32_with_context(ctx, token_ids, token_tags, &[], Some(group));
         }
+        let clique = group.clique;
         let seq_len = token_ids.len();
         let p = self.tp.world_size;
         let rank = self.tp.rank;
@@ -1538,21 +1495,7 @@ impl Qwen3VlEncoder {
         let max_k = local_inter.max(d).max(q_dim);
         let max_n = (2 * local_inter).max(qkv_dim).max(d);
 
-        let owned_embed;
-        let owned_rope;
-        let (embed_slice, cos_slice, sin_slice): (&[u8], &[f32], &[f32]) =
-            if let Some((eb, cs, sn)) = precomputed {
-                (eb, cs, sn)
-            } else {
-                owned_embed = gather_embeddings_bf16(&self.st, &self.arch, token_ids)?;
-                owned_rope = build_rope_tables_1d_range(
-                    0,
-                    seq_len,
-                    self.arch.head_dim,
-                    self.arch.rope_theta,
-                );
-                (&owned_embed, &owned_rope.0, &owned_rope.1)
-            };
+        let (embed_slice, cos_slice, sin_slice) = group.inputs;
         let align = |x: usize| (x + 255) & !255;
 
         const TP_TOKEN_CHUNK: usize = 2048;
@@ -1573,6 +1516,8 @@ impl Qwen3VlEncoder {
         let total_ws = align(off_out_f32 + chunk_cap * d * 4);
 
         let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
+        // Drain failed work before the weight lease goes out of scope.
+        let pass = group.pass;
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
         ctx.ws.copy_from_host_async(off_h, embed_slice, stream)?;
@@ -1698,9 +1643,7 @@ impl Qwen3VlEncoder {
                     be.sync_compute()?;
                 }
                 if i == 0 {
-                    if let Some(bar) = ready_bar {
-                        bar.wait();
-                    }
+                    group.rendezvous.wait()?;
                 }
 
                 for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
@@ -1853,11 +1796,11 @@ impl Qwen3VlEncoder {
         } else {
             be_lane.sync_compute()?;
         }
-        if let Some(bar) = done_bar {
-            bar.wait();
-        }
+        ctx.check_cancelled()?;
+        group.rendezvous.wait()?;
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
+        pass.finish();
 
         Ok(TextEncodeOutput {
             token_ids: token_ids.to_vec(),
@@ -1875,6 +1818,9 @@ impl Qwen3VlEncoder {
         token_tags: &[i64],
     ) -> Result<TextEncodeOutput> {
         let n_ranks = ranks_and_ctxs.len();
+        if token_ids.is_empty() {
+            bail!("encode_tp_workgroup requires at least 1 token");
+        }
         if n_ranks != clique.world_size() {
             bail!(
                 "expected {} encoder ranks, got {n_ranks}",
@@ -1891,7 +1837,7 @@ impl Qwen3VlEncoder {
                 || enc.ckpt_path != enc0.ckpt_path
                 || enc.f32_acts != enc0.f32_acts
                 || enc.backend.device_ordinal() != device
-                || ctx.backend().device_ordinal() != device
+                || !Arc::ptr_eq(ctx.backend(), clique.backend(rank))
             {
                 bail!("encoder rank {rank} does not match its checkpoint, shard or device");
             }
@@ -1915,11 +1861,9 @@ impl Qwen3VlEncoder {
             enc0.arch.head_dim,
             enc0.arch.rope_theta,
         );
-        let ready_bar = std::sync::Barrier::new(n_ranks);
-        let done_bar = std::sync::Barrier::new(n_ranks);
+        let rendezvous = RankRendezvous::new(n_ranks);
         let results: Vec<Result<TextEncodeOutput>> = std::thread::scope(|s| {
-            let ready_ref = &ready_bar;
-            let done_ref = &done_bar;
+            let rendezvous = &rendezvous;
             let cos_ref = shared_cos.as_slice();
             let sin_ref = shared_sin.as_slice();
             let mut handles = Vec::with_capacity(n_ranks);
@@ -1927,15 +1871,13 @@ impl Qwen3VlEncoder {
                 let enc = *enc_ref;
                 let ctx: &mut ExecutionContext = *ctx_ref;
                 handles.push(s.spawn(move || {
-                    enc.encode_tp_with_context_precomputed(
-                        ctx,
+                    let group = EncoderGroup {
+                        pass: RankPassGuard::new(clique, rendezvous, enc.tp.rank),
                         clique,
-                        Some(ready_ref),
-                        Some(done_ref),
-                        Some((embed_ref, cos_ref, sin_ref)),
-                        token_ids,
-                        token_tags,
-                    )
+                        rendezvous,
+                        inputs: (embed_ref, cos_ref, sin_ref),
+                    };
+                    enc.encode_tp_rank(ctx, group, token_ids, token_tags)
                 }));
             }
             handles
@@ -1946,14 +1888,7 @@ impl Qwen3VlEncoder {
                 })
                 .collect()
         });
-        let mut rank0_out = None;
-        for (r, res) in results.into_iter().enumerate() {
-            let out = res?;
-            if r == 0 {
-                rank0_out = Some(out);
-            }
-        }
-        rank0_out.context("encode_tp_workgroup: missing rank 0 output")
+        ExecutionContext::finish_rank_pass(ranks_and_ctxs, clique, results)
     }
 
     /// Evaluates Pipeline-Parallel (`PP = 2..8`, contiguous layer shards `0..K`, `K..N`) prompt
@@ -2473,7 +2408,7 @@ impl Qwen3VlEncoder {
         let owned_embed;
         let owned_rope;
         let (embed, cos_tab, sin_tab, deepstack, deepstack_layers, vision_tokens) =
-            if let Some((embed, cos, sin)) = group.as_ref().and_then(|g| g.inputs) {
+            if let Some((embed, cos, sin)) = group.as_ref().map(|g| g.inputs) {
                 (embed, cos, sin, Vec::new(), 0, 0)
             } else {
                 let (embeddings, stack, layers, tokens) =
@@ -2501,6 +2436,8 @@ impl Qwen3VlEncoder {
         }
         let lay = F32PassLayout::plan(&arch, seq_len, 0, deepstack.len());
         let guard = self.streamer.enter_context_pass(ctx, lay.total)?;
+        // Keep the rank guard inside the weight lease, as in the quantized pass.
+        let group = group;
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
         ctx.ws.copy_from_host_async(lay.off_h, embed, stream)?;
@@ -2530,8 +2467,8 @@ impl Qwen3VlEncoder {
                         )?;
                         be.sync_compute()?;
                     }
-                    if let Some(ready) = group.as_ref().and_then(|g| g.ready) {
-                        ready.wait();
+                    if let Some(g) = &group {
+                        g.rendezvous.wait()?;
                     }
                 }
                 run_layer_f32(
@@ -2567,11 +2504,15 @@ impl Qwen3VlEncoder {
             be_lane.sync_compute()?;
             Vec::new()
         };
-        if let Some(done) = group.and_then(|g| g.done) {
-            done.wait();
+        if let Some(g) = &group {
+            ctx.check_cancelled()?;
+            g.rendezvous.wait()?;
         }
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
+        if let Some(g) = group {
+            g.pass.finish();
+        }
 
         Ok(TextEncodeOutput {
             token_ids: token_ids.to_vec(),

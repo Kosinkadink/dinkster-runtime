@@ -12,9 +12,7 @@
 //!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::{
-    MultiGpuCommClique, PeerRankFailedError, RankPassGuard, RankRendezvous,
-};
+use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
 use dinkster_hal::{
     ComputeBackend, CudaBackend, DType, GpuEvent, HostRamPool, HostRamReclaimer, ManagedWorkspace,
     PinnedHostBuffer,
@@ -6398,6 +6396,11 @@ impl MiniMaxH3Model {
             );
         }
 
+        for (rank, (_, ctx)) in ranks_and_ctxs.iter().enumerate() {
+            if !Arc::ptr_eq(ctx.backend(), clique.backend(rank)) {
+                bail!("USP rank {rank} does not match its communication lane");
+            }
+        }
         let first_m = ranks_and_ctxs[0].0;
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
@@ -6463,8 +6466,6 @@ impl MiniMaxH3Model {
                 let m_cur = *m_ref;
                 let ctx_cur: &mut ExecutionContext = *ctx_ref;
                 handles.push(s.spawn(move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
-                    // Declared first so it is dropped last: a return before `finish` tells the
-                    // other ranks, on the device and on the host, to stop waiting for this one.
                     let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
                     ctx_cur.backend().bind_thread();
                     ctx_cur.check_cancelled()?;
@@ -6504,6 +6505,8 @@ impl MiniMaxH3Model {
                     };
 
                     let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
+                    // On error notify peers and drain this lane before dropping the weight lease.
+                    let pass_guard = pass_guard;
                     let be_lane = Arc::clone(ctx_cur.backend());
                     let stream = be_lane.compute_stream();
 
@@ -6877,23 +6880,8 @@ impl MiniMaxH3Model {
                 .collect()
         });
 
-        if rank_results.iter().any(|res| res.is_err()) {
-            // A pass that stopped part way leaves the ranks' barrier counters out of step and
-            // the failure flags set. The reset waits for every rank's stream and clears both,
-            // so the clique serves the next pass.
-            let reset = clique.reset_sequences_sync();
-            let mut peer_failed = None;
-            for err in rank_results.into_iter().filter_map(|res| res.err()) {
-                if err.downcast_ref::<PeerRankFailedError>().is_none() {
-                    return Err(err);
-                }
-                peer_failed.get_or_insert(err);
-            }
-            reset?;
-            return Err(peer_failed.expect("a rank result is an error"));
-        }
-        let rank0_out = rank_results.into_iter().next().and_then(|res| res.ok()).flatten();
-        rank0_out.context("forward_usp2d_velocity: missing rank 0 output")
+        ExecutionContext::finish_rank_pass(ranks_and_ctxs, clique, rank_results)?
+            .context("forward_usp2d_velocity: missing rank 0 output")
     }
 
     /// Runs full `res_multistep` denoising over `sigmas` on an explicit per-workflow
