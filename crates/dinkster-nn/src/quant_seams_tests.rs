@@ -791,6 +791,11 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
                 assert!(row.iter().all(|v| v.is_finite()), "{tag} row {mi} residual={with_residual} is not finite");
                 let cs = cos_sim(row, &want);
                 assert!(cs > 0.999_999_5, "{tag} row {mi} residual={with_residual} cos={cs}");
+                // Cosine alone cannot detect a missing or incorrect inverse row scale.
+                let error_sq: f32 = row.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+                let reference_sq: f32 = want.iter().map(|v| v * v).sum();
+                let relative_error = (error_sq / reference_sq).sqrt();
+                assert!(relative_error < 0.002, "{tag} row {mi} residual={with_residual} relative error={relative_error}");
             }
         }
     }
