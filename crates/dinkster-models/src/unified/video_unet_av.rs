@@ -1839,10 +1839,7 @@ struct H3FunLoadedSlot {
     engine: MiniMaxH3FunControlEngine,
     table: ControlScheduleDeviceTable,
     envelope: ControlSlotEnvelope,
-    hint_f32: Arc<ConditioningBuffer>,
-    c_in: usize,
     prepared_dims: (usize, usize, usize),
-    step_active: bool,
 }
 
 pub struct UnifiedMiniMaxH3Model {
@@ -1979,17 +1976,9 @@ impl UnifiedMiniMaxH3Model {
                 slot.engine.num_blocks().max(1),
                 None,
             )?;
-            slot.step_active = act;
             if act {
                 if slot.prepared_dims != (vid_t, lat_h, lat_w) {
-                    slot.engine.prepare_control_latent_host_f32(
-                        &slot.hint_f32,
-                        slot.c_in,
-                        vid_t,
-                        lat_h,
-                        lat_w,
-                    )?;
-                    slot.prepared_dims = (vid_t, lat_h, lat_w);
+                    bail!("MiniMax-H3 Fun hint must match the video frame count, height and width");
                 }
                 slot.engine.set_active_lane_idx(0);
                 unsafe {
@@ -2202,26 +2191,22 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                     .context("MiniMax-H3 Fun ControlNet slot requires 'ckpt_path'")?;
                 let hint = spec
                     .hint_f32
-                    .clone()
                     .context("MiniMax-H3 Fun ControlNet slot requires 'hint' latent tensor")?;
-                let c_in = match spec.hint_shape.as_slice() {
-                    &[c, _, _, _] => c,
-                    &[1, c, _, _, _] => c,
+                let (c_in, t, h, w) = match spec.hint_shape.as_slice() {
+                    &[c, t, h, w] | &[1, c, t, h, w] => (c, t, h, w),
                     other => bail!(
                         "MiniMax-H3 Fun ControlNet 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
                         other
                     ),
                 };
-                let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
+                let mut fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
+                fc_eng.prepare_control_latent_host_f32(&hint, c_in, t, h, w)?;
                 let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                 self.fun_slots.push(Box::new(H3FunLoadedSlot {
                     engine: fc_eng,
                     table,
                     envelope: spec.envelope,
-                    hint_f32: hint,
-                    c_in,
-                    prepared_dims: (0, 0, 0),
-                    step_active: false,
+                    prepared_dims: (t, h, w),
                 }));
             }
             Ok(())

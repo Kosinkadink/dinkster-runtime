@@ -11,6 +11,7 @@
 //! 5. `WanUni3CControlEngine` (`WanUni3CControlnet`)
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::host_layout::{CheckpointHost, HostSpec};
 use crate::minimax_h3::{DitBlockSpec, MiniMaxH3ControlHook, MiniMaxH3Model, WorkspaceLayout};
 use crate::nextdit::{
     NextDiTBlockHookIds, NextDiTBlockSpec, NextDiTControlHook, NextDiTEngine, NextDiTStageKind,
@@ -19,7 +20,7 @@ use crate::qwen_image::{QwenBlockWiseControlHook, QwenImageBlockSpec, QwenImageE
 use crate::unet::UnetModulatedResidualOp;
 use crate::wan::WanEngine;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16,
     dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16,
@@ -33,7 +34,7 @@ use dinkster_nn::runtime_ext::{AttentionConfig, DenseAttentionKind, SequenceLayo
 use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
-    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
+    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -3239,6 +3240,33 @@ impl ParkableStage for NextDiTFunControlEngine {
 const H3_HIDDEN: usize = 5376;
 const H3_PATCH_DIM: usize = 49 * 4; // 196
 
+struct H3ControlCurves(Vec<(Vec<f32>, Vec<f32>)>);
+
+impl HostSpec for H3ControlCurves {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let count = (0..)
+            .take_while(|i| st.contains(&format!("control_blocks.{i}.after_proj.weight")))
+            .count();
+        let outputs = 18 * H3_HIDDEN;
+        let bytes = count * outputs * 9 * size_of::<f32>();
+        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+        let curves = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let prefix = format!("control_blocks.{i}.adaln_proj.linear");
+                let weight = format!("{prefix}.weight");
+                let bias = format!("{prefix}.bias");
+                if st.meta(&weight)?.shape != [outputs, 8] || st.meta(&bias)?.shape != [outputs] {
+                    bail!("Invalid MiniMax H3 control curve dimensions in {prefix}");
+                }
+                Ok((st.read_f32_vec(&weight)?, st.read_f32_vec(&bias)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Self(curves), bytes, 0))
+    }
+}
+
+#[derive(Clone)]
 struct H3FunBlockAuxSpec {
     before_proj: Option<LinearSpec>,
     after_proj: LinearSpec,
@@ -3293,7 +3321,7 @@ fn pack_h3_fun_block(
 
 pub struct MiniMaxH3FunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
     control_proj_in: LinearSpec, // F32 `[5376, 196]`
@@ -3301,19 +3329,17 @@ pub struct MiniMaxH3FunControlEngine {
     aux_specs: Vec<H3FunBlockAuxSpec>,
     injection_layers: Vec<usize>,
     inpaint_post_norm: bool,
-    adaln_weights: Vec<(Vec<f32>, Vec<f32>)>, // `num_blocks` x `([96768, 8], [96768])`
+    adaln_weights: Arc<CheckpointHost<H3ControlCurves>>,
 
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: WorkspaceLayout,
 
     /// Pre-patchified `[target_video_rows, 196]` F32 control rows (`(T, H/2, W/2, 49, 1, 2, 2)`).
-    prepared_target_rows_f32: Vec<f32>,
+    prepared_target_rows_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     prepared_shape: (usize, usize, usize), // `(vid_t, h_tok, w_tok)`
 
     skips_vmm: Option<VmmAllocation>, // `[num_blocks, seq_len, 5376]` BF16
     skips_cap: usize,
-    c_stream_vmm: Option<VmmAllocation>,
-    c_stream_cap: usize,
 
     strength: f32,
     lane_idx: usize,
@@ -3342,17 +3368,13 @@ impl MiniMaxH3FunControlEngine {
                 st.path().display()
             );
         }
-        let mut num_blocks = 0usize;
-        while st.contains(&format!("control_blocks.{num_blocks}.after_proj.weight")) {
-            num_blocks += 1;
-        }
-        if num_blocks == 0 {
-            bail!("MiniMax H3 Fun ControlNet has 0 control_blocks");
-        }
+        static HOSTS: crate::HostRegistry<CheckpointHost<H3ControlCurves>> =
+            std::sync::OnceLock::new();
+        let adaln_weights = CheckpointHost::shared(&HOSTS, st.path())?;
+        let num_blocks = adaln_weights.acquire()?.spec.0.len();
 
-        let mut injection_layers: Vec<usize> = (0..num_blocks)
-            .map(|i| i * (50 / num_blocks.max(1)))
-            .collect();
+        let mut injection_layers: Vec<usize> =
+            (0..num_blocks).map(|i| i * (50 / num_blocks)).collect();
         if let Some(places_json) = st.metadata_str("control_blocks_places") {
             if let Ok(parsed) = serde_json::from_str::<Vec<usize>>(places_json) {
                 if parsed.len() == num_blocks {
@@ -3361,32 +3383,22 @@ impl MiniMaxH3FunControlEngine {
             }
         }
         let inpaint_post_norm = st.metadata_str("inpaint_masked_pixel_mode") == Some("post_norm");
-        let adaln_in_dim = st.meta("control_blocks.0.adaln_proj.linear.weight")?.shape[1];
-        let use_adaln_curves = st.metadata_str("minimax_h3_fun_controlnet") == Some("adaln_basis")
-            || adaln_in_dim == 8;
-        if !use_adaln_curves {
-            bail!(
-                "MiniMax H3 Fun ControlNet expects `adaln_basis` (8-dim curve weights), got in_features={}",
-                adaln_in_dim
-            );
+        let cap = estimate_packed_linear_bytes(st, "control_proj_in", DType::F32)?;
+        let (mut projections, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "minimax_h3_fun.stem",
+            &[cap],
+            0,
+            |st, _, writer| pack_linear(st, "control_proj_in", DType::F32, None, writer),
+        )?;
+        let control_proj_in = projections
+            .pop()
+            .context("missing MiniMax H3 control projection")?;
+        if control_proj_in.in_features != H3_PATCH_DIM || control_proj_in.out_features != H3_HIDDEN
+        {
+            bail!("MiniMax H3 Fun expects a 196 to 5376 input projection");
         }
-
-        let adaln_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..num_blocks)
-            .into_par_iter()
-            .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
-                let w =
-                    st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.weight"))?;
-                let b = st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.bias"))?;
-                Ok((w, b))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut stem_builder = BlobBuilder::with_capacity(8 << 20);
-        let control_proj_in =
-            pack_linear(st, "control_proj_in", DType::F32, None, &mut stem_builder)?;
-        let stem_blob = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_blob.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_blob, backend.compute_stream())?;
 
         let mut block_caps = Vec::with_capacity(num_blocks);
         for bi in 0..num_blocks {
@@ -3408,17 +3420,13 @@ impl MiniMaxH3FunControlEngine {
             block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
         }
 
-        let headroom = (256 << 20).min(backend.vram_budget_bytes() / 4);
-        let (paired, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (paired, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "minimax_h3_fun.blocks",
             &block_caps,
-            headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| pack_h3_fun_block(st, idx, writer),
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_h3_fun_block(st, idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            0,
+            |st, idx, writer| pack_h3_fun_block(st, idx, writer),
         )?;
         let mut specs = Vec::with_capacity(num_blocks);
         let mut aux_specs = Vec::with_capacity(num_blocks);
@@ -3431,13 +3439,22 @@ impl MiniMaxH3FunControlEngine {
             dense: DenseAttentionKind::FlashBf16,
             ..AttentionConfig::default()
         };
-        let wsl = WorkspaceLayout::plan(backend, 1024, 1024, 4, 64, 96, &default_attn, true);
-        let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
+        let wsl = WorkspaceLayout::plan(
+            backend,
+            1024,
+            1024,
+            4,
+            64,
+            H3_PATCH_DIM,
+            &default_attn,
+            true,
+        );
+        let ws = ManagedWorkspace::new(backend);
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
             control_proj_in,
@@ -3448,12 +3465,10 @@ impl MiniMaxH3FunControlEngine {
             adaln_weights,
             ws,
             wsl,
-            prepared_target_rows_f32: Vec::new(),
+            prepared_target_rows_f32: None,
             prepared_shape: (0, 0, 0),
             skips_vmm: None,
             skips_cap: 0,
-            c_stream_vmm: None,
-            c_stream_cap: 0,
             strength: 1.0,
             lane_idx: 0,
             schedule_table: std::ptr::null(),
@@ -3494,14 +3509,13 @@ impl MiniMaxH3FunControlEngine {
         lat_h: usize,
         lat_w: usize,
     ) -> Result<()> {
-        let thw = vid_t * lat_h * lat_w;
-        if control_cthw_f32.len() < c_in * thw || c_in > 49 {
-            bail!(
-                "MiniMax H3 Fun control_latent invalid: len={}, expected >={} (c_in={} <= 49)",
-                control_cthw_f32.len(),
-                c_in * thw,
-                c_in
-            );
+        crate::controlnet::check_input(
+            "MiniMax H3 Fun hint",
+            control_cthw_f32.len(),
+            &[c_in, vid_t, lat_h, lat_w],
+        )?;
+        if c_in > 49 {
+            bail!("MiniMax H3 Fun accepts at most 49 channels");
         }
         let h_pad = (lat_h + 1) & !1;
         let w_pad = (lat_w + 1) & !1;
@@ -3529,50 +3543,8 @@ impl MiniMaxH3FunControlEngine {
                 }
             }
         }
-        self.prepared_target_rows_f32 = rows;
+        self.prepared_target_rows_f32 = Some(crate::unified::ConditioningBuffer::shared(rows));
         self.prepared_shape = (vid_t, h_tok, w_tok);
-        Ok(())
-    }
-
-    fn ensure_ws(
-        &mut self,
-        s_len: usize,
-        embed_rows: usize,
-        t_slots: usize,
-        attn_cfg: &AttentionConfig,
-    ) -> Result<()> {
-        let fits = !self.ws.is_unmapped()
-            && s_len <= self.wsl.cap_s_len
-            && embed_rows <= self.wsl.max_embed_rows
-            && t_slots <= self.wsl.max_t_slots;
-        // While weights stream the workspace follows the shape in hand.
-        let streaming = self.streamer.streams_weights();
-        let (new_s, new_e, new_t) = if streaming {
-            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
-        } else {
-            (
-                s_len.max(self.wsl.cap_s_len).max(1024),
-                embed_rows.max(self.wsl.max_embed_rows).max(1024),
-                t_slots.max(self.wsl.max_t_slots).max(4),
-            )
-        };
-        if fits && !streaming {
-            return Ok(());
-        }
-        let new_wsl =
-            WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg, true);
-        if fits
-            && !self
-                .streamer
-                .workspace_is_oversized(new_wsl.total_ws, self.wsl.total_ws)
-        {
-            return Ok(());
-        }
-        self.backend.sync_all()?;
-        self.streamer.invalidate_graphs();
-        self.streamer
-            .remap_workspace(&mut self.ws, new_wsl.total_ws)?;
-        self.wsl = new_wsl;
         Ok(())
     }
 
@@ -3582,7 +3554,14 @@ impl MiniMaxH3FunControlEngine {
         grid_n: usize,
         t_dim: usize,
         unique_t: &[f32],
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>> {
+        if grid_n < 2
+            || t_dim != 8
+            || grid_n.checked_mul(t_dim) != Some(table.len())
+            || unique_t.is_empty()
+        {
+            bail!("MiniMax H3 Fun requires an 8-column timestep table with at least two rows and a nonempty timestep list");
+        }
         let m = unique_t.len();
         let num_segs = 3 * m;
         let block_mod_stride = 6 * num_segs * H3_HIDDEN;
@@ -3598,12 +3577,12 @@ impl MiniMaxH3FunControlEngine {
                 t_emb[r * t_dim + d] = v0 + frac * (v1 - v0);
             }
         }
-        let adaln_w_ref = &self.adaln_weights;
+        let adaln = self.adaln_weights.acquire()?;
         block_mods
             .par_chunks_mut(block_mod_stride)
             .enumerate()
             .for_each(|(bi, dst_blk)| {
-                let (w, b) = &adaln_w_ref[bi];
+                let (w, b) = &adaln.spec.0[bi];
                 let out_dim = b.len();
                 let mut raw_row = vec![0.0f32; out_dim];
                 for t_slot in 0..m {
@@ -3627,20 +3606,15 @@ impl MiniMaxH3FunControlEngine {
                     }
                 }
             });
-        block_mods
+        Ok(block_mods)
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
             + self
                 .skips_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
-            + self
-                .c_stream_vmm
                 .as_ref()
                 .map(|v| v.mapped_bytes())
                 .unwrap_or(0)
@@ -3649,9 +3623,8 @@ impl MiniMaxH3FunControlEngine {
     pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
         ExactFootprint::new(
             "minimax_h3_fun_controlnet",
-            self.stem_vmm.len_bytes(),
-            scratch_override_bytes
-                .unwrap_or(self.wsl.total_ws + self.skips_cap + self.c_stream_cap),
+            self.stem.block_caps_bytes()[0],
+            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips_cap),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -3678,16 +3651,19 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         seq_layout: &SequenceLayout,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        if self.parked || self.prepared_target_rows_f32.is_empty() {
-            return Ok(());
+        if self.parked {
+            self.resume_on_gpu(0)?;
         }
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let rows = self
+            .prepared_target_rows_f32
+            .clone()
+            .context("MiniMax H3 Fun requires a prepared hint")?;
+        let stem = self.stem.hold_all()?;
         let (curve_tbl, grid_n, t_dim) = adaln_curve.context(
             "MiniMaxH3FunControlEngine requires a curve-pruned MiniMax H3 base checkpoint (`adaln_t_table`)",
         )?;
         if self.prepared_shape != (vid_t, h_tok, w_tok)
-            || self.prepared_target_rows_f32.len() != target_video_rows * H3_PATCH_DIM
+            || rows.len() != target_video_rows * H3_PATCH_DIM
         {
             bail!(
                 "MiniMax H3 Fun prepared control shape {:?} does not match target ({}, {}, {})",
@@ -3700,17 +3676,21 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
 
         let cond_img_rows: usize = cond_img_spans.iter().map(|&(a, b)| b - a).sum();
         let total_img_rows = cond_img_rows + target_video_rows;
-        self.ensure_ws(seq_len, total_img_rows, unique_t.len(), attn_cfg)?;
+        let layout = WorkspaceLayout::plan(
+            backend,
+            seq_len,
+            total_img_rows,
+            unique_t.len(),
+            64,
+            H3_PATCH_DIM,
+            attn_cfg,
+            true,
+        );
+        self.ws.fit(layout.total_ws)?;
+        self.wsl = layout;
 
         let num_blocks = self.specs.len();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        if self.c_stream_cap < single_seq_bytes || self.c_stream_vmm.is_none() {
-            if self.c_stream_vmm.is_some() {
-                backend.sync_compute()?;
-            }
-            self.c_stream_vmm = Some(VmmAllocation::alloc(&self.backend, single_seq_bytes)?);
-            self.c_stream_cap = single_seq_bytes;
-        }
         let skips_needed = num_blocks * single_seq_bytes;
         if self.skips_cap < skips_needed || self.skips_vmm.is_none() {
             if self.skips_vmm.is_some() {
@@ -3721,15 +3701,18 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         }
 
         let stream = backend.compute_stream();
-        let c_ptr = self.c_stream_vmm.as_ref().unwrap().as_ptr() as *mut c_void;
+        let c_ptr = self.ws.ptr_offset(self.wsl.off_h);
 
         // 1. `c = h_init.clone()`, then `c[img_pos] = control_proj_in([zeros(cond_img_rows); target_rows])`.
         dinkster_hal::d2d_copy_async(c_ptr, h_init_bf16, single_seq_bytes, stream)?;
 
-        let mut all_img_in = vec![0.0f32; total_img_rows * H3_PATCH_DIM];
-        all_img_in[cond_img_rows * H3_PATCH_DIM..].copy_from_slice(&self.prepared_target_rows_f32);
         let off_patch_in = self.wsl.off_io_f32 + self.wsl.max_embed_rows * H3_HIDDEN * 4;
-        self.ws.upload_slice(off_patch_in, &all_img_in, stream)?;
+        let prefix_bytes = cond_img_rows * H3_PATCH_DIM * size_of::<f32>();
+        if prefix_bytes != 0 {
+            dinkster_hal::memset_async(self.ws.ptr_offset(off_patch_in), 0, prefix_bytes, stream)?;
+        }
+        self.ws
+            .upload_slice(off_patch_in + prefix_bytes, rows.as_slice(), stream)?;
 
         let lscratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3740,7 +3723,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         exec_linear(
             backend,
             &self.control_proj_in,
-            stem.as_ptr(),
+            stem[0],
             self.ws.ptr_offset(off_patch_in),
             total_img_rows,
             DType::F32,
@@ -3779,7 +3762,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         }
 
         // 2. Evaluate and upload 5-block AdaLN modulations into `self.ws[off_step_mods]`.
-        let step_mods = self.eval_control_step_mods(curve_tbl, grid_n, t_dim, unique_t);
+        let step_mods = self.eval_control_step_mods(curve_tbl, grid_n, t_dim, unique_t)?;
         self.ws
             .upload_slice(self.wsl.off_step_mods, &step_mods, stream)?;
 
@@ -3871,6 +3854,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
             )?;
             Ok(())
         })?;
+        self.ws.leave_idle();
         Ok(())
     }
 
@@ -3896,9 +3880,6 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         let Some(ref skips) = self.skips_vmm else {
             return Ok(());
         };
-        if self.prepared_target_rows_f32.is_empty() {
-            return Ok(());
-        }
 
         let stream = backend.compute_stream();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
@@ -3993,12 +3974,8 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
             freed += v.mapped_bytes();
         }
         self.skips_cap = 0;
-        if let Some(v) = self.c_stream_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.c_stream_cap = 0;
-        freed += self.ws.unmap();
-        freed += self.stem_vmm.park()?;
+        freed += self.ws.release()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -4008,7 +3985,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = self.stem_vmm.resume()?;
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
