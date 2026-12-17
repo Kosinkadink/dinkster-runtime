@@ -81,7 +81,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
     fn eval_rank_velocity(
         &mut self,
         primary_x: &[f32],
-        _secondary_x: &[f32],
+        secondary_x: &[f32],
         sigma: f32,
         _step_idx: usize,
         cond: &Self::Cond,
@@ -155,7 +155,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
                 )?;
                 self.model.eval_dual_velocity_host_f32(
                     primary_x,
-                    _secondary_x,
+                    secondary_x,
                     shape,
                     geo.aud_t,
                     sigma,
@@ -172,12 +172,15 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
                 out_primary.len()
             );
         }
-        out_primary.copy_from_slice(&vel_p);
-        if vel_s.len() == out_secondary.len() {
-            out_secondary.copy_from_slice(&vel_s);
-        } else {
-            out_secondary.fill(0.0);
+        if vel_s.len() != out_secondary.len() {
+            bail!(
+                "Secondary velocity length mismatch: got {}, expected {}",
+                vel_s.len(),
+                out_secondary.len()
+            );
         }
+        out_primary.copy_from_slice(&vel_p);
+        out_secondary.copy_from_slice(&vel_s);
         Ok(())
     }
 }
@@ -189,6 +192,7 @@ pub struct UniversalMultiGpuEngine {
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
+    secondary_per_t: (usize, usize),
     context_dim: usize,
     patch_size: usize,
 }
@@ -238,8 +242,7 @@ impl UniversalMultiGpuEngine {
         let family_kind = detect_diffusion_family(&st_meta)?;
         drop(st_meta);
 
-        let (meta_tx, meta_rx) =
-            std::sync::mpsc::channel::<(FamilyMediaDescriptor, usize, usize, usize, usize)>();
+        let (meta_tx, meta_rx) = std::sync::mpsc::channel();
         let workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
             let t0 = Instant::now();
             let be = backend(rank)?;
@@ -250,6 +253,7 @@ impl UniversalMultiGpuEngine {
                     model.media_descriptor(),
                     model.in_channels(),
                     model.out_channels(),
+                    (model.secondary_channels(), model.secondary_spatial_per_t()),
                     model.context_dim(),
                     model.patch_size(),
                 ));
@@ -259,7 +263,7 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, context_dim, patch_size) = meta_rx
+        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) = meta_rx
             .recv()
             .context("Failed to receive Rank 0 model metadata")?;
 
@@ -269,6 +273,7 @@ impl UniversalMultiGpuEngine {
             media_desc,
             in_channels,
             out_channels,
+            secondary_per_t,
             context_dim,
             patch_size,
         })
@@ -368,11 +373,49 @@ impl UniversalMultiGpuEngine {
         cfg_scale: f32,
         window_layers: &[WindowPlanLayer],
     ) -> Result<Vec<f32>> {
+        let (primary, _) = self.eval_dual_step_f32(
+            mode, x_f32, &[], shape, 0, sigma, input, step_idx, pos_cond, neg_cond, cfg_scale,
+            window_layers,
+        )?;
+        Ok(primary)
+    }
+
+    /// Evaluate both streams of a denoising step. The caller owns audio carry between steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_dual_step_f32(
+        &self,
+        mode: MultiGpuDiffusionMode,
+        x_f32: &[f32],
+        secondary: &[f32],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        input: StepInput,
+        step_idx: usize,
+        pos_cond: &DiffusionConditioning,
+        neg_cond: Option<&DiffusionConditioning>,
+        cfg_scale: f32,
+        window_layers: &[WindowPlanLayer],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (channels, spatial) = self.secondary_per_t;
+        let primary_len = [shape.b, shape.c, shape.f, shape.h, shape.w]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul);
+        if x_f32.is_empty() || primary_len != Some(x_f32.len()) {
+            bail!("Primary input length does not match its latent shape");
+        }
+        if aud_t > 0 && (channels == 0 || spatial == 0 || matches!(input, StepInput::RawTimestep)) {
+            bail!("Secondary input requires a dual-stream model and sigma");
+        }
+        let secondary_len = channels.checked_mul(spatial).and_then(|n| n.checked_mul(aud_t));
+        if secondary_len != Some(secondary.len()) {
+            bail!("Secondary input length does not match the model and audio duration");
+        }
         let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
         let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
-        let geo = shape.to_latent_geometry(self.out_channels);
+        let geo = shape.to_dual_latent_geometry(self.out_channels, channels, spatial, aud_t);
 
-        let (vp, _) = if let Some(neg) = split_guidance(
+        if let Some(neg) = split_guidance(
             mode,
             self.world_size(),
             cfg_scale,
@@ -384,31 +427,31 @@ impl UniversalMultiGpuEngine {
                 &pos_rc,
                 neg,
                 x_f32,
-                &[],
+                secondary,
                 sigma,
                 step_idx,
                 geo,
-            )?
+            )
         } else {
-            let plan = Arc::new(self.window_plan(shape, window_layers)?);
+            let plan = Arc::new(self.window_plan(shape, aud_t, window_layers)?);
             self.workgroup.eval_step_window_parallel(
                 &plan,
                 cfg_scale,
                 &pos_rc,
                 neg_rc.as_ref(),
                 x_f32,
-                &[],
+                secondary,
                 sigma,
                 step_idx,
                 geo,
-            )?
-        };
-        Ok(vp)
+            )
+        }
     }
 
     fn window_plan(
         &self,
         shape: DiffusionTensorShape,
+        aud_t: usize,
         layers: &[WindowPlanLayer],
     ) -> Result<CompositeWindowPlan> {
         let output = DiffusionTensorShape {
@@ -418,7 +461,7 @@ impl UniversalMultiGpuEngine {
         CompositeWindowPlan::compile(
             self.media_desc.clone(),
             output.to_canonical_5d(self.family_kind),
-            0,
+            aud_t,
             layers.to_vec(),
         )
     }
@@ -467,7 +510,7 @@ impl UniversalMultiGpuEngine {
                 geo,
             )
         } else {
-            let plan = self.window_plan(shape, window_layers)?;
+            let plan = self.window_plan(shape, 0, window_layers)?;
             self.workgroup.sample_window_parallel(
                 &guider,
                 &plan,

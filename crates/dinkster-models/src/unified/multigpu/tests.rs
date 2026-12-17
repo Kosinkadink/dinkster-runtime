@@ -126,27 +126,63 @@ impl DiffusionModel for Rank {
     }
 }
 
+fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
+    let workgroup = PersistentDiffusionWorkgroup::spawn(workers, |_| {
+        let rank = Rank {
+            backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
+            calls: Vec::new(),
+            start: 0,
+        };
+        Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
+    })?;
+    Ok(UniversalMultiGpuEngine {
+        workgroup,
+        family_kind: DiffusionFamilyKind::Flux1,
+        media_desc: FamilyMediaDescriptor::flux_mmdit(),
+        in_channels: 2,
+        out_channels: 2,
+        secondary_per_t: (0, 0),
+        context_dim: 1,
+        patch_size: 1,
+    })
+}
+
+#[test]
+fn guidance_preserves_both_streams_on_one_and_two_workers() -> Result<()> {
+    let shape = DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2);
+    let cond = DiffusionConditioning::default();
+    for workers in [1, 2] {
+        let mut group = engine(workers)?;
+        group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+        group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+        group.secondary_per_t = (2, 1);
+        let eval = |audio: &[f32]| {
+            group.eval_dual_step_f32(
+                MultiGpuDiffusionMode::Guidance,
+                &[0.4; 24],
+                audio,
+                shape,
+                16,
+                0.5,
+                StepInput::Sigma { max_sigma: 1.0 },
+                0,
+                &cond,
+                Some(&cond),
+                2.0,
+                &[],
+            )
+        };
+        assert!(eval(&[-0.2; 31]).is_err());
+        let (video, audio) = eval(&[-0.2; 32])?;
+        assert_eq!((video.len(), audio.len()), (24, 32));
+        assert!(video.iter().all(|v| (v - 0.9).abs() < 1e-5));
+        assert!(audio.iter().all(|v| (v - 0.6).abs() < 1e-5));
+    }
+    Ok(())
+}
+
 #[test]
 fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
-    let engine = |workers| -> Result<UniversalMultiGpuEngine> {
-        let workgroup = PersistentDiffusionWorkgroup::spawn(workers, |_| {
-            let rank = Rank {
-                backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
-                calls: Vec::new(),
-                start: 0,
-            };
-            Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
-        })?;
-        Ok(UniversalMultiGpuEngine {
-            workgroup,
-            family_kind: DiffusionFamilyKind::Flux1,
-            media_desc: FamilyMediaDescriptor::flux_mmdit(),
-            in_channels: 2,
-            out_channels: 2,
-            context_dim: 1,
-            patch_size: 1,
-        })
-    };
     let shape = DiffusionTensorShape {
         b: 1,
         c: 2,
