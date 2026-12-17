@@ -1311,26 +1311,39 @@ pub fn linear_f32_acts_scratch_bytes(m: usize, max_k: usize, max_n: usize) -> (u
     )
 }
 
-/// How a product over FP32 activations reads its input where the backend multiplies BF16 by
-/// BF16 only. The sums and the output are FP32 either way, and a backend that multiplies FP32
-/// by BF16 reads the input whole.
+/// How a product over FP32 activations reads its input where the backend multiplies two
+/// matrices of 16-bit floats only. The sums and the output are FP32 either way, and a backend
+/// that multiplies FP32 by BF16 reads the input whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum F32ProductInput {
     /// To 16 significant bits, as two BF16 matrices and two products.
     Exact,
-    /// Rounded to BF16 for one product, as llama.cpp's CUDA backend reads the input of a
-    /// product with BF16 weights.
-    RoundedToBf16,
+    /// As one matrix of 16-bit floats for one product. Over BF16 weights that is the input
+    /// rounded to BF16, as llama.cpp's CUDA backend reads it. GGUF blocks are decoded to
+    /// FP16, which keeps three more bits of a weight than BF16, and the input is FP16 too,
+    /// each row times a power of two that keeps it inside FP16 whatever its size.
+    RoundedTo16Bits,
 }
 
 /// The input of a product over FP32 activations after its prologue: the matrix itself where
-/// the backend multiplies FP32 by BF16, else two BF16 matrices that sum to it or the one it
-/// rounds to.
+/// the backend multiplies FP32 by BF16, else two BF16 matrices that sum to it, the one it
+/// rounds to, or an FP16 matrix with what each row's products are to be multiplied by.
 #[derive(Clone, Copy)]
 enum F32Input {
     Whole(*const f32),
     Halves(*const c_void, *const c_void),
     Rounded(*const c_void),
+    ScaledF16(*const c_void, *const f32),
+}
+
+/// Whether every row of `spec`'s weights is a GGUF block, decoded a tile at a time to FP16 as
+/// readily as to BF16.
+fn every_row_is_gguf_blocks(spec: &LinearSpec) -> bool {
+    match &spec.encoding {
+        LinearEncoding::Gguf { .. } => true,
+        LinearEncoding::MixedSiblings { parts } => parts.iter().all(|p| every_row_is_gguf_blocks(&p.spec)),
+        _ => false,
+    }
 }
 
 /// `c[m, n] = x @ w^T + beta * c (+ bias)` in FP32, with `w` a BF16 `[n, k]` matrix. Two BF16
@@ -1355,6 +1368,7 @@ unsafe fn gemm_f32_input(
             backend.gemm_bf16_f32_raw(lo, w_bf16, std::ptr::null(), c, m, n, k, 1.0, 1.0)
         }
         F32Input::Rounded(x) => backend.gemm_bf16_f32_raw(x, w_bf16, bias_f32, c, m, n, k, 1.0, beta),
+        F32Input::ScaledF16(..) => bail!("an FP16 input is multiplied a tile of outputs at a time"),
     }
 }
 
@@ -1545,7 +1559,17 @@ unsafe fn f32_product_into_columns(
             at_once.unwrap_or(0) >> 20
         );
     }
-    let straight = rows_at_once >= n && c0 == 0 && n == n_whole;
+    // An FP16 input with a scale per row is multiplied by FP16 weights into the output tile,
+    // and the tile is scaled into place.
+    let scaled_f16 = match x {
+        F32Input::ScaledF16(x, row_scale) => Some((x, row_scale)),
+        _ => None,
+    };
+    if scaled_f16.is_some() && !matches!(rows, Rows::Gguf(..)) {
+        bail!("only GGUF blocks are multiplied by an FP16 input");
+    }
+    let w_tile_code = if scaled_f16.is_some() { DType::F16 } else { DType::BF16 }.gemm_code();
+    let straight = scaled_f16.is_none() && rows_at_once >= n && c0 == 0 && n == n_whole;
     let tile_n = if straight {
         n
     } else {
@@ -1579,7 +1603,7 @@ unsafe fn f32_product_into_columns(
                     sfb,
                     s2,
                     w_tile_buf,
-                    DType::BF16.gemm_code(),
+                    w_tile_code,
                     r0 as i64,
                     rn as i64,
                     k as i64,
@@ -1592,7 +1616,7 @@ unsafe fn f32_product_into_columns(
                     w,
                     ggml_type,
                     w_tile_buf,
-                    DType::BF16.gemm_code(),
+                    w_tile_code,
                     r0 as i64,
                     rn as i64,
                     k as i64,
@@ -1604,7 +1628,21 @@ unsafe fn f32_product_into_columns(
             }
         };
         let bias_tile = if bias.is_null() { bias } else { bias.add(r0) };
-        if straight {
+        if let Some((x_f16, row_scale)) = scaled_f16 {
+            dinkster_kernels::trace::mark("gemm_f32_input");
+            backend.gemm_f16_f32_raw(x_f16, w_tile, std::ptr::null(), out_tile, m, rn, k, 1.0, 0.0)?;
+            dinkster_kernels::dk_scale_rows_add_f32(
+                out_tile,
+                row_scale,
+                bias_tile,
+                whole.add(c0 + r0),
+                n_whole as i64,
+                m as i64,
+                rn as i64,
+                beta,
+                stream,
+            );
+        } else if straight {
             gemm_f32_input(backend, x, w_tile, bias_tile, whole, m, n, k, beta)?;
         } else {
             if beta != 0.0 {
@@ -1625,7 +1663,7 @@ unsafe fn f32_product_into_columns(
 /// as the checkpoint has them, and nothing between the input and the output is rounded to 16
 /// bits but the weights a quantized encoding decodes. The prologue runs in FP32; on a GPU the
 /// product then takes its input as two BF16 halves through the tensor cores and sums them in
-/// FP32, or under `F32ProductInput::RoundedToBf16` takes it rounded to BF16.
+/// FP32, or under `F32ProductInput::RoundedTo16Bits` takes it as one matrix of 16-bit floats.
 /// `linear_f32_acts_scratch_bytes` sizes `act_buf` and `c_i32`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_linear_f32_acts(
@@ -1695,11 +1733,31 @@ unsafe fn exec_linear_f32_acts(
             );
             F32Input::Whole(buf)
         }
+    } else if product_input == F32ProductInput::RoundedTo16Bits
+        && backend.multiplies_f16_into_f32()
+        && every_row_is_gguf_blocks(spec)
+    {
+        // The FP16 matrix, then a scale for each row, in the room an FP32 matrix would take.
+        let x_f16 = scratch.act_buf;
+        let row_scale = (scratch.act_buf as *mut u8).add((m * k * 2 + 3) & !3) as *mut f32;
+        dinkster_kernels::dk_act_f32_to_scaled_f16(
+            x,
+            rms_w_ptr,
+            col_scale,
+            x_f16,
+            row_scale,
+            m as i64,
+            k as i64,
+            act_mode,
+            rms_eps,
+            stream,
+        );
+        F32Input::ScaledF16(x_f16 as *const c_void, row_scale as *const f32)
     } else {
         let hi = scratch.act_buf;
         let lo = match product_input {
             F32ProductInput::Exact => (scratch.act_buf as *mut u8).add(m * k * 2) as *mut c_void,
-            F32ProductInput::RoundedToBf16 => std::ptr::null_mut(),
+            F32ProductInput::RoundedTo16Bits => std::ptr::null_mut(),
         };
         dinkster_kernels::dk_act_f32_split(
             x,

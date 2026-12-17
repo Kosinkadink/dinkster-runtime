@@ -1278,6 +1278,45 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// `gemm_bf16_f32_raw` with `A` and `B` FP16, on a backend whose `multiplies_f16_into_f32`
+    /// is true.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16_f32_raw(
+        &self,
+        a_f16: *const c_void,
+        b_f16: *const c_void,
+        bias_f32: *const f32,
+        c_f32: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = (self.hal.gemm_float)(
+            self.raw.as_ptr(),
+            a_f16,
+            b_f16,
+            bias_f32 as *const c_void,
+            c_f32 as *mut c_void,
+            m as i64,
+            n as i64,
+            k as i64,
+            8,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("gemm_f16_f32_raw failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Whether `gemm_f16_f32_raw` runs here.
+    pub fn multiplies_f16_into_f32(&self) -> bool {
+        self.kind == BackendKind::Cuda
+    }
+
     /// `C_f32[M, N] = alpha * (A_f32[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N] (+ bias_f32[N])`
     /// with nothing rounded, on a backend whose `multiplies_f32_by_bf16` is true. The others
     /// take `A` as two BF16 halves through `gemm_bf16_f32_raw`.

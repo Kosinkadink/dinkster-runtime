@@ -5320,8 +5320,105 @@ __device__ __forceinline__ int iq4nl_values_q4(uint32_t codes) {
 
 // Whether `gguf_gemv_k_kernel` has rows of `ggml_type`.
 __host__ __device__ __forceinline__ bool gguf_k_kernel_has_type(uint32_t ggml_type) {
-    return ggml_type == 2u || ggml_type == 8u || ggml_type == 12u || ggml_type == 13u
-        || ggml_type == 14u || ggml_type == 20u || ggml_type == 23u;
+    return ggml_type == 2u || ggml_type == 8u || (ggml_type >= 10u && ggml_type <= 14u)
+        || (ggml_type >= 16u && ggml_type <= 23u) || ggml_type == 29u;
+}
+
+// Bytes added one by one: no carry leaves a byte.
+__device__ __forceinline__ uint64_t add_bytes_q4(uint64_t a, uint64_t b) {
+    constexpr uint64_t LOW7 = 0x7F7F7F7F7F7F7F7Full;
+    return ((a & LOW7) + (b & LOW7)) ^ ((a ^ b) & ~LOW7);
+}
+
+// Eight bytes with byte `j` negated where bit `j` of `signs` is set.
+__device__ __forceinline__ uint64_t negate_bytes_q4(uint64_t bytes, uint32_t signs) {
+    const uint64_t bit = (static_cast<uint64_t>(signs & 0xFFu) * 0x0101010101010101ull) & 0x8040201008040201ull;
+    const uint64_t set = (((bit + 0x7F7F7F7F7F7F7F7Full) | bit) & 0x8080808080808080ull) >> 7;
+    return add_bytes_q4(bytes ^ (set * 0xFFull), set);
+}
+
+// Sub-block `ib` of a 256-element block of a codebook type, the ones `gguf_iq_value_dev`
+// decodes: its four groups of eight elements as signed bytes, four to a word, and what one of
+// those bytes is worth in each half of the sub-block. An element is its byte times that, the
+// value `gguf_iq_value_dev` gives. The IQ1 types hold an element as eight times its codebook
+// value, plus or minus one for the eighth every element of a group is moved by.
+template <int TYPE>
+__device__ __forceinline__ void gguf_iq_sub_block_bytes_q4(
+    const uint8_t* blk, int ib, uint32_t v[8], float worth[2]
+) {
+    const auto u16_at = [blk](int at) -> uint32_t {
+        return static_cast<uint32_t>(blk[at]) | (static_cast<uint32_t>(blk[at + 1]) << 8);
+    };
+    const auto signs_of = [](uint32_t index) -> uint32_t {
+        return index | ((static_cast<uint32_t>(__popc(index)) & 1u) << 7);
+    };
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int g = ib * 4 + l;
+        uint64_t bytes;
+        float scale;
+        if constexpr (TYPE == 19 || TYPE == 29) {
+            uint32_t index;
+            bool down;
+            if constexpr (TYPE == 19) {
+                const uint32_t qh = u16_at(34 + 2 * ib);
+                scale = half_le_bytes_to_f32(blk[0], blk[1]) * static_cast<float>(2u * ((qh >> 12) & 7u) + 1u);
+                index = static_cast<uint32_t>(blk[2 + g]) | (((qh >> (3 * l)) & 7u) << 8);
+                down = (qh & 0x8000u) != 0u;
+            } else {
+                const uint32_t s0 = u16_at(48), s1 = u16_at(50), s2 = u16_at(52), s3 = u16_at(54);
+                const uint32_t d_bits = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
+                const float d = half_le_bytes_to_f32(static_cast<uint8_t>(d_bits & 0xFFu), static_cast<uint8_t>(d_bits >> 8));
+                const uint32_t nibble = static_cast<uint32_t>(blk[32 + 2 * ib + (l >> 1)]) >> (4 * (l & 1));
+                const uint32_t s = (u16_at(48 + 2 * (ib >> 1)) >> (6 * (ib & 1) + 3 * (l >> 1))) & 7u;
+                scale = d * static_cast<float>(2u * s + 1u);
+                index = static_cast<uint32_t>(blk[g]) | ((nibble & 7u) << 8);
+                down = (nibble & 8u) != 0u;
+            }
+            scale *= 0.125f;
+            bytes = add_bytes_q4(
+                (iq1s_grid_dev[index] << 3) & 0xF8F8F8F8F8F8F8F8ull,
+                down ? 0xFFFFFFFFFFFFFFFFull : 0x0101010101010101ull);
+        } else {
+            const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+            uint32_t signs;
+            if constexpr (TYPE == 16) {
+                const uint32_t aux = load_u32_unaligned_q4(blk + 2 + 8 * ib + 4);
+                scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+                bytes = iq2xxs_grid_dev[blk[2 + 8 * ib + l]];
+                signs = signs_of((aux >> (7 * l)) & 127u);
+            } else if constexpr (TYPE == 17) {
+                const uint32_t q = u16_at(2 + 2 * g);
+                const uint32_t s = blk[66 + ib];
+                scale = d * (0.5f + static_cast<float>(l < 2 ? (s & 0x0Fu) : (s >> 4))) * 0.25f;
+                bytes = iq2xs_grid_dev[q & 511u];
+                signs = signs_of(q >> 9);
+            } else if constexpr (TYPE == 22) {
+                const uint32_t high = (static_cast<uint32_t>(blk[66 + ib]) << (8 - 2 * l)) & 0x300u;
+                const uint32_t s = blk[74 + ib];
+                scale = d * (0.5f + static_cast<float>(l < 2 ? (s & 0x0Fu) : (s >> 4))) * 0.25f;
+                bytes = iq2s_grid_dev[static_cast<uint32_t>(blk[2 + g]) | high];
+                signs = blk[34 + g];
+            } else if constexpr (TYPE == 18) {
+                const uint32_t aux = load_u32_unaligned_q4(blk + 66 + 4 * ib);
+                scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+                bytes = static_cast<uint64_t>(iq3xxs_grid_dev[blk[2 + 2 * g]])
+                      | (static_cast<uint64_t>(iq3xxs_grid_dev[blk[3 + 2 * g]]) << 32);
+                signs = signs_of((aux >> (7 * l)) & 127u);
+            } else {
+                const uint32_t qh = blk[66 + ib];
+                const uint32_t s = (static_cast<uint32_t>(blk[106 + (ib >> 1)]) >> (4 * (ib & 1))) & 0x0Fu;
+                scale = d * static_cast<float>(1u + 2u * s);
+                bytes = static_cast<uint64_t>(iq3s_grid_dev[static_cast<uint32_t>(blk[2 + 2 * g]) | ((qh << (8 - 2 * l)) & 256u)])
+                      | (static_cast<uint64_t>(iq3s_grid_dev[static_cast<uint32_t>(blk[3 + 2 * g]) | ((qh << (7 - 2 * l)) & 256u)]) << 32);
+                signs = blk[74 + g];
+            }
+            bytes = negate_bytes_q4(bytes, signs);
+        }
+        v[2 * l] = static_cast<uint32_t>(bytes);
+        v[2 * l + 1] = static_cast<uint32_t>(bytes >> 32);
+        if ((l & 1) == 0) worth[l >> 1] = scale;
+    }
 }
 
 // Input `c` of a row product after its prologue, as `gguf_gemv_fused_kernel` computes it:
@@ -5348,8 +5445,8 @@ __device__ __forceinline__ float gguf_k_input(
 constexpr float GGUF_K_INPUT_MAX = 16256.0f;
 
 // `gguf_gemv_fused_kernel` with the products in integers, for rows of the types
-// `gguf_k_kernel_has_type` names: Q4_0 (`TYPE` 2), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14),
-// IQ4_NL (20) and IQ4_XS (23). Each 16 inputs become 15-bit integers of a step of their own, a
+// `gguf_k_kernel_has_type` names: Q4_0 (`TYPE` 2), Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12),
+// Q5_K (13), Q6_K (14), IQ4_NL (20), IQ4_XS (23) and the codebook types. Each 16 inputs become 15-bit integers of a step of their own, a
 // 16256th of the largest of them, kept as two signed bytes each, `128 * hi + lo`; a weight's
 // few bits times those is two `dp4a` for four elements, and the sum over 16 elements is exact.
 // What is lost of an input is under a 32000th of the largest of its 16. A lane reads sixteen
@@ -5375,7 +5472,7 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
     uint32_t* s_hi = reinterpret_cast<uint32_t*>(s_x_k_raw);
     uint32_t* s_lo = s_hi + (K >> 2);
     // For each 16 inputs their step, then their sum for the types whose elements have a
-    // minimum taken off (Q4_K, Q5_K) and the sum of their integers for the others.
+    // minimum taken off (Q2_K, Q4_K, Q5_K) and the sum of their integers for the others.
     float2* s_grp = reinterpret_cast<float2*>(s_lo + (K >> 2));
     __shared__ float s_red[WARPS];
 
@@ -5432,7 +5529,7 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
             // An input that is not finite makes its 16 not a number, as it would the sum.
             const bool finite = (__float_as_uint(sum) & 0x7F800000u) != 0x7F800000u;
             const float step = finite ? mx * (1.0f / GGUF_K_INPUT_MAX) : __uint_as_float(0x7FC00000u);
-            s_grp[qd >> 2] = make_float2(step, (TYPE == 12 || TYPE == 13) ? sum : static_cast<float>(isum));
+            s_grp[qd >> 2] = make_float2(step, (TYPE == 10 || TYPE == 12 || TYPE == 13) ? sum : static_cast<float>(isum));
         }
     }
     __syncthreads();
@@ -5628,6 +5725,127 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
                  * (s_grp[ga].x * static_cast<float>(ah * 128 + al)
                   + s_grp[ga + 1].x * static_cast<float>(bh * 128 + bl));
         }
+    } else if constexpr (TYPE == 10) {
+        // Block: 16 bytes holding, for each 16 elements, a scale in the low nibble and a
+        // minimum in the high one, 64 bytes of 2-bit elements, then d and dmin (FP16). Byte
+        // `l` of a half's 32 holds elements `l`, `32 + l`, `64 + l` and `96 + l` of its 128.
+        // Piece `h` of a block is 16 values of `l` of one half: `h = 2 nh + is`.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 84;
+        for (int p = lane; p < n_blk * 4; p += 32) {
+            const int bi = p >> 2;
+            const int nh = (p >> 1) & 1;
+            const int is = p & 1;
+            const uint8_t* blk = row + bi * 84;
+            const uint4 qs = load_16_bytes_q4(blk + 16 + nh * 32 + is * 16);
+            const uint8_t* sc = blk + nh * 8 + is;
+            const float d = half_le_bytes_to_f32(blk[80], blk[81]);
+            const float dmin = half_le_bytes_to_f32(blk[82], blk[83]);
+            const int g0 = bi * 16 + nh * 8 + is;
+            uint4 xh[4], xl[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xh[j] = *reinterpret_cast<const uint4*>(s_hi + (g0 + 2 * j) * 4);
+                xl[j] = *reinterpret_cast<const uint4*>(s_lo + (g0 + 2 * j) * 4);
+            }
+            int dh[4] = {0, 0, 0, 0};
+            int dl[4] = {0, 0, 0, 0};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(qs, w);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int q = static_cast<int>((v >> (2 * j)) & 0x03030303u);
+                    dh[j] = __dp4a(q, static_cast<int>(word_of_q4(xh[j], w)), dh[j]);
+                    dl[j] = __dp4a(q, static_cast<int>(word_of_q4(xl[j], w)), dl[j]);
+                }
+            }
+            float part = 0.0f;
+            float mins = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xg = s_grp[g0 + 2 * j];
+                const uint32_t s = sc[2 * j];
+                part += static_cast<float>(s & 0x0Fu) * xg.x * static_cast<float>(dh[j] * 128 + dl[j]);
+                mins += static_cast<float>(s >> 4) * xg.y;
+            }
+            acc += d * part - dmin * mins;
+        }
+    } else if constexpr (TYPE == 11) {
+        // Block: 32 bytes of third bits, 64 bytes of 2-bit elements laid out as in Q2_K, 12
+        // bytes of 6-bit scales, one for each 16 elements, then d (FP16). Byte `l` of the
+        // third bits holds, at bit `4 nh + j`, that of element `32 j + l` of half `nh`. An
+        // element is `d * (scale - 32)` times its three bits less 4.
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * 110;
+        for (int p = lane; p < n_blk * 4; p += 32) {
+            const int bi = p >> 2;
+            const int nh = (p >> 1) & 1;
+            const int is = p & 1;
+            const uint8_t* blk = row + bi * 110;
+            const uint4 third = load_16_bytes_q4(blk + is * 16);
+            const uint4 qs = load_16_bytes_q4(blk + 32 + nh * 32 + is * 16);
+            const uint8_t* sc = blk + 96;
+            const float d = half_le_bytes_to_f32(blk[108], blk[109]);
+            const int g0 = bi * 16 + nh * 8 + is;
+            uint4 xh[4], xl[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xh[j] = *reinterpret_cast<const uint4*>(s_hi + (g0 + 2 * j) * 4);
+                xl[j] = *reinterpret_cast<const uint4*>(s_lo + (g0 + 2 * j) * 4);
+            }
+            int dh[4] = {0, 0, 0, 0};
+            int dl[4] = {0, 0, 0, 0};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = word_of_q4(qs, w);
+                const uint32_t t = word_of_q4(third, w) >> (4 * nh);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    // Two bits, with the bits of minus four above them where the third is clear.
+                    const uint32_t clear = ((t >> j) & 0x01010101u) ^ 0x01010101u;
+                    const int q = static_cast<int>(((v >> (2 * j)) & 0x03030303u) | (clear * 0xFCu));
+                    dh[j] = __dp4a(q, static_cast<int>(word_of_q4(xh[j], w)), dh[j]);
+                    dl[j] = __dp4a(q, static_cast<int>(word_of_q4(xl[j], w)), dl[j]);
+                }
+            }
+            float part = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int sub = nh * 8 + 2 * j + is;
+                const int low = (sc[sub & 7] >> ((sub >> 3) * 4)) & 0x0F;
+                const int high = (sc[8 + (sub & 3)] >> ((sub >> 2) * 2)) & 0x03;
+                part += static_cast<float>((low | (high << 4)) - 32) * s_grp[g0 + 2 * j].x
+                      * static_cast<float>(dh[j] * 128 + dl[j]);
+            }
+            acc = fmaf(d, part, acc);
+        }
+    } else if constexpr (TYPE == 16 || TYPE == 17 || TYPE == 18 || TYPE == 19 || TYPE == 21 || TYPE == 22 || TYPE == 29) {
+        // A codebook type: a lane takes a sub-block of 32 elements as bytes.
+        constexpr int BLOCK_BYTES = TYPE == 16 ? 66 : TYPE == 17 ? 74 : TYPE == 18 ? 98 : TYPE == 19 ? 50
+            : TYPE == 21 ? 110 : TYPE == 22 ? 82 : 56;
+        const uint8_t* row = raw_blocks + static_cast<int64_t>(n) * n_blk * BLOCK_BYTES;
+        #pragma unroll 2
+        for (int p = lane; p < n_blk * 8; p += 32) {
+            const int bi = p >> 3;
+            const int ib = p & 7;
+            uint32_t v[8];
+            float worth[2];
+            gguf_iq_sub_block_bytes_q4<TYPE>(row + bi * BLOCK_BYTES, ib, v, worth);
+            const int ga = bi * 16 + ib * 2;
+            const uint4 ha = *reinterpret_cast<const uint4*>(s_hi + ga * 4);
+            const uint4 la = *reinterpret_cast<const uint4*>(s_lo + ga * 4);
+            const uint4 hb = *reinterpret_cast<const uint4*>(s_hi + ga * 4 + 4);
+            const uint4 lb = *reinterpret_cast<const uint4*>(s_lo + ga * 4 + 4);
+            int ah = 0, al = 0, bh = 0, bl = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                ah = __dp4a(static_cast<int>(v[w]), static_cast<int>(word_of_q4(ha, w)), ah);
+                al = __dp4a(static_cast<int>(v[w]), static_cast<int>(word_of_q4(la, w)), al);
+                bh = __dp4a(static_cast<int>(v[4 + w]), static_cast<int>(word_of_q4(hb, w)), bh);
+                bl = __dp4a(static_cast<int>(v[4 + w]), static_cast<int>(word_of_q4(lb, w)), bl);
+            }
+            acc += worth[0] * s_grp[ga].x * static_cast<float>(ah * 128 + al)
+                 + worth[1] * s_grp[ga + 1].x * static_cast<float>(bh * 128 + bl);
+        }
     } else {
         // Block: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, d
         // (FP16). Of a half's 128 elements, byte `l` of its first 32 low bytes holds elements
@@ -5692,7 +5910,8 @@ __global__ void __launch_bounds__(512) gguf_gemv_k_kernel(
 }
 
 // The types `gguf_gemv_k_kernel` has rows of, each handed to `DO`.
-#define DK_GGUF_K_TYPES(DO) DO(2) DO(8) DO(12) DO(13) DO(14) DO(20) DO(23)
+#define DK_GGUF_K_TYPES(DO) \
+    DO(2) DO(8) DO(10) DO(11) DO(12) DO(13) DO(14) DO(16) DO(17) DO(18) DO(19) DO(20) DO(21) DO(22) DO(23) DO(29)
 
 // Launches `gguf_gemv_k_kernel` for a matrix of a type it has rows of whose input fits a
 // block's shared memory. Returns false, having launched nothing, for any other.

@@ -474,6 +474,26 @@ pub unsafe fn dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_sca
     (active_kernel_vtable().dk_act_f32_split)(x, rms_w_bf16, col_scale_bf16, out_f32, hi_bf16, lo_bf16, rows, k, act_mode, rms_eps, stream)
 }
 
+/// The input of a matrix product over FP32 activations as FP16: each row after its prologue
+/// and its scale per column, as `dk_act_f32_split` computes them, times a power of two that
+/// keeps every value of the row inside FP16. `row_scale[r]` is what the product of row `r`
+/// is to be multiplied by.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_act_f32_to_scaled_f16(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f16: *mut c_void, row_scale: *mut f32, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void) {
+    crate::trace::note("dk_act_f32_to_scaled_f16");
+    (active_kernel_vtable().dk_act_f32_to_scaled_f16)(x, rms_w_bf16, col_scale_bf16, out_f16, row_scale, rows, k, act_mode, rms_eps, stream)
+}
+
+/// `dst[r, j] = row_scale[r] * src[r, j] + beta * dst[r, j] (+ bias[j])` over `m` rows of `n`
+/// FP32 values; a row of `dst` starts `dst_stride` values after the one before.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_scale_rows_add_f32(src: *const f32, row_scale: *const f32, bias: *const f32, dst: *mut f32, dst_stride: i64, m: i64, n: i64, beta: f32, stream: *mut c_void) {
+    crate::trace::note("dk_scale_rows_add_f32");
+    (active_kernel_vtable().dk_scale_rows_add_f32)(src, row_scale, bias, dst, dst_stride, m, n, beta, stream)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32 {

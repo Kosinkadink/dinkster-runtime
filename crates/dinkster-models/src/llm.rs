@@ -858,9 +858,9 @@ struct ShardCore {
     /// embedding to the sampler, with attention and the KV cache in FP16
     /// (`keeps_f32_activations`). Otherwise every activation is rounded to BF16.
     f32_acts: bool,
-    /// How a prompt's matrix products read their FP32 input on a GPU: rounded to BF16 for one
-    /// product, as llama.cpp reads it, or under `DK_EXACT_PREFILL` to 16 significant bits for
-    /// two. The hidden states, the sums and the outputs are FP32 either way, and a decode
+    /// How a prompt's matrix products read their FP32 input on a GPU: as one matrix of 16-bit
+    /// floats for one product (`F32ProductInput::RoundedTo16Bits`), or under
+    /// `DK_EXACT_PREFILL` to 16 significant bits for two. The hidden states, the sums and the outputs are FP32 either way, and a decode
     /// step rounds nothing.
     prefill_input: F32ProductInput,
     /// `[layers, 2, max_seq_len, num_kv_heads, head_dim]` of 16-bit floats for the shard's
@@ -2138,7 +2138,7 @@ impl Qwen3LlmModel {
                 prefill_input: if std::env::var_os("DK_EXACT_PREFILL").is_some() {
                     F32ProductInput::Exact
                 } else {
-                    F32ProductInput::RoundedToBf16
+                    F32ProductInput::RoundedTo16Bits
                 },
                 kv_cache_gpu: ManagedWorkspace::new(backend),
                 layer_kv_stride_elems,

@@ -726,5 +726,74 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         );
     }
 
+    // A prompt's product over FP32 activations, as one product of 16-bit floats: rows a
+    // millionth of, level with and far above what FP16 holds all come out finite and within
+    // FP16's rounding of the FP64 product, with and without a residual.
+    let m = 3usize;
+    let row_size = [1.0e-6f32, 1.0, 3.0e5];
+    let x_f32: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 7 + i / k) % 23) as f32 - 11.0) * 0.08 * row_size[i / k])
+        .collect();
+    let residual: Vec<f32> = (0..m * n).map(|i| ((i % 13) as f32 - 6.0) * row_size[i / n]).collect();
+    let x_vmm = VmmAllocation::alloc(&be, (m * k * 4).max(256)).unwrap();
+    let y_vmm = VmmAllocation::alloc(&be, (m * n * 4).max(256)).unwrap();
+    let ws_vmm = VmmAllocation::alloc(&be, 64 << 20).unwrap();
+    x_vmm
+        .copy_from_host_async(0, bytemuck::cast_slice(&x_f32), be.compute_stream())
+        .unwrap();
+    let ws_base = ws_vmm.as_ptr() as *mut u8;
+    let scratch = unsafe {
+        LinearScratch {
+            q_act_i8: ws_base as *mut i8,
+            row_scales: ws_base.add(1 << 20) as *mut f32,
+            c_i32: ws_base.add(2 << 20) as *mut i32,
+            act_buf: ws_base.add(50 << 20) as *mut c_void,
+        }
+    };
+    for &(tag, spec, w_ref) in &each_type[1..] {
+        for with_residual in [false, true] {
+            if with_residual {
+                y_vmm
+                    .copy_from_host_async(0, bytemuck::cast_slice(&residual), be.compute_stream())
+                    .unwrap();
+            }
+            unsafe {
+                exec_linear_over_f32(
+                    &be,
+                    spec,
+                    dyn_vmm.as_ptr(),
+                    x_vmm.as_ptr(),
+                    m,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    if with_residual { EpilogueMode::AddResidual } else { EpilogueMode::None },
+                    if with_residual { y_vmm.ptr_offset(0) } else { std::ptr::null_mut() },
+                    y_vmm.ptr_offset(0),
+                    &scratch,
+                    F32ProductInput::RoundedTo16Bits,
+                )
+                .unwrap();
+            }
+            be.sync_compute().unwrap();
+            let y = y_vmm.download_vec::<f32>(0, m * n).unwrap();
+            for mi in 0..m {
+                let row = &y[mi * n..(mi + 1) * n];
+                let want: Vec<f32> = (0..n)
+                    .map(|ni| {
+                        let mut acc = if with_residual { residual[mi * n + ni] as f64 } else { 0.0 };
+                        for ki in 0..k {
+                            acc += x_f32[mi * k + ki] as f64 * w_ref[ni * k + ki] as f64;
+                        }
+                        acc as f32
+                    })
+                    .collect();
+                assert!(row.iter().all(|v| v.is_finite()), "{tag} row {mi} residual={with_residual} is not finite");
+                let cs = cos_sim(row, &want);
+                assert!(cs > 0.999_999_5, "{tag} row {mi} residual={with_residual} cos={cs}");
+            }
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

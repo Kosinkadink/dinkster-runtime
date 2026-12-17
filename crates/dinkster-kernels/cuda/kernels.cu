@@ -382,6 +382,84 @@ __global__ void act_f32_split_kernel(
     }
 }
 
+// `act_f32_split_kernel`'s values as FP16 for a product on the tensor cores: a row's values
+// times the power of two that puts the largest of them in `[2^14, 2^15)`, and in `row_scale`
+// that power's inverse, which the row's products are to be multiplied by. No finite row
+// overflows FP16, and a value keeps its 11 bits down to a 2^28th of its row's largest.
+template <typename W>
+__global__ void act_f32_to_scaled_f16_kernel(
+    const float* __restrict__ x,
+    const W* __restrict__ rms_w,
+    const W* __restrict__ col_scale,
+    __half* __restrict__ out,
+    float* __restrict__ row_scale,
+    int64_t k,
+    int act_mode,
+    float eps
+) {
+    __shared__ float smem[8];
+    int64_t row = blockIdx.x;
+    const float* x_row = x + row * (act_mode == 2 ? 2 * k : k);
+    float inv_rms = 1.0f;
+    if (act_mode == 3) {
+        float sum_sq = 0.0f;
+        for (int64_t d = threadIdx.x; d < k; d += 256) {
+            float v = x_row[d];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
+        sum_sq = block_reduce_sum_256(sum_sq, smem);
+        inv_rms = rsqrtf(sum_sq / (float)k + eps);
+    }
+    auto value = [&](int64_t d) -> float {
+        float v = x_row[d];
+        if (act_mode == 3) {
+            v = v * inv_rms;
+            if (rms_w) v *= to_f32<W>(rms_w[d]);
+        } else if (act_mode == 2) {
+            v = silu_f(v) * x_row[k + d];
+        } else if (act_mode == 1) {
+            v = gelu_tanh_f(v);
+        }
+        if (col_scale) v *= to_f32<W>(col_scale[d]);
+        return v;
+    };
+    float largest = 0.0f;
+    for (int64_t d = threadIdx.x; d < k; d += 256) {
+        largest = fmaxf(largest, fabsf(value(d)));
+    }
+    largest = block_reduce_max_256(largest, smem);
+    // `largest` is in `[2^e, 2^(e + 1))`. A row of zeros or of values under 2^-112 is scaled
+    // by no more than 2^126, which a float holds.
+    const int e = (int)((__float_as_uint(largest) >> 23) & 0xFFu) - 127;
+    const int up = largest > 0.0f ? min(14 - e, 126) : 0;
+    const float scale = __uint_as_float((unsigned int)(127 + up) << 23);
+    for (int64_t d = threadIdx.x; d < k; d += 256) {
+        out[row * k + d] = __float2half_rn(value(d) * scale);
+    }
+    if (threadIdx.x == 0) row_scale[row] = __uint_as_float((unsigned int)(127 - up) << 23);
+}
+
+// `dst[r, j] = row_scale[r] * src[r, j] + beta * dst[r, j] (+ bias[j])` over rows of `n`
+// values; a row of `dst` starts `dst_stride` values after the one before. Grid: 256 values
+// of a row to a block, a row to each `y`.
+__global__ void scale_rows_add_f32_kernel(
+    const float* __restrict__ src,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ bias,
+    float* __restrict__ dst,
+    int64_t dst_stride,
+    int64_t n,
+    float beta
+) {
+    const int64_t r = blockIdx.y;
+    const int64_t j = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (j >= n) return;
+    float v = row_scale[r] * src[r * n + j];
+    if (bias) v += bias[j];
+    float* d = dst + r * dst_stride + j;
+    *d = beta != 0.0f ? fmaf(beta, *d, v) : v;
+}
+
 template <typename T, typename W>
 __global__ void layer_norm_kernel(
     const T* __restrict__ x,
@@ -2368,6 +2446,33 @@ void dk_act_f32_split(
         x, (const __nv_bfloat16*)rms_w_bf16, (const __nv_bfloat16*)col_scale_bf16,
         out_f32, (__nv_bfloat16*)hi_bf16, (__nv_bfloat16*)lo_bf16, k, act_mode, rms_eps
     );
+}
+
+void dk_act_f32_to_scaled_f16(
+    const float* x, const void* rms_w_bf16, const void* col_scale_bf16,
+    void* out_f16, float* row_scale,
+    int64_t rows, int64_t k, int act_mode, float rms_eps, void* stream
+) {
+    if (rows <= 0 || k <= 0) return;
+    act_f32_to_scaled_f16_kernel<__nv_bfloat16><<<(unsigned int)rows, 256, 0, (cudaStream_t)stream>>>(
+        x, (const __nv_bfloat16*)rms_w_bf16, (const __nv_bfloat16*)col_scale_bf16,
+        (__half*)out_f16, row_scale, k, act_mode, rms_eps
+    );
+}
+
+void dk_scale_rows_add_f32(
+    const float* src, const float* row_scale, const float* bias, float* dst,
+    int64_t dst_stride, int64_t m, int64_t n, float beta, void* stream
+) {
+    if (m <= 0 || n <= 0) return;
+    // A grid has at most 65535 rows.
+    for (int64_t r0 = 0; r0 < m; r0 += 65535) {
+        const int64_t rows = (m - r0 < 65535) ? (m - r0) : 65535;
+        const dim3 grid((unsigned int)((n + 255) / 256), (unsigned int)rows);
+        scale_rows_add_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+            src + r0 * n, row_scale + r0, bias, dst + r0 * dst_stride, dst_stride, n, beta
+        );
+    }
 }
 
 bool dk_fa2_fwd(

@@ -37,7 +37,7 @@ struct PlanKey {
     int64_t m;
     int64_t n;
     int64_t k;
-    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32
+    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32, 8=f16_f32
     int has_bias;
     bool operator==(const PlanKey& o) const {
         return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
@@ -2498,6 +2498,10 @@ static CachedGemmPlan* get_or_create_plan(
         c_type = CUDA_R_16BF;
         scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 8) { // FP16 x FP16 -> FP32
+        a_type = b_type = CUDA_R_16F;
+        c_type = scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
     } else {
         return nullptr;
     }
@@ -2587,7 +2591,7 @@ static CachedGemmPlan* get_or_create_plan(
 }
 
 static size_t dtype_c_elem_bytes(int dtype_code) {
-    if (dtype_code == 0 || dtype_code == 3 || dtype_code == 5) return 4;
+    if (dtype_code == 0 || dtype_code == 3 || dtype_code == 5 || dtype_code == 8) return 4;
     return 2;
 }
 
