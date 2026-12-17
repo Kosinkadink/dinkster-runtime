@@ -1,5 +1,5 @@
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, parse_ffi_window_plan, set_err,
+    assigned_backends, cstr_to_str, diffusion_handle, parse_window_spec, set_err, window_layers,
     DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
@@ -10,8 +10,9 @@ use dinkster_models::{
     },
 };
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
-    SamplerKind,
+    multigpu::MultiGpuDiffusionMode,
+    torch_cpu_rng::{apply_freenoise, prepare_multistream_seed_noise_f32},
+    CFGGuider, SamplerKind,
 };
 use std::ffi::c_char;
 
@@ -74,7 +75,7 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32(
             (1..=1000).contains(&steps) && cfg.is_finite(),
             "Invalid steps or CFG"
         );
-        let layers = parse_ffi_window_plan(windows)?;
+        let spec = parse_window_spec(windows)?;
         let name = cstr_to_str(sampler)?;
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,
@@ -110,8 +111,27 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32(
             seed,
             guider.seed_mode,
             None,
-        )?
-        .into_iter();
+        )?;
+        // Sequential windows continue from a carry instead of repeating initial noise.
+        if let Some(tm) = spec
+            .temporal
+            .as_ref()
+            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
+        {
+            for (stream, count, stride) in [(0, frames, height * width), (1, audio_frames, 1)] {
+                apply_freenoise(
+                    &mut noise[stream],
+                    count,
+                    stride,
+                    frames,
+                    tm.context_length,
+                    tm.context_overlap,
+                    seed,
+                )?;
+            }
+        }
+        let layers = window_layers(spec)?;
+        let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
             MultiGpuDiffusionMode::Auto,
             &guider,

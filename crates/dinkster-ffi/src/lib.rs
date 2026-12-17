@@ -309,6 +309,8 @@ struct FfiWindowMeta {
     fuse_method: String,
     context_length: usize,
     context_overlap: usize,
+    #[serde(default)]
+    freenoise: bool,
     #[serde(default = "default_stride")]
     context_stride: usize,
     #[serde(default)]
@@ -511,11 +513,18 @@ struct FfiWindowPlanSpec {
 }
 
 fn parse_ffi_window_plan(json_cstr: *const c_char) -> Result<Vec<WindowPlanLayer>> {
+    window_layers(parse_window_spec(json_cstr)?)
+}
+
+fn parse_window_spec(json_cstr: *const c_char) -> Result<FfiWindowPlanSpec> {
     let js = unsafe { cstr_to_str(json_cstr)? };
     if js.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(FfiWindowPlanSpec::default());
     }
-    let spec: FfiWindowPlanSpec = serde_json::from_str(js).context("Invalid window plan JSON")?;
+    serde_json::from_str(js).context("Invalid window plan JSON")
+}
+
+fn window_layers(spec: FfiWindowPlanSpec) -> Result<Vec<WindowPlanLayer>> {
     let mut layers = Vec::new();
     if let Some(ref tm) = spec.temporal {
         layers.push(WindowPlanLayer::Temporal {

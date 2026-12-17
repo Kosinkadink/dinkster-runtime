@@ -389,6 +389,48 @@ pub fn prepare_seed_noise_f32(
     }
 }
 
+/// Reuse shuffled frames from the preceding context, including a short final window.
+/// Each modality restarts the CPU generator and scales time against the primary stream.
+pub fn apply_freenoise(
+    noise: &mut [f32],
+    frames: usize,
+    frame_size: usize,
+    primary_frames: usize,
+    context_length: usize,
+    context_overlap: usize,
+    seed: u64,
+) -> Result<()> {
+    if frames == 0 || primary_frames == 0 || frame_size == 0
+        || frames.checked_mul(frame_size).is_none_or(|n| noise.len() % n != 0)
+    {
+        bail!("Invalid FreeNoise stream shape");
+    }
+    let ratio = frames as f64 / primary_frames as f64;
+    let scale = |n: usize| (n as f64 * ratio).round_ties_even() as usize;
+    let length = scale(context_length).max(1);
+    let overlap = scale(context_overlap);
+    if overlap >= length {
+        bail!("FreeNoise overlap must be smaller than the scaled context length");
+    }
+    let delta = length - overlap;
+    let mut rng = TorchCpuGenerator::manual_seed(seed);
+    for target in (length..frames).step_by(delta) {
+        let count = delta.min(frames - target);
+        let mut order: Vec<_> = (0..count).collect();
+        // torch.randperm on CPU uses a forward shuffle and skips the last draw.
+        for i in 0..count - 1 {
+            order.swap(i, i + rng.random32() as usize % (count - i));
+        }
+        for lane in noise.chunks_exact_mut(frames * frame_size) {
+            for (i, &offset) in order.iter().enumerate() {
+                let src = (target - length + offset) * frame_size;
+                lane.copy_within(src..src + frame_size, (target + i) * frame_size);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Generates multi-stream (`NestedTensor` / AV dual-stream) initial noise sharing one generator
 /// state across streams in exact ComfyUI `prepare_noise` order.
 pub fn prepare_multistream_seed_noise_f32(
@@ -430,6 +472,21 @@ mod tests {
 
     fn bits(slice: &[f32]) -> Vec<u32> {
         slice.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn freenoise_matches_torch_across_lanes_and_partial_windows() {
+        let mut noise: Vec<_> = (0..2 * 19 * 3).map(|i| i as f32).collect();
+        apply_freenoise(&mut noise, 19, 3, 19, 7, 2, 42).unwrap();
+        let frames = [0, 1, 2, 3, 4, 5, 6, 2, 4, 3, 0, 1, 6, 3, 4, 2, 5, 0, 1];
+        for (i, &value) in noise.iter().enumerate() {
+            assert_eq!(value, ((i / 57) * 57 + frames[i / 3 % 19] * 3 + i % 3) as f32);
+        }
+        let mut audio: Vec<_> = (0..31).map(|i| i as f32).collect();
+        apply_freenoise(&mut audio, 31, 1, 19, 7, 2, 4294967305).unwrap();
+        let tail = [6, 0, 2, 5, 1, 7, 3, 4, 5, 1, 9, 8, 0, 2, 6, 10, 4, 5, 7, 3];
+        assert_eq!(&audio[11..], &tail.map(|i| i as f32));
+        assert!(apply_freenoise(&mut audio, 31, 1, 19, 7, 7, 42).is_err());
     }
 
     #[test]
