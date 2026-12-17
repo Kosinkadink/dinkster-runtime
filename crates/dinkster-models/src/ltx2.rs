@@ -19,8 +19,7 @@ use dinkster_nn::{
     orchestrator::{ExactFootprint, ParkableStage},
     pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{AttentionConfig, ContextWindowConfig, StepCacheConfig, StepCacheStats},
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, ResidentWeights,
-    SliceBlobWriter,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -973,6 +972,7 @@ impl Ltx2AdaBank {
 // 48-Block `BasicAVTransformerBlock` Spec & Persistent `Ltx2AvEngine`
 // ============================================================================
 
+#[derive(Clone)]
 struct SelfAttnSpec {
     qn_off: usize,
     kn_off: usize,
@@ -981,6 +981,7 @@ struct SelfAttnSpec {
     out: LinearSpec,  // [dim, inner]
 }
 
+#[derive(Clone)]
 struct CrossAttnSpec {
     qn_off: usize,
     kn_off: usize,
@@ -990,6 +991,7 @@ struct CrossAttnSpec {
     out: LinearSpec,   // [q_dim, inner]
 }
 
+#[derive(Clone)]
 struct Ltx2BlockSpec {
     v_attn1: SelfAttnSpec,
     v_attn2: CrossAttnSpec,
@@ -1341,7 +1343,7 @@ pub struct Ltx2AvModel {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,
     ada_bank: Ltx2AdaBank,
-    head_gpu: ResidentWeights,
+    head: BlockStreamer,
     parked: bool,
     v_patch_proj: LinearSpec,
     a_patch_proj: LinearSpec,
@@ -1409,44 +1411,41 @@ impl Ltx2AvModel {
 
         let ada_bank = Ltx2AdaBank::load(st, key_pfx)?;
 
-        let mut hb = BlobBuilder::with_capacity(8 << 20);
-        let v_patch_proj = pack_linear(
-            st,
-            &format!("{key_pfx}patchify_proj"),
-            DType::BF16,
-            None,
-            &mut hb,
-        )?;
-        let a_patch_proj = pack_linear(
-            st,
-            &format!("{key_pfx}audio_patchify_proj"),
-            DType::BF16,
-            None,
-            &mut hb,
-        )?;
-        let v_proj_out = pack_linear(
-            st,
-            &format!("{key_pfx}proj_out"),
-            DType::BF16,
-            None,
-            &mut hb,
-        )?;
-        let a_proj_out = pack_linear(
-            st,
-            &format!("{key_pfx}audio_proj_out"),
-            DType::BF16,
-            None,
-            &mut hb,
-        )?;
+        let projections = [
+            "patchify_proj",
+            "audio_patchify_proj",
+            "proj_out",
+            "audio_proj_out",
+        ]
+        .map(|name| format!("{key_pfx}{name}"));
+        let mut head_bytes = 0;
+        for name in &projections {
+            head_bytes += estimate_packed_linear_bytes(st, name, DType::BF16)?;
+        }
         let kf_key = format!("{key_pfx}keyframes_abs_pos_embedding");
-        let kf_abs_pos_off = if st.contains(&kf_key) {
-            Some(hb.push_aligned(&st.read_bf16_bytes(&kf_key)?))
-        } else {
-            None
-        };
-        let head_vec = hb.finish_vec();
-        let head_gpu = ResidentWeights::alloc(backend, head_vec.len())?;
-        head_gpu.copy_from_host_async(0, &head_vec, backend.compute_stream())?;
+        if st.contains(&kf_key) {
+            head_bytes += (st.meta(&kf_key)?.numel() * 2).next_multiple_of(256);
+        }
+        let (mut heads, head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "ltx2.head",
+            &[head_bytes],
+            0,
+            move |st, _, writer| {
+                let [v_in, a_in, v_out, a_out] = projections
+                    .each_ref()
+                    .map(|name| pack_linear(st, name, DType::BF16, None, writer));
+                let kf = if st.contains(&kf_key) {
+                    Some(writer.push_aligned(&st.read_bf16_bytes(&kf_key)?))
+                } else {
+                    None
+                };
+                Ok((v_in?, a_in?, v_out?, a_out?, kf))
+            },
+        )?;
+        let (v_patch_proj, a_patch_proj, v_proj_out, a_proj_out, kf_abs_pos_off) =
+            heads.pop().unwrap();
 
         let wsl = Ltx2Workspace::plan(
             init_v_tok.max(1024),
@@ -1471,16 +1470,13 @@ impl Ltx2AvModel {
             block_caps.push(estimate_ltx2_block_bytes(st, key_pfx, bi)?);
         }
 
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "ltx2.blocks",
             &block_caps,
             32 << 20,
-            |bi, sw: &mut SliceBlobWriter<'_>| pack_ltx2_block(st, key_pfx, bi, sw),
-            |bi| {
-                let mut b = BlobBuilder::with_capacity(block_caps[bi]);
-                let sp = pack_ltx2_block(st, key_pfx, bi, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, bi, writer| pack_ltx2_block(st, key_pfx, bi, writer),
         )
         .context("Failed to stream-build LTX-2.5 22B AV blocks")?;
 
@@ -1640,7 +1636,7 @@ impl Ltx2AvModel {
             backend: Arc::clone(backend),
             ckpt_path: path_buf,
             ada_bank,
-            head_gpu,
+            head,
             parked: false,
             v_patch_proj,
             a_patch_proj,
@@ -1682,7 +1678,7 @@ impl Ltx2AvModel {
             .as_ref()
             .map(|h| h.exact_footprint(0).fixed_resident_bytes)
             .unwrap_or(0);
-        self.head_gpu.mapped_bytes()
+        self.head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
             + hook_bytes
@@ -1696,7 +1692,7 @@ impl Ltx2AvModel {
             .unwrap_or(0);
         ExactFootprint::new(
             "ltx2_av_engine",
-            self.head_gpu.len_bytes() + hook_bytes,
+            self.head.block_caps_bytes()[0] + hook_bytes,
             scratch_override_bytes.unwrap_or(self.wsl.total_bytes),
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -2621,8 +2617,7 @@ impl Ltx2AvModel {
         has_global_frame0: bool,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let head = self.head_gpu.pin()?;
+        let head = self.head.hold_all()?;
         let stream = self.backend.compute_stream();
         let wsl: &Ltx2Workspace = match phase {
             CorePhase::Enter(lane) | CorePhase::Exit(lane) => &lane_wsls[lane],
@@ -2641,7 +2636,7 @@ impl Ltx2AvModel {
                 exec_linear(
                     &self.backend,
                     &self.v_patch_proj,
-                    head.as_ptr(),
+                    head[0],
                     self.ws.ptr_offset(wsl.off_act),
                     v_tok,
                     DType::BF16,
@@ -2657,8 +2652,7 @@ impl Ltx2AvModel {
                 )?;
                 if has_global_frame0 {
                     if let Some(kf_off) = self.kf_abs_pos_off {
-                        let kf_ptr =
-                            (head.as_ptr() as *const u8).add(kf_off) as *const c_void;
+                        let kf_ptr = (head[0] as *const u8).add(kf_off) as *const c_void;
                         let frame0_toks = vid_h * vid_w;
                         for r in 0..frame0_toks {
                             dk_add_inplace_bf16(
@@ -2675,7 +2669,7 @@ impl Ltx2AvModel {
                     exec_linear(
                         &self.backend,
                         &self.a_patch_proj,
-                        head.as_ptr(),
+                        head[0],
                         self.ws.ptr_offset(wsl.off_norm_a),
                         a_tok,
                         DType::BF16,
@@ -3287,7 +3281,7 @@ impl Ltx2AvModel {
             exec_linear(
                 &self.backend,
                 &self.v_proj_out,
-                head.as_ptr(),
+                head[0],
                 self.ws.ptr_offset(wsl.off_norm_v),
                 v_tok,
                 DType::BF16,
@@ -3327,7 +3321,7 @@ impl Ltx2AvModel {
                 exec_linear(
                     &self.backend,
                     &self.a_proj_out,
-                    head.as_ptr(),
+                    head[0],
                     self.ws.ptr_offset(wsl.off_ax_norm3),
                     a_tok,
                     DType::BF16,
@@ -3856,7 +3850,7 @@ impl ParkableStage for Ltx2AvModel {
         self.cached_rope_key = None;
         self.cached_ctx_key = None;
         freed += self.ws.unmap();
-        freed += self.head_gpu.park()?;
+        freed += self.head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3867,7 +3861,7 @@ impl ParkableStage for Ltx2AvModel {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.head_gpu.resume()?;
+        mapped += self.head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
