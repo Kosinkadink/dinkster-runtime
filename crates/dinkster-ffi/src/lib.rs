@@ -2889,9 +2889,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_set_window_plan(
         if h.is_null() {
             bail!("Null Flux multi-GPU handle");
         }
-        let layers = parse_ffi_window_plan(plan_json)?;
-        (*h).window_layers = layers.clone();
-        (*h).engine.set_window_plan_layers(layers)?;
+        (*h).window_layers = parse_ffi_window_plan(plan_json)?;
         Ok(())
     })();
     match res {

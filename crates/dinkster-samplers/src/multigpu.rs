@@ -11,8 +11,8 @@
 //! - **`MultiGpuDiffusionMode::Sequence` (2/4-Rank Ulysses Sequence Parallelism)**:
 //!   Shards sequence tokens `S / P` across `P` GPUs and performs P2P `AllToAll` `(S/P, H, D) <-> (S, H/P, D)`
 //!   around FlashAttention-2 inside `dinkster-models`.
-//! - **`MultiGpuDiffusionMode::Auto`**: Selects `Window` when `CompositeWindowPlan::is_active()` has
-//!   `>= P` joint windows, else `Guidance` when `cfg_scale != 1.0` and `neg_cond.is_some()`, else `Sequence` or single-rank.
+//! - **`MultiGpuDiffusionMode::Auto`**: Prioritizes active windows, then split guidance,
+//!   then sequence splitting where supported or single-rank evaluation.
 
 use crate::{CFGGuider, DiffusionVelocityModel, GuiderSampleResult, LatentGeometry};
 use anyhow::{bail, Context, Result};
@@ -30,6 +30,16 @@ pub enum MultiGpuDiffusionMode {
 }
 
 impl MultiGpuDiffusionMode {
+    /// Windows change the prediction. Evaluate both guidance lanes per window;
+    /// global sequence splitting cannot represent per-window positions.
+    pub fn with_windows(self, active: bool) -> Result<Self> {
+        match (self, active) {
+            (Self::Sequence, true) => bail!("Sequence splitting cannot run with active windows"),
+            (_, true) => Ok(Self::Window),
+            (_, false) => Ok(self),
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Self::Auto,
@@ -774,6 +784,16 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn global_sequence_splitting_requires_an_untiled_input() -> Result<()> {
+        use MultiGpuDiffusionMode::{Auto, Guidance, Sequence, Window};
+        assert!(Sequence.with_windows(true).is_err());
+        assert_eq!(Sequence.with_windows(false)?, Sequence);
+        assert_eq!(Auto.with_windows(true)?, Window);
+        assert_eq!(Guidance.with_windows(true)?, Window);
+        Ok(())
     }
 
     #[test]

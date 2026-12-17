@@ -5,7 +5,6 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-// A window changes the model prediction, so it takes precedence over splitting CFG.
 fn split_guidance<T>(
     mode: MultiGpuDiffusionMode,
     workers: usize,
@@ -13,13 +12,13 @@ fn split_guidance<T>(
     negative: Option<&T>,
     has_windows: bool,
 ) -> Result<Option<&T>> {
-    match mode {
+    match mode.with_windows(has_windows)? {
         MultiGpuDiffusionMode::Sequence => {
             bail!("Unified diffusion workers cannot split attention sequences")
         }
         MultiGpuDiffusionMode::Window => Ok(None),
         MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
-            Ok(negative.filter(|_| workers >= 2 && !has_windows && (cfg_scale - 1.0).abs() > 1e-6))
+            Ok(negative.filter(|_| workers >= 2 && (cfg_scale - 1.0).abs() > 1e-6))
         }
     }
 }

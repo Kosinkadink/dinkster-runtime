@@ -5747,10 +5747,6 @@ enum FluxMgpuCmd {
         barrier: Arc<std::sync::Barrier>,
         reply: std::sync::mpsc::Sender<Result<Vec<f32>>>,
     },
-    SetWindowPlan {
-        layers: Vec<WindowPlanLayer>,
-        reply: std::sync::mpsc::Sender<()>,
-    },
     Shutdown,
 }
 
@@ -5850,10 +5846,6 @@ impl FluxMultiGpuEngine {
                     while let Ok(cmd) = rx.recv() {
                         be.bind_thread();
                         match cmd {
-                            FluxMgpuCmd::SetWindowPlan { layers, reply } => {
-                                eng.set_window_plan_layers(layers);
-                                let _ = reply.send(());
-                            }
                             FluxMgpuCmd::EvalFull {
                                 x_nchw,
                                 timestep,
@@ -6268,22 +6260,6 @@ impl FluxMultiGpuEngine {
         self.num_resident_min
     }
 
-    pub fn set_window_plan_layers(&self, layers: Vec<WindowPlanLayer>) -> Result<()> {
-        let mut rxs = Vec::with_capacity(self.senders.len());
-        for tx in &self.senders {
-            let (rtx, rrx) = std::sync::mpsc::channel();
-            tx.send(FluxMgpuCmd::SetWindowPlan {
-                layers: layers.clone(),
-                reply: rtx,
-            })?;
-            rxs.push(rrx);
-        }
-        for rrx in rxs {
-            let _ = rrx.recv();
-        }
-        Ok(())
-    }
-
     /// Evaluates one full denoising forward pass across `P` GPUs in `Guidance` (split-CFG),
     /// `Window` (MultiDiffusion tile scatter + slot-0 failure-checked packed gather),
     /// `Sequence` (2/4-rank Ulysses `AllToAll` global attention), or `Auto`.
@@ -6321,11 +6297,9 @@ impl FluxMultiGpuEngine {
             None
         };
 
-        let eff_mode = match mode {
+        let eff_mode = match mode.with_windows(plan_opt.is_some())? {
             MultiGpuDiffusionMode::Auto => {
-                if plan_opt.is_some() {
-                    MultiGpuDiffusionMode::Window
-                } else if neg_cond.is_some() && (cfg_scale - 1.0).abs() > 1e-6 && p_ranks >= 2 {
+                if neg_cond.is_some() && (cfg_scale - 1.0).abs() > 1e-6 && p_ranks >= 2 {
                     MultiGpuDiffusionMode::Guidance
                 } else if p_ranks >= 2 {
                     MultiGpuDiffusionMode::Sequence
