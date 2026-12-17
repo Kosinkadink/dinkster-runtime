@@ -409,6 +409,11 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_float,
     ]
     lib.dk_llm_engine_create.restype = ctypes.c_void_p
+    lib.dk_llm_engine_create_on_backends.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p,
+        *lib.dk_llm_engine_create.argtypes[1:],
+    ]
+    lib.dk_llm_engine_create_on_backends.restype = ctypes.c_void_p
 
     lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
@@ -2373,30 +2378,40 @@ class DinksterLtx2Engine:
 
 
 class DinksterLlmEngine:
-    """Runs autoregressive decoding through the native `Qwen3LlmModel` API."""
+    """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'."""
 
     def __init__(
         self,
-        backend: DinksterBackend,
+        backend: DinksterBackend | tuple[DinksterBackend, ...],
         checkpoint_path: str | Path,
         max_seq_len: int = 2048,
         max_prefill_len: int = 1024,
         rope_theta_override: float = 0.0,
+        *,
+        mode: str | None = None,
     ) -> None:
         # Encoders with different tokenizers can share this decoder's KV cache and scratch.
         self._lock = Lock()
         self._lib = _get_ffi()
-        self.backend = backend
-        self._ckpt_b = str(checkpoint_path).encode("utf-8")
-        self._handle = self._lib.dk_llm_engine_create(
-            self.backend._handle,
-            self._ckpt_b,
+        self.backends = backend if isinstance(backend, tuple) else (backend,)
+        handles = (ctypes.c_void_p * len(self.backends))(*(be._handle for be in self.backends))
+        self._handle = self._lib.dk_llm_engine_create_on_backends(
+            handles,
+            len(handles),
+            mode.encode("utf-8") if mode is not None else None,
+            str(checkpoint_path).encode("utf-8"),
             int(max_seq_len),
             int(max_prefill_len),
             float(rope_theta_override),
         )
         if not self._handle:
-            _raise_last_err(self._lib, "dk_llm_engine_create")
+            _raise_last_err(self._lib, "dk_llm_engine_create_on_backends")
+
+    @property
+    def backend(self) -> DinksterBackend:
+        if len(self.backends) != 1:
+            raise ValueError("Track every backend in engine.backends for parallel generation")
+        return self.backends[0]
 
     @property
     def resident_ram_bytes(self) -> int:

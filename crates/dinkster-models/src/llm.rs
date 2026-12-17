@@ -2031,11 +2031,15 @@ pub struct Qwen3LlmModel {
 impl Qwen3LlmModel {
     /// RAM attributable to this decoder at admission, excluding device allocations.
     pub fn resident_ram_bytes(&self) -> usize {
-        let mut bytes = self.streamer.held_checkpoint_bytes();
+        self.streamer.held_checkpoint_bytes() + self.host_workspace_bytes()
+    }
+
+    fn host_workspace_bytes(&self) -> usize {
         if self.backend.computes_in_host_memory() {
-            bytes += self.core.ws.mapped_bytes() + self.core.kv_cache_gpu.mapped_bytes();
+            self.core.ws.mapped_bytes() + self.core.kv_cache_gpu.mapped_bytes()
+        } else {
+            0
         }
-        bytes
     }
 
     /// Loads the whole model onto `backend`.
@@ -3257,10 +3261,11 @@ pub enum LlmParallelMode {
 }
 
 impl LlmParallelMode {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "pp" | "pipeline" | "pipeline_parallel" => Self::PipelineParallel,
-            _ => Self::TensorParallel,
+            "pp" | "pipeline" | "pipeline_parallel" => Ok(Self::PipelineParallel),
+            "tp" | "tensor" | "tensor_parallel" => Ok(Self::TensorParallel),
+            _ => bail!("unknown language model parallel mode {s:?}; expected tp or pp"),
         }
     }
 
@@ -3296,11 +3301,6 @@ impl Qwen3LlmWorkgroup {
         opts: &LlmLoadOptions,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        if num_gpus == 0 {
-            bail!("a language model workgroup needs at least 1 GPU");
-        }
-        let ckpt_path = ckpt_path.as_ref();
-        let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
         let avail = CudaBackend::device_count();
         if avail < num_gpus {
             bail!("a language model workgroup of {num_gpus} GPUs was asked for, only {avail} visible");
@@ -3309,7 +3309,36 @@ impl Qwen3LlmWorkgroup {
         for ord in 0..num_gpus {
             backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
         }
+        let mut group = Self::load_on_backends(backends, mode, ckpt_path.as_ref(), opts)?;
+        group.load_s = t0.elapsed().as_secs_f64();
+        Ok(group)
+    }
 
+    /// Use the caller's device order and existing memory budgets for every shard.
+    pub fn load_on_backends(
+        backends: Vec<Arc<CudaBackend>>,
+        mode: LlmParallelMode,
+        ckpt_path: &Path,
+        opts: &LlmLoadOptions,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let num_gpus = backends.len();
+        if num_gpus == 0 {
+            bail!("a language model workgroup needs at least 1 GPU");
+        }
+        if let [backend] = backends.as_slice() {
+            let model = Qwen3LlmModel::load(backend, ckpt_path, opts)?;
+            return Ok(Self {
+                mode,
+                clique: None,
+                load_s: model.load_seconds(),
+                shards: vec![model],
+            });
+        }
+        if !Self::distinct_gpus(&backends) {
+            bail!("parallel generation requires distinct GPUs of one kind");
+        }
+        let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
         let mut group = match mode {
             LlmParallelMode::TensorParallel => {
                 let clique = Self::clique_for(&backends, &cfg, opts)?;
@@ -3369,14 +3398,7 @@ impl Qwen3LlmWorkgroup {
         }
         let backends: Vec<Arc<CudaBackend>> =
             stages.iter().map(|(be, _)| Arc::clone(be)).collect();
-        let distinct_devices_of_one_kind = backends.iter().enumerate().all(|(r, be)| {
-            !be.computes_in_host_memory()
-                && be.kind() == backends[0].kind()
-                && backends[..r]
-                    .iter()
-                    .all(|other| other.device_ordinal() != be.device_ordinal())
-        });
-        let clique = if backends.len() > 1 && distinct_devices_of_one_kind {
+        let clique = if backends.len() > 1 && Self::distinct_gpus(&backends) {
             Some(Self::clique_for(&backends, &cfg, opts)?)
         } else {
             None
@@ -3398,6 +3420,16 @@ impl Qwen3LlmWorkgroup {
             clique,
             shards,
             load_s: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    fn distinct_gpus(backends: &[Arc<CudaBackend>]) -> bool {
+        backends.iter().enumerate().all(|(r, be)| {
+            !be.computes_in_host_memory()
+                && be.kind() == backends[0].kind()
+                && backends[..r]
+                    .iter()
+                    .all(|other| other.device_ordinal() != be.device_ordinal())
         })
     }
 
@@ -3466,6 +3498,11 @@ impl Qwen3LlmWorkgroup {
 
     pub fn world_size(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn resident_ram_bytes(&self) -> usize {
+        BlockStreamer::held_checkpoint_bytes_for(self.shards.iter().map(|s| &s.streamer))
+            + self.shards.iter().map(Qwen3LlmModel::host_workspace_bytes).sum::<usize>()
     }
 
     pub fn load_seconds(&self) -> f64 {

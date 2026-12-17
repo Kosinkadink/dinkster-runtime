@@ -1125,12 +1125,21 @@ impl BlockStreamer {
         }
     }
 
-    /// Snapshot of packed RAM backing this stream and its stem. Other model
-    /// handles can share the same bytes, and pressure can release them later.
-    pub fn held_checkpoint_bytes(&self) -> usize {
+    /// Count each packed host allocation once, including stems shared by several ranks.
+    pub fn held_checkpoint_bytes_for<'a>(streams: impl IntoIterator<Item = &'a Self>) -> usize {
         use dinkster_hal::HostRamReclaimer;
-        self.shared_host_weights().map_or(0, |h| h.held_host_bytes())
-            + self.stem.as_ref().map_or(0, |s| s.held_checkpoint_bytes())
+        let mut seen = std::collections::HashSet::new();
+        streams
+            .into_iter()
+            .flat_map(|s| std::iter::successors(Some(s), |s| s.stem.as_deref()))
+            .filter_map(Self::shared_host_weights)
+            .filter(|host| seen.insert(Arc::as_ptr(host)))
+            .map(|host| host.held_host_bytes())
+            .sum()
+    }
+
+    pub fn held_checkpoint_bytes(&self) -> usize {
+        Self::held_checkpoint_bytes_for([self])
     }
 
     /// Keeps blocks that are read in place in host memory there for a pass.

@@ -12,7 +12,7 @@ use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
-    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3LlmWorkgroup},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
         refine_minimax_h3_text_embeds, refine_minimax_h3_text_embeds_with_hooks, H3Conditioning,
@@ -88,7 +88,7 @@ pub struct DkLtx2EngineHandle {
 }
 
 pub struct DkLlmEngineHandle {
-    pub engine: Qwen3LlmModel,
+    pub engine: Qwen3LlmWorkgroup,
 }
 
 pub struct DkUnetEngineHandle {
@@ -1753,9 +1753,41 @@ pub unsafe extern "C" fn dk_llm_engine_create(
     max_prefill_len: usize,
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
+    dk_llm_engine_create_on_backends(
+        &backend_h,
+        1,
+        std::ptr::null(),
+        ckpt_path,
+        max_seq_len,
+        max_prefill_len,
+        rope_theta_override,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    mode: *const c_char,
+    ckpt_path: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    rope_theta_override: f32,
+) -> *mut DkLlmEngineHandle {
     let res = (|| -> Result<DkLlmEngineHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
+        if handles.is_null() || count == 0 {
+            bail!("generation requires at least one backend");
+        }
+        let mode = match (count, mode.is_null()) {
+            (1, true) => LlmParallelMode::PipelineParallel,
+            (1, false) => bail!("parallel generation requires at least two backends"),
+            (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
+            (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?)?,
+        };
+        let mut backends = Vec::with_capacity(count);
+        for &handle in std::slice::from_raw_parts(handles, count) {
+            let handle = handle.as_ref().context("Null DkBackendHandle")?;
+            backends.push(Arc::clone(&handle.backend));
         }
         let ckpt = cstr_to_str(ckpt_path)?;
         let opts = LlmLoadOptions {
@@ -1768,7 +1800,7 @@ pub unsafe extern "C" fn dk_llm_engine_create(
             },
             rms_norm_eps_override: None,
         };
-        let engine = Qwen3LlmModel::load(&(*backend_h).backend, ckpt, &opts)?;
+        let engine = Qwen3LlmWorkgroup::load_on_backends(backends, mode, Path::new(ckpt), &opts)?;
         Ok(DkLlmEngineHandle { engine })
     })();
     match res {
@@ -2809,7 +2841,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
         let engine = Qwen3LlmWorkgroup::load(
             num_gpus,
             per_gpu_budget_bytes,
-            LlmParallelMode::parse(mode_s),
+            LlmParallelMode::parse(mode_s)?,
             path_s,
             &opts,
         )?;
