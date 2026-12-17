@@ -31,10 +31,9 @@ use dinkster_kernels::{
 use dinkster_nn::control_slots::{wan_process_latent_in_inplace, ControlScheduleDeviceTable};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::runtime_ext::{AttentionConfig, DenseAttentionKind, SequenceLayout};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
-    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -50,7 +49,9 @@ const UNI3C_QK_EPS: f32 = 1e-6;
 fn pack_bf16_vec(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
     let n = st.bf16_byte_len(key)?;
     let (off, dst) = sink.alloc_aligned_slice(n);
-    st.write_bf16_into(key, dst)?;
+    if !dst.is_empty() {
+        st.write_bf16_into(key, dst)?;
+    }
     Ok(off)
 }
 
@@ -3996,6 +3997,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
 // 5. `WanUni3CControlEngine` (`WanUni3CControlnet` in `comfy/ldm/wan/uni3c.py`)
 // ============================================================================
 
+#[derive(Clone)]
 struct Uni3CBlockSpec {
     norm1_linear: LinearSpec, // `[3 * dim, time_embed_dim]`
     norm1_w_off: usize,
@@ -4014,7 +4016,8 @@ struct Uni3CBlockSpec {
 
 pub struct WanUni3CControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    stem: BlockStreamer,
+    streamer: BlockStreamer,
     in_channels: usize, // typically 36 (`20` x-prefix + `16` render_latent)
     conv_out_dim: usize,
     dim: usize,
@@ -4084,146 +4087,74 @@ impl WanUni3CControlEngine {
             bail!("Wan Uni3C ControlNet has 0 layers");
         }
 
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-        let pe_w_off = pack_bf16_vec(
+        let mut layout = WindowBlobSink::measure();
+        Self::pack_stem(st, pfx, conv_out_dim, in_features, &mut layout)?;
+        let ((patch_embedding, proj_in), stem, _) = BlockStreamer::build_checkpoint_block(
+            backend,
             st,
-            &format!("{pfx}controlnet_patch_embedding.weight"),
-            &mut builder,
+            "wan_uni3c.stem",
+            layout,
+            move |st, writer| Self::pack_stem(st, pfx, conv_out_dim, in_features, writer),
         )?;
-        let pe_b_off = if st.contains(&format!("{pfx}controlnet_patch_embedding.bias")) {
-            Some(pack_bf16_vec(
-                st,
-                &format!("{pfx}controlnet_patch_embedding.bias"),
-                &mut builder,
-            )?)
-        } else {
-            None
-        };
-        let patch_embedding = LinearSpec {
-            out_features: conv_out_dim,
-            in_features,
-            encoding: LinearEncoding::Dense {
-                dtype: DType::BF16,
-                w_off: pe_w_off,
-                bias_off: pe_b_off,
-            },
-        };
-
-        let proj_in = if st.contains(&format!("{pfx}proj_in.weight")) {
-            Some(pack_linear(
-                st,
-                &format!("{pfx}proj_in"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?)
-        } else {
-            None
-        };
         let dim = proj_in
             .as_ref()
             .map(|p| p.out_features)
             .unwrap_or(conv_out_dim);
-
-        let norm_q_k0 = if st.contains(&format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight"))
-        {
-            format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight")
-        } else {
-            bail!("Missing Uni3C self_attn.norm_q.weight");
-        };
-        let norm_q_dim = st.meta(&norm_q_k0)?.shape[0];
-        // Note: `WanSelfAttention` uses `RMSNorm(dim)` across all heads (`norm_q.weight` has shape `[dim]`) with `num_heads = 16` (`uni3c.py:87`)
+        let norm_q_dim = st
+            .meta(&format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight"))?
+            .shape[0];
+        // WanSelfAttention normalizes across all 16 heads when the norm spans dim.
         let num_heads = if norm_q_dim == dim {
-            16usize
+            16
         } else {
             dim / norm_q_dim
         };
         let head_dim = dim / num_heads;
-
-        let mut blocks = Vec::with_capacity(num_layers);
-        let mut ffn_dim = 0usize;
-        let mut out_proj_dim = 0usize;
+        let mut caps = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let bp = format!("{pfx}controlnet_blocks.{i}");
-            let norm1_linear = pack_linear(
-                st,
-                &format!("{bp}.norm1.linear"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let norm1_w_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), &mut builder)?;
-            let norm1_b_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.bias"), &mut builder)?;
-
-            let (q_k, k_k, v_k, o_k) = if st.contains(&format!("{bp}.self_attn.to_q.weight")) {
-                (
-                    format!("{bp}.self_attn.to_q"),
-                    format!("{bp}.self_attn.to_k"),
-                    format!("{bp}.self_attn.to_v"),
-                    format!("{bp}.self_attn.to_out.0"),
-                )
-            } else {
-                (
-                    format!("{bp}.self_attn.q"),
-                    format!("{bp}.self_attn.k"),
-                    format!("{bp}.self_attn.v"),
-                    format!("{bp}.self_attn.o"),
-                )
-            };
-            let self_qkv =
-                pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, &mut builder)?;
-            let norm_q_off =
-                pack_bf16_vec(st, &format!("{bp}.self_attn.norm_q.weight"), &mut builder)?;
-            let norm_k_off =
-                pack_bf16_vec(st, &format!("{bp}.self_attn.norm_k.weight"), &mut builder)?;
-            let self_o = pack_linear(st, &o_k, DType::BF16, None, &mut builder)?;
-
-            let norm2_linear = pack_linear(
-                st,
-                &format!("{bp}.norm2.linear"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let norm2_w_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), &mut builder)?;
-            let norm2_b_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.bias"), &mut builder)?;
-            let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, &mut builder)?;
-            let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, &mut builder)?;
-            let proj_out = pack_linear(
-                st,
-                &format!("{pfx}proj_out.{i}"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            ffn_dim = ffn_dim.max(ffn_0.out_features);
-            out_proj_dim = proj_out.out_features;
-
-            blocks.push(Uni3CBlockSpec {
-                norm1_linear,
-                norm1_w_off,
-                norm1_b_off,
-                self_qkv,
-                norm_q_off,
-                norm_k_off,
-                self_o,
-                norm2_linear,
-                norm2_w_off,
-                norm2_b_off,
-                ffn_0,
-                ffn_2,
-                proj_out,
-            });
+            let mut cap =
+                estimate_packed_linear_bytes(st, &format!("{pfx}proj_out.{i}"), DType::BF16)?;
+            for name in ["norm1.linear", "norm2.linear", "ffn.0", "ffn.2"] {
+                cap += estimate_packed_linear_bytes(st, &format!("{bp}.{name}"), DType::BF16)?;
+            }
+            for name in Self::attention_names(st, &bp) {
+                let (n, _) = st.linear_logical_shape(&name)?;
+                // Combined QKV fills missing biases when any sibling has one.
+                cap += estimate_packed_linear_bytes(st, &name, DType::BF16)? + n * 6 + 512;
+            }
+            for name in [
+                "norm1.norm.weight",
+                "norm1.norm.bias",
+                "norm2.norm.weight",
+                "norm2.norm.bias",
+                "self_attn.norm_q.weight",
+                "self_attn.norm_k.weight",
+            ] {
+                cap += (st.bf16_byte_len(&format!("{bp}.{name}"))? + 255) & !255;
+            }
+            caps.push(cap);
         }
-
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "wan_uni3c.blocks",
+            &caps,
+            0,
+            move |st, i, writer| Self::pack_block(st, pfx, i, writer),
+        )?;
+        let ffn_dim = blocks.iter().map(|b| b.ffn_0.out_features).max().unwrap();
+        let out_proj_dim = blocks[0].proj_out.out_features;
+        if blocks
+            .iter()
+            .any(|b| b.proj_out.out_features != out_proj_dim)
+        {
+            bail!("Wan Uni3C residuals require a common output width");
+        }
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            stem,
+            streamer,
             in_channels,
             conv_out_dim,
             dim,
@@ -4246,6 +4177,117 @@ impl WanUni3CControlEngine {
             last_w_tok: 0,
             scratch_vmm: None,
             scratch_cap: 0,
+        })
+    }
+
+    fn pack_stem(
+        st: &SafetensorsFile,
+        pfx: &str,
+        conv_out_dim: usize,
+        in_features: usize,
+        builder: &mut impl BlobSink,
+    ) -> Result<(LinearSpec, Option<LinearSpec>)> {
+        let pe_w_off = pack_bf16_vec(
+            st,
+            &format!("{pfx}controlnet_patch_embedding.weight"),
+            builder,
+        )?;
+        let pe_b_off = if st.contains(&format!("{pfx}controlnet_patch_embedding.bias")) {
+            Some(pack_bf16_vec(
+                st,
+                &format!("{pfx}controlnet_patch_embedding.bias"),
+                builder,
+            )?)
+        } else {
+            None
+        };
+        let patch_embedding = LinearSpec {
+            out_features: conv_out_dim,
+            in_features,
+            encoding: LinearEncoding::Dense {
+                dtype: DType::BF16,
+                w_off: pe_w_off,
+                bias_off: pe_b_off,
+            },
+        };
+
+        let proj_in = if st.contains(&format!("{pfx}proj_in.weight")) {
+            Some(pack_linear(
+                st,
+                &format!("{pfx}proj_in"),
+                DType::BF16,
+                None,
+                builder,
+            )?)
+        } else {
+            None
+        };
+        Ok((patch_embedding, proj_in))
+    }
+
+    fn attention_names(st: &SafetensorsFile, bp: &str) -> [String; 4] {
+        let names = if st.contains(&format!("{bp}.self_attn.to_q.weight")) {
+            ["to_q", "to_k", "to_v", "to_out.0"]
+        } else {
+            ["q", "k", "v", "o"]
+        };
+        names.map(|name| format!("{bp}.self_attn.{name}"))
+    }
+
+    fn pack_block(
+        st: &SafetensorsFile,
+        pfx: &str,
+        i: usize,
+        builder: &mut impl BlobSink,
+    ) -> Result<Uni3CBlockSpec> {
+        let bp = format!("{pfx}controlnet_blocks.{i}");
+        let norm1_linear = pack_linear(
+            st,
+            &format!("{bp}.norm1.linear"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        let norm1_w_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), builder)?;
+        let norm1_b_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.bias"), builder)?;
+        let [q_k, k_k, v_k, o_k] = Self::attention_names(st, &bp);
+        let self_qkv = pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, builder)?;
+        let norm_q_off = pack_bf16_vec(st, &format!("{bp}.self_attn.norm_q.weight"), builder)?;
+        let norm_k_off = pack_bf16_vec(st, &format!("{bp}.self_attn.norm_k.weight"), builder)?;
+        let self_o = pack_linear(st, &o_k, DType::BF16, None, builder)?;
+
+        let norm2_linear = pack_linear(
+            st,
+            &format!("{bp}.norm2.linear"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        let norm2_w_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), builder)?;
+        let norm2_b_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.bias"), builder)?;
+        let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, builder)?;
+        let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, builder)?;
+        let proj_out = pack_linear(
+            st,
+            &format!("{pfx}proj_out.{i}"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        Ok(Uni3CBlockSpec {
+            norm1_linear,
+            norm1_w_off,
+            norm1_b_off,
+            self_qkv,
+            norm_q_off,
+            norm_k_off,
+            self_o,
+            norm2_linear,
+            norm2_w_off,
+            norm2_b_off,
+            ffn_0,
+            ffn_2,
+            proj_out,
         })
     }
 
@@ -4333,8 +4375,6 @@ impl WanUni3CControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
         let (wan_stem, wan_time_0, wan_time_2) = base_wan.stem_time_specs()?;
         let wan_stem_ptr = wan_stem[0];
         let h_tok = h_lat / 2;
@@ -4418,8 +4458,8 @@ impl WanUni3CControlEngine {
             in_code,
             stream,
         );
-        let w_base = weights.as_ptr();
-        let w_u8 = w_base as *const u8;
+        let weights = self.stem.hold_all()?;
+        let w_base = weights[0];
         let pe_dst = if self.proj_in.is_some() {
             s_base.add(off_conv_out) as *mut c_void
         } else {
@@ -4535,7 +4575,9 @@ impl WanUni3CControlEngine {
         let rot_pairs = self.head_dim / 2;
         let mod3_b_stride = (3 * d) as i64;
 
-        for (bi, blk) in self.blocks.iter().enumerate() {
+        self.streamer.run_all(None, |bi, w_base, _| {
+            let blk = &self.blocks[bi];
+            let w_u8 = w_base as *const u8;
             // `norm1`: `shift, scale, gate = linear(silu(temb)).chunk(3)` -> `norm(x) * (1 + scale) + shift`
             exec_linear(
                 &self.backend,
@@ -4793,7 +4835,8 @@ impl WanUni3CControlEngine {
                 r_base.add(bi * single_res_bytes) as *mut c_void,
                 &lscratch,
             )?;
-        }
+            Ok(())
+        })?;
 
         self.last_b = b_ctrl;
         self.last_f = f_lat;
@@ -4832,7 +4875,8 @@ impl WanUni3CControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
+            + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
                 .residuals_vmm
@@ -4849,9 +4893,9 @@ impl WanUni3CControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "wan_uni3c_controlnet",
-            self.weights_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
-            Vec::new(),
+            self.streamer.block_caps_bytes(),
         )
     }
 }
@@ -4862,7 +4906,7 @@ impl ParkableStage for WanUni3CControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.stem.is_parked() || self.streamer.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -4881,11 +4925,13 @@ impl ParkableStage for WanUni3CControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.weights_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
+        freed += self.streamer.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        Ok(self.stem.resume_from_pinned_host(0)?
+            + self.streamer.resume_from_pinned_host(headroom_bytes)?)
     }
 }
