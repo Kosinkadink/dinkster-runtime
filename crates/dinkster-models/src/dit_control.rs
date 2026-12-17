@@ -4268,7 +4268,7 @@ impl WanUni3CControlEngine {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let weights = self.weights_vmm.pin()?;
         let (wan_stem, wan_time_0, wan_time_2) = base_wan.stem_time_specs()?;
-        let wan_stem_ptr = wan_stem.as_ptr();
+        let wan_stem_ptr = wan_stem[0];
         let h_tok = h_lat / 2;
         let w_tok = w_lat / 2;
         let s_tok = f_lat * h_tok * w_tok;

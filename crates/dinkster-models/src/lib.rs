@@ -35,6 +35,44 @@ pub mod wan;
 pub mod wan_ext;
 pub mod wan_vae;
 
+// Stems mix quantized projections with BF16 norms, convolutions and embeddings.
+// Count only the selected modules, even in checkpoints containing other models.
+fn stem_capacity(
+    st: &dinkster_safetensors::SafetensorsFile,
+    prefix: &str,
+    modules: &[&str],
+) -> anyhow::Result<usize> {
+    let mut bytes = 0;
+    for name in st.tensor_names() {
+        let Some(relative) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        if !modules.iter().any(|module| relative.starts_with(module)) {
+            continue;
+        }
+        let Some((layer, field)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let meta = st.meta(name)?;
+        match field {
+            "weight" if meta.shape.len() == 2 && relative != "trainable_cond_mask.weight" => {
+                bytes += dinkster_nn::estimate_packed_linear_bytes(
+                    st,
+                    layer,
+                    dinkster_hal::DType::BF16,
+                )?;
+            }
+            // The projection estimate already includes its bias.
+            "bias" if st.meta(&format!("{layer}.weight"))?.shape.len() == 2 => (),
+            "weight" | "bias" | "scale" | "modulation" | "emb_pos" => {
+                bytes += (meta.numel() * 2).next_multiple_of(256);
+            }
+            _ => (),
+        }
+    }
+    Ok(bytes)
+}
+
 // Keep an identity alive without retaining the model or relying on a reusable address.
 #[derive(Debug)]
 struct PrefixKv {
