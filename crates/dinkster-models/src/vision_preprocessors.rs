@@ -1,21 +1,21 @@
 //! Depth Anything V2 relative depth from a DINOv2 trunk and DPT decoder.
 
+use crate::host_layout::{CheckpointHost, HostSpec};
 use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, HostRamPool, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_gelu_exact_bf16, dk_layer_norm_bf16, flash_attn_bf16_checked,
     EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::ParkableStage;
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
-    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, LinearScratch, LinearSpec,
+    exec_linear, pack_linear, BlobSink, BlockStreamer, LinearScratch, LinearSpec, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionPreprocessorKind {
@@ -107,7 +107,7 @@ impl VisionPreprocessorKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct VisionPreprocessParams {
-    /// Optional target internal inference resolution (multiple of patch size `14` or `16`; `0` = model default).
+    /// Minimum short edge in pixels. Both dimensions align to 14-pixel patches; zero selects 280.
     pub target_size: usize,
 }
 
@@ -115,29 +115,6 @@ pub struct VisionPreprocessParams {
 pub struct VisionPreprocessOutput {
     pub kind: VisionPreprocessorKind,
     pub primary_map: (Vec<f32>, Vec<usize>),
-}
-
-// ============================================================================
-// Shared Image & GPU ViT Primitives
-// ============================================================================
-
-fn upload_blob(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<ResidentWeights> {
-    let alloc_len = host.len().max(4096);
-    let vmm = ResidentWeights::alloc(backend, alloc_len)?;
-    if !host.is_empty() {
-        let chunk_cap = host.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < host.len() {
-            let take = (host.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &host[off..off + take]);
-            vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-    }
-    Ok(vmm)
 }
 
 unsafe fn run_lin_bf16(
@@ -179,6 +156,7 @@ fn normalize_input_to_nchw3(
             shape
         );
     }
+    anyhow::ensure!(!shape.contains(&0), "Empty image dimensions: {shape:?}");
     let total: usize = shape.iter().copied().product();
     if img.len() != total {
         bail!("Image len {} != shape {:?} ({total})", img.len(), shape);
@@ -214,6 +192,51 @@ fn normalize_input_to_nchw3(
     }
 }
 
+// DINO uses the non-antialiased cubic kernel with replicated borders. Its
+// position grid uses a fractional scale even though the output size is integral.
+fn resize_cubic(src: &[f32], ih: usize, iw: usize, oh: usize, ow: usize, offset: f32) -> Vec<f32> {
+    if (ih, iw) == (oh, ow) {
+        return src.to_vec();
+    }
+    let axis = |n: usize, m: usize| {
+        let scale = n as f32 / (m as f32 + offset);
+        (0..m)
+            .map(|i| {
+                let x = (i as f32 + 0.5) * scale - 0.5;
+                [-1, 0, 1, 2].map(|delta| {
+                    let j = x.floor() as isize + delta;
+                    let t = (x - j as f32).abs();
+                    let weight = if t < 1.0 {
+                        (1.25 * t - 2.25) * t * t + 1.0
+                    } else {
+                        -0.75 * (((t - 5.0) * t + 8.0) * t - 4.0)
+                    };
+                    (j.clamp(0, n as isize - 1) as usize, weight)
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let ys = axis(ih, oh);
+    let xs = axis(iw, ow);
+    let mut dst = Vec::with_capacity(src.len() / (ih * iw) * oh * ow);
+    for plane in src.chunks_exact(ih * iw) {
+        for row in &ys {
+            for col in &xs {
+                let mut value = 0.0;
+                for &(y, wy) in row {
+                    let mut horizontal = 0.0;
+                    for &(x, wx) in col {
+                        horizontal += wx * plane[y * iw + x];
+                    }
+                    value += wy * horizontal;
+                }
+                dst.push(value);
+            }
+        }
+    }
+    dst
+}
+
 fn resize_bilinear_nchw(
     src: &[f32],
     b: usize,
@@ -227,19 +250,20 @@ fn resize_bilinear_nchw(
         return src.to_vec();
     }
     let mut dst = vec![0.0f32; b * c * oh * ow];
-    let sy = (ih as f32) / (oh as f32);
-    let sx = (iw as f32) / (ow as f32);
+    // The DPT fusion blocks and final depth resize both align corner pixels.
+    let sy = (ih - 1) as f32 / (oh - 1).max(1) as f32;
+    let sx = (iw - 1) as f32 / (ow - 1).max(1) as f32;
     for bi in 0..b {
         for ci in 0..c {
             let s_plane = &src[(bi * c + ci) * ih * iw..(bi * c + ci + 1) * ih * iw];
             let d_plane = &mut dst[(bi * c + ci) * oh * ow..(bi * c + ci + 1) * oh * ow];
             for oy in 0..oh {
-                let fy = ((oy as f32 + 0.5) * sy - 0.5).clamp(0.0, (ih - 1) as f32);
+                let fy = (oy as f32 * sy).min((ih - 1) as f32);
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(ih - 1);
                 let wy = fy - (y0 as f32);
                 for ox in 0..ow {
-                    let fx = ((ox as f32 + 0.5) * sx - 0.5).clamp(0.0, (iw - 1) as f32);
+                    let fx = (ox as f32 * sx).min((iw - 1) as f32);
                     let x0 = fx.floor() as usize;
                     let x1 = (x0 + 1).min(iw - 1);
                     let wx = fx - (x0 as f32);
@@ -311,7 +335,7 @@ impl HostConv2d {
         let b = if st.contains(&bk) {
             st.read_f32_vec(&bk)?
         } else {
-            vec![0.0; c_out]
+            Vec::new()
         };
         Ok(Self {
             w,
@@ -338,7 +362,7 @@ impl HostConv2d {
             for g in 0..self.groups {
                 for co in 0..cout_g {
                     let oc = g * cout_g + co;
-                    let bv = self.b[oc];
+                    let bv = self.b.get(oc).copied().unwrap_or_default();
                     for oy in 0..oh {
                         for ox in 0..ow {
                             let mut acc = bv;
@@ -403,7 +427,7 @@ impl HostConvTranspose2d {
         let b = if st.contains(&bk) {
             st.read_f32_vec(&bk)?
         } else {
-            vec![0.0; c_out]
+            Vec::new()
         };
         Ok(Self {
             w,
@@ -425,7 +449,7 @@ impl HostConvTranspose2d {
         let mut out = vec![0.0f32; b * self.c_out * oh * ow];
         for bi in 0..b {
             for oc in 0..self.c_out {
-                let bv = self.b[oc];
+                let bv = self.b.get(oc).copied().unwrap_or_default();
                 out[(bi * self.c_out + oc) * oh * ow..(bi * self.c_out + oc + 1) * oh * ow]
                     .fill(bv);
             }
@@ -471,11 +495,11 @@ struct VitBlockGpuSpec {
     norm1_b: usize,
     qkv: LinearSpec,
     proj: LinearSpec,
-    ls1: Option<Vec<bf16>>,
+    ls1: Option<usize>,
     norm2_w: usize,
     norm2_b: usize,
     ffn: VitFfnSpec,
-    ls2: Option<Vec<bf16>>,
+    ls2: Option<usize>,
 }
 
 struct VitGpuTrunk {
@@ -484,88 +508,40 @@ struct VitGpuTrunk {
     pub num_heads: usize,
     pub head_dim: usize,
     pub mlp_hidden: usize,
-    pub num_prefix_tokens: usize,
     patch_w: Vec<f32>, // [D, 3, P, P]
     patch_b: Vec<f32>,
-    cls_token: Option<Vec<f32>>,
-    reg_tokens: Vec<f32>,
-    pos_embed: Option<Vec<f32>>, // [1 + grid_h*grid_w, D] or [grid_h*grid_w, D]
-    pos_has_cls: bool,
+    cls_token: Vec<f32>,
+    pos_embed: Vec<f32>,
     pos_grid_hw: usize,
     blocks: Vec<VitBlockGpuSpec>,
-    final_norm_w: Option<usize>,
-    final_norm_b: Option<usize>,
+    final_norm_w: usize,
+    final_norm_b: usize,
 }
 
 impl VitGpuTrunk {
-    fn pack_ln(st: &SafetensorsFile, pfx: &str, blob: &mut BlobBuilder) -> Result<(usize, usize)> {
-        let w: Vec<bf16> = st
-            .read_f32_vec(&format!("{pfx}.weight"))?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        let b: Vec<bf16> = st
-            .read_f32_vec(&format!("{pfx}.bias"))?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        Ok((blob.push_pod(&w), blob.push_pod(&b)))
+    fn pack_vector(st: &SafetensorsFile, key: &str, blob: &mut impl BlobSink) -> Result<usize> {
+        let (offset, dst) = blob.alloc_aligned_slice(st.bf16_byte_len(key)?);
+        if !dst.is_empty() {
+            st.write_bf16_into(key, dst)?;
+        }
+        Ok(offset)
     }
-
-    fn load_dino(st: &SafetensorsFile, root: &str, blob: &mut BlobBuilder) -> Result<Self> {
-        let pw_key = format!("{root}patch_embed.proj.weight");
-        let pb_key = Some(format!("{root}patch_embed.proj.bias"));
-        let p_sh = &st.meta(&pw_key)?.shape;
-        let (hidden_size, patch_size) = (p_sh[0], p_sh[2]);
-        let patch_w = st.read_f32_vec(&pw_key)?;
-        let patch_b = match pb_key {
-            Some(ref bk) if st.contains(bk) => st.read_f32_vec(bk)?,
-            _ => vec![0.0; hidden_size],
-        };
-
-        let cls_token = if st.contains(&format!("{root}cls_token")) {
-            Some(st.read_f32_vec(&format!("{root}cls_token"))?)
-        } else if st.contains(&format!("{root}embeddings.cls_token")) {
-            Some(st.read_f32_vec(&format!("{root}embeddings.cls_token"))?)
-        } else {
-            None
-        };
-        let reg_tokens = if st.contains(&format!("{root}register_tokens")) {
-            st.read_f32_vec(&format!("{root}register_tokens"))?
-        } else if st.contains(&format!("{root}embeddings.register_tokens")) {
-            st.read_f32_vec(&format!("{root}embeddings.register_tokens"))?
-        } else {
-            Vec::new()
-        };
-        let num_reg = reg_tokens.len() / hidden_size;
-        let num_prefix_tokens = usize::from(cls_token.is_some()) + num_reg;
-
-        let pos_key = if st.contains(&format!("{root}pos_embed")) {
-            Some(format!("{root}pos_embed"))
-        } else if st.contains(&format!("{root}embeddings.position_embeddings")) {
-            Some(format!("{root}embeddings.position_embeddings"))
-        } else {
-            None
-        };
-        let (pos_embed, pos_has_cls, pos_grid_hw) = if let Some(pk) = pos_key {
-            let pe = st.read_f32_vec(&pk)?;
-            let n_tok = pe.len() / hidden_size;
-            let sq = (n_tok as f64).sqrt().round() as usize;
-            if sq * sq == n_tok {
-                (Some(pe), false, sq)
-            } else {
-                let sq1 = ((n_tok - 1) as f64).sqrt().round() as usize;
-                (Some(pe), true, sq1)
-            }
-        } else {
-            (None, false, 0)
-        };
-
-        let head_dim = 64usize;
-        let num_heads = hidden_size / head_dim;
-
+    fn pack_ln(
+        st: &SafetensorsFile,
+        pfx: &str,
+        blob: &mut impl BlobSink,
+    ) -> Result<(usize, usize)> {
+        Ok((
+            Self::pack_vector(st, &format!("{pfx}.weight"), blob)?,
+            Self::pack_vector(st, &format!("{pfx}.bias"), blob)?,
+        ))
+    }
+    fn pack_blocks(
+        st: &SafetensorsFile,
+        blob: &mut impl BlobSink,
+    ) -> Result<(Vec<VitBlockGpuSpec>, usize, usize)> {
+        let root = "pretrained.";
         let mut blocks = Vec::new();
-        let mut mlp_hidden = hidden_size * 4;
         let mut li = 0usize;
         loop {
             if st.contains(&format!("{root}blocks.{li}.attn.qkv.weight")) {
@@ -575,28 +551,15 @@ impl VitGpuTrunk {
                 let qkv = pack_linear(st, &format!("{bp}.attn.qkv"), DType::BF16, None, blob)?;
                 let proj = pack_linear(st, &format!("{bp}.attn.proj"), DType::BF16, None, blob)?;
                 let fc1 = pack_linear(st, &format!("{bp}.mlp.fc1"), DType::BF16, None, blob)?;
-                mlp_hidden = fc1.out_features;
                 let fc2 = pack_linear(st, &format!("{bp}.mlp.fc2"), DType::BF16, None, blob)?;
-                let ls1 = if st.contains(&format!("{bp}.ls1.gamma")) {
-                    Some(
-                        st.read_f32_vec(&format!("{bp}.ls1.gamma"))?
-                            .into_iter()
-                            .map(bf16::from_f32)
-                            .collect(),
-                    )
-                } else {
-                    None
+                let mut scale = |which: &str| -> Result<Option<usize>> {
+                    let key = format!("{bp}.{which}.gamma");
+                    st.contains(&key)
+                        .then(|| Self::pack_vector(st, &key, blob))
+                        .transpose()
                 };
-                let ls2 = if st.contains(&format!("{bp}.ls2.gamma")) {
-                    Some(
-                        st.read_f32_vec(&format!("{bp}.ls2.gamma"))?
-                            .into_iter()
-                            .map(bf16::from_f32)
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
+                let ls1 = scale("ls1")?;
+                let ls2 = scale("ls2")?;
                 blocks.push(VitBlockGpuSpec {
                     norm1_w,
                     norm1_b,
@@ -617,29 +580,49 @@ impl VitGpuTrunk {
             bail!("No ViT blocks found under '{root}'");
         }
 
-        let (final_norm_w, final_norm_b) = if st.contains(&format!("{root}norm.weight")) {
-            let (w, b) = Self::pack_ln(st, &format!("{root}norm"), blob)?;
-            (Some(w), Some(b))
-        } else if st.contains(&format!("{root}layernorm.weight")) {
-            let (w, b) = Self::pack_ln(st, &format!("{root}layernorm"), blob)?;
-            (Some(w), Some(b))
-        } else {
-            (None, None)
-        };
+        let (final_norm_w, final_norm_b) = Self::pack_ln(st, "pretrained.norm", blob)?;
+        Ok((blocks, final_norm_w, final_norm_b))
+    }
 
+    fn load_dino(st: &SafetensorsFile, blob: &mut impl BlobSink) -> Result<Self> {
+        let root = "pretrained.";
+        let pw_key = format!("{root}patch_embed.proj.weight");
+        let p_sh = &st.meta(&pw_key)?.shape;
+        anyhow::ensure!(
+            matches!(p_sh.as_slice(), [384 | 768 | 1024, 3, 14, 14])
+                && !st.contains("pretrained.register_tokens"),
+            "Unsupported Depth Anything V2 patch embedding"
+        );
+        let (hidden_size, patch_size) = (p_sh[0], p_sh[2]);
+        let patch_w = st.read_f32_vec(&pw_key)?;
+        let patch_b = st.read_f32_vec(&format!("{root}patch_embed.proj.bias"))?;
+
+        let cls_token = st.read_f32_vec("pretrained.cls_token")?;
+        let pos_embed = st.read_f32_vec("pretrained.pos_embed")?;
+        let pos_grid_hw = (pos_embed.len() / hidden_size).saturating_sub(1).isqrt();
+        anyhow::ensure!(
+            pos_grid_hw > 0
+                && pos_embed.len() == (1 + pos_grid_hw * pos_grid_hw) * hidden_size
+                && cls_token.len() == hidden_size
+                && patch_b.len() == hidden_size,
+            "Invalid DINOv2 embeddings"
+        );
+
+        let head_dim = 64usize;
+        let num_heads = hidden_size / head_dim;
+
+        let (blocks, final_norm_w, final_norm_b) = Self::pack_blocks(st, blob)?;
+        let mlp_hidden = blocks[0].ffn.fc1.out_features;
         Ok(Self {
             patch_size,
             hidden_size,
             num_heads,
             head_dim,
             mlp_hidden,
-            num_prefix_tokens,
             patch_w,
             patch_b,
             cls_token,
-            reg_tokens,
             pos_embed,
-            pos_has_cls,
             pos_grid_hw,
             blocks,
             final_norm_w,
@@ -647,8 +630,7 @@ impl VitGpuTrunk {
         })
     }
 
-    /// Runs the ViT trunk on normalized NCHW `[B, 3, H, W]` (`H, W` multiples of `patch_size`)
-    /// and returns tapped intermediate layers `([B, gh*gw, D]` patch tokens + `[B, D]` cls token).
+    /// DPT consumes normalized patch features in NCHW order, without the class token.
     fn forward_taps(
         &self,
         backend: &Arc<CudaBackend>,
@@ -658,71 +640,35 @@ impl VitGpuTrunk {
         h: usize,
         w: usize,
         tap_layers: &[usize],
-        apply_final_norm_to_taps: bool,
-    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+    ) -> Result<Vec<Vec<f32>>> {
         let p = self.patch_size;
         let gh = h / p;
         let gw = w / p;
         let n_patches = gh * gw;
-        let seq = self.num_prefix_tokens + n_patches;
+        let seq = 1 + n_patches;
         let d = self.hidden_size;
 
-        // Interpolate 2D `pos_embed` from `[pos_grid_hw, pos_grid_hw]` -> `[gh, gw]`:
-        let (cls_pe, patch_pe) = if let Some(ref pe) = self.pos_embed {
-            let start = if self.pos_has_cls { d } else { 0 };
-            let c_pe = if self.pos_has_cls {
-                pe[..d].to_vec()
-            } else {
-                vec![0.0; d]
-            };
-            let g0 = self.pos_grid_hw;
-            let mut src_nchw = vec![0.0f32; d * g0 * g0];
-            for idx in 0..(g0 * g0) {
-                for ci in 0..d {
-                    src_nchw[ci * g0 * g0 + idx] = pe[start + idx * d + ci];
-                }
+        let g0 = self.pos_grid_hw;
+        let mut src_nchw = vec![0.0f32; d * g0 * g0];
+        for idx in 0..(g0 * g0) {
+            for ci in 0..d {
+                src_nchw[ci * g0 * g0 + idx] = self.pos_embed[d + idx * d + ci];
             }
-            let rsz = resize_bilinear_nchw(&src_nchw, 1, d, g0, g0, gh, gw);
-            let mut p_pe = vec![0.0f32; n_patches * d];
-            for idx in 0..n_patches {
-                for ci in 0..d {
-                    p_pe[idx * d + ci] = rsz[ci * n_patches + idx];
-                }
-            }
-            (c_pe, Some(p_pe))
-        } else {
-            (vec![0.0; d], None)
-        };
+        }
+        let patch_pe = resize_cubic(&src_nchw, g0, g0, gh, gw, 0.1);
 
         // Patchify `[B, 3, H, W]` -> `[B, seq, D]` BF16:
         let mut x_bf16 = vec![bf16::from_f32(0.0); b * seq * d];
         for bi in 0..b {
-            let mut tok_pos = 0usize;
-            if let Some(ref cls) = self.cls_token {
-                for ci in 0..d {
-                    x_bf16[(bi * seq + tok_pos) * d + ci] = bf16::from_f32(cls[ci] + cls_pe[ci]);
-                }
-                tok_pos += 1;
-            }
-            let n_reg = self.reg_tokens.len() / d;
-            for ri in 0..n_reg {
-                for ci in 0..d {
-                    x_bf16[(bi * seq + tok_pos) * d + ci] =
-                        bf16::from_f32(self.reg_tokens[ri * d + ci]);
-                }
-                tok_pos += 1;
+            for ci in 0..d {
+                x_bf16[bi * seq * d + ci] = bf16::from_f32(self.cls_token[ci] + self.pos_embed[ci]);
             }
             for py in 0..gh {
                 for px in 0..gw {
                     let pi = py * gw + px;
-                    let pe_off = pi * d;
-                    let dst = &mut x_bf16
-                        [(bi * seq + tok_pos + pi) * d..(bi * seq + tok_pos + pi + 1) * d];
+                    let dst = &mut x_bf16[(bi * seq + 1 + pi) * d..(bi * seq + 1 + pi + 1) * d];
                     for oc in 0..d {
-                        let mut s = self.patch_b[oc];
-                        if let Some(ref ppe) = patch_pe {
-                            s += ppe[pe_off + oc];
-                        }
+                        let mut s = self.patch_b[oc] + patch_pe[oc * n_patches + pi];
                         for ic in 0..3 {
                             let img_plane = &img_nchw[(bi * 3 + ic) * h * w..];
                             let w_plane = &self.patch_w[(oc * 3 + ic) * p * p..];
@@ -745,20 +691,13 @@ impl VitGpuTrunk {
         let x_bytes = align(rows * d * 2);
         let qkv_bytes = align(rows * 3 * d * 2);
         let ff_bytes = align(rows * 2 * self.mlp_hidden * 2);
-        let ls_bytes = align(d * 2);
         let qi8_bytes = align(rows * self.mlp_hidden.max(d));
         let rsc_bytes = align(rows * 4);
         let ci32_bytes = align(rows * self.mlp_hidden.max(3 * d) * 4);
         let act_bytes = align(self.mlp_hidden * self.mlp_hidden.max(d) * 2);
 
-        let total = 4 * x_bytes
-            + qkv_bytes
-            + ff_bytes
-            + ls_bytes
-            + qi8_bytes
-            + rsc_bytes
-            + ci32_bytes
-            + act_bytes;
+        let total =
+            4 * x_bytes + qkv_bytes + ff_bytes + qi8_bytes + rsc_bytes + ci32_bytes + act_bytes;
         let sc_vmm = VmmAllocation::alloc(backend, total)?;
         let s_base = sc_vmm.as_ptr();
         let mut cur = 0usize;
@@ -773,7 +712,6 @@ impl VitGpuTrunk {
         let off_tap = take(x_bytes);
         let off_qkv = take(qkv_bytes);
         let off_ff1 = take(ff_bytes);
-        let off_ls = take(ls_bytes);
         let off_qi8 = take(qi8_bytes);
         let off_rsc = take(rsc_bytes);
         let off_ci32 = take(ci32_bytes);
@@ -783,8 +721,6 @@ impl VitGpuTrunk {
         sc_vmm.copy_from_host_async(off_x, bytemuck::cast_slice(&x_bf16), stream)?;
 
         let mut results = Vec::with_capacity(tap_layers.len());
-        let zeros_d = vec![bf16::from_f32(0.0); d];
-        sc_vmm.copy_from_host_async(off_tap, bytemuck::cast_slice(&zeros_d), stream)?;
 
         unsafe {
             let lscratch = LinearScratch {
@@ -798,7 +734,6 @@ impl VitGpuTrunk {
             let pattn = s_base.add(off_attn) as *mut c_void;
             let pqkv = s_base.add(off_qkv) as *mut c_void;
             let pff1 = s_base.add(off_ff1) as *mut c_void;
-            let pls = s_base.add(off_ls) as *mut c_void;
 
             for (li, blk) in self.blocks.iter().enumerate() {
                 dk_layer_norm_bf16(
@@ -834,7 +769,7 @@ impl VitGpuTrunk {
                 )?;
                 run_lin_bf16(backend, &blk.proj, w_base, pattn, pnorm, rows, &lscratch)?;
                 if let Some(ref ls) = blk.ls1 {
-                    sc_vmm.copy_from_host_async(off_ls, bytemuck::cast_slice(ls), stream)?;
+                    let pls = w_base.add(*ls) as *const c_void;
                     dinkster_kernels::dk_gated_residual_adaln_bf16(
                         px,
                         pnorm,
@@ -869,7 +804,7 @@ impl VitGpuTrunk {
                 dk_gelu_exact_bf16(pff1, pff1, (rows * fc1.out_features) as i64, stream);
                 run_lin_bf16(backend, fc2, w_base, pff1, pnorm, rows, &lscratch)?;
                 if let Some(ref ls) = blk.ls2 {
-                    sc_vmm.copy_from_host_async(off_ls, bytemuck::cast_slice(ls), stream)?;
+                    let pls = w_base.add(*ls) as *const c_void;
                     dinkster_kernels::dk_gated_residual_adaln_bf16(
                         px,
                         pnorm,
@@ -890,50 +825,35 @@ impl VitGpuTrunk {
                 }
 
                 if tap_layers.contains(&li) {
-                    let src_tap = if apply_final_norm_to_taps {
-                        if let (Some(fnw), Some(fnb)) = (self.final_norm_w, self.final_norm_b) {
-                            let ptap = s_base.add(off_tap) as *mut c_void;
-                            dk_layer_norm_bf16(
-                                px,
-                                w_base.add(fnw) as *const c_void,
-                                w_base.add(fnb) as *const c_void,
-                                ptap,
-                                rows as i64,
-                                d as i64,
-                                1e-6,
-                                stream,
-                            );
-                            off_tap
-                        } else {
-                            off_x
-                        }
-                    } else {
-                        off_x
-                    };
+                    let ptap = s_base.add(off_tap) as *mut c_void;
+                    dk_layer_norm_bf16(
+                        px,
+                        w_base.add(self.final_norm_w) as *const c_void,
+                        w_base.add(self.final_norm_b) as *const c_void,
+                        ptap,
+                        rows as i64,
+                        d as i64,
+                        1e-6,
+                        stream,
+                    );
                     let mut h_tap = vec![bf16::from_f32(0.0); rows * d];
                     sc_vmm.copy_to_host_async(
-                        src_tap,
+                        off_tap,
                         bytemuck::cast_slice_mut(&mut h_tap),
                         stream,
                     )?;
                     backend.sync_compute()?;
 
                     let mut patches_nchw = vec![0.0f32; b * d * n_patches];
-                    let mut cls_out = vec![0.0f32; b * d];
                     for bi in 0..b {
-                        if self.cls_token.is_some() {
-                            for ci in 0..d {
-                                cls_out[bi * d + ci] = h_tap[(bi * seq) * d + ci].to_f32();
-                            }
-                        }
                         for pi in 0..n_patches {
-                            let row = &h_tap[(bi * seq + self.num_prefix_tokens + pi) * d..];
+                            let row = &h_tap[(bi * seq + 1 + pi) * d..];
                             for ci in 0..d {
                                 patches_nchw[(bi * d + ci) * n_patches + pi] = row[ci].to_f32();
                             }
                         }
                     }
-                    results.push((patches_nchw, cls_out));
+                    results.push(patches_nchw);
                 }
             }
         }
@@ -1077,25 +997,25 @@ impl DptHeadHost {
 
     fn forward(
         &self,
-        taps: &[(Vec<f32>, Vec<f32>)],
+        taps: &[Vec<f32>],
         b: usize,
         gh: usize,
         gw: usize,
         patch_h: usize,
         patch_w: usize,
     ) -> Vec<f32> {
-        let (p0, _, _) = self.projects[0].forward(&taps[0].0, b, gh, gw);
+        let (p0, _, _) = self.projects[0].forward(&taps[0], b, gh, gw);
         let (r0, h0, w0) = self.resize_0.forward(&p0, b, gh, gw);
         let (l1, _, _) = self.layer_rn[0].forward(&r0, b, h0, w0);
 
-        let (p1, _, _) = self.projects[1].forward(&taps[1].0, b, gh, gw);
+        let (p1, _, _) = self.projects[1].forward(&taps[1], b, gh, gw);
         let (r1, h1, w1) = self.resize_1.forward(&p1, b, gh, gw);
         let (l2, _, _) = self.layer_rn[1].forward(&r1, b, h1, w1);
 
-        let (p2, _, _) = self.projects[2].forward(&taps[2].0, b, gh, gw);
+        let (p2, _, _) = self.projects[2].forward(&taps[2], b, gh, gw);
         let (l3, h2, w2) = self.layer_rn[2].forward(&p2, b, gh, gw);
 
-        let (p3, _, _) = self.projects[3].forward(&taps[3].0, b, gh, gw);
+        let (p3, _, _) = self.projects[3].forward(&taps[3], b, gh, gw);
         let (r3, h3, w3) = self.resize_3.forward(&p3, b, gh, gw);
         let (l4, _, _) = self.layer_rn[3].forward(&r3, b, h3, w3);
 
@@ -1132,12 +1052,48 @@ struct DepthAnything {
     tap_layers: [usize; 4],
 }
 
+impl HostSpec for DepthAnything {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let mut host_bytes = 0;
+        for key in st.tensor_names() {
+            if key.starts_with("depth_head.")
+                || key.starts_with("pretrained.patch_embed.proj.")
+                || matches!(key, "pretrained.cls_token" | "pretrained.pos_embed")
+            {
+                host_bytes += st.meta(key)?.numel() * size_of::<f32>();
+            }
+        }
+        HostRamPool::global().ensure_host_ram_budget(host_bytes, holder);
+        let mut blob = WindowBlobSink::measure();
+        let trunk = VitGpuTrunk::load_dino(st, &mut blob)?;
+        let tap_layers = match trunk.blocks.len() {
+            12 => [2, 5, 8, 11],
+            24 => [4, 11, 17, 23],
+            n => bail!("Unsupported Depth Anything V2 trunk with {n} blocks"),
+        };
+        let head = DptHeadHost::load(st, "depth_head.")?;
+        anyhow::ensure!(
+            head.projects.iter().all(|p| p.c_in == trunk.hidden_size)
+                && head.out_conv2_2.c_out == 1,
+            "Incompatible Depth Anything V2 decoder"
+        );
+        Ok((
+            Self {
+                trunk,
+                head,
+                tap_layers,
+            },
+            host_bytes,
+            blob.next_offset(),
+        ))
+    }
+}
+
 pub struct VisionPreprocessorEngine {
     backend: Arc<CudaBackend>,
     pub kind: VisionPreprocessorKind,
-    inner: DepthAnything,
-    weights_vmm: Option<ResidentWeights>,
-    parked: bool,
+    host: Arc<CheckpointHost<DepthAnything>>,
+    weights: BlockStreamer,
 }
 
 impl VisionPreprocessorEngine {
@@ -1148,45 +1104,28 @@ impl VisionPreprocessorEngine {
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let kind = VisionPreprocessorKind::supported(st)?;
-        let mut blob = BlobBuilder::with_capacity(256 << 20);
-
-        let trunk = VitGpuTrunk::load_dino(st, "pretrained.", &mut blob)?;
-        let n_l = trunk.blocks.len();
-        let tap_layers = match n_l {
-            12 => [2, 5, 8, 11],
-            24 => [4, 11, 17, 23],
-            _ => bail!("Unsupported Depth Anything V2 trunk with {n_l} blocks"),
-        };
-        let head = DptHeadHost::load(st, "depth_head.")?;
-        let inner = DepthAnything {
-            trunk,
-            head,
-            tap_layers,
-        };
-
-        let host_bytes = blob.finish_vec();
-        let weights_vmm = if !host_bytes.is_empty() {
-            Some(upload_blob(backend, &host_bytes)?)
-        } else {
-            None
-        };
-
+        static HOSTS: crate::HostRegistry<CheckpointHost<DepthAnything>> = OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, st.path())?;
+        let layout = host.acquire()?;
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &host.source.canonical_path,
+            "depth_anything_v2.weights",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| VitGpuTrunk::pack_blocks(st, writer).map(drop),
+        )?;
+        host.source.verify()?;
         Ok(Self {
-            backend: Arc::clone(backend),
+            backend: backend.clone(),
             kind,
-            inner,
-            weights_vmm,
-            parked: false,
+            host,
+            weights,
         })
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        let own = self
-            .weights_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes())
-            .unwrap_or(0);
-        own
+        self.weights.mapped_vmm_bytes()
     }
 
     pub fn forward_image_f32(
@@ -1195,34 +1134,34 @@ impl VisionPreprocessorEngine {
         shape: &[usize],
         params: &VisionPreprocessParams,
     ) -> Result<VisionPreprocessOutput> {
-        if self.parked {
+        if self.is_parked() {
             self.resume_on_gpu(0)?;
         }
         let (img_nchw, b, orig_h, orig_w) = normalize_input_to_nchw3(image, shape)?;
-        let weights = self.weights_vmm.as_ref().map(|v| v.pin()).transpose()?;
-        let w_base = weights
-            .as_ref()
-            .map(|v| v.as_ptr() as *const u8)
-            .unwrap_or(std::ptr::null());
-
+        let layout = self.host.acquire()?;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
         let DepthAnything {
             trunk,
             head,
             tap_layers,
-        } = &self.inner;
+        } = &layout.spec;
         let p = trunk.patch_size;
         let base_sz = if params.target_size > 0 {
             params.target_size
         } else {
-            280 // fast multiple of 14 (`20x20` patches = 400 tokens -> full DPT RefineNet pyramid -> upsampled to `(orig_h, orig_w)`)
+            280
         };
-        let ih = ((base_sz + p - 1) / p * p).max(p * 4);
-        let iw = ((base_sz + p - 1) / p * p).max(p * 4);
-        let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, ih, iw);
+        let scale = base_sz.max(p * 4) as f64 / orig_h.min(orig_w) as f64;
+        let aligned = |n: usize| {
+            let patches = (n as f64 * scale / p as f64).round_ties_even() as usize;
+            patches.max(base_sz.div_ceil(p)) * p
+        };
+        let (ih, iw) = (aligned(orig_h), aligned(orig_w));
+        let mut resized = resize_cubic(&img_nchw, orig_h, orig_w, ih, iw, 0.0);
         imagenet_norm_nchw(&mut resized, b, ih, iw);
 
-        let taps =
-            trunk.forward_taps(&self.backend, w_base, &resized, b, ih, iw, tap_layers, true)?;
+        let taps = trunk.forward_taps(&self.backend, w_base, &resized, b, ih, iw, tap_layers)?;
         let depth = head.forward(&taps, b, ih / p, iw / p, ih, iw);
         let mut depth_orig = resize_bilinear_nchw(&depth, b, 1, ih, iw, orig_h, orig_w);
         for bi in 0..b {
@@ -1251,30 +1190,13 @@ impl ParkableStage for VisionPreprocessorEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights.is_parked()
     }
-
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
-        let mut freed = 0usize;
-        if let Some(ref vmm) = self.weights_vmm {
-            freed += vmm.park()?;
-        }
-        self.parked = true;
-        Ok(freed)
+        self.backend.sync_compute()?;
+        self.weights.park_to_pinned_host()
     }
-
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mut mapped = 0usize;
-        if let Some(ref vmm) = self.weights_vmm {
-            mapped += vmm.resume()?;
-        }
-        self.parked = false;
-        Ok(mapped)
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }

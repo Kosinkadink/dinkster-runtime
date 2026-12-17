@@ -17,12 +17,11 @@ use crate::autoencoder_kl::{
     exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, pack_groupnorm_f32, Conv2dNhwcSpec,
     GroupNormSpec, IM2COL_TILE_CAP_BYTES,
 };
+use crate::host_layout::{CheckpointHost, HostSpec};
 use crate::tiled_nd::{should_auto_tile_vmm, tiled_scale_multidim_f32};
 use crate::video_vae_ext::SeedVr2VaeEngine;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{
-    ComputeBackend, CudaBackend, DType, HostRamPool, HostRamReclaimer, VmmAllocation,
-};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, HostRamPool, VmmAllocation};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_concat_last_dim_bf16, dk_groupnorm_silu_nhwc_bf16,
     dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_relu_bf16, dk_rms_norm_bf16, dk_scale_bf16,
@@ -30,7 +29,6 @@ use dinkster_kernels::{
     flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::shared_host::DiskSourceStamp;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
     BlobSink, BlockStreamer, LinearScratch, LinearSpec, WindowBlobSink,
@@ -41,8 +39,7 @@ use half::bf16;
 use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 unsafe fn apply_lrelu_gpu_bf16(
     backend: &CudaBackend,
@@ -317,37 +314,11 @@ struct PixelSpec {
 
 // RealPLKSR and SwinIR/HAT execute some layers on the CPU. Their tensors
 // must be reclaimable independently of the packed GPU convolutions.
-struct PixelHost {
-    source: DiskSourceStamp,
-    slot: Mutex<Option<Arc<PixelLayout>>>,
-    last_use: AtomicU64,
-}
-
-struct PixelLayout {
-    spec: PixelSpec,
-    host_bytes: usize,
-    weight_bytes: usize,
-}
-
-impl Drop for PixelLayout {
-    fn drop(&mut self) {
-        HostRamPool::global().note_free(self.host_bytes);
-    }
-}
-
-impl PixelHost {
-    fn acquire(&self) -> Result<Arc<PixelLayout>> {
-        let pool = HostRamPool::global();
-        let mut slot = self.slot.lock().unwrap();
-        let previous = self.last_use.swap(pool.next_tick(), Ordering::Relaxed);
-        if let Some(layout) = slot.as_ref() {
-            return Ok(layout.clone());
-        }
-        self.source.verify()?;
-        let st = SafetensorsFile::open(&self.source.canonical_path)?;
+impl HostSpec for PixelSpec {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
         let mut layout = WindowBlobSink::measure();
         let mut host_bytes = 0;
-        let mut spec = PixelUpscaleEngine::pack(&st, &mut layout, |key, zero_len| {
+        let mut spec = PixelUpscaleEngine::pack(st, &mut layout, |key, zero_len| {
             let count = if zero_len > 0 && !st.contains(key) {
                 zero_len
             } else {
@@ -357,9 +328,9 @@ impl PixelHost {
             Ok(Vec::new())
         })?;
         if host_bytes > 0 {
-            pool.ensure_host_ram_budget(host_bytes, self.host_holder_id());
+            HostRamPool::global().ensure_host_ram_budget(host_bytes, holder);
             spec =
-                PixelUpscaleEngine::pack(&st, &mut WindowBlobSink::measure(), |key, zero_len| {
+                PixelUpscaleEngine::pack(st, &mut WindowBlobSink::measure(), |key, zero_len| {
                     if zero_len > 0 && !st.contains(key) {
                         Ok(vec![0.0; zero_len])
                     } else {
@@ -367,58 +338,7 @@ impl PixelHost {
                     }
                 })?;
         }
-        self.source.verify()?;
-        pool.note_alloc(host_bytes);
-        if previous != 0 {
-            pool.note_reload(host_bytes);
-        }
-        let loaded = Arc::new(PixelLayout {
-            spec,
-            host_bytes,
-            weight_bytes: layout.next_offset(),
-        });
-        *slot = Some(loaded.clone());
-        Ok(loaded)
-    }
-}
-
-impl HostRamReclaimer for PixelHost {
-    fn host_holder_id(&self) -> usize {
-        self as *const Self as usize
-    }
-    fn last_used_tick(&self) -> u64 {
-        self.last_use.load(Ordering::Relaxed)
-    }
-    fn is_active_in_dma(&self) -> bool {
-        false
-    }
-    fn registered_pinned_bytes(&self) -> usize {
-        0
-    }
-    fn unregister_pinned_bytes(&self, _: usize) -> usize {
-        0
-    }
-    fn can_evict_to_disk(&self) -> bool {
-        true
-    }
-    fn held_host_bytes(&self) -> usize {
-        self.slot
-            .try_lock()
-            .ok()
-            .and_then(|s| s.as_ref().map(|v| v.host_bytes))
-            .unwrap_or(0)
-    }
-    fn evict_host_to_disk(&self, target: usize) -> usize {
-        let Ok(mut slot) = self.slot.try_lock() else {
-            return 0;
-        };
-        let Some(layout) = slot.as_ref() else {
-            return 0;
-        };
-        if target == 0 || layout.host_bytes == 0 || Arc::strong_count(layout) > 1 {
-            return 0;
-        }
-        slot.take().unwrap().host_bytes
+        Ok((spec, host_bytes, layout.next_offset()))
     }
 }
 
@@ -428,7 +348,7 @@ pub struct PixelUpscaleEngine {
     scale: usize,
     in_channels: usize,
     out_channels: usize,
-    host: Arc<PixelHost>,
+    host: Arc<CheckpointHost<PixelSpec>>,
     weights: BlockStreamer,
     weight_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
@@ -538,12 +458,8 @@ fn deduce_pixelshuffle_scale_and_out_ch(ps_channels: usize, in_ch: usize) -> (us
 
 impl PixelUpscaleEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        static HOSTS: crate::HostRegistry<PixelHost> = OnceLock::new();
-        let host = crate::shared_host_owner(&HOSTS, ckpt_path.as_ref(), |source| PixelHost {
-            source,
-            slot: Mutex::default(),
-            last_use: AtomicU64::default(),
-        })?;
+        static HOSTS: crate::HostRegistry<CheckpointHost<PixelSpec>> = OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, ckpt_path.as_ref())?;
         let layout = host.acquire()?;
         let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
