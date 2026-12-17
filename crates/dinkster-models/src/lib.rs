@@ -48,16 +48,27 @@ fn shared_host_owner<T: dinkster_hal::HostRamReclaimer + 'static>(
     create: impl FnOnce(DiskSourceStamp) -> T,
 ) -> anyhow::Result<Arc<T>> {
     let source = DiskSourceStamp::capture(path)?;
+    Ok(shared_checkpoint_owner(registry, source, |source| {
+        let owner = Arc::new(create(source));
+        let holder: Arc<dyn dinkster_hal::HostRamReclaimer> = owner.clone();
+        dinkster_hal::HostRamPool::global().register_holder(Arc::downgrade(&holder));
+        owner
+    }))
+}
+
+fn shared_checkpoint_owner<T>(
+    registry: &HostRegistry<T>,
+    source: DiskSourceStamp,
+    create: impl FnOnce(DiskSourceStamp) -> Arc<T>,
+) -> Arc<T> {
     let mut owners = registry.get_or_init(Default::default).lock().unwrap();
     owners.retain(|_, owner| owner.strong_count() > 0);
     if let Some(owner) = owners.get(&source).and_then(Weak::upgrade) {
-        return Ok(owner);
+        return owner;
     }
-    let owner = Arc::new(create(source.clone()));
-    let holder: Arc<dyn dinkster_hal::HostRamReclaimer> = owner.clone();
-    dinkster_hal::HostRamPool::global().register_holder(Arc::downgrade(&holder));
+    let owner = create(source.clone());
     owners.insert(source, Arc::downgrade(&owner));
-    Ok(owner)
+    owner
 }
 
 // Stems mix quantized projections with BF16 norms, convolutions and embeddings.
