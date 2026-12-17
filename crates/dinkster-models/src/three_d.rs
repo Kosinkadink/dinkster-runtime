@@ -25,7 +25,7 @@
 
 use crate::host_layout::{CheckpointHost, HostSpec};
 use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
     dk_gelu_exact_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16, dk_layernorm_adaln_bf16,
@@ -34,8 +34,8 @@ use dinkster_kernels::{
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
-    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding,
-    LinearScratch, LinearSpec, ResidentWeights, WindowBlobSink,
+    exec_linear, pack_linear, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
+    WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::TorchCpuGenerator;
@@ -44,26 +44,22 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-fn upload_blob(backend: &Arc<CudaBackend>, host_bytes: &[u8]) -> Result<(ResidentWeights, usize)> {
-    let blob_bytes = host_bytes.len().max(4096);
-    let vmm = ResidentWeights::alloc(backend, blob_bytes)?;
-    if !host_bytes.is_empty() {
-        let chunk_cap = host_bytes.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < host_bytes.len() {
-            let take = (host_bytes.len() - off).min(chunk_cap);
-            par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &host_bytes[off..off + take],
-            );
-            vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-    }
-    Ok((vmm, blob_bytes))
+fn load_mixed_layout<T>(
+    st: &SafetensorsFile,
+    holder: usize,
+    pack: impl Fn(&mut WindowBlobSink<'_>, &mut dyn FnMut(&str) -> Result<Vec<f32>>) -> Result<T>,
+) -> Result<(T, usize, usize)> {
+    let mut measure = WindowBlobSink::measure();
+    let mut bytes = 0;
+    pack(&mut measure, &mut |key| {
+        bytes += st.meta(key)?.numel() * size_of::<f32>();
+        Ok(Vec::new())
+    })?;
+    dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+    let spec = pack(&mut WindowBlobSink::measure(), &mut |key| {
+        Ok(st.read_f32_vec(key)?)
+    })?;
+    Ok((spec, bytes, measure.next_offset()))
 }
 
 unsafe fn exec_scale_shift_inplace_bf16(
@@ -260,17 +256,9 @@ struct TrellisLayout {
 
 impl HostSpec for TrellisLayout {
     fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
-        let mut layout = WindowBlobSink::measure();
-        let mut bytes = 0;
-        Trellis2Engine::pack(st, &mut layout, |key| {
-            bytes += st.meta(key)?.numel() * size_of::<f32>();
-            Ok(Vec::new())
-        })?;
-        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
-        let spec = Trellis2Engine::pack(st, &mut WindowBlobSink::measure(), |key| {
-            Ok(st.read_f32_vec(key)?)
-        })?;
-        Ok((spec, bytes, layout.next_offset()))
+        load_mixed_layout(st, holder, |blob, load| {
+            Trellis2Engine::pack(st, blob, load)
+        })
     }
 }
 
@@ -1786,7 +1774,7 @@ enum Hy3dArch {
     },
 }
 
-fn pack_hy3d_norm(
+fn pack_norm_pair(
     st: &SafetensorsFile,
     prefix: &str,
     blob: &mut impl BlobSink,
@@ -1807,17 +1795,9 @@ struct Hy3dLayout {
 
 impl HostSpec for Hy3dLayout {
     fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
-        let mut measure = WindowBlobSink::measure();
-        let mut bytes = 0;
-        Hunyuan3DEngine::pack(st, &mut measure, |key| {
-            bytes += st.meta(key)?.numel() * size_of::<f32>();
-            Ok(Vec::new())
-        })?;
-        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
-        let spec = Hunyuan3DEngine::pack(st, &mut WindowBlobSink::measure(), |key| {
-            Ok(st.read_f32_vec(key)?)
-        })?;
-        Ok((spec, bytes, measure.next_offset()))
+        load_mixed_layout(st, holder, |blob, load| {
+            Hunyuan3DEngine::pack(st, blob, load)
+        })
     }
 }
 
@@ -2132,14 +2112,14 @@ impl Hunyuan3DEngine {
                     if st.contains(&format!("{bp}.skip_linear.weight")) {
                         let sl =
                             pack_linear(st, &format!("{bp}.skip_linear"), DType::BF16, None, blob)?;
-                        let (snw, snb) = pack_hy3d_norm(st, &format!("{bp}.skip_norm"), blob)?;
+                        let (snw, snb) = pack_norm_pair(st, &format!("{bp}.skip_norm"), blob)?;
                         (Some(sl), Some(snw), Some(snb))
                     } else {
                         (None, None, None)
                     };
-                let (norm1_w, norm1_b) = pack_hy3d_norm(st, &format!("{bp}.norm1"), blob)?;
-                let (norm2_w, norm2_b) = pack_hy3d_norm(st, &format!("{bp}.norm2"), blob)?;
-                let (norm3_w, norm3_b) = pack_hy3d_norm(st, &format!("{bp}.norm3"), blob)?;
+                let (norm1_w, norm1_b) = pack_norm_pair(st, &format!("{bp}.norm1"), blob)?;
+                let (norm2_w, norm2_b) = pack_norm_pair(st, &format!("{bp}.norm2"), blob)?;
+                let (norm3_w, norm3_b) = pack_norm_pair(st, &format!("{bp}.norm3"), blob)?;
                 let self_qkv_uninterleaved = Self::pack_v21_attention(
                     st,
                     &format!("{bp}.attn1"),
@@ -2247,7 +2227,7 @@ impl Hunyuan3DEngine {
                 bi += 1;
             }
             let (final_norm_w, final_norm_b) =
-                pack_hy3d_norm(st, &format!("{pfx}final_layer.norm_final"), blob)?;
+                pack_norm_pair(st, &format!("{pfx}final_layer.norm_final"), blob)?;
             let final_linear = pack_linear(
                 st,
                 &format!("{pfx}final_layer.linear"),
@@ -4081,12 +4061,12 @@ impl ShapeVaeLayout {
             "{pfx}transformer.resblocks.{ri}.attn.c_qkv.weight"
         )) {
             let rp = format!("{pfx}transformer.resblocks.{ri}");
-            let (ln1_w, ln1_b) = pack_hy3d_norm(st, &format!("{rp}.ln_1"), blob)?;
-            let (ln2_w, ln2_b) = pack_hy3d_norm(st, &format!("{rp}.ln_2"), blob)?;
+            let (ln1_w, ln1_b) = pack_norm_pair(st, &format!("{rp}.ln_1"), blob)?;
+            let (ln2_w, ln2_b) = pack_norm_pair(st, &format!("{rp}.ln_2"), blob)?;
             let (q_norm_w, q_norm_b) =
-                pack_hy3d_norm(st, &format!("{rp}.attn.attention.q_norm"), blob)?;
+                pack_norm_pair(st, &format!("{rp}.attn.attention.q_norm"), blob)?;
             let (k_norm_w, k_norm_b) =
-                pack_hy3d_norm(st, &format!("{rp}.attn.attention.k_norm"), blob)?;
+                pack_norm_pair(st, &format!("{rp}.attn.attention.k_norm"), blob)?;
             resblocks.push(ShapeVaeSelfBlock {
                 ln1_w,
                 ln1_b,
@@ -4105,19 +4085,19 @@ impl ShapeVaeLayout {
         }
 
         let cap = format!("{gp}.cross_attn_decoder");
-        let (ca_ln1_w, ca_ln1_b) = pack_hy3d_norm(st, &format!("{cap}.ln_1"), blob)?;
-        let (ca_ln2_w, ca_ln2_b) = pack_hy3d_norm(st, &format!("{cap}.ln_2"), blob)?;
-        let (ca_ln3_w, ca_ln3_b) = pack_hy3d_norm(st, &format!("{cap}.ln_3"), blob)?;
+        let (ca_ln1_w, ca_ln1_b) = pack_norm_pair(st, &format!("{cap}.ln_1"), blob)?;
+        let (ca_ln2_w, ca_ln2_b) = pack_norm_pair(st, &format!("{cap}.ln_2"), blob)?;
+        let (ca_ln3_w, ca_ln3_b) = pack_norm_pair(st, &format!("{cap}.ln_3"), blob)?;
         let (ca_q_norm_w, ca_q_norm_b) =
-            pack_hy3d_norm(st, &format!("{cap}.attn.attention.q_norm"), blob)?;
+            pack_norm_pair(st, &format!("{cap}.attn.attention.q_norm"), blob)?;
         let (ca_k_norm_w, ca_k_norm_b) =
-            pack_hy3d_norm(st, &format!("{cap}.attn.attention.k_norm"), blob)?;
+            pack_norm_pair(st, &format!("{cap}.attn.attention.k_norm"), blob)?;
         let ca_q = pack_linear(st, &format!("{cap}.attn.c_q"), DType::BF16, None, blob)?;
         let ca_kv = pack_attention(&format!("{cap}.attn.c_kv"), 2, blob)?;
         let ca_proj = pack_linear(st, &format!("{cap}.attn.c_proj"), DType::BF16, None, blob)?;
         let ca_fc = pack_linear(st, &format!("{cap}.mlp.c_fc"), DType::BF16, None, blob)?;
         let ca_mlp_proj = pack_linear(st, &format!("{cap}.mlp.c_proj"), DType::BF16, None, blob)?;
-        let (ln_post_w, ln_post_b) = pack_hy3d_norm(st, &format!("{gp}.ln_post"), blob)?;
+        let (ln_post_w, ln_post_b) = pack_norm_pair(st, &format!("{gp}.ln_post"), blob)?;
         let output_proj = pack_linear(st, &format!("{gp}.output_proj"), DType::BF16, None, blob)?;
 
         Ok(Self {
@@ -4752,7 +4732,23 @@ pub struct TripoSplatEngine {
     pub cond_channels: usize,
     pub num_heads: usize,
     pub head_dim: usize,
-    pos_emb_bf16: Vec<bf16>, // [8192 * 1024]
+    num_blocks: usize,
+    host: Arc<CheckpointHost<TripoFlowLayout>>,
+    weights: BlockStreamer,
+    pub blob_bytes: usize,
+    scratch_vmm: Option<VmmAllocation>,
+    scratch_cap: usize,
+}
+
+struct TripoFlowLayout {
+    q_token_length: usize,
+    in_channels: usize,
+    cam_channels: usize,
+    model_channels: usize,
+    cond_channels: usize,
+    num_heads: usize,
+    head_dim: usize,
+    pos_emb_off: usize,
     t_l0_w: Vec<f32>,
     t_l0_b: Vec<f32>,
     t_l2_w: Vec<f32>,
@@ -4774,10 +4770,14 @@ pub struct TripoSplatEngine {
     out_layer: LinearSpec,
     cam_out_layer: LinearSpec,
     ones_head_off: usize,
-    weights_vmm: ResidentWeights,
-    pub blob_bytes: usize,
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+}
+
+impl HostSpec for TripoFlowLayout {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        load_mixed_layout(st, holder, |blob, load| {
+            TripoSplatEngine::pack(st, blob, load)
+        })
+    }
 }
 
 fn pcd_abs_pos_embed(
@@ -4863,27 +4863,19 @@ impl TripoSplatEngine {
     fn load_repo_layer(
         st: &SafetensorsFile,
         pfx: &str,
-        blob: &mut BlobBuilder,
+        blob: &mut impl BlobSink,
+        load: &mut impl FnMut(&str) -> Result<Vec<f32>>,
     ) -> Result<TripoRepoLayer> {
-        let nw: Vec<bf16> = st
-            .read_f32_vec(&format!("{pfx}.norm.weight"))?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        let nb: Vec<bf16> = st
-            .read_f32_vec(&format!("{pfx}.norm.bias"))?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
+        let (norm_w, norm_b) = pack_norm_pair(st, &format!("{pfx}.norm"), blob)?;
         Ok(TripoRepoLayer {
-            norm_w: blob.push_pod(&nw),
-            norm_b: blob.push_pod(&nb),
+            norm_w,
+            norm_b,
             gate_map: pack_linear(st, &format!("{pfx}.gate_map"), DType::BF16, None, blob)?,
             content_map: pack_linear(st, &format!("{pfx}.content_map"), DType::BF16, None, blob)?,
             final_map: pack_linear(st, &format!("{pfx}.final_map"), DType::BF16, None, blob)?,
-            freqs_0: st.read_f32_vec(&format!("{pfx}.freqs_0"))?,
-            freqs_1: st.read_f32_vec(&format!("{pfx}.freqs_1"))?,
-            freqs_2: st.read_f32_vec(&format!("{pfx}.freqs_2"))?,
+            freqs_0: load(&format!("{pfx}.freqs_0"))?,
+            freqs_1: load(&format!("{pfx}.freqs_1"))?,
+            freqs_2: load(&format!("{pfx}.freqs_2"))?,
         })
     }
 
@@ -4891,44 +4883,15 @@ impl TripoSplatEngine {
         st: &SafetensorsFile,
         pfx: &str,
         modulated: bool,
-        blob: &mut BlobBuilder,
+        blob: &mut impl BlobSink,
+        load: &mut impl FnMut(&str) -> Result<Vec<f32>>,
     ) -> Result<TripoUnifiedBlock> {
         let (norm1_w, norm1_b, norm2_w, norm2_b, shift_table) = if modulated {
-            (
-                None,
-                None,
-                None,
-                None,
-                st.read_f32_vec(&format!("{pfx}.shift_table"))?,
-            )
+            (None, None, None, None, load(&format!("{pfx}.shift_table"))?)
         } else {
-            let n1w: Vec<bf16> = st
-                .read_f32_vec(&format!("{pfx}.norm1.weight"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            let n1b: Vec<bf16> = st
-                .read_f32_vec(&format!("{pfx}.norm1.bias"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            let n2w: Vec<bf16> = st
-                .read_f32_vec(&format!("{pfx}.norm2.weight"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            let n2b: Vec<bf16> = st
-                .read_f32_vec(&format!("{pfx}.norm2.bias"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            (
-                Some(blob.push_pod(&n1w)),
-                Some(blob.push_pod(&n1b)),
-                Some(blob.push_pod(&n2w)),
-                Some(blob.push_pod(&n2b)),
-                Vec::new(),
-            )
+            let (n1w, n1b) = pack_norm_pair(st, &format!("{pfx}.norm1"), blob)?;
+            let (n2w, n2b) = pack_norm_pair(st, &format!("{pfx}.norm2"), blob)?;
+            (Some(n1w), Some(n1b), Some(n2w), Some(n2b), Vec::new())
         };
         Ok(TripoUnifiedBlock {
             modulated,
@@ -4938,15 +4901,19 @@ impl TripoSplatEngine {
             norm2_w,
             norm2_b,
             qkv: pack_linear(st, &format!("{pfx}.attn.qkv"), DType::BF16, None, blob)?,
-            q_gamma: st.read_f32_vec(&format!("{pfx}.attn.q_norm.gamma"))?,
-            k_gamma: st.read_f32_vec(&format!("{pfx}.attn.k_norm.gamma"))?,
+            q_gamma: load(&format!("{pfx}.attn.q_norm.gamma"))?,
+            k_gamma: load(&format!("{pfx}.attn.k_norm.gamma"))?,
             out: pack_linear(st, &format!("{pfx}.attn.out"), DType::BF16, None, blob)?,
             mlp_0: pack_linear(st, &format!("{pfx}.mlp.mlp.0"), DType::BF16, None, blob)?,
             mlp_2: pack_linear(st, &format!("{pfx}.mlp.mlp.2"), DType::BF16, None, blob)?,
         })
     }
 
-    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+    fn pack(
+        st: &SafetensorsFile,
+        blob: &mut impl BlobSink,
+        mut load: impl FnMut(&str) -> Result<Vec<f32>>,
+    ) -> Result<TripoFlowLayout> {
         let pfx = if st.contains("model.noise_repo_layers.0.final_map.weight") {
             "model."
         } else {
@@ -4960,45 +4927,38 @@ impl TripoSplatEngine {
         let (num_heads, head_dim) = (qg_sh[0], qg_sh[1]);
         let q_token_length = 8192usize;
 
-        let anchors = build_low_discrepancy_3d_anchors(q_token_length);
-        let pos_emb_bf16: Vec<bf16> = pcd_abs_pos_embed(&anchors, model_channels, 16, true)
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
+        let (pos_emb_off, dst) = blob.alloc_aligned_slice(q_token_length * model_channels * 2);
+        if !dst.is_empty() {
+            let anchors = build_low_discrepancy_3d_anchors(q_token_length);
+            for (out, value) in
+                dst.chunks_exact_mut(2)
+                    .zip(pcd_abs_pos_embed(&anchors, model_channels, 16, true))
+            {
+                out.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+            }
+        }
 
-        let t_l0_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.weight"))?;
-        let t_l0_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.bias"))?;
-        let t_l2_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.weight"))?;
-        let t_l2_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.bias"))?;
-        let adaln_w = st.read_f32_vec(&format!("{pfx}adaLN_modulation.1.weight"))?;
-        let adaln_b = st.read_f32_vec(&format!("{pfx}adaLN_modulation.1.bias"))?;
-        let final_shift_table = st.read_f32_vec(&format!("{pfx}shift_table"))?;
+        let t_l0_w = load(&format!("{pfx}t_embedder.mlp.0.weight"))?;
+        let t_l0_b = load(&format!("{pfx}t_embedder.mlp.0.bias"))?;
+        let t_l2_w = load(&format!("{pfx}t_embedder.mlp.2.weight"))?;
+        let t_l2_b = load(&format!("{pfx}t_embedder.mlp.2.bias"))?;
+        let adaln_w = load(&format!("{pfx}adaLN_modulation.1.weight"))?;
+        let adaln_b = load(&format!("{pfx}adaLN_modulation.1.bias"))?;
+        let final_shift_table = load(&format!("{pfx}shift_table"))?;
 
-        let mut blob = BlobBuilder::with_capacity(2 << 30);
         let ones_bf16 = vec![bf16::from_f32(1.0); head_dim];
         let ones_head_off = blob.push_pod(&ones_bf16);
 
-        let input_layer = pack_linear(
-            st,
-            &format!("{pfx}input_layer"),
-            DType::BF16,
-            None,
-            &mut blob,
-        )?;
-        let cond_embedder = pack_linear(
-            st,
-            &format!("{pfx}cond_embedder"),
-            DType::BF16,
-            None,
-            &mut blob,
-        )?;
+        let input_layer = pack_linear(st, &format!("{pfx}input_layer"), DType::BF16, None, blob)?;
+        let cond_embedder =
+            pack_linear(st, &format!("{pfx}cond_embedder"), DType::BF16, None, blob)?;
         let cond_embedder2 = if st.contains(&format!("{pfx}cond_embedder2.weight")) {
             Some(pack_linear(
                 st,
                 &format!("{pfx}cond_embedder2"),
                 DType::BF16,
                 None,
-                &mut blob,
+                blob,
             )?)
         } else {
             None
@@ -5008,14 +4968,14 @@ impl TripoSplatEngine {
             &format!("{pfx}cam_refiner.mlp.0"),
             DType::BF16,
             None,
-            &mut blob,
+            blob,
         )?;
         let cam_mlp2 = pack_linear(
             st,
             &format!("{pfx}cam_refiner.mlp.2"),
             DType::BF16,
             None,
-            &mut blob,
+            blob,
         )?;
 
         let mut noise_repos = Vec::new();
@@ -5025,13 +4985,15 @@ impl TripoSplatEngine {
             noise_repos.push(Self::load_repo_layer(
                 st,
                 &format!("{pfx}noise_repo_layers.{i}"),
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             noise_refiners.push(Self::load_unified_block(
                 st,
                 &format!("{pfx}noise_refiner.{i}"),
                 true,
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             i += 1;
         }
@@ -5042,13 +5004,15 @@ impl TripoSplatEngine {
             ctx_repos.push(Self::load_repo_layer(
                 st,
                 &format!("{pfx}context_repo_layers.{i}"),
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             ctx_refiners.push(Self::load_unified_block(
                 st,
                 &format!("{pfx}context_refiner.{i}"),
                 false,
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             i += 1;
         }
@@ -5059,30 +5023,23 @@ impl TripoSplatEngine {
             main_repos.push(Self::load_repo_layer(
                 st,
                 &format!("{pfx}repo_layers.{i}"),
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             main_blocks.push(Self::load_unified_block(
                 st,
                 &format!("{pfx}blocks.{i}"),
                 true,
-                &mut blob,
+                blob,
+                &mut load,
             )?);
             i += 1;
         }
-        let out_layer = pack_linear(st, &format!("{pfx}out_layer"), DType::BF16, None, &mut blob)?;
-        let cam_out_layer = pack_linear(
-            st,
-            &format!("{pfx}cam_out_layer"),
-            DType::BF16,
-            None,
-            &mut blob,
-        )?;
+        let out_layer = pack_linear(st, &format!("{pfx}out_layer"), DType::BF16, None, blob)?;
+        let cam_out_layer =
+            pack_linear(st, &format!("{pfx}cam_out_layer"), DType::BF16, None, blob)?;
 
-        let host_bytes = blob.finish_vec();
-        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
-
-        Ok(Self {
-            backend,
+        Ok(TripoFlowLayout {
             q_token_length,
             in_channels,
             cam_channels,
@@ -5090,7 +5047,7 @@ impl TripoSplatEngine {
             cond_channels,
             num_heads,
             head_dim,
-            pos_emb_bf16,
+            pos_emb_off,
             t_l0_w,
             t_l0_b,
             t_l2_w,
@@ -5112,19 +5069,48 @@ impl TripoSplatEngine {
             out_layer,
             cam_out_layer,
             ones_head_off,
-            weights_vmm: vmm,
-            blob_bytes,
+        })
+    }
+
+    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        static HOSTS: crate::HostRegistry<CheckpointHost<TripoFlowLayout>> =
+            std::sync::OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, st.path())?;
+        let layout = host.acquire()?;
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            &backend,
+            &host.source.canonical_path,
+            "triposplat.flow",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| Self::pack(st, writer, |_| Ok(Vec::new())).map(drop),
+        )?;
+        host.source.verify()?;
+        let spec = &layout.spec;
+        Ok(Self {
+            backend,
+            host,
+            weights,
+            q_token_length: spec.q_token_length,
+            in_channels: spec.in_channels,
+            cam_channels: spec.cam_channels,
+            model_channels: spec.model_channels,
+            cond_channels: spec.cond_channels,
+            num_heads: spec.num_heads,
+            head_dim: spec.head_dim,
+            num_blocks: spec.main_blocks.len(),
+            blob_bytes: layout.weight_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
         })
     }
 
     pub fn num_blocks(&self) -> usize {
-        self.main_blocks.len()
+        self.num_blocks
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .scratch_vmm
                 .as_ref()
@@ -5570,8 +5556,10 @@ impl TripoSplatEngine {
         ctx_dim: usize,
         flux2_ref_f32: Option<(&[f32], usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let weights = self.weights_vmm.pin()?;
-        let w_base = weights.as_ptr() as *const u8;
+        let layout = self.host.acquire()?;
+        let spec = &layout.spec;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.model_channels;
         let ic = self.in_channels;
@@ -5606,27 +5594,27 @@ impl TripoSplatEngine {
         }
         let mut th = vec![0.0f32; d];
         for o in 0..d {
-            let mut s = self.t_l0_b[o];
+            let mut s = spec.t_l0_b[o];
             for i in 0..256 {
-                s += tf[i] * self.t_l0_w[o * 256 + i];
+                s += tf[i] * spec.t_l0_w[o * 256 + i];
             }
             th[o] = s / (1.0 + (-s).exp());
         }
         let mut t_emb = vec![0.0f32; d];
         let mut t_silu = vec![0.0f32; d];
         for o in 0..d {
-            let mut s = self.t_l2_b[o];
+            let mut s = spec.t_l2_b[o];
             for i in 0..d {
-                s += th[i] * self.t_l2_w[o * d + i];
+                s += th[i] * spec.t_l2_w[o * d + i];
             }
             t_emb[o] = s;
             t_silu[o] = s / (1.0 + (-s).exp());
         }
         let mut t_mod = vec![0.0f32; 6 * d];
         for o in 0..(6 * d) {
-            let mut s = self.adaln_b[o];
+            let mut s = spec.adaln_b[o];
             for i in 0..d {
-                s += t_silu[i] * self.adaln_w[o * d + i];
+                s += t_silu[i] * spec.adaln_w[o * d + i];
             }
             t_mod[o] = s;
         }
@@ -5713,7 +5701,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.input_layer,
+                &spec.input_layer,
                 w_base,
                 d_zin as *const c_void,
                 d_hx as *mut c_void,
@@ -5725,15 +5713,9 @@ impl TripoSplatEngine {
         let pe_len = n_tok.min(self.q_token_length) * d;
         for bi in 0..b {
             unsafe {
-                self.backend.h2d_copy_sync(
-                    (d_norm) as *mut c_void,
-                    bytemuck::cast_slice(&self.pos_emb_bf16[..pe_len]),
-                )
-            }?;
-            unsafe {
                 dk_add_inplace_bf16(
                     (d_hx + bi * n_tok * d * 2) as *mut c_void,
-                    d_norm as *const c_void,
+                    w_base.add(spec.pos_emb_off) as *const c_void,
                     pe_len as i64,
                     stream,
                 );
@@ -5743,7 +5725,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.cond_embedder,
+                &spec.cond_embedder,
                 w_base,
                 d_cin as *const c_void,
                 d_hcond as *mut c_void,
@@ -5751,7 +5733,7 @@ impl TripoSplatEngine {
                 &lscratch,
             )
         }?;
-        if let (Some(ce2), Some((ref_f32, ref_tokens))) = (&self.cond_embedder2, flux2_ref_f32) {
+        if let (Some(ce2), Some((ref_f32, ref_tokens))) = (&spec.cond_embedder2, flux2_ref_f32) {
             // Front-zero-padded `[B, s_c, 128]` -> `cond_embedder2`:
             let pad_front = s_c.saturating_sub(ref_tokens);
             let copy_toks = ref_tokens.min(s_c);
@@ -5792,12 +5774,12 @@ impl TripoSplatEngine {
             }
         }
 
-        let ones_ptr = unsafe { w_base.add(self.ones_head_off) as *const c_void };
-        for i in 0..self.noise_refiners.len() {
+        let ones_ptr = unsafe { w_base.add(spec.ones_head_off) as *const c_void };
+        for i in 0..spec.noise_refiners.len() {
             Self::run_repo_block(
                 &self.backend,
-                &self.noise_repos[i],
-                &self.noise_refiners[i],
+                &spec.noise_repos[i],
+                &spec.noise_refiners[i],
                 &t_mod,
                 ones_ptr,
                 w_base,
@@ -5819,11 +5801,11 @@ impl TripoSplatEngine {
                 &mut lscratch,
             )?;
         }
-        for i in 0..self.ctx_refiners.len() {
+        for i in 0..spec.ctx_refiners.len() {
             Self::run_repo_block(
                 &self.backend,
-                &self.ctx_repos[i],
-                &self.ctx_refiners[i],
+                &spec.ctx_repos[i],
+                &spec.ctx_refiners[i],
                 &t_mod,
                 ones_ptr,
                 w_base,
@@ -5854,7 +5836,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.cam_mlp0,
+                &spec.cam_mlp0,
                 w_base,
                 d_zin as *const c_void,
                 d_norm as *mut c_void,
@@ -5873,7 +5855,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.cam_mlp2,
+                &spec.cam_mlp2,
                 w_base,
                 d_norm as *const c_void,
                 d_q as *mut c_void,
@@ -5907,11 +5889,11 @@ impl TripoSplatEngine {
             }
         }
 
-        for i in 0..self.main_blocks.len() {
+        for i in 0..spec.main_blocks.len() {
             Self::run_repo_block(
                 &self.backend,
-                &self.main_repos[i],
-                &self.main_blocks[i],
+                &spec.main_repos[i],
+                &spec.main_blocks[i],
                 &t_mod,
                 ones_ptr,
                 w_base,
@@ -5953,7 +5935,7 @@ impl TripoSplatEngine {
             }
         }
         let fin_mod: Vec<bf16> = (0..2 * d)
-            .map(|i| bf16::from_f32(self.final_shift_table[i] + t_emb[i % d]))
+            .map(|i| bf16::from_f32(spec.final_shift_table[i] + t_emb[i % d]))
             .collect();
         unsafe {
             self.backend
@@ -6004,7 +5986,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.out_layer,
+                &spec.out_layer,
                 w_base,
                 d_norm as *const c_void,
                 d_zin as *mut c_void,
@@ -6015,7 +5997,7 @@ impl TripoSplatEngine {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.cam_out_layer,
+                &spec.cam_out_layer,
                 w_base,
                 d_q as *const c_void,
                 d_repo_out as *mut c_void,
@@ -6059,11 +6041,11 @@ impl ParkableStage for TripoSplatEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        let mut freed = self.weights_vmm.park()?;
+        let mut freed = self.weights.park_to_pinned_host()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -6071,8 +6053,8 @@ impl ParkableStage for TripoSplatEngine {
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -6110,6 +6092,16 @@ pub struct TripoSplatGaussianDecoder {
     pub cond_channels: usize,
     pub num_heads: usize,
     pub head_dim: usize,
+    host: Arc<CheckpointHost<TripoGaussianLayout>>,
+    weights: BlockStreamer,
+    pub blob_bytes: usize,
+}
+
+struct TripoGaussianLayout {
+    model_channels: usize,
+    cond_channels: usize,
+    num_heads: usize,
+    head_dim: usize,
     oct_in_proj_w: Vec<f32>,
     oct_in_proj_b: Vec<f32>,
     oct_input_layer: LinearSpec,
@@ -6126,11 +6118,17 @@ pub struct TripoSplatGaussianDecoder {
     gs_input_layer: LinearSpec,
     gs_blocks: Vec<TripoGsBlock>,
     gs_out_proj: LinearSpec,
-    perturbation_32x3: Vec<[f32; 3]>,
+    perturbation_32x3: [[f32; 3]; 32],
     base_offset_scale: f32,
     ones_head_off: usize,
-    weights_vmm: ResidentWeights,
-    pub blob_bytes: usize,
+}
+
+impl HostSpec for TripoGaussianLayout {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        load_mixed_layout(st, holder, |blob, load| {
+            TripoSplatGaussianDecoder::pack(st, blob, load)
+        })
+    }
 }
 
 impl TripoSplatGaussianDecoder {
@@ -6138,7 +6136,11 @@ impl TripoSplatGaussianDecoder {
         st.contains("octree.in_proj.weight") && st.contains("gs.out_proj.weight")
     }
 
-    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+    fn pack(
+        st: &SafetensorsFile,
+        blob: &mut impl BlobSink,
+        mut load: impl FnMut(&str) -> Result<Vec<f32>>,
+    ) -> Result<TripoGaussianLayout> {
         let model_channels = st.meta("octree.input_layer.weight")?.shape[0];
         let cond_channels = st.meta("octree.blocks.0.cross_attn.to_kv.weight")?.shape[1];
         let qg_sh = &st
@@ -6146,19 +6148,18 @@ impl TripoSplatGaussianDecoder {
             .shape;
         let (num_heads, head_dim) = (qg_sh[0], qg_sh[1]);
 
-        let mut blob = BlobBuilder::with_capacity(1 << 30);
         let ones_bf16 = vec![bf16::from_f32(1.0); head_dim];
         let ones_head_off = blob.push_pod(&ones_bf16);
 
-        let oct_in_proj_w = st.read_f32_vec("octree.in_proj.weight")?;
-        let oct_in_proj_b = st.read_f32_vec("octree.in_proj.bias")?;
-        let oct_input_layer = pack_linear(st, "octree.input_layer", DType::BF16, None, &mut blob)?;
-        let oct_l0_w = st.read_f32_vec("octree.l_embedder.mlp.0.weight")?;
-        let oct_l0_b = st.read_f32_vec("octree.l_embedder.mlp.0.bias")?;
-        let oct_l2_w = st.read_f32_vec("octree.l_embedder.mlp.2.weight")?;
-        let oct_l2_b = st.read_f32_vec("octree.l_embedder.mlp.2.bias")?;
-        let oct_adaln_w = st.read_f32_vec("octree.adaLN_modulation.1.weight")?;
-        let oct_adaln_b = st.read_f32_vec("octree.adaLN_modulation.1.bias")?;
+        let oct_in_proj_w = load("octree.in_proj.weight")?;
+        let oct_in_proj_b = load("octree.in_proj.bias")?;
+        let oct_input_layer = pack_linear(st, "octree.input_layer", DType::BF16, None, blob)?;
+        let oct_l0_w = load("octree.l_embedder.mlp.0.weight")?;
+        let oct_l0_b = load("octree.l_embedder.mlp.0.bias")?;
+        let oct_l2_w = load("octree.l_embedder.mlp.2.weight")?;
+        let oct_l2_b = load("octree.l_embedder.mlp.2.bias")?;
+        let oct_adaln_w = load("octree.adaLN_modulation.1.weight")?;
+        let oct_adaln_b = load("octree.adaLN_modulation.1.bias")?;
 
         let mut oct_blocks = Vec::new();
         let mut bi = 0usize;
@@ -6170,102 +6171,101 @@ impl TripoSplatGaussianDecoder {
                     &format!("{bp}.cross_attn.to_q"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
                 cross_kv: pack_linear(
                     st,
                     &format!("{bp}.cross_attn.to_kv"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
-                q_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
-                k_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
+                q_gamma: load(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
+                k_gamma: load(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
                 cross_out: pack_linear(
                     st,
                     &format!("{bp}.cross_attn.to_out"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
-                mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, &mut blob)?,
-                mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, &mut blob)?,
+                mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, blob)?,
+                mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, blob)?,
             });
             bi += 1;
         }
-        let oct_out_proj = pack_linear(st, "octree.out_proj", DType::BF16, None, &mut blob)?;
+        let oct_out_proj = pack_linear(st, "octree.out_proj", DType::BF16, None, blob)?;
 
-        let gs_in_proj_w = st.read_f32_vec("gs.in_proj.weight")?;
-        let gs_in_proj_b = st.read_f32_vec("gs.in_proj.bias")?;
-        let gs_input_layer = pack_linear(st, "gs.input_layer", DType::BF16, None, &mut blob)?;
+        let gs_in_proj_w = load("gs.in_proj.weight")?;
+        let gs_in_proj_b = load("gs.in_proj.bias")?;
+        let gs_input_layer = pack_linear(st, "gs.input_layer", DType::BF16, None, blob)?;
         let mut gs_blocks = Vec::new();
         let mut gi = 0usize;
         while st.contains(&format!("gs.blocks.{gi}.self_attn.to_qkv.weight")) {
             let bp = format!("gs.blocks.{gi}");
-            let n2w: Vec<bf16> = st
-                .read_f32_vec(&format!("{bp}.norm2.weight"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            let n2b: Vec<bf16> = st
-                .read_f32_vec(&format!("{bp}.norm2.bias"))?
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
+            let (norm2_w, norm2_b) = pack_norm_pair(st, &format!("{bp}.norm2"), blob)?;
             gs_blocks.push(TripoGsBlock {
-                norm2_w: blob.push_pod(&n2w),
-                norm2_b: blob.push_pod(&n2b),
+                norm2_w,
+                norm2_b,
                 self_qkv: pack_linear(
                     st,
                     &format!("{bp}.self_attn.to_qkv"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
-                self_q_gamma: st.read_f32_vec(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
-                self_k_gamma: st.read_f32_vec(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
+                self_q_gamma: load(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
+                self_k_gamma: load(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
                 self_out: pack_linear(
                     st,
                     &format!("{bp}.self_attn.to_out"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
                 cross_q: pack_linear(
                     st,
                     &format!("{bp}.cross_attn.to_q"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
                 cross_kv: pack_linear(
                     st,
                     &format!("{bp}.cross_attn.to_kv"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
-                cross_q_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
-                cross_k_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
+                cross_q_gamma: load(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
+                cross_k_gamma: load(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
                 cross_out: pack_linear(
                     st,
                     &format!("{bp}.cross_attn.to_out"),
                     DType::BF16,
                     None,
-                    &mut blob,
+                    blob,
                 )?,
-                mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, &mut blob)?,
-                mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, &mut blob)?,
+                mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, blob)?,
+                mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, blob)?,
             });
             gi += 1;
         }
-        let gs_out_proj = pack_linear(st, "gs.out_proj", DType::BF16, None, &mut blob)?;
+        let gs_out_proj = pack_linear(st, "gs.out_proj", DType::BF16, None, blob)?;
 
         let perturbation_32x3 = if st.contains("gs.points_offset_perturbation") {
-            let v = st.read_f32_vec("gs.points_offset_perturbation")?;
-            (0..32)
-                .map(|i| [v[i * 3], v[i * 3 + 1], v[i * 3 + 2]])
-                .collect()
+            anyhow::ensure!(
+                st.meta("gs.points_offset_perturbation")?.numel() == 96,
+                "expected 32 XYZ perturbations"
+            );
+            let mut points = [[0.0; 3]; 32];
+            for (point, xyz) in points
+                .iter_mut()
+                .zip(load("gs.points_offset_perturbation")?.chunks_exact(3))
+            {
+                point.copy_from_slice(xyz);
+            }
+            points
         } else {
             let rad_inv = |base: usize, mut n: usize| -> f32 {
                 let mut val = 0.0f32;
@@ -6278,28 +6278,29 @@ impl TripoSplatGaussianDecoder {
                 }
                 val
             };
-            (0..32)
-                .map(|i| {
-                    let h = [i as f32 / 32.0, rad_inv(2, i), rad_inv(3, i)];
-                    [
-                        ((h[0] * 2.0 - 1.0) / 1.5).atanh(),
-                        ((h[1] * 2.0 - 1.0) / 1.5).atanh(),
-                        ((h[2] * 2.0 - 1.0) / 1.5).atanh(),
-                    ]
-                })
-                .collect()
+            std::array::from_fn(|i| {
+                let h = [i as f32 / 32.0, rad_inv(2, i), rad_inv(3, i)];
+                [
+                    ((h[0] * 2.0 - 1.0) / 1.5).atanh(),
+                    ((h[1] * 2.0 - 1.0) / 1.5).atanh(),
+                    ((h[2] * 2.0 - 1.0) / 1.5).atanh(),
+                ]
+            })
         };
         let base_offset_scale = if st.contains("gs.base_offset_scale") {
-            st.read_f32_vec("gs.base_offset_scale")?[0]
+            anyhow::ensure!(
+                st.meta("gs.base_offset_scale")?.numel() == 1,
+                "expected scalar base offset scale"
+            );
+            load("gs.base_offset_scale")?
+                .first()
+                .copied()
+                .unwrap_or_default()
         } else {
             (0.05f32.exp() - 1.0).ln()
         };
 
-        let host_bytes = blob.finish_vec();
-        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
-
-        Ok(Self {
-            backend,
+        Ok(TripoGaussianLayout {
             model_channels,
             cond_channels,
             num_heads,
@@ -6323,8 +6324,33 @@ impl TripoSplatGaussianDecoder {
             perturbation_32x3,
             base_offset_scale,
             ones_head_off,
-            weights_vmm: vmm,
-            blob_bytes,
+        })
+    }
+
+    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        static HOSTS: crate::HostRegistry<CheckpointHost<TripoGaussianLayout>> =
+            std::sync::OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, st.path())?;
+        let layout = host.acquire()?;
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            &backend,
+            &host.source.canonical_path,
+            "triposplat.gaussian",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| Self::pack(st, writer, |_| Ok(Vec::new())).map(drop),
+        )?;
+        host.source.verify()?;
+        let spec = &layout.spec;
+        Ok(Self {
+            backend,
+            host,
+            weights,
+            model_channels: spec.model_channels,
+            cond_channels: spec.cond_channels,
+            num_heads: spec.num_heads,
+            head_dim: spec.head_dim,
+            blob_bytes: layout.weight_bytes,
         })
     }
 
@@ -6338,8 +6364,10 @@ impl TripoSplatGaussianDecoder {
         octree_levels: usize,
         seed: u64,
     ) -> Result<(Vec<f32>, [usize; 2])> {
-        let weights = self.weights_vmm.pin()?;
-        let w_base = weights.as_ptr() as *const u8;
+        let layout = self.host.acquire()?;
+        let spec = &layout.spec;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.model_channels;
         let cc = self.cond_channels;
@@ -6394,7 +6422,7 @@ impl TripoSplatGaussianDecoder {
             self.backend
                 .h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16))
         }?;
-        let ones_ptr = unsafe { w_base.add(self.ones_head_off) as *const c_void };
+        let ones_ptr = unsafe { w_base.add(spec.ones_head_off) as *const c_void };
         let zeros_d = vec![bf16::from_f32(0.0); d];
 
         let mut rng = TorchCpuGenerator::manual_seed(seed);
@@ -6430,10 +6458,10 @@ impl TripoSplatGaussianDecoder {
             for pi in 0..l_pts {
                 let xyz = parent_norm[pi];
                 for o in 0..d {
-                    let s = self.oct_in_proj_b[o]
-                        + xyz[0] * self.oct_in_proj_w[o * 3]
-                        + xyz[1] * self.oct_in_proj_w[o * 3 + 1]
-                        + xyz[2] * self.oct_in_proj_w[o * 3 + 2]
+                    let s = spec.oct_in_proj_b[o]
+                        + xyz[0] * spec.oct_in_proj_w[o * 3]
+                        + xyz[1] * spec.oct_in_proj_w[o * 3 + 1]
+                        + xyz[2] * spec.oct_in_proj_w[o * 3 + 2]
                         + pos_emb[pi * d + o];
                     h_in[pi * d + o] = bf16::from_f32(s);
                 }
@@ -6445,7 +6473,7 @@ impl TripoSplatGaussianDecoder {
             unsafe {
                 run_lin_bf16(
                     &self.backend,
-                    &self.oct_input_layer,
+                    &spec.oct_input_layer,
                     w_base,
                     d_norm as *const c_void,
                     d_x as *mut c_void,
@@ -6464,30 +6492,30 @@ impl TripoSplatGaussianDecoder {
             }
             let mut lh = vec![0.0f32; d];
             for o in 0..d {
-                let mut s = self.oct_l0_b[o];
+                let mut s = spec.oct_l0_b[o];
                 for i in 0..256 {
-                    s += lf[i] * self.oct_l0_w[o * 256 + i];
+                    s += lf[i] * spec.oct_l0_w[o * 256 + i];
                 }
                 lh[o] = s / (1.0 + (-s).exp());
             }
             let mut l_silu = vec![0.0f32; d];
             for o in 0..d {
-                let mut s = self.oct_l2_b[o];
+                let mut s = spec.oct_l2_b[o];
                 for i in 0..d {
-                    s += lh[i] * self.oct_l2_w[o * d + i];
+                    s += lh[i] * spec.oct_l2_w[o * d + i];
                 }
                 l_silu[o] = s / (1.0 + (-s).exp());
             }
             let mut l_mod = vec![0.0f32; 6 * d];
             for o in 0..(6 * d) {
-                let mut s = self.oct_adaln_b[o];
+                let mut s = spec.oct_adaln_b[o];
                 for i in 0..d {
-                    s += l_silu[i] * self.oct_adaln_w[o * d + i];
+                    s += l_silu[i] * spec.oct_adaln_w[o * d + i];
                 }
                 l_mod[o] = s;
             }
 
-            for blk in &self.oct_blocks {
+            for blk in &spec.oct_blocks {
                 let mut mpack = Vec::with_capacity(8 * d);
                 for &v in &l_mod {
                     mpack.push(bf16::from_f32(v));
@@ -6723,7 +6751,7 @@ impl TripoSplatGaussianDecoder {
             unsafe {
                 run_lin_bf16(
                     &self.backend,
-                    &self.oct_out_proj,
+                    &spec.oct_out_proj,
                     w_base,
                     d_norm as *const c_void,
                     d_out as *mut c_void,
@@ -6811,10 +6839,10 @@ impl TripoSplatGaussianDecoder {
         for pi in 0..n_pts {
             let xyz = pcd[pi];
             for o in 0..d {
-                let s = self.gs_in_proj_b[o]
-                    + xyz[0] * self.gs_in_proj_w[o * 3]
-                    + xyz[1] * self.gs_in_proj_w[o * 3 + 1]
-                    + xyz[2] * self.gs_in_proj_w[o * 3 + 2]
+                let s = spec.gs_in_proj_b[o]
+                    + xyz[0] * spec.gs_in_proj_w[o * 3]
+                    + xyz[1] * spec.gs_in_proj_w[o * 3 + 1]
+                    + xyz[2] * spec.gs_in_proj_w[o * 3 + 2]
                     + pos_emb[pi * d + o];
                 gs_in[pi * d + o] = bf16::from_f32(s);
             }
@@ -6826,7 +6854,7 @@ impl TripoSplatGaussianDecoder {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.gs_input_layer,
+                &spec.gs_input_layer,
                 w_base,
                 d_norm as *const c_void,
                 d_x as *mut c_void,
@@ -6835,7 +6863,7 @@ impl TripoSplatGaussianDecoder {
             )
         }?;
 
-        for blk in &self.gs_blocks {
+        for blk in &spec.gs_blocks {
             // Self-attention:
             let mut gpack = Vec::with_capacity(4 * d);
             for &g in &blk.self_q_gamma {
@@ -7140,7 +7168,7 @@ impl TripoSplatGaussianDecoder {
         unsafe {
             run_lin_bf16(
                 &self.backend,
-                &self.gs_out_proj,
+                &spec.gs_out_proj,
                 w_base,
                 d_norm as *const c_void,
                 d_out as *mut c_void,
@@ -7171,8 +7199,8 @@ impl TripoSplatGaussianDecoder {
             let row = &raw_480[pi * 480..(pi + 1) * 480];
             let anchor = pcd[pi];
             for gi in 0..32 {
-                let off_scale = softplus(row[448 + gi].to_f32() + self.base_offset_scale);
-                let pert = self.perturbation_32x3[gi];
+                let off_scale = softplus(row[448 + gi].to_f32() + spec.base_offset_scale);
+                let pert = spec.perturbation_32x3[gi];
                 let ox = (row[gi * 3].to_f32() + pert[0]).tanh() * 0.75 * off_scale;
                 let oy = (row[gi * 3 + 1].to_f32() + pert[1]).tanh() * 0.75 * off_scale;
                 let oz = (row[gi * 3 + 2].to_f32() + pert[2]).tanh() * 0.75 * off_scale;
@@ -7214,14 +7242,14 @@ impl ParkableStage for TripoSplatGaussianDecoder {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        self.weights_vmm.park()
+        self.weights.park_to_pinned_host()
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
