@@ -223,6 +223,8 @@ impl MultiGpuCommClique {
     }
 
     /// Marks rank `rank` as failed (`status = 1`) in slot-0 failure metadata (matching `58b51618` contract).
+    /// `dk_mgpu_system_barrier` reads these flags at a fixed distance from the ready flags
+    /// `barrier_ptrs` returns, and stops waiting once one is set.
     pub fn mark_rank_failed(&self, rank: usize) {
         if rank < MAX_WORKGROUP_RANKS {
             unsafe {
@@ -492,5 +494,130 @@ impl MultiGpuCommClique {
             bail!("copy_between_backends_on_stream H2D failed");
         }
         dst_be.sync_dma()
+    }
+}
+
+/// The error a rank returns when it stops because another rank of its pass failed.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerRankFailedError;
+
+impl std::fmt::Display for PeerRankFailedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another rank of this multi-GPU pass failed")
+    }
+}
+
+impl std::error::Error for PeerRankFailedError {}
+
+/// Where the rank threads of one pass meet on the host. Each `wait` returns once every rank
+/// has called it, like `std::sync::Barrier`, but returns an error as soon as a rank has
+/// failed, so a rank that stopped early cannot leave the others waiting.
+pub struct RankRendezvous {
+    ranks: usize,
+    state: std::sync::Mutex<RendezvousState>,
+    changed: std::sync::Condvar,
+}
+
+struct RendezvousState {
+    arrived: usize,
+    meetings: u64,
+    failed: bool,
+}
+
+impl RankRendezvous {
+    pub fn new(ranks: usize) -> Self {
+        Self {
+            ranks,
+            state: std::sync::Mutex::new(RendezvousState { arrived: 0, meetings: 0, failed: false }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.failed {
+            return Err(PeerRankFailedError.into());
+        }
+        state.arrived += 1;
+        if state.arrived == self.ranks {
+            state.arrived = 0;
+            state.meetings += 1;
+            self.changed.notify_all();
+            return Ok(());
+        }
+        let meeting = state.meetings;
+        while state.meetings == meeting && !state.failed {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.meetings == meeting {
+            return Err(PeerRankFailedError.into());
+        }
+        Ok(())
+    }
+
+    fn fail(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Held by a rank thread for the length of its pass. Dropped before `finish`, by an early
+/// return or a panic, it marks the rank failed on the clique, which ends the waits of peers
+/// inside `dk_mgpu_system_barrier`, and on the rendezvous, which ends their waits on the host.
+pub struct RankPassGuard<'a> {
+    clique: &'a MultiGpuCommClique,
+    rendezvous: &'a RankRendezvous,
+    rank: usize,
+    finished: bool,
+}
+
+impl<'a> RankPassGuard<'a> {
+    pub fn new(clique: &'a MultiGpuCommClique, rendezvous: &'a RankRendezvous, rank: usize) -> Self {
+        Self { clique, rendezvous, rank, finished: false }
+    }
+
+    pub fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RankPassGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.clique.mark_rank_failed(self.rank);
+            self.rendezvous.fail();
+        }
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_tests {
+    use super::RankRendezvous;
+
+    #[test]
+    fn a_wait_ends_with_an_error_when_a_rank_fails_instead_of_arriving() {
+        let meet = RankRendezvous::new(3);
+        std::thread::scope(|s| {
+            let waiting: Vec<_> = (0..2).map(|_| s.spawn(|| meet.wait())).collect();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            meet.fail();
+            for w in waiting {
+                assert!(w.join().unwrap().is_err());
+            }
+        });
+        assert!(meet.wait().is_err());
+    }
+
+    #[test]
+    fn every_rank_passes_each_meeting_in_turn() {
+        let meet = RankRendezvous::new(4);
+        std::thread::scope(|s| {
+            let ranks: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| (0..100).all(|_| meet.wait().is_ok())))
+                .collect();
+            for r in ranks {
+                assert!(r.join().unwrap());
+            }
+        });
     }
 }

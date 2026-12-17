@@ -12,7 +12,9 @@
 //!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
+use dinkster_hal::multigpu::{
+    MultiGpuCommClique, PeerRankFailedError, RankPassGuard, RankRendezvous,
+};
 use dinkster_hal::{
     ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer,
 };
@@ -6386,8 +6388,9 @@ impl MiniMaxH3Model {
             .max(geo.total_audio_embed_rows)
             .max(1024);
 
-        let cpu_ready_bar = std::sync::Barrier::new(p);
-        let cpu_done_bar = std::sync::Barrier::new(p);
+        // The rank threads meet twice on the host: before any of them waits in a kernel, and
+        // after the part of the pass they run together.
+        let rendezvous = RankRendezvous::new(p);
         let rank_results: Vec<Result<Option<(Vec<f32>, Vec<f32>)>>> = std::thread::scope(|s| {
             let geo_ref = &geo;
             let unique_t_ref = &unique_t;
@@ -6395,14 +6398,16 @@ impl MiniMaxH3Model {
             let cos_pad_ref = &cos_padded;
             let sin_pad_ref = &sin_padded;
             let final_seg_ref = &final_seg_ids;
-            let ready_bar_ref = &cpu_ready_bar;
-            let done_bar_ref = &cpu_done_bar;
+            let rendezvous_ref = &rendezvous;
             let mut handles = Vec::with_capacity(p);
 
             for (rank, (m_ref, ctx_ref)) in ranks_and_ctxs.iter_mut().enumerate() {
                 let m_cur = *m_ref;
                 let ctx_cur: &mut ExecutionContext = *ctx_ref;
                 handles.push(s.spawn(move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                    // Declared first so it is dropped last: a return before `finish` tells the
+                    // other ranks, on the device and on the host, to stop waiting for this one.
+                    let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
                     ctx_cur.backend().bind_thread();
                     ctx_cur.check_cancelled()?;
                     let has_non_int8_attn = m_cur.specs.iter().any(|b| {
@@ -6621,7 +6626,7 @@ impl MiniMaxH3Model {
                         ws_base,
                         &usp_scratch,
                     )?;
-                    ready_bar_ref.wait();
+                    rendezvous_ref.wait()?;
 
                     unsafe {
                         dk_mgpu_system_barrier(
@@ -6754,7 +6759,9 @@ impl MiniMaxH3Model {
                         );
                     }
                     be_lane.sync_compute()?;
-                    done_bar_ref.wait();
+                    // A request can arrive while the last queued blocks run on the GPU.
+                    ctx_cur.check_cancelled()?;
+                    rendezvous_ref.wait()?;
 
                     if rank == 0 {
                         let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
@@ -6791,11 +6798,13 @@ impl MiniMaxH3Model {
                         };
                         guard.finish_pass(ctx_cur)?;
                         ctx_cur.leave_workspace_idle();
+                        pass_guard.finish();
                         Ok(Some((vv, va)))
                     } else {
                         be_lane.sync_compute()?;
                         guard.finish_pass(ctx_cur)?;
                         ctx_cur.leave_workspace_idle();
+                        pass_guard.finish();
                         Ok(None)
                     }
                 }));
@@ -6810,13 +6819,22 @@ impl MiniMaxH3Model {
                 .collect()
         });
 
-        let mut rank0_out = None;
-        for (r, res) in rank_results.into_iter().enumerate() {
-            let val = res?;
-            if r == 0 {
-                rank0_out = val;
+        if rank_results.iter().any(|res| res.is_err()) {
+            // A pass that stopped part way leaves the ranks' barrier counters out of step and
+            // the failure flags set. The reset waits for every rank's stream and clears both,
+            // so the clique serves the next pass.
+            let reset = clique.reset_sequences_sync();
+            let mut peer_failed = None;
+            for err in rank_results.into_iter().filter_map(|res| res.err()) {
+                if err.downcast_ref::<PeerRankFailedError>().is_none() {
+                    return Err(err);
+                }
+                peer_failed.get_or_insert(err);
             }
+            reset?;
+            return Err(peer_failed.expect("a rank result is an error"));
         }
+        let rank0_out = rank_results.into_iter().next().and_then(|res| res.ok()).flatten();
         rank0_out.context("forward_usp2d_velocity: missing rank 0 output")
     }
 
