@@ -17,7 +17,7 @@ use crate::autoencoder_kl::{
     IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, CudaGraph, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, CudaGraph, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_ad_bsfc_to_bfsc_add_bf16, dk_ad_gather_window_bf16, dk_ad_ln_bfsc_to_bsfc_pe_bf16,
     dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_bias_add_residual_bf16,
@@ -28,13 +28,12 @@ use dinkster_kernels::{
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{ContextFuseKind, ContextScheduleKind, ContextWindowConfig};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     SequentialWarmupConfig, WindowPlanLayer,
 };
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockPass, BlockStreamer, WindowBlobSink};
+use dinkster_nn::{BlobSink, BlockPass, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -484,11 +483,10 @@ struct TemporalModuleSpec {
     proj_out: Conv2dNhwcSpec,
 }
 
-#[allow(dead_code)]
 struct LoadedAnimateDiff {
-    info: AnimateDiffInfo,
     config: AnimateDiffConfig,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
     modules: Vec<TemporalModuleSpec>, // indexed by `ad_slot`
     step_counter: usize,
     last_step_t: Option<f32>,
@@ -503,7 +501,8 @@ struct UnetGraphKey {
     l_ctx: usize,
     video_frames: usize,
     has_adm: bool,
-    ad_gen: u64,
+    ad_address: usize,
+    n_t: usize,
     effect_bits: u32,
     scale_bits: u32,
     hook_mask: u64,
@@ -1072,9 +1071,6 @@ pub struct ConvUNetEngine {
     time_embed_dim: usize,
     adm_in_channels: Option<usize>,
     max_context_dim: usize,
-    #[allow(dead_code)]
-    max_channel: usize,
-    max_ff_dim: usize,
     time_embed_0: DenseMatSpec,
     time_embed_2: DenseMatSpec,
     label_emb_0: Option<DenseMatSpec>,
@@ -1106,7 +1102,6 @@ pub struct ConvUNetEngine {
 
     // Native AnimateDiff-Evolved attachment
     animatediff: Option<LoadedAnimateDiff>,
-    ad_generation: u64,
 
     // Zero-copy ControlNet NHWC BF16 device residual slots (`(dev_addr, scale)`)
     control_input_slots: Vec<Option<(usize, f32)>>,
@@ -1136,8 +1131,6 @@ struct PackedUnet {
     time_embed_dim: usize,
     adm_in_channels: Option<usize>,
     max_context_dim: usize,
-    max_channel: usize,
-    max_ff_dim: usize,
     time_embed_0: DenseMatSpec,
     time_embed_2: DenseMatSpec,
     label_emb_0: Option<DenseMatSpec>,
@@ -1215,8 +1208,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
 
     let mut ctx_kv_counter = 0usize;
     let mut max_context_dim = 768usize;
-    let mut max_channel = model_channels;
-    let mut max_ff_dim = model_channels * 4;
     let mut ctx_kv_slots = Vec::new();
 
     let stem = pack_conv2d_nhwc_bf16(st, &format!("{pfx}input_blocks.0.0"), builder)?;
@@ -1262,7 +1253,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
             ));
             let cur_ch = ds_conv.c_out;
             cur_ds *= 2;
-            max_channel = max_channel.max(cur_ch);
             input_blocks.push(InputBlockSpec {
                 c_out: cur_ch,
                 ds_factor: cur_ds,
@@ -1283,7 +1273,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
                 builder,
             )?;
             let cur_ch = rb.c_out;
-            max_channel = max_channel.max(cur_ch);
             let transformer = if st
                 .contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight"))
             {
@@ -1301,7 +1290,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
                 )?;
                 for b in &st_spec.blocks {
                     ctx_kv_slots.push(b.dim);
-                    max_ff_dim = max_ff_dim.max(b.ff_dim);
                 }
                 Some(st_spec)
             } else {
@@ -1330,7 +1318,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
         &mut hook_targets,
         builder,
     )?;
-    max_channel = max_channel.max(mid_rb1.c_out);
     let (mid_tr, mid_rb2) = if st.contains(&format!("{pfx}middle_block.1.norm.weight")) {
         let st_spec = pack_spatial_transformer(
             st,
@@ -1344,7 +1331,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
         )?;
         for b in &st_spec.blocks {
             ctx_kv_slots.push(b.dim);
-            max_ff_dim = max_ff_dim.max(b.ff_dim);
         }
         let rb2 = pack_unet_resblock(
             st,
@@ -1396,7 +1382,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
             &mut hook_targets,
             builder,
         )?;
-        max_channel = max_channel.max(rb.c_in).max(rb.c_out);
         let has_tr = st.contains(&format!("{pfx}output_blocks.{ob_idx}.1.norm.weight"));
         let transformer = if has_tr {
             let ldm_tr = format!("output_blocks.{ob_idx}.1");
@@ -1413,7 +1398,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
             )?;
             for b in &st_spec.blocks {
                 ctx_kv_slots.push(b.dim);
-                max_ff_dim = max_ff_dim.max(b.ff_dim);
             }
             Some(st_spec)
         } else {
@@ -1505,8 +1489,6 @@ fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Re
         time_embed_dim,
         adm_in_channels,
         max_context_dim,
-        max_channel,
-        max_ff_dim,
         time_embed_0,
         time_embed_2,
         label_emb_0,
@@ -1542,8 +1524,6 @@ impl ConvUNetEngine {
             time_embed_dim,
             adm_in_channels,
             max_context_dim,
-            max_channel,
-            max_ff_dim,
             time_embed_0,
             time_embed_2,
             label_emb_0,
@@ -1611,8 +1591,6 @@ impl ConvUNetEngine {
             time_embed_dim,
             adm_in_channels,
             max_context_dim,
-            max_channel,
-            max_ff_dim,
             time_embed_0,
             time_embed_2,
             label_emb_0,
@@ -1637,7 +1615,6 @@ impl ConvUNetEngine {
             cached_b_ctx: 0,
             cached_l_ctx: 0,
             animatediff: None,
-            ad_generation: 0,
             control_input_slots: Vec::new(),
             control_middle_slot: None,
             control_output_slots: Vec::new(),
@@ -1749,7 +1726,7 @@ impl ConvUNetEngine {
             + self
                 .animatediff
                 .as_ref()
-                .map(|a| a.weights_vmm.mapped_bytes())
+                .map(|a| a.weights.mapped_vmm_bytes())
                 .unwrap_or(0)
             + self
                 .ctx_kv_vmm
@@ -1858,7 +1835,6 @@ impl ConvUNetEngine {
             let _ = self.backend.sync_compute();
         }
         self.animatediff = None;
-        self.ad_generation += 1;
         self.graphs.clear();
     }
 
@@ -2061,11 +2037,44 @@ impl ConvUNetEngine {
         }
         .to_string();
 
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
-        let mut pack_one_tm = |section: &str,
-                               blk_idx: Option<usize>,
-                               mod_idx: usize,
-                               builder: &mut BlobBuilder|
+        let mut layout = WindowBlobSink::measure();
+        Self::pack_motion(&st, &mut layout, is_hotshot, max_attn_blk, expected_down, has_mid)?;
+        let (modules, weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            &self.backend, &st, "unet.animatediff", layout, move |st, writer| {
+                Self::pack_motion(st, writer, is_hotshot, max_attn_blk, expected_down, has_mid)
+            },
+        )?;
+        let info = AnimateDiffInfo {
+            sd_type,
+            mm_format,
+            mm_version,
+            pe_max_len,
+            num_modules: modules.len(),
+        };
+        if self.animatediff.is_some() {
+            self.backend.sync_compute()?;
+        }
+        self.graphs.clear();
+        self.animatediff = Some(LoadedAnimateDiff {
+            config,
+            weights,
+            weight_bytes,
+            modules,
+            step_counter: 0,
+            last_step_t: None,
+        });
+        Ok(info)
+    }
+
+    fn pack_motion(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+        is_hotshot: bool,
+        max_attn_blk: usize,
+        expected_down: usize,
+        has_mid: bool,
+    ) -> Result<Vec<TemporalModuleSpec>> {
+        let mut pack_one_tm = |section: &str, blk_idx: Option<usize>, mod_idx: usize|
          -> Result<TemporalModuleSpec> {
             let base = match (blk_idx, is_hotshot) {
                 (Some(b), true) => format!("{section}.{b}.temporal_attentions.{mod_idx}"),
@@ -2077,13 +2086,13 @@ impl ConvUNetEngine {
             };
 
             let norm = pack_groupnorm_f32(
-                &st,
+                st,
                 &format!("{base}.norm"),
                 UNET_GN_GROUPS,
                 TRANSFORMER_GN_EPS,
                 builder,
             )?;
-            let proj_in = pack_conv2d_nhwc_bf16(&st, &format!("{base}.proj_in"), builder)?;
+            let proj_in = pack_conv2d_nhwc_bf16(st, &format!("{base}.proj_in"), builder)?;
             let channels = proj_in.c_in;
             let inner_dim = proj_in.c_out;
             let heads = 8usize;
@@ -2098,7 +2107,7 @@ impl ConvUNetEngine {
                 let mut attns = Vec::with_capacity(max_attn_blk);
                 for ai in 0..max_attn_blk {
                     let norm_a = pack_layernorm_bf16(
-                        &st,
+                        st,
                         &format!("{tbp}.norms.{ai}"),
                         LAYERNORM_EPS,
                         builder,
@@ -2106,25 +2115,23 @@ impl ConvUNetEngine {
                     let ap = format!("{tbp}.attention_blocks.{ai}");
                     let pe_key_ad = format!("{ap}.pos_encoder.pe");
                     let pe_key_hs = format!("{ap}.pos_encoder.positional_encoding");
-                    let pe_f32_off = if st.contains(&pe_key_ad) {
-                        let m = st.meta(&pe_key_ad)?;
-                        let f32s = st.read_f32_vec(&pe_key_ad)?;
-                        Some((builder.push_pod(&f32s), m.shape[1]))
-                    } else if st.contains(&pe_key_hs) {
-                        let m = st.meta(&pe_key_hs)?;
-                        let f32s = st.read_f32_vec(&pe_key_hs)?;
-                        Some((builder.push_pod(&f32s), m.shape[1]))
+                    let pe_f32_off = if let Some(key) = [pe_key_ad, pe_key_hs].iter().find(|k| st.contains(k)) {
+                        let m = st.meta(key)?;
+                        let offset = builder.push_made(m.numel() * 4, || {
+                            st.read_f32_vec(key).map(|v| bytemuck::cast_slice::<f32, u8>(&v).to_vec())
+                        })?;
+                        Some((offset, m.shape[1]))
                     } else {
                         None
                     };
                     let to_qkv = pack_fused_qkv_mat(
-                        &st,
+                        st,
                         &format!("{ap}.to_q"),
                         &format!("{ap}.to_k"),
                         &format!("{ap}.to_v"),
                         builder,
                     )?;
-                    let to_out = pack_dense_mat(&st, &format!("{ap}.to_out.0"), builder)?;
+                    let to_out = pack_dense_mat(st, &format!("{ap}.to_out.0"), builder)?;
                     attns.push(TemporalSelfAttnSpec {
                         norm: norm_a,
                         pe_f32_off,
@@ -2133,10 +2140,12 @@ impl ConvUNetEngine {
                     });
                 }
                 let ff_norm =
-                    pack_layernorm_bf16(&st, &format!("{tbp}.ff_norm"), LAYERNORM_EPS, builder)?;
-                let ff_proj = pack_dense_mat(&st, &format!("{tbp}.ff.net.0.proj"), builder)?;
-                let ff_out = pack_dense_mat(&st, &format!("{tbp}.ff.net.2"), builder)?;
-                self.max_ff_dim = self.max_ff_dim.max(ff_out.in_features);
+                    pack_layernorm_bf16(st, &format!("{tbp}.ff_norm"), LAYERNORM_EPS, builder)?;
+                let ff_proj = pack_dense_mat(st, &format!("{tbp}.ff.net.0.proj"), builder)?;
+                let ff_out = pack_dense_mat(st, &format!("{tbp}.ff.net.2"), builder)?;
+                if ff_proj.out_features != 2 * ff_out.in_features {
+                    bail!("Incompatible AnimateDiff GEGLU dimensions in {tbp}");
+                }
                 blocks.push(TemporalBlockSpec {
                     attns,
                     ff_norm,
@@ -2145,7 +2154,7 @@ impl ConvUNetEngine {
                 });
                 tb_idx += 1;
             }
-            let proj_out = pack_conv2d_nhwc_bf16(&st, &format!("{base}.proj_out"), builder)?;
+            let proj_out = pack_conv2d_nhwc_bf16(st, &format!("{base}.proj_out"), builder)?;
             Ok(TemporalModuleSpec {
                 channels,
                 heads,
@@ -2160,56 +2169,18 @@ impl ConvUNetEngine {
         let mut modules = Vec::new();
         for b in 0..expected_down {
             for m in 0..2 {
-                modules.push(pack_one_tm("down_blocks", Some(b), m, &mut builder)?);
+                modules.push(pack_one_tm("down_blocks", Some(b), m)?);
             }
         }
         for b in 0..expected_down {
             for m in 0..3 {
-                modules.push(pack_one_tm("up_blocks", Some(b), m, &mut builder)?);
+                modules.push(pack_one_tm("up_blocks", Some(b), m)?);
             }
         }
         if has_mid {
-            modules.push(pack_one_tm("mid_block", None, 0, &mut builder)?);
+            modules.push(pack_one_tm("mid_block", None, 0)?);
         }
-
-        let blob_vec = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(&self.backend, blob_vec.len())?;
-        let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = self.backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            self.backend.sync_compute()?;
-            off += take;
-        }
-
-        let info = AnimateDiffInfo {
-            sd_type,
-            mm_format,
-            mm_version,
-            pe_max_len,
-            num_modules: modules.len(),
-        };
-        if self.animatediff.is_some() {
-            self.backend.sync_compute()?;
-        }
-        self.animatediff = Some(LoadedAnimateDiff {
-            info: info.clone(),
-            config,
-            weights_vmm,
-            modules,
-            step_counter: 0,
-            last_step_t: None,
-        });
-        self.ad_generation += 1;
-        self.graphs.clear();
-        Ok(info)
+        Ok(modules)
     }
 
     pub fn set_animatediff_config(&mut self, config: AnimateDiffConfig) {
@@ -3272,6 +3243,7 @@ impl ConvUNetEngine {
     unsafe fn run_core_nhwc_body(
         &self,
         weights: &mut PassWeights<'_>,
+        ad_w_base: *const u8,
         s_base: *mut u8,
         off_in_nhwc: usize,
         off_out_nhwc: usize,
@@ -3421,11 +3393,6 @@ impl ConvUNetEngine {
         let silu_emb = emb_a as *const c_void;
 
         let ad_ref = self.animatediff.as_ref();
-        let ad_weights = ad_ref.map(|a| a.weights_vmm.pin()).transpose()?;
-        let ad_w_base = ad_weights
-            .as_ref()
-            .map(|a| a.as_ptr() as *const u8)
-            .unwrap_or(std::ptr::null());
         let ad_effect = ad_ref.map(|a| a.config.effect_multival).unwrap_or(0.0);
         let ad_scale = ad_ref.map(|a| a.config.scale_multival).unwrap_or(1.0);
 
@@ -4072,24 +4039,23 @@ impl ConvUNetEngine {
 
         let tr_bounds = |hw: usize,
                          tr_opt: &Option<SpatialTransformerSpec>,
-                         c_stage: usize|
+                         ad_slot: Option<usize>|
          -> (usize, usize, usize, usize) {
             let mut fb = 0usize;
-            let cb = if video_frames > 1 {
-                align(n * hw * c_stage * 2)
-            } else {
-                0
-            };
-            let mut fpb = if video_frames > 1 {
-                align(n * hw * (c_stage * 8) * 2)
-            } else {
-                0
-            };
-            let mut gb = if video_frames > 1 {
-                align(n * hw * (c_stage * 4) * 2)
-            } else {
-                0
-            };
+            let mut cb = 0usize;
+            let mut fpb = 0usize;
+            let mut gb = 0usize;
+            if let Some(tm) = self.animatediff.as_ref().filter(|_| video_frames > 1)
+                .and_then(|ad| ad.modules.get(ad_slot?))
+            {
+                cb = align(n * hw * tm.channels * 2);
+                fpb = align(n * hw * 3 * tm.channels * 2);
+                gb = cb;
+                for block in &tm.blocks {
+                    fpb = fpb.max(align(n * hw * block.ff_proj.out_features * 2));
+                    gb = gb.max(align(n * hw * block.ff_out.in_features * 2));
+                }
+            }
             if let Some(tr) = tr_opt {
                 fb = fb.max(align(n * hw * tr.inner_dim.max(tr.c_in) * 2));
                 for blk in &tr.blocks {
@@ -4127,13 +4093,13 @@ impl ConvUNetEngine {
                 InputBlockKind::Stage {
                     resblock,
                     transformer,
-                    ..
+                    ad_slot,
                 } => {
                     let hw = sim_h * sim_w;
                     let c_max = resblock.c_in.max(resblock.c_out);
                     max_feat_bytes = max_feat_bytes.max(align(n * hw * c_max * 2));
                     max_im2col_bytes = max_im2col_bytes.max(align(n * hw * 9 * c_max * 2));
-                    let (fb, cb, fpb, gb) = tr_bounds(hw, transformer, resblock.c_out);
+                    let (fb, cb, fpb, gb) = tr_bounds(hw, transformer, *ad_slot);
                     max_feat_bytes = max_feat_bytes.max(fb);
                     max_concat_bytes = max_concat_bytes.max(cb);
                     max_ff_proj_bytes = max_ff_proj_bytes.max(fpb);
@@ -4164,7 +4130,7 @@ impl ConvUNetEngine {
             let c_max = c1.max(c2);
             max_feat_bytes = max_feat_bytes.max(align(n * hw * c_max * 2));
             max_im2col_bytes = max_im2col_bytes.max(align(n * hw * 9 * c_max * 2));
-            let (fb, cb, fpb, gb) = tr_bounds(hw, &self.middle_block.transformer, c_max);
+            let (fb, cb, fpb, gb) = tr_bounds(hw, &self.middle_block.transformer, self.middle_block.ad_slot);
             max_feat_bytes = max_feat_bytes.max(fb);
             max_concat_bytes = max_concat_bytes.max(cb);
             max_ff_proj_bytes = max_ff_proj_bytes.max(fpb);
@@ -4179,7 +4145,7 @@ impl ConvUNetEngine {
             max_concat_bytes = max_concat_bytes.max(align(n * hw * concat_c * 2));
             max_feat_bytes = max_feat_bytes.max(align(n * hw * c_max * 2));
             max_im2col_bytes = max_im2col_bytes.max(align(n * hw * 9 * c_max * 2));
-            let (fb, cb, fpb, gb) = tr_bounds(hw, &ob.transformer, ob.c_out);
+            let (fb, cb, fpb, gb) = tr_bounds(hw, &ob.transformer, ob.ad_slot);
             max_feat_bytes = max_feat_bytes.max(fb);
             max_concat_bytes = max_concat_bytes.max(cb);
             max_ff_proj_bytes = max_ff_proj_bytes.max(fpb);
@@ -4307,6 +4273,10 @@ impl ConvUNetEngine {
             .map(|h| h.active_hook_bitmask())
             .unwrap_or(0)
             ^ attn_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        // Graph replay reads motion weights without re-entering the body.
+        let motion = self.animatediff.as_ref().filter(|_| video_frames > 1)
+            .map(|ad| ad.weights.hold_all()).transpose()?;
+        let ad_w_base = motion.as_ref().map_or(std::ptr::null(), |w| w[0] as *const u8);
         let gkey = UnetGraphKey {
             n,
             h: h_in,
@@ -4315,7 +4285,8 @@ impl ConvUNetEngine {
             l_ctx,
             video_frames,
             has_adm: off_y_adm_bf16.is_some(),
-            ad_gen: self.ad_generation,
+            ad_address: ad_w_base as usize,
+            n_t,
             effect_bits: ad_effect_bits,
             scale_bits: ad_scale_bits,
             hook_mask,
@@ -4332,6 +4303,7 @@ impl ConvUNetEngine {
         let body = |this: &Self, weights: &mut PassWeights<'_>| {
             this.run_core_nhwc_body(
                 weights,
+                ad_w_base,
                 s_base,
                 off_in_nhwc,
                 off_out_nhwc,
@@ -4440,10 +4412,6 @@ impl ConvUNetEngine {
         h_in: usize,
         w_in: usize,
     ) -> Result<()> {
-        let _ad_weights = match self.animatediff.as_ref() {
-            Some(ad) => Some(ad.weights_vmm.pin()?),
-            None => None,
-        };
         let t0 = timesteps_host.first().copied().unwrap_or(0.0);
         let (video_frames, ad_temporal_layer, ad_step) = match &mut self.animatediff {
             Some(ad) => {
@@ -4782,13 +4750,12 @@ impl ConvUNetEngine {
         Ok(out)
     }
 
-    /// Exact memory footprint INCLUDING any attached `AnimateDiff-Evolved` motion modules
-    /// (zero unaccounted "ghost" `mm` parameters).
+    /// Includes the attached motion module even when its weights are parked.
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         let ad_bytes = self
             .animatediff
             .as_ref()
-            .map(|a| a.weights_vmm.len_bytes())
+            .map(|a| a.weight_bytes)
             .unwrap_or(0);
         ExactFootprint::new(
             "conv_unet_engine",
@@ -4809,6 +4776,7 @@ impl ParkableStage for ConvUNetEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
+        self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.graphs.clear();
         if let Some(v) = self.scratch_vmm.take() {
@@ -4829,8 +4797,7 @@ impl ParkableStage for ConvUNetEngine {
         }
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(ref mut ad) = self.animatediff {
-            freed +=
-                ad.weights_vmm.park()?;
+            freed += ad.weights.park_to_pinned_host()?;
         }
         Ok(freed)
     }
@@ -4843,8 +4810,7 @@ impl ParkableStage for ConvUNetEngine {
             self.streamer.mapped_vmm_bytes()
         };
         if let Some(ref mut ad) = self.animatediff {
-            mapped +=
-                ad.weights_vmm.resume()?;
+            mapped += ad.weights.resume_from_pinned_host(headroom_bytes)?;
         }
         Ok(mapped)
     }
