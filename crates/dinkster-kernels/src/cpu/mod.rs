@@ -45,6 +45,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_concat_last_dim_bf16",
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
+    "dk_gated_residual_adaln_bf16",
     "dk_geglu_bf16",
     "dk_gelu_tanh_bf16",
     "dk_gemv_fused_f32",
@@ -57,6 +58,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_groupnorm_silu_nhwc_bf16",
     "dk_im2col_2d_slice_nhwc_bf16",
     "dk_kv_cache_write_prefill_bf16",
+    "dk_layer_norm_bf16",
     "dk_layernorm_adaln_bf16",
     "dk_llm_embed_gather_bf16",
     "dk_llm_embed_gather_bf16_table_f32",
@@ -75,6 +77,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_quick_gelu_bf16",
     "dk_relu_bf16",
     "dk_rms_norm_bf16",
+    "dk_rms_rope_2x2_strided_bf16",
     "dk_scaled_add_bf16",
     "dk_silu_bf16",
     "dk_softmax_rows_bf16",
@@ -456,6 +459,42 @@ mod tests {
             add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), 0.0, 3, std::ptr::null_mut());
         }
         assert_eq!(dst, as_bf16(&[-1.0, -0.5, 7.0]));
+    }
+
+    #[test]
+    fn rotary_pairs_use_the_selected_rms_width_and_preserve_padding() {
+        let rotate = crate::vtable::CPU_KERNEL_VTABLE.dk_rms_rope_2x2_strided_bf16;
+        let freq = [0.0f32, -1., 1., 0., 1., 0., 0., -1.];
+        let w = as_bf16(&[2., 3., 4., 5.]);
+        for (mode, expected) in [
+            (0, [-1., 1., -7., 7., 99., 1., -1., 7., -7., 99.]),
+            (1, [-3., 2., -3., 2., 99., 2., -3., 2., -3., 99.]),
+            (2, [-0.6, 0.4, -7., 5.6, 99., 0.4, -0.6, 5.6, -7., 99.]),
+        ] {
+            let mut x = as_bf16(&[1., 1., 7., 7., 99., 1., 1., 7., 7., 99.]);
+            unsafe {
+                rotate(
+                    x.as_ptr().cast(), 5, 5, w.as_ptr().cast(), freq.as_ptr(), 2, 1,
+                    x.as_mut_ptr().cast(), 5, 5, 2, 1, 2, 2, mode, 0., std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(x, as_bf16(&expected));
+        }
+    }
+
+    #[test]
+    fn residual_gate_repeats_within_each_batch() {
+        let gate = as_bf16(&[1., 2., 3., 4.]);
+        let base = as_bf16(&[-1.]);
+        let branch = as_bf16(&[2., 9., 3., 9., 4., 9., 5., 9., 6., 9., 7.]);
+        let mut dst = [to_bf(1.); 6];
+        unsafe {
+            (crate::vtable::CPU_KERNEL_VTABLE.dk_gated_residual_adaln_bf16)(
+                dst.as_mut_ptr().cast(), branch.as_ptr().cast(), 6, 2, gate.as_ptr().cast(),
+                2, 1, base.as_ptr().cast(), 2, 2, 3, 1, std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(dst.map(bf), [1., 4., 1., 11., 19., 15.]);
     }
 
     #[test]

@@ -557,6 +557,127 @@ pub(crate) unsafe fn dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: 
     });
 }
 
+/// Rotate adjacent pairs in place or into a strided destination. RMS weights span
+/// one head in mode 1 and the entire row in mode 2.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_rms_rope_2x2_strided_bf16(
+    src: *const c_void, src_b: i64, src_s: i64, weight: *const c_void,
+    freqs: *const f32, freqs_b: i32, rot_pairs: i32,
+    dst: *mut c_void, dst_b: i64, dst_s: i64,
+    batch: i32, seq: i32, heads: i32, head_dim: i32, mode: i32, eps: f32, _stream: *mut c_void,
+) {
+    if batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0 {
+        return;
+    }
+    let (seq, hd) = (seq as usize, head_dim as usize);
+    let rows = batch as usize * seq;
+    let dim = heads as usize * hd;
+    let width = if mode == 1 { hd } else { dim };
+    let (src, dst) = (SharedConst(src.cast::<u16>()), Shared(dst.cast::<u16>()));
+    let (freqs, weight) = (SharedConst(freqs), SharedConst(weight.cast::<u16>()));
+    for_each_run(rows, 4, rows * dim * 4, move |first, count| {
+        let (src, dst, freqs, weight) = (src, dst, freqs, weight);
+        for row in first..first + count {
+            let (b, s) = ((row / seq) as i64, (row % seq) as i64);
+            let x = src.0.offset((b * src_b + s * src_s) as isize);
+            let out = dst.0.offset((b * dst_b + s * dst_s) as isize);
+            let freq_row = (row / seq % freqs_b.max(1) as usize) * seq + row % seq;
+            for start in (0..dim).step_by(width) {
+                let inv = if mode == 1 || mode == 2 {
+                    let sum = (0..width).map(|i| bf(*x.add(start + i)).powi(2)).sum::<f32>();
+                    1.0 / (sum / width as f32 + eps).sqrt()
+                } else {
+                    1.0
+                };
+                let read = |i: usize| {
+                    let v = bf(*x.add(start + i)) * inv;
+                    if (mode == 1 || mode == 2) && !weight.0.is_null() {
+                        v * bf(*weight.0.add(i))
+                    } else {
+                        v
+                    }
+                };
+                for pair in 0..width / 2 {
+                    let i = pair * 2;
+                    let (a, b) = (read(i), read(i + 1));
+                    let p = (i % hd) / 2;
+                    let (u, v) = if !freqs.0.is_null() && (p as i32) < rot_pairs {
+                        let f = freqs.0.add((freq_row * rot_pairs as usize + p) * 4);
+                        (a.mul_add(*f, b * *f.add(1)), a.mul_add(*f.add(2), b * *f.add(3)))
+                    } else {
+                        (a, b)
+                    };
+                    *out.add(start + i) = to_bf(u);
+                    *out.add(start + i + 1) = to_bf(v);
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_gated_residual_adaln_bf16(
+    x: *mut c_void,
+    branch: *const c_void,
+    branch_b_stride: i64,
+    branch_s_stride: i64,
+    gate: *const c_void,
+    gate_b_stride: i64,
+    gate_s_stride: i64,
+    base_gate: *const c_void,
+    mod_s: i32,
+    b_count: i32,
+    s_count: i32,
+    dim: i32,
+    _stream: *mut c_void,
+) {
+    if b_count <= 0 || s_count <= 0 || dim <= 0 {
+        return;
+    }
+    let (s_count, dim) = (s_count as usize, dim as usize);
+    let rows = b_count as usize * s_count;
+    let (x, branch) = (Shared(x.cast::<u16>()), SharedConst(branch.cast::<u16>()));
+    let (gate, base) = (SharedConst(gate.cast::<u16>()), SharedConst(base_gate.cast::<u16>()));
+    for_each_run(rows, 4, rows * dim * 6, move |first, count| {
+        let (x, branch, gate, base) = (x, branch, gate, base);
+        for row in first..first + count {
+            let (b, s) = ((row / s_count) as i64, (row % s_count) as i64);
+            let ms = s % i64::from(mod_s.max(1));
+            let src = branch.0.offset((b * branch_b_stride + s * branch_s_stride) as isize);
+            let dst = x.0.add(row * dim);
+            for c in 0..dim {
+                let mut g = if gate.0.is_null() {
+                    if base.0.is_null() { 1.0 } else { 0.0 }
+                } else {
+                    bf(*gate.0.offset((b * gate_b_stride + ms * gate_s_stride) as isize).add(c))
+                };
+                if !base.0.is_null() {
+                    g += bf(*base.0.add(c));
+                }
+                *dst.add(c) = to_bf(bf(*src.add(c)).mul_add(g, bf(*dst.add(c))));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_layer_norm_bf16(
+    x: *const c_void,
+    w: *const c_void,
+    b: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: i64,
+    eps: f32,
+    stream: *mut c_void,
+) {
+    use std::ptr::null;
+    dk_layernorm_adaln_bf16(
+        x, w, b, null(), 0, 0, null(), 0, 0, null(), null(), 1, out,
+        1, rows, dim, eps, stream,
+    );
+}
+
 /// LayerNorm of each of `b_count * s_count` rows with BF16 weight and bias, then
 /// `y * (1 + scale) + shift` when any of the four modulation tensors is given. `shift` and
 /// `scale` are read at `b * b_stride + (s % mod_s) * s_stride`; the base tensors are one row.
@@ -577,11 +698,12 @@ pub(crate) unsafe fn dk_layernorm_adaln_bf16(
     mod_s: i32,
     out_bf16: *mut c_void,
     b_count: i32,
-    s_count: i32,
-    dim: i32,
+    s_count: impl Into<i64>,
+    dim: impl Into<i64>,
     eps: f32,
     _stream: *mut c_void,
 ) {
+    let (s_count, dim) = (s_count.into(), dim.into());
     if b_count <= 0 || s_count <= 0 || dim <= 0 {
         return;
     }
