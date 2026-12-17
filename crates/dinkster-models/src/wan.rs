@@ -400,9 +400,9 @@ pub struct WanEngine {
     s2v_spec: Option<Arc<WanS2vSpec>>,
     animate_spec: Option<Arc<WanAnimateSpec>>,
     active_camera_nhwc_bf16: Option<Vec<bf16>>,
-    active_s2v_audio_f32: Option<Arc<Vec<f32>>>,
+    active_s2v_audio_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     active_s2v_control_video_f32: Option<Arc<Vec<f32>>>,
-    active_animate_pose_f32: Option<(Arc<Vec<f32>>, usize)>,
+    active_animate_pose_f32: Option<(Arc<crate::unified::ConditioningBuffer>, usize)>,
     active_animate_face_f32: Option<(Arc<Vec<f32>>, usize, usize)>, // (data, t_px, feat_dim)
 }
 
@@ -1080,7 +1080,7 @@ impl WanEngine {
 
     pub fn set_s2v_conditioning(
         &mut self,
-        audio_f32: Option<Arc<Vec<f32>>>,
+        audio_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
         control_video_f32: Option<Arc<Vec<f32>>>,
     ) {
         self.active_s2v_audio_f32 = audio_f32;
@@ -1089,7 +1089,7 @@ impl WanEngine {
 
     pub fn set_animate_conditioning(
         &mut self,
-        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        pose_latents_f32: Option<(Arc<crate::unified::ConditioningBuffer>, usize)>,
         face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
     ) {
         self.active_animate_pose_f32 = pose_latents_f32;

@@ -8,7 +8,7 @@ enum WanLoadedSlot {
         concat_vmm: Option<VmmAllocation>,
     },
     WanVace {
-        vace_context_f32: Arc<Vec<f32>>,
+        vace_context_f32: Arc<ConditioningBuffer>,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
     },
@@ -25,7 +25,7 @@ enum WanLoadedSlot {
         ctrl_in_vmm: Option<VmmAllocation>,
     },
     WanCamera {
-        rays_f32: Arc<Vec<f32>>,
+        rays_f32: Arc<ConditioningBuffer>,
         b_cam: usize,
         c_cam: usize,
         f_cam: usize,
@@ -34,12 +34,12 @@ enum WanLoadedSlot {
         envelope: ControlSlotEnvelope,
     },
     WanS2v {
-        audio_f32: Option<Arc<Vec<f32>>>,
+        audio_f32: Option<Arc<ConditioningBuffer>>,
         control_video_f32: Option<Arc<Vec<f32>>>,
         envelope: ControlSlotEnvelope,
     },
     WanAnimate {
-        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        pose_latents_f32: Option<(Arc<ConditioningBuffer>, usize)>,
         face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
         envelope: ControlSlotEnvelope,
     },
@@ -218,7 +218,7 @@ impl DiffusionModel for UnifiedWanModel {
                         spec.hint_shape[3],
                         spec.hint_shape[4],
                     );
-                    let mut render_lat = hint.as_ref().clone();
+                    let mut render_lat = hint.to_vec();
                     if spec.apply_process_in && c_r == 16 {
                         wan_process_latent_in_inplace(&mut render_lat, b_c, 16, f_l * h_l * w_l)?;
                     }
@@ -279,7 +279,7 @@ impl DiffusionModel for UnifiedWanModel {
                             h_l,
                             w_l,
                         )?;
-                        Arc::new(built)
+                        ConditioningBuffer::shared(built)
                     };
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(WanLoadedSlot::WanVace {
@@ -538,7 +538,7 @@ impl DiffusionModel for UnifiedWanModel {
                             spec.envelope.strength,
                         )
                     } else {
-                        concat_lat.as_ref().clone()
+                        concat_lat.to_vec()
                     };
                     let synth_mask = build_wan_start_end_subframe_mask_f32(
                         t_l,
@@ -874,7 +874,9 @@ impl DiffusionModel for UnifiedWanModel {
                         && envelope.strength.abs() > 1e-8
                     {
                         let aud = if cond.is_uncond_lane {
-                            audio_f32.as_ref().map(|a| Arc::new(vec![0.0f32; a.len()]))
+                            audio_f32
+                                .as_ref()
+                                .map(|a| ConditioningBuffer::shared(vec![0.0f32; a.len()]))
                         } else {
                             audio_f32.clone()
                         };
@@ -1362,7 +1364,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                     ve.encode_rgb_nhwc_f32(&u_nhwc, ub, uh_i, uw_i, uc_i, true)?
                                         .penultimate_hidden_states
                                 } else {
-                                    uh.as_ref().clone()
+                                    uh.to_vec()
                                 }
                             } else {
                                 // `IP-Adapter-Plus` uncond = black `[1, img_sz, img_sz, 3]` zero image through `CLIPVision`.
@@ -1378,7 +1380,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                 vout.seq_len,
                             )
                         } else {
-                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.to_vec());
                             (vout.image_embeds, uc, vout.batch_size, 1usize)
                         }
                     } else {
@@ -1390,8 +1392,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                     other
                                 ),
                             };
-                        let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
-                        (hint.as_ref().clone(), uc, bp, sin)
+                        let uc = spec.uncond_hint_f32.as_ref().map(|u| u.to_vec());
+                        (hint.to_vec(), uc, bp, sin)
                     };
                     eng.prepare_for_unet(
                         &self.engine,
@@ -1429,7 +1431,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                     )?;
                     self.control_slots.push(ConvUnetLoadedSlot::ReferenceOnly {
                         engine: eng,
-                        ref_latent_f32: hint.as_ref().clone(),
+                        ref_latent_f32: hint.to_vec(),
                         b_ref: spec.hint_shape[0],
                         h_ref: spec.hint_shape[2],
                         w_ref: spec.hint_shape[3],
@@ -1837,7 +1839,7 @@ struct H3FunLoadedSlot {
     engine: MiniMaxH3FunControlEngine,
     table: ControlScheduleDeviceTable,
     envelope: ControlSlotEnvelope,
-    hint_f32: Arc<Vec<f32>>,
+    hint_f32: Arc<ConditioningBuffer>,
     c_in: usize,
     prepared_dims: (usize, usize, usize),
     step_active: bool,
@@ -1900,7 +1902,7 @@ impl UnifiedMiniMaxH3Model {
             r
         } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
             // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
-            let fp = crate::conditioning_key::<f32>(&cond.context_f32);
+            let fp = cond.context_f32.fingerprint();
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -1924,7 +1926,7 @@ impl UnifiedMiniMaxH3Model {
             if cond.s_txt == 0 || cond.context_f32.is_empty() {
                 bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
             }
-            let fp = crate::conditioning_key::<f32>(&cond.context_f32);
+            let fp = cond.context_f32.fingerprint();
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -2515,7 +2517,7 @@ impl UnifiedLtx2Model {
         if cond.s_txt == 0 || cond.context_f32.is_empty() {
             bail!("LTX-2.5 requires non-empty text context embeddings");
         }
-        let fp = crate::conditioning_key::<f32>(&cond.context_f32);
+        let fp = cond.context_f32.fingerprint();
         if let Some((_, _, _, vc, ac, ct)) = self
             .ctx_cache
             .iter()
@@ -2829,7 +2831,7 @@ pub struct UnifiedHunyuanVideoModel {
     cond_cache: CondDeviceCache,
     host_io: ReusableHostIo,
     active_sigmas: Vec<f32>,
-    byt5_slot: Option<(Arc<Vec<f32>>, usize)>,
+    byt5_slot: Option<(Arc<ConditioningBuffer>, usize)>,
     framepack_slot: Option<HunyuanFramePackInput>,
 }
 
@@ -2952,7 +2954,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
                     let mut fp = self.framepack_slot.take().unwrap_or_default();
                     if let Some(ref c1) = spec.hint_f32 {
                         if spec.hint_shape.len() == 5 {
-                            fp.clean_1x_f32 = Some(c1.as_ref().clone());
+                            fp.clean_1x_f32 = Some(c1.to_vec());
                             fp.clean_1x_fhw =
                                 (spec.hint_shape[2], spec.hint_shape[3], spec.hint_shape[4]);
                         }
@@ -2969,7 +2971,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
                     }
                     if let Some(ref c4) = spec.uncond_hint_f32 {
                         if spec.uncond_hint_shape.len() == 5 {
-                            fp.clean_4x_f32 = Some(c4.as_ref().clone());
+                            fp.clean_4x_f32 = Some(c4.to_vec());
                             fp.clean_4x_fhw = (
                                 spec.uncond_hint_shape[2],
                                 spec.uncond_hint_shape[3],

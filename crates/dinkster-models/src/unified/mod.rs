@@ -278,18 +278,60 @@ impl Default for Ltx2UnifiedCondExt {
     }
 }
 
+/// One immutable input allocation shared across denoising steps and device workers.
+#[derive(Debug)]
+pub struct ConditioningBuffer {
+    values: Vec<f32>,
+    fingerprint: std::sync::OnceLock<u64>,
+}
+
+impl ConditioningBuffer {
+    pub fn shared(values: Vec<f32>) -> Arc<Self> {
+        let pool = dinkster_hal::HostRamPool::global();
+        let bytes = values.capacity() * size_of::<f32>();
+        if bytes != 0 {
+            pool.ensure_host_ram_budget(bytes, usize::MAX);
+            pool.note_alloc(bytes);
+        }
+        Arc::new(Self {
+            values,
+            fingerprint: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn fingerprint(&self) -> u64 {
+        *self
+            .fingerprint
+            .get_or_init(|| crate::conditioning_key(&self.values))
+    }
+}
+
+impl std::ops::Deref for ConditioningBuffer {
+    type Target = Vec<f32>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl Drop for ConditioningBuffer {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.values.capacity() * size_of::<f32>());
+    }
+}
+
 /// Shareable (`O(1)` clone via `Arc`) conditioning bundle covering all diffusion families.
 #[derive(Clone, Debug)]
 pub struct DiffusionConditioning {
-    pub context_f32: Arc<Vec<f32>>,
+    pub context_f32: Arc<ConditioningBuffer>,
     pub b_ctx: usize,
     pub s_txt: usize,
     pub txt_dim: usize,
-    pub pooled_f32: Option<Arc<Vec<f32>>>,
-    pub clip_fea_f32: Option<Arc<Vec<f32>>>,
+    pub pooled_f32: Option<Arc<ConditioningBuffer>>,
+    pub clip_fea_f32: Option<Arc<ConditioningBuffer>>,
     pub s_clip: usize,
     pub guidance: Option<f32>,
-    pub vace_context_f32: Option<Arc<Vec<f32>>>,
+    pub vace_context_f32: Option<Arc<ConditioningBuffer>>,
     pub vace_strength: f32,
     /// Marks a single-lane (`B == 1`) evaluation as the negative / unconditional CFG lane
     /// (set automatically by `CFGGuider` / `diffusion_sample` on `neg_cond` so `ConditioningScope::PositiveOnly`,
@@ -302,11 +344,17 @@ pub struct DiffusionConditioning {
 
 impl Default for DiffusionConditioning {
     fn default() -> Self {
+        Self::new(Vec::new(), 1, 0, 0)
+    }
+}
+
+impl DiffusionConditioning {
+    pub fn new(context_f32: Vec<f32>, b_ctx: usize, s_txt: usize, txt_dim: usize) -> Self {
         Self {
-            context_f32: Arc::new(Vec::new()),
-            b_ctx: 1,
-            s_txt: 0,
-            txt_dim: 0,
+            context_f32: ConditioningBuffer::shared(context_f32),
+            b_ctx,
+            s_txt,
+            txt_dim,
             pooled_f32: None,
             clip_fea_f32: None,
             s_clip: 0,
@@ -318,21 +366,9 @@ impl Default for DiffusionConditioning {
             ltx2_ext: None,
         }
     }
-}
-
-impl DiffusionConditioning {
-    pub fn new(context_f32: Vec<f32>, b_ctx: usize, s_txt: usize, txt_dim: usize) -> Self {
-        Self {
-            context_f32: Arc::new(context_f32),
-            b_ctx,
-            s_txt,
-            txt_dim,
-            ..Default::default()
-        }
-    }
 
     pub fn with_pooled(mut self, pooled_f32: Vec<f32>) -> Self {
-        self.pooled_f32 = Some(Arc::new(pooled_f32));
+        self.pooled_f32 = Some(ConditioningBuffer::shared(pooled_f32));
         self
     }
 
@@ -342,13 +378,13 @@ impl DiffusionConditioning {
     }
 
     pub fn with_clip_fea(mut self, clip_fea_f32: Vec<f32>, s_clip: usize) -> Self {
-        self.clip_fea_f32 = Some(Arc::new(clip_fea_f32));
+        self.clip_fea_f32 = Some(ConditioningBuffer::shared(clip_fea_f32));
         self.s_clip = s_clip;
         self
     }
 
     pub fn with_vace(mut self, vace_context_f32: Vec<f32>, vace_strength: f32) -> Self {
-        self.vace_context_f32 = Some(Arc::new(vace_context_f32));
+        self.vace_context_f32 = Some(ConditioningBuffer::shared(vace_context_f32));
         self.vace_strength = vace_strength;
         self
     }
@@ -503,9 +539,9 @@ pub struct ControlSlotSpec {
     pub vision_ckpt_path: Option<PathBuf>,
     pub kind_override: Option<String>,
     pub envelope: ControlSlotEnvelope,
-    pub hint_f32: Option<Arc<Vec<f32>>>,
+    pub hint_f32: Option<Arc<ConditioningBuffer>>,
     pub hint_shape: Vec<usize>,
-    pub uncond_hint_f32: Option<Arc<Vec<f32>>>,
+    pub uncond_hint_f32: Option<Arc<ConditioningBuffer>>,
     pub uncond_hint_shape: Vec<usize>,
     pub inpaint_f32: Option<Arc<Vec<f32>>>,
     pub inpaint_shape: Vec<usize>,
@@ -846,9 +882,9 @@ impl CondDeviceCache {
         slot_fp: &mut u64,
         slot_len: &mut usize,
         slot_vmm: &mut Option<VmmAllocation>,
-        vals: &[f32],
+        vals: &ConditioningBuffer,
     ) -> Result<(*const c_void, u64)> {
-        let fp = crate::conditioning_key(vals);
+        let fp = vals.fingerprint();
         if *slot_fp == fp && *slot_len == vals.len() {
             if let Some(ref vmm) = slot_vmm {
                 return Ok((vmm.as_ptr(), fp));
@@ -917,7 +953,7 @@ impl CondDeviceCache {
             (std::ptr::null(), ctx_fp)
         };
         let vace_ptr = if let Some(ref vc) = cond.vace_context_f32 {
-            let fp = crate::conditioning_key::<f32>(vc);
+            let fp = vc.fingerprint();
             if self.vace_fp != fp || self.vace_len != vc.len() || self.vace_vmm.is_none() {
                 let need = (vc.len() * 4).max(256);
                 let realloc = self
@@ -946,6 +982,57 @@ impl CondDeviceCache {
         };
         Ok((ctx_ptr, ctx_fp, pooled_ptr, clip_ptr, vace_ptr))
     }
+}
+
+#[test]
+fn conditioning_is_charged_once_and_edits_refresh_device_inputs() -> Result<()> {
+    let _guard = dinkster_hal::device_test_guard();
+    let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0)?;
+    let pool = dinkster_hal::HostRamPool::global();
+    let before = pool.stats().held_host_bytes;
+    let mut text = Vec::with_capacity(64);
+    text.extend([1.0, 2.0]);
+    let bytes = (text.capacity() + 3) * size_of::<f32>();
+    let cond = DiffusionConditioning::new(text, 1, 1, 2)
+        .with_clip_fea(vec![3.0], 1)
+        .with_vace(vec![4.0, 5.0], 1.0);
+    let mut worker = cond.clone();
+    assert_eq!(pool.stats().held_host_bytes, before + bytes);
+    drop(cond);
+    assert_eq!(pool.stats().held_host_bytes, before + bytes);
+    let mut cache = CondDeviceCache::default();
+    let first = cache.ensure_cond(&backend, &worker)?;
+    assert_eq!(first, cache.ensure_cond(&backend, &worker)?);
+    worker.context_f32 = ConditioningBuffer::shared(vec![1.0, 2.0]);
+    assert_eq!(first, cache.ensure_cond(&backend, &worker)?);
+    worker.context_f32 = ConditioningBuffer::shared(vec![1.0, 7.0]);
+    let edited = cache.ensure_cond(&backend, &worker)?;
+    assert_ne!(first.1, edited.1);
+    assert_eq!(
+        cache.ctx_vmm.as_ref().unwrap().download_vec::<bf16>(0, 2)?[1].to_f32(),
+        7.0
+    );
+    worker = worker
+        .with_clip_fea(vec![8.0], 1)
+        .with_vace(vec![9.0, 5.0], 1.0);
+    assert_ne!(edited.1, cache.ensure_cond(&backend, &worker)?.1);
+    assert_eq!(
+        cache
+            .clip_vmm
+            .as_ref()
+            .unwrap()
+            .download_vec::<bf16>(0, 1)?[0]
+            .to_f32(),
+        8.0
+    );
+    assert_eq!(
+        cache.vace_vmm.as_ref().unwrap().download_vec::<f32>(0, 2)?,
+        [9.0, 5.0]
+    );
+    drop(worker);
+    drop(cache);
+    assert_eq!(pool.stats().held_host_bytes, before);
+    Ok(())
 }
 
 /// ComfyUI `ModelSamplingDiscrete` (`linear` beta `0.00085 .. 0.0120`, 1000 steps) `sigma -> discrete timestep [0, 999]`.

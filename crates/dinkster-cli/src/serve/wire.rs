@@ -520,7 +520,7 @@ pub(super) fn parse_control_slots_from_request(
             .unwrap_or_else(|| format!("control_slot_{i}_hint"));
         let (hint_shape, hint_f32) =
             match pview.optional_f32_or_ipc(&hint_name, Some((be, ipc_scope)))? {
-                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                Some((sh, vec)) => (sh, Some(dinkster_models::unified::ConditioningBuffer::shared(vec))),
                 None => (Vec::new(), None),
             };
 
@@ -531,7 +531,7 @@ pub(super) fn parse_control_slots_from_request(
             .unwrap_or_else(|| format!("control_slot_{i}_uncond_hint"));
         let (uncond_hint_shape, uncond_hint_f32) =
             match pview.optional_f32_or_ipc(&uc_name, Some((be, ipc_scope)))? {
-                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                Some((sh, vec)) => (sh, Some(dinkster_models::unified::ConditioningBuffer::shared(vec))),
                 None => (Vec::new(), None),
             };
 

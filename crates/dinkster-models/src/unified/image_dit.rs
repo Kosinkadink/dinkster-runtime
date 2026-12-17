@@ -203,7 +203,7 @@ impl DiffusionModel for UnifiedFluxModel {
                     {
                         image_4d_to_nchw(hint, &spec.hint_shape)?.0
                     } else {
-                        hint.as_ref().clone()
+                        hint.to_vec()
                     };
                     let hint_vmm =
                         VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
@@ -247,7 +247,7 @@ impl DiffusionModel for UnifiedFluxModel {
                                 other
                             ),
                         };
-                        (hint.as_ref().clone(), b_r, s_r)
+                        (hint.to_vec(), b_r, s_r)
                     };
                     let redux_tokens_f32 =
                         proj.project_siglip_f32(&siglip_f32, b_redux, s_redux, 1.0)?;
@@ -357,7 +357,7 @@ impl DiffusionModel for UnifiedFluxModel {
                     }
                     let (b_r, h_r, w_r) =
                         (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
-                    let mut ref_data = hint.as_ref().clone();
+                    let mut ref_data = hint.to_vec();
                     if spec.apply_process_in {
                         if self.kind == DiffusionFamilyKind::Flux1 {
                             for v in &mut ref_data {
@@ -478,7 +478,7 @@ impl DiffusionModel for UnifiedFluxModel {
                         let b_txt = base_c.b_ctx.max(b_lanes);
                         let bw0 = bw[0];
                         let mut expanded_ctx = if base_c.b_ctx == b_txt {
-                            base_c.context_f32.as_ref().clone()
+                            base_c.context_f32.to_vec()
                         } else {
                             let mut v = Vec::with_capacity(b_txt * base_c.s_txt * base_c.txt_dim);
                             for li in 0..b_txt {
@@ -510,7 +510,7 @@ impl DiffusionModel for UnifiedFluxModel {
                             *txt_dim,
                         )?;
                         let mut next_c = base_c.clone();
-                        next_c.context_f32 = Arc::new(cat_ctx);
+                        next_c.context_f32 = ConditioningBuffer::shared(cat_ctx);
                         next_c.b_ctx = b_txt;
                         next_c.s_txt = new_s;
                         eff_cond = Some(next_c);
@@ -1360,7 +1360,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     {
                         if hint_c_raw == 33 && spec.inpaint_f32.is_none() && spec.mask_f32.is_none()
                         {
-                            let mut h33 = spec.hint_f32.as_ref().unwrap().as_ref().clone();
+                            let mut h33 = spec.hint_f32.as_ref().unwrap().to_vec();
                             if spec.apply_process_in {
                                 for bi in 0..b_h {
                                     let mut c16 =
@@ -1973,7 +1973,7 @@ impl DiffusionModel for UnifiedHiDreamModel {
                     }
                     let (b_r, h_r, w_r) =
                         (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
-                    let mut data = hint.as_ref().clone();
+                    let mut data = hint.to_vec();
                     if spec.apply_process_in {
                         for v in &mut data {
                             *v = (*v - 0.1159) * 0.3611;
@@ -2441,7 +2441,7 @@ impl DiffusionModel for UnifiedStableCascadeModel {
                 );
             }
             self.engine.set_stage_b_effnet(
-                hint.as_ref().clone(),
+                hint.to_vec(),
                 [
                     spec.hint_shape[0],
                     spec.hint_shape[1],
