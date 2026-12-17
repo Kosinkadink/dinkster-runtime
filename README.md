@@ -1,6 +1,6 @@
 # dinkster-runtime
 
-`dinkster-runtime` is a native, PyTorch-free Rust inference and training-ready execution runtime for ComfyUI-compatible diffusion, audio-video, vision, VAE, and LLM/VLM checkpoints across `8 GiB` to `96 GiB` single- and multi-GPU systems.
+`dinkster-runtime` runs inference for diffusion, audio-video, vision, VAE and language models in Rust. The native engine runs without PyTorch. Some Python integrations use PyTorch tensors.
 
 It loads `.safetensors`, `.gguf` v2/v3 (including Unsloth Dynamic 2.0 `K`-quants and `IQ4_NL`/`IQ4_XS` `i`-quants), and safe weights-only PyTorch `.ckpt` / `.pt` / `.pth` archives directly into zero-`cudaMalloc` CUDA Driver VMM physical pages, supporting per-layer mixed precision (`FP32`, `BF16`, `FP16`, `FP8 E4M3` + `SVD`, Blackwell `MXFP8`, `INT8 ConvRot`, `W4A8 ConvRot` + `SVD`, `NVFP4` + `SVD`, `GGUF`, and heterogeneous `MixedSiblings`) within a single checkpoint.
 
