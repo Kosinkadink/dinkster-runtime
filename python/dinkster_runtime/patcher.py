@@ -682,14 +682,25 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_mgpu_llm_generate.restype = ctypes.c_int32
 
-    for family in ("flux", "wan"):
+    for family in ("flux", "wan", "diffusion"):
         create = getattr(lib, f"dk_mgpu_{family}_engine_create_on_backends")
         create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p]
         create.restype = ctypes.c_void_p
-    lib.dk_mgpu_flux_engine_destroy.argtypes = [ctypes.c_void_p]
-    lib.dk_mgpu_flux_engine_destroy.restype = None
-    lib.dk_mgpu_flux_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    lib.dk_mgpu_flux_set_window_plan.restype = ctypes.c_int32
+        destroy = getattr(lib, f"dk_mgpu_{family}_engine_destroy")
+        destroy.argtypes = [ctypes.c_void_p]
+        destroy.restype = None
+    for family in ("flux", "wan"):
+        windows = getattr(lib, f"dk_mgpu_{family}_set_window_plan")
+        windows.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        windows.restype = ctypes.c_int32
+    floats = ctypes.POINTER(ctypes.c_float)
+    lib.dk_sample_empty_av_f32.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p, ctypes.c_char_p,
+        floats, ctypes.c_size_t, floats, ctypes.c_size_t,
+        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+        floats, ctypes.c_size_t, floats, ctypes.c_size_t,
+    ]
+    lib.dk_sample_empty_av_f32.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -718,10 +729,6 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_mgpu_flux_forward_f32.restype = ctypes.c_int32
 
-    lib.dk_mgpu_wan_engine_destroy.argtypes = [ctypes.c_void_p]
-    lib.dk_mgpu_wan_engine_destroy.restype = None
-    lib.dk_mgpu_wan_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    lib.dk_mgpu_wan_set_window_plan.restype = ctypes.c_int32
     lib.dk_mgpu_wan_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5083,7 +5090,7 @@ class DinksterMultiGpuLlmEngine:
         }
 
 
-class _MultiGpuDiffusionEngine:
+class _AssignedDiffusionEngine:
     _family: str
 
     def __init__(
@@ -5118,11 +5125,59 @@ class _MultiGpuDiffusionEngine:
     def __del__(self) -> None:
         self.close()
 
+
+class _MultiGpuDiffusionEngine(_AssignedDiffusionEngine):
     def set_window_plan(self, layers: dict[str, Any]) -> None:
         name = f"dk_mgpu_{self._family}_set_window_plan"
         rc = getattr(self._lib, name)(self._handle, json.dumps(layers).encode("utf-8"))
         if rc != 0:
             _raise_last_err(self._lib, name)
+
+
+class DinksterDiffusionSampler(_AssignedDiffusionEngine):
+    """Sample empty MiniMax-H3 AV latents on the host's assigned backends."""
+
+    _family = "diffusion"
+
+    def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...]) -> None:
+        self._lock = Lock()
+        super().__init__(checkpoint_path, backends=backends)
+
+    def close(self) -> None:
+        with self._lock:
+            super().close()
+
+    def sample_empty_av(
+        self, positive: memoryview, negative: memoryview | None, *,
+        frames: int, height: int, width: int, audio_frames: int,
+        seed: int, steps: int, cfg: float, sampler: str,
+        windows: dict[str, Any] | None = None,
+    ) -> tuple[memoryview, memoryview]:
+        """Return owned float32 video and audio buffers using the simple schedule."""
+        if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
+            raise ValueError("Expected positive latent dimensions and a uint64 seed")
+
+        def text(view: memoryview) -> Any:
+            if view.format != "f" or view.ndim != 2 or view.shape[1] != 5120 or not view.c_contiguous:
+                raise ValueError("Expected contiguous float32 [tokens, 5120] text")
+            return (ctypes.c_float * (view.nbytes // 4)).from_buffer_copy(view)
+
+        pos = text(positive)
+        neg = text(negative) if negative is not None else None
+        video = (ctypes.c_float * (24 * frames * height * width))()
+        audio = (ctypes.c_float * (64 * audio_frames))()
+        with self._lock:
+            rc = self._lib.dk_sample_empty_av_f32(
+                self._handle, seed, steps, cfg, sampler.encode(), json.dumps(windows or {}).encode(), pos, len(pos),
+                neg, len(neg) if neg is not None else 0, frames, height, width, audio_frames,
+                video, len(video), audio, len(audio),
+            )
+            if rc != 0:
+                _raise_last_err(self._lib, "dk_sample_empty_av_f32")
+        return (
+            memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
+            memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
+        )
 
 
 class DinksterMultiGpuFluxEngine(_MultiGpuDiffusionEngine):

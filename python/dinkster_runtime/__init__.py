@@ -13,6 +13,7 @@ from .client import (
 from .patcher import (
     DinksterBackend,
     DinksterClipTextEngine,
+    DinksterDiffusionSampler,
     DinksterFluxEngine,
     DinksterH3Engine,
     DinksterLlmEngine,
@@ -49,6 +50,7 @@ __all__ = [
     "DinksterClipTextEngine",
     "DinksterDaemonClient",
     "DinksterDaemonProcess",
+    "DinksterDiffusionSampler",
     "DinksterFluxEngine",
     "DinksterH3Engine",
     "DinksterLlmEngine",

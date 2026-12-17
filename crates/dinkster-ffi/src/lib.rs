@@ -6,6 +6,7 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 mod block_graph;
+mod sampling;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
@@ -2799,10 +2800,12 @@ pub struct DkMgpuFluxHandle {
     pub window_layers: Vec<WindowPlanLayer>,
 }
 
-pub struct DkMgpuWanHandle {
+pub struct DkDiffusionHandle {
     pub engine: UniversalMultiGpuEngine,
     pub window_layers: Vec<WindowPlanLayer>,
 }
+
+pub type DkMgpuWanHandle = DkDiffusionHandle;
 
 #[no_mangle]
 pub extern "C" fn dk_cuda_visible_device_count() -> usize {
@@ -3104,11 +3107,18 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create_on_backends(
 }
 
 fn wan_handle(result: Result<UniversalMultiGpuEngine>) -> *mut DkMgpuWanHandle {
+    diffusion_handle(result, DiffusionFamilyKind::Wan)
+}
+
+fn diffusion_handle(
+    result: Result<UniversalMultiGpuEngine>,
+    family: DiffusionFamilyKind,
+) -> *mut DkDiffusionHandle {
     let res = result.and_then(|engine| {
-        if engine.family_kind() != DiffusionFamilyKind::Wan {
-            bail!("Expected a Wan checkpoint");
+        if engine.family_kind() != family {
+            bail!("Expected a {family:?} checkpoint");
         }
-        Ok(DkMgpuWanHandle {
+        Ok(DkDiffusionHandle {
             engine,
             window_layers: Vec::new(),
         })
@@ -3124,6 +3134,11 @@ fn wan_handle(result: Result<UniversalMultiGpuEngine>) -> *mut DkMgpuWanHandle {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_wan_engine_destroy(h: *mut DkMgpuWanHandle) {
+    dk_mgpu_diffusion_engine_destroy(h);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_diffusion_engine_destroy(h: *mut DkDiffusionHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
