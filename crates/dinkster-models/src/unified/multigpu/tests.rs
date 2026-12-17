@@ -1,0 +1,201 @@
+use super::*;
+use dinkster_nn::runtime_ext::ContextFuseKind;
+
+struct Rank {
+    backend: Arc<CudaBackend>,
+    calls: Vec<(usize, usize, bool)>,
+    start: usize,
+}
+
+impl ParkableStage for Rank {
+    fn stage_name(&self) -> &str {
+        "window probe"
+    }
+    fn is_parked(&self) -> bool {
+        false
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        unreachable!()
+    }
+    fn resume_on_gpu(&mut self, _: usize) -> Result<usize> {
+        unreachable!()
+    }
+}
+
+impl DiffusionModel for Rank {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::MiniMaxH3
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::minimax_h3_av()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        2
+    }
+    fn out_channels(&self) -> usize {
+        2
+    }
+    fn secondary_channels(&self) -> usize {
+        2
+    }
+    fn secondary_spatial_per_t(&self) -> usize {
+        1
+    }
+    fn context_dim(&self) -> usize {
+        1
+    }
+    fn patch_size(&self) -> usize {
+        1
+    }
+    fn num_resident_blocks(&self) -> usize {
+        1
+    }
+    fn total_blocks(&self) -> usize {
+        1
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        0
+    }
+    fn attach_adapter_hooks(&mut self, _: Vec<AdapterHookSpec>) -> Result<usize> {
+        unreachable!()
+    }
+    fn clear_adapter_hooks(&mut self) {}
+    fn update_hook_step_scales(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: usize,
+        _: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+    fn set_window_plan_layers(&mut self, _: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+    fn set_active_window_temporal_offset(&mut self, t: usize, _: usize) {
+        self.start = t;
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        _: *const c_void,
+        _: DType,
+        _: DiffusionTensorShape,
+        _: &[f32],
+        _: &DiffusionConditioning,
+        _: (f32, f32),
+        _: Option<(usize, usize)>,
+        _: *mut c_void,
+        _: DType,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        _: &[f32],
+        _: DiffusionTensorShape,
+        _: &[f32],
+        _: &DiffusionConditioning,
+        _: (f32, f32),
+        _: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        unreachable!()
+    }
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        video: &[f32],
+        audio: &[f32],
+        shape: DiffusionTensorShape,
+        _: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        _: (f32, f32),
+        _: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.calls.push((self.start, shape.f, cond.is_uncond_lane));
+        let offset = self.start as f32 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
+        let predict = |x: &f32| x * sigma + offset;
+        Ok((
+            video.iter().map(predict).collect(),
+            audio.iter().map(predict).collect(),
+        ))
+    }
+}
+
+#[test]
+fn borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
+    let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
+    let rank = || Rank {
+        backend: backend.clone(),
+        calls: Vec::new(),
+        start: 0,
+    };
+    let shape = DiffusionTensorShape {
+        b: 1,
+        c: 2,
+        f: 17,
+        h: 2,
+        w: 2,
+    };
+    let guider = CFGGuider {
+        cfg_scale: 2.0,
+        sampler: SamplerKind::Res3s,
+        ..Default::default()
+    };
+    let cond = DiffusionConditioning::default();
+    for (mode, warmup) in [
+        (MultiGpuDiffusionMode::Guidance, 0),
+        (MultiGpuDiffusionMode::Window, 1),
+        (MultiGpuDiffusionMode::Auto, 1),
+    ] {
+        let layers = [WindowPlanLayer::minimax_h3_real_frames(
+            39,
+            22,
+            ContextFuseKind::Pyramid,
+            warmup,
+            5,
+        )];
+        let run = |ranks: &mut [&mut dyn DiffusionModel]| {
+            sample_diffusion_gang_borrowed_f32(
+                ranks,
+                mode,
+                &guider,
+                vec![0.4; 136],
+                vec![-0.2; 184],
+                shape,
+                92,
+                &[1., 0.7, 0.3, 0.],
+                &cond,
+                Some(&cond),
+                &layers,
+            )
+        };
+        let mut single = rank();
+        let reference = run(&mut [&mut single])?;
+        let (mut a, mut b) = (rank(), rank());
+        let result = run(&mut [&mut a, &mut b])?;
+        assert!(!b.calls.is_empty());
+        a.calls.extend(b.calls);
+        a.calls.sort();
+        single.calls.sort();
+        assert!(
+            a.calls == single.calls,
+            "window dispatch changed in {mode:?}"
+        );
+        for (actual, expected) in [
+            (result.final_video_latent, reference.final_video_latent),
+            (result.final_audio_latent, reference.final_audio_latent),
+        ] {
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+                "output changed in {mode:?}"
+            );
+        }
+    }
+    Ok(())
+}

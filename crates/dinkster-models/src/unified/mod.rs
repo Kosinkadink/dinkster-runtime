@@ -1736,9 +1736,39 @@ pub fn sample_diffusion_model_dual_f32(
     neg_cond: Option<&DiffusionConditioning>,
     window_layers: &[WindowPlanLayer],
 ) -> Result<GuiderSampleResult> {
+    sample_with_window_ranks(
+        model,
+        &mut [],
+        guider_template,
+        init_latent_f32,
+        init_secondary_f32,
+        shape,
+        aud_t,
+        sigmas,
+        pos_cond,
+        neg_cond,
+        window_layers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_with_window_ranks(
+    model: &mut dyn DiffusionModel,
+    peers: &mut [&mut dyn DiffusionModel],
+    guider_template: &CFGGuider<'_>,
+    init_latent_f32: Vec<f32>,
+    init_secondary_f32: Vec<f32>,
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+    sigmas: &[f32],
+    pos_cond: &DiffusionConditioning,
+    neg_cond: Option<&DiffusionConditioning>,
+    window_layers: &[WindowPlanLayer],
+) -> Result<GuiderSampleResult> {
     if sigmas.len() < 2 {
         bail!("sigmas schedule requires at least 2 entries");
     }
+    model.backend().bind_thread();
     model.set_active_sample_sigmas(sigmas);
     let max_sigma = sigmas[0];
     let eff_aud_t = if init_secondary_f32.is_empty() {
@@ -1779,7 +1809,8 @@ pub fn sample_diffusion_model_dual_f32(
             window_layers.to_vec(),
         )?;
         let use_outer_windowed = plan.is_active()
-            && (plan.warmup_config().sequential_steps > 0
+            && (!peers.is_empty()
+                || plan.warmup_config().sequential_steps > 0
                 || matches!(
                     model.family_kind(),
                     DiffusionFamilyKind::MiniMaxH3 | DiffusionFamilyKind::Ltx2
@@ -1865,6 +1896,7 @@ pub fn sample_diffusion_model_dual_f32(
                     window: &JointWindow,
                     warmup_carry: Option<&dinkster_samplers::SequentialWindowCarry<'_>>,
                 ) -> Result<(Vec<f32>, Vec<f32>)> {
+                    self.model.backend().bind_thread();
                     let cond = if is_negative {
                         self.neg_cond.unwrap_or(self.pos_cond)
                     } else {
@@ -1879,7 +1911,6 @@ pub fn sample_diffusion_model_dual_f32(
                     let a0 = window.secondary_t_indices.first().copied().unwrap_or(0);
                     let y0 = window.h_indices.first().copied().unwrap_or(0);
                     let x0 = window.w_indices.first().copied().unwrap_or(0);
-                    self.model.set_active_window_temporal_offset(t0, a0);
                     let fh = self.full_hw.0.max(1) as f32;
                     let fw = self.full_hw.1.max(1) as f32;
                     let yn = (
@@ -2031,6 +2062,7 @@ pub fn sample_diffusion_model_dual_f32(
                         h: sub_h,
                         w: sub_w,
                     };
+                    self.model.set_active_window_temporal_offset(t0, a0);
                     let res = self.model.eval_dual_velocity_host_f32(
                         eff_vp,
                         eff_vs,
@@ -2049,8 +2081,7 @@ pub fn sample_diffusion_model_dual_f32(
             let inv_s0 = 1.0 / sigmas[0].max(1e-6);
             let noise_p: Vec<f32> = init_latent_f32.iter().map(|&v| v * inv_s0).collect();
             let noise_s: Vec<f32> = init_secondary_f32.iter().map(|&v| v * inv_s0).collect();
-            model.set_window_plan_layers(window_layers.to_vec());
-            let mut win_eval = OuterWindowAdapter {
+            let make_eval = |model| OuterWindowAdapter {
                 model,
                 batch_size: shape.b,
                 full_frames: shape.f.max(1),
@@ -2060,6 +2091,37 @@ pub fn sample_diffusion_model_dual_f32(
                 pos_cond,
                 neg_cond: tagged_neg.as_ref(),
             };
+            if !peers.is_empty() {
+                // H3 also reads the temporal noise schedule during individual window calls.
+                let needs_schedule = model.family_kind() == DiffusionFamilyKind::MiniMaxH3;
+                if needs_schedule {
+                    model.set_window_plan_layers(window_layers.to_vec());
+                }
+                let mut workers = vec![make_eval(model)];
+                for peer in peers {
+                    peer.set_active_sample_sigmas(sigmas);
+                    if needs_schedule {
+                        peer.set_window_plan_layers(window_layers.to_vec());
+                    }
+                    workers.push(make_eval(&mut **peer));
+                }
+                let mut parallel = multigpu::WindowRanks {
+                    workers,
+                    plan: &plan,
+                    sec_outer: geo.secondary_channels * geo.secondary_spatial_per_t,
+                    cancel: guider.cancel_flag,
+                };
+                let result =
+                    guider.sample_windowed(&mut parallel, &plan, &noise_p, &noise_s, sigmas, &geo);
+                if needs_schedule {
+                    for worker in parallel.workers {
+                        worker.model.clear_window_plan();
+                    }
+                }
+                return result;
+            }
+            model.set_window_plan_layers(window_layers.to_vec());
+            let mut win_eval = make_eval(model);
             let res =
                 guider.sample_windowed(&mut win_eval, &plan, &noise_p, &noise_s, sigmas, &geo);
             model.clear_window_plan();
