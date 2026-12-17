@@ -10,7 +10,7 @@ to FP32 by the `gguf` package, runs the prompt with every weight and activation 
 
 Nothing here comes from dinkster-runtime: the forward pass is the published Qwen3 decoder
 (RMSNorm, grouped-query attention with per-head query and key RMSNorm and split-half rotary
-positions, SwiGLU, tied output embedding).
+positions, SwiGLU, tied or separate output embedding).
 """
 
 import argparse
@@ -119,7 +119,8 @@ def forward(w, prefix, ids, dtype, device, rope_theta, eps):
         gate = torch.nn.functional.silu(x @ g(p + "mlp.gate_proj.weight").T)
         h = h + (gate * (x @ g(p + "mlp.up_proj.weight").T)) @ g(p + "mlp.down_proj.weight").T
         layer += 1
-    head = g("lm_head.weight") if prefix + "lm_head.weight" in w else embed
+    # GGUF output.weight and Hugging Face's untied head live outside the decoder prefix.
+    head = w.get("lm_head.weight", w.get(prefix + "lm_head.weight", embed)).to(device=device, dtype=dtype)
     return rms_norm(h, g("norm.weight"), eps) @ head.T, layer
 
 
