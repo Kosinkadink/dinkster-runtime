@@ -4782,6 +4782,7 @@ pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_qk_rms_rope_split_half_f32_w16: crate::cpu::dk_qk_rms_rope_split_half_f32_w16,
     dk_swiglu_bf16: crate::cpu::dk_swiglu_bf16,
     dk_add_inplace_bf16: crate::cpu::dk_add_inplace_bf16,
+    dk_scaled_add_bf16: crate::cpu::dk_scaled_add_bf16,
     dk_rms_norm_bf16: crate::cpu::dk_rms_norm_bf16,
     dk_qk_rms_rope_split_half_bf16: crate::cpu::dk_qk_rms_rope_split_half_bf16,
     dk_fa2_fwd: crate::cpu::dk_fa2_fwd,

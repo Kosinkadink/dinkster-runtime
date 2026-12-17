@@ -70,6 +70,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_qkv_rms_rope_decode_f32_to_f16",
     "dk_quick_gelu_bf16",
     "dk_rms_norm_bf16",
+    "dk_scaled_add_bf16",
     "dk_silu_bf16",
     "dk_softmax_rows_bf16",
     "dk_swiglu_bf16",
@@ -181,8 +182,13 @@ pub(crate) fn for_each_run(
 }
 
 /// `dst[i] = round(dst[i] + src[i])` over `n` elements.
-pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, _stream: *mut c_void) {
-    if n <= 0 {
+pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, stream: *mut c_void) {
+    dk_scaled_add_bf16(dst, src, 1.0, n, stream);
+}
+
+#[inline]
+pub(crate) unsafe fn dk_scaled_add_bf16(dst: *mut c_void, src: *const c_void, scale: f32, n: i64, _stream: *mut c_void) {
+    if n <= 0 || scale == 0.0 {
         return;
     }
     let n = n as usize;
@@ -192,7 +198,7 @@ pub(crate) unsafe fn dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n
         let d = std::slice::from_raw_parts_mut(dst.0.add(first), count);
         let s = std::slice::from_raw_parts(src.0.add(first), count);
         for (o, &v) in d.iter_mut().zip(s) {
-            *o = to_bf(bf(*o) + bf(v));
+            *o = to_bf(bf(*o) + scale * bf(v));
         }
     });
 }
@@ -437,6 +443,14 @@ mod tests {
             );
         }
         assert_eq!(sum, want);
+        let mut dst = as_bf16(&[1.0, -2.0, 7.0]);
+        let src = as_bf16(&[4.0, -3.0, f32::NAN]);
+        unsafe {
+            let add = crate::vtable::CPU_KERNEL_VTABLE.dk_scaled_add_bf16;
+            add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), -0.5, 2, std::ptr::null_mut());
+            add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), 0.0, 3, std::ptr::null_mut());
+        }
+        assert_eq!(dst, as_bf16(&[-1.0, -0.5, 7.0]));
     }
 
     #[test]
