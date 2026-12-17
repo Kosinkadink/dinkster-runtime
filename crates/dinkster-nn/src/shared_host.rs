@@ -1091,6 +1091,8 @@ impl HostRamReclaimer for SharedHostWeights {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SharedCheckpointKey {
+    // In-place readers need contiguous blocks. A paged arena may retain only their tails.
+    pub host_in_place: bool,
     pub stamp: DiskSourceStamp,
     pub role_tag: String,
     pub block_caps: Vec<usize>,
@@ -1348,28 +1350,46 @@ mod tests {
         let mut layout = crate::WindowBlobSink::measure();
         layout.push_aligned(st.bytes("blk.0.raw").unwrap());
         let baseline = HostRamPool::global().stats().held_host_bytes;
-        let first = std::sync::atomic::AtomicBool::new(true);
+        let packs = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&packs);
         let (_, weights, bytes) = BlockStreamer::build_checkpoint_block(
             &be, &st, "test.cpu_changed", layout, move |st, writer| {
-                if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if count.fetch_add(1, Ordering::Relaxed) != 0 {
                     assert!(HostRamPool::global().stats().held_host_bytes >= baseline + 4352);
                 }
                 Ok(writer.push_aligned(st.bytes("blk.0.raw")?))
             },
         )
         .unwrap();
-        drop(st);
         assert_eq!(bytes, 4352);
         let host = weights.shared_host_weights().unwrap();
-        let held = weights.hold_all().unwrap();
+        let (_, second) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, st.path(), "test.cpu_changed", &[bytes], 0,
+            |_, _, _| -> Result<usize> { panic!("repacked a shared CPU checkpoint") },
+        )
+        .unwrap();
+        drop(st);
+        let held = second.hold_all().unwrap();
+        assert_eq!(held[0], weights.hold_all().unwrap()[0]);
         assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
         drop(held);
         assert!(host.evict_host_to_disk(usize::MAX) > 0);
-        drop(weights.hold_all().unwrap());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let start = &start;
+            let reader = scope.spawn(move || {
+                start.wait();
+                weights.hold_all().unwrap()
+            });
+            start.wait();
+            let held = second.hold_all().unwrap();
+            assert_eq!(reader.join().unwrap()[0], held[0]);
+        });
+        assert_eq!(packs.load(Ordering::Relaxed), 2);
         assert!(host.evict_host_to_disk(usize::MAX) > 0);
         assert_eq!(HostRamPool::global().stats().held_host_bytes, baseline);
         std::fs::write(&path, b"replaced").unwrap();
-        let err = weights.hold_all().err().expect("accepted a changed checkpoint");
+        let err = second.hold_all().err().expect("accepted a changed checkpoint");
         assert!(format!("{err:#}").contains("changed on disk while weights were evicted"));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();

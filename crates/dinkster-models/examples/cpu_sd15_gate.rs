@@ -265,9 +265,14 @@ fn main() -> Result<()> {
         (Some(start), Some(peak)) => Some(peak.saturating_sub(start) as f64 / ckpt_bytes as f64),
         _ => None,
     };
-    // Only the VAE runs after eviction, so another model cannot satisfy the reload check.
+    // Measure each stage separately so one reload cannot satisfy both checks.
     let pool = HostRamPool::global();
     pool.release(pool.stats().held_host_bytes);
+    let before = pool.stats().tier2_reloaded_bytes;
+    unet.resume_on_gpu(256 << 20)?;
+    let restored_eps = unet_step(&mut unet, &ref_latent, reference.sigmas[0], reference.timesteps[0], &ref_clip, hw)?;
+    let unet_reloaded = pool.stats().tier2_reloaded_bytes - before;
+    unet.park_to_host()?;
     let before = pool.stats().tier2_reloaded_bytes;
     vae.resume_on_gpu(256 << 20)?;
     let restored = vae.decode_nchw_f32(&ref_decode_in, 1, hw, hw)?;
@@ -281,11 +286,16 @@ fn main() -> Result<()> {
     };
 
     let mut failed: Vec<String> = Vec::new();
-    if vae_reloaded == 0
-        && (args.on_cpu
-            || backend.pool().maps_pages(&backend) && !backend.memory_telemetry().is_integrated)
+    if args.on_cpu || backend.pool().maps_pages(&backend) && !backend.memory_telemetry().is_integrated
     {
-        failed.push("the VAE did not reload any weights after host eviction".into());
+        for (stage, bytes) in [("UNet", unet_reloaded), ("VAE", vae_reloaded)] {
+            if bytes == 0 {
+                failed.push(format!("the {stage} did not reload any weights after host eviction"));
+            }
+        }
+    }
+    if restored_eps != eps {
+        failed.push("UNet output changed after host eviction".into());
     }
     if restored != image {
         failed.push("VAE pixels changed after host eviction".into());
@@ -334,6 +344,7 @@ fn main() -> Result<()> {
         "steps": steps,
         "clip_cosine": clip_cosine,
         "unet_first_step_cosine": eps_cosine,
+        "unet_reloaded_bytes": unet_reloaded,
         "vae_decode_cosine": image_cosine,
         "vae_reloaded_bytes": vae_reloaded,
         "min_cosine": args.min_cosine,

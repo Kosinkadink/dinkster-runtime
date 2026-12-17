@@ -1586,18 +1586,17 @@ impl ConvUNetEngine {
         // The blob is never held whole: each unit is packed where the streamer wants it, by
         // packing the model again into a sink that keeps only that unit's bytes. Weights
         // outside the unit are laid out and not read.
-        let pack_unit = |u: usize, dst: &mut [u8]| -> Result<()> {
-            pack_unet(st, pfx, &mut WindowBlobSink::new(dst, unit_starts[u])).map(|_| ())
-        };
-        let (_, streamer) = BlockStreamer::build_streaming_with_caps(
+        let offsets = unit_starts.clone();
+        let (_, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "conv_unet.units",
             &caps,
             UNET_ACTIVATION_HEADROOM,
-            |u, sink| pack_unit(u, sink.alloc_aligned_slice(caps[u]).1),
-            |u| {
-                let mut unit = vec![0u8; caps[u]];
-                pack_unit(u, &mut unit)?;
-                Ok(((), unit))
+            move |st, u, sink| {
+                let len = offsets[u + 1] - offsets[u];
+                let dst = sink.alloc_aligned_slice(len).1;
+                pack_unet(st, pfx, &mut WindowBlobSink::new(dst, offsets[u])).map(|_| ())
             },
         )?;
 
@@ -4355,7 +4354,7 @@ impl ConvUNetEngine {
         };
         // Asked after this pass's allocations, which the weights make room for by starting
         // to stream. While `resident` lives they stay where they are.
-        if let Some(resident) = self.streamer.all_resident_ptrs() {
+        if let Some(resident) = self.streamer.try_resident_ptrs()? {
             let mut weights = PassWeights {
                 unit_starts: &self.unit_starts,
                 source: UnitSource::Resident(&resident),
