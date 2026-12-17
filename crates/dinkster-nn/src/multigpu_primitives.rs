@@ -151,6 +151,87 @@ pub fn pack_combined_linears_sharded(
     )
 }
 
+/// Add each rank's FP32 projection to the replicated hidden state in rank order.
+/// All peers must finish reading a tile before any rank can reuse its slot.
+pub unsafe fn allreduce_tp_add_f32(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    partial: *const f32,
+    hidden: *mut f32,
+    count: usize,
+) -> Result<()> {
+    let stream = be.compute_stream();
+    let (seq, ready) = clique.barrier_ptrs(rank);
+    let world = clique.world_size() as i32;
+    let cap = clique.large_cap_bytes() / 4;
+    for start in (0..count).step_by(cap) {
+        let n = cap.min(count - start);
+        d2d_copy_async(
+            clique.large_rank_ptr(rank),
+            partial.add(start).cast(),
+            n * 4,
+            stream,
+        )?;
+        dk_mgpu_system_barrier(seq, ready, rank as i32, world, stream);
+        for &src in clique.large_ptrs_dev() {
+            dinkster_kernels::dk_add_inplace_f32(hidden.add(start), src.cast(), n as i64, stream);
+        }
+        dk_mgpu_system_barrier(seq, ready, rank as i32, world, stream);
+    }
+    Ok(())
+}
+
+#[test]
+fn fp32_reduction_keeps_small_partials_and_reuses_tiles() -> Result<()> {
+    use dinkster_hal::{BackendKind, BackendRegistry, PoolUse, VmmAllocation};
+    if CudaBackend::device_count() < 2
+        || BackendRegistry::resolve_default_kind()? != BackendKind::Cuda
+    {
+        return Ok(());
+    }
+    let clique = MultiGpuCommClique::from_visible_devices(2, 2 << 30, 1 << 20)?;
+    let count = clique.large_cap_bytes() / 4 + 3;
+    let mut buffers = Vec::new();
+    for (rank, be) in clique.backends().iter().enumerate() {
+        be.bind_thread();
+        let input = VmmAllocation::alloc_for(be, count * 4, PoolUse::Workspace)?;
+        let hidden = VmmAllocation::alloc_for(be, count * 4, PoolUse::Workspace)?;
+        let mut values = vec![[1.0_f32 / 1024.0, -0.5][rank]; count];
+        values[count - 1] = rank as f32 + 2.0;
+        let residual = vec![1.0_f32; count];
+        input.copy_from_host_async(0, bytemuck::cast_slice(&values), be.compute_stream())?;
+        hidden.copy_from_host_async(0, bytemuck::cast_slice(&residual), be.compute_stream())?;
+        be.sync_compute()?;
+        buffers.push((input, hidden));
+    }
+    std::thread::scope(|scope| {
+        for (rank, (input, hidden)) in buffers.iter().enumerate() {
+            let clique = &clique;
+            scope.spawn(move || {
+                let be = clique.backend(rank);
+                be.bind_thread();
+                unsafe {
+                    allreduce_tp_add_f32(
+                        be,
+                        clique,
+                        rank,
+                        input.as_mut_ptr().cast(),
+                        hidden.as_mut_ptr().cast(),
+                        count,
+                    )
+                    .unwrap();
+                }
+                be.sync_compute().unwrap();
+                let result = hidden.download_vec::<f32>(0, count).unwrap();
+                assert!(result[..count - 1].iter().all(|&x| x == 0.5 + 1.0 / 1024.0));
+                assert_eq!(result[count - 1], 6.0);
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Universal `CUgraph`-capturable P2P `AllReduce` sum (`+ optional residual_bf16`) across all
 /// `clique.world_size()` ranks for arbitrary `count` BF16 elements:
 /// - Uses 1-CTA low-latency ring `dk_mgpu_allreduce_1cta_bf16` when `count <= small_ring_stride_elems`.

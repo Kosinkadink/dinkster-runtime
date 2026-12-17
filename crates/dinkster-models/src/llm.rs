@@ -407,12 +407,12 @@ impl LlmWorkspaceLayout {
         let off_qi8 = align(off_splitkv + splitkv_bytes);
         let off_rsc = align(off_qi8 + max_prefill * max_k + 4096);
         let off_ci32 = align(off_rsc + max_prefill * 4 + 4096);
-        let off_act =
-            align(off_ci32 + (48 << 20).max(max_prefill * max_n * 4).max(f32_ci32_bytes));
+        let off_act = align(off_ci32 + (48 << 20).max(max_prefill * max_n * 4).max(f32_ci32_bytes));
         let off_tp_part = align(
             off_act + (max_prefill * (3 * max_k + gate_up_dim) * 2 + 4096).max(f32_act_bytes),
         );
-        let total_bytes = align(off_tp_part + tp_part_rows * cfg.hidden_size * 2 + 4096);
+        let total_bytes =
+            align(off_tp_part + tp_part_rows.min(mlp_rows) * cfg.hidden_size * act + 4096);
 
         Self {
             max_prefill,
@@ -1175,7 +1175,7 @@ impl ShardCore {
         scratch: &LinearScratch,
     ) -> Result<()> {
         if self.f32_acts {
-            return self.exec_decode_layer_f32(be, bi, blob_ptr, scratch);
+            return self.exec_decode_layer_f32(be, bi, blob_ptr, scratch, self.clique.as_deref());
         }
         let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
         let stream = be.compute_stream();
@@ -1313,6 +1313,29 @@ impl ShardCore {
         )
     }
 
+    unsafe fn project_residual_f32(
+        &self,
+        be: &CudaBackend,
+        clique: Option<&MultiGpuCommClique>,
+        hidden: *mut f32,
+        rows: usize,
+        project: impl FnOnce(*mut f32, *mut f32) -> Result<()>,
+    ) -> Result<()> {
+        let Some(clique) = clique else {
+            return project(hidden, hidden);
+        };
+        let partial = self.ws.ptr_offset(self.wsl.off_tp_part).cast();
+        project(std::ptr::null_mut(), partial)?;
+        dinkster_nn::allreduce_tp_add_f32(
+            be,
+            clique,
+            self.tp.rank,
+            partial,
+            hidden,
+            rows * self.cfg.hidden_size,
+        )
+    }
+
     /// `exec_decode_layer` of a shard that keeps its activations in FP32: the projections
     /// read and write FP32, and the queries, keys and values are rounded to FP16 only once
     /// normed and rotated, for attention, whose FP16 output the output projection reads.
@@ -1322,6 +1345,7 @@ impl ShardCore {
         bi: usize,
         blob_ptr: *const c_void,
         scratch: &LinearScratch,
+        clique: Option<&MultiGpuCommClique>,
     ) -> Result<()> {
         let (cfg, sp, ws, wsl) = (&self.cfg, &self.specs[bi], &self.ws, &self.wsl);
         let stream = be.compute_stream();
@@ -1449,20 +1473,22 @@ impl ShardCore {
         } else {
             (attn16 as *const c_void, true, attn_tmp)
         };
-        exec_linear_gemv_m1_f32(
-            be,
-            &sp.o_proj,
-            blob_ptr,
-            attn,
-            attn_is_f16,
-            attn_f32_tmp,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            h,
-            h,
-            scratch,
-        )?;
+        self.project_residual_f32(be, clique, h, 1, |residual, out| {
+            exec_linear_gemv_m1_f32(
+                be,
+                &sp.o_proj,
+                blob_ptr,
+                attn,
+                attn_is_f16,
+                attn_f32_tmp,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                residual,
+                out,
+                scratch,
+            )
+        })?;
         exec_linear_gemv_m1_f32(
             be,
             &sp.gate_up,
@@ -1478,20 +1504,22 @@ impl ShardCore {
             scratch,
         )?;
         // h += down_proj(SwiGLU(gate, up))
-        exec_linear_gemv_m1_f32(
-            be,
-            &sp.down_proj,
-            blob_ptr,
-            gate_up as *const c_void,
-            false,
-            std::ptr::null_mut(),
-            InputAct::SwiGlu,
-            std::ptr::null(),
-            0.0,
-            h,
-            h,
-            scratch,
-        )
+        self.project_residual_f32(be, clique, h, 1, |residual, out| {
+            exec_linear_gemv_m1_f32(
+                be,
+                &sp.down_proj,
+                blob_ptr,
+                gate_up as *const c_void,
+                false,
+                std::ptr::null_mut(),
+                InputAct::SwiGlu,
+                std::ptr::null(),
+                0.0,
+                residual,
+                out,
+                scratch,
+            )
+        })
     }
 
     /// `exec_prefill_layer` of a shard that keeps its activations in FP32. The rows go
@@ -1636,21 +1664,29 @@ impl ShardCore {
         for r0 in (0..rows).step_by(F32_ROW_CHUNK) {
             let m = (rows - r0).min(F32_ROW_CHUNK);
             let h_chunk = h.add(r0 * d * 4) as *mut c_void;
-            exec_linear_over_f32(
-                be,
-                &sp.o_proj,
-                blob_ptr,
-                attn.add(r0 * q_dim * 4) as *const c_void,
-                m,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::AddResidual,
-                h_chunk,
-                h_chunk,
-                scratch,
-                F32ProductInput::RoundedTo16Bits,
-            )?;
+            let clique = self.clique.as_deref();
+            let epilogue = if clique.is_some() {
+                EpilogueMode::None
+            } else {
+                EpilogueMode::AddResidual
+            };
+            self.project_residual_f32(be, clique, h_chunk.cast(), m, |residual, out| {
+                exec_linear_over_f32(
+                    be,
+                    &sp.o_proj,
+                    blob_ptr,
+                    attn.add(r0 * q_dim * 4) as *const c_void,
+                    m,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    epilogue,
+                    residual.cast(),
+                    out.cast(),
+                    scratch,
+                    F32ProductInput::RoundedTo16Bits,
+                )
+            })?;
             exec_linear_over_f32(
                 be,
                 &sp.gate_up,
@@ -1666,21 +1702,23 @@ impl ShardCore {
                 scratch,
                 F32ProductInput::RoundedTo16Bits,
             )?;
-            exec_linear_over_f32(
-                be,
-                &sp.down_proj,
-                blob_ptr,
-                gate_up,
-                m,
-                InputAct::SwiGlu,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::AddResidual,
-                h_chunk,
-                h_chunk,
-                scratch,
-                F32ProductInput::RoundedTo16Bits,
-            )?;
+            self.project_residual_f32(be, clique, h_chunk.cast(), m, |residual, out| {
+                exec_linear_over_f32(
+                    be,
+                    &sp.down_proj,
+                    blob_ptr,
+                    gate_up,
+                    m,
+                    InputAct::SwiGlu,
+                    std::ptr::null(),
+                    0.0,
+                    epilogue,
+                    residual.cast(),
+                    out.cast(),
+                    scratch,
+                    F32ProductInput::RoundedTo16Bits,
+                )
+            })?;
         }
         Ok(())
     }
@@ -2026,7 +2064,7 @@ impl Qwen3LlmModel {
             rank: 0,
             world_size: 1,
         };
-        let pipeline = matches!(part, ShardPart::Stage { .. });
+        let whole = matches!(part, ShardPart::Whole);
         let (layers, tp, clique, want_embed, want_lm_head, role_tag) = match part {
             ShardPart::Whole => (
                 0..cfg.num_layers,
@@ -2133,8 +2171,7 @@ impl Qwen3LlmModel {
         if let Some(stem) = stem {
             streamer.attach_stem(stem);
         }
-        // Tensor-parallel reductions still exchange BF16 partial sums.
-        let f32_acts = !tp.is_sharded() && keeps_f32_activations(backend, &specs, &head);
+        let f32_acts = keeps_f32_activations(backend, &specs, &head);
         let wsl = LlmWorkspaceLayout::plan(
             &local_cfg,
             max_prefill,
@@ -2166,7 +2203,7 @@ impl Qwen3LlmModel {
             step_done_ev: GpuEvent::new_on(backend)?,
             load_s: 0.0,
         };
-        if !pipeline {
+        if whole {
             model.prepare_scratch()?;
         }
         model.load_s = t0.elapsed().as_secs_f64();
@@ -2285,7 +2322,8 @@ impl Qwen3LlmModel {
         let h_ptr = core.h_row(0);
         if core.f32_acts {
             if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
-                unsafe { core.exec_decode_layer_f32(be, 0, dummy_blob, &scratch)? };
+                // Warmup runs before the other ranks are ready to communicate.
+                unsafe { core.exec_decode_layer_f32(be, 0, dummy_blob, &scratch, None)? };
             }
             if let Some((_, lm_head_spec, _)) = &core.head.lm_head {
                 unsafe {
@@ -3354,19 +3392,7 @@ impl Qwen3LlmWorkgroup {
             });
             first += layers;
         }
-        let mut shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
-        // Hybrid pipelines transfer one BF16 row across the host boundary.
-        let f32_acts = shards.iter().all(|s| s.core.f32_acts)
-            && backends.iter().all(|be| be.kind() == backends[0].kind());
-        for shard in &mut shards {
-            let core = &mut shard.core;
-            if core.f32_acts != f32_acts {
-                core.f32_acts = f32_acts;
-                let seq = core.wsl.max_seq_len;
-                core.wsl = LlmWorkspaceLayout::plan(&core.cfg, core.wsl.max_prefill, seq, seq, 1, f32_acts);
-            }
-            shard.prepare_scratch()?;
-        }
+        let shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
         Ok(Self {
             mode: LlmParallelMode::PipelineParallel,
             clique,
@@ -3395,7 +3421,7 @@ impl Qwen3LlmWorkgroup {
         opts: &LlmLoadOptions,
         parts: Vec<ShardPart>,
     ) -> Result<Vec<Qwen3LlmModel>> {
-        std::thread::scope(|s| {
+        let mut shards = std::thread::scope(|s| {
             let loads: Vec<_> = backends
                 .iter()
                 .zip(parts)
@@ -3410,8 +3436,24 @@ impl Qwen3LlmWorkgroup {
                     Ok(shard) => shard.with_context(|| format!("shard {r} failed to load")),
                     Err(_) => bail!("the thread that loaded shard {r} panicked"),
                 })
-                .collect()
-        })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        // Only one rank owns the output head. All ranks must still agree on
+        // the reduction format. Hybrid pipelines transfer BF16 between CPU and GPU.
+        let f32_acts = shards.iter().all(|s| s.core.f32_acts)
+            && backends.iter().all(|be| be.kind() == backends[0].kind());
+        for shard in &mut shards {
+            let core = &mut shard.core;
+            if core.f32_acts != f32_acts {
+                core.f32_acts = f32_acts;
+                let seq = core.wsl.max_seq_len;
+                let rows = core.wsl.max_prefill;
+                let partial = if core.tp.is_sharded() { rows } else { 1 };
+                core.wsl = LlmWorkspaceLayout::plan(&core.cfg, rows, seq, seq, partial, f32_acts);
+            }
+            shard.prepare_scratch()?;
+        }
+        Ok(shards)
     }
 
     pub fn config(&self) -> &LlmArchConfig {
