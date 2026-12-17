@@ -2,12 +2,54 @@
 
 use super::*;
 
+struct LatentControlHint {
+    data: VmmAllocation,
+    bhw: [usize; 3],
+}
+
+impl LatentControlHint {
+    fn upload(backend: &Arc<CudaBackend>, spec: &ControlSlotSpec, channels: usize) -> Result<Self> {
+        let hint = spec
+            .hint_f32
+            .as_ref()
+            .context("ControlNet requires a latent hint")?;
+        let &[b, c, h, w] = spec.hint_shape.as_slice() else {
+            bail!(
+                "ControlNet expects a latent [B, {channels}, H, W], got {:?}",
+                spec.hint_shape
+            );
+        };
+        crate::controlnet::check_input("hint", hint.len(), &[b, channels, h, w])?;
+        if c != channels {
+            bail!("ControlNet expects {channels} latent channels, got {c}");
+        }
+        let bytes = bytemuck::cast_slice::<f32, u8>(hint);
+        let data = VmmAllocation::alloc(backend, bytes.len())?;
+        data.copy_from_host_async(0, bytes, backend.compute_stream())?;
+        backend.sync_compute()?;
+        Ok(Self {
+            data,
+            bhw: [b, h, w],
+        })
+    }
+
+    fn for_step(&self, b: usize, h: usize, w: usize) -> Result<*const c_void> {
+        if self.bhw != [b, h, w] {
+            bail!(
+                "ControlNet hint batch and spatial dimensions {:?} do not match [{b}, {h}, {w}]",
+                self.bhw
+            );
+        }
+        Ok(self.data.as_ptr())
+    }
+}
+
 enum FluxLoadedSlot {
     FluxControlNet {
         engine: FluxControlNetEngine,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
-        hint_vmm: VmmAllocation,
+        hint: LatentControlHint,
         union_mode: Option<usize>,
     },
     FluxRedux {
@@ -142,12 +184,12 @@ impl DiffusionModel for UnifiedFluxModel {
             if let FluxLoadedSlot::FluxControlNet {
                 engine,
                 table,
-                hint_vmm,
+                hint,
                 ..
             } = slot
             {
                 tot +=
-                    engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                    engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint.data.mapped_bytes();
             }
         }
         tot
@@ -192,33 +234,15 @@ impl DiffusionModel for UnifiedFluxModel {
                         .ckpt_path
                         .as_ref()
                         .context("FluxControlNet slot requires 'ckpt_path'")?;
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("FluxControlNet slot requires 'hint' tensor")?;
                     let eng = FluxControlNetEngine::load(&self.backend, ckpt)?;
-                    let hint_nchw = if spec.hint_shape.len() == 4
-                        && spec.hint_shape[3] <= 4
-                        && spec.hint_shape[1] > 8
-                    {
-                        image_4d_to_nchw(hint, &spec.hint_shape)?.0
-                    } else {
-                        hint.to_vec()
-                    };
-                    let hint_vmm =
-                        VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
-                    hint_vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(&hint_nchw),
-                        self.backend.compute_stream(),
-                    )?;
-                    self.backend.sync_compute()?;
+                    let hint =
+                        LatentControlHint::upload(&self.backend, &spec, eng.hint_channels())?;
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(FluxLoadedSlot::FluxControlNet {
                         engine: eng,
                         table,
                         envelope: spec.envelope,
-                        hint_vmm,
+                        hint,
                         union_mode: spec.union_control_type,
                     });
                 }
@@ -600,7 +624,7 @@ impl DiffusionModel for UnifiedFluxModel {
                     engine: cn,
                     table,
                     envelope,
-                    hint_vmm,
+                    hint,
                     union_mode,
                 } => {
                     if upload_slot_schedule_for_step(
@@ -617,7 +641,7 @@ impl DiffusionModel for UnifiedFluxModel {
                         let _ = cn.forward_device(
                             eff_x_dev,
                             eff_x_dtype,
-                            hint_vmm.as_ptr(),
+                            hint.for_step(b_lanes, shape.h, shape.w)?,
                             DType::F32,
                             timesteps,
                             g_arr.as_ref().map(|a| a.as_slice()),
@@ -1093,7 +1117,7 @@ enum QwenLoadedSlot {
         engine: QwenImageControlNetEngine,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
-        hint_vmm: VmmAllocation,
+        hint: LatentControlHint,
     },
     DiffSynthBlockWise {
         engine: QwenImageDiffSynthBlockWiseEngine,
@@ -1221,12 +1245,12 @@ impl DiffusionModel for UnifiedQwenImageModel {
                 QwenLoadedSlot::InstantXControlNet {
                     engine,
                     table,
-                    hint_vmm,
+                    hint,
                     ..
                 } => {
                     tot += engine.mapped_vmm_bytes()
                         + table.mapped_vmm_bytes()
-                        + hint_vmm.mapped_bytes();
+                        + hint.data.mapped_bytes();
                 }
                 QwenLoadedSlot::DiffSynthBlockWise { engine, table, .. } => {
                     tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
@@ -1283,24 +1307,15 @@ impl DiffusionModel for UnifiedQwenImageModel {
 
             match kind_str.as_str() {
                 "qwen_controlnet" | "controlnet" => {
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("QwenImageControlNet slot requires 'hint' tensor")?;
                     let eng = QwenImageControlNetEngine::from_archive(&self.backend, &st)?;
-                    let hint_vmm = VmmAllocation::alloc(&self.backend, (hint.len() * 4).max(256))?;
-                    hint_vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(hint),
-                        self.backend.compute_stream(),
-                    )?;
-                    self.backend.sync_compute()?;
+                    let hint =
+                        LatentControlHint::upload(&self.backend, &spec, eng.hint_channels())?;
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(QwenLoadedSlot::InstantXControlNet {
                         engine: eng,
                         table,
                         envelope: spec.envelope,
-                        hint_vmm,
+                        hint,
                     });
                 }
                 "qwen_diffsynth" | "diffsynth" => {
@@ -1533,7 +1548,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     engine: cn,
                     table,
                     envelope,
-                    hint_vmm,
+                    hint,
                 } => {
                     if upload_slot_schedule_for_step(
                         envelope,
@@ -1549,7 +1564,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                         let _ = cn.forward_device(
                             x_dev,
                             x_dtype,
-                            hint_vmm.as_ptr(),
+                            hint.for_step(b, shape.h, shape.w)?,
                             DType::F32,
                             timesteps,
                             ctx_ptr,

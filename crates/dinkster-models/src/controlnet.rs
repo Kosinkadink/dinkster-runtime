@@ -28,10 +28,9 @@ use dinkster_kernels::{
     dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
-    BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -42,6 +41,13 @@ use std::sync::Arc;
 const QWEN_EPS: f32 = 1e-6;
 const FLUX_LN_EPS: f32 = 1e-6;
 const FLUX_QK_RMS_EPS: f32 = f32::EPSILON;
+
+pub(crate) fn check_input(name: &str, len: usize, shape: &[usize]) -> Result<()> {
+    if len == 0 || shape.iter().copied().try_fold(1usize, usize::checked_mul) != Some(len) {
+        bail!("ControlNet {name} expected shape {shape:?}, got {len} elements");
+    }
+    Ok(())
+}
 
 fn pack_vec_bf16(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
     let n_bytes = st.bf16_byte_len(key)?;
@@ -54,6 +60,7 @@ fn pack_vec_bf16(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> R
 // 1. `QwenImageControlNetEngine` (InstantX Union & Inpainting)
 // ============================================================================
 
+#[derive(Clone)]
 struct QwenControlBlockEntry {
     base: QwenImageBlockSpec,
     control_proj: LinearSpec, // `controlnet_blocks.{i}` `[dim, dim]`
@@ -61,7 +68,7 @@ struct QwenControlBlockEntry {
 
 pub struct QwenImageControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
     in_channels: usize,
@@ -119,57 +126,69 @@ impl QwenImageControlNetEngine {
             })?;
 
         let patch_size = 2usize;
-        let mut stem_builder = BlobBuilder::with_capacity(64 << 20);
-        let img_in = pack_linear(
+        let cap = crate::stem_capacity(
             st,
-            &format!("{pfx}img_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+            pfx,
+            &[
+                "img_in.",
+                "controlnet_x_embedder.",
+                "txt_norm.",
+                "txt_in.",
+                "time_text_embed.timestep_embedder.",
+            ],
         )?;
-        let controlnet_x_embedder = pack_linear(
-            st,
-            &format!("{pfx}controlnet_x_embedder"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_image_controlnet.stem",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, writer)?;
+                let controlnet_x_embedder = pack_linear(
+                    st,
+                    &format!("{pfx}controlnet_x_embedder"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                let txt_norm_off = pack_vec_bf16(st, &format!("{pfx}txt_norm.weight"), writer)?;
+                let txt_in = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, writer)?;
+                let time_linear_1 = pack_linear(
+                    st,
+                    &format!("{pfx}time_text_embed.timestep_embedder.linear_1"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                let time_linear_2 = pack_linear(
+                    st,
+                    &format!("{pfx}time_text_embed.timestep_embedder.linear_2"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                Ok((
+                    img_in,
+                    controlnet_x_embedder,
+                    txt_norm_off,
+                    txt_in,
+                    time_linear_1,
+                    time_linear_2,
+                ))
+            },
         )?;
+        let (img_in, controlnet_x_embedder, txt_norm_off, txt_in, time_linear_1, time_linear_2) =
+            specs.pop().context("missing Qwen-Image ControlNet stem")?;
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
         let hint_channels = controlnet_x_embedder.in_features / (patch_size * patch_size);
-        let txt_norm_off = pack_vec_bf16(st, &format!("{pfx}txt_norm.weight"), &mut stem_builder)?;
-        let txt_in = pack_linear(
-            st,
-            &format!("{pfx}txt_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
         let joint_attention_dim = txt_in.in_features;
-        let time_linear_1 = pack_linear(
-            st,
-            &format!("{pfx}time_text_embed.timestep_embedder.linear_1"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let time_linear_2 = pack_linear(
-            st,
-            &format!("{pfx}time_text_embed.timestep_embedder.linear_2"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
 
         let head_dim = st
             .meta(&format!("{pfx}transformer_blocks.0.attn.norm_q.weight"))?
             .shape[0];
         let num_heads = dim / head_dim;
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
-        backend.sync_compute()?;
 
         let mut num_layers = 0usize;
         while st.contains(&format!(
@@ -195,11 +214,13 @@ impl QwenImageControlNetEngine {
         }
 
         let headroom = (512 << 20).min(backend.vram_budget_bytes() / 4);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "qwen_image_controlnet.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
+            move |st, idx, writer| {
                 let base = pack_qwen_image_block(st, pfx, idx, writer)?;
                 let control_proj = pack_linear(
                     st,
@@ -209,18 +230,6 @@ impl QwenImageControlNetEngine {
                     writer,
                 )?;
                 Ok(QwenControlBlockEntry { base, control_proj })
-            },
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let base = pack_qwen_image_block(st, pfx, idx, &mut b)?;
-                let control_proj = pack_linear(
-                    st,
-                    &format!("{pfx}controlnet_blocks.{idx}"),
-                    DType::BF16,
-                    None,
-                    &mut b,
-                )?;
-                Ok((QwenControlBlockEntry { base, control_proj }, b.finish_vec()))
             },
         )?;
 
@@ -232,7 +241,7 @@ impl QwenImageControlNetEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
             in_channels,
@@ -282,7 +291,7 @@ impl QwenImageControlNetEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -362,7 +371,7 @@ impl QwenImageControlNetEngine {
             self.resume_on_gpu(0)?;
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let stem = self.stem.hold_all()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -446,7 +455,7 @@ impl QwenImageControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -1243,6 +1252,13 @@ impl QwenImageControlNetEngine {
         h: usize,
         w: usize,
     ) -> Result<Vec<f32>> {
+        check_input("latent", x_nchw_f32.len(), &[b, self.in_channels, h, w])?;
+        check_input("hint", hint_nchw_f32.len(), &[b, self.hint_channels, h, w])?;
+        check_input(
+            "context",
+            context_f32.len(),
+            &[b, s_txt, self.joint_attention_dim],
+        )?;
         let stream = self.backend.compute_stream();
         let x_vmm = VmmAllocation::alloc(&self.backend, (x_nchw_f32.len() * 4).max(4096))?;
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_nchw_f32), stream)?;
@@ -1300,7 +1316,7 @@ impl QwenImageControlNetEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_image_controlnet",
-            self.stem_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
             self.streamer.block_caps_bytes(),
         )
@@ -1335,7 +1351,7 @@ impl ParkableStage for QwenImageControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.stem_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1346,7 +1362,7 @@ impl ParkableStage for QwenImageControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_vmm.resume()?;
+        mapped += self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -1357,6 +1373,7 @@ impl ParkableStage for QwenImageControlNetEngine {
 // 2. `FluxControlNetEngine` (Diffusers / InstantX & BFL / ComfyUI `ControlNetFlux`)
 // ============================================================================
 
+#[derive(Clone)]
 struct FluxCtrlDoubleSpec {
     img_mod: LinearSpec,
     txt_mod: LinearSpec,
@@ -1376,6 +1393,7 @@ struct FluxCtrlDoubleSpec {
     control_proj: LinearSpec,
 }
 
+#[derive(Clone)]
 struct FluxCtrlSingleSpec {
     modulation: LinearSpec, // [3 * dim, dim]
     linear1: LinearSpec,    // [3 * dim + mlp_hidden_dim, dim]
@@ -1386,6 +1404,7 @@ struct FluxCtrlSingleSpec {
     control_proj: LinearSpec,
 }
 
+#[derive(Clone)]
 enum FluxCtrlBlockEntry {
     Double(FluxCtrlDoubleSpec),
     Single(FluxCtrlSingleSpec),
@@ -1668,10 +1687,9 @@ fn pack_flux_ctrl_block_into(
 
 pub struct FluxControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
-    latent_input: bool,
     in_channels: usize,
     hint_channels: usize,
     patch_size: usize,
@@ -1692,7 +1710,7 @@ pub struct FluxControlNetEngine {
     time_in_2: LinearSpec,
     guidance_in: Option<(LinearSpec, LinearSpec)>,
     vector_in: (LinearSpec, LinearSpec),
-    mode_embed_f32: Option<(Vec<f32>, usize)>, // (flat [num_modes * dim], num_modes)
+    mode_embed: Option<(usize, usize)>, // BF16 byte offset and row count
     blocks: Vec<FluxCtrlBlockEntry>,
     pe_vmm: Option<VmmAllocation>,
     pe_cap_bytes: usize,
@@ -1736,7 +1754,195 @@ impl FluxControlNetEngine {
         };
 
         let patch_size = 2usize;
-        let mut stem_builder = BlobBuilder::with_capacity(64 << 20);
+        if st.contains(&format!("{pfx}input_hint_block.0.weight"))
+            || st.contains(&format!("{pfx}input_cond_block.encoder.0.weight"))
+        {
+            bail!("Flux ControlNet RGB hint encoders are unsupported; use a latent ControlNet");
+        }
+        let modules: &[&str] = if is_diffusers {
+            &[
+                "x_embedder.",
+                "controlnet_x_embedder.",
+                "context_embedder.",
+                "time_text_embed.",
+                "controlnet_mode_embedder.",
+            ]
+        } else {
+            &[
+                "img_in.",
+                "pos_embed_input.",
+                "txt_in.",
+                "time_in.",
+                "guidance_in.",
+                "vector_in.",
+                "controlnet_mode_embedder.",
+            ]
+        };
+        let cap = crate::stem_capacity(st, pfx, modules)?;
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "flux_controlnet.stem",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let (
+                    img_in,
+                    pos_embed_input,
+                    txt_in,
+                    time_in_0,
+                    time_in_2,
+                    guidance_in,
+                    vector_in,
+                    head_dim,
+                ) = if is_diffusers {
+                    let img = pack_linear(st, "x_embedder", DType::BF16, None, writer)?;
+                    let pos = pack_linear(st, "controlnet_x_embedder", DType::BF16, None, writer)?;
+                    let txt = pack_linear(st, "context_embedder", DType::BF16, None, writer)?;
+                    let t0 = pack_linear(
+                        st,
+                        "time_text_embed.timestep_embedder.linear_1",
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let t2 = pack_linear(
+                        st,
+                        "time_text_embed.timestep_embedder.linear_2",
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let g_opt = if st.contains("time_text_embed.guidance_embedder.linear_1.weight")
+                    {
+                        Some((
+                            pack_linear(
+                                st,
+                                "time_text_embed.guidance_embedder.linear_1",
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                            pack_linear(
+                                st,
+                                "time_text_embed.guidance_embedder.linear_2",
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
+                    let v0 = pack_linear(
+                        st,
+                        "time_text_embed.text_embedder.linear_1",
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let v2 = pack_linear(
+                        st,
+                        "time_text_embed.text_embedder.linear_2",
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let hd = st.meta("transformer_blocks.0.attn.norm_q.weight")?.shape[0];
+                    (img, pos, txt, t0, t2, g_opt, (v0, v2), hd)
+                } else {
+                    let img = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, writer)?;
+                    let pos = pack_linear(
+                        st,
+                        &format!("{pfx}pos_embed_input"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let txt = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, writer)?;
+                    let t0 = pack_linear(
+                        st,
+                        &format!("{pfx}time_in.in_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let t2 = pack_linear(
+                        st,
+                        &format!("{pfx}time_in.out_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let g_opt = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
+                        Some((
+                            pack_linear(
+                                st,
+                                &format!("{pfx}guidance_in.in_layer"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                            pack_linear(
+                                st,
+                                &format!("{pfx}guidance_in.out_layer"),
+                                DType::BF16,
+                                None,
+                                writer,
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
+                    let v0 = pack_linear(
+                        st,
+                        &format!("{pfx}vector_in.in_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let v2 = pack_linear(
+                        st,
+                        &format!("{pfx}vector_in.out_layer"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let hd = st
+                        .meta(&format!(
+                            "{pfx}double_blocks.0.img_attn.norm.query_norm.scale"
+                        ))
+                        .or_else(|_| {
+                            st.meta(&format!(
+                                "{pfx}double_blocks.0.img_attn.norm.query_norm.weight"
+                            ))
+                        })?
+                        .shape[0];
+                    (img, pos, txt, t0, t2, g_opt, (v0, v2), hd)
+                };
+                let key = format!("{pfx}controlnet_mode_embedder.weight");
+                let mode = if st.contains(&key) {
+                    let shape = &st.meta(&key)?.shape;
+                    if shape.len() != 2 || shape[0] == 0 || shape[1] != img_in.out_features {
+                        bail!("Invalid Flux ControlNet mode embedding shape {shape:?}");
+                    }
+                    Some((pack_vec_bf16(st, &key, writer)?, shape[0]))
+                } else {
+                    None
+                };
+                Ok((
+                    img_in,
+                    pos_embed_input,
+                    txt_in,
+                    time_in_0,
+                    time_in_2,
+                    guidance_in,
+                    vector_in,
+                    head_dim,
+                    mode,
+                ))
+            },
+        )?;
         let (
             img_in,
             pos_embed_input,
@@ -1746,151 +1952,8 @@ impl FluxControlNetEngine {
             guidance_in,
             vector_in,
             head_dim,
-            latent_input,
-        ) = if is_diffusers {
-            let img = pack_linear(st, "x_embedder", DType::BF16, None, &mut stem_builder)?;
-            let pos = pack_linear(
-                st,
-                "controlnet_x_embedder",
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let txt = pack_linear(st, "context_embedder", DType::BF16, None, &mut stem_builder)?;
-            let t0 = pack_linear(
-                st,
-                "time_text_embed.timestep_embedder.linear_1",
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let t2 = pack_linear(
-                st,
-                "time_text_embed.timestep_embedder.linear_2",
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let g_opt = if st.contains("time_text_embed.guidance_embedder.linear_1.weight") {
-                Some((
-                    pack_linear(
-                        st,
-                        "time_text_embed.guidance_embedder.linear_1",
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                    pack_linear(
-                        st,
-                        "time_text_embed.guidance_embedder.linear_2",
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                ))
-            } else {
-                None
-            };
-            let v0 = pack_linear(
-                st,
-                "time_text_embed.text_embedder.linear_1",
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let v2 = pack_linear(
-                st,
-                "time_text_embed.text_embedder.linear_2",
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let hd = st.meta("transformer_blocks.0.attn.norm_q.weight")?.shape[0];
-            (img, pos, txt, t0, t2, g_opt, (v0, v2), hd, true)
-        } else {
-            let img = pack_linear(
-                st,
-                &format!("{pfx}img_in"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let pos = pack_linear(
-                st,
-                &format!("{pfx}pos_embed_input"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let txt = pack_linear(
-                st,
-                &format!("{pfx}txt_in"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let t0 = pack_linear(
-                st,
-                &format!("{pfx}time_in.in_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let t2 = pack_linear(
-                st,
-                &format!("{pfx}time_in.out_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let g_opt = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
-                Some((
-                    pack_linear(
-                        st,
-                        &format!("{pfx}guidance_in.in_layer"),
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                    pack_linear(
-                        st,
-                        &format!("{pfx}guidance_in.out_layer"),
-                        DType::BF16,
-                        None,
-                        &mut stem_builder,
-                    )?,
-                ))
-            } else {
-                None
-            };
-            let v0 = pack_linear(
-                st,
-                &format!("{pfx}vector_in.in_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let v2 = pack_linear(
-                st,
-                &format!("{pfx}vector_in.out_layer"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let hd = st
-                .meta(&format!(
-                    "{pfx}double_blocks.0.img_attn.norm.query_norm.scale"
-                ))
-                .or_else(|_| {
-                    st.meta(&format!(
-                        "{pfx}double_blocks.0.img_attn.norm.query_norm.weight"
-                    ))
-                })?
-                .shape[0];
-            let has_rgb_hint = st.contains(&format!("{pfx}input_hint_block.0.weight"))
-                || st.contains(&format!("{pfx}input_cond_block.encoder.0.weight"));
-            (img, pos, txt, t0, t2, g_opt, (v0, v2), hd, !has_rgb_hint)
-        };
+            mode_embed,
+        ) = specs.pop().context("missing Flux ControlNet stem")?;
 
         let dim = img_in.out_features;
         let num_heads = dim / head_dim;
@@ -1898,19 +1961,6 @@ impl FluxControlNetEngine {
         let hint_channels = pos_embed_input.in_features / (patch_size * patch_size);
         let context_in_dim = txt_in.in_features;
         let vec_in_dim = vector_in.0.in_features;
-
-        let mode_key = format!("{pfx}controlnet_mode_embedder.weight");
-        let mode_embed_f32 = if st.contains(&mode_key) {
-            let m = st.meta(&mode_key)?;
-            Some((st.read_f32_vec(&mode_key)?, m.shape[0]))
-        } else {
-            None
-        };
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
-        backend.sync_compute()?;
 
         let mut depth_double = 0usize;
         if is_diffusers {
@@ -2014,25 +2064,14 @@ impl FluxControlNetEngine {
         }
 
         let headroom = (512 << 20).min(backend.vram_budget_bytes() / 4);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "flux_controlnet.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
+            move |st, idx, writer| {
                 pack_flux_ctrl_block_into(st, pfx, is_diffusers, depth_double, dim, idx, writer)
-            },
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_flux_ctrl_block_into(
-                    st,
-                    pfx,
-                    is_diffusers,
-                    depth_double,
-                    dim,
-                    idx,
-                    &mut b,
-                )?;
-                Ok((sp, b.finish_vec()))
             },
         )?;
 
@@ -2047,10 +2086,9 @@ impl FluxControlNetEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
-            latent_input,
             in_channels,
             hint_channels,
             patch_size,
@@ -2071,7 +2109,7 @@ impl FluxControlNetEngine {
             time_in_2,
             guidance_in,
             vector_in,
-            mode_embed_f32,
+            mode_embed,
             blocks,
             pe_vmm: None,
             pe_cap_bytes: 0,
@@ -2110,7 +2148,7 @@ impl FluxControlNetEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -2187,12 +2225,12 @@ impl FluxControlNetEngine {
             self.resume_on_gpu(0)?;
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let stem = self.stem.hold_all()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
         let s_img = h_len * w_len;
-        let mode_tok = usize::from(control_mode.is_some() && self.mode_embed_f32.is_some());
+        let mode_tok = usize::from(control_mode.is_some() && self.mode_embed.is_some());
         let s_txt_eff = s_txt + mode_tok;
         let s_tot = s_txt_eff + s_img;
         let d = self.dim;
@@ -2276,7 +2314,7 @@ impl FluxControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -2402,19 +2440,13 @@ impl FluxControlNetEngine {
                 proj_tmp,
                 &lscratch,
             )?;
-            let (ref tbl, num_modes) = self.mode_embed_f32.as_ref().unwrap();
-            let mi = control_mode.unwrap().min(*num_modes - 1);
-            let mut mode_bf16 = vec![0u8; d * 2];
-            for (dc, &fv) in mode_bf16
-                .chunks_exact_mut(2)
-                .zip(tbl[mi * d..(mi + 1) * d].iter())
-            {
-                dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
-            }
+            let (offset, num_modes) = self.mode_embed.unwrap();
+            let mi = control_mode.unwrap().min(num_modes - 1);
             for bi in 0..b {
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
-                    off_txt + bi * s_txt_eff * d * 2,
-                    &mode_bf16,
+                dinkster_hal::d2d_copy_async(
+                    s_base.add(off_txt + bi * s_txt_eff * d * 2) as *mut c_void,
+                    (stem_base as *const u8).add(offset + mi * d * 2) as *const c_void,
+                    d * 2,
                     stream,
                 )?;
                 dinkster_hal::d2d_copy_async(
@@ -3395,22 +3427,11 @@ impl FluxControlNetEngine {
         self.last_s_img = s_img;
         let rep_d = (main_double_layers + self.depth_double - 1) / self.depth_double;
         let mut double_slots = Vec::with_capacity(main_double_layers);
-        if self.latent_input {
-            for bi in 0..self.depth_double {
-                let ptr = r_base.add(bi * single_res_bytes) as *const c_void;
-                for _ in 0..rep_d {
-                    if double_slots.len() < main_double_layers {
-                        double_slots.push(Some((ptr, strength)));
-                    }
-                }
-            }
-        } else {
+        for bi in 0..self.depth_double {
+            let ptr = r_base.add(bi * single_res_bytes) as *const c_void;
             for _ in 0..rep_d {
-                for bi in 0..self.depth_double {
-                    if double_slots.len() < main_double_layers {
-                        let ptr = r_base.add(bi * single_res_bytes) as *const c_void;
-                        double_slots.push(Some((ptr, strength)));
-                    }
+                if double_slots.len() < main_double_layers {
+                    double_slots.push(Some((ptr, strength)));
                 }
             }
         }
@@ -3419,24 +3440,11 @@ impl FluxControlNetEngine {
         if self.depth_single > 0 && main_single_layers > 0 {
             let rep_s = (main_single_layers + self.depth_single - 1) / self.depth_single;
             single_slots.reserve(main_single_layers);
-            if self.latent_input {
-                for si in 0..self.depth_single {
-                    let ptr =
-                        r_base.add((self.depth_double + si) * single_res_bytes) as *const c_void;
-                    for _ in 0..rep_s {
-                        if single_slots.len() < main_single_layers {
-                            single_slots.push(Some((ptr, strength)));
-                        }
-                    }
-                }
-            } else {
+            for si in 0..self.depth_single {
+                let ptr = r_base.add((self.depth_double + si) * single_res_bytes) as *const c_void;
                 for _ in 0..rep_s {
-                    for si in 0..self.depth_single {
-                        if single_slots.len() < main_single_layers {
-                            let ptr = r_base.add((self.depth_double + si) * single_res_bytes)
-                                as *const c_void;
-                            single_slots.push(Some((ptr, strength)));
-                        }
+                    if single_slots.len() < main_single_layers {
+                        single_slots.push(Some((ptr, strength)));
                     }
                 }
             }
@@ -3471,83 +3479,41 @@ impl FluxControlNetEngine {
         let r_base = vmm.as_ptr() as *const u8;
         let rep_d = (main_double_layers + self.depth_double - 1) / self.depth_double;
         let mut di = 0usize;
-        if self.latent_input {
-            for bi in 0..self.depth_double {
-                let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
-                for _ in 0..rep_d {
-                    if di < main_double_layers {
-                        d_ops.push((
-                            di,
-                            UnetModulatedResidualOp {
-                                src_bf16_addr: addr,
-                                src_b: self.last_b,
-                                block_idx: di,
-                                table_ptr,
-                            },
-                        ));
-                        di += 1;
-                    }
-                }
-            }
-        } else {
+        for bi in 0..self.depth_double {
+            let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
             for _ in 0..rep_d {
-                for bi in 0..self.depth_double {
-                    if di < main_double_layers {
-                        let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
-                        d_ops.push((
-                            di,
-                            UnetModulatedResidualOp {
-                                src_bf16_addr: addr,
-                                src_b: self.last_b,
-                                block_idx: di,
-                                table_ptr,
-                            },
-                        ));
-                        di += 1;
-                    }
+                if di < main_double_layers {
+                    d_ops.push((
+                        di,
+                        UnetModulatedResidualOp {
+                            src_bf16_addr: addr,
+                            src_b: self.last_b,
+                            block_idx: di,
+                            table_ptr,
+                        },
+                    ));
+                    di += 1;
                 }
             }
         }
         if self.depth_single > 0 && main_single_layers > 0 {
             let rep_s = (main_single_layers + self.depth_single - 1) / self.depth_single;
             let mut si = 0usize;
-            if self.latent_input {
-                for sbi in 0..self.depth_single {
-                    let addr = unsafe { r_base.add((self.depth_double + sbi) * single_res_bytes) }
-                        as usize;
-                    for _ in 0..rep_s {
-                        if si < main_single_layers {
-                            s_ops.push((
-                                si,
-                                UnetModulatedResidualOp {
-                                    src_bf16_addr: addr,
-                                    src_b: self.last_b,
-                                    block_idx: main_double_layers + si,
-                                    table_ptr,
-                                },
-                            ));
-                            si += 1;
-                        }
-                    }
-                }
-            } else {
+            for sbi in 0..self.depth_single {
+                let addr =
+                    unsafe { r_base.add((self.depth_double + sbi) * single_res_bytes) } as usize;
                 for _ in 0..rep_s {
-                    for sbi in 0..self.depth_single {
-                        if si < main_single_layers {
-                            let addr =
-                                unsafe { r_base.add((self.depth_double + sbi) * single_res_bytes) }
-                                    as usize;
-                            s_ops.push((
-                                si,
-                                UnetModulatedResidualOp {
-                                    src_bf16_addr: addr,
-                                    src_b: self.last_b,
-                                    block_idx: main_double_layers + si,
-                                    table_ptr,
-                                },
-                            ));
-                            si += 1;
-                        }
+                    if si < main_single_layers {
+                        s_ops.push((
+                            si,
+                            UnetModulatedResidualOp {
+                                src_bf16_addr: addr,
+                                src_b: self.last_b,
+                                block_idx: main_double_layers + si,
+                                table_ptr,
+                            },
+                        ));
+                        si += 1;
                     }
                 }
             }
@@ -3572,6 +3538,14 @@ impl FluxControlNetEngine {
         h: usize,
         w: usize,
     ) -> Result<Vec<f32>> {
+        check_input("latent", x_nchw_f32.len(), &[b, self.in_channels, h, w])?;
+        check_input("hint", hint_nchw_f32.len(), &[b, self.hint_channels, h, w])?;
+        check_input(
+            "context",
+            context_f32.len(),
+            &[b, s_txt, self.context_in_dim],
+        )?;
+        check_input("pooled vector", y_vec_f32.len(), &[b, self.vec_in_dim])?;
         let stream = self.backend.compute_stream();
         let x_vmm = VmmAllocation::alloc(&self.backend, (x_nchw_f32.len() * 4).max(4096))?;
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_nchw_f32), stream)?;
@@ -3642,7 +3616,7 @@ impl FluxControlNetEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "flux_controlnet",
-            self.stem_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
             self.streamer.block_caps_bytes(),
         )
@@ -3677,7 +3651,7 @@ impl ParkableStage for FluxControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.stem_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3688,7 +3662,7 @@ impl ParkableStage for FluxControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_vmm.resume()?;
+        mapped += self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
