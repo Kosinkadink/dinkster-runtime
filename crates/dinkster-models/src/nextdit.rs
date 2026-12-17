@@ -20,14 +20,13 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
-    BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use std::collections::HashSet;
@@ -407,7 +406,7 @@ struct NextDiTStepGraphKey {
 pub struct NextDiTEngine {
     backend: Arc<CudaBackend>,
     variant: NextDiTVariant,
-    stem_head_vmm: ResidentWeights,
+    stem_head: BlockStreamer,
     parked: bool,
 
     in_channels: usize,
@@ -587,128 +586,85 @@ impl NextDiTEngine {
             bail!("NextDiT checkpoint has 0 joint transformer layers");
         }
 
-        // Pack stem & head into persistent `stem_head_vmm`
-        let mut stem_b = BlobBuilder::with_capacity(64 << 20);
-        let x_embedder = pack_linear(
-            st,
-            &format!("{pfx}x_embedder"),
-            DType::BF16,
-            None,
-            &mut stem_b,
+        let (norm, suffixes) = if variant == NextDiTVariant::OmniGen2 {
+            (
+                "time_caption_embed.caption_embedder.0.weight",
+                [
+                    "x_embedder",
+                    "time_caption_embed.caption_embedder.1",
+                    "time_caption_embed.timestep_embedder.linear_1",
+                    "time_caption_embed.timestep_embedder.linear_2",
+                    "norm_out.linear_1",
+                    "norm_out.linear_2",
+                ],
+            )
+        } else {
+            (
+                "cap_embedder.0.weight",
+                [
+                    "x_embedder",
+                    "cap_embedder.1",
+                    "t_embedder.mlp.0",
+                    "t_embedder.mlp.2",
+                    "final_layer.adaLN_modulation.1",
+                    "final_layer.linear",
+                ],
+            )
+        };
+        let linears = suffixes.map(|name| format!("{pfx}{name}"));
+        let norm = format!("{pfx}{norm}");
+        let pads = ["cap_pad_token", "x_pad_token"].map(|name| format!("{pfx}{name}"));
+        let mut stem_cap = st.bf16_byte_len(&norm)?.next_multiple_of(256);
+        for name in &linears {
+            stem_cap += estimate_packed_linear_bytes(st, name, DType::BF16)?;
+        }
+        for name in &pads {
+            if st.contains(name) {
+                stem_cap += st.bf16_byte_len(name)?.next_multiple_of(256);
+            }
+        }
+        let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "nextdit.stem_head",
+            &[stem_cap],
+            0,
+            move |st, _, writer| {
+                let [x, cap, t0, t2, adaln, output] = &linears;
+                let [cap_pad, x_pad] = &pads;
+                Ok((
+                    pack_linear(st, x, DType::BF16, None, writer)?,
+                    pack_bf16_vec(st, &norm, writer)?,
+                    pack_linear(st, cap, DType::BF16, None, writer)?,
+                    pack_linear(st, t0, DType::BF16, None, writer)?,
+                    pack_linear(st, t2, DType::BF16, None, writer)?,
+                    pack_linear(st, adaln, DType::BF16, None, writer)?,
+                    pack_linear(st, output, DType::BF16, None, writer)?,
+                    st.contains(cap_pad)
+                        .then(|| pack_bf16_vec(st, cap_pad, writer))
+                        .transpose()?,
+                    st.contains(x_pad)
+                        .then(|| pack_bf16_vec(st, x_pad, writer))
+                        .transpose()?,
+                ))
+            },
         )?;
-        let (cap_norm_off, cap_embedder, t_in_0, t_in_2, final_adaln, final_linear) =
-            if variant == NextDiTVariant::OmniGen2 {
-                let cn = pack_bf16_vec(
-                    st,
-                    &format!("{pfx}time_caption_embed.caption_embedder.0.weight"),
-                    &mut stem_b,
-                )?;
-                let ce = pack_linear(
-                    st,
-                    &format!("{pfx}time_caption_embed.caption_embedder.1"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let t0 = pack_linear(
-                    st,
-                    &format!("{pfx}time_caption_embed.timestep_embedder.linear_1"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let t2 = pack_linear(
-                    st,
-                    &format!("{pfx}time_caption_embed.timestep_embedder.linear_2"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let fa = pack_linear(
-                    st,
-                    &format!("{pfx}norm_out.linear_1"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let fl = pack_linear(
-                    st,
-                    &format!("{pfx}norm_out.linear_2"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                (cn, ce, t0, t2, fa, fl)
-            } else {
-                let cn = pack_bf16_vec(st, &format!("{pfx}cap_embedder.0.weight"), &mut stem_b)?;
-                let ce = pack_linear(
-                    st,
-                    &format!("{pfx}cap_embedder.1"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let t0 = pack_linear(
-                    st,
-                    &format!("{pfx}t_embedder.mlp.0"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let t2 = pack_linear(
-                    st,
-                    &format!("{pfx}t_embedder.mlp.2"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let fa = pack_linear(
-                    st,
-                    &format!("{pfx}final_layer.adaLN_modulation.1"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                let fl = pack_linear(
-                    st,
-                    &format!("{pfx}final_layer.linear"),
-                    DType::BF16,
-                    None,
-                    &mut stem_b,
-                )?;
-                (cn, ce, t0, t2, fa, fl)
-            };
-
-        let cap_pad_token_off = if st.contains(&format!("{pfx}cap_pad_token")) {
-            Some(pack_bf16_vec(
-                st,
-                &format!("{pfx}cap_pad_token"),
-                &mut stem_b,
-            )?)
-        } else {
-            None
-        };
-        let x_pad_token_off = if st.contains(&format!("{pfx}x_pad_token")) {
-            Some(pack_bf16_vec(
-                st,
-                &format!("{pfx}x_pad_token"),
-                &mut stem_b,
-            )?)
-        } else {
-            None
-        };
+        let (
+            x_embedder,
+            cap_norm_off,
+            cap_embedder,
+            t_in_0,
+            t_in_2,
+            final_adaln,
+            final_linear,
+            cap_pad_token_off,
+            x_pad_token_off,
+        ) = specs.pop().context("missing NextDiT stem")?;
 
         let cap_feat_dim = cap_embedder.in_features;
         let t_hidden_dim = t_in_0.out_features;
         let adaln_dim = t_in_2.out_features;
 
-        let stem_blob = stem_b.finish_vec();
-        let stem_head_vmm = ResidentWeights::alloc(backend, stem_blob.len().max(4096))?;
-        stem_head_vmm.copy_from_host_async(0, &stem_blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
-        // Build exact block byte capacities for `BlockStreamer`:
-        // Order: `[context_refiner.0..Nc, noise_refiner.0..Nn, layers.0..Nl]`
         let total_blocks = n_ctx_refiner + n_noise_refiner + n_joint_layers;
         let mut block_caps = Vec::with_capacity(total_blocks);
         let mut block_meta = Vec::with_capacity(total_blocks);
@@ -729,19 +685,17 @@ impl NextDiTEngine {
         }
 
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let block_meta = Arc::new(block_meta);
+        let pack_meta = Arc::clone(&block_meta);
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "nextdit.blocks",
             &block_caps,
             headroom,
-            |bi, writer: &mut SliceBlobWriter<'_>| {
-                let (ref bp, stage, modulated) = block_meta[bi];
+            move |st, bi, writer| {
+                let (ref bp, stage, modulated) = pack_meta[bi];
                 pack_nextdit_block(st, bp, stage, variant, modulated, writer)
-            },
-            |bi| {
-                let (ref bp, stage, modulated) = block_meta[bi];
-                let mut b = BlobBuilder::with_capacity(block_caps[bi]);
-                let sp = pack_nextdit_block(st, bp, stage, variant, modulated, &mut b)?;
-                Ok((sp, b.finish_vec()))
             },
         )?;
 
@@ -791,52 +745,12 @@ impl NextDiTEngine {
         };
 
         let stem_hook_ids = NextDiTStemHookIds {
-            x_embedder: push_lin(&mut hook_targets, "x_embedder", &x_embedder),
-            cap_embedder: push_lin(
-                &mut hook_targets,
-                if variant == NextDiTVariant::OmniGen2 {
-                    "time_caption_embed.caption_embedder.1"
-                } else {
-                    "cap_embedder.1"
-                },
-                &cap_embedder,
-            ),
-            t_in_0: push_lin(
-                &mut hook_targets,
-                if variant == NextDiTVariant::OmniGen2 {
-                    "time_caption_embed.timestep_embedder.linear_1"
-                } else {
-                    "t_embedder.mlp.0"
-                },
-                &t_in_0,
-            ),
-            t_in_2: push_lin(
-                &mut hook_targets,
-                if variant == NextDiTVariant::OmniGen2 {
-                    "time_caption_embed.timestep_embedder.linear_2"
-                } else {
-                    "t_embedder.mlp.2"
-                },
-                &t_in_2,
-            ),
-            final_adaln: push_lin(
-                &mut hook_targets,
-                if variant == NextDiTVariant::OmniGen2 {
-                    "norm_out.linear_1"
-                } else {
-                    "final_layer.adaLN_modulation.1"
-                },
-                &final_adaln,
-            ),
-            final_linear: push_lin(
-                &mut hook_targets,
-                if variant == NextDiTVariant::OmniGen2 {
-                    "norm_out.linear_2"
-                } else {
-                    "final_layer.linear"
-                },
-                &final_linear,
-            ),
+            x_embedder: push_lin(&mut hook_targets, suffixes[0], &x_embedder),
+            cap_embedder: push_lin(&mut hook_targets, suffixes[1], &cap_embedder),
+            t_in_0: push_lin(&mut hook_targets, suffixes[2], &t_in_0),
+            t_in_2: push_lin(&mut hook_targets, suffixes[3], &t_in_2),
+            final_adaln: push_lin(&mut hook_targets, suffixes[4], &final_adaln),
+            final_linear: push_lin(&mut hook_targets, suffixes[5], &final_linear),
         };
 
         let mut block_hook_ids = Vec::with_capacity(total_blocks);
@@ -925,7 +839,7 @@ impl NextDiTEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             variant,
-            stem_head_vmm,
+            stem_head,
             parked: false,
             in_channels,
             out_channels,
@@ -1044,7 +958,7 @@ impl NextDiTEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_head_vmm.mapped_bytes()
+        self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -1861,7 +1775,7 @@ impl NextDiTEngine {
         out_dtype: DType,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         if c != self.in_channels {
             bail!(
                 "NextDiT expected in_channels={}, got c={c}",
@@ -2002,7 +1916,7 @@ impl NextDiTEngine {
         };
 
         let stream = self.backend.compute_stream();
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stem_u8 = stem_base as *const u8;
 
         let in_code = match x_dtype {
@@ -2168,14 +2082,7 @@ impl NextDiTEngine {
                 stream,
             );
 
-            // 2. Caption embedding (`RMSNorm(cap_feat_dim)` -> `cap_embedder` -> pad to `s_cap_pad` using `cap_pad_token`)
-            // Keep `[B, s_cap_pad, dim]` in `norm_buf` during `context_refiner`, and `[B, s_img_pad, dim]` in `w13_buf` during `noise_refiner`?
-            // Careful: `norm_buf` & `w13_buf` are block scratch! Allocate dedicated `cap_seq_buf` and `img_seq_buf`?
-            // Look: for `b == 1`, `[cap (s_cap_pad) | img (s_img_pad)]` are ALREADY contiguous sub-slices of `joint_buf` (`cap_region` and `img_region`)!.
-            // And for `b > 1`, we can refine `cap` in `joint_buf[0 .. b * s_cap_pad * dim]`? Wait: if we refine `cap` in `final_out_buf` (Wait: let's size `off_patch_in` to `b * s_cap_pad.max(s_img_pad) * dim * 2` so `patch_in_buf` holds `cap_seq [B, s_cap_pad, dim]` and `final_out_buf` holds `img_seq [B, s_img_pad, dim]`).
-            // Even better: when `b == 1` (95% of runs), zero copy is needed (`cap_region` + `img_region` IS `joint_buf`), and when `b > 1`, two `dk_copy_2d_strided_bf16` calls assemble `[B, s_cap_pad + s_img_pad, dim]` into `joint_buf`.
-
-            // Let's compute `cap_embedder` into `cap_tmp_buf [b_ctx, s_cap_raw, dim]`:
+            // Embed the unpadded caption before broadcasting it across the batch.
             if s_cap_raw > 0 {
                 dk_rms_norm_bf16(
                     context_bf16_dev,
@@ -2291,21 +2198,8 @@ impl NextDiTEngine {
                 stream,
             );
 
-            // Run all blocks (`context_refiner` + `noise_refiner` + `joint layers`) in one `BlockStreamer::run_blocks` pass!
-            // Before `noise_refiner` starts (at block `n_ctx_refiner`), we prepare `img_seq`.
-            //Wait: `BlockStreamer::run_blocks` runs `bi = 0 .. blocks.len()`.
-            // If `b == 1`:
-            //   - `cap_seq` lives at `joint_buf[0 .. s_cap_pad * dim]` (`cap_region`).
-            //   - `img_seq` lives at `joint_buf[s_cap_pad * dim .. (s_cap_pad + s_img_pad) * dim]` (`img_region`)
-            //   - `context_refiner` (`0 .. n_ctx_refiner`) operates in-place on `cap_region` (`s_len = s_cap_pad`)
-            //   - `noise_refiner` (`n_ctx_refiner .. n_ctx_refiner + n_noise_refiner`) operates in-place on `img_region` (`s_len = s_img_pad`)
-            //   - `layers` (`n_ctx_refiner + n_noise_refiner .. total`) operates in-place on `joint_buf` (`s_len = s_joint`)
-            //   ZERO copies between stages when `b == 1`.
-            // And what when `b > 1` (e.g. `b == 2` batched CFG)?
-            //   If we allocate a separate `img_stage_buf [b, s_img_pad, dim]` in scratch (only `b * s_img_pad * dim * 2` bytes = ~30 MiB), then:
-            //   - Before `run_blocks`: `cap_seq [b, s_cap_pad, dim]` is in `cap_stage_buf`, AND `img_seq [b, s_img_pad, dim]` is ALREADY embedded & padded in `img_stage_buf`.
-            //   - Right after the last refiner block (`bi + 1 == n_ctx_refiner + n_noise_refiner`), one tiny `dk_copy_2d_strided_bf16` pair interleaves `cap_stage_buf` + `img_stage_buf` into `joint_buf [b, s_cap_pad + s_img_pad, dim]` (and when `b == 1`, `cap_stage_buf == cap_region` and `img_stage_buf == img_region` so ZERO copy is needed even there!)
-
+            // A single image can use the joint buffer in place. Batches need
+            // contiguous inputs for each refiner before interleaving by sample.
             let need_separate_stage = b > 1;
             let (cap_stage_ptr, img_stage_ptr) = if !need_separate_stage {
                 // Embed `x` directly into `img_region`.
@@ -2848,7 +2742,7 @@ impl NextDiTEngine {
     pub fn exact_footprint(&self) -> ExactFootprint {
         ExactFootprint::new(
             self.stage_name(),
-            self.stem_head_vmm.len_bytes()
+            self.stem_head.block_caps_bytes()[0]
                 + self
                     .hook_rt
                     .as_ref()
@@ -2899,7 +2793,7 @@ impl ParkableStage for NextDiTEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += self.stem_head_vmm.park()?;
+        freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2910,7 +2804,7 @@ impl ParkableStage for NextDiTEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_head_vmm.resume()?;
+        mapped += self.stem_head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
