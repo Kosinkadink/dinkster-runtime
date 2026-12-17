@@ -1878,7 +1878,8 @@ impl ShardCore {
     }
 }
 
-/// The entire path from embedding to output head must support FP32 activations.
+/// Each stage checks the layers and endpoints it owns. The pipeline must agree
+/// on one hidden-state format before any stage allocates its workspace.
 fn keeps_f32_activations(
     backend: &CudaBackend,
     specs: &[LlmBlockSpec],
@@ -1890,11 +1891,11 @@ fn keeps_f32_activations(
                 .into_iter()
                 .all(linear_decodes_over_f32_activations)
         })
-        && head.embed.as_ref().is_some_and(|(_, table)| table.gathers_f32())
+        && head.embed.as_ref().is_none_or(|(_, table)| table.gathers_f32())
         && head
             .lm_head
             .as_ref()
-            .is_some_and(|(_, matrix, _)| linear_decodes_over_f32_activations(matrix))
+            .is_none_or(|(_, matrix, _)| linear_decodes_over_f32_activations(matrix))
 }
 
 /// The part of the model one `Qwen3LlmModel` holds.
@@ -2025,7 +2026,7 @@ impl Qwen3LlmModel {
             rank: 0,
             world_size: 1,
         };
-        let is_whole = matches!(part, ShardPart::Whole);
+        let pipeline = matches!(part, ShardPart::Stage { .. });
         let (layers, tp, clique, want_embed, want_lm_head, role_tag) = match part {
             ShardPart::Whole => (
                 0..cfg.num_layers,
@@ -2132,7 +2133,8 @@ impl Qwen3LlmModel {
         if let Some(stem) = stem {
             streamer.attach_stem(stem);
         }
-        let f32_acts = is_whole && keeps_f32_activations(backend, &specs, &head);
+        // Tensor-parallel reductions still exchange BF16 partial sums.
+        let f32_acts = !tp.is_sharded() && keeps_f32_activations(backend, &specs, &head);
         let wsl = LlmWorkspaceLayout::plan(
             &local_cfg,
             max_prefill,
@@ -2164,14 +2166,22 @@ impl Qwen3LlmModel {
             step_done_ev: GpuEvent::new_on(backend)?,
             load_s: 0.0,
         };
-        model.take_scratch()?;
-        let hold = model.core.head.hold(&model.streamer)?;
+        if !pipeline {
+            model.prepare_scratch()?;
+        }
+        model.load_s = t0.elapsed().as_secs_f64();
+        Ok(model)
+    }
+
+    fn prepare_scratch(&mut self) -> Result<()> {
+        self.backend.bind_thread();
+        self.take_scratch()?;
+        let backend = &self.backend;
+        let hold = self.core.head.hold(&self.streamer)?;
         // Tokens are gathered without a result to check, so a backend that cannot gather this
         // table's encoding is found out here, on the zeroed current-token slot.
         let gathers = unsafe {
-            model
-                .core
-                .emit_embed(backend, &hold, model.core.cur_tok_ptr(), 1)
+            self.core.emit_embed(backend, &hold, self.core.cur_tok_ptr(), 1)
         };
         if !gathers {
             bail!(
@@ -2179,12 +2189,11 @@ impl Qwen3LlmModel {
                 backend.kind().as_str()
             );
         }
-        model.prewarm_decode_kernels(&hold)?;
-        model.backend.sync_all()?;
+        self.prewarm_decode_kernels(&hold)?;
+        self.backend.sync_all()?;
         drop(hold);
-        model.leave_scratch_idle();
-        model.load_s = t0.elapsed().as_secs_f64();
-        Ok(model)
+        self.leave_scratch_idle();
+        Ok(())
     }
 
     /// Maps the KV cache and the workspace for a call. Idle between calls, they go to whoever
@@ -3345,10 +3354,23 @@ impl Qwen3LlmWorkgroup {
             });
             first += layers;
         }
+        let mut shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
+        // Hybrid pipelines transfer one BF16 row across the host boundary.
+        let f32_acts = shards.iter().all(|s| s.core.f32_acts)
+            && backends.iter().all(|be| be.kind() == backends[0].kind());
+        for shard in &mut shards {
+            let core = &mut shard.core;
+            if core.f32_acts != f32_acts {
+                core.f32_acts = f32_acts;
+                let seq = core.wsl.max_seq_len;
+                core.wsl = LlmWorkspaceLayout::plan(&core.cfg, core.wsl.max_prefill, seq, seq, 1, f32_acts);
+            }
+            shard.prepare_scratch()?;
+        }
         Ok(Self {
             mode: LlmParallelMode::PipelineParallel,
             clique,
-            shards: Self::load_parts(&backends, ckpt_path, opts, parts)?,
+            shards,
             load_s: t0.elapsed().as_secs_f64(),
         })
     }
