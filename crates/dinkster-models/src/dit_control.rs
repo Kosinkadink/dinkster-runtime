@@ -29,8 +29,8 @@ use dinkster_kernels::{
 };
 use dinkster_nn::control_slots::{wan_process_latent_in_inplace, ControlScheduleDeviceTable};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{AttentionConfig, DenseAttentionKind, SequenceLayout};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
     BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
@@ -577,6 +577,7 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
 // 2. `QwenImageFunControlEngine` (`Qwen-Image-2512-Fun-Controlnet-Union*`)
 // ============================================================================
 
+#[derive(Clone)]
 struct QwenFunBlockEntry {
     base: QwenImageBlockSpec,
     before_proj: Option<LinearSpec>,
@@ -702,7 +703,7 @@ fn estimate_qwen_fun_block_cap(st: &SafetensorsFile, pfx: &str, idx: usize) -> R
 
 pub struct QwenImageFunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
     dim: usize,
@@ -750,25 +751,26 @@ impl QwenImageFunControlEngine {
                 )
             })?;
 
-        let mut stem_builder = BlobBuilder::with_capacity(8 << 20);
-        let control_img_in = pack_linear(
-            st,
-            &format!("{pfx}control_img_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+        let name = format!("{pfx}control_img_in");
+        let cap = estimate_packed_linear_bytes(st, &name, DType::BF16)?;
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_fun.stem",
+            &[cap],
+            0,
+            move |st, _, writer| pack_linear(st, &name, DType::BF16, None, writer),
         )?;
+        let control_img_in = specs.pop().context("missing Qwen Fun input projection")?;
         let dim = control_img_in.out_features;
         let hint_channels = control_img_in.in_features / 4;
         let head_dim = st
             .meta(&format!("{pfx}control_blocks.0.attn.norm_q.weight"))?
             .shape[0];
+        if !matches!(control_img_in.in_features, 64 | 132) || head_dim == 0 || dim % head_dim != 0 {
+            bail!("Unsupported Qwen Fun projection or attention dimensions");
+        }
         let num_heads = dim / head_dim;
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
-        backend.sync_compute()?;
 
         let mut num_blocks = 0usize;
         while st.contains(&format!(
@@ -785,16 +787,13 @@ impl QwenImageFunControlEngine {
             block_caps.push(estimate_qwen_fun_block_cap(st, pfx, i)?);
         }
         let headroom = (512 << 20).min(backend.vram_budget_bytes() / 4);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "qwen_fun.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| pack_qwen_fun_block(st, pfx, idx, writer),
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_qwen_fun_block(st, pfx, idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, idx, writer| pack_qwen_fun_block(st, pfx, idx, writer),
         )?;
         let mlp_hidden_dim = blocks
             .iter()
@@ -804,7 +803,7 @@ impl QwenImageFunControlEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
             dim,
@@ -911,7 +910,7 @@ impl QwenImageFunControlEngine {
     }
 
     /// Runs `QwenImageFunControlNetModel::forward` on GPU using `base_model`'s stem projections,
-    /// populating `residuals_vmm` for layers `(0, 12, 24, 36, 48)` (`ceil`-spread across `base_model.num_layers()`).
+    /// populating `residuals_vmm` for layers `(0, 12, 24, 36, 48)` (`floor`-spread across `base_model.num_layers()`).
     /// `hint_dev` can have either `16` channels (auto-zero-padded to `33` `[control(16), 0(1), 0(16)]`
     /// matching `_process_hint_tokens`) or `33` channels (`[control(16), mask(1), inpaint(16)]`).
     #[allow(clippy::too_many_arguments)]
@@ -934,8 +933,20 @@ impl QwenImageFunControlEngine {
         if self.parked {
             bail!("QwenImageFunControlEngine is parked");
         }
+        if base_model.dim() != self.dim
+            || base_model.in_channels() != 16
+            || base_model.patch_size() != 2
+        {
+            bail!("Qwen Fun requires a compatible 16-channel Qwen Image base model");
+        }
+        if hint_in_channels != 16 && hint_in_channels != self.hint_channels {
+            bail!(
+                "Qwen Fun expects 16 or {} hint channels, got {hint_in_channels}",
+                self.hint_channels
+            );
+        }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let stem = self.stem.hold_all()?;
         let (base_stem, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
             base_model.stem_specs()?;
         let base_stem_ptr = base_stem[0];
@@ -957,8 +968,6 @@ impl QwenImageFunControlEngine {
         let mut cur = 0usize;
         let off_x_patch = cur;
         cur += align(b * s_img * base_img_in.in_features * 2);
-        let off_hint_full_bf16 = cur;
-        cur += align(b * self.hint_channels * h_lat * w_lat * 2);
         let off_hint_patch = cur;
         cur += align(b * s_img * self.control_img_in.in_features * 2);
         let off_base_img = cur;
@@ -1055,78 +1064,45 @@ impl QwenImageFunControlEngine {
             DType::F16 => 2,
             _ => 0,
         };
-        if hint_in_channels == self.hint_channels {
-            dk_patchify_3d_to_bf16(
-                hint_dev,
-                s_base.add(off_hint_patch) as *mut c_void,
+        // Pack before padding so the same kernel converts FP16, BF16 and FP32 hints.
+        let pad = hint_in_channels != self.hint_channels;
+        let packed = s_base.add(if pad { off_x_patch } else { off_hint_patch });
+        dk_patchify_3d_to_bf16(
+            hint_dev,
+            packed as *mut c_void,
+            b as i32,
+            hint_in_channels as i32,
+            1,
+            h_lat as i32,
+            w_lat as i32,
+            1,
+            2,
+            2,
+            hint_code,
+            stream,
+        );
+        if pad {
+            let cols = hint_in_channels * 4;
+            let width = self.control_img_in.in_features;
+            let dst = s_base.add(off_hint_patch) as *mut c_void;
+            dinkster_hal::memset_async(dst, 0, b * s_img * width * 2, stream)?;
+            dk_copy_2d_strided_bf16(
+                packed as *const c_void,
+                (s_img * cols) as i64,
+                cols as i64,
+                dst,
+                (s_img * width) as i64,
+                width as i64,
                 b as i32,
-                self.hint_channels as i32,
-                1,
-                h_lat as i32,
-                w_lat as i32,
-                1,
-                2,
-                2,
-                hint_code,
-                stream,
-            );
-        } else {
-            let hw = h_lat * w_lat;
-            let copy_ch = hint_in_channels.min(self.hint_channels);
-            dinkster_hal::memset_async(
-                s_base.add(off_hint_full_bf16) as *mut c_void,
-                0,
-                b * self.hint_channels * hw * 2,
-                stream,
-            )?;
-            if hint_dtype == DType::F32 {
-                // Cast `hint_dev` `[b * hint_in_channels * hw]` F32 -> BF16 into `off_x_patch` (reused) then copy per-batch!
-                dk_cast_f32_to_bf16(
-                    hint_dev as *const f32,
-                    s_base.add(off_x_patch) as *mut c_void,
-                    (b * hint_in_channels * hw) as i64,
-                    stream,
-                );
-                for bi in 0..b {
-                    dinkster_hal::d2d_copy_async(
-                        s_base.add(off_hint_full_bf16 + bi * self.hint_channels * hw * 2)
-                            as *mut c_void,
-                        s_base.add(off_x_patch + bi * hint_in_channels * hw * 2) as *const c_void,
-                        copy_ch * hw * 2,
-                        stream,
-                    )?;
-                }
-            } else {
-                for bi in 0..b {
-                    dinkster_hal::d2d_copy_async(
-                        s_base.add(off_hint_full_bf16 + bi * self.hint_channels * hw * 2)
-                            as *mut c_void,
-                        (hint_dev as *const u8).add(bi * hint_in_channels * hw * 2)
-                            as *const c_void,
-                        copy_ch * hw * 2,
-                        stream,
-                    )?;
-                }
-            }
-            dk_patchify_3d_to_bf16(
-                s_base.add(off_hint_full_bf16) as *const c_void,
-                s_base.add(off_hint_patch) as *mut c_void,
-                b as i32,
-                self.hint_channels as i32,
-                1,
-                h_lat as i32,
-                w_lat as i32,
-                1,
-                2,
-                2,
-                1,
+                s_img as i32,
+                cols as i32,
                 stream,
             );
         }
         exec_linear(
             &self.backend,
             &self.control_img_in,
-            stem.as_ptr(),
+            stem[0],
             s_base.add(off_hint_patch) as *const c_void,
             b * s_img,
             DType::BF16,
@@ -1865,7 +1841,7 @@ impl QwenImageFunControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -1883,7 +1859,7 @@ impl QwenImageFunControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_fun_controlnet",
-            self.stem_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -1918,7 +1894,7 @@ impl ParkableStage for QwenImageFunControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.stem_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1928,8 +1904,7 @@ impl ParkableStage for QwenImageFunControlEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped =
-            self.stem_vmm.resume()?;
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -3468,7 +3443,8 @@ impl MiniMaxH3FunControlEngine {
         if fits && !streaming {
             return Ok(());
         }
-        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg, true);
+        let new_wsl =
+            WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg, true);
         if fits
             && !self
                 .streamer
@@ -3916,8 +3892,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped =
-            self.stem_vmm.resume()?;
+        let mut mapped = self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
