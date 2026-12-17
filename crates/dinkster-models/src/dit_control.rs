@@ -3500,6 +3500,14 @@ impl MiniMaxH3FunControlEngine {
         self.schedule_table = table;
     }
 
+    pub(crate) fn check_hint(len: usize, shape: [usize; 4]) -> Result<()> {
+        crate::controlnet::check_input("MiniMax H3 Fun hint", len, &shape)?;
+        if shape[0] > 49 {
+            bail!("MiniMax H3 Fun accepts at most 49 channels");
+        }
+        Ok(())
+    }
+
     /// Patchifies `[C_in, T, H, W]` (`C_in <= 49`, e.g. `24` control-only or `49` `[control(24), visibility(1), masked(24)]`)
     /// into `[T * (H/2) * (W/2), 196]` F32 rows matching `MiniMaxH3FunControl.init_stream` (`patchify_video(1, 2, 2)`).
     pub fn prepare_control_latent_host_f32(
@@ -3510,14 +3518,7 @@ impl MiniMaxH3FunControlEngine {
         lat_h: usize,
         lat_w: usize,
     ) -> Result<()> {
-        crate::controlnet::check_input(
-            "MiniMax H3 Fun hint",
-            control_cthw_f32.len(),
-            &[c_in, vid_t, lat_h, lat_w],
-        )?;
-        if c_in > 49 {
-            bail!("MiniMax H3 Fun accepts at most 49 channels");
-        }
+        Self::check_hint(control_cthw_f32.len(), [c_in, vid_t, lat_h, lat_w])?;
         let h_pad = (lat_h + 1) & !1;
         let w_pad = (lat_w + 1) & !1;
         let h_tok = h_pad / 2;

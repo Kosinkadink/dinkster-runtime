@@ -1842,7 +1842,59 @@ struct H3FunLoadedSlot {
     engine: MiniMaxH3FunControlEngine,
     table: ControlScheduleDeviceTable,
     envelope: ControlSlotEnvelope,
-    prepared_dims: (usize, usize, usize),
+    hint: Arc<ConditioningBuffer>,
+    hint_shape: [usize; 4],
+    prepared_window: Option<(Vec<usize>, [f32; 4], [usize; 3])>,
+}
+
+impl H3FunLoadedSlot {
+    fn prepare_window(
+        &mut self,
+        step: &ActiveStepState,
+        dims: [usize; 3],
+        full_hw: Option<(usize, usize)>,
+    ) -> Result<()> {
+        let [c, t, h, w] = self.hint_shape;
+        let indices = step.active_t_indices.as_deref().unwrap_or_default();
+        let bounds = [step.y_norm.0, step.y_norm.1, step.x_norm.0, step.x_norm.1];
+        if step.total_frames.unwrap_or(t) != t
+            || full_hw.unwrap_or((h, w)) != (h, w)
+            || indices.iter().any(|&i| i >= t)
+        {
+            bail!("MiniMax-H3 Fun hint must match the video frame count, height and width");
+        }
+        if self
+            .prepared_window
+            .as_ref()
+            .is_some_and(|(ts, rect, size)| ts == indices && *rect == bounds && *size == dims)
+        {
+            return Ok(());
+        }
+        let crop;
+        let (values, size) = if indices.is_empty() && bounds == [0., 1., 0., 1.] {
+            (self.hint.as_slice(), [t, h, w])
+        } else {
+            crop = dinkster_nn::control_slots::slice_cond_volume_f32(
+                &self.hint,
+                1,
+                c,
+                t,
+                h,
+                w,
+                step.active_t_indices.as_deref(),
+                step.y_norm,
+                step.x_norm,
+            )?;
+            (crop.0.as_slice(), [crop.1, crop.2, crop.3])
+        };
+        if size != dims {
+            bail!("MiniMax-H3 Fun hint window {size:?} does not match video {dims:?}");
+        }
+        self.engine
+            .prepare_control_latent_host_f32(values, c, dims[0], dims[1], dims[2])?;
+        self.prepared_window = Some((indices.to_vec(), bounds, dims));
+        Ok(())
+    }
 }
 
 pub struct UnifiedMiniMaxH3Model {
@@ -1958,9 +2010,8 @@ impl UnifiedMiniMaxH3Model {
     fn sync_fun_hooks_for_lane_and_shape(
         &mut self,
         is_uncond_lane: bool,
-        vid_t: usize,
-        lat_h: usize,
-        lat_w: usize,
+        shape: DiffusionTensorShape,
+        full_hw: Option<(usize, usize)>,
     ) -> Result<()> {
         if self.fun_slots.is_empty() {
             return Ok(());
@@ -1974,15 +2025,13 @@ impl UnifiedMiniMaxH3Model {
                 pct,
                 1,
                 is_uncond_lane,
-                vid_t.max(1),
+                shape.f.max(1),
                 &self.step_state,
                 slot.engine.num_blocks().max(1),
                 None,
             )?;
             if act {
-                if slot.prepared_dims != (vid_t, lat_h, lat_w) {
-                    bail!("MiniMax-H3 Fun hint must match the video frame count, height and width");
-                }
+                slot.prepare_window(&self.step_state, [shape.f, shape.h, shape.w], full_hw)?;
                 slot.engine.set_active_lane_idx(0);
                 unsafe {
                     slot.engine
@@ -2261,14 +2310,17 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                         other
                     ),
                 };
-                let mut fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
-                fc_eng.prepare_control_latent_host_f32(&hint, c_in, t, h, w)?;
+                let hint_shape = [c_in, t, h, w];
+                MiniMaxH3FunControlEngine::check_hint(hint.len(), hint_shape)?;
+                let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
                 let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                 self.fun_slots.push(Box::new(H3FunLoadedSlot {
                     engine: fc_eng,
                     table,
                     envelope: spec.envelope,
-                    prepared_dims: (t, h, w),
+                    hint,
+                    hint_shape,
+                    prepared_window: None,
                 }));
             }
             Ok(())
@@ -2352,7 +2404,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 ));
             }
         }
-        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
         self.engine.forward_raw_velocity_device(
             &refined,
             &tags,
@@ -2445,7 +2497,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                     .eval_context_noise_aug(self.step_state.percent, h3_cond.audio_cond_noise_aug);
             }
         }
-        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
         self.engine.forward_raw_velocity(
             &refined,
             &tags,
