@@ -1160,10 +1160,34 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             16384,
             64 << 20,
         )?;
+        ctx1.cancel();
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            match Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags) {
+                Err(err) if err.is::<dinkster_hal::RequestCancelledError>() => {}
+                Err(err) => return Err(err),
+                Ok(_) => bail!("encoder ignored a cancelled second rank"),
+            }
+        }
+        ctx1.clear_cancel();
         let tp_short = {
             let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
             Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags)?
         };
+        drop(clique);
+        ctx1 = ExecutionContext::new_lane(&be1)?;
+        let clique = MultiGpuCommClique::new(
+            vec![Arc::clone(ctx0.backend()), Arc::clone(ctx1.backend())],
+            16384,
+            64 << 20,
+        )?;
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            let retry = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags)?;
+            if retry.hidden_states != tp_short.hidden_states {
+                bail!("replacing one encoder lane changed the prompt output");
+            }
+        }
         let tp_chk = {
             let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
             Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?

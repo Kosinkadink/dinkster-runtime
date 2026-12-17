@@ -1541,9 +1541,7 @@ impl Qwen3VlEncoder {
         ctx.ws.upload_slice(off_cos, cos_slice, stream)?;
         ctx.ws.upload_slice(off_sin, sin_slice, stream)?;
 
-        // A context's first pass over a prompt of this length launches the first layer's
-        // products once before any rank waits for another (`prewarm_linear_row_tp`), and the
-        // ranks then meet at `ready_bar`. Later passes queue their kernels without meeting.
+        // A replacement lane may need to warm up while its peers are already warm.
         let prewarms = ctx.mark_prewarmed(((seq_len as u64) << 16) | (p as u64));
 
         let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
@@ -1660,6 +1658,8 @@ impl Qwen3VlEncoder {
                         s_ptr,
                     )?;
                     be.sync_compute()?;
+                }
+                if i == 0 {
                     if let Some(bar) = ready_bar {
                         bar.wait();
                     }
@@ -1836,15 +1836,31 @@ impl Qwen3VlEncoder {
         token_ids: &[i64],
         token_tags: &[i64],
     ) -> Result<TextEncodeOutput> {
-        if ranks_and_ctxs.is_empty() {
-            bail!("encode_tp_workgroup requires at least 1 TP rank");
+        let n_ranks = ranks_and_ctxs.len();
+        if n_ranks != clique.world_size() {
+            bail!(
+                "expected {} encoder ranks, got {n_ranks}",
+                clique.world_size()
+            );
         }
-        if ranks_and_ctxs.len() == 1 {
+        let enc0 = ranks_and_ctxs[0].0;
+        // Reject an incomplete workgroup before a peer can enter a collective.
+        for (rank, (enc, ctx)) in ranks_and_ctxs.iter().enumerate() {
+            ctx.check_cancelled()?;
+            let device = clique.backend(rank).device_ordinal();
+            if enc.tp.world_size != n_ranks
+                || enc.tp.rank != rank
+                || enc.ckpt_path != enc0.ckpt_path
+                || enc.backend.device_ordinal() != device
+                || ctx.backend().device_ordinal() != device
+            {
+                bail!("encoder rank {rank} does not match its checkpoint, shard or device");
+            }
+        }
+        if n_ranks == 1 {
             let (enc, ctx) = &mut ranks_and_ctxs[0];
             return enc.encode_with_context(ctx, token_ids, token_tags);
         }
-        let n_ranks = ranks_and_ctxs.len();
-        let enc0 = ranks_and_ctxs[0].0;
         let shared_embed = gather_embeddings_bf16(&enc0.st, &enc0.arch, token_ids)?;
         let (shared_cos, shared_sin) = build_rope_tables_1d_range(
             0,
