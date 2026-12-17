@@ -35,6 +35,31 @@ pub mod wan;
 pub mod wan_ext;
 pub mod wan_vae;
 
+use dinkster_nn::shared_host::DiskSourceStamp;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+type HostRegistry<T> = OnceLock<Mutex<std::collections::HashMap<DiskSourceStamp, Weak<T>>>>;
+
+// Publish only the owner under the registry lock. Each owner serializes its
+// own checkpoint reads so unrelated models can load concurrently.
+fn shared_host_owner<T: dinkster_hal::HostRamReclaimer + 'static>(
+    registry: &HostRegistry<T>,
+    path: &std::path::Path,
+    create: impl FnOnce(DiskSourceStamp) -> T,
+) -> anyhow::Result<Arc<T>> {
+    let source = DiskSourceStamp::capture(path)?;
+    let mut owners = registry.get_or_init(Default::default).lock().unwrap();
+    owners.retain(|_, owner| owner.strong_count() > 0);
+    if let Some(owner) = owners.get(&source).and_then(Weak::upgrade) {
+        return Ok(owner);
+    }
+    let owner = Arc::new(create(source.clone()));
+    let holder: Arc<dyn dinkster_hal::HostRamReclaimer> = owner.clone();
+    dinkster_hal::HostRamPool::global().register_holder(Arc::downgrade(&holder));
+    owners.insert(source, Arc::downgrade(&owner));
+    Ok(owner)
+}
+
 // Stems mix quantized projections with BF16 norms, convolutions and embeddings.
 // Count only the selected modules, even in checkpoints containing other models.
 fn stem_capacity(

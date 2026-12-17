@@ -62,7 +62,26 @@ def main() -> None:
         assert edited[0] != velocities[0]
         silent, no_audio = h3.forward_velocity_buffer(vx, None, refined, 0.75)
         assert no_audio is None
+        h3.park_to_host()
+        held = backend.host_ram_pool_stats()["held_host_bytes"]
+        assert backend.release_host_ram(held) == held > 0
+        assert h3.forward_velocity_buffer(vx, ax, refined, 0.75) == velocities
         h3.close()
+
+        unpruned = dr.DinksterH3Engine(backend, diffusion / "research-data3/minimax_h3_fl2va_int8_convrot.safetensors")
+        unpruned.prehoist_sigmas([0.75, 0.65])
+        original = unpruned.forward_velocity_buffer(vx, ax, refined, 0.75)
+        unpruned.park_to_host()
+        held = backend.host_ram_pool_stats()["held_host_bytes"]
+        unpruned.prehoist_sigmas([0.75])
+        assert backend.host_ram_pool_stats()["held_host_bytes"] < held
+        evicted = backend.host_ram_pool_stats()["tier2_evicted_bytes"]
+        assert backend.release_host_ram(1) > 0
+        assert backend.host_ram_pool_stats()["tier2_evicted_bytes"] == evicted
+        backend.release_host_ram(held)
+        assert backend.host_ram_pool_stats()["held_host_bytes"] == 0
+        assert unpruned.forward_velocity_buffer(vx, ax, refined, 0.75) == original
+        unpruned.close()
 
         lv = memoryview(array("f", ((i % 17 - 8) / 8 for i in range(128 * 2 * 8 * 12))))
         lv = lv.cast("B").cast("f", (1, 128, 2, 8, 12))

@@ -31,11 +31,11 @@ use dinkster_samplers::{
 };
 use half::bf16;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const LTX2_NUM_LAYERS: usize = 48;
@@ -1016,28 +1016,14 @@ struct Ltx2AdaBank {
 
 impl Ltx2AdaBank {
     fn shared(st: &SafetensorsFile) -> Result<Arc<Self>> {
-        static BANKS: OnceLock<Mutex<HashMap<DiskSourceStamp, Weak<Ltx2AdaBank>>>> =
-            OnceLock::new();
-        let source = DiskSourceStamp::capture(st.path())?;
-        let mut banks = BANKS.get_or_init(Default::default).lock().unwrap();
-        banks.retain(|_, bank| bank.strong_count() > 0);
-        if let Some(bank) = banks.get(&source).and_then(Weak::upgrade) {
-            drop(banks);
-            bank.weights(Some(st))?;
-            return Ok(bank);
-        }
-        let pool = HostRamPool::global();
-        let bank = Arc::new(Self {
-            source: source.clone(),
+        static BANKS: crate::HostRegistry<Ltx2AdaBank> = OnceLock::new();
+        let bank = crate::shared_host_owner(&BANKS, st.path(), |source| Self {
+            source,
             weights: Mutex::new(None),
             cache: Mutex::default(),
             precomputing: Mutex::new(()),
-            last_use: AtomicU64::new(pool.next_tick()),
-        });
-        let holder: Arc<dyn HostRamReclaimer> = bank.clone();
-        pool.register_holder(Arc::downgrade(&holder));
-        banks.insert(source, Arc::downgrade(&bank));
-        drop(banks);
+            last_use: AtomicU64::new(HostRamPool::global().next_tick()),
+        })?;
         bank.weights(Some(st))?;
         Ok(bank)
     }
