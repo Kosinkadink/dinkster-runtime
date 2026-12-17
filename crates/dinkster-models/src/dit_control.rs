@@ -938,7 +938,7 @@ impl QwenImageFunControlEngine {
         let stem = self.stem_vmm.pin()?;
         let (base_stem, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
             base_model.stem_specs()?;
-        let base_stem_ptr = base_stem.as_ptr();
+        let base_stem_ptr = base_stem[0];
         let h_len = (h_lat + 1) / 2;
         let w_len = (w_lat + 1) / 2;
         let s_img = h_len * w_len;

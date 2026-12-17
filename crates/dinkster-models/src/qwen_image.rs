@@ -9,7 +9,7 @@
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
 use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16,
     dk_fp8_pvskip_attn_bf16, dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
@@ -19,14 +19,13 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -226,7 +225,7 @@ struct QwenImageBlockHookIds {
 
 pub struct QwenImageEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: ResidentWeights,
+    stem_head: BlockStreamer,
     parked: bool,
 
     in_channels: usize,
@@ -316,14 +315,56 @@ impl QwenImageEngine {
         let axes_dim = vec![16usize, 56, 56];
         let theta = 10000.0f64;
 
-        let mut stem_builder = BlobBuilder::with_capacity(128 << 20);
-        let img_in = pack_linear(
-            st,
-            &format!("{pfx}img_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+        let linears = [
+            "img_in",
+            "txt_in",
+            "time_text_embed.timestep_embedder.linear_1",
+            "time_text_embed.timestep_embedder.linear_2",
+            "norm_out.linear",
+            "proj_out",
+        ]
+        .map(|name| format!("{pfx}{name}"));
+        let norm = format!("{pfx}txt_norm.weight");
+        let addition = format!("{pfx}time_text_embed.addition_t_embedding.weight");
+        let mut stem_cap = st.bf16_byte_len(&norm)?.next_multiple_of(256);
+        if st.contains(&addition) {
+            stem_cap += st.bf16_byte_len(&addition)?.next_multiple_of(256);
+        }
+        for name in &linears {
+            stem_cap += estimate_packed_linear_bytes(st, name, DType::BF16)?;
+        }
+        let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_image.stem_head",
+            &[stem_cap],
+            0,
+            move |st, _, writer| {
+                let [img, txt, time1, time2, norm_out, proj] = &linears;
+                Ok((
+                    pack_linear(st, img, DType::BF16, None, writer)?,
+                    pack_bf16_vec_weight(st, &norm, writer)?,
+                    pack_linear(st, txt, DType::BF16, None, writer)?,
+                    pack_linear(st, time1, DType::BF16, None, writer)?,
+                    pack_linear(st, time2, DType::BF16, None, writer)?,
+                    st.contains(&addition)
+                        .then(|| pack_bf16_vec_weight(st, &addition, writer))
+                        .transpose()?,
+                    pack_linear(st, norm_out, DType::BF16, None, writer)?,
+                    pack_linear(st, proj, DType::BF16, None, writer)?,
+                ))
+            },
         )?;
+        let (
+            img_in,
+            txt_norm_off,
+            txt_in,
+            time_linear_1,
+            time_linear_2,
+            addition_t_emb_off,
+            norm_out_linear,
+            proj_out,
+        ) = specs.pop().context("missing Qwen-Image stem")?;
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
 
@@ -335,72 +376,8 @@ impl QwenImageEngine {
         }
         let num_heads = dim / head_dim;
 
-        let txt_norm_off =
-            pack_bf16_vec_weight(st, &format!("{pfx}txt_norm.weight"), &mut stem_builder)?;
-        let txt_in = pack_linear(
-            st,
-            &format!("{pfx}txt_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
         let joint_attention_dim = txt_in.in_features;
-
-        let time_linear_1 = pack_linear(
-            st,
-            &format!("{pfx}time_text_embed.timestep_embedder.linear_1"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let time_linear_2 = pack_linear(
-            st,
-            &format!("{pfx}time_text_embed.timestep_embedder.linear_2"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let add_t_key = format!("{pfx}time_text_embed.addition_t_embedding.weight");
-        let addition_t_emb_off = if st.contains(&add_t_key) {
-            Some(pack_bf16_vec_weight(st, &add_t_key, &mut stem_builder)?)
-        } else {
-            None
-        };
-
-        let norm_out_linear = pack_linear(
-            st,
-            &format!("{pfx}norm_out.linear"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let proj_out = pack_linear(
-            st,
-            &format!("{pfx}proj_out"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
         let out_channels = proj_out.out_features / (patch_size * patch_size);
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
-        {
-            let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
-            let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-            let stream = backend.compute_stream();
-            let mut off = 0usize;
-            while off < stem_vec.len() {
-                let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(
-                    &mut pinned.as_mut_slice()[..take],
-                    &stem_vec[off..off + take],
-                );
-                stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-                backend.sync_compute()?;
-                off += take;
-            }
-        }
 
         let mut num_layers = 0usize;
         while st.contains(&format!(
@@ -417,16 +394,13 @@ impl QwenImageEngine {
             block_caps.push(estimate_qwen_image_block_cap(st, pfx, idx)?);
         }
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "qwen_image.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| pack_qwen_image_block(st, pfx, idx, writer),
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_qwen_image_block(st, pfx, idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, idx, writer| pack_qwen_image_block(st, pfx, idx, writer),
         )?;
 
         let mlp_hidden_dim = blocks
@@ -594,7 +568,7 @@ impl QwenImageEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_head_vmm,
+            stem_head,
             parked: false,
             in_channels,
             out_channels,
@@ -681,7 +655,7 @@ impl QwenImageEngine {
     pub(crate) fn stem_specs(
         &self,
     ) -> Result<(
-        PinnedWeights,
+        ResidentPtrs,
         &LinearSpec,
         usize,
         &LinearSpec,
@@ -689,7 +663,7 @@ impl QwenImageEngine {
         &LinearSpec,
     )> {
         Ok((
-            self.stem_head_vmm.pin()?,
+            self.stem_head.hold_all()?,
             &self.img_in,
             self.txt_norm_off,
             &self.txt_in,
@@ -748,7 +722,7 @@ impl QwenImageEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_head_vmm.mapped_bytes()
+        self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -1094,7 +1068,7 @@ impl QwenImageEngine {
         x_patch_off: f32,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -1190,7 +1164,7 @@ impl QwenImageEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
@@ -2252,7 +2226,7 @@ impl QwenImageEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_image_dit",
-            self.stem_head_vmm.len_bytes(),
+            self.stem_head.block_caps_bytes()[0],
             scratch_estimate_bytes,
             self.streamer.block_caps_bytes(),
         )
@@ -2291,7 +2265,7 @@ impl ParkableStage for QwenImageEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += self.stem_head_vmm.park()?;
+        freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2302,7 +2276,7 @@ impl ParkableStage for QwenImageEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_head_vmm.resume()?;
+        mapped += self.stem_head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
