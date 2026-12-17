@@ -1171,11 +1171,9 @@ class DinksterDaemonClient:
         image: Any,
         *,
         target_size: int | None = None,
-        score_threshold: float | None = None,
-        point_prompts: list[list[float]] | None = None,
-        box_prompt: list[float] | None = None,
         **extra_header: Any,
     ) -> DaemonResponse:
+        """Return a normalized relative depth map from Depth Anything V2."""
         wt = image if isinstance(image, WireTensor) else WireTensor.from_array("image", image, stream="comfy.IMAGE")
         hdr: dict[str, Any] = {
             "op": "vision_preprocess",
@@ -1183,12 +1181,6 @@ class DinksterDaemonClient:
         }
         if target_size is not None:
             hdr["target_size"] = int(target_size)
-        if score_threshold is not None:
-            hdr["score_threshold"] = float(score_threshold)
-        if point_prompts is not None:
-            hdr["point_prompts"] = point_prompts
-        if box_prompt is not None:
-            hdr["box_prompt"] = box_prompt
         hdr.update(extra_header)
         return self.request(hdr, [wt])
 

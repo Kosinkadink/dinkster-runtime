@@ -42,7 +42,7 @@ use dinkster_models::{
     upscale::{PixelUpscaleEngine, SeedVr2ColorFixMode, SeedVr2RestorerEngine},
     video_vae_ext::{HunyuanVideoVaeEngine, SeedVr2VaeEngine},
     vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
-    vision_preprocessors::{VisionPreprocessParams, VisionPreprocessorEngine},
+    vision_preprocessors::{VisionPreprocessParams, VisionPreprocessorEngine, VisionPreprocessorKind},
     wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
@@ -4785,11 +4785,12 @@ impl DaemonState {
         t_req: Instant,
     ) -> Result<Value> {
         let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let cache_hit = self.vision_preprocessor_engines.contains_key(&digest);
+        let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+        VisionPreprocessorKind::supported(&st_arc)?;
         let be = self.ensure_backend()?;
         let mut freed = self.park_lru_for_stage("vision_preprocessor", &digest, Some(&canon))?;
-        let cache_hit = self.vision_preprocessor_engines.contains_key(&digest);
         if !cache_hit {
-            let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
             let eng = match VisionPreprocessorEngine::from_archive(&be, &st_arc) {
                 Ok(e) => e,
                 Err(_first_err) => {
@@ -4821,61 +4822,15 @@ impl DaemonState {
             .get("target_size")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        let score_threshold = req
-            .get("score_threshold")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32);
-        let mut point_prompts_norm = Vec::new();
-        if let Some(arr) = req.get("point_prompts").and_then(|v| v.as_array()) {
-            for pt in arr {
-                if let Some(pa) = pt.as_array() {
-                    if pa.len() >= 2 {
-                        let px = pa[0].as_f64().unwrap_or(0.5) as f32;
-                        let py = pa[1].as_f64().unwrap_or(0.5) as f32;
-                        point_prompts_norm.push([px, py]);
-                    }
-                }
-            }
-        }
-        let box_prompt_norm = req.get("box_prompt").and_then(|v| v.as_array()).and_then(|a| {
-            if a.len() >= 4 {
-                Some([
-                    a[0].as_f64()? as f32,
-                    a[1].as_f64()? as f32,
-                    a[2].as_f64()? as f32,
-                    a[3].as_f64()? as f32,
-                ])
-            } else {
-                None
-            }
-        });
-        let params = VisionPreprocessParams {
-            target_size,
-            score_threshold,
-            point_prompts_norm,
-            box_prompt_norm,
-        };
+        let params = VisionPreprocessParams { target_size };
 
         let t_exec = Instant::now();
         let st = self.vision_preprocessor_engines.get_mut(&digest).unwrap();
         let out = st.engine.forward_image_f32(&img, &img_shape, &params)?;
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
-        if let Some((pm, psh)) = out.primary_map {
-            resp_payload.push_f32("primary_map", "comfy.IMAGE", psh, &pm);
-        }
-        if let Some((sm, ssh)) = out.secondary_map {
-            resp_payload.push_f32("secondary_map", "comfy.MASK", ssh, &sm);
-        }
-        if let Some((det, dsh)) = out.detections {
-            resp_payload.push_f32("detections", "comfy.DETECTIONS", dsh, &det);
-        }
-        if let Some((kps, ksh)) = out.keypoints {
-            resp_payload.push_f32("keypoints", "comfy.KEYPOINTS", ksh, &kps);
-        }
-        if let Some((pv, vsh)) = out.params_vec {
-            resp_payload.push_f32("params_vec", "comfy.PARAMS", vsh, &pv);
-        }
+        let (map, shape) = out.primary_map;
+        resp_payload.push_f32("primary_map", "comfy.IMAGE", shape, &map);
 
         Ok(json!({
             "ok": true,
