@@ -150,29 +150,6 @@ unsafe fn run_lin_bf16(
     )
 }
 
-fn pack_dense_bf16_raw_linear(
-    w_bf16: &[bf16],
-    out_features: usize,
-    in_features: usize,
-    b_f32: Option<&[f32]>,
-    blob: &mut BlobBuilder,
-) -> LinearSpec {
-    let w_off = blob.push_pod(w_bf16);
-    let bias_off = b_f32.map(|b| {
-        let bb: Vec<bf16> = b.iter().map(|&v| bf16::from_f32(v)).collect();
-        blob.push_pod(&bb)
-    });
-    LinearSpec {
-        out_features,
-        in_features,
-        encoding: LinearEncoding::Dense {
-            dtype: DType::BF16,
-            w_off,
-            bias_off,
-        },
-    }
-}
-
 // ============================================================================
 // 1. Trellis 2 (`SparseStructureFlowModel` & `SLatFlowModel` + 3D VAEs)
 // ============================================================================
@@ -1809,13 +1786,49 @@ enum Hy3dArch {
     },
 }
 
+fn pack_hy3d_norm(
+    st: &SafetensorsFile,
+    prefix: &str,
+    blob: &mut impl BlobSink,
+) -> Result<(usize, usize)> {
+    let mut push = |name: &str| -> Result<usize> {
+        let key = format!("{prefix}.{name}");
+        blob.push_made(st.meta(&key)?.numel() * 2, || st.read_bf16_bytes(&key))
+    };
+    Ok((push("weight")?, push("bias")?))
+}
+
+struct Hy3dLayout {
+    is_v21: bool,
+    in_channels: usize,
+    context_dim: usize,
+    arch: Hy3dArch,
+}
+
+impl HostSpec for Hy3dLayout {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let mut measure = WindowBlobSink::measure();
+        let mut bytes = 0;
+        Hunyuan3DEngine::pack(st, &mut measure, |key| {
+            bytes += st.meta(key)?.numel() * size_of::<f32>();
+            Ok(Vec::new())
+        })?;
+        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+        let spec = Hunyuan3DEngine::pack(st, &mut WindowBlobSink::measure(), |key| {
+            Ok(st.read_f32_vec(key)?)
+        })?;
+        Ok((spec, bytes, measure.next_offset()))
+    }
+}
+
 pub struct Hunyuan3DEngine {
     backend: Arc<CudaBackend>,
     pub is_v21: bool,
     pub in_channels: usize,
     pub context_dim: usize,
-    arch: Hy3dArch,
-    weights_vmm: ResidentWeights,
+    num_blocks: usize,
+    host: Arc<CheckpointHost<Hy3dLayout>>,
+    weights: BlockStreamer,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -1833,120 +1846,69 @@ impl Hunyuan3DEngine {
     fn pack_norm_scale_or_weight_bf16(
         st: &SafetensorsFile,
         pfx: &str,
-        blob: &mut BlobBuilder,
+        blob: &mut impl BlobSink,
     ) -> Result<usize> {
         let k = if st.contains(&format!("{pfx}.scale")) {
             format!("{pfx}.scale")
         } else {
             format!("{pfx}.weight")
         };
-        let v: Vec<bf16> = st
-            .read_f32_vec(&k)?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        Ok(blob.push_pod(&v))
+        blob.push_made(st.meta(&k)?.numel() * 2, || st.read_bf16_bytes(&k))
     }
 
-    fn pack_uninterleaved_v21_qkv(
+    fn pack_v21_attention(
         st: &SafetensorsFile,
-        apfx: &str,
-        num_heads: usize,
+        prefix: &str,
+        parts: &[&str],
+        heads: usize,
         head_dim: usize,
-        blob: &mut BlobBuilder,
+        blob: &mut impl BlobSink,
     ) -> Result<LinearSpec> {
-        let d = num_heads * head_dim;
-        let in_d = st.meta(&format!("{apfx}.to_q.weight"))?.shape[1];
-        let mut combined_w = Vec::with_capacity(3 * d * in_d);
-        combined_w.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_q.weight"))?);
-        combined_w.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_k.weight"))?);
-        combined_w.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_v.weight"))?);
-        let has_b = st.contains(&format!("{apfx}.to_q.bias"));
-        let combined_b = if has_b {
-            let mut b = Vec::with_capacity(3 * d);
-            b.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_q.bias"))?);
-            b.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_k.bias"))?);
-            b.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_v.bias"))?);
-            Some(b)
-        } else {
-            None
-        };
-
-        // Reorder rows `(h, slot, dh)` -> `(slot, h, dh)` so Q=[0..D], K=[D..2D], V=[2D..3D]:
-        let mut perm_w = vec![bf16::from_f32(0.0); 3 * d * in_d];
-        let mut perm_b = combined_b.as_ref().map(|_| vec![0.0f32; 3 * d]);
-        for h in 0..num_heads {
-            for slot in 0..3 {
-                for dh in 0..head_dim {
-                    let src_r = (h * 3 + slot) * head_dim + dh;
-                    let dst_r = (slot * num_heads + h) * head_dim + dh;
-                    for col in 0..in_d {
-                        perm_w[dst_r * in_d + col] = bf16::from_f32(combined_w[src_r * in_d + col]);
-                    }
-                    if let (Some(ref sb), Some(ref mut db)) = (&combined_b, &mut perm_b) {
-                        db[dst_r] = sb[src_r];
+        let first = format!("{prefix}.to_{}", parts[0]);
+        let cols = st.meta(&format!("{first}.weight"))?.shape[1];
+        let width = heads * head_dim;
+        let mut reorder = |name: &str, columns: usize| -> Result<usize> {
+            let stride = head_dim * columns * 2;
+            let (offset, dst) = blob.alloc_aligned_slice(parts.len() * heads * stride);
+            // The concatenated checkpoint rows are head-major. Write each part directly
+            // into the slot-major projection without a second combined weight matrix.
+            for (part, suffix) in parts.iter().enumerate() {
+                let key = format!("{prefix}.to_{suffix}.{name}");
+                if st.meta(&key)?.numel() != width * columns {
+                    bail!("Unexpected Hunyuan3D projection size for {key}");
+                }
+                if !dst.is_empty() {
+                    let src = st.read_bf16_bytes(&key)?;
+                    for (i, chunk) in src.chunks_exact(stride).enumerate() {
+                        let index = part * heads + i;
+                        let start = (index % parts.len() * heads + index / parts.len()) * stride;
+                        dst[start..start + stride].copy_from_slice(chunk);
                     }
                 }
             }
-        }
-        Ok(pack_dense_bf16_raw_linear(
-            &perm_w,
-            3 * d,
-            in_d,
-            perm_b.as_deref(),
-            blob,
-        ))
-    }
-
-    fn pack_uninterleaved_v21_kv(
-        st: &SafetensorsFile,
-        apfx: &str,
-        num_heads: usize,
-        head_dim: usize,
-        blob: &mut BlobBuilder,
-    ) -> Result<LinearSpec> {
-        let d = num_heads * head_dim;
-        let in_d = st.meta(&format!("{apfx}.to_k.weight"))?.shape[1];
-        let mut combined_w = Vec::with_capacity(2 * d * in_d);
-        combined_w.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_k.weight"))?);
-        combined_w.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_v.weight"))?);
-        let has_b = st.contains(&format!("{apfx}.to_k.bias"));
-        let combined_b = if has_b {
-            let mut b = Vec::with_capacity(2 * d);
-            b.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_k.bias"))?);
-            b.extend_from_slice(&st.read_f32_vec(&format!("{apfx}.to_v.bias"))?);
-            Some(b)
-        } else {
-            None
+            Ok(offset)
         };
-        let mut perm_w = vec![bf16::from_f32(0.0); 2 * d * in_d];
-        let mut perm_b = combined_b.as_ref().map(|_| vec![0.0f32; 2 * d]);
-        for h in 0..num_heads {
-            for slot in 0..2 {
-                for dh in 0..head_dim {
-                    let src_r = (h * 2 + slot) * head_dim + dh;
-                    let dst_r = (slot * num_heads + h) * head_dim + dh;
-                    for col in 0..in_d {
-                        perm_w[dst_r * in_d + col] = bf16::from_f32(combined_w[src_r * in_d + col]);
-                    }
-                    if let (Some(ref sb), Some(ref mut db)) = (&combined_b, &mut perm_b) {
-                        db[dst_r] = sb[src_r];
-                    }
-                }
-            }
-        }
-        Ok(pack_dense_bf16_raw_linear(
-            &perm_w,
-            2 * d,
-            in_d,
-            perm_b.as_deref(),
-            blob,
-        ))
+        let w_off = reorder("weight", cols)?;
+        let bias_off = st
+            .contains(&format!("{first}.bias"))
+            .then(|| reorder("bias", 1))
+            .transpose()?;
+        Ok(LinearSpec {
+            out_features: parts.len() * width,
+            in_features: cols,
+            encoding: LinearEncoding::Dense {
+                dtype: DType::BF16,
+                w_off,
+                bias_off,
+            },
+        })
     }
 
-    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
-        let mut blob = BlobBuilder::with_capacity(4 << 30);
-
+    fn pack<S: BlobSink>(
+        st: &SafetensorsFile,
+        blob: &mut S,
+        mut load: impl FnMut(&str) -> Result<Vec<f32>>,
+    ) -> Result<Hy3dLayout> {
         let is_v20 = st.contains("model.latent_in.weight") || st.contains("latent_in.weight");
         let (is_v21, in_channels, context_dim, arch) = if is_v20 {
             let pfx = if st.contains("model.latent_in.weight") {
@@ -1972,19 +1934,18 @@ impl Hunyuan3DEngine {
                 .meta(&format!("{pfx}double_blocks.0.img_mlp.0.weight"))?
                 .shape[0];
 
-            let latent_in =
-                pack_linear(st, &format!("{pfx}latent_in"), DType::BF16, None, &mut blob)?;
-            let cond_in = pack_linear(st, &format!("{pfx}cond_in"), DType::BF16, None, &mut blob)?;
-            let time_l0_w = st.read_f32_vec(&format!("{pfx}time_in.in_layer.weight"))?;
-            let time_l0_b = st.read_f32_vec(&format!("{pfx}time_in.in_layer.bias"))?;
-            let time_l2_w = st.read_f32_vec(&format!("{pfx}time_in.out_layer.weight"))?;
-            let time_l2_b = st.read_f32_vec(&format!("{pfx}time_in.out_layer.bias"))?;
+            let latent_in = pack_linear(st, &format!("{pfx}latent_in"), DType::BF16, None, blob)?;
+            let cond_in = pack_linear(st, &format!("{pfx}cond_in"), DType::BF16, None, blob)?;
+            let time_l0_w = load(&format!("{pfx}time_in.in_layer.weight"))?;
+            let time_l0_b = load(&format!("{pfx}time_in.in_layer.bias"))?;
+            let time_l2_w = load(&format!("{pfx}time_in.out_layer.weight"))?;
+            let time_l2_b = load(&format!("{pfx}time_in.out_layer.bias"))?;
             let guidance_mlp = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
                 Some((
-                    st.read_f32_vec(&format!("{pfx}guidance_in.in_layer.weight"))?,
-                    st.read_f32_vec(&format!("{pfx}guidance_in.in_layer.bias"))?,
-                    st.read_f32_vec(&format!("{pfx}guidance_in.out_layer.weight"))?,
-                    st.read_f32_vec(&format!("{pfx}guidance_in.out_layer.bias"))?,
+                    load(&format!("{pfx}guidance_in.in_layer.weight"))?,
+                    load(&format!("{pfx}guidance_in.in_layer.bias"))?,
+                    load(&format!("{pfx}guidance_in.out_layer.weight"))?,
+                    load(&format!("{pfx}guidance_in.out_layer.bias"))?,
                 ))
             } else {
                 None
@@ -2000,91 +1961,67 @@ impl Hunyuan3DEngine {
                         &format!("{dp}.img_mod.lin"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
                     img_qkv: pack_linear(
                         st,
                         &format!("{dp}.img_attn.qkv"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
                     img_q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.img_attn.norm.query_norm"),
-                        &mut blob,
+                        blob,
                     )?,
                     img_k_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.img_attn.norm.key_norm"),
-                        &mut blob,
+                        blob,
                     )?,
                     img_proj: pack_linear(
                         st,
                         &format!("{dp}.img_attn.proj"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
-                    img_mlp0: pack_linear(
-                        st,
-                        &format!("{dp}.img_mlp.0"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
-                    img_mlp2: pack_linear(
-                        st,
-                        &format!("{dp}.img_mlp.2"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
+                    img_mlp0: pack_linear(st, &format!("{dp}.img_mlp.0"), DType::BF16, None, blob)?,
+                    img_mlp2: pack_linear(st, &format!("{dp}.img_mlp.2"), DType::BF16, None, blob)?,
                     txt_mod_lin: pack_linear(
                         st,
                         &format!("{dp}.txt_mod.lin"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
                     txt_qkv: pack_linear(
                         st,
                         &format!("{dp}.txt_attn.qkv"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
                     txt_q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.txt_attn.norm.query_norm"),
-                        &mut blob,
+                        blob,
                     )?,
                     txt_k_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.txt_attn.norm.key_norm"),
-                        &mut blob,
+                        blob,
                     )?,
                     txt_proj: pack_linear(
                         st,
                         &format!("{dp}.txt_attn.proj"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
-                    txt_mlp0: pack_linear(
-                        st,
-                        &format!("{dp}.txt_mlp.0"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
-                    txt_mlp2: pack_linear(
-                        st,
-                        &format!("{dp}.txt_mlp.2"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
+                    txt_mlp0: pack_linear(st, &format!("{dp}.txt_mlp.0"), DType::BF16, None, blob)?,
+                    txt_mlp2: pack_linear(st, &format!("{dp}.txt_mlp.2"), DType::BF16, None, blob)?,
                 });
                 di += 1;
             }
@@ -2099,32 +2036,20 @@ impl Hunyuan3DEngine {
                         &format!("{sp}.modulation.lin"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?,
-                    linear1: pack_linear(
-                        st,
-                        &format!("{sp}.linear1"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
+                    linear1: pack_linear(st, &format!("{sp}.linear1"), DType::BF16, None, blob)?,
                     q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{sp}.norm.query_norm"),
-                        &mut blob,
+                        blob,
                     )?,
                     k_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{sp}.norm.key_norm"),
-                        &mut blob,
+                        blob,
                     )?,
-                    linear2: pack_linear(
-                        st,
-                        &format!("{sp}.linear2"),
-                        DType::BF16,
-                        None,
-                        &mut blob,
-                    )?,
+                    linear2: pack_linear(st, &format!("{sp}.linear2"), DType::BF16, None, blob)?,
                 });
                 si += 1;
             }
@@ -2134,14 +2059,14 @@ impl Hunyuan3DEngine {
                 &format!("{pfx}final_layer.adaLN_modulation.1"),
                 DType::BF16,
                 None,
-                &mut blob,
+                blob,
             )?;
             let final_linear = pack_linear(
                 st,
                 &format!("{pfx}final_layer.linear"),
                 DType::BF16,
                 None,
-                &mut blob,
+                blob,
             )?;
 
             (
@@ -2187,36 +2112,16 @@ impl Hunyuan3DEngine {
                 .shape[0];
             let num_heads = hidden_size / head_dim;
 
-            let x_embedder = pack_linear(
-                st,
-                &format!("{pfx}x_embedder"),
-                DType::BF16,
-                None,
-                &mut blob,
-            )?;
-            let t_l0_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.weight"))?;
-            let t_l0_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.bias"))?;
-            let t_l2_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.weight"))?;
-            let t_l2_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.bias"))?;
+            let x_embedder = pack_linear(st, &format!("{pfx}x_embedder"), DType::BF16, None, blob)?;
+            let t_l0_w = load(&format!("{pfx}t_embedder.mlp.0.weight"))?;
+            let t_l0_b = load(&format!("{pfx}t_embedder.mlp.0.bias"))?;
+            let t_l2_w = load(&format!("{pfx}t_embedder.mlp.2.weight"))?;
+            let t_l2_b = load(&format!("{pfx}t_embedder.mlp.2.bias"))?;
             let t_cond_k = format!("{pfx}t_embedder.cond_proj.weight");
             let t_cond_proj_w = if st.contains(&t_cond_k) {
-                Some(st.read_f32_vec(&t_cond_k)?)
+                Some(load(&t_cond_k)?)
             } else {
                 None
-            };
-
-            let pack_ln = |k_pfx: &str, b: &mut BlobBuilder| -> Result<(usize, usize)> {
-                let w: Vec<bf16> = st
-                    .read_f32_vec(&format!("{k_pfx}.weight"))?
-                    .into_iter()
-                    .map(bf16::from_f32)
-                    .collect();
-                let bv: Vec<bf16> = st
-                    .read_f32_vec(&format!("{k_pfx}.bias"))?
-                    .into_iter()
-                    .map(bf16::from_f32)
-                    .collect();
-                Ok((b.push_pod(&w), b.push_pod(&bv)))
             };
 
             let mut blocks = Vec::new();
@@ -2225,82 +2130,52 @@ impl Hunyuan3DEngine {
                 let bp = format!("{pfx}blocks.{bi}");
                 let (skip_linear, skip_norm_w, skip_norm_b) =
                     if st.contains(&format!("{bp}.skip_linear.weight")) {
-                        let sl = pack_linear(
-                            st,
-                            &format!("{bp}.skip_linear"),
-                            DType::BF16,
-                            None,
-                            &mut blob,
-                        )?;
-                        let (snw, snb) = pack_ln(&format!("{bp}.skip_norm"), &mut blob)?;
+                        let sl =
+                            pack_linear(st, &format!("{bp}.skip_linear"), DType::BF16, None, blob)?;
+                        let (snw, snb) = pack_hy3d_norm(st, &format!("{bp}.skip_norm"), blob)?;
                         (Some(sl), Some(snw), Some(snb))
                     } else {
                         (None, None, None)
                     };
-                let (norm1_w, norm1_b) = pack_ln(&format!("{bp}.norm1"), &mut blob)?;
-                let (norm2_w, norm2_b) = pack_ln(&format!("{bp}.norm2"), &mut blob)?;
-                let (norm3_w, norm3_b) = pack_ln(&format!("{bp}.norm3"), &mut blob)?;
-                let self_qkv_uninterleaved = Self::pack_uninterleaved_v21_qkv(
+                let (norm1_w, norm1_b) = pack_hy3d_norm(st, &format!("{bp}.norm1"), blob)?;
+                let (norm2_w, norm2_b) = pack_hy3d_norm(st, &format!("{bp}.norm2"), blob)?;
+                let (norm3_w, norm3_b) = pack_hy3d_norm(st, &format!("{bp}.norm3"), blob)?;
+                let self_qkv_uninterleaved = Self::pack_v21_attention(
                     st,
                     &format!("{bp}.attn1"),
+                    &["q", "k", "v"],
                     num_heads,
                     head_dim,
-                    &mut blob,
+                    blob,
                 )?;
-                let self_q_norm_w = Self::pack_norm_scale_or_weight_bf16(
-                    st,
-                    &format!("{bp}.attn1.q_norm"),
-                    &mut blob,
-                )?;
-                let self_k_norm_w = Self::pack_norm_scale_or_weight_bf16(
-                    st,
-                    &format!("{bp}.attn1.k_norm"),
-                    &mut blob,
-                )?;
-                let self_out = pack_linear(
-                    st,
-                    &format!("{bp}.attn1.out_proj"),
-                    DType::BF16,
-                    None,
-                    &mut blob,
-                )?;
+                let self_q_norm_w =
+                    Self::pack_norm_scale_or_weight_bf16(st, &format!("{bp}.attn1.q_norm"), blob)?;
+                let self_k_norm_w =
+                    Self::pack_norm_scale_or_weight_bf16(st, &format!("{bp}.attn1.k_norm"), blob)?;
+                let self_out =
+                    pack_linear(st, &format!("{bp}.attn1.out_proj"), DType::BF16, None, blob)?;
 
-                let cross_q = pack_linear(
-                    st,
-                    &format!("{bp}.attn2.to_q"),
-                    DType::BF16,
-                    None,
-                    &mut blob,
-                )?;
-                let cross_kv_uninterleaved = Self::pack_uninterleaved_v21_kv(
+                let cross_q =
+                    pack_linear(st, &format!("{bp}.attn2.to_q"), DType::BF16, None, blob)?;
+                let cross_kv_uninterleaved = Self::pack_v21_attention(
                     st,
                     &format!("{bp}.attn2"),
+                    &["k", "v"],
                     num_heads,
                     head_dim,
-                    &mut blob,
+                    blob,
                 )?;
-                let cross_q_norm_w = Self::pack_norm_scale_or_weight_bf16(
-                    st,
-                    &format!("{bp}.attn2.q_norm"),
-                    &mut blob,
-                )?;
-                let cross_k_norm_w = Self::pack_norm_scale_or_weight_bf16(
-                    st,
-                    &format!("{bp}.attn2.k_norm"),
-                    &mut blob,
-                )?;
-                let cross_out = pack_linear(
-                    st,
-                    &format!("{bp}.attn2.out_proj"),
-                    DType::BF16,
-                    None,
-                    &mut blob,
-                )?;
+                let cross_q_norm_w =
+                    Self::pack_norm_scale_or_weight_bf16(st, &format!("{bp}.attn2.q_norm"), blob)?;
+                let cross_k_norm_w =
+                    Self::pack_norm_scale_or_weight_bf16(st, &format!("{bp}.attn2.k_norm"), blob)?;
+                let cross_out =
+                    pack_linear(st, &format!("{bp}.attn2.out_proj"), DType::BF16, None, blob)?;
 
                 let ffn = if st.contains(&format!("{bp}.moe.gate.weight")) {
                     let gate_sh = &st.meta(&format!("{bp}.moe.gate.weight"))?.shape;
                     let num_experts = gate_sh[0];
-                    let gate_w = st.read_f32_vec(&format!("{bp}.moe.gate.weight"))?;
+                    let gate_w = load(&format!("{bp}.moe.gate.weight"))?;
                     let mut experts = Vec::with_capacity(num_experts);
                     for ei in 0..num_experts {
                         let e0 = pack_linear(
@@ -2308,14 +2183,14 @@ impl Hunyuan3DEngine {
                             &format!("{bp}.moe.experts.{ei}.net.0.proj"),
                             DType::BF16,
                             None,
-                            &mut blob,
+                            blob,
                         )?;
                         let e2 = pack_linear(
                             st,
                             &format!("{bp}.moe.experts.{ei}.net.2"),
                             DType::BF16,
                             None,
-                            &mut blob,
+                            blob,
                         )?;
                         experts.push((e0, e2));
                     }
@@ -2324,14 +2199,14 @@ impl Hunyuan3DEngine {
                         &format!("{bp}.moe.shared_experts.net.0.proj"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?;
                     let shared_2 = pack_linear(
                         st,
                         &format!("{bp}.moe.shared_experts.net.2"),
                         DType::BF16,
                         None,
-                        &mut blob,
+                        blob,
                     )?;
                     Hy3dV21Ffn::MoE {
                         gate_w,
@@ -2343,20 +2218,8 @@ impl Hunyuan3DEngine {
                     }
                 } else {
                     Hy3dV21Ffn::Dense {
-                        fc1: pack_linear(
-                            st,
-                            &format!("{bp}.mlp.fc1"),
-                            DType::BF16,
-                            None,
-                            &mut blob,
-                        )?,
-                        fc2: pack_linear(
-                            st,
-                            &format!("{bp}.mlp.fc2"),
-                            DType::BF16,
-                            None,
-                            &mut blob,
-                        )?,
+                        fc1: pack_linear(st, &format!("{bp}.mlp.fc1"), DType::BF16, None, blob)?,
+                        fc2: pack_linear(st, &format!("{bp}.mlp.fc2"), DType::BF16, None, blob)?,
                     }
                 };
 
@@ -2384,13 +2247,13 @@ impl Hunyuan3DEngine {
                 bi += 1;
             }
             let (final_norm_w, final_norm_b) =
-                pack_ln(&format!("{pfx}final_layer.norm_final"), &mut blob)?;
+                pack_hy3d_norm(st, &format!("{pfx}final_layer.norm_final"), blob)?;
             let final_linear = pack_linear(
                 st,
                 &format!("{pfx}final_layer.linear"),
                 DType::BF16,
                 None,
-                &mut blob,
+                blob,
             )?;
 
             (
@@ -2416,35 +2279,55 @@ impl Hunyuan3DEngine {
             )
         };
 
-        let host_bytes = blob.finish_vec();
-        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
-
-        Ok(Self {
-            backend,
+        Ok(Hy3dLayout {
             is_v21,
             in_channels,
             context_dim,
             arch,
-            weights_vmm: vmm,
-            blob_bytes,
-            scratch_vmm: None,
-            scratch_cap: 0,
         })
     }
 
-    pub fn num_blocks(&self) -> usize {
-        match &self.arch {
+    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        static HOSTS: crate::HostRegistry<CheckpointHost<Hy3dLayout>> = std::sync::OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, st.path())?;
+        let layout = host.acquire()?;
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            &backend,
+            &host.source.canonical_path,
+            "hunyuan3d.dit",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| Self::pack(st, writer, |_| Ok(Vec::new())).map(drop),
+        )?;
+        host.source.verify()?;
+        let num_blocks = match &layout.spec.arch {
             Hy3dArch::V20 {
                 double_blocks,
                 single_blocks,
                 ..
             } => double_blocks.len() + single_blocks.len(),
             Hy3dArch::V21 { blocks, .. } => blocks.len(),
-        }
+        };
+        Ok(Self {
+            backend,
+            is_v21: layout.spec.is_v21,
+            in_channels: layout.spec.in_channels,
+            context_dim: layout.spec.context_dim,
+            num_blocks,
+            host,
+            weights,
+            blob_bytes: layout.weight_bytes,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.num_blocks
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .scratch_vmm
                 .as_ref()
@@ -2465,8 +2348,9 @@ impl Hunyuan3DEngine {
         ctx_dim: usize,
         guidance: Option<f32>,
     ) -> Result<Vec<f32>> {
-        let weights = self.weights_vmm.pin()?;
-        let w_base = weights.as_ptr() as *const u8;
+        let layout = self.host.acquire()?;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let c = self.in_channels;
 
@@ -2482,7 +2366,7 @@ impl Hunyuan3DEngine {
 
         let t_inv = (1.0 - sigma).clamp(0.0, 1.0);
 
-        match &self.arch {
+        match &layout.spec.arch {
             Hy3dArch::V20 {
                 hidden_size,
                 context_dim,
@@ -4016,11 +3900,11 @@ impl ParkableStage for Hunyuan3DEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        let mut freed = self.weights_vmm.park()?;
+        let mut freed = self.weights.park_to_pinned_host()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -4028,8 +3912,8 @@ impl ParkableStage for Hunyuan3DEngine {
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -4158,14 +4042,6 @@ impl ShapeVaeLayout {
             0.9990943
         };
 
-        let pack_ln = |kp: &str, b: &mut S| -> Result<(usize, usize)> {
-            let mut push = |name: &str| -> Result<usize> {
-                let key = format!("{kp}.{name}");
-                b.push_made(st.meta(&key)?.numel() * 2, || st.read_bf16_bytes(&key))
-            };
-            Ok((push("weight")?, push("bias")?))
-        };
-
         // The checkpoint groups QKV (or KV) by head. Attention reads all heads of each slot together.
         let pack_attention = |kp: &str, slots: usize, b: &mut S| -> Result<LinearSpec> {
             let mut reorder = |key: &str, cols: usize| -> Result<usize> {
@@ -4205,10 +4081,12 @@ impl ShapeVaeLayout {
             "{pfx}transformer.resblocks.{ri}.attn.c_qkv.weight"
         )) {
             let rp = format!("{pfx}transformer.resblocks.{ri}");
-            let (ln1_w, ln1_b) = pack_ln(&format!("{rp}.ln_1"), blob)?;
-            let (ln2_w, ln2_b) = pack_ln(&format!("{rp}.ln_2"), blob)?;
-            let (q_norm_w, q_norm_b) = pack_ln(&format!("{rp}.attn.attention.q_norm"), blob)?;
-            let (k_norm_w, k_norm_b) = pack_ln(&format!("{rp}.attn.attention.k_norm"), blob)?;
+            let (ln1_w, ln1_b) = pack_hy3d_norm(st, &format!("{rp}.ln_1"), blob)?;
+            let (ln2_w, ln2_b) = pack_hy3d_norm(st, &format!("{rp}.ln_2"), blob)?;
+            let (q_norm_w, q_norm_b) =
+                pack_hy3d_norm(st, &format!("{rp}.attn.attention.q_norm"), blob)?;
+            let (k_norm_w, k_norm_b) =
+                pack_hy3d_norm(st, &format!("{rp}.attn.attention.k_norm"), blob)?;
             resblocks.push(ShapeVaeSelfBlock {
                 ln1_w,
                 ln1_b,
@@ -4227,17 +4105,19 @@ impl ShapeVaeLayout {
         }
 
         let cap = format!("{gp}.cross_attn_decoder");
-        let (ca_ln1_w, ca_ln1_b) = pack_ln(&format!("{cap}.ln_1"), blob)?;
-        let (ca_ln2_w, ca_ln2_b) = pack_ln(&format!("{cap}.ln_2"), blob)?;
-        let (ca_ln3_w, ca_ln3_b) = pack_ln(&format!("{cap}.ln_3"), blob)?;
-        let (ca_q_norm_w, ca_q_norm_b) = pack_ln(&format!("{cap}.attn.attention.q_norm"), blob)?;
-        let (ca_k_norm_w, ca_k_norm_b) = pack_ln(&format!("{cap}.attn.attention.k_norm"), blob)?;
+        let (ca_ln1_w, ca_ln1_b) = pack_hy3d_norm(st, &format!("{cap}.ln_1"), blob)?;
+        let (ca_ln2_w, ca_ln2_b) = pack_hy3d_norm(st, &format!("{cap}.ln_2"), blob)?;
+        let (ca_ln3_w, ca_ln3_b) = pack_hy3d_norm(st, &format!("{cap}.ln_3"), blob)?;
+        let (ca_q_norm_w, ca_q_norm_b) =
+            pack_hy3d_norm(st, &format!("{cap}.attn.attention.q_norm"), blob)?;
+        let (ca_k_norm_w, ca_k_norm_b) =
+            pack_hy3d_norm(st, &format!("{cap}.attn.attention.k_norm"), blob)?;
         let ca_q = pack_linear(st, &format!("{cap}.attn.c_q"), DType::BF16, None, blob)?;
         let ca_kv = pack_attention(&format!("{cap}.attn.c_kv"), 2, blob)?;
         let ca_proj = pack_linear(st, &format!("{cap}.attn.c_proj"), DType::BF16, None, blob)?;
         let ca_fc = pack_linear(st, &format!("{cap}.mlp.c_fc"), DType::BF16, None, blob)?;
         let ca_mlp_proj = pack_linear(st, &format!("{cap}.mlp.c_proj"), DType::BF16, None, blob)?;
-        let (ln_post_w, ln_post_b) = pack_ln(&format!("{gp}.ln_post"), blob)?;
+        let (ln_post_w, ln_post_b) = pack_hy3d_norm(st, &format!("{gp}.ln_post"), blob)?;
         let output_proj = pack_linear(st, &format!("{gp}.output_proj"), DType::BF16, None, blob)?;
 
         Ok(Self {
