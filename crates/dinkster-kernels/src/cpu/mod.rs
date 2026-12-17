@@ -45,6 +45,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_concat_last_dim_bf16",
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
+    "dk_flux_mlp_act_strided_bf16",
     "dk_gated_residual_adaln_bf16",
     "dk_geglu_bf16",
     "dk_gelu_exact_bf16",
@@ -520,6 +521,24 @@ mod tests {
             );
         }
         assert_eq!(dst.map(bf), [1., 1., 5., 13., 1., 1., 1., 1., 1., 1., -1., -5., 1., 6., 13., 1.]);
+    }
+
+    #[test]
+    fn strided_mlp_preserves_padding_and_gate_order() {
+        let src = as_bf16(&[-1., 2., 3., -2., 99., 1., -3., -2., 1.]);
+        for (mode, expected) in [
+            (0, [-0.158808, 1.954598, 9., 0.841192, -0.00363739]),
+            (1, [-0.806824, -3.523188, 9., -1.462117, -0.142278]),
+            (2, [-2.857722, -0.476812, 9., -0.238406, -2.193176]),
+        ] {
+            let mut dst = as_bf16(&[9.; 5]);
+            unsafe {
+                (crate::vtable::CPU_KERNEL_VTABLE.dk_flux_mlp_act_strided_bf16)(
+                    src.as_ptr().cast(), 5, dst.as_mut_ptr().cast(), 3, 2, 2, mode, std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(dst, as_bf16(&expected));
+        }
     }
 
     #[test]

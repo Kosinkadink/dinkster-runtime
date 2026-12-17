@@ -153,6 +153,32 @@ pub(crate) unsafe fn dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64,
     map_bf16(x, y, n, gelu_tanh);
 }
 
+pub(crate) unsafe fn dk_flux_mlp_act_strided_bf16(
+    src: *const c_void, src_stride: i64, dst: *mut c_void, dst_stride: i64,
+    rows: i64, dim: i32, act_type: i32, _stream: *mut c_void,
+) {
+    if rows <= 0 || dim <= 0 {
+        return;
+    }
+    let (rows, dim) = (rows as usize, dim as usize);
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    for_each_run(rows, 4, rows * dim * 8, move |first, count| {
+        let (src, dst) = (src, dst);
+        for r in first..first + count {
+            let input = src.0.add(r * src_stride as usize);
+            let output = dst.0.add(r * dst_stride as usize);
+            for c in 0..dim {
+                let x = bf(*input.add(c));
+                *output.add(c) = to_bf(match act_type {
+                    1 => silu(x) * bf(*input.add(dim + c)),
+                    2 => silu(bf(*input.add(dim + c))) * x,
+                    _ => gelu_tanh(x),
+                });
+            }
+        }
+    });
+}
+
 pub(crate) unsafe fn dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, _stream: *mut c_void) {
     if n <= 0 {
         return;
