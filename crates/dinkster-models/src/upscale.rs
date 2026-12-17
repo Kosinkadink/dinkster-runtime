@@ -30,7 +30,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear,
     BlobSink, BlockStreamer, LinearScratch, LinearSpec, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
@@ -3128,6 +3128,7 @@ struct SeedVrBranchSpec {
     mlp_out: Option<LinearSpec>,
 }
 
+#[derive(Clone)]
 struct SeedVrBlockSpec {
     is_last_layer: bool,
     is_swiglu: bool,
@@ -3444,10 +3445,18 @@ pub struct SeedVr2RestorerEngine {
     head_dim: usize,
     mlp_hidden: usize,
     num_layers: usize,
+    host: Arc<CheckpointHost<SeedVrHost>>,
+    specs: Vec<SeedVrBlockSpec>,
+    streamer: BlockStreamer,
+    ws_vmm: Option<VmmAllocation>,
+    ws_cap: usize,
+    parked: bool,
+}
+
+struct SeedVrHost {
     pos_cond_f32: Vec<f32>,
     pos_tokens: usize,
-    neg_cond_f32: Vec<f32>,
-    neg_tokens: usize,
+    negative: Option<(Vec<f32>, usize)>,
     txt_in_w: Vec<f32>, // [vid_dim, 5120]
     txt_in_b: Vec<f32>,
     emb_in_w: Vec<f32>, // [vid_dim, 256]
@@ -3460,17 +3469,62 @@ pub struct SeedVr2RestorerEngine {
     vid_out_norm_ada: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>, // (norm_w, out_scale, out_shift)
     vid_out_w: Vec<f32>,                                      // [64, vid_dim]
     vid_out_b: Vec<f32>,
-    specs: Vec<SeedVrBlockSpec>,
-    streamer: BlockStreamer,
-    ws_vmm: Option<VmmAllocation>,
-    ws_cap: usize,
-    parked: bool,
+}
+
+impl HostSpec for SeedVrHost {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let load = |read: &mut dyn FnMut(&str) -> Result<Vec<f32>>| -> Result<Self> {
+            Ok(Self {
+                pos_cond_f32: read("positive_conditioning")?,
+                pos_tokens: st.meta("positive_conditioning")?.shape[0],
+                negative: if st.contains("negative_conditioning") {
+                    Some((read("negative_conditioning")?, st.meta("negative_conditioning")?.shape[0]))
+                } else {
+                    None
+                },
+                txt_in_w: read("txt_in.weight")?,
+                txt_in_b: read("txt_in.bias")?,
+                emb_in_w: read("emb_in.proj_in.weight")?,
+                emb_in_b: read("emb_in.proj_in.bias")?,
+                emb_hid_w_b: if st.contains("emb_in.proj_hid.weight") {
+                    Some((read("emb_in.proj_hid.weight")?, read("emb_in.proj_hid.bias")?))
+                } else {
+                    None
+                },
+                emb_out_w: read("emb_in.proj_out.weight")?,
+                emb_out_b: read("emb_in.proj_out.bias")?,
+                vid_in_w: read("vid_in.proj.weight")?,
+                vid_in_b: read("vid_in.proj.bias")?,
+                vid_out_norm_ada: if st.contains("vid_out_norm.weight") {
+                    Some((
+                        read("vid_out_norm.weight")?,
+                        read("vid_out_ada.out_scale")?,
+                        read("vid_out_ada.out_shift")?,
+                    ))
+                } else {
+                    None
+                },
+                vid_out_w: read("vid_out.proj.weight")?,
+                vid_out_b: read("vid_out.proj.bias")?,
+            })
+        };
+        let mut bytes = 0;
+        load(&mut |name| {
+            bytes += st.meta(name)?.numel() * size_of::<f32>();
+            Ok(Vec::new())
+        })?;
+        HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+        let spec = load(&mut |name| st.read_f32_vec(name))?;
+        Ok((spec, bytes, 0))
+    }
 }
 
 impl SeedVr2RestorerEngine {
     pub fn load(backend: &Arc<CudaBackend>, dit_ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        static HOSTS: crate::HostRegistry<CheckpointHost<SeedVrHost>> = OnceLock::new();
         let path = dit_ckpt_path.as_ref();
-        let st = SafetensorsFile::open(path)
+        let host = CheckpointHost::shared(&HOSTS, path)?;
+        let st = SafetensorsFile::open(&host.source.canonical_path)
             .with_context(|| format!("open SeedVR2 NaDiT checkpoint {}", path.display()))?;
         if !st.contains("vid_in.proj.weight") || !st.contains("blocks.0.ada.vid.attn_scale") {
             bail!(
@@ -3499,44 +3553,7 @@ impl SeedVr2RestorerEngine {
             num_layers += 1;
         }
 
-        let pos_m = st.meta("positive_conditioning")?;
-        let pos_tokens = pos_m.shape[0];
-        let pos_cond_f32 = st.read_f32_vec("positive_conditioning")?;
-        let (neg_tokens, neg_cond_f32) = if st.contains("negative_conditioning") {
-            let nm = st.meta("negative_conditioning")?;
-            (nm.shape[0], st.read_f32_vec("negative_conditioning")?)
-        } else {
-            (pos_tokens, pos_cond_f32.clone())
-        };
-
-        let txt_in_w = st.read_f32_vec("txt_in.weight")?;
-        let txt_in_b = st.read_f32_vec("txt_in.bias")?;
-        let emb_in_w = st.read_f32_vec("emb_in.proj_in.weight")?;
-        let emb_in_b = st.read_f32_vec("emb_in.proj_in.bias")?;
-        let emb_hid_w_b = if st.contains("emb_in.proj_hid.weight") {
-            Some((
-                st.read_f32_vec("emb_in.proj_hid.weight")?,
-                st.read_f32_vec("emb_in.proj_hid.bias")?,
-            ))
-        } else {
-            None
-        };
-        let emb_out_w = st.read_f32_vec("emb_in.proj_out.weight")?;
-        let emb_out_b = st.read_f32_vec("emb_in.proj_out.bias")?;
-        let vid_in_w = st.read_f32_vec("vid_in.proj.weight")?;
-        let vid_in_b = st.read_f32_vec("vid_in.proj.bias")?;
-        let vid_out_norm_ada = if st.contains("vid_out_norm.weight") {
-            Some((
-                st.read_f32_vec("vid_out_norm.weight")?,
-                st.read_f32_vec("vid_out_ada.out_scale")?,
-                st.read_f32_vec("vid_out_ada.out_shift")?,
-            ))
-        } else {
-            None
-        };
-        let vid_out_w = st.read_f32_vec("vid_out.proj.weight")?;
-        let vid_out_b = st.read_f32_vec("vid_out.proj.bias")?;
-
+        host.acquire()?;
         let mut block_caps = Vec::with_capacity(num_layers);
         for bi in 0..num_layers {
             let shared = st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"));
@@ -3551,17 +3568,15 @@ impl SeedVr2RestorerEngine {
         }
 
         let headroom = 1536 << 20;
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            &host.source.canonical_path,
+            "seedvr2.nadit",
             &block_caps,
             headroom,
-            |bi, sw| pack_seedvr_block(&st, bi, num_layers, is_7b, is_swiglu, sw),
-            |bi| {
-                let mut bb = BlobBuilder::with_capacity(block_caps[bi]);
-                let sp = pack_seedvr_block(&st, bi, num_layers, is_7b, is_swiglu, &mut bb)?;
-                Ok((sp, bb.finish_vec()))
-            },
+            move |st, bi, sw| pack_seedvr_block(st, bi, num_layers, is_7b, is_swiglu, sw),
         )?;
+        host.source.verify()?;
         if backend.memory_telemetry().is_integrated {
             let _ = st.evict_os_page_cache();
         }
@@ -3575,22 +3590,7 @@ impl SeedVr2RestorerEngine {
             head_dim,
             mlp_hidden,
             num_layers,
-            pos_cond_f32,
-            pos_tokens,
-            neg_cond_f32,
-            neg_tokens,
-            txt_in_w,
-            txt_in_b,
-            emb_in_w,
-            emb_in_b,
-            emb_hid_w_b,
-            emb_out_w,
-            emb_out_b,
-            vid_in_w,
-            vid_in_b,
-            vid_out_norm_ada,
-            vid_out_w,
-            vid_out_b,
+            host,
             specs,
             streamer,
             ws_vmm: None,
@@ -3611,7 +3611,7 @@ impl SeedVr2RestorerEngine {
         self.num_layers
     }
 
-    fn eval_timestep_emb(&self, timestep: f32) -> Vec<f32> {
+    fn eval_timestep_emb(&self, host: &SeedVrHost, timestep: f32) -> Vec<f32> {
         // `get_timestep_embedding(timestep, 256, flip_sin_to_cos=False, downscale_freq_shift=0)`
         // `half = 128`, `freqs = exp(-ln(10000) * i / 128)`, `[sin, cos]`!
         let half = 128usize;
@@ -3639,14 +3639,14 @@ impl SeedVr2RestorerEngine {
                 });
                 y
             };
-        let mut h = lin_silu(&sin_cos, &self.emb_in_w, &self.emb_in_b, self.vid_dim, true);
-        if let Some((hw, hb)) = &self.emb_hid_w_b {
+        let mut h = lin_silu(&sin_cos, &host.emb_in_w, &host.emb_in_b, self.vid_dim, true);
+        if let Some((hw, hb)) = &host.emb_hid_w_b {
             h = lin_silu(&h, hw, hb, self.vid_dim, true);
         }
         lin_silu(
             &h,
-            &self.emb_out_w,
-            &self.emb_out_b,
+            &host.emb_out_w,
+            &host.emb_out_b,
             6 * self.vid_dim,
             false,
         )
@@ -3689,10 +3689,11 @@ impl SeedVr2RestorerEngine {
         let hp = h_lat / 2;
         let wp = w_lat / 2;
         let l_vid = t_lat * hp * wp;
-        let (raw_txt, l_txt) = if use_negative_cond {
-            (&self.neg_cond_f32, self.neg_tokens)
-        } else {
-            (&self.pos_cond_f32, self.pos_tokens)
+        let layout = self.host.acquire()?;
+        let host = &layout.spec;
+        let (raw_txt, l_txt) = match &host.negative {
+            Some((neg, tokens)) if use_negative_cond => (neg, *tokens),
+            _ => (&host.pos_cond_f32, host.pos_tokens),
         };
         let dim = self.vid_dim;
 
@@ -3704,8 +3705,8 @@ impl SeedVr2RestorerEngine {
             .for_each(|(ti, dst)| {
                 let src = &raw_txt[ti * 5120..(ti + 1) * 5120];
                 for o in 0..dim {
-                    let wr = &self.txt_in_w[o * 5120..(o + 1) * 5120];
-                    let mut acc = self.txt_in_b[o];
+                    let wr = &host.txt_in_w[o * 5120..(o + 1) * 5120];
+                    let mut acc = host.txt_in_b[o];
                     for k in 0..5120 {
                         acc += src[k] * wr[k];
                     }
@@ -3742,8 +3743,8 @@ impl SeedVr2RestorerEngine {
                     }
                 }
                 for o in 0..dim {
-                    let wr = &self.vid_in_w[o * 132..(o + 1) * 132];
-                    let mut acc = self.vid_in_b[o];
+                    let wr = &host.vid_in_w[o * 132..(o + 1) * 132];
+                    let mut acc = host.vid_in_b[o];
                     for k in 0..132 {
                         acc += patch[k] * wr[k];
                     }
@@ -3752,7 +3753,7 @@ impl SeedVr2RestorerEngine {
             });
 
         // 3) Timestep embedding `emb: [dim, 2, 3]` -> `(attn_shift, attn_scale, attn_gate, mlp_shift, mlp_scale, mlp_gate)`
-        let emb = self.eval_timestep_emb(sigma * 1000.0);
+        let emb = self.eval_timestep_emb(host, sigma * 1000.0);
         let mut emb_attn_shift = vec![0.0f32; dim];
         let mut emb_attn_scale = vec![0.0f32; dim];
         let mut emb_attn_gate = vec![0.0f32; dim];
@@ -4396,7 +4397,7 @@ impl SeedVr2RestorerEngine {
 
         // 5) Optional `vid_out_norm` + `vid_out_ada` (`idx=0` aliases `emb_attn_shift`/`emb_attn_scale`, per `model.py:1001`!)
         let mut out_vid_f32 = vec![0.0f32; l_vid * dim];
-        if let Some((nw, out_sc, out_sh)) = &self.vid_out_norm_ada {
+        if let Some((nw, out_sc, out_sh)) = &host.vid_out_norm_ada {
             out_vid_f32
                 .par_chunks_mut(dim)
                 .zip(final_vid.par_chunks(dim))
@@ -4427,8 +4428,8 @@ impl SeedVr2RestorerEngine {
             .map(|row| {
                 let mut p = [0.0f32; 64];
                 for o in 0..64 {
-                    let wr = &self.vid_out_w[o * dim..(o + 1) * dim];
-                    let mut acc = self.vid_out_b[o];
+                    let wr = &host.vid_out_w[o * dim..(o + 1) * dim];
+                    let mut acc = host.vid_out_b[o];
                     for k in 0..dim {
                         acc += row[k] * wr[k];
                     }
