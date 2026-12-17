@@ -933,12 +933,22 @@ fn keeps_f32_activations(backend: &CudaBackend, specs: &[QwenBlockSpec], tp: TpS
         })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Qwen3VlPrefixCache {
     prefix_token_ids: Vec<i64>,
     prefix_token_tags: Vec<i64>,
     prefix_hidden_states: Vec<f32>,
     kv: crate::PrefixKv,
+}
+
+impl Qwen3VlPrefixCache {
+    pub fn matches(&self, ids: &[i64], tags: &[i64]) -> bool {
+        self.prefix_token_ids == ids && self.prefix_token_tags == tags
+    }
+
+    pub fn host_bytes(&self) -> usize {
+        self.kv.host_bytes
+    }
 }
 
 /// A text encoder that can park its weights between prompts.
@@ -2316,6 +2326,8 @@ impl Qwen3VlEncoder {
             bail!("expected one tag per prefix token");
         }
         let (out, kv_opt) = self.encode_internal(prefix_ids, prefix_tags, None, true, &[])?;
+        let output_bytes = (out.token_ids.capacity() + out.token_tags.capacity()) * size_of::<i64>()
+            + out.hidden_states.capacity() * size_of::<f32>();
         Ok(Qwen3VlPrefixCache {
             prefix_token_ids: out.token_ids,
             prefix_token_tags: out.token_tags,
@@ -2327,6 +2339,7 @@ impl Qwen3VlEncoder {
                 self.arch.num_kv_heads * self.arch.head_dim,
                 self.specs.len(),
                 kv_opt.context("encoder did not capture prefix keys and values")?,
+                output_bytes,
             )?,
         })
     }

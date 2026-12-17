@@ -527,11 +527,13 @@ impl DaemonCluster {
             }
             "trim_host_cache" => {
                 let trimmed = self.shared_archives.clear();
+                let discarded = HostRamPool::global().discard_cached_results();
                 return Ok((
                     json!({
                         "ok": true,
                         "op": "trim_host_cache",
                         "trimmed_archive_mmaps": trimmed,
+                        "discarded_result_bytes": discarded,
                     }),
                     resp_payload,
                     false,

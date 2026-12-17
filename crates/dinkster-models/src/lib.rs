@@ -36,11 +36,18 @@ pub mod wan_ext;
 pub mod wan_vae;
 
 // Keep an identity alive without retaining the model or relying on a reusable address.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PrefixKv {
     owner: std::sync::Arc<()>,
     dtype: dinkster_hal::DType,
     layers: Vec<(Vec<u8>, Vec<u8>)>,
+    host_bytes: usize,
+}
+
+impl Drop for PrefixKv {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.host_bytes);
+    }
 }
 
 impl PrefixKv {
@@ -51,6 +58,7 @@ impl PrefixKv {
         kv_dim: usize,
         layer_count: usize,
         layers: Vec<(Vec<u8>, Vec<u8>)>,
+        output_bytes: usize,
     ) -> anyhow::Result<Self> {
         let bytes = tokens * kv_dim * 2;
         if layers.len() != layer_count
@@ -62,10 +70,18 @@ impl PrefixKv {
                 "prefix needs {layer_count} layers with {bytes} bytes each for keys and values"
             );
         }
+        let host_bytes = output_bytes
+            + layers.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+            + layers
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        dinkster_hal::HostRamPool::global().note_alloc(host_bytes);
         Ok(Self {
             owner: owner.clone(),
             dtype,
             layers,
+            host_bytes,
         })
     }
 

@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use dinkster_hal::{
     is_cancelled_error, CancelScope, CancelToken, ComputeBackend, CudaBackend, CudaIpcScope, DType,
-    VmmAllocation,
+    HostRamPool, HostRamReclaimer, VmmAllocation,
 };
 use dinkster_models::{
     audio_music::{AudioOobleckVaeEngine, MusicDcaeVocoderEngine},
@@ -127,18 +127,80 @@ struct CachedStage<E> {
     engine: E,
 }
 
-struct PrefixKvEntry {
-    key_hash: u64,
-    prefix_ids: Vec<i64>,
-    prefix_tags: Vec<i64>,
-    cache: Qwen3VlPrefixCache,
+#[derive(Default)]
+struct IdlePrefixes {
+    entries: Mutex<VecDeque<Qwen3VlPrefixCache>>,
+    last_use: AtomicU64,
+}
+
+impl IdlePrefixes {
+    fn new() -> Arc<Self> {
+        let cache = Arc::new(Self::default());
+        let holder: Arc<dyn HostRamReclaimer> = cache.clone();
+        HostRamPool::global().register_holder(Arc::downgrade(&holder));
+        cache
+    }
+
+    // Remove the entry while encoding: the encoder can itself ask the pool for RAM.
+    fn take(&self, ids: &[i64], tags: &[i64]) -> Option<Qwen3VlPrefixCache> {
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries.iter().position(|entry| entry.matches(ids, tags))?;
+        entries.remove(index)
+    }
+
+    fn insert(&self, cache: Qwen3VlPrefixCache) {
+        let pool = HostRamPool::global();
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == MAX_PREFIX_CACHE_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(cache);
+        self.last_use.store(pool.next_tick(), Ordering::Relaxed);
+        drop(entries);
+        self.discard_cached_results(pool.over_budget_bytes());
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        let entries = self.entries.lock().unwrap();
+        (entries.len(), entries.iter().map(Qwen3VlPrefixCache::host_bytes).sum())
+    }
+}
+
+impl HostRamReclaimer for IdlePrefixes {
+    fn host_holder_id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    fn last_used_tick(&self) -> u64 {
+        self.last_use.load(Ordering::Relaxed)
+    }
+
+    fn held_host_bytes(&self) -> usize {
+        self.stats().1
+    }
+
+    fn discard_cached_results(&self, target_bytes: usize) -> usize {
+        let mut entries = self.entries.lock().unwrap();
+        let mut freed = 0;
+        while freed < target_bytes {
+            let Some(entry) = entries.pop_front() else { break };
+            freed += entry.host_bytes();
+        }
+        freed
+    }
+
+    fn is_active_in_dma(&self) -> bool { false }
+    fn can_evict_to_disk(&self) -> bool { false }
+    fn registered_pinned_bytes(&self) -> usize { 0 }
+    fn unregister_pinned_bytes(&self, _: usize) -> usize { 0 }
+    fn evict_host_to_disk(&self, _: usize) -> usize { 0 }
 }
 
 struct CachedQwen3Vl {
     path: PathBuf,
     digest: String,
     engine: Qwen3VlEncoder,
-    prefixes: VecDeque<PrefixKvEntry>,
+    prefixes: Arc<IdlePrefixes>,
 }
 
 #[derive(Default)]
@@ -942,14 +1004,15 @@ impl DaemonState {
         }
         let mut total_prefix_entries = 0usize;
         for s in self.qwen3vl_engines.values() {
-            total_prefix_entries += s.prefixes.len();
+            let (count, bytes) = s.prefixes.stats();
+            total_prefix_entries += count;
             push_info(
                 &mut stages,
                 "qwen3_vl",
                 &s.digest,
                 &s.path,
                 s.engine.is_parked(),
-                json!({ "cached_prefixes": s.prefixes.len() }),
+                json!({ "cached_prefixes": count, "cached_prefix_bytes": bytes }),
             );
         }
         for s in self.unet_engines.values() {
@@ -1525,7 +1588,7 @@ impl DaemonState {
                             path: canon.clone(),
                             digest: digest.clone(),
                             engine: eng,
-                            prefixes: VecDeque::new(),
+                            prefixes: IdlePrefixes::new(),
                         },
                     );
                 } else if let Some(st) = self.qwen3vl_engines.get_mut(&digest) {
@@ -1599,31 +1662,16 @@ impl DaemonState {
                     let pfx_tags = &tags[..split_at];
                     let sfx_ids = &ids[split_at..];
                     let sfx_tags = &tags[split_at..];
-                    let h = hash_token_prefix(pfx_ids, pfx_tags);
                     prefix_cached_tokens = split_at;
-
-                    if let Some(pos) = st.prefixes.iter().position(|e| {
-                        e.key_hash == h && e.prefix_ids == pfx_ids && e.prefix_tags == pfx_tags
-                    }) {
-                        prefix_cache_hit = true;
-                        let out = st
-                            .engine
-                            .encode_with_prefix(&st.prefixes[pos].cache, sfx_ids, sfx_tags)?;
-                        out.hidden_states
-                    } else {
-                        let cache = st.engine.cache_prefix(pfx_ids, pfx_tags)?;
-                        let out = st.engine.encode_with_prefix(&cache, sfx_ids, sfx_tags)?;
-                        if st.prefixes.len() >= MAX_PREFIX_CACHE_ENTRIES {
-                            st.prefixes.pop_front();
-                        }
-                        st.prefixes.push_back(PrefixKvEntry {
-                            key_hash: h,
-                            prefix_ids: pfx_ids.to_vec(),
-                            prefix_tags: pfx_tags.to_vec(),
-                            cache,
-                        });
-                        out.hidden_states
-                    }
+                    let cached = st.prefixes.take(pfx_ids, pfx_tags);
+                    prefix_cache_hit = cached.is_some();
+                    let cache = match cached {
+                        Some(cache) => cache,
+                        None => st.engine.cache_prefix(pfx_ids, pfx_tags)?,
+                    };
+                    let out = st.engine.encode_with_prefix(&cache, sfx_ids, sfx_tags)?;
+                    st.prefixes.insert(cache);
+                    out.hidden_states
                 } else {
                     st.engine.encode(&ids, &tags)?.hidden_states
                 };

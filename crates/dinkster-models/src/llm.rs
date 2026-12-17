@@ -3101,6 +3101,7 @@ impl Qwen3LlmModel {
                 kv_dim,
                 self.cfg.num_layers,
                 layer_kv,
+                0,
             )?,
         })
     }
@@ -3144,7 +3145,7 @@ impl Qwen3LlmModel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LlmPrefixKvSnapshot {
     len: usize,
     kv: crate::PrefixKv,

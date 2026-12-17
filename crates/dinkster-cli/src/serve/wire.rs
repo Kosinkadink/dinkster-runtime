@@ -1314,21 +1314,3 @@ pub fn compute_asset_digest(path: &Path) -> Result<(PathBuf, String)> {
 
     Ok((canon, format!("{h:016x}")))
 }
-
-pub(super) fn hash_token_prefix(ids: &[i64], tags: &[i64]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64 ^ ((ids.len() as u64) << 32) ^ (tags.len() as u64);
-    for &id in ids {
-        for b in id.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    for &tg in tags {
-        for b in tg.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
-}
-

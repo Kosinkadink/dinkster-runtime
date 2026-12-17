@@ -36,6 +36,10 @@ pub trait HostRamReclaimer: Send + Sync {
     fn registered_pinned_bytes(&self) -> usize;
     /// Tier 1: unregisters up to `target_bytes` of pinned host buffers in place (0 disk I/O).
     fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize;
+    /// Discard idle computed results without counting them as checkpoint evictions.
+    fn discard_cached_results(&self, _target_bytes: usize) -> usize {
+        0
+    }
     /// Tier 2a (0 disk I/O): drops up to `target_bytes` of host buffers whose byte ranges are
     /// currently resident in GPU VRAM (`0..gpu_resident_bytes`), leaving `evicted_to_disk = false`
     /// so future shrinks/parks simply DtoH-copy from GPU VRAM over PCIe DMA.
@@ -443,9 +447,16 @@ impl HostRamPool {
         self.shortfall_beside(self.expected_load_bytes())
     }
 
-    /// Gives `bytes` of host memory back to the system on a host application's request, from
-    /// weights that are not in use and can be read from their checkpoint again. Returns the
-    /// bytes freed, which is less than asked when the idle holders do not have that much.
+    /// Drops idle computed results without evicting model weights.
+    pub fn discard_cached_results(&self) -> usize {
+        self.snapshot_holders_lru()
+            .iter()
+            .map(|holder| holder.discard_cached_results(usize::MAX))
+            .sum()
+    }
+
+    /// Returns memory from idle results and reloadable weights. Returns the bytes freed,
+    /// which is less than requested when the idle holders do not have that much.
     pub fn release(&self, bytes: usize) -> usize {
         if bytes == 0 {
             return 0;
@@ -476,6 +487,14 @@ impl HostRamPool {
                 }
                 trimmed_ram += holder.trim_gpu_redundant_host_bytes(target - trimmed_ram);
             }
+            if trimmed_ram >= shortfall {
+                return trimmed_ram;
+            }
+        }
+
+        // Recomputable results give way before weights that would require a file read.
+        for holder in &holders {
+            trimmed_ram += holder.discard_cached_results(target - trimmed_ram);
             if trimmed_ram >= shortfall {
                 return trimmed_ram;
             }
