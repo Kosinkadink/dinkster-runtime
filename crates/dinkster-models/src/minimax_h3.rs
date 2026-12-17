@@ -6759,6 +6759,8 @@ impl MiniMaxH3Model {
                         );
                     }
                     be_lane.sync_compute()?;
+                    // A request can arrive while the last queued blocks run on the GPU.
+                    ctx_cur.check_cancelled()?;
                     rendezvous_ref.wait()?;
 
                     if rank == 0 {
