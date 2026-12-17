@@ -23,6 +23,7 @@
 //!      with `TorchCpuGenerator` systematic CDF resampling + `16`-block `ElasticGaussianFixedlenDecoder`
 //!      producing `[B, N_points * 32, 14]` 3D Gaussian Splatting primitives.
 
+use crate::host_layout::{CheckpointHost, HostSpec};
 use anyhow::{bail, Result};
 use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
@@ -31,11 +32,10 @@ use dinkster_kernels::{
     dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::ParkableStage;
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
-    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, LinearEncoding, LinearScratch,
-    LinearSpec,
+    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding,
+    LinearScratch, LinearSpec, ResidentWeights, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::TorchCpuGenerator;
@@ -279,11 +279,34 @@ struct Trellis2SubModel {
     blocks: Vec<Trellis2BlockSpec>,
 }
 
-pub struct Trellis2Engine {
-    backend: Arc<CudaBackend>,
+struct TrellisLayout {
     stages: Vec<Trellis2SubModel>,
     ones_head_off: usize,
-    weights_vmm: ResidentWeights,
+}
+
+impl HostSpec for TrellisLayout {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let mut layout = WindowBlobSink::measure();
+        let mut bytes = 0;
+        Trellis2Engine::pack(st, &mut layout, |key| {
+            bytes += st.meta(key)?.numel() * size_of::<f32>();
+            Ok(Vec::new())
+        })?;
+        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+        let spec = Trellis2Engine::pack(st, &mut WindowBlobSink::measure(), |key| {
+            Ok(st.read_f32_vec(key)?)
+        })?;
+        Ok((spec, bytes, layout.next_offset()))
+    }
+}
+
+pub struct Trellis2Engine {
+    backend: Arc<CudaBackend>,
+    host: Arc<CheckpointHost<TrellisLayout>>,
+    channels: (usize, usize),
+    cond_channels: usize,
+    num_blocks: usize,
+    weights: BlockStreamer,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -303,7 +326,8 @@ impl Trellis2Engine {
         st: &SafetensorsFile,
         kind: Trellis2StageKind,
         pfx: &str,
-        blob: &mut BlobBuilder,
+        blob: &mut impl BlobSink,
+        load: &mut impl FnMut(&str) -> Result<Vec<f32>>,
     ) -> Result<Trellis2SubModel> {
         let in_sh = &st.meta(&format!("{pfx}input_layer.weight"))?.shape;
         let model_channels = in_sh[0];
@@ -323,12 +347,12 @@ impl Trellis2Engine {
             .shape[1];
         let mlp_hidden = st.meta(&format!("{pfx}blocks.0.mlp.mlp.0.weight"))?.shape[0];
 
-        let t_l0_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.weight"))?;
-        let t_l0_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.bias"))?;
-        let t_l2_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.weight"))?;
-        let t_l2_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.bias"))?;
-        let adaln_w = st.read_f32_vec(&format!("{pfx}adaLN_modulation.1.weight"))?;
-        let adaln_b = st.read_f32_vec(&format!("{pfx}adaLN_modulation.1.bias"))?;
+        let t_l0_w = load(&format!("{pfx}t_embedder.mlp.0.weight"))?;
+        let t_l0_b = load(&format!("{pfx}t_embedder.mlp.0.bias"))?;
+        let t_l2_w = load(&format!("{pfx}t_embedder.mlp.2.weight"))?;
+        let t_l2_b = load(&format!("{pfx}t_embedder.mlp.2.bias"))?;
+        let adaln_w = load(&format!("{pfx}adaLN_modulation.1.weight"))?;
+        let adaln_b = load(&format!("{pfx}adaLN_modulation.1.bias"))?;
 
         let input_layer = pack_linear(st, &format!("{pfx}input_layer"), DType::BF16, None, blob)?;
         let out_layer = pack_linear(st, &format!("{pfx}out_layer"), DType::BF16, None, blob)?;
@@ -370,7 +394,7 @@ impl Trellis2Engine {
                 None
             };
             blocks.push(Trellis2BlockSpec {
-                modulation: st.read_f32_vec(&format!("{bp}.modulation"))?,
+                modulation: load(&format!("{bp}.modulation"))?,
                 self_qkv: pack_linear(
                     st,
                     &format!("{bp}.self_attn.to_qkv"),
@@ -378,8 +402,8 @@ impl Trellis2Engine {
                     None,
                     blob,
                 )?,
-                self_q_gamma: st.read_f32_vec(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
-                self_k_gamma: st.read_f32_vec(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
+                self_q_gamma: load(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
+                self_k_gamma: load(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
                 self_out: pack_linear(
                     st,
                     &format!("{bp}.self_attn.to_out"),
@@ -391,8 +415,8 @@ impl Trellis2Engine {
                 norm2_b,
                 cross_q: pack_linear(st, &format!("{cp}.to_q"), DType::BF16, None, blob)?,
                 cross_kv: pack_linear(st, &format!("{cp}.to_kv"), DType::BF16, None, blob)?,
-                cross_q_gamma: st.read_f32_vec(&format!("{cp}.q_rms_norm.gamma"))?,
-                cross_k_gamma: st.read_f32_vec(&format!("{cp}.k_rms_norm.gamma"))?,
+                cross_q_gamma: load(&format!("{cp}.q_rms_norm.gamma"))?,
+                cross_k_gamma: load(&format!("{cp}.k_rms_norm.gamma"))?,
                 cross_out: pack_linear(st, &format!("{cp}.to_out"), DType::BF16, None, blob)?,
                 proj_linear,
                 mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, blob)?,
@@ -421,8 +445,11 @@ impl Trellis2Engine {
         })
     }
 
-    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
-        let mut blob = BlobBuilder::with_capacity(4 << 30);
+    fn pack(
+        st: &SafetensorsFile,
+        blob: &mut impl BlobSink,
+        mut load: impl FnMut(&str) -> Result<Vec<f32>>,
+    ) -> Result<TrellisLayout> {
         let ones_bf16 = vec![bf16::from_f32(1.0); 256];
         let ones_head_off = blob.push_pod(&ones_bf16);
 
@@ -435,7 +462,7 @@ impl Trellis2Engine {
         ] {
             for pfx in [format!("model.{name}."), format!("{name}.")] {
                 if st.contains(&format!("{pfx}input_layer.weight")) {
-                    stages.push(Self::load_submodel(st, kind, &pfx, &mut blob)?);
+                    stages.push(Self::load_submodel(st, kind, &pfx, blob, &mut load)?);
                     break;
                 }
             }
@@ -449,41 +476,59 @@ impl Trellis2Engine {
             } else {
                 Trellis2StageKind::Img2Shape512
             };
-            stages.push(Self::load_submodel(st, kind, "", &mut blob)?);
+            stages.push(Self::load_submodel(st, kind, "", blob, &mut load)?);
         }
         if stages.is_empty() {
             bail!("No Trellis 2 submodels found in {}", st.path().display());
         }
 
-        let host_bytes = blob.finish_vec();
-        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
-
-        Ok(Self {
-            backend,
+        Ok(TrellisLayout {
             stages,
             ones_head_off,
-            weights_vmm: vmm,
-            blob_bytes,
+        })
+    }
+
+    pub fn load_from_archive(backend: Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        static HOSTS: crate::HostRegistry<CheckpointHost<TrellisLayout>> = std::sync::OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, st.path())?;
+        let layout = host.acquire()?;
+        let first = &layout.spec.stages[0];
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            &backend,
+            &host.source.canonical_path,
+            "trellis2.flow",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| Self::pack(st, writer, |_| Ok(Vec::new())).map(drop),
+        )?;
+        host.source.verify()?;
+        Ok(Self {
+            backend,
+            host,
+            channels: (first.in_channels, first.out_channels),
+            cond_channels: first.cond_channels,
+            num_blocks: first.blocks.len(),
+            weights,
+            blob_bytes: layout.weight_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
         })
     }
 
     pub fn default_in_out_channels(&self) -> (usize, usize) {
-        let s = &self.stages[0];
-        (s.in_channels, s.out_channels)
+        self.channels
     }
 
     pub fn default_cond_channels(&self) -> usize {
-        self.stages[0].cond_channels
+        self.cond_channels
     }
 
     pub fn default_num_blocks(&self) -> usize {
-        self.stages[0].blocks.len()
+        self.num_blocks
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .scratch_vmm
                 .as_ref()
@@ -534,11 +579,13 @@ impl Trellis2Engine {
         proj_feats_f32: Option<(&[f32], usize)>,
         stage_override: Option<Trellis2StageKind>,
     ) -> Result<Vec<f32>> {
-        let weights = self.weights_vmm.pin()?;
-        let w_base = weights.as_ptr() as *const u8;
+        let layout = self.host.acquire()?;
+        let weights = self.weights.hold_all()?;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
-        let stage_idx = self
+        let stage_idx = layout
+            .spec
             .stages
             .iter()
             .position(|s| {
@@ -549,7 +596,7 @@ impl Trellis2Engine {
                 }
             })
             .unwrap_or(0);
-        let sub = &self.stages[stage_idx];
+        let sub = &layout.spec.stages[stage_idx];
         if in_ch != sub.in_channels {
             bail!(
                 "Trellis 2 stage {:?} expected in_channels={}, got {}",
@@ -710,7 +757,6 @@ impl Trellis2Engine {
         let d_mod = take(mod_bytes);
         let d_lin_sc = take(lin_sc_bytes);
 
-        let sub = &self.stages[stage_idx];
         unsafe {
             self.backend
                 .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bn_c))
@@ -754,7 +800,7 @@ impl Trellis2Engine {
             )
         }?;
 
-        let ones_ptr = unsafe { w_base.add(self.ones_head_off) as *const c_void };
+        let ones_ptr = unsafe { w_base.add(layout.spec.ones_head_off) as *const c_void };
         let zeros_d = vec![bf16::from_f32(0.0); d];
 
         for (bi_idx, blk) in sub.blocks.iter().enumerate() {
@@ -1236,12 +1282,12 @@ impl ParkableStage for Trellis2Engine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        let mut freed =
-            self.weights_vmm.park()?;
+        self.backend.sync_compute()?;
+        let mut freed = self.weights.park_to_pinned_host()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -1249,8 +1295,8 @@ impl ParkableStage for Trellis2Engine {
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
