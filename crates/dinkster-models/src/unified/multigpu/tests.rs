@@ -44,6 +44,16 @@ impl DiffusionModel for Rank {
     fn secondary_spatial_per_t(&self) -> usize {
         1
     }
+    fn secondary_stream_mapping(&self, aud_t: usize) -> SecondaryStreamMapping {
+        if aud_t == 0 {
+            return SecondaryStreamMapping::Identity;
+        }
+        SecondaryStreamMapping::ShiftedCarry {
+            primary_shift: crate::minimax_h3::SHIFT_VIDEO,
+            secondary_shift: crate::minimax_h3::SHIFT_AUDIO,
+            latent_scale: crate::minimax_h3::AUDIO_SCALE,
+        }
+    }
     fn context_dim(&self) -> usize {
         1
     }
@@ -249,7 +259,49 @@ fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
 }
 
 #[test]
-fn borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
+fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut pool = engine(2)?;
+    let cancel = AtomicBool::new(false);
+    let stop = |_| {
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    let cond = DiffusionConditioning::default();
+    let mut sample = |guider: &CFGGuider<'_>| {
+        pool.sample_f32(
+            MultiGpuDiffusionMode::Guidance,
+            guider,
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.7, 0.3, 0.],
+            &cond,
+            Some(&cond),
+            &[],
+        )
+    };
+    let mut guider = CFGGuider {
+        cfg_scale: 2.0,
+        sampler: SamplerKind::Res3s,
+        cancel_flag: Some(&cancel),
+        progress_cb: Some(&stop),
+        ..Default::default()
+    };
+    let err = sample(&guider).err().expect("cancel after first step");
+    assert!(err.is::<dinkster_hal::RequestCancelledError>());
+    cancel.store(false, Ordering::Relaxed);
+    guider.progress_cb = None;
+    let result = sample(&guider)?;
+    assert_eq!(result.final_video_latent.len(), 24);
+    assert_eq!(result.final_audio_latent.len(), 32);
+    Ok(())
+}
+
+#[test]
+fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
+    let mut resident = engine(2)?;
     let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
     let rank = || Rank {
         backend: backend.clone(),
@@ -298,6 +350,20 @@ fn borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
         };
         let mut single = rank();
         let reference = run(&mut [&mut single])?;
+        let sampled = resident.sample_f32(
+            mode,
+            &guider,
+            vec![0.4; 136],
+            vec![-0.2; 184],
+            shape,
+            92,
+            &[1., 0.7, 0.3, 0.],
+            &cond,
+            Some(&cond),
+            &layers,
+        )?;
+        assert_eq!(sampled.final_video_latent, reference.final_video_latent);
+        assert_eq!(sampled.final_audio_latent, reference.final_audio_latent);
         let (mut a, mut b) = (rank(), rank());
         let result = run(&mut [&mut a, &mut b])?;
         assert!(!b.calls.is_empty());

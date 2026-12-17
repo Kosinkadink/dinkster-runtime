@@ -228,7 +228,9 @@ impl UniversalMultiGpuEngine {
         if !crate::distinct_gpus(&backends) {
             bail!("Parallel diffusion requires distinct GPUs of one kind");
         }
-        Self::spawn_ranks(backends.len(), ckpt_path, move |rank| Ok(Arc::clone(&backends[rank])))
+        Self::spawn_ranks(backends.len(), ckpt_path, move |rank| {
+            Ok(Arc::clone(&backends[rank]))
+        })
     }
 
     fn spawn_ranks(
@@ -263,9 +265,10 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) = meta_rx
-            .recv()
-            .context("Failed to receive Rank 0 model metadata")?;
+        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
+            meta_rx
+                .recv()
+                .context("Failed to receive Rank 0 model metadata")?;
 
         Ok(Self {
             workgroup,
@@ -374,7 +377,17 @@ impl UniversalMultiGpuEngine {
         window_layers: &[WindowPlanLayer],
     ) -> Result<Vec<f32>> {
         let (primary, _) = self.eval_dual_step_f32(
-            mode, x_f32, &[], shape, 0, sigma, input, step_idx, pos_cond, neg_cond, cfg_scale,
+            mode,
+            x_f32,
+            &[],
+            shape,
+            0,
+            sigma,
+            input,
+            step_idx,
+            pos_cond,
+            neg_cond,
+            cfg_scale,
             window_layers,
         )?;
         Ok(primary)
@@ -407,7 +420,9 @@ impl UniversalMultiGpuEngine {
         if aud_t > 0 && (channels == 0 || spatial == 0 || matches!(input, StepInput::RawTimestep)) {
             bail!("Secondary input requires a dual-stream model and sigma");
         }
-        let secondary_len = channels.checked_mul(spatial).and_then(|n| n.checked_mul(aud_t));
+        let secondary_len = channels
+            .checked_mul(spatial)
+            .and_then(|n| n.checked_mul(aud_t));
         if secondary_len != Some(secondary.len()) {
             bail!("Secondary input length does not match the model and audio duration");
         }
@@ -423,14 +438,7 @@ impl UniversalMultiGpuEngine {
             !window_layers.is_empty(),
         )? {
             self.workgroup.eval_step_guidance(
-                cfg_scale,
-                &pos_rc,
-                neg,
-                x_f32,
-                secondary,
-                sigma,
-                step_idx,
-                geo,
+                cfg_scale, &pos_rc, neg, x_f32, secondary, sigma, step_idx, geo,
             )
         } else {
             let plan = Arc::new(self.window_plan(shape, aud_t, window_layers)?);
@@ -468,60 +476,36 @@ impl UniversalMultiGpuEngine {
 
     #[allow(clippy::too_many_arguments)]
     pub fn sample_f32(
-        &self,
+        &mut self,
         mode: MultiGpuDiffusionMode,
-        sampler: SamplerKind,
+        guider: &CFGGuider<'_>,
         init_latent_f32: Vec<f32>,
+        init_secondary_f32: Vec<f32>,
         shape: DiffusionTensorShape,
+        aud_t: usize,
         sigmas: &[f32],
         pos_cond: &DiffusionConditioning,
         neg_cond: Option<&DiffusionConditioning>,
-        cfg_scale: f32,
         window_layers: &[WindowPlanLayer],
     ) -> Result<GuiderSampleResult> {
-        if sigmas.len() < 2 {
-            bail!("sigmas schedule requires at least 2 entries");
-        }
-        let input = StepInput::Sigma {
-            max_sigma: sigmas[0],
-        };
-        let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
-        let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
-        let geo = shape.to_latent_geometry(self.out_channels);
-        let guider = CFGGuider {
-            cfg_scale,
-            sampler,
-            ..Default::default()
-        };
-        if let Some(neg) = split_guidance(
-            mode,
-            self.world_size(),
-            cfg_scale,
-            neg_rc.as_ref(),
-            !window_layers.is_empty(),
-        )? {
-            self.workgroup.sample_guidance(
-                &guider,
-                &pos_rc,
-                neg,
+        let mut result = self.workgroup.with_ranks(|ranks| {
+            let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
+            sample_diffusion_gang_borrowed_f32(
+                &mut models,
+                mode,
+                guider,
                 init_latent_f32,
-                Vec::new(),
+                init_secondary_f32,
+                shape,
+                aud_t,
                 sigmas,
-                geo,
+                pos_cond,
+                neg_cond,
+                window_layers,
             )
-        } else {
-            let plan = self.window_plan(shape, 0, window_layers)?;
-            self.workgroup.sample_window_parallel(
-                &guider,
-                &plan,
-                &pos_rc,
-                neg_rc.as_ref(),
-                init_latent_f32,
-                Vec::new(),
-                sigmas,
-                geo,
-            )
-        }
+        })?;
+        result.load_s = self.max_load_seconds();
+        Ok(result)
     }
 }
 
