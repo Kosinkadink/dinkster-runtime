@@ -2106,9 +2106,7 @@ impl AdalnBackend {
     }
 }
 
-/// Runs `condition_proj` + 2-layer `TokenRefiner` once on GPU and immediately drops all refiner VRAM!
-/// `lora_hooks` are applied beside the refiner's weights through adapter hooks, each adapter's
-/// product added before the linear rounds its output.
+/// Releases the projection and token refiner before the denoiser needs the device memory.
 fn run_hoisted_token_refiner(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
@@ -2116,6 +2114,12 @@ fn run_hoisted_token_refiner(
     qwen_hidden: &[f32],
     text_len: usize,
 ) -> Result<Vec<u8>> {
+    if text_len == 0 || text_len.checked_mul(TEXT_DIM) != Some(qwen_hidden.len()) {
+        bail!(
+            "MiniMax H3 requires nonempty text shaped [{text_len}, {TEXT_DIM}], got {} values",
+            qwen_hidden.len()
+        );
+    }
     backend.bind_thread();
     let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
     for i in 0..REFINER_LAYERS {
@@ -2159,17 +2163,13 @@ fn run_hoisted_token_refiner(
         Ok((cond_proj, ref_blocks, final_norm_off))
     }
     let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
-    // The refiner's weights are one block of a weight arena of their own.
-    let (mut packed, mut weights) = BlockStreamer::build_streaming_with_caps(
+    let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
         backend,
+        st.path(),
+        "minimax_h3.token_refiner",
         &[ref_cap],
         0,
-        |_, sw| pack_refiner(st, sw),
-        |_| {
-            let mut b = BlobBuilder::with_capacity(ref_cap);
-            let sp = pack_refiner(st, &mut b)?;
-            Ok((sp, b.finish_vec()))
-        },
+        |st, _, sw| pack_refiner(st, sw),
     )
     .context("Failed to load the MiniMax H3 token refiner")?;
     let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
@@ -7899,8 +7899,7 @@ pub fn sample_minimax_h3_with_options(
     let t_total0 = Instant::now();
     let text_len = token_tags.len();
 
-    // 1. Open `.safetensors` (+ optional LoRA) ONCE, detect PDD schedule if `MiniMax-H3-Image`,
-    //    and run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
+    // Finish text refinement before allocating the denoiser's resident weights.
     let ckpt_buf = dit_ckpt.as_ref().to_path_buf();
     let st = SafetensorsFile::open(&ckpt_buf)?;
     let sigmas = if let Some(pdd_grid) = parse_h3_pdd_sigmas(&st) {
