@@ -74,6 +74,7 @@ fn build_wan_sinusoidal_bf16(timesteps: &[f32], freq_dim: usize) -> Vec<bf16> {
 // 1. `QwenImageDiffSynthBlockWiseEngine` (`qwen_image_*_diffsynth_controlnet`)
 // ============================================================================
 
+#[derive(Clone)]
 struct DiffSynthBlockWiseSpec {
     x_rms_off: usize,
     y_rms_off: usize,
@@ -81,9 +82,23 @@ struct DiffSynthBlockWiseSpec {
     output_proj: LinearSpec,
 }
 
+#[derive(Clone)]
+struct DiffSynthHint {
+    values: Arc<crate::unified::ConditioningBuffer>,
+    b: usize,
+    h: usize,
+    w: usize,
+}
+
+impl DiffSynthHint {
+    fn projected_bytes(&self, dim: usize) -> usize {
+        self.b * self.h.div_ceil(2) * self.w.div_ceil(2) * dim * 2
+    }
+}
+
 pub struct QwenImageDiffSynthBlockWiseEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
     dim: usize,
     lowrank_dim: usize,
     in_features: usize,
@@ -91,9 +106,7 @@ pub struct QwenImageDiffSynthBlockWiseEngine {
     img_in: LinearSpec,
     blocks: Vec<DiffSynthBlockWiseSpec>,
     y_vmm: Option<VmmAllocation>,
-    y_cap: usize,
-    y_b: usize,
-    y_s_img: usize,
+    hint: Option<DiffSynthHint>,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     strength: f32,
@@ -135,49 +148,58 @@ impl QwenImageDiffSynthBlockWiseEngine {
             bail!("Qwen DiffSynth BlockWise ControlNet has 0 blocks");
         }
 
-        let mut builder = BlobBuilder::with_capacity(192 << 20);
-        let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, &mut builder)?;
+        let cap = crate::stem_capacity(st, pfx, &["img_in.", "controlnet_blocks."])?;
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_diffsynth.weights",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, writer)?;
+                let dim = img_in.out_features;
+                if !matches!(img_in.in_features, 64 | 68) {
+                    bail!("DiffSynth ControlNet requires 16 or 17 latent channels");
+                }
+
+                let mut blocks = Vec::with_capacity(num_layers);
+                let mut lowrank_dim = 0usize;
+                for i in 0..num_layers {
+                    let bp = format!("{pfx}controlnet_blocks.{i}");
+                    let x_rms_off = pack_bf16_vec(st, &format!("{bp}.x_rms.weight"), writer)?;
+                    let y_rms_off = pack_bf16_vec(st, &format!("{bp}.y_rms.weight"), writer)?;
+                    let input_proj =
+                        pack_linear(st, &format!("{bp}.input_proj"), DType::BF16, None, writer)?;
+                    let output_proj =
+                        pack_linear(st, &format!("{bp}.output_proj"), DType::BF16, None, writer)?;
+                    if input_proj.in_features != dim
+                        || output_proj.in_features != input_proj.out_features
+                        || output_proj.out_features != dim
+                    {
+                        bail!("Incompatible DiffSynth projection dimensions in {bp}");
+                    }
+                    lowrank_dim = lowrank_dim.max(input_proj.out_features);
+                    blocks.push(DiffSynthBlockWiseSpec {
+                        x_rms_off,
+                        y_rms_off,
+                        input_proj,
+                        output_proj,
+                    });
+                }
+
+                Ok((img_in, blocks, lowrank_dim))
+            },
+        )?;
+        let (img_in, blocks, lowrank_dim) = specs
+            .pop()
+            .context("missing DiffSynth ControlNet weights")?;
         let dim = img_in.out_features;
         let in_features = img_in.in_features;
         let hint_channels = in_features / 4;
 
-        let mut blocks = Vec::with_capacity(num_layers);
-        let mut lowrank_dim = 0usize;
-        for i in 0..num_layers {
-            let bp = format!("{pfx}controlnet_blocks.{i}");
-            let x_rms_off = pack_bf16_vec(st, &format!("{bp}.x_rms.weight"), &mut builder)?;
-            let y_rms_off = pack_bf16_vec(st, &format!("{bp}.y_rms.weight"), &mut builder)?;
-            let input_proj = pack_linear(
-                st,
-                &format!("{bp}.input_proj"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let output_proj = pack_linear(
-                st,
-                &format!("{bp}.output_proj"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            lowrank_dim = lowrank_dim.max(input_proj.out_features);
-            blocks.push(DiffSynthBlockWiseSpec {
-                x_rms_off,
-                y_rms_off,
-                input_proj,
-                output_proj,
-            });
-        }
-
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            weights,
             dim,
             lowrank_dim,
             in_features,
@@ -185,9 +207,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
             img_in,
             blocks,
             y_vmm: None,
-            y_cap: 0,
-            y_b: 0,
-            y_s_img: 0,
+            hint: None,
             scratch_vmm: None,
             scratch_cap: 0,
             strength: 1.0,
@@ -201,6 +221,17 @@ impl QwenImageDiffSynthBlockWiseEngine {
 
     pub fn hint_channels(&self) -> usize {
         self.hint_channels
+    }
+
+    pub(crate) fn check_latent_size(&self, h: usize, w: usize) -> Result<()> {
+        let hint = self
+            .hint
+            .as_ref()
+            .context("DiffSynth control requires a prepared hint")?;
+        if (hint.h, hint.w) != (h, w) {
+            bail!("DiffSynth hint is {}x{}, expected {h}x{w}", hint.h, hint.w);
+        }
+        Ok(())
     }
 
     pub fn set_strength(&mut self, strength: f32) {
@@ -239,68 +270,70 @@ impl QwenImageDiffSynthBlockWiseEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        crate::controlnet::check_input(
+            "DiffSynth latent",
+            latent_nchw_f32.len(),
+            &[b, c_in, h_lat, w_lat],
+        )?;
         let hw = h_lat * w_lat;
-        if latent_nchw_f32.len() < b * c_in * hw || c_in < 16 {
-            bail!(
-                "DiffSynth latent_hint too small: got {}, expected >= {}",
-                latent_nchw_f32.len(),
-                b * 16 * hw
-            );
-        }
-        let mut lat16 = vec![0.0f32; b * 16 * hw];
-        for bi in 0..b {
-            lat16[bi * 16 * hw..(bi + 1) * 16 * hw]
-                .copy_from_slice(&latent_nchw_f32[bi * c_in * hw..bi * c_in * hw + 16 * hw]);
-        }
-        if apply_wan21_process_in {
-            wan_process_latent_in_inplace(&mut lat16, b, 16, hw)?;
-        }
-
         let full_c = self.hint_channels;
-        let mut cond_nchw = vec![0.0f32; b * full_c * hw];
-        for bi in 0..b {
-            cond_nchw[bi * full_c * hw..bi * full_c * hw + 16 * hw]
-                .copy_from_slice(&lat16[bi * 16 * hw..(bi + 1) * 16 * hw]);
-            if full_c >= 17 {
-                let dst_m = &mut cond_nchw[bi * full_c * hw + 16 * hw..bi * full_c * hw + 17 * hw];
-                if c_in >= 17 && mask_nchw_f32.is_none() {
-                    dst_m.copy_from_slice(
-                        &latent_nchw_f32[bi * c_in * hw + 16 * hw..bi * c_in * hw + 17 * hw],
-                    );
-                } else if let Some(m) = mask_nchw_f32 {
-                    let mb = (m.len() / hw).max(1);
-                    let src_m = &m[bi.min(mb - 1) * hw..(bi.min(mb - 1) + 1) * hw];
-                    for p in 0..hw {
-                        dst_m[p] = if inpaint_mask_is_regen {
-                            1.0 - src_m[p]
-                        } else {
-                            src_m[p]
-                        };
+        if c_in != 16 && c_in != full_c {
+            bail!("DiffSynth expects 16 latent channels or a packed {full_c}-channel hint");
+        }
+        if let Some(mask) = mask_nchw_f32 {
+            if full_c != 17 || c_in != 16 || (mask.len() != hw && mask.len() != b * hw) {
+                bail!("DiffSynth inpaint requires a 16-channel latent and one mask or one per batch item");
+            }
+        }
+        let mut cond_nchw = vec![0.0; b * full_c * hw];
+        for (bi, (src, dst)) in latent_nchw_f32
+            .chunks_exact(c_in * hw)
+            .zip(cond_nchw.chunks_exact_mut(full_c * hw))
+            .enumerate()
+        {
+            dst[..src.len()].copy_from_slice(src);
+            if apply_wan21_process_in {
+                wan_process_latent_in_inplace(&mut dst[..16 * hw], 1, 16, hw)?;
+            }
+            if c_in < full_c {
+                let keep = &mut dst[16 * hw..];
+                if let Some(mask) = mask_nchw_f32 {
+                    let start = if mask.len() == hw { 0 } else { bi * hw };
+                    keep.copy_from_slice(&mask[start..start + hw]);
+                    if inpaint_mask_is_regen {
+                        for value in keep {
+                            *value = 1.0 - *value;
+                        }
                     }
                 } else {
-                    dst_m.fill(1.0);
+                    keep.fill(1.0);
                 }
             }
         }
 
-        let h_tok = (h_lat + 1) / 2;
-        let w_tok = (w_lat + 1) / 2;
-        let s_img = h_tok * w_tok;
-        let y_bytes = (b * s_img * self.dim * 2).max(4096);
-        if self.y_cap < y_bytes || self.y_vmm.is_none() {
-            if self.y_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.y_vmm = None;
-            self.y_vmm = Some(VmmAllocation::alloc(&self.backend, y_bytes)?);
-            self.y_cap = y_bytes;
-        }
+        // The source latent is much smaller than its projected tokens and can rebuild them after parking.
+        let hint = DiffSynthHint {
+            values: crate::unified::ConditioningBuffer::shared(cond_nchw),
+            b,
+            h: h_lat,
+            w: w_lat,
+        };
+        let y = self.project_hint(&hint)?;
+        self.hint = Some(hint);
+        self.y_vmm = Some(y);
+        Ok(())
+    }
+
+    fn project_hint(&mut self, hint: &DiffSynthHint) -> Result<VmmAllocation> {
+        let weights = self.weights.hold_all()?;
+        let (b, h_lat, w_lat) = (hint.b, hint.h, hint.w);
+        let full_c = self.hint_channels;
+        let s_img = h_lat.div_ceil(2) * w_lat.div_ceil(2);
+        let y = VmmAllocation::alloc(&self.backend, hint.projected_bytes(self.dim))?;
         let align = |v: usize| (v + 255) & !255;
         let mut cur = 0usize;
         let off_in_f32 = cur;
-        cur += align(cond_nchw.len() * 4);
+        cur += align(hint.values.len() * 4);
         let off_patch_bf16 = cur;
         cur += align(b * s_img * self.in_features * 2);
         let max_stem_k = self.dim.max(self.lowrank_dim).max(self.in_features);
@@ -316,7 +349,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
         let stream = self.backend.compute_stream();
         self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
             off_in_f32,
-            bytemuck::cast_slice(&cond_nchw),
+            bytemuck::cast_slice(hint.values.as_slice()),
             stream,
         )?;
 
@@ -344,7 +377,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
             exec_linear(
                 &self.backend,
                 &self.img_in,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_patch_bf16) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -355,18 +388,16 @@ impl QwenImageDiffSynthBlockWiseEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                self.y_vmm.as_ref().unwrap().as_ptr() as *mut c_void,
+                y.as_ptr() as *mut c_void,
                 &lscratch,
             )?;
         }
         self.backend.sync_compute()?;
-        self.y_b = b;
-        self.y_s_img = s_img;
-        Ok(())
+        Ok(y)
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self.y_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
                 .scratch_vmm
@@ -378,8 +409,14 @@ impl QwenImageDiffSynthBlockWiseEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_diffsynth_blockwise_controlnet",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.scratch_cap + self.y_cap),
+            self.weights.block_caps_bytes()[0],
+            scratch_estimate_bytes.max(
+                self.scratch_cap
+                    + self
+                        .hint
+                        .as_ref()
+                        .map_or(0, |hint| hint.projected_bytes(self.dim)),
+            ),
             Vec::new(),
         )
     }
@@ -396,26 +433,32 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
         w_tok: usize,
         dim: usize,
     ) -> Result<()> {
-        if block_idx >= self.blocks.len() || self.y_vmm.is_none() || self.y_b == 0 {
+        if block_idx >= self.blocks.len() {
             return Ok(());
         }
-        let s_img = h_tok * w_tok;
-        if s_img != self.y_s_img || dim != self.dim {
-            bail!(
-                "DiffSynth ControlNet token mismatch: prepared S_img={} dim={}, got S_img={} dim={}",
-                self.y_s_img,
-                self.dim,
-                s_img,
-                dim
-            );
+        let hint = self
+            .hint
+            .as_ref()
+            .context("DiffSynth control requires a prepared hint")?;
+        let hint_b = hint.b;
+        if b_lanes == 0
+            || b_lanes % hint_b != 0
+            || (h_tok, w_tok) != (hint.h.div_ceil(2), hint.w.div_ceil(2))
+            || dim != self.dim
+        {
+            bail!("DiffSynth control expected batches of {hint_b} with {}x{} tokens of width {}, got {b_lanes}x{h_tok}x{w_tok}x{dim}", hint.h.div_ceil(2), hint.w.div_ceil(2), self.dim);
         }
+        if self.is_parked() {
+            self.resume_on_gpu(0)?;
+        }
+        let s_img = h_tok * w_tok;
         let align = |v: usize| (v + 255) & !255;
         let rows = b_lanes * s_img;
         let mut cur = 0usize;
         let off_x_norm = cur;
         cur += align(rows * dim * 2);
         let off_y_norm = cur;
-        cur += align(self.y_b * s_img * dim * 2);
+        cur += align(hint_b * s_img * dim * 2);
         let off_mid = cur;
         cur += align(rows * self.lowrank_dim * 2);
         let off_delta = cur;
@@ -430,12 +473,12 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
         let off_act = cur;
         cur += align(2 * rows * max_blk_k * 2);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = backend.compute_stream();
 
         let blk = &self.blocks[block_idx];
-        let w_base = weights.as_ptr();
+        let w_base = weights[0];
         let w_u8 = w_base as *const u8;
         let y_ptr = self.y_vmm.as_ref().unwrap().as_ptr() as *const c_void;
         let x_norm_ptr = s_base.add(off_x_norm) as *mut c_void;
@@ -457,14 +500,14 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
             y_ptr,
             w_u8.add(blk.y_rms_off) as *const c_void,
             y_norm_ptr,
-            (self.y_b * s_img) as i64,
+            (hint_b * s_img) as i64,
             dim as i64,
             QWEN_EPS,
             0,
             stream,
         );
         for bi in 0..b_lanes {
-            let yi = bi % self.y_b;
+            let yi = bi % hint_b;
             dk_add_inplace_bf16(
                 (x_norm_ptr as *mut u8).add(bi * s_img * dim * 2) as *mut c_void,
                 (y_norm_ptr as *const u8).add(yi * s_img * dim * 2) as *const c_void,
@@ -496,7 +539,12 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
             mid_ptr,
             &lscratch,
         )?;
-        dk_gelu_exact_bf16(mid_ptr, mid_ptr, (rows * self.lowrank_dim) as i64, stream);
+        dk_gelu_exact_bf16(
+            mid_ptr,
+            mid_ptr,
+            (rows * blk.input_proj.out_features) as i64,
+            stream,
+        );
         exec_linear(
             backend,
             &blk.output_proj,
@@ -550,7 +598,7 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked() || (self.hint.is_some() && self.y_vmm.is_none())
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -563,13 +611,20 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
         if let Some(v) = self.y_vmm.take() {
             freed += v.mapped_bytes();
         }
-        self.y_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.weights.resume_from_pinned_host(headroom_bytes)?;
+        if self.y_vmm.is_none() {
+            if let Some(hint) = self.hint.clone() {
+                let y = self.project_hint(&hint)?;
+                mapped += y.mapped_bytes();
+                self.y_vmm = Some(y);
+            }
+        }
+        Ok(mapped)
     }
 }
 
