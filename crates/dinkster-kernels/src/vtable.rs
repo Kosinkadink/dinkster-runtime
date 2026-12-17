@@ -4809,6 +4809,7 @@ pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_masked_biased_sdpa_bf16: crate::cpu::dk_masked_biased_sdpa_bf16,
     dk_nchw_to_nhwc_bf16: crate::cpu::dk_nchw_to_nhwc_bf16,
     dk_nhwc_bf16_to_nchw: crate::cpu::dk_nhwc_bf16_to_nchw,
+    dk_gelu_tanh_bf16: crate::cpu::dk_gelu_tanh_bf16,
     dk_quick_gelu_bf16: crate::cpu::dk_quick_gelu_bf16,
     dk_relu_bf16: crate::cpu::dk_relu_bf16,
     dk_silu_bf16: crate::cpu::dk_silu_bf16,

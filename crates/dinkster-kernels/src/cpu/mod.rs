@@ -46,6 +46,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_copy_2d_strided_bf16",
     "dk_fa2_fwd",
     "dk_geglu_bf16",
+    "dk_gelu_tanh_bf16",
     "dk_gemv_fused_f32",
     "dk_gguf_dequant_tile",
     "dk_gguf_gemm_f32",
@@ -478,6 +479,17 @@ mod tests {
             );
         }
         assert_eq!(dst.map(bf), [1., 1., 5., 13., 1., 1., 1., 1., 1., 1., -1., -5., 1., 6., 13., 1.]);
+    }
+
+    #[test]
+    fn tanh_gelu_runs_in_place_on_bf16_projections() {
+        let mut x = as_bf16(&[-3., -1., 0., 1., 3.]);
+        unsafe {
+            (crate::vtable::CPU_KERNEL_VTABLE.dk_gelu_tanh_bf16)(
+                x.as_ptr().cast(), x.as_mut_ptr().cast(), 5, std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(x, as_bf16(&[-0.00363739, -0.158808, 0., 0.841192, 2.996363]));
     }
 
     #[test]
