@@ -1669,6 +1669,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         None,
                     )? {
                         if *cached_hw != (shape.h, shape.w) || cached_slots.is_none() {
+                            // A failed resize can already have freed the previous residual buffers.
+                            *cached_slots = None;
                             let s = t2i.forward_host_hint_f32(
                                 hint_nchw_f32,
                                 *n_hint,
@@ -1711,6 +1713,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         None,
                     )? {
                         if *prepared_hw != (shape.h, shape.w) {
+                            *prepared_hw = (0, 0);
                             lll.prepare_conditioning_f32(
                                 &self.engine,
                                 hint_nchw_f32,
