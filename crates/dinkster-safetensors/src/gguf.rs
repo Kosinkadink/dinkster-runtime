@@ -699,6 +699,42 @@ fn negate_marked(magnitudes: u64, signs: u8) -> u64 {
     ((inverted & LOW7) + one) ^ (inverted & !LOW7)
 }
 
+/// Decode 32 consecutive IQ1/IQ2/IQ3 values for a vector product. The four little-endian
+/// words hold signed bytes in order. Negate byte `i` if bit `i` is set, then multiply by
+/// `scales[i / 16]`. `ib` is the sub-block index (0..8). Other types return `None`.
+#[inline(always)]
+pub fn codebook_sub_block(ggml_type: u32, blk: &[u8], ib: usize) -> Option<([u64; 4], u32, [f32; 2])> {
+    let iq1 = match ggml_type {
+        GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M => true,
+        GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S => false,
+        _ => return None,
+    };
+    let (mut groups, mut negate, mut scales) = ([0u64; 4], 0u32, [0f32; 2]);
+    for (l, group) in groups.iter_mut().enumerate() {
+        let scale = if iq1 {
+            // `scale * (v + delta)` with `v` in -1, 0, 1 and `delta` an eighth either way is
+            // `scale / 8 * (8 v + 8 delta)`: the bytes are -9, -8, -7, -1, 0, 1, 7, 8 or 9.
+            const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+            let (scale, grid, delta) = iq1_group(ggml_type, blk, 4 * ib + l);
+            let eights = (grid << 3) & 0xF8F8_F8F8_F8F8_F8F8;
+            let shift = if delta < 0.0 { u64::MAX } else { 0x0101_0101_0101_0101 };
+            // The bytes are added one by one, with no carry into the next.
+            *group = ((eights & LOW7) + (shift & LOW7)) ^ ((eights ^ shift) & !LOW7);
+            scale * 0.125
+        } else {
+            let (scale, magnitudes, signs) = iq2_iq3_group(ggml_type, blk, 4 * ib + l);
+            *group = magnitudes;
+            negate |= (signs as u32) << (8 * l);
+            scale
+        };
+        // Each pair of groups shares a scale.
+        if l % 2 == 0 {
+            scales[l / 2] = scale;
+        }
+    }
+    Some((groups, negate, scales))
+}
+
 /// One 256-element block of a codebook type (IQ1, IQ2 or IQ3) as signed bytes with a scale
 /// for each `group` of them: element `i` is `scales[i / group] * bytes[i]`, the value
 /// `dequant_one_block_f32` gives it. Returns `group`, 16 or 32, or `None` for another type.
@@ -716,25 +752,15 @@ pub fn codebook_block_as_bytes(
         GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S | GGML_TYPE_IQ1_M => 16,
         _ => return None,
     };
-    for (g, out) in bytes.chunks_exact_mut(8).enumerate() {
-        let (scale, values) = if matches!(ggml_type, GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M) {
-            // `scale * (v + delta)` with `v` in -1, 0, 1 and `delta` an eighth either way is
-            // `scale / 8 * (8 v + 8 delta)`: the bytes are -9, -8, -7, -1, 0, 1, 7, 8 or 9.
-            let (scale, grid, delta) = iq1_group(ggml_type, blk, g);
-            let mut eighths = [0u8; 8];
-            for (j, e) in eighths.iter_mut().enumerate() {
-                *e = (8 * ((grid >> (8 * j)) as u8 as i8) + (8.0 * delta) as i8) as u8;
-            }
-            (scale * 0.125, u64::from_le_bytes(eighths))
+    for (ib, out) in bytes.chunks_exact_mut(32).enumerate() {
+        let (groups, negate, halves) = codebook_sub_block(ggml_type, blk, ib)?;
+        for (l, (out, values)) in out.chunks_exact_mut(8).zip(groups).enumerate() {
+            out.copy_from_slice(&negate_marked(values, (negate >> (8 * l)) as u8).to_le_bytes());
+        }
+        if group == 32 {
+            scales[ib] = halves[0];
         } else {
-            let (scale, magnitudes, signs) = iq2_iq3_group(ggml_type, blk, g);
-            (scale, negate_marked(magnitudes, signs))
-        };
-        out.copy_from_slice(&values.to_le_bytes());
-        // Every group of eight under one scale computes the same scale; it is kept from the
-        // first, and the others' is then never computed.
-        if g * 8 % group == 0 {
-            scales[g * 8 / group] = scale;
+            scales[2 * ib..2 * ib + 2].copy_from_slice(&halves);
         }
     }
     Some(group)

@@ -16,7 +16,7 @@
 use super::gguf::avx2::{available, f16_at, hsum, iq4_values, iq4_xs_scales, nibbles32, q4_k_scales, q5_k_pair};
 use super::{Shared, SharedConst};
 use dinkster_safetensors::gguf::{
-    codebook_block_as_bytes, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS,
+    codebook_block_as_bytes, codebook_sub_block, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS,
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
 };
@@ -694,8 +694,9 @@ pub(super) unsafe fn row_dot_q2_k(row: *const u8, ints: *const i16, scales: *con
 }
 
 /// One row's product for a codebook type of `block_bytes`-byte blocks, with the input as
-/// `PackedInput` holds it, a scale for each `GROUP` elements: each block is decoded to bytes
-/// (`codebook_block_as_bytes`) and its groups multiplied as integers.
+/// `PackedInput` holds it, a scale for each `GROUP` elements: 32 elements at a time come from
+/// the codebook as bytes (`codebook_sub_block`), take their signs and are multiplied as
+/// integers.
 #[inline(always)]
 unsafe fn row_dot_codebook<const GROUP: usize>(
     ggml_type: u32,
@@ -705,22 +706,35 @@ unsafe fn row_dot_codebook<const GROUP: usize>(
     scales: *const f32,
     k: usize,
 ) -> f32 {
-    let groups = 256 / GROUP;
-    let (mut q, mut scale) = ([0i8; 256], [0f32; 16]);
+    // Byte `8 l + j` of a register takes byte `l` of the marks and keeps its bit `j`.
+    let spread = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    );
+    let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let one = _mm256_set1_epi8(1);
     let mut acc = _mm256_setzero_ps();
     for b in 0..k / 256 {
         let blk = std::slice::from_raw_parts(row.add(b * block_bytes), block_bytes);
-        codebook_block_as_bytes(ggml_type, blk, &mut q, &mut scale);
-        for t in 0..groups {
-            let g = b * groups + t;
-            let x = ints.add(g * GROUP) as *const __m256i;
-            let at = q.as_ptr().add(t * GROUP);
-            let mut sum = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(at as *const __m128i)), _mm256_loadu_si256(x));
+        for ib in 0..8 {
+            let Some((groups, negate, scale)) = codebook_sub_block(ggml_type, blk, ib) else {
+                unreachable!("not a codebook type: {ggml_type}")
+            };
+            let values = _mm256_set_epi64x(groups[3] as i64, groups[2] as i64, groups[1] as i64, groups[0] as i64);
+            let marked = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(negate as i32), spread), bit);
+            // Minus one where an element is marked and one where it is not.
+            let q = _mm256_sign_epi8(values, _mm256_or_si256(_mm256_cmpeq_epi8(marked, bit), one));
+            let sub = b * 8 + ib;
+            let x = ints.add(sub * 32) as *const __m256i;
+            let first = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(q)), _mm256_loadu_si256(x));
+            let second =
+                _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1)), _mm256_loadu_si256(x.add(1)));
             if GROUP == 32 {
-                let second = _mm256_cvtepi8_epi16(_mm_loadu_si128(at.add(16) as *const __m128i));
-                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(second, _mm256_loadu_si256(x.add(1))));
+                let sum = _mm256_cvtepi32_ps(_mm256_add_epi32(first, second));
+                acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(scale[0] * *scales.add(sub)), acc);
+            } else {
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(first), _mm256_set1_ps(scale[0] * *scales.add(2 * sub)), acc);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(second), _mm256_set1_ps(scale[1] * *scales.add(2 * sub + 1)), acc);
             }
-            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(scale[t] * *scales.add(g)), acc);
         }
     }
     hsum(acc)
