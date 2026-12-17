@@ -139,6 +139,9 @@ thread_local! {
     // Reclaim callbacks are synchronous. An unrelated lane returning pages to
     // the driver must not donate them to a concurrent allocation instead.
     static WANTED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    // A pool-wide before/after delta would credit another thread's releases.
+    static PHYSICAL_RETURN: std::cell::Cell<Option<(*const PhysicalVmmPool, i128)>> =
+        const { std::cell::Cell::new(None) };
     static ELASTIC_REFIT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ELASTIC_FAIL_USED_BYTES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
@@ -241,13 +244,23 @@ impl PhysicalVmmPool {
         self.driver_calls.fetch_add(n, Ordering::Relaxed);
     }
 
+    fn record_return(&self, delta: i128) {
+        if let Some((pool, net)) = PHYSICAL_RETURN.get() {
+            if std::ptr::eq(pool, self) {
+                PHYSICAL_RETURN.set(Some((pool, net + delta)));
+            }
+        }
+    }
+
     fn add_held(&self, usage: PoolUse, bytes: usize) {
+        self.record_return(-(bytes as i128));
         let mut st = self.state.lock().unwrap();
         st.held[usage as usize] += bytes;
         st.peak = st.peak.max(st.total());
     }
 
     fn sub_held(&self, usage: PoolUse, bytes: usize) {
+        self.record_return(bytes as i128);
         let mut st = self.state.lock().unwrap();
         let held = &mut st.held[usage as usize];
         *held = held.saturating_sub(bytes);
@@ -546,6 +559,24 @@ impl PhysicalVmmPool {
         freed
     }
 
+    /// Net driver releases during synchronous idle reclaim. A spare which only
+    /// changed owners still counts against the execution host's grant.
+    pub(crate) fn reclaim_physical(&self, be: &CudaBackend, bytes: usize) -> usize {
+        if bytes == 0 || PHYSICAL_RETURN.get().is_some() {
+            return 0;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PHYSICAL_RETURN.set(None);
+            }
+        }
+        let _reset = Reset;
+        PHYSICAL_RETURN.set(Some((self, 0)));
+        self.reclaim_for(be, bytes, true);
+        PHYSICAL_RETURN.get().unwrap().1.max(0) as usize
+    }
+
     /// `reclaim` on behalf of `be`: every holder on the device is asked, unless it is `be`'s
     /// budget that is short, which only `be`'s own holders count against.
     pub(crate) fn reclaim_for(&self, be: &CudaBackend, bytes: usize, idle: bool) -> usize {
@@ -703,6 +734,7 @@ impl PhysicalVmmPool {
         let mut st = self.state.lock().unwrap();
         if rc == 0 {
             st.spare_bytes -= bytes;
+            self.record_return(bytes as i128);
         } else {
             st.spare.push(Spare {
                 ctx: ctx_key(be),
@@ -935,6 +967,8 @@ impl PhysicalVmmPool {
             WANTED.set(Some((ctx, left - bytes)));
             st.spare_bytes += bytes;
             st.spare.push(Spare { ctx, bytes, handle });
+        } else {
+            self.record_return(bytes as i128);
         }
     }
 
@@ -1028,11 +1062,13 @@ impl PhysicalVmmPool {
         }
         match std::mem::replace(&mut span.backing, SpanBacking::Paged(Vec::new())) {
             SpanBacking::Whole(handle) => {
-                let _ = unsafe {
+                let rc = unsafe {
                     (be.hal.vmm_free)(be.raw.as_ptr(), span.ptr, span.mapped_bytes, handle)
                 };
                 self.count_calls(2);
-                self.sub_held(span.usage, span.mapped_bytes);
+                if rc == 0 {
+                    self.sub_held(span.usage, span.mapped_bytes);
+                }
             }
             SpanBacking::Paged(handles) => {
                 let page = self.page_bytes(be);
@@ -1283,6 +1319,51 @@ mod tests {
         drop(lane_a);
         drop(lane_b);
         assert_eq!(base.allocated_vram_bytes(), before);
+    }
+
+    #[test]
+    fn idle_reclaim_counts_only_its_net_driver_returns() {
+        struct Holder {
+            be: Arc<CudaBackend>,
+            own: Mutex<VmmAllocation>,
+            other: Mutex<VmmAllocation>,
+            page: usize,
+        }
+        impl VramReclaimer for Holder {
+            fn reclaim(&self, bytes: usize, idle: bool) -> usize {
+                assert!(idle);
+                std::thread::scope(|s| {
+                    s.spawn(|| self.other.lock().unwrap().unmap())
+                        .join()
+                        .unwrap();
+                });
+                let mut own = self.own.lock().unwrap();
+                if own.mapped_bytes() > self.page {
+                    *own = VmmAllocation::alloc_for(&self.be, self.page, PoolUse::Weights).unwrap();
+                }
+                // An optimistic holder claims success even when it kept the last page.
+                bytes
+            }
+        }
+        let _device = crate::device_test_guard();
+        let be = cuda_backend(1 << 30)
+            .unwrap_or_else(|| CudaBackend::open_kind(BackendKind::Cpu, 0, 1 << 30).unwrap());
+        let page = be.pool().page_bytes(&be);
+        let before = be.allocated_vram_bytes();
+        let holder: Arc<dyn VramReclaimer> = Arc::new(Holder {
+            be: be.clone(),
+            own: Mutex::new(VmmAllocation::alloc_for(&be, 3 * page, PoolUse::Weights).unwrap()),
+            other: Mutex::new(VmmAllocation::alloc_for(&be, 2 * page, PoolUse::Workspace).unwrap()),
+            page,
+        });
+        be.register_reclaimer(Arc::downgrade(&holder));
+        assert_eq!(be.reclaim_physical_vram(0), 0);
+        assert_eq!(be.allocated_vram_bytes(), before + 5 * page);
+        assert_eq!(be.reclaim_physical_vram(5 * page), 2 * page);
+        assert_eq!(be.allocated_vram_bytes(), before + page);
+        assert_eq!(be.reclaim_physical_vram(page), 0);
+        drop(holder);
+        assert_eq!(be.allocated_vram_bytes(), before);
     }
 
     #[test]

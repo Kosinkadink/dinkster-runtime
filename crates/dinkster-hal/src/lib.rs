@@ -1070,6 +1070,12 @@ impl CudaBackend {
         self.pool.reclaim_for(self, bytes, idle)
     }
 
+    /// Returns only the net bytes this idle reclaim returned to the driver.
+    /// Internal allocation retries can also use recycled pages via `reclaim_vram`.
+    pub fn reclaim_physical_vram(&self, bytes: usize) -> usize {
+        self.pool.reclaim_physical(self, bytes)
+    }
+
     /// `reclaim_vram` for a model that is about to run and holds no addresses yet: the host
     /// application is asked too, before the registered holders.
     pub fn reclaim_vram_to_run(&self, bytes: usize) -> usize {
@@ -3028,16 +3034,18 @@ impl CudaIpcExportAllocation {
 impl Drop for CudaIpcExportAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.aligned_bytes > 0 {
-            let _ = unsafe {
+            let rc = unsafe {
                 (self.backend.hal.ipc_free_exportable)(
                     self.backend.raw.as_ptr(),
                     self.ptr,
                     self.aligned_bytes,
                 )
             };
-            self.backend
-                .pool
-                .release_external(self.aligned_bytes, PoolUse::Exportable);
+            if rc == 0 {
+                self.backend
+                    .pool
+                    .release_external(self.aligned_bytes, PoolUse::Exportable);
+            }
         }
     }
 }

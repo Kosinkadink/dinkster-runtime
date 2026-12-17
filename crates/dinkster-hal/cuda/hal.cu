@@ -1731,8 +1731,8 @@ int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t han
     if (!ctx || !ptr || mapped_bytes == 0) return 0;
     bind_ctx(ctx);
     CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
-    cuMemUnmap(dptr, mapped_bytes);
-    cuMemRelease((CUmemGenericAllocationHandle)handle);
+    if (cuMemUnmap(dptr, mapped_bytes) != CUDA_SUCCESS) return -1;
+    if (cuMemRelease((CUmemGenericAllocationHandle)handle) != CUDA_SUCCESS) return -2;
     cuMemAddressFree(dptr, mapped_bytes);
 
     vmm_unadmit(ctx, mapped_bytes);
@@ -1992,7 +1992,7 @@ int dk_ipc_alloc_exportable(
 int dk_ipc_free_exportable(DkCudaContext* ctx, void* ptr, size_t aligned_bytes) {
     if (!ctx || !ptr || aligned_bytes == 0) return 0;
     bind_ctx(ctx);
-    cudaFree(ptr);
+    if (cudaFree(ptr) != cudaSuccess) return -1;
     vmm_unadmit(ctx, aligned_bytes);
     return 0;
 }

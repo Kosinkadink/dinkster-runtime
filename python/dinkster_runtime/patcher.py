@@ -1202,12 +1202,11 @@ class DinksterBackend:
         self._lib.dk_backend_set_host_reclaimer(self._handle, self._host_reclaim_cb)
 
     def reclaim_vram(self, nbytes: int) -> int:
-        """Has the models on this backend give back `nbytes` of device memory without parking.
+        """Ask idle models to release VRAM, parking them if necessary.
 
-        Call only while none of them is running. Returns the bytes freed, which is less than
-        asked when they cannot spare that much and still run.
+        Returns net bytes returned to the driver by this call, excluding reusable pages.
         """
-        return int(self._lib.dk_backend_reclaim_vram(self._handle, int(nbytes)))
+        return int(self._lib.dk_backend_reclaim_vram(self._handle, max(0, int(nbytes))))
 
 
 class _DinksterUnifiedEngineMixin:
