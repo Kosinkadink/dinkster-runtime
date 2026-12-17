@@ -1882,16 +1882,13 @@ impl AdalnBackend {
             .map(|i| Ok(estimate_packed_linear_bytes(&st, &name(i), DType::BF16)? + (8 << 20)))
             .collect::<Result<Vec<usize>>>()?;
         let ws = ManagedWorkspace::with_bytes(backend, ws_bytes)?;
-        let (specs, mut weights) = BlockStreamer::build_streaming_with_caps(
+        let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "minimax_h3.adaln_projections",
             &caps,
             0,
-            |i, sw| pack_linear(&st, &name(i), DType::BF16, None, sw),
-            |i| {
-                let mut b = BlobBuilder::with_capacity(caps[i]);
-                let sp = pack_linear(&st, &name(i), DType::BF16, None, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, i, sw| pack_linear(st, &name(i), DType::BF16, None, sw),
         )
         .context("Failed to load the MiniMax H3 adaln_proj weights")?;
         let stream = backend.compute_stream();
