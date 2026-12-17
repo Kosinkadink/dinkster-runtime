@@ -30,13 +30,14 @@ pub enum MultiGpuDiffusionMode {
 }
 
 impl MultiGpuDiffusionMode {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
             "guidance" | "cfg" | "split_cfg" => Self::Guidance,
-            "window" | "windows" | "tile" | "multidiffusion" => Self::Window,
+            "window" | "windows" | "tile" | "multidiffusion" | "context_windows" => Self::Window,
             "sequence" | "ulysses" => Self::Sequence,
-            _ => Self::Auto,
-        }
+            _ => bail!("Unsupported mgpu_mode '{s}'"),
+        })
     }
 
     pub fn as_str(self) -> &'static str {

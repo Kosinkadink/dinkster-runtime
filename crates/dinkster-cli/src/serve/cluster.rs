@@ -958,7 +958,7 @@ impl DaemonCluster {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
         let guidance_ext = parse_request_guidance_ext(req)?;
-        let mgpu_mode = parse_mgpu_mode_str(
+        let mgpu_mode = MultiGpuDiffusionMode::parse(
             req.get("mgpu_mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("auto"),

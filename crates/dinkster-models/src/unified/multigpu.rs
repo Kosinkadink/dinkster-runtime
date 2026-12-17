@@ -24,13 +24,37 @@ fn split_guidance<T>(
     }
 }
 
+/// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
+#[derive(Clone, Copy, Debug)]
+pub enum StepInput {
+    RawTimestep,
+    Sigma { max_sigma: f32 },
+}
+
 #[derive(Clone, Debug)]
 pub struct UniversalRankTaskCond {
     pub cond: DiffusionConditioning,
     pub batch_size: usize,
     pub full_frames: usize,
     pub full_spatial_hw: (usize, usize),
-    pub max_sigma: f32,
+    pub input: StepInput,
+}
+
+impl UniversalRankTaskCond {
+    fn new(
+        cond: &DiffusionConditioning,
+        shape: DiffusionTensorShape,
+        input: StepInput,
+        negative: bool,
+    ) -> Self {
+        Self {
+            cond: cond.clone().as_uncond_lane(negative || cond.is_uncond_lane),
+            batch_size: shape.b,
+            full_frames: shape.f.max(1),
+            full_spatial_hw: (shape.h, shape.w),
+            input,
+        }
+    }
 }
 
 pub struct UniversalDiffusionRank {
@@ -106,28 +130,42 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
         } else {
             None
         };
-        let _ = self
-            .model
-            .update_hook_step_scales(sigma, cond.max_sigma, b, None)?;
-        self.model.update_control_step(
-            sigma,
-            cond.max_sigma,
-            None,
-            Some(cond.full_frames.max(f_sub)),
-            t_indices_opt,
-            y_norm,
-            x_norm,
-        )?;
-        let (vel_p, vel_s) = self.model.eval_dual_velocity_host_f32(
-            primary_x,
-            _secondary_x,
-            shape,
-            geo.aud_t,
-            sigma,
-            &cond.cond,
-            tile_off,
-            full_hw,
-        )?;
+        let (vel_p, vel_s) = match cond.input {
+            StepInput::RawTimestep => (
+                self.model.forward_raw_host_f32(
+                    primary_x,
+                    shape,
+                    &vec![sigma; b],
+                    &cond.cond,
+                    tile_off,
+                    full_hw,
+                )?,
+                Vec::new(),
+            ),
+            StepInput::Sigma { max_sigma } => {
+                self.model
+                    .update_hook_step_scales(sigma, max_sigma, b, None)?;
+                self.model.update_control_step(
+                    sigma,
+                    max_sigma,
+                    None,
+                    Some(cond.full_frames.max(f_sub)),
+                    t_indices_opt,
+                    y_norm,
+                    x_norm,
+                )?;
+                self.model.eval_dual_velocity_host_f32(
+                    primary_x,
+                    _secondary_x,
+                    shape,
+                    geo.aud_t,
+                    sigma,
+                    &cond.cond,
+                    tile_off,
+                    full_hw,
+                )?
+            }
+        };
         if vel_p.len() != out_primary.len() {
             bail!(
                 "UniversalDiffusionRank output length mismatch: got {}, expected {}",
@@ -299,37 +337,21 @@ impl UniversalMultiGpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn eval_step_velocity_f32(
+    pub fn eval_step_f32(
         &self,
         mode: MultiGpuDiffusionMode,
         x_f32: &[f32],
         shape: DiffusionTensorShape,
         sigma: f32,
-        max_sigma: f32,
+        input: StepInput,
         step_idx: usize,
         pos_cond: &DiffusionConditioning,
         neg_cond: Option<&DiffusionConditioning>,
         cfg_scale: f32,
         window_layers: &[WindowPlanLayer],
     ) -> Result<Vec<f32>> {
-        let pos_rc = UniversalRankTaskCond {
-            cond: pos_cond.clone(),
-            batch_size: shape.b,
-            full_frames: shape.f.max(1),
-            full_spatial_hw: (shape.h, shape.w),
-            max_sigma,
-        };
-        let neg_rc = neg_cond.map(|nc| {
-            let mut c = nc.clone();
-            c.is_uncond_lane = true;
-            UniversalRankTaskCond {
-                cond: c,
-                batch_size: shape.b,
-                full_frames: shape.f.max(1),
-                full_spatial_hw: (shape.h, shape.w),
-                max_sigma,
-            }
-        });
+        let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
+        let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
         let geo = shape.to_latent_geometry(self.out_channels);
 
         let (vp, _) = if let Some(neg) = split_guidance(
@@ -399,25 +421,11 @@ impl UniversalMultiGpuEngine {
         if sigmas.len() < 2 {
             bail!("sigmas schedule requires at least 2 entries");
         }
-        let max_sigma = sigmas[0];
-        let pos_rc = UniversalRankTaskCond {
-            cond: pos_cond.clone(),
-            batch_size: shape.b,
-            full_frames: shape.f.max(1),
-            full_spatial_hw: (shape.h, shape.w),
-            max_sigma,
+        let input = StepInput::Sigma {
+            max_sigma: sigmas[0],
         };
-        let neg_rc = neg_cond.map(|nc| {
-            let mut c = nc.clone();
-            c.is_uncond_lane = true;
-            UniversalRankTaskCond {
-                cond: c,
-                batch_size: shape.b,
-                full_frames: shape.f.max(1),
-                full_spatial_hw: (shape.h, shape.w),
-                max_sigma,
-            }
-        });
+        let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
+        let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
         let geo = shape.to_latent_geometry(self.out_channels);
         let guider = CFGGuider {
             cfg_scale,

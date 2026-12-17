@@ -30,7 +30,11 @@ use dinkster_models::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
-    wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
+    unified::{
+        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, StepInput,
+        UniversalMultiGpuEngine,
+    },
+    wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
 use dinkster_nn::{
@@ -2720,7 +2724,7 @@ pub struct DkMgpuFluxHandle {
 }
 
 pub struct DkMgpuWanHandle {
-    pub engine: WanMultiGpuEngine,
+    pub engine: UniversalMultiGpuEngine,
     pub window_layers: Vec<WindowPlanLayer>,
 }
 
@@ -2961,7 +2965,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
         };
 
         let out = (*h).engine.forward_step_f32(
-            MultiGpuDiffusionMode::parse(mode_s),
+            MultiGpuDiffusionMode::parse(mode_s)?,
             x,
             timestep,
             step_idx,
@@ -2999,7 +3003,10 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
 ) -> *mut DkMgpuWanHandle {
     let res = (|| -> Result<DkMgpuWanHandle> {
         let path_s = cstr_to_str(ckpt_path)?;
-        let engine = WanMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
+        let engine = UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path_s)?;
+        if engine.family_kind() != DiffusionFamilyKind::Wan {
+            bail!("Expected a Wan checkpoint");
+        }
         Ok(DkMgpuWanHandle {
             engine,
             window_layers: Vec::new(),
@@ -3075,34 +3082,66 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let pos_cond = WanConditioning::from_f32(p_ctx, 1, pos_s_txt, None, 0);
+        let engine = &(*h).engine;
+        let mode = MultiGpuDiffusionMode::parse(mode_s)?;
+        // Keep each prompt's BF16 projection shapes stable. Combining rows changes
+        // rounding through the transformer, even with identical text in both lanes.
+        let shape = DiffusionTensorShape {
+            b: 1,
+            c: engine.in_channels(),
+            f: f_orig,
+            h: h_orig,
+            w: w_orig,
+        };
+        let expected = [b, shape.c, shape.f, shape.h, shape.w]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul);
+        if x_len == 0
+            || expected != Some(x_len)
+            || out_len != x_len
+            || shape.c != engine.out_channels()
+        {
+            bail!("Wan multi-GPU forward requires a latent matching the input and output channels");
+        }
+        let conditioning = |ctx: &[f32], tokens: usize| -> Result<Vec<DiffusionConditioning>> {
+            let width = engine.context_dim();
+            let rows = tokens
+                .checked_mul(width)
+                .context("Wan context size overflow")?;
+            let batch = ctx.len().checked_div(rows).context("Empty Wan context")?;
+            if (batch != 1 && batch != b) || ctx.len() != batch * rows {
+                bail!("Expected one Wan context or one per batch item, each [{tokens}, {width}]");
+            }
+            Ok(ctx
+                .chunks_exact(rows)
+                .map(|item| DiffusionConditioning::new(item.to_vec(), 1, tokens, width))
+                .collect())
+        };
+        let pos_cond = conditioning(p_ctx, pos_s_txt)?;
         let neg_cond = if !neg_ctx_ptr.is_null() && neg_ctx_len > 0 {
             let n_ctx = std::slice::from_raw_parts(neg_ctx_ptr, neg_ctx_len);
-            Some(WanConditioning::from_f32(n_ctx, 1, neg_s_txt, None, 0))
+            Some(conditioning(n_ctx, neg_s_txt)?)
         } else {
             None
         };
-        let out = (*h).engine.forward_step_f32(
-            MultiGpuDiffusionMode::parse(mode_s),
-            x,
-            timestep,
-            step_idx,
-            &pos_cond,
-            neg_cond.as_ref(),
-            cfg_scale,
-            &(*h).window_layers,
-            b,
-            f_orig,
-            h_orig,
-            w_orig,
-        )?;
-        if out.len() != out_len {
-            bail!(
-                "dk_mgpu_wan_forward_f32 output len {} != expected {out_len}",
-                out.len()
-            );
+        for (i, item) in x.chunks_exact(shape.numel()).enumerate() {
+            let out = engine.eval_step_f32(
+                mode,
+                item,
+                shape,
+                timestep,
+                StepInput::RawTimestep,
+                step_idx,
+                &pos_cond[i % pos_cond.len()],
+                neg_cond.as_ref().map(|neg| &neg[i % neg.len()]),
+                cfg_scale,
+                &(*h).window_layers,
+            )?;
+            if out.len() != item.len() {
+                bail!("Wan output length does not match the input latent");
+            }
+            std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr.add(i * item.len()), item.len());
         }
-        std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
         Ok(())
     })();
     match res {

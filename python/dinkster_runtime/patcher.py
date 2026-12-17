@@ -5051,7 +5051,7 @@ class DinksterMultiGpuFluxEngine:
     def __del__(self) -> None:
         self.close()
 
-    def set_window_plan(self, layers: list[dict[str, Any]]) -> None:
+    def set_window_plan(self, layers: dict[str, Any]) -> None:
         rc = self._lib.dk_mgpu_flux_set_window_plan(
             self._handle,
             json.dumps(layers).encode("utf-8"),
@@ -5169,7 +5169,7 @@ class DinksterMultiGpuWanEngine:
     def __del__(self) -> None:
         self.close()
 
-    def set_window_plan(self, layers: list[dict[str, Any]]) -> None:
+    def set_window_plan(self, layers: dict[str, Any]) -> None:
         rc = self._lib.dk_mgpu_wan_set_window_plan(
             self._handle,
             json.dumps(layers).encode("utf-8"),

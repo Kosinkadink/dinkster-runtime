@@ -846,15 +846,6 @@ pub(super) fn parse_sampler_kind_str(s: &str) -> Result<SamplerKind> {
     SamplerKind::from_name(&norm)
 }
 
-pub(super) fn parse_mgpu_mode_str(s: &str) -> Result<MultiGpuDiffusionMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "auto" => Ok(MultiGpuDiffusionMode::Auto),
-        "guidance" | "cfg" => Ok(MultiGpuDiffusionMode::Guidance),
-        "window" | "multidiffusion" | "context_windows" => Ok(MultiGpuDiffusionMode::Window),
-        other => bail!("Unsupported mgpu_mode '{other}' (expected auto, guidance, or window)"),
-    }
-}
-
 pub(super) fn parse_attn_cfg(req: &Value) -> AttentionConfig {
     let dense_str = req
         .get("attn_mode")

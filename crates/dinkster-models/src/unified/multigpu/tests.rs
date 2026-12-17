@@ -93,14 +93,16 @@ impl DiffusionModel for Rank {
     }
     fn forward_raw_host_f32(
         &mut self,
-        _: &[f32],
-        _: DiffusionTensorShape,
-        _: &[f32],
-        _: &DiffusionConditioning,
-        _: (f32, f32),
+        x: &[f32],
+        shape: DiffusionTensorShape,
+        times: &[f32],
+        cond: &DiffusionConditioning,
+        tile: (f32, f32),
         _: Option<(usize, usize)>,
     ) -> Result<Vec<f32>> {
-        unreachable!()
+        assert_eq!(times, vec![0.75; shape.b]);
+        let lane = if cond.is_uncond_lane { 1.0 } else { 3.0 };
+        Ok(vec![times[0] + lane + tile.0 + tile.1; x.len()])
     }
     fn eval_dual_velocity_host_f32(
         &mut self,
@@ -161,12 +163,12 @@ fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
     )];
     let cond = DiffusionConditioning::default();
     let eval = |engine: &UniversalMultiGpuEngine, mode, plan: &[WindowPlanLayer]| {
-        engine.eval_step_velocity_f32(
+        engine.eval_step_f32(
             mode,
             &[0.4; 128],
             shape,
             0.5,
-            1.,
+            StepInput::Sigma { max_sigma: 1.0 },
             0,
             &cond,
             Some(&cond),
@@ -192,6 +194,21 @@ fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
         );
     }
     assert!(eval(&two, MultiGpuDiffusionMode::Sequence, &layers).is_err());
+    assert!(MultiGpuDiffusionMode::parse("typo").is_err());
+    let raw = two.eval_step_f32(
+        MultiGpuDiffusionMode::parse("cfg")?,
+        &[0.4; 128],
+        shape,
+        0.75,
+        StepInput::RawTimestep,
+        0,
+        &cond,
+        Some(&cond),
+        2.,
+        &layers,
+    )?;
+    assert_eq!(raw[0], 5.75);
+    assert_eq!(raw[63], 11.75);
     Ok(())
 }
 
