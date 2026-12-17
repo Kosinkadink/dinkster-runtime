@@ -186,6 +186,27 @@ impl DiskBlockRepacker {
     }
 }
 
+type PackBlocks<'a> = dyn Fn(usize, &mut SliceBlobWriter<'_>) -> Result<()> + Send + Sync + 'a;
+
+enum HostRepacker {
+    Checkpoint(Arc<DiskBlockRepacker>),
+    // A packed adapter can combine byte ranges from several files.
+    Adapter(Box<PackBlocks<'static>>),
+}
+
+impl HostRepacker {
+    fn open(&self) -> Result<Box<PackBlocks<'_>>> {
+        match self {
+            Self::Checkpoint(rep) => {
+                rep.verify_source()?;
+                let file = SafetensorsFile::open(&rep.stamp.canonical_path)?;
+                Ok(Box::new(move |i, sw| (rep.repack_fn)(&file, i, sw)))
+            }
+            Self::Adapter(pack) => Ok(Box::new(pack.as_ref())),
+        }
+    }
+}
+
 struct SharedBlockSlot {
     cap_bytes: usize,
     packed_len: usize,
@@ -269,7 +290,7 @@ pub struct SharedHostWeights {
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
     save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
-    repacker: RwLock<Option<Arc<DiskBlockRepacker>>>,
+    repacker: RwLock<Option<Arc<HostRepacker>>>,
     merges_can_be_made_again: std::sync::atomic::AtomicBool,
     /// Set when a block is given back with a merge in it, so a pass that lost none does not
     /// look at every block.
@@ -451,7 +472,11 @@ impl SharedHostWeights {
     }
 
     pub fn set_disk_repacker(&self, repacker: Arc<DiskBlockRepacker>) {
-        *self.repacker.write().unwrap() = Some(repacker);
+        *self.repacker.write().unwrap() = Some(Arc::new(HostRepacker::Checkpoint(repacker)));
+    }
+
+    pub(crate) fn set_adapter_repacker(&self, pack: Box<PackBlocks<'static>>) {
+        *self.repacker.write().unwrap() = Some(Arc::new(HostRepacker::Adapter(pack)));
     }
 
     pub fn has_disk_repacker(&self) -> bool {
@@ -701,15 +726,13 @@ impl SharedHostWeights {
                     missing[0].0
                 )
             })?;
-        repacker.verify_source()?;
-
         let est_need: usize = missing
             .iter()
             .map(|&(_, from, cap)| cap.saturating_sub(from).max(4096))
             .sum();
         HostRamPool::global().ensure_host_ram_budget(est_need, self.id);
 
-        let st = SafetensorsFile::open(&repacker.stamp.canonical_path)?;
+        let pack = repacker.open()?;
         // Charge each mapping before packing: parallel readers can hold a whole
         // checkpoint here before any of the finished blocks enter their slots.
         let repacked: Vec<Result<(usize, usize, usize, AccountedHostBuffer)>> = missing
@@ -717,7 +740,7 @@ impl SharedHostWeights {
             .map(|&(i, need_from, cap_i)| {
                 let mut tmp = AccountedHostBuffer::for_repack(cap_i)?;
                 let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap_i]);
-                (repacker.repack_fn)(&st, i, &mut sw)?;
+                pack(i, &mut sw)?;
                 let written_len = sw.len();
                 if need_from == 0 {
                     self.try_register_with_tier1(tmp.inner());
@@ -737,7 +760,7 @@ impl SharedHostWeights {
                 }
             })
             .collect();
-        drop(st);
+        drop(pack);
         dinkster_safetensors::release_open_file_pages();
 
         let mut total_reloaded = 0usize;
@@ -808,9 +831,7 @@ impl SharedHostWeights {
             .map(|m| m.lock().unwrap().cap_bytes)
             .collect();
         let forked = Self::new(&caps);
-        if let Some(rep) = self.repacker.read().unwrap().clone() {
-            forked.set_disk_repacker(rep);
-        }
+        *forked.repacker.write().unwrap() = self.repacker.read().unwrap().clone();
         for (i, blk_mu) in self.blocks.iter().enumerate() {
             let src_slot = blk_mu.lock().unwrap();
             let mut dst_slot = forked.blocks[i].lock().unwrap();
@@ -1106,26 +1127,19 @@ pub struct CachedCheckpointEntry {
 }
 
 impl CachedCheckpointEntry {
+    fn checkpoint(&self) -> Result<Arc<DiskBlockRepacker>> {
+        match self.host.repacker.read().unwrap().as_deref() {
+            Some(HostRepacker::Checkpoint(rep)) => Ok(Arc::clone(rep)),
+            _ => bail!("cached checkpoint entry missing disk repacker"),
+        }
+    }
+
     pub fn stamp_verify(&self) -> Result<()> {
-        let rep = self
-            .host
-            .repacker
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("cached checkpoint entry missing disk repacker"))?;
-        rep.verify_source()
+        self.checkpoint()?.verify_source()
     }
 
     pub fn stamp_path(&self) -> Result<PathBuf> {
-        let rep = self
-            .host
-            .repacker
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("cached checkpoint entry missing disk repacker"))?;
-        Ok(rep.stamp.canonical_path.clone())
+        Ok(self.checkpoint()?.stamp.canonical_path.clone())
     }
 }
 

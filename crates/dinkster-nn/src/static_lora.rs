@@ -168,15 +168,17 @@ pub(crate) struct LoraSource {
 }
 
 impl LoraSource {
+    fn paths(hooks: &[AdapterHookSpec]) -> impl Iterator<Item = &std::path::PathBuf> {
+        hooks.iter().flat_map(|h| match &h.file_pairs {
+            Some(pairs) => pairs.files(),
+            None => std::slice::from_ref(&h.path),
+        })
+    }
+
     /// Fails when a LoRA file cannot be found.
     pub(crate) fn capture(hooks: &[AdapterHookSpec]) -> Result<Self> {
-        let files = hooks
-            .iter()
-            .flat_map(|h| match &h.file_pairs {
-                Some(pairs) => pairs.files().to_vec(),
-                None => vec![h.path.clone()],
-            })
-            .map(|path| DiskSourceStamp::capture(&path))
+        let files = Self::paths(hooks)
+            .map(|path| DiskSourceStamp::capture(path))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             hooks: hooks.to_vec(),
@@ -184,9 +186,15 @@ impl LoraSource {
         })
     }
 
-    /// Fails when a LoRA file changed since `capture`. One `stat` per file.
+    /// Check the paths we will reopen, including links that may now point elsewhere.
     pub(crate) fn verify(&self) -> Result<()> {
-        self.files.iter().try_for_each(|f| f.verify())
+        for (path, stamp) in Self::paths(&self.hooks).zip(&self.files) {
+            if std::fs::canonicalize(path)? != stamp.canonical_path {
+                anyhow::bail!("LoRA path '{}' changed on disk; reload the model", path.display());
+            }
+            stamp.verify()?;
+        }
+        Ok(())
     }
 }
 
