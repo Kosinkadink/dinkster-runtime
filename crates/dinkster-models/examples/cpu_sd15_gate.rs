@@ -23,7 +23,7 @@
 //! failed check.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{BackendKind, CudaBackend};
+use dinkster_hal::{BackendKind, CudaBackend, HostRamPool};
 use dinkster_kernels::{cpu, trace};
 use dinkster_models::autoencoder_kl::AutoencoderKlEngine;
 use dinkster_models::text_encoders::ClipTextEngine;
@@ -265,6 +265,14 @@ fn main() -> Result<()> {
         (Some(start), Some(peak)) => Some(peak.saturating_sub(start) as f64 / ckpt_bytes as f64),
         _ => None,
     };
+    // Only the VAE runs after eviction, so another model cannot satisfy the reload check.
+    let pool = HostRamPool::global();
+    pool.release(pool.stats().held_host_bytes);
+    let before = pool.stats().tier2_reloaded_bytes;
+    vae.resume_on_gpu(256 << 20)?;
+    let restored = vae.decode_nchw_f32(&ref_decode_in, 1, hw, hw)?;
+    let vae_reloaded = pool.stats().tier2_reloaded_bytes - before;
+    vae.park_to_host()?;
     let called = trace::called_entries();
     let unsupported = if args.on_cpu {
         cpu::unsupported_entries(called.iter().copied())
@@ -273,6 +281,15 @@ fn main() -> Result<()> {
     };
 
     let mut failed: Vec<String> = Vec::new();
+    if vae_reloaded == 0
+        && (args.on_cpu
+            || backend.pool().maps_pages(&backend) && !backend.memory_telemetry().is_integrated)
+    {
+        failed.push("the VAE did not reload any weights after host eviction".into());
+    }
+    if restored != image {
+        failed.push("VAE pixels changed after host eviction".into());
+    }
     for (what, cos) in [
         ("CLIP-L last hidden state", clip_cosine),
         ("UNet first step", eps_cosine),
@@ -318,6 +335,7 @@ fn main() -> Result<()> {
         "clip_cosine": clip_cosine,
         "unet_first_step_cosine": eps_cosine,
         "vae_decode_cosine": image_cosine,
+        "vae_reloaded_bytes": vae_reloaded,
         "min_cosine": args.min_cosine,
         "prompt_to_pixels_image_cosine": pipeline_image_cosine,
         "load_s": load_s,

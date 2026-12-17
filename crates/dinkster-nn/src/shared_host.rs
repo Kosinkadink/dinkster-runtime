@@ -1335,6 +1335,34 @@ mod tests {
     }
 
     #[test]
+    fn holding_a_cpu_checkpoint_block_reports_a_changed_source_after_eviction() {
+        let _device = dinkster_hal::device_test_guard();
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let path = make_temp_ckpt("cpu_changed", 1, 4097, 0x35);
+        let st = SafetensorsFile::open(&path).unwrap();
+        let mut layout = crate::WindowBlobSink::measure();
+        layout.push_aligned(st.bytes("blk.0.raw").unwrap());
+        let (_, weights, bytes) = BlockStreamer::build_checkpoint_block(
+            &be, &st, "test.cpu_changed", layout, |st, writer| {
+                Ok(writer.push_aligned(st.bytes("blk.0.raw")?))
+            },
+        )
+        .unwrap();
+        drop(st);
+        assert_eq!(bytes, 4352);
+        let host = weights.shared_host_weights().unwrap();
+        let held = weights.hold_all().unwrap();
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        drop(held);
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        std::fs::write(&path, b"replaced").unwrap();
+        let err = weights.hold_all().err().expect("accepted a changed checkpoint");
+        assert!(format!("{err:#}").contains("changed on disk while weights were evicted"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {

@@ -690,6 +690,34 @@ impl BlockStreamer {
         ))
     }
 
+    /// A checkpoint read as a single block by `hold_all`. Include the final padding
+    /// counted by `SliceBlobWriter` even when the last tensor ends mid-alignment.
+    pub fn build_checkpoint_block<Spec: Clone + Send + Sync + 'static>(
+        backend: &Arc<CudaBackend>,
+        st: &SafetensorsFile,
+        role: &str,
+        layout: WindowBlobSink<'_>,
+        pack: impl Fn(&SafetensorsFile, &mut SliceBlobWriter<'_>) -> Result<Spec>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<(Spec, Self, usize)> {
+        let bytes = layout.next_offset();
+        let (mut specs, weights) = Self::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            role,
+            &[bytes],
+            0,
+            move |st, _, writer| pack(st, writer),
+        )?;
+        Ok((
+            specs.pop().context("missing checkpoint block")?,
+            weights,
+            bytes,
+        ))
+    }
+
     /// Checkpoint-backed `BlockStreamer` constructor that:
     /// 1. Deduplicates packed host backing (`1x` `Arc<SharedHostWeights>`) across multiple GPUs
     ///    and concurrent model handles loading the same checkpoint & role in this process.
@@ -2298,8 +2326,9 @@ impl BlockStreamer {
         if self.in_weight_arena() {
             self.hold_resident()
         } else {
-            self.all_resident_ptrs()
-                .ok_or_else(|| anyhow::anyhow!("the weights are not all where the backend reads them"))
+            self.try_resident_ptrs()?.ok_or_else(|| {
+                anyhow::anyhow!("the weights are not all where the backend reads them")
+            })
         }
     }
 
@@ -3313,21 +3342,24 @@ impl BlockStreamer {
     /// that would otherwise take weights off the device is answered by other holders or
     /// refused. Drop it before allocating a workspace that the weights should make room for.
     pub fn all_resident_ptrs(&self) -> Option<ResidentPtrs> {
+        // A failed probe falls back to a pass, which reports the reload error.
+        self.try_resident_ptrs().ok().flatten()
+    }
+
+    fn try_resident_ptrs(&self) -> Result<Option<ResidentPtrs>> {
         // The lease is taken first, so the arena cannot shrink between the check and it.
         let lease = self.hold_addresses();
-        // Blocks read in place that cannot be brought into host memory are not resident;
-        // the pass that follows reports why.
-        let host = self.hold_host_blocks().ok()?;
+        let host = self.hold_host_blocks()?;
         if self.num_resident() == self.num_blocks {
-            Some(ResidentPtrs {
+            Ok(Some(ResidentPtrs {
                 ptrs: (0..self.num_blocks)
                     .map(|i| self.resident_storage.block_ptr(i))
                     .collect(),
                 _lease: lease,
                 _host: host,
-            })
+            }))
         } else {
-            None
+            Ok(None)
         }
     }
 

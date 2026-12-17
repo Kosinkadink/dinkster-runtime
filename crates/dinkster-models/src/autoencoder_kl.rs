@@ -1,10 +1,10 @@
 //! 2D Image VAE (`AutoencoderKL`) Encoder & Decoder (`SD1.5`, `SDXL`, `Flux.1`)
 //! Supports `.safetensors`, `.pt`, `.pth`, and embedded `first_stage_model.*` inside `.ckpt` archives.
 //! Runs entirely in NHWC `BF16` with FP32 GroupNorm accumulation, vectorized `uint4` `im2col` +
-//! `cuBLASLt` Tensor-Core GEMMs, and tiled Tensor-Core `Dh=512` `AttnBlock` (zero OOM at any resolution).
+//! `cuBLASLt` matrix products and tiled attention.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16,
     dk_im2col_2d_slice_nhwc_bf16, dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_softmax_rows_bf16,
@@ -14,7 +14,7 @@ use dinkster_kernels::{
 /// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces).
 pub const IM2COL_TILE_CAP_BYTES: usize = 48 << 20;
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, ResidentWeights};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use rayon::prelude::*;
@@ -161,7 +161,8 @@ pub fn pack_conv2d_nhwc_bf16(
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
         Some(builder.push_made(c_out * 4, || {
-            st.read_f32_vec(&b_key).map(|b| bytemuck::cast_slice::<f32, u8>(&b).to_vec())
+            st.read_f32_vec(&b_key)
+                .map(|b| bytemuck::cast_slice::<f32, u8>(&b).to_vec())
         })?)
     } else {
         None
@@ -739,12 +740,12 @@ pub unsafe fn exec_groupnorm_nhwc_bf16(
 
 pub struct AutoencoderKlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
     decoder: VaeDecoderSpec,
     encoder: Option<VaeEncoderSpec>,
     patchified_bn: Option<PatchifiedBatchNorm2d>,
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    scratch: ManagedWorkspace,
 }
 
 impl AutoencoderKlEngine {
@@ -759,40 +760,58 @@ impl AutoencoderKlEngine {
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(st, &mut layout)?;
+        let ((decoder, encoder, patchified_bn), weights, weight_bytes) =
+            BlockStreamer::build_checkpoint_block(
+                backend,
+                st,
+                "autoencoder_kl.weights",
+                layout,
+                |st, writer| Self::pack(st, writer),
+            )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights,
+            weight_bytes,
+            decoder,
+            encoder,
+            patchified_bn,
+            scratch: ManagedWorkspace::new(backend),
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(
+        VaeDecoderSpec,
+        Option<VaeEncoderSpec>,
+        Option<PatchifiedBatchNorm2d>,
+    )> {
         let pfx = detect_vae_prefix(st)?;
         let is_diffusers = st.contains(&format!("{pfx}decoder.up_blocks.0.resnets.0.conv1.weight"));
-        let mut builder = BlobBuilder::with_capacity(192 << 20);
 
         let post_quant_conv = if st.contains(&format!("{pfx}post_quant_conv.weight")) {
             Some(pack_conv2d_nhwc_bf16(
                 st,
                 &format!("{pfx}post_quant_conv"),
-                &mut builder,
+                builder,
             )?)
         } else {
             None
         };
-        let dec_conv_in =
-            pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
+        let dec_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_in"), builder)?;
         let z_channels = dec_conv_in.c_in;
 
         let (dec_mid_b1, dec_mid_a1, dec_mid_b2, up_stages, dec_norm_out, num_levels) =
             if is_diffusers {
-                let mb1 = pack_vae_resblock(
-                    st,
-                    &format!("{pfx}decoder.mid_block.resnets.0"),
-                    &mut builder,
-                )?;
-                let ma1 = pack_vae_attn(
-                    st,
-                    &format!("{pfx}decoder.mid_block.attentions.0"),
-                    &mut builder,
-                )?;
-                let mb2 = pack_vae_resblock(
-                    st,
-                    &format!("{pfx}decoder.mid_block.resnets.1"),
-                    &mut builder,
-                )?;
+                let mb1 =
+                    pack_vae_resblock(st, &format!("{pfx}decoder.mid_block.resnets.0"), builder)?;
+                let ma1 =
+                    pack_vae_attn(st, &format!("{pfx}decoder.mid_block.attentions.0"), builder)?;
+                let mb2 =
+                    pack_vae_resblock(st, &format!("{pfx}decoder.mid_block.resnets.1"), builder)?;
 
                 let mut n_lvl = 0usize;
                 while st.contains(&format!(
@@ -815,7 +834,7 @@ impl AutoencoderKlEngine {
                         blocks.push(pack_vae_resblock(
                             st,
                             &format!("{pfx}decoder.up_blocks.{lvl}.resnets.{bi}"),
-                            &mut builder,
+                            builder,
                         )?);
                         if st.contains(&format!(
                             "{pfx}decoder.up_blocks.{lvl}.attentions.{bi}.to_q.weight"
@@ -823,7 +842,7 @@ impl AutoencoderKlEngine {
                             attns.push(pack_vae_attn(
                                 st,
                                 &format!("{pfx}decoder.up_blocks.{lvl}.attentions.{bi}"),
-                                &mut builder,
+                                builder,
                             )?);
                         }
                         bi += 1;
@@ -834,7 +853,7 @@ impl AutoencoderKlEngine {
                         Some(pack_conv2d_nhwc_bf16(
                             st,
                             &format!("{pfx}decoder.up_blocks.{lvl}.upsamplers.0.conv"),
-                            &mut builder,
+                            builder,
                         )?)
                     } else {
                         None
@@ -850,15 +869,13 @@ impl AutoencoderKlEngine {
                     &format!("{pfx}decoder.conv_norm_out"),
                     VAE_GN_GROUPS,
                     VAE_GN_EPS,
-                    &mut builder,
+                    builder,
                 )?;
                 (mb1, ma1, mb2, stages, norm_out, n_lvl)
             } else {
-                let mb1 =
-                    pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_1"), &mut builder)?;
-                let ma1 = pack_vae_attn(st, &format!("{pfx}decoder.mid.attn_1"), &mut builder)?;
-                let mb2 =
-                    pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_2"), &mut builder)?;
+                let mb1 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_1"), builder)?;
+                let ma1 = pack_vae_attn(st, &format!("{pfx}decoder.mid.attn_1"), builder)?;
+                let mb2 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_2"), builder)?;
 
                 let mut n_lvl = 0usize;
                 while st.contains(&format!("{pfx}decoder.up.{n_lvl}.block.0.conv1.weight")) {
@@ -876,13 +893,13 @@ impl AutoencoderKlEngine {
                         blocks.push(pack_vae_resblock(
                             st,
                             &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
-                            &mut builder,
+                            builder,
                         )?);
                         if st.contains(&format!("{pfx}decoder.up.{lvl}.attn.{bi}.q.weight")) {
                             attns.push(pack_vae_attn(
                                 st,
                                 &format!("{pfx}decoder.up.{lvl}.attn.{bi}"),
-                                &mut builder,
+                                builder,
                             )?);
                         }
                         bi += 1;
@@ -892,7 +909,7 @@ impl AutoencoderKlEngine {
                             Some(pack_conv2d_nhwc_bf16(
                                 st,
                                 &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
-                                &mut builder,
+                                builder,
                             )?)
                         } else {
                             None
@@ -908,12 +925,11 @@ impl AutoencoderKlEngine {
                     &format!("{pfx}decoder.norm_out"),
                     VAE_GN_GROUPS,
                     VAE_GN_EPS,
-                    &mut builder,
+                    builder,
                 )?;
                 (mb1, ma1, mb2, stages, norm_out, n_lvl)
             };
-        let dec_conv_out =
-            pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+        let dec_conv_out = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_out"), builder)?;
         let out_ch = dec_conv_out.c_out;
 
         let decoder = VaeDecoderSpec {
@@ -930,8 +946,7 @@ impl AutoencoderKlEngine {
         };
 
         let encoder = if st.contains(&format!("{pfx}encoder.conv_in.weight")) {
-            let enc_conv_in =
-                pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
+            let enc_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_in"), builder)?;
             let in_channels = enc_conv_in.c_in;
             let mut down_stages = Vec::with_capacity(num_levels);
             if is_diffusers {
@@ -945,7 +960,7 @@ impl AutoencoderKlEngine {
                         blocks.push(pack_vae_resblock(
                             st,
                             &format!("{pfx}encoder.down_blocks.{lvl}.resnets.{bi}"),
-                            &mut builder,
+                            builder,
                         )?);
                         if st.contains(&format!(
                             "{pfx}encoder.down_blocks.{lvl}.attentions.{bi}.to_q.weight"
@@ -953,7 +968,7 @@ impl AutoencoderKlEngine {
                             attns.push(pack_vae_attn(
                                 st,
                                 &format!("{pfx}encoder.down_blocks.{lvl}.attentions.{bi}"),
-                                &mut builder,
+                                builder,
                             )?);
                         }
                         bi += 1;
@@ -964,7 +979,7 @@ impl AutoencoderKlEngine {
                         Some(pack_conv2d_nhwc_bf16(
                             st,
                             &format!("{pfx}encoder.down_blocks.{lvl}.downsamplers.0.conv"),
-                            &mut builder,
+                            builder,
                         )?)
                     } else {
                         None
@@ -984,13 +999,13 @@ impl AutoencoderKlEngine {
                         blocks.push(pack_vae_resblock(
                             st,
                             &format!("{pfx}encoder.down.{lvl}.block.{bi}"),
-                            &mut builder,
+                            builder,
                         )?);
                         if st.contains(&format!("{pfx}encoder.down.{lvl}.attn.{bi}.q.weight")) {
                             attns.push(pack_vae_attn(
                                 st,
                                 &format!("{pfx}encoder.down.{lvl}.attn.{bi}"),
-                                &mut builder,
+                                builder,
                             )?);
                         }
                         bi += 1;
@@ -1001,7 +1016,7 @@ impl AutoencoderKlEngine {
                         Some(pack_conv2d_nhwc_bf16(
                             st,
                             &format!("{pfx}encoder.down.{lvl}.downsample.conv"),
-                            &mut builder,
+                            builder,
                         )?)
                     } else {
                         None
@@ -1015,51 +1030,39 @@ impl AutoencoderKlEngine {
             }
             let (enc_mid_b1, enc_mid_a1, enc_mid_b2, enc_norm_out) = if is_diffusers {
                 (
-                    pack_vae_resblock(
-                        st,
-                        &format!("{pfx}encoder.mid_block.resnets.0"),
-                        &mut builder,
-                    )?,
-                    pack_vae_attn(
-                        st,
-                        &format!("{pfx}encoder.mid_block.attentions.0"),
-                        &mut builder,
-                    )?,
-                    pack_vae_resblock(
-                        st,
-                        &format!("{pfx}encoder.mid_block.resnets.1"),
-                        &mut builder,
-                    )?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid_block.resnets.0"), builder)?,
+                    pack_vae_attn(st, &format!("{pfx}encoder.mid_block.attentions.0"), builder)?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid_block.resnets.1"), builder)?,
                     pack_groupnorm_f32(
                         st,
                         &format!("{pfx}encoder.conv_norm_out"),
                         VAE_GN_GROUPS,
                         VAE_GN_EPS,
-                        &mut builder,
+                        builder,
                     )?,
                 )
             } else {
                 (
-                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_1"), &mut builder)?,
-                    pack_vae_attn(st, &format!("{pfx}encoder.mid.attn_1"), &mut builder)?,
-                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_2"), &mut builder)?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_1"), builder)?,
+                    pack_vae_attn(st, &format!("{pfx}encoder.mid.attn_1"), builder)?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_2"), builder)?,
                     pack_groupnorm_f32(
                         st,
                         &format!("{pfx}encoder.norm_out"),
                         VAE_GN_GROUPS,
                         VAE_GN_EPS,
-                        &mut builder,
+                        builder,
                     )?,
                 )
             };
             let enc_conv_out =
-                pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
+                pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_out"), builder)?;
             let double_z_channels = enc_conv_out.c_out;
             let quant_conv = if st.contains(&format!("{pfx}quant_conv.weight")) {
                 Some(pack_conv2d_nhwc_bf16(
                     st,
                     &format!("{pfx}quant_conv"),
-                    &mut builder,
+                    builder,
                 )?)
             } else {
                 None
@@ -1102,35 +1105,7 @@ impl AutoencoderKlEngine {
             None
         };
 
-        let blob_vec = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len())?;
-        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-        if backend.memory_telemetry().is_integrated {
-            let _ = st.evict_os_page_cache();
-        }
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
-            decoder,
-            encoder,
-            patchified_bn,
-            scratch_vmm: None,
-            scratch_cap: 0,
-        })
+        Ok((decoder, encoder, patchified_bn))
     }
 
     /// Raw decoder `conv_in` channels (`4` for `SD1.5`/`SDXL`, `16` for `Flux.1`/`SD3.5`, `32` for `Flux.2`).
@@ -1163,17 +1138,6 @@ impl AutoencoderKlEngine {
 
     pub fn out_channels(&self) -> usize {
         self.decoder.out_ch
-    }
-
-    fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        let aligned = (needed + 4095) & !4095;
-        if self.scratch_cap < aligned {
-            self.scratch_vmm = None;
-            let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
-            self.scratch_cap = aligned;
-            self.scratch_vmm = Some(alloc);
-        }
-        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1414,6 +1378,22 @@ impl AutoencoderKlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
+        let result = self.decode_in_scratch(z_dev, z_dtype, out_dev, out_dtype, n, h_lat, w_lat);
+        self.scratch.leave_idle();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_in_scratch(
+        &mut self,
+        z_dev: *const c_void,
+        z_dtype: DType,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<()> {
         let num_up = self.decoder.up_stages.len().saturating_sub(1);
         let scale = 1usize << num_up;
         let max_h = h_lat * scale;
@@ -1439,9 +1419,10 @@ impl AutoencoderKlEngine {
         let total_scratch = off_im2col + im2col_bytes;
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let s_base = self.ensure_scratch(total_scratch)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let weights = self.weights.hold_all()?;
+        self.scratch.fit(total_scratch)?;
+        let s_base = self.scratch.ptr_offset(0) as *mut u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1889,6 +1870,18 @@ impl AutoencoderKlEngine {
         h_img: usize,
         w_img: usize,
     ) -> Result<Vec<f32>> {
+        let result = self.encode_in_scratch(img_nchw, n, h_img, w_img);
+        self.scratch.leave_idle();
+        result
+    }
+
+    fn encode_in_scratch(
+        &mut self,
+        img_nchw: &[f32],
+        n: usize,
+        h_img: usize,
+        w_img: usize,
+    ) -> Result<Vec<f32>> {
         let Some(enc) = self.encoder.clone() else {
             bail!("AutoencoderKL archive does not contain encoder weights");
         };
@@ -1920,9 +1913,10 @@ impl AutoencoderKlEngine {
         let total_scratch = off_im2col + im2col_bytes;
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let s_base = self.ensure_scratch(total_scratch)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let weights = self.weights.hold_all()?;
+        self.scratch.fit(total_scratch)?;
+        let s_base = self.scratch.ptr_offset(0) as *mut u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2129,8 +2123,8 @@ impl AutoencoderKlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "autoencoder_kl_vae",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.scratch_cap),
+            self.weight_bytes,
+            scratch_estimate_bytes.max(self.scratch.mapped_bytes()),
             Vec::new(),
         )
     }
@@ -2142,21 +2136,16 @@ impl ParkableStage for AutoencoderKlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        let mut freed = 0usize;
-        if let Some(ws) = self.scratch_vmm.take() {
-            freed += ws.mapped_bytes();
-            self.scratch_cap = 0;
-        }
-        freed += self.weights_vmm.park()?;
-        Ok(freed)
+        let freed = self.scratch.release()?;
+        Ok(freed + self.weights.park_to_pinned_host()?)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 

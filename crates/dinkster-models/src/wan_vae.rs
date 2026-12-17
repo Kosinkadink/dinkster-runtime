@@ -13,7 +13,7 @@ use crate::autoencoder_kl::{
     exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, Conv2dNhwcSpec, IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_kernels::{
     dk_bias_add_residual_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
     dk_upsample2x_nearest_nhwc_bf16, dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16,
@@ -21,8 +21,7 @@ use dinkster_kernels::{
     dk_wan_rms_norm_nthwc_bf16, dk_wan_time_upsample2x_interleave_bf16,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
+use dinkster_nn::{par_copy_bytes, BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
 use std::ffi::c_void;
@@ -61,31 +60,30 @@ fn pack_causal_conv3d_bf16(
     let k_vol = kt * kh * kw;
     let k_col = k_vol * c_in;
 
-    let raw_bf16 = st.read_bf16_bytes(&w_key)?;
-    let w_bf16_off = if k_vol == 1 {
-        let (off, dst) = builder.alloc_aligned_slice(raw_bf16.len());
-        par_copy_bytes(dst, &raw_bf16);
-        off
-    } else {
-        // Permute `[c_out, c_in, kt, kh, kw]` -> `[c_out, kt, kh, kw, c_in]`
-        let (off, dst_bytes) = builder.alloc_aligned_slice(c_out * k_col * 2);
-        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
-        dst_u16
-            .par_chunks_mut(k_col)
-            .enumerate()
-            .for_each(|(co, dst_row)| {
-                let src_co = &raw_bf16[co * k_col * 2..(co + 1) * k_col * 2];
-                for ci in 0..c_in {
-                    let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
-                    for kv in 0..k_vol {
-                        let b0 = src_ci[kv * 2];
-                        let b1 = src_ci[kv * 2 + 1];
-                        dst_row[kv * c_in + ci] = u16::from_le_bytes([b0, b1]);
+    let (w_bf16_off, dst_bytes) = builder.alloc_aligned_slice(c_out * k_col * 2);
+    if !dst_bytes.is_empty() {
+        let raw_bf16 = st.read_bf16_bytes(&w_key)?;
+        if k_vol == 1 {
+            par_copy_bytes(dst_bytes, &raw_bf16);
+        } else {
+            // Permute `[c_out, c_in, kt, kh, kw]` -> `[c_out, kt, kh, kw, c_in]`
+            let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+            dst_u16
+                .par_chunks_mut(k_col)
+                .enumerate()
+                .for_each(|(co, dst_row)| {
+                    let src_co = &raw_bf16[co * k_col * 2..(co + 1) * k_col * 2];
+                    for ci in 0..c_in {
+                        let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
+                        for kv in 0..k_vol {
+                            let b0 = src_ci[kv * 2];
+                            let b1 = src_ci[kv * 2 + 1];
+                            dst_row[kv * c_in + ci] = u16::from_le_bytes([b0, b1]);
+                        }
                     }
-                }
-            });
-        off
-    };
+                });
+        }
+    }
 
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
@@ -390,7 +388,8 @@ impl GpuCausalCacheSlot {
 
 pub struct WanVaeEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
 
     is_wan22: bool,
     z_dim: usize,
@@ -403,8 +402,7 @@ pub struct WanVaeEngine {
     decoder: WanDecoderSpec,
     encoder: Option<WanEncoderSpec>,
 
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    scratch: ManagedWorkspace,
     dec_caches: Vec<GpuCausalCacheSlot>,
     dec_cache_cap: usize,
     enc_caches: Vec<GpuCausalCacheSlot>,
@@ -420,6 +418,61 @@ impl WanVaeEngine {
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(st, &mut layout)?;
+        let ((conv1, conv2, decoder, encoder), weights, weight_bytes) =
+            BlockStreamer::build_checkpoint_block(
+                backend,
+                st,
+                "wan_vae.weights",
+                layout,
+                |st, writer| Self::pack(st, writer),
+            )?;
+        let is_wan22 = matches!(decoder.stages, WanDecoderStages::Wan22(_));
+        let patch_size = if is_wan22 && decoder.head_conv.c_out >= 12 {
+            2
+        } else {
+            1
+        };
+        let num_spatial_upsamples = match &decoder.stages {
+            WanDecoderStages::Wan22(stages) => {
+                stages.iter().filter(|s| s.resample.is_some()).count()
+            }
+            WanDecoderStages::Wan21(ops) => ops
+                .iter()
+                .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
+                .count(),
+        };
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights,
+            weight_bytes,
+            is_wan22,
+            z_dim: conv2.c_in,
+            image_channels: decoder.head_conv.c_out / (patch_size * patch_size),
+            patch_size,
+            spatial_upscale_factor: 1 << num_spatial_upsamples,
+            conv1,
+            conv2,
+            decoder,
+            encoder,
+            scratch: ManagedWorkspace::new(backend),
+            dec_caches: Vec::new(),
+            dec_cache_cap: 0,
+            enc_caches: Vec::new(),
+            enc_cache_cap: 0,
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(
+        CausalConv3dSpec,
+        CausalConv3dSpec,
+        WanDecoderSpec,
+        Option<WanEncoderSpec>,
+    )> {
         let pfx = if st.contains("decoder.conv1.weight") {
             ""
         } else if st.contains("vae.decoder.conv1.weight") {
@@ -431,19 +484,15 @@ impl WanVaeEngine {
         let is_wan22 = st.contains(&format!(
             "{pfx}decoder.upsamples.0.upsamples.0.residual.2.weight"
         ));
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
 
-        let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), &mut builder)?;
-        let conv2 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv2"), &mut builder)?;
-        let z_dim = conv2.c_in;
+        let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), builder)?;
+        let conv2 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv2"), builder)?;
 
         // Pack Decoder
-        let dec_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.conv1"), &mut builder)?;
-        let dec_mid_res0 =
-            pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.0"), &mut builder)?;
-        let dec_mid_attn = pack_wan_vae_attn(st, &format!("{pfx}decoder.middle.1"), &mut builder)?;
-        let dec_mid_res2 =
-            pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.2"), &mut builder)?;
+        let dec_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.conv1"), builder)?;
+        let dec_mid_res0 = pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.0"), builder)?;
+        let dec_mid_attn = pack_wan_vae_attn(st, &format!("{pfx}decoder.middle.1"), builder)?;
+        let dec_mid_res2 = pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.2"), builder)?;
         let mut dec_max_ch = dec_conv1.c_out;
         let mut dec_cache_slots = 1 + 2 + 2 + 1; // conv1 + mid_res0(2) + mid_res2(2) + head_conv(1)
 
@@ -461,7 +510,7 @@ impl WanVaeEngine {
                     let rb = pack_wan_vae_resblock(
                         st,
                         &format!("{pfx}decoder.upsamples.{bi}.upsamples.{si}"),
-                        &mut builder,
+                        builder,
                     )?;
                     dec_max_ch = dec_max_ch.max(rb.in_dim).max(rb.out_dim);
                     dec_cache_slots += 2;
@@ -470,7 +519,7 @@ impl WanVaeEngine {
                 }
                 let rs_pfx = format!("{pfx}decoder.upsamples.{bi}.upsamples.{si}");
                 let resample = if st.contains(&format!("{rs_pfx}.resample.1.weight")) {
-                    let rs = pack_wan_vae_resample(st, &rs_pfx, true, &mut builder)?;
+                    let rs = pack_wan_vae_resample(st, &rs_pfx, true, builder)?;
                     dec_max_ch = dec_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
                     if rs.time_conv.is_some() {
                         dec_cache_slots += 1;
@@ -504,16 +553,16 @@ impl WanVaeEngine {
             loop {
                 let lp = format!("{pfx}decoder.upsamples.{li}");
                 if st.contains(&format!("{lp}.residual.2.weight")) {
-                    let rb = pack_wan_vae_resblock(st, &lp, &mut builder)?;
+                    let rb = pack_wan_vae_resblock(st, &lp, builder)?;
                     dec_max_ch = dec_max_ch.max(rb.in_dim).max(rb.out_dim);
                     dec_cache_slots += 2;
                     ops.push(Wan21OpSpec::Res(rb));
                 } else if st.contains(&format!("{lp}.to_qkv.weight")) {
-                    let ab = pack_wan_vae_attn(st, &lp, &mut builder)?;
+                    let ab = pack_wan_vae_attn(st, &lp, builder)?;
                     dec_max_ch = dec_max_ch.max(ab.dim);
                     ops.push(Wan21OpSpec::Attn(ab));
                 } else if st.contains(&format!("{lp}.resample.1.weight")) {
-                    let rs = pack_wan_vae_resample(st, &lp, true, &mut builder)?;
+                    let rs = pack_wan_vae_resample(st, &lp, true, builder)?;
                     dec_max_ch = dec_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
                     if rs.time_conv.is_some() {
                         dec_cache_slots += 1;
@@ -527,26 +576,8 @@ impl WanVaeEngine {
             WanDecoderStages::Wan21(ops)
         };
 
-        let (dec_head_gamma, _) =
-            pack_rms_gamma_f32(st, &format!("{pfx}decoder.head.0"), &mut builder)?;
-        let dec_head_conv =
-            pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.head.2"), &mut builder)?;
-        let patch_size = if is_wan22 && dec_head_conv.c_out >= 12 {
-            2usize
-        } else {
-            1usize
-        };
-        let image_channels = dec_head_conv.c_out / (patch_size * patch_size);
-        let num_spatial_upsamples = match &dec_stages {
-            WanDecoderStages::Wan22(stages) => {
-                stages.iter().filter(|s| s.resample.is_some()).count()
-            }
-            WanDecoderStages::Wan21(ops) => ops
-                .iter()
-                .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
-                .count(),
-        };
-        let spatial_upscale_factor = 1usize << num_spatial_upsamples;
+        let (dec_head_gamma, _) = pack_rms_gamma_f32(st, &format!("{pfx}decoder.head.0"), builder)?;
+        let dec_head_conv = pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.head.2"), builder)?;
 
         let decoder = WanDecoderSpec {
             conv1: dec_conv1,
@@ -562,8 +593,7 @@ impl WanVaeEngine {
 
         // Pack Optional Encoder
         let encoder = if st.contains(&format!("{pfx}encoder.conv1.weight")) {
-            let enc_conv1 =
-                pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.conv1"), &mut builder)?;
+            let enc_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.conv1"), builder)?;
             let mut enc_max_ch = enc_conv1.c_out;
             let mut enc_cache_slots = 1 + 2 + 2 + 1;
 
@@ -581,7 +611,7 @@ impl WanVaeEngine {
                         let rb = pack_wan_vae_resblock(
                             st,
                             &format!("{pfx}encoder.downsamples.{bi}.downsamples.{si}"),
-                            &mut builder,
+                            builder,
                         )?;
                         enc_max_ch = enc_max_ch.max(rb.in_dim).max(rb.out_dim);
                         enc_cache_slots += 2;
@@ -590,7 +620,7 @@ impl WanVaeEngine {
                     }
                     let rs_pfx = format!("{pfx}encoder.downsamples.{bi}.downsamples.{si}");
                     let resample = if st.contains(&format!("{rs_pfx}.resample.1.weight")) {
-                        let rs = pack_wan_vae_resample(st, &rs_pfx, false, &mut builder)?;
+                        let rs = pack_wan_vae_resample(st, &rs_pfx, false, builder)?;
                         enc_max_ch = enc_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
                         if rs.time_conv.is_some() {
                             enc_cache_slots += 1;
@@ -621,16 +651,16 @@ impl WanVaeEngine {
                 loop {
                     let lp = format!("{pfx}encoder.downsamples.{li}");
                     if st.contains(&format!("{lp}.residual.2.weight")) {
-                        let rb = pack_wan_vae_resblock(st, &lp, &mut builder)?;
+                        let rb = pack_wan_vae_resblock(st, &lp, builder)?;
                         enc_max_ch = enc_max_ch.max(rb.in_dim).max(rb.out_dim);
                         enc_cache_slots += 2;
                         ops.push(Wan21OpSpec::Res(rb));
                     } else if st.contains(&format!("{lp}.to_qkv.weight")) {
-                        let ab = pack_wan_vae_attn(st, &lp, &mut builder)?;
+                        let ab = pack_wan_vae_attn(st, &lp, builder)?;
                         enc_max_ch = enc_max_ch.max(ab.dim);
                         ops.push(Wan21OpSpec::Attn(ab));
                     } else if st.contains(&format!("{lp}.resample.1.weight")) {
-                        let rs = pack_wan_vae_resample(st, &lp, false, &mut builder)?;
+                        let rs = pack_wan_vae_resample(st, &lp, false, builder)?;
                         enc_max_ch = enc_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
                         if rs.time_conv.is_some() {
                             enc_cache_slots += 2; // slot + deferred
@@ -645,16 +675,15 @@ impl WanVaeEngine {
             };
 
             let enc_mid_res0 =
-                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.0"), &mut builder)?;
-            let enc_mid_attn =
-                pack_wan_vae_attn(st, &format!("{pfx}encoder.middle.1"), &mut builder)?;
+                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.0"), builder)?;
+            let enc_mid_attn = pack_wan_vae_attn(st, &format!("{pfx}encoder.middle.1"), builder)?;
             let enc_mid_res2 =
-                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.2"), &mut builder)?;
+                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.2"), builder)?;
             enc_max_ch = enc_max_ch.max(enc_mid_res0.out_dim);
             let (enc_head_gamma, _) =
-                pack_rms_gamma_f32(st, &format!("{pfx}encoder.head.0"), &mut builder)?;
+                pack_rms_gamma_f32(st, &format!("{pfx}encoder.head.0"), builder)?;
             let enc_head_conv =
-                pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.head.2"), &mut builder)?;
+                pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.head.2"), builder)?;
 
             Some(WanEncoderSpec {
                 conv1: enc_conv1,
@@ -671,41 +700,7 @@ impl WanVaeEngine {
             None
         };
 
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        {
-            let chunk_cap = blob.len().min(32 << 20).max(4096);
-            let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-            let stream = backend.compute_stream();
-            let mut off = 0usize;
-            while off < blob.len() {
-                let take = (blob.len() - off).min(chunk_cap);
-                par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob[off..off + take]);
-                weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-                backend.sync_compute()?;
-                off += take;
-            }
-        }
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
-            is_wan22,
-            z_dim,
-            image_channels,
-            patch_size,
-            spatial_upscale_factor,
-            conv1,
-            conv2,
-            decoder,
-            encoder,
-            scratch_vmm: None,
-            scratch_cap: 0,
-            dec_caches: Vec::new(),
-            dec_cache_cap: 0,
-            enc_caches: Vec::new(),
-            enc_cache_cap: 0,
-        })
+        Ok((conv1, conv2, decoder, encoder))
     }
 
     pub fn is_wan22(&self) -> bool {
@@ -729,12 +724,8 @@ impl WanVaeEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
-            + self
-                .scratch_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+        self.weights.mapped_vmm_bytes()
+            + self.scratch.mapped_bytes()
             + self
                 .dec_caches
                 .iter()
@@ -795,19 +786,6 @@ impl WanVaeEngine {
             }
         }
         Ok(())
-    }
-
-    fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        let aligned = (needed + 4095) & !4095;
-        if self.scratch_cap < aligned || self.scratch_vmm.is_none() {
-            if self.scratch_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.scratch_vmm = None;
-            self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
-            self.scratch_cap = aligned;
-        }
-        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1892,6 +1870,23 @@ impl WanVaeEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
+        let result = self.decode_inner(z_dev, in_dtype, out_dev, out_dtype, b, t_lat, h_lat, w_lat);
+        self.scratch.leave_idle();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_inner(
+        &mut self,
+        z_dev: *const c_void,
+        in_dtype: DType,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<()> {
         if b == 0 || t_lat == 0 || h_lat == 0 || w_lat == 0 {
             bail!("WanVaeEngine::decode_device requires non-zero dimensions");
         }
@@ -1978,9 +1973,10 @@ impl WanVaeEngine {
         cur += align(IM2COL_TILE_CAP_BYTES);
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let s_base = self.ensure_scratch(cur)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let weights = self.weights.hold_all()?;
+        self.scratch.fit(cur)?;
+        let s_base = self.scratch.ptr_offset(0) as *mut u8;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -2422,6 +2418,25 @@ impl WanVaeEngine {
         h_vid: usize,
         w_vid: usize,
     ) -> Result<()> {
+        let result = self.encode_inner(
+            x_dev, in_dtype, out_mu_dev, out_dtype, b, t_vid_raw, h_vid, w_vid,
+        );
+        self.scratch.leave_idle();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_inner(
+        &mut self,
+        x_dev: *const c_void,
+        in_dtype: DType,
+        out_mu_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        t_vid_raw: usize,
+        h_vid: usize,
+        w_vid: usize,
+    ) -> Result<()> {
         let enc = self
             .encoder
             .as_ref()
@@ -2530,9 +2545,10 @@ impl WanVaeEngine {
         cur += align(IM2COL_TILE_CAP_BYTES);
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let s_base = self.ensure_scratch(cur)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let weights = self.weights.hold_all()?;
+        self.scratch.fit(cur)?;
+        let s_base = self.scratch.ptr_offset(0) as *mut u8;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -3080,7 +3096,7 @@ impl WanVaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "wan_vae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -3093,16 +3109,12 @@ impl ParkableStage for WanVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
         self.backend.sync_compute()?;
-        let mut freed = 0usize;
-        if let Some(v) = self.scratch_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.scratch_cap = 0;
+        let mut freed = self.scratch.release()?;
         for c in self.dec_caches.drain(..) {
             freed += c.mapped_bytes();
         }
@@ -3111,11 +3123,11 @@ impl ParkableStage for WanVaeEngine {
             freed += c.mapped_bytes();
         }
         self.enc_cache_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
