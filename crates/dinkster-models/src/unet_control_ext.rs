@@ -19,14 +19,12 @@ use crate::unet::{
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
-    dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_concat_last_dim_bf16,
-    dk_copy_2d_strided_bf16, dk_nchw_to_nhwc_bf16, dk_relu_bf16, dk_silu_bf16,
+    dk_avgpool2x_nhwc_bf16, dk_concat_last_dim_bf16, dk_copy_2d_strided_bf16,
+    dk_nchw_to_nhwc_bf16, dk_relu_bf16,
 };
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::{
-    par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer, ResidentWeights, WindowBlobSink,
-};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -1594,9 +1592,8 @@ fn anima_group_count(channels: usize) -> usize {
     g
 }
 
-pub struct ControlLLLiteAnimaEngine {
-    backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+#[derive(Clone)]
+struct PackedAnimaControl {
     cond_in_channels: usize,
     cond_dim: usize,
     cond_emb_dim: usize,
@@ -1612,6 +1609,12 @@ pub struct ControlLLLiteAnimaEngine {
     proj: Conv2dNhwcSpec,
     out_norm: LayerNormBf16Spec,
     modules: HashMap<(usize, String), AnimaLlliteModuleSpec>,
+}
+
+pub struct ControlLLLiteAnimaEngine {
+    backend: Arc<CudaBackend>,
+    weights: BlockStreamer,
+    spec: PackedAnimaControl,
     cond_vmm: Option<VmmAllocation>,
     cond_cap: usize,
     scratch_vmm: Option<VmmAllocation>,
@@ -1630,8 +1633,28 @@ impl ControlLLLiteAnimaEngine {
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
-        let mut builder = BlobBuilder::with_capacity(64 << 20);
-        let conv1 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv1", &mut builder)?;
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(st, &mut layout)?;
+        let (spec, weights, _) = BlockStreamer::build_checkpoint_block(
+            backend,
+            st,
+            "controllllite_anima",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights,
+            spec,
+            cond_vmm: None,
+            cond_cap: 0,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    fn pack(st: &SafetensorsFile, builder: &mut impl BlobSink) -> Result<PackedAnimaControl> {
+        let conv1 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv1", builder)?;
         let half_dim = conv1.c_out;
         let cond_in_channels = conv1.c_in;
         let norm1 = pack_groupnorm_f32(
@@ -1639,24 +1662,24 @@ impl ControlLLLiteAnimaEngine {
             "lllite_conditioning1.norm1",
             anima_group_count(half_dim),
             1e-5,
-            &mut builder,
+            builder,
         )?;
-        let conv2 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv2", &mut builder)?;
+        let conv2 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv2", builder)?;
         let norm2 = pack_groupnorm_f32(
             st,
             "lllite_conditioning1.norm2",
             anima_group_count(half_dim),
             1e-5,
-            &mut builder,
+            builder,
         )?;
-        let conv3 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv3", &mut builder)?;
+        let conv3 = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.conv3", builder)?;
         let cond_dim = conv3.c_out;
         let norm3 = pack_groupnorm_f32(
             st,
             "lllite_conditioning1.norm3",
             anima_group_count(cond_dim),
             1e-5,
-            &mut builder,
+            builder,
         )?;
         let mut resblocks = Vec::new();
         let mut ri = 0usize;
@@ -1666,24 +1689,24 @@ impl ControlLLLiteAnimaEngine {
                 &format!("lllite_conditioning1.resblocks.{ri}.norm1"),
                 anima_group_count(cond_dim),
                 1e-5,
-                &mut builder,
+                builder,
             )?;
             let rc1 = pack_conv2d_nhwc_bf16(
                 st,
                 &format!("lllite_conditioning1.resblocks.{ri}.conv1"),
-                &mut builder,
+                builder,
             )?;
             let rn2 = pack_groupnorm_f32(
                 st,
                 &format!("lllite_conditioning1.resblocks.{ri}.norm2"),
                 anima_group_count(cond_dim),
                 1e-5,
-                &mut builder,
+                builder,
             )?;
             let rc2 = pack_conv2d_nhwc_bf16(
                 st,
                 &format!("lllite_conditioning1.resblocks.{ri}.conv2"),
-                &mut builder,
+                builder,
             )?;
             resblocks.push(AnimaLlliteResBlockSpec {
                 norm1: rn1,
@@ -1693,10 +1716,10 @@ impl ControlLLLiteAnimaEngine {
             });
             ri += 1;
         }
-        let proj = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.proj", &mut builder)?;
+        let proj = pack_conv2d_nhwc_bf16(st, "lllite_conditioning1.proj", builder)?;
         let cond_emb_dim = proj.c_out;
         let out_norm =
-            pack_layernorm_bf16(st, "lllite_conditioning1.out_norm", 1e-5, &mut builder)?;
+            pack_layernorm_bf16(st, "lllite_conditioning1.out_norm", 1e-5, builder)?;
 
         let mut mod_prefixes: Vec<String> = st
             .tensor_names()
@@ -1726,12 +1749,14 @@ impl ControlLLLiteAnimaEngine {
                 .context("Invalid Anima LLLite block_target")?;
             let blk_idx: usize = blk_s.parse()?;
             block_count = block_count.max(blk_idx + 1);
-            let down = pack_dense_mat(st, &format!("{name}.down"), &mut builder)?;
-            let mid = pack_dense_mat(st, &format!("{name}.mid"), &mut builder)?;
-            let cond_to_film = pack_dense_mat(st, &format!("{name}.cond_to_film"), &mut builder)?;
-            let up = pack_dense_mat(st, &format!("{name}.up"), &mut builder)?;
-            let depth_embed_bf16_off =
-                builder.push_aligned(&st.read_bf16_bytes(&format!("{name}.depth_embed"))?);
+            let down = pack_dense_mat(st, &format!("{name}.down"), builder)?;
+            let mid = pack_dense_mat(st, &format!("{name}.mid"), builder)?;
+            let cond_to_film = pack_dense_mat(st, &format!("{name}.cond_to_film"), builder)?;
+            let up = pack_dense_mat(st, &format!("{name}.up"), builder)?;
+            let key = format!("{name}.depth_embed");
+            let depth_embed_bf16_off = builder.push_made(st.bf16_byte_len(&key)?, || {
+                st.read_bf16_bytes(&key)
+            })?;
             model_dim = down.in_features;
             modules.insert(
                 (blk_idx, target_s.to_string()),
@@ -1748,15 +1773,7 @@ impl ControlLLLiteAnimaEngine {
             );
         }
 
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        par_copy_bytes(&mut vec![0u8; 0], &[]);
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
+        Ok(PackedAnimaControl {
             cond_in_channels,
             cond_dim,
             cond_emb_dim,
@@ -1772,39 +1789,35 @@ impl ControlLLLiteAnimaEngine {
             proj,
             out_norm,
             modules,
-            cond_vmm: None,
-            cond_cap: 0,
-            scratch_vmm: None,
-            scratch_cap: 0,
         })
     }
 
     pub fn cond_in_channels(&self) -> usize {
-        self.cond_in_channels
+        self.spec.cond_in_channels
     }
 
     pub fn cond_emb_dim(&self) -> usize {
-        self.cond_emb_dim
+        self.spec.cond_emb_dim
     }
 
     pub fn model_dim(&self) -> usize {
-        self.model_dim
+        self.spec.model_dim
     }
 
     pub fn block_count(&self) -> usize {
-        self.block_count
+        self.spec.block_count
     }
 
     pub fn module_count(&self) -> usize {
-        self.modules.len()
+        self.spec.modules.len()
     }
 
     pub fn module(&self, block_idx: usize, target: &str) -> Option<&AnimaLlliteModuleSpec> {
-        self.modules.get(&(block_idx, target.to_string()))
+        self.spec.modules.get(&(block_idx, target.to_string()))
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .cond_vmm
                 .as_ref()
@@ -1832,24 +1845,27 @@ impl ControlLLLiteAnimaEngine {
         let h2 = h1 / 4;
         let w2 = w1 / 4;
         let align = |v: usize| (v + 255) & !255;
-        let out_bytes = align(b * h2 * w2 * self.cond_emb_dim * 2);
+        let spec = &self.spec;
+        let out_bytes = align(b * h2 * w2 * spec.cond_emb_dim * 2);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.cond_cap < out_bytes {
             self.cond_vmm = None;
+            self.cond_cap = 0;
             self.cond_vmm = Some(VmmAllocation::alloc(&self.backend, out_bytes.max(4096))?);
             self.cond_cap = out_bytes.max(4096);
         }
-        let max_c = self
+        let max_c = spec
             .cond_dim
-            .max(self.cond_emb_dim)
-            .max(self.cond_in_channels);
-        let feat_b = align(b * h_pix * w_pix * self.cond_in_channels * 2)
+            .max(spec.cond_emb_dim)
+            .max(spec.cond_in_channels);
+        let feat_b = align(b * h_pix * w_pix * spec.cond_in_channels * 2)
             .max(align(b * h1 * w1 * max_c * 2));
         let im2col_b = align((b * h1 * w1 * 16 * max_c * 2).min(IM2COL_TILE_CAP_BYTES + 4096));
         let sc_need = feat_b * 3 + im2col_b;
         if self.scratch_cap < sc_need {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_need.max(4096))?);
             self.scratch_cap = sc_need.max(4096);
         }
@@ -1859,7 +1875,7 @@ impl ControlLLLiteAnimaEngine {
         let buf1 = s_base.add(feat_b) as *mut c_void;
         let buf2 = s_base.add(feat_b * 2) as *mut c_void;
         let im2col = s_base.add(feat_b * 3) as *mut c_void;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match img_dtype {
@@ -1871,14 +1887,14 @@ impl ControlLLLiteAnimaEngine {
             img_nchw_dev,
             buf0,
             b as i32,
-            self.cond_in_channels as i32,
+            spec.cond_in_channels as i32,
             (h_pix * w_pix) as i32,
             in_code,
             stream,
         );
         exec_conv2d_nhwc_bf16(
             &self.backend,
-            &self.conv1,
+            &spec.conv1,
             w_base,
             buf0,
             im2col,
@@ -1897,7 +1913,7 @@ impl ControlLLLiteAnimaEngine {
         )?;
         exec_groupnorm_nhwc_bf16(
             &self.backend,
-            &self.norm1,
+            &spec.norm1,
             w_base,
             buf1,
             buf0,
@@ -1907,7 +1923,7 @@ impl ControlLLLiteAnimaEngine {
         );
         exec_conv2d_nhwc_bf16(
             &self.backend,
-            &self.conv2,
+            &spec.conv2,
             w_base,
             buf0,
             im2col,
@@ -1926,7 +1942,7 @@ impl ControlLLLiteAnimaEngine {
         )?;
         exec_groupnorm_nhwc_bf16(
             &self.backend,
-            &self.norm2,
+            &spec.norm2,
             w_base,
             buf1,
             buf0,
@@ -1936,7 +1952,7 @@ impl ControlLLLiteAnimaEngine {
         );
         exec_conv2d_nhwc_bf16(
             &self.backend,
-            &self.conv3,
+            &spec.conv3,
             w_base,
             buf0,
             im2col,
@@ -1955,7 +1971,7 @@ impl ControlLLLiteAnimaEngine {
         )?;
         exec_groupnorm_nhwc_bf16(
             &self.backend,
-            &self.norm3,
+            &spec.norm3,
             w_base,
             buf1,
             buf0,
@@ -1965,7 +1981,7 @@ impl ControlLLLiteAnimaEngine {
         );
         let mut cur = buf0;
         let mut alt = buf1;
-        for rb in &self.resblocks {
+        for rb in &spec.resblocks {
             exec_groupnorm_nhwc_bf16(
                 &self.backend,
                 &rb.norm1,
@@ -2028,7 +2044,7 @@ impl ControlLLLiteAnimaEngine {
         }
         exec_conv2d_nhwc_bf16(
             &self.backend,
-            &self.proj,
+            &spec.proj,
             w_base,
             cur,
             std::ptr::null_mut(),
@@ -2048,15 +2064,12 @@ impl ControlLLLiteAnimaEngine {
         let out_ptr = self.cond_vmm.as_ref().unwrap().as_ptr() as *mut c_void;
         exec_layernorm_bf16(
             &self.backend,
-            &self.out_norm,
+            &spec.out_norm,
             w_base,
             alt,
             out_ptr,
             b * h2 * w2,
         );
-        let _ = dk_add_emb_nhwc_bf16;
-        let _ = dk_add_inplace_bf16;
-        let _ = dk_silu_bf16;
         Ok(out_ptr as *const c_void)
     }
 }
@@ -2067,7 +2080,7 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -2080,11 +2093,11 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
             freed += v.mapped_bytes();
         }
         self.cond_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
