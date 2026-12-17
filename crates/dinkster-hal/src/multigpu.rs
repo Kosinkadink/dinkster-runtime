@@ -50,6 +50,15 @@ unsafe impl Send for MultiGpuCommClique {}
 unsafe impl Sync for MultiGpuCommClique {}
 
 impl MultiGpuCommClique {
+    pub const CONTROL_BYTES: usize = 8192;
+    pub const SEQUENCE_BYTES: usize = 4096;
+
+    pub fn buffer_sizes(small_ring_elems: usize, large_cap_bytes: usize) -> (usize, usize) {
+        let small_stride = ((small_ring_elems.max(1024) + 127) & !127).min(32768);
+        let large_bytes = ((large_cap_bytes.max(1 << 20)) + 4095) & !4095;
+        (MGPU_RING_SLOTS * small_stride * 2, large_bytes)
+    }
+
     /// Initializes a Multi-GPU communication clique over `backends` (`1..=8` GPUs).
     /// - `small_ring_elems`: max BF16 elements per `1-CTA` `CUgraph`-capturable AllReduce (e.g. `16384`).
     /// - `large_cap_bytes`: per-rank high-bandwidth P2P buffer capacity for Ulysses `AllToAll` / Window gather (e.g. `64 MiB`).
@@ -68,17 +77,16 @@ impl MultiGpuCommClique {
         }
         backends[0].bind_thread();
         let all_p2p = CudaBackend::enable_p2p_clique(&backends)?;
-        let ctrl_mapped = MappedPortableBuffer::alloc(8192)?;
+        let ctrl_mapped = MappedPortableBuffer::alloc(Self::CONTROL_BYTES)?;
         ctrl_mapped.zero_host();
 
-        let small_stride = ((small_ring_elems.max(1024) + 127) & !127).min(32768);
-        let small_bytes = MGPU_RING_SLOTS * small_stride * 2;
-        let large_bytes = ((large_cap_bytes.max(1 << 20)) + 4095) & !4095;
+        let (small_bytes, large_bytes) = Self::buffer_sizes(small_ring_elems, large_cap_bytes);
+        let small_stride = small_bytes / (MGPU_RING_SLOTS * 2);
 
         let mut rank_seq_vmms = Vec::with_capacity(world_size);
         for be in &backends {
             be.bind_thread();
-            let seq_vmm = VmmAllocation::alloc_for(be, 4096, PoolUse::Exportable)?;
+            let seq_vmm = VmmAllocation::alloc_for(be, Self::SEQUENCE_BYTES, PoolUse::Exportable)?;
             seq_vmm.zero_async(be.compute_stream())?;
             be.sync_compute()?;
             rank_seq_vmms.push(seq_vmm);

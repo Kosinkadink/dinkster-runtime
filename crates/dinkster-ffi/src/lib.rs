@@ -1768,6 +1768,57 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
     }
 }
 
+unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode> {
+    match (count, mode.is_null()) {
+        (0, _) => bail!("generation requires at least one backend"),
+        (1, true) => Ok(LlmParallelMode::PipelineParallel),
+        (1, false) => bail!("parallel generation requires at least two backends"),
+        (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
+        (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?),
+    }
+}
+
+/// Writes a JSON capacity estimate without opening a backend. The input and output
+/// ranks follow the caller's device order. A CPU rank's scratch is included in host_bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_estimate_generation(
+    checkpoint: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    mode: *const c_char,
+    cpu: bool,
+    granularities: *const usize,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let result = (|| -> Result<()> {
+        let mode = llm_mode(count, mode)?;
+        if granularities.is_null() || count > dinkster_hal::multigpu::MAX_WORKGROUP_RANKS || output.is_null() {
+            bail!("invalid generation estimate buffers or device count");
+        }
+        if max_seq_len == 0 || max_prefill_len == 0 || max_seq_len > i32::MAX as usize {
+            bail!("invalid generation limits");
+        }
+        let estimate = dinkster_models::llm::estimate_generation(
+            Path::new(cstr_to_str(checkpoint)?),
+            &LlmLoadOptions { max_seq_len, max_prefill_len, ..Default::default() },
+            mode,
+            std::slice::from_raw_parts(granularities, count),
+            cpu,
+        )?;
+        let bytes = serde_json::to_vec(&estimate)?;
+        if bytes.len() >= capacity { bail!("generation estimate output buffer too small"); }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        *output.add(bytes.len()) = 0;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => { set_err(&e); -1 }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_create(
     backend_h: *const DkBackendHandle,
@@ -1799,12 +1850,7 @@ pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
 ) -> *mut DkLlmEngineHandle {
     let res = (|| -> Result<DkLlmEngineHandle> {
         let backends = assigned_backends(handles, count)?;
-        let mode = match (count, mode.is_null()) {
-            (1, true) => LlmParallelMode::PipelineParallel,
-            (1, false) => bail!("parallel generation requires at least two backends"),
-            (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
-            (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?)?,
-        };
+        let mode = llm_mode(count, mode)?;
         let ckpt = cstr_to_str(ckpt_path)?;
         let opts = LlmLoadOptions {
             max_seq_len: max_seq_len.max(256),

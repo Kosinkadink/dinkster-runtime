@@ -414,6 +414,12 @@ def _get_ffi() -> ctypes.CDLL:
         *lib.dk_llm_engine_create.argtypes[1:],
     ]
     lib.dk_llm_engine_create_on_backends.restype = ctypes.c_void_p
+    lib.dk_llm_estimate_generation.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p,
+        ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    lib.dk_llm_estimate_generation.restype = ctypes.c_int32
 
     lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
@@ -2386,6 +2392,44 @@ class DinksterLtx2Engine:
 
 class DinksterLlmEngine:
     """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'."""
+
+    @staticmethod
+    def estimate_generation(
+        checkpoint_path: str | Path,
+        max_seq_len: int = 2048,
+        max_prefill_len: int = 1024,
+        *,
+        devices: tuple[str, ...],
+        mode: str | None = None,
+        granularities: tuple[int, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Plan full residency for ('cpu',) or ordered CUDA IDs without creating a backend.
+
+        Host bytes include CPU scratch and possible host communication buffers.
+        CUDA ranks report model pool capacity separately from driver startup costs.
+        """
+        cpu = devices == ("cpu",)
+        if not devices or len(set(devices)) != len(devices) or not cpu and any(
+            not d.startswith("cuda:") or not d[5:].isdigit() or str(int(d[5:])) != d[5:] for d in devices
+        ):
+            raise ValueError("Expected one CPU or distinct CUDA device IDs")
+        if granularities is None:
+            granularities = (4096 if cpu else 2 << 20,) * len(devices)
+        if len(granularities) != len(devices) or any(not 0 < g <= 1 << 30 for g in granularities):
+            raise ValueError("Expected one mapping granularity per device")
+        if not 0 < max_seq_len < 2**31 or not 0 < max_prefill_len < 2**31:
+            raise ValueError("Expected positive int32 generation limits")
+        lib = _get_ffi()
+        out = ctypes.create_string_buffer(4096)
+        if lib.dk_llm_estimate_generation(
+            str(checkpoint_path).encode(), max_seq_len, max_prefill_len,
+            mode.encode() if mode is not None else None, cpu,
+            (ctypes.c_size_t * len(devices))(*granularities), len(devices), out, len(out),
+        ) != 0:
+            _raise_last_err(lib, "dk_llm_estimate_generation")
+        result = json.loads(out.value)
+        result["devices"] = dict(zip(devices, result["devices"], strict=True))
+        return result
 
     def __init__(
         self,

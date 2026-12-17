@@ -35,6 +35,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod admission;
+pub use admission::{estimate_generation, GenerationEstimate, RankEstimate};
+use admission::{kv_capacity, ShardPlan};
+
 #[derive(Debug, Clone)]
 pub struct LlmArchConfig {
     pub key_prefix: String,
@@ -611,16 +615,11 @@ fn pack_llm_head_block(
     Ok((matrix, final_norm_off))
 }
 
-/// Builds the streamer of the head blocks `which` (see `pack_llm_head_block`) from the
-/// checkpoint by path, so a block given back when host memory runs short is packed again from
-/// the file, and models opened from the same checkpoint share the host copies.
-fn build_llm_head_streamer(
-    backend: &Arc<CudaBackend>,
-    ckpt_path: &Path,
+fn head_caps(
     st: &SafetensorsFile,
     cfg: &LlmArchConfig,
     which: &[usize],
-) -> Result<(Vec<(LinearSpec, usize)>, BlockStreamer)> {
+) -> Result<Vec<usize>> {
     let mut caps = Vec::with_capacity(which.len());
     for &w in which {
         let prefix = if w == 0 {
@@ -630,6 +629,17 @@ fn build_llm_head_streamer(
         };
         caps.push(estimate_packed_linear_bytes(st, &prefix, DType::BF16)? + (2 << 20));
     }
+    Ok(caps)
+}
+
+fn build_llm_head_streamer(
+    backend: &Arc<CudaBackend>,
+    ckpt_path: &Path,
+    st: &SafetensorsFile,
+    cfg: &LlmArchConfig,
+    which: &[usize],
+) -> Result<(Vec<(LinearSpec, usize)>, BlockStreamer)> {
+    let caps = head_caps(st, cfg, which)?;
     let names: Vec<String> = which.iter().map(|w| w.to_string()).collect();
     let role_tag = format!("qwen3_llm.head.{}", names.join("+"));
     let (cfg, which) = (cfg.clone(), which.to_vec());
@@ -689,9 +699,18 @@ struct HeadPartHold {
 }
 
 impl LlmHeadPart {
-    /// Builds the stem that holds the token embedding (`want_embed`) and the output head
-    /// (`want_lm_head`) on `backend`. A model that ties its head to the embedding holds the
-    /// embedding for either. No stem when neither is wanted.
+    /// A tied head needs the embedding block even on an output-only stage.
+    fn blocks(cfg: &LlmArchConfig, want_embed: bool, want_lm_head: bool) -> Vec<usize> {
+        let mut which = Vec::new();
+        if want_embed || (want_lm_head && cfg.tie_word_embeddings) {
+            which.push(0);
+        }
+        if want_lm_head && !cfg.tie_word_embeddings {
+            which.push(1);
+        }
+        which
+    }
+
     fn build(
         backend: &Arc<CudaBackend>,
         ckpt_path: &Path,
@@ -700,13 +719,7 @@ impl LlmHeadPart {
         want_embed: bool,
         want_lm_head: bool,
     ) -> Result<(Self, Option<BlockStreamer>)> {
-        let mut which = Vec::new();
-        if want_embed || (want_lm_head && cfg.tie_word_embeddings) {
-            which.push(0);
-        }
-        if want_lm_head && !cfg.tie_word_embeddings {
-            which.push(1);
-        }
+        let which = Self::blocks(cfg, want_embed, want_lm_head);
         let mut part = Self {
             embed: None,
             lm_head: None,
@@ -1950,11 +1963,8 @@ enum ShardPart {
     },
     /// One rank of a tensor parallel workgroup: its slice of every layer and the embedding.
     /// Rank 0 also holds the output head and samples; its token reaches the other ranks
-    /// through `clique`.
-    TpRank {
-        tp: TpShardConfig,
-        clique: Arc<MultiGpuCommClique>,
-    },
+    /// through the communication clique.
+    TpRank { tp: TpShardConfig },
 }
 
 /// Why a tensor parallel rank left a call it could have finished.
@@ -2048,7 +2058,7 @@ impl Qwen3LlmModel {
         ckpt_path: impl AsRef<Path>,
         opts: &LlmLoadOptions,
     ) -> Result<Self> {
-        Self::load_part(backend, ckpt_path.as_ref(), opts, ShardPart::Whole)
+        Self::load_part(backend, ckpt_path.as_ref(), opts, ShardPart::Whole, None)
     }
 
     fn load_part(
@@ -2056,87 +2066,18 @@ impl Qwen3LlmModel {
         ckpt_path: &Path,
         opts: &LlmLoadOptions,
         part: ShardPart,
+        clique: Option<Arc<MultiGpuCommClique>>,
     ) -> Result<Self> {
         let t0 = Instant::now();
         backend.bind_thread();
         let st = SafetensorsFile::open(ckpt_path)?;
         let cfg = detect_llm_arch(&st, opts)?;
-        let max_seq_len = opts.max_seq_len.max(256);
-        let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
-
-        let unsharded = TpShardConfig {
-            rank: 0,
-            world_size: 1,
-        };
         let whole = matches!(part, ShardPart::Whole);
-        let (layers, tp, clique, want_embed, want_lm_head, role_tag) = match part {
-            ShardPart::Whole => (
-                0..cfg.num_layers,
-                unsharded,
-                None,
-                true,
-                true,
-                "qwen3_llm.layers".to_string(),
-            ),
-            ShardPart::TpRank { tp, clique } => {
-                let n = tp.world_size;
-                if clique.world_size() != n {
-                    bail!(
-                        "tensor parallel rank {} of {n} was given a clique of {} devices",
-                        tp.rank,
-                        clique.world_size()
-                    );
-                }
-                if cfg.num_q_heads % n != 0
-                    || cfg.num_kv_heads % n != 0
-                    || cfg.intermediate_size % n != 0
-                {
-                    bail!(
-                        "TP={n} requires q_heads ({}), kv_heads ({}), intermediate ({}) divisible by {n}",
-                        cfg.num_q_heads,
-                        cfg.num_kv_heads,
-                        cfg.intermediate_size
-                    );
-                }
-                (
-                    0..cfg.num_layers,
-                    tp,
-                    // A world of one rank has nothing to add up.
-                    tp.is_sharded().then_some(clique),
-                    true,
-                    tp.rank == 0,
-                    format!("qwen3_llm.tp{}of{n}.layers", tp.rank),
-                )
-            }
-            ShardPart::Stage { index, of, layers } => {
-                if layers.is_empty() || layers.end > cfg.num_layers {
-                    bail!(
-                        "pipeline stage {index} of {of} asks for layers {}..{} of a model with {}",
-                        layers.start,
-                        layers.end,
-                        cfg.num_layers
-                    );
-                }
-                // The range is part of the tag: stages that hold different layers must not
-                // share host copies, whatever their place in their pipelines.
-                let tag = format!(
-                    "qwen3_llm.pp{index}of{of}.layers{}to{}",
-                    layers.start, layers.end
-                );
-                (
-                    layers.clone(),
-                    unsharded,
-                    None,
-                    layers.start == 0,
-                    layers.end == cfg.num_layers,
-                    tag,
-                )
-            }
-        };
-        let mut local_cfg = cfg.clone();
-        local_cfg.num_q_heads /= tp.world_size;
-        local_cfg.num_kv_heads /= tp.world_size;
-        local_cfg.intermediate_size /= tp.world_size;
+        let ShardPlan { layers, tp, want_embed, want_lm_head, role_tag, local_cfg,
+            block_caps, layer_kv_stride_elems, .. } = part.plan(&st, &cfg, opts)?;
+        if tp.is_sharded() && clique.as_ref().map(|c| c.world_size()) != Some(tp.world_size) {
+            bail!("tensor parallel rank {} needs a clique of {} devices", tp.rank, tp.world_size);
+        }
 
         // The token embedding with the final norm, and the output head when it is a matrix
         // of its own, are blocks of a streamer of their own: weights the memory system
@@ -2145,19 +2086,6 @@ impl Qwen3LlmModel {
         let (head, stem) =
             LlmHeadPart::build(backend, ckpt_path, &st, &cfg, want_embed, want_lm_head)?;
 
-        // The KV cache and the workspace are planned here and mapped by `take_scratch`.
-        let layer_kv_stride_elems = max_seq_len * local_cfg.num_kv_heads * local_cfg.head_dim;
-
-        // Each layer is one block, with room for what packing adds to the weights.
-        let mut block_caps = Vec::with_capacity(layers.len());
-        for li in layers.clone() {
-            let full = llm_layer_linear_bytes(&st, &cfg.key_prefix, li)?;
-            block_caps.push(if tp.is_sharded() {
-                full / tp.world_size + (3 << 20)
-            } else {
-                full + (2 << 20)
-            });
-        }
         // Built from the checkpoint by path, so a block given back when host memory runs
         // short is packed again from the file.
         let (specs, mut streamer) = {
@@ -2176,14 +2104,7 @@ impl Qwen3LlmModel {
             streamer.attach_stem(stem);
         }
         let f32_acts = keeps_f32_activations(backend, &specs, &head);
-        let wsl = LlmWorkspaceLayout::plan(
-            &local_cfg,
-            max_prefill,
-            max_seq_len,
-            max_seq_len,
-            if tp.is_sharded() { max_prefill } else { 1 },
-            f32_acts,
-        );
+        let wsl = opts.workspace(&local_cfg, tp, f32_acts);
 
         let mut model = Self {
             backend: Arc::clone(backend),
@@ -2244,7 +2165,7 @@ impl Qwen3LlmModel {
     fn take_scratch(&mut self) -> Result<()> {
         let stream = self.backend.compute_stream();
         let core = &mut self.core;
-        let kv_bytes = (core.specs.len() * 2 * core.layer_kv_stride_elems * 2).max(4096);
+        let kv_bytes = kv_capacity(core.specs.len(), core.layer_kv_stride_elems);
         let kv_replaced = core.kv_cache_gpu.fit(kv_bytes)?;
         if kv_replaced {
             core.kv_cache_gpu.zero_async(stream)?;
@@ -3339,40 +3260,11 @@ impl Qwen3LlmWorkgroup {
             bail!("parallel generation requires distinct GPUs of one kind");
         }
         let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
-        let mut group = match mode {
-            LlmParallelMode::TensorParallel => {
-                let clique = Self::clique_for(&backends, &cfg, opts)?;
-                let mut parts = Vec::with_capacity(num_gpus);
-                for rank in 0..num_gpus {
-                    parts.push(ShardPart::TpRank {
-                        tp: TpShardConfig::new(rank, num_gpus)?,
-                        clique: Arc::clone(&clique),
-                    });
-                }
-                Self {
-                    mode,
-                    clique: Some(clique),
-                    shards: Self::load_parts(&backends, ckpt_path, opts, parts)?,
-                    load_s: 0.0,
-                }
-            }
-            LlmParallelMode::PipelineParallel => {
-                if cfg.num_layers < num_gpus {
-                    bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
-                }
-                let stages: Vec<(Arc<CudaBackend>, usize)> = backends
-                    .into_iter()
-                    .enumerate()
-                    .map(|(rank, be)| {
-                        let first = (rank * cfg.num_layers) / num_gpus;
-                        (be, ((rank + 1) * cfg.num_layers) / num_gpus - first)
-                    })
-                    .collect();
-                Self::load_pipeline(&stages, ckpt_path, opts)?
-            }
-        };
-        group.load_s = t0.elapsed().as_secs_f64();
-        Ok(group)
+        let parts = mode.parts(&cfg, num_gpus)?;
+        let clique = Self::clique_for(&backends, &cfg, opts)?;
+        let tp = (mode == LlmParallelMode::TensorParallel).then_some(&clique);
+        let shards = Self::load_parts(&backends, ckpt_path, opts, parts, tp)?;
+        Ok(Self { mode, clique: Some(clique), shards, load_s: t0.elapsed().as_secs_f64() })
     }
 
     /// Loads the model as a pipeline of the given stages, in order: each runs the number of
@@ -3414,7 +3306,7 @@ impl Qwen3LlmWorkgroup {
             });
             first += layers;
         }
-        let shards = Self::load_parts(&backends, ckpt_path, opts, parts)?;
+        let shards = Self::load_parts(&backends, ckpt_path, opts, parts, None)?;
         Ok(Self {
             mode: LlmParallelMode::PipelineParallel,
             clique,
@@ -3430,10 +3322,8 @@ impl Qwen3LlmWorkgroup {
         cfg: &LlmArchConfig,
         opts: &LlmLoadOptions,
     ) -> Result<Arc<MultiGpuCommClique>> {
-        let max_seq_len = opts.max_seq_len.max(256);
-        let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
-        let large_cap = (max_prefill * cfg.hidden_size * 2 + (4 << 20)).max(16 << 20);
-        MultiGpuCommClique::new(backends.to_vec(), cfg.hidden_size.max(8192), large_cap)
+        let (elems, bytes) = opts.clique_limits(cfg);
+        MultiGpuCommClique::new(backends.to_vec(), elems, bytes)
     }
 
     /// Loads `parts` at the same time, part `r` on `backends[r]` from a thread bound to it.
@@ -3442,13 +3332,14 @@ impl Qwen3LlmWorkgroup {
         ckpt_path: &Path,
         opts: &LlmLoadOptions,
         parts: Vec<ShardPart>,
+        tp: Option<&Arc<MultiGpuCommClique>>,
     ) -> Result<Vec<Qwen3LlmModel>> {
         let mut shards = std::thread::scope(|s| {
             let loads: Vec<_> = backends
                 .iter()
                 .zip(parts)
                 .map(|(be, part)| {
-                    s.spawn(move || Qwen3LlmModel::load_part(be, ckpt_path, opts, part))
+                    s.spawn(move || Qwen3LlmModel::load_part(be, ckpt_path, opts, part, tp.cloned()))
                 })
                 .collect();
             loads
@@ -3468,10 +3359,7 @@ impl Qwen3LlmWorkgroup {
             let core = &mut shard.core;
             if core.f32_acts != f32_acts {
                 core.f32_acts = f32_acts;
-                let seq = core.wsl.max_seq_len;
-                let rows = core.wsl.max_prefill;
-                let partial = if core.tp.is_sharded() { rows } else { 1 };
-                core.wsl = LlmWorkspaceLayout::plan(&core.cfg, rows, seq, seq, partial, f32_acts);
+                core.wsl = opts.workspace(&core.cfg, core.tp, f32_acts);
             }
             shard.prepare_scratch()?;
         }
