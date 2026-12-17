@@ -2076,12 +2076,11 @@ __global__ void h3_patchify_video_to_f32_kernel(
         int c = col >> 2;
         int yh = 2 * h + p;
         int xw = 2 * w + q;
-        if (yh < orig_h && xw < orig_w) {
-            int64_t src_idx = (((int64_t)c * vid_t + t) * orig_h + yh) * orig_w + xw;
-            dst_f32[idx] = to_f32<Src>(src[src_idx]);
-        } else {
-            dst_f32[idx] = 0.0f;
-        }
+        // Circular padding completes a partial 2x2 patch from the opposite edge.
+        if (yh == orig_h) yh = 0;
+        if (xw == orig_w) xw = 0;
+        int64_t src_idx = (((int64_t)c * vid_t + t) * orig_h + yh) * orig_w + xw;
+        dst_f32[idx] = to_f32<Src>(src[src_idx]);
     }
 }
 

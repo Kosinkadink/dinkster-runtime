@@ -577,7 +577,7 @@ fn push_audio_grid(pos: &mut Vec<[f64; 3]>, rt: usize, origin: f64, w_low: f64, 
     }
 }
 
-/// Pads `[1, C, T, orig_h, orig_w]` to `(lat_h_pad, lat_w_pad)` with zeros (`pad_to_patch_size`), then patchifies `1x2x2`.
+/// Complete partial 2x2 patches with circular padding, as in ComfyUI's `pad_to_patch_size`.
 fn patchify_video_padded(v: &[f32], vid_t: usize, orig_h: usize, orig_w: usize) -> Vec<f32> {
     let lat_h = ((orig_h + 1) / 2) * 2;
     let lat_w = ((orig_w + 1) / 2) * 2;
@@ -594,12 +594,9 @@ fn patchify_video_padded(v: &[f32], vid_t: usize, orig_h: usize, orig_w: usize) 
                     for p in 0..2 {
                         for q in 0..2 {
                             let col = (c * 2 + p) * 2 + q;
-                            let yh = 2 * h + p;
-                            let xw = 2 * w + q;
-                            if yh < orig_h && xw < orig_w {
-                                let src_idx = ((c * vid_t + t) * orig_h + yh) * orig_w + xw;
-                                dst[col] = v[src_idx];
-                            }
+                            let yh = (2 * h + p) % orig_h;
+                            let xw = (2 * w + q) % orig_w;
+                            dst[col] = v[((c * vid_t + t) * orig_h + yh) * orig_w + xw];
                         }
                     }
                 }
@@ -8231,6 +8228,53 @@ mod tests {
         assert_eq!(geo.cond_video_rows.len(), (390 + 390 + 64) * 96);
         assert_eq!(geo.target_audio_start, 100 + 390 + 390 + 64);
         assert_eq!(geo.target_video_start, 100 + 390 + 390 + 64 + 188);
+    }
+
+    #[test]
+    fn odd_video_patches_wrap_within_the_same_channel_and_frame() {
+        let video: Vec<_> = (1..=VIDEO_CHANNELS * 2 * 3 * 5).map(|i| i as f32).collect();
+        let rows = patchify_video_padded(&video, 2, 3, 5);
+        let patch = |i: usize| &rows[i * VIDEO_PATCH_DIM..i * VIDEO_PATCH_DIM + 4];
+        assert_eq!(patch(2), [5., 1., 10., 6.]);
+        assert_eq!(patch(3), [11., 12., 1., 2.]);
+        assert_eq!(patch(11), [30., 26., 20., 16.]);
+        assert_eq!(unpatchify_video_cropped(&rows, 2, 3, 5), video);
+    }
+
+    #[test]
+    fn cuda_video_patches_match_host_padding_at_720p() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        for (h, w) in [(45, 80), (3, 5)] {
+            let video: Vec<_> = (1..=VIDEO_CHANNELS * h * w).map(|i| i as f32).collect();
+            let expected = patchify_video_padded(&video, 1, h, w);
+            let mut rows = vec![0f32; expected.len()];
+            let offset = (video.len() * 4).next_multiple_of(256);
+            let ws = ManagedWorkspace::with_bytes(&be, offset + rows.len() * 4)?;
+            ws.copy_from_host_async(0, bytemuck::cast_slice(&video), stream)?;
+            unsafe {
+                dk_h3_patchify_video_to_f32(
+                    ws.ptr_offset(0),
+                    ws.ptr_offset(offset).cast(),
+                    1,
+                    h as i32,
+                    w as i32,
+                    DType::F32.gemm_code(),
+                    stream,
+                );
+            }
+            ws.copy_to_host_async(offset, bytemuck::cast_slice_mut(&mut rows), stream)?;
+            be.sync_compute()?;
+            assert!(rows == expected, "CUDA patch mismatch at {h}x{w}");
+        }
+        Ok(())
     }
 
     #[test]
