@@ -2,53 +2,21 @@
 //! (`32ch`, `4x16x16`), and `SeedVR2` (`16ch`, `4x8x8`), all integrated with `ParkableStage`,
 //! `ExactFootprint`, and `tiled_nd` 3D overlap-feathered tiling.
 
-use crate::autoencoder_kl::{
-    pack_groupnorm_f32, Conv2dNhwcSpec, GroupNormSpec, IM2COL_TILE_CAP_BYTES,
-};
+use crate::autoencoder_kl::{pack_groupnorm_f32, GroupNormSpec, IM2COL_TILE_CAP_BYTES};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16, dk_softmax_rows_bf16,
     dk_transpose_to_bf16,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
-use dinkster_nn::{BlobBuilder, BlobSink};
+use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
-
-fn upload_blob_vmm(
-    backend: &Arc<CudaBackend>,
-    st: &SafetensorsFile,
-    builder: BlobBuilder,
-) -> Result<ResidentWeights> {
-    let blob_vec = builder.finish_vec();
-    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
-    if !blob_vec.is_empty() {
-        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-    }
-    if backend.memory_telemetry().is_integrated {
-        let _ = st.evict_os_page_cache();
-    }
-    Ok(weights_vmm)
-}
 
 #[derive(Debug, Clone)]
 struct Conv3dSpec {
@@ -87,21 +55,24 @@ fn pack_conv3d_bf16(
     };
     let k_vol = kt * kh * kw;
     let k_col = k_vol * c_in;
-    let raw = st.read_bf16_bytes(&w_key)?;
     let (w_bf16_off, dst_bytes) = builder.alloc_aligned_slice(c_out * k_col * 2);
-    let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
-    dst_u16
-        .par_chunks_mut(k_col)
-        .enumerate()
-        .for_each(|(co, row)| {
-            let src_co = &raw[co * k_col * 2..(co + 1) * k_col * 2];
-            for ci in 0..c_in {
-                let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
-                for kv in 0..k_vol {
-                    row[kv * c_in + ci] = u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+    if !dst_bytes.is_empty() {
+        let raw = st.read_bf16_bytes(&w_key)?;
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        dst_u16
+            .par_chunks_mut(k_col)
+            .enumerate()
+            .for_each(|(co, row)| {
+                let src_co = &raw[co * k_col * 2..(co + 1) * k_col * 2];
+                for ci in 0..c_in {
+                    let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
+                    for kv in 0..k_vol {
+                        row[kv * c_in + ci] =
+                            u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+                    }
                 }
-            }
-        });
+            });
+    }
     let b_key = format!("{eff}.bias");
     let b_f32_off = if st.contains(&b_key) {
         Some(builder.push_pod(&st.read_f32_vec(&b_key)?))
@@ -770,7 +741,8 @@ pub struct HunyuanVideoVaeEngine {
     backend: Arc<CudaBackend>,
     decoder: HyDecoderSpec,
     encoder: Option<HyEncoderSpec>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
 }
 
 impl HunyuanVideoVaeEngine {
@@ -778,61 +750,70 @@ impl HunyuanVideoVaeEngine {
         let path = ckpt_path.as_ref();
         let st = SafetensorsFile::open(path)
             .with_context(|| format!("Failed to open HunyuanVideo VAE {:?}", path))?;
-        let pfx = if has_conv3d_pfx(&st, "decoder.conv_in") {
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let ((decoder, encoder), weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            &st,
+            "hunyuan_video_vae.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            decoder,
+            encoder,
+            weights,
+            weight_bytes,
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(HyDecoderSpec, Option<HyEncoderSpec>)> {
+        let pfx = if has_conv3d_pfx(st, "decoder.conv_in") {
             ""
-        } else if has_conv3d_pfx(&st, "vae.decoder.conv_in") {
+        } else if has_conv3d_pfx(st, "vae.decoder.conv_in") {
             "vae."
         } else {
-            bail!("Missing decoder.conv_in.weight in {}", path.display())
+            bail!("Missing decoder.conv_in.weight in {}", st.path().display())
         };
 
         let is_hy15 = st.contains(&format!("{pfx}decoder.norm_out.gamma"));
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
 
-        let post_quant_conv = if has_conv3d_pfx(&st, &format!("{pfx}post_quant_conv")) {
+        let post_quant_conv = if has_conv3d_pfx(st, &format!("{pfx}post_quant_conv")) {
             Some(pack_conv3d_bf16(
-                &st,
+                st,
                 &format!("{pfx}post_quant_conv"),
-                &mut builder,
+                builder,
             )?)
         } else {
             None
         };
-        let dec_conv_in = pack_conv3d_bf16(&st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
+        let dec_conv_in = pack_conv3d_bf16(st, &format!("{pfx}decoder.conv_in"), builder)?;
         let z_channels = dec_conv_in.c_in;
         let scale_factor = if is_hy15 { 1.03682f32 } else { 0.476986f32 };
 
-        let dec_mid1 = pack_hy_resblock(
-            &st,
-            &format!("{pfx}decoder.mid.block_1"),
-            is_hy15,
-            &mut builder,
-        )?;
+        let dec_mid1 =
+            pack_hy_resblock(st, &format!("{pfx}decoder.mid.block_1"), is_hy15, builder)?;
         let dec_mid_attn = HyMidAttn3d {
             norm: pack_hy_norm(
-                &st,
+                st,
                 &format!("{pfx}decoder.mid.attn_1.norm"),
                 is_hy15,
-                &mut builder,
+                builder,
             )?,
-            q: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.q"), &mut builder)?,
-            k: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.k"), &mut builder)?,
-            v: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.v"), &mut builder)?,
-            proj_out: pack_conv3d_bf16(
-                &st,
-                &format!("{pfx}decoder.mid.attn_1.proj_out"),
-                &mut builder,
-            )?,
+            q: pack_conv3d_bf16(st, &format!("{pfx}decoder.mid.attn_1.q"), builder)?,
+            k: pack_conv3d_bf16(st, &format!("{pfx}decoder.mid.attn_1.k"), builder)?,
+            v: pack_conv3d_bf16(st, &format!("{pfx}decoder.mid.attn_1.v"), builder)?,
+            proj_out: pack_conv3d_bf16(st, &format!("{pfx}decoder.mid.attn_1.proj_out"), builder)?,
         };
-        let dec_mid2 = pack_hy_resblock(
-            &st,
-            &format!("{pfx}decoder.mid.block_2"),
-            is_hy15,
-            &mut builder,
-        )?;
+        let dec_mid2 =
+            pack_hy_resblock(st, &format!("{pfx}decoder.mid.block_2"), is_hy15, builder)?;
 
         let mut num_up = 0usize;
-        while has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{num_up}.block.0.conv1")) {
+        while has_conv3d_pfx(st, &format!("{pfx}decoder.up.{num_up}.block.0.conv1")) {
             num_up += 1;
         }
         let mut up_stages = Vec::with_capacity(num_up);
@@ -841,21 +822,20 @@ impl HunyuanVideoVaeEngine {
             for lvl in 0..num_up {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1")) {
+                while has_conv3d_pfx(st, &format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1")) {
                     blks.push(pack_hy_resblock(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
                         true,
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
-                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv"))
-                {
+                let up_op = if has_conv3d_pfx(st, &format!("{pfx}decoder.up.{lvl}.upsample.conv")) {
                     let conv = pack_conv3d_bf16(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
-                        &mut builder,
+                        builder,
                     )?;
                     let tus = lvl < 2;
                     let fct = if tus { 8 } else { 4 };
@@ -877,21 +857,20 @@ impl HunyuanVideoVaeEngine {
             for lvl in (0..num_up).rev() {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1")) {
+                while has_conv3d_pfx(st, &format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1")) {
                     blks.push(pack_hy_resblock(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
                         false,
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
-                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv"))
-                {
+                let up_op = if has_conv3d_pfx(st, &format!("{pfx}decoder.up.{lvl}.upsample.conv")) {
                     let conv = pack_conv3d_bf16(
-                        &st,
+                        st,
                         &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
-                        &mut builder,
+                        builder,
                     )?;
                     let st_up = if lvl == num_up - 1 { 1usize } else { 2usize };
                     Some(HyUpOp::NearestConv { st: st_up, conv })
@@ -902,37 +881,31 @@ impl HunyuanVideoVaeEngine {
             }
         }
         let spatial_ratio = 1usize << up_stages.iter().filter(|(_, op)| op.is_some()).count();
-        let dec_norm_out = pack_hy_norm(
-            &st,
-            &format!("{pfx}decoder.norm_out"),
-            is_hy15,
-            &mut builder,
-        )?;
-        let dec_conv_out = pack_conv3d_bf16(&st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+        let dec_norm_out = pack_hy_norm(st, &format!("{pfx}decoder.norm_out"), is_hy15, builder)?;
+        let dec_conv_out = pack_conv3d_bf16(st, &format!("{pfx}decoder.conv_out"), builder)?;
 
-        let encoder = if has_conv3d_pfx(&st, &format!("{pfx}encoder.conv_in")) {
-            let enc_conv_in =
-                pack_conv3d_bf16(&st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
+        let encoder = if has_conv3d_pfx(st, &format!("{pfx}encoder.conv_in")) {
+            let enc_conv_in = pack_conv3d_bf16(st, &format!("{pfx}encoder.conv_in"), builder)?;
             let mut down_stages = Vec::new();
             let mut lvl = 0usize;
-            while has_conv3d_pfx(&st, &format!("{pfx}encoder.down.{lvl}.block.0.conv1")) {
+            while has_conv3d_pfx(st, &format!("{pfx}encoder.down.{lvl}.block.0.conv1")) {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while has_conv3d_pfx(&st, &format!("{pfx}encoder.down.{lvl}.block.{bi}.conv1")) {
+                while has_conv3d_pfx(st, &format!("{pfx}encoder.down.{lvl}.block.{bi}.conv1")) {
                     blks.push(pack_hy_resblock(
-                        &st,
+                        st,
                         &format!("{pfx}encoder.down.{lvl}.block.{bi}"),
                         is_hy15,
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
                 let down_op =
-                    if has_conv3d_pfx(&st, &format!("{pfx}encoder.down.{lvl}.downsample.conv")) {
+                    if has_conv3d_pfx(st, &format!("{pfx}encoder.down.{lvl}.downsample.conv")) {
                         let conv = pack_conv3d_bf16(
-                            &st,
+                            st,
                             &format!("{pfx}encoder.down.{lvl}.downsample.conv"),
-                            &mut builder,
+                            builder,
                         )?;
                         if is_hy15 {
                             let tds = lvl >= 2;
@@ -955,47 +928,28 @@ impl HunyuanVideoVaeEngine {
                 down_stages.push((blks, down_op));
                 lvl += 1;
             }
-            let em1 = pack_hy_resblock(
-                &st,
-                &format!("{pfx}encoder.mid.block_1"),
-                is_hy15,
-                &mut builder,
-            )?;
+            let em1 = pack_hy_resblock(st, &format!("{pfx}encoder.mid.block_1"), is_hy15, builder)?;
             let ema = HyMidAttn3d {
                 norm: pack_hy_norm(
-                    &st,
+                    st,
                     &format!("{pfx}encoder.mid.attn_1.norm"),
                     is_hy15,
-                    &mut builder,
+                    builder,
                 )?,
-                q: pack_conv3d_bf16(&st, &format!("{pfx}encoder.mid.attn_1.q"), &mut builder)?,
-                k: pack_conv3d_bf16(&st, &format!("{pfx}encoder.mid.attn_1.k"), &mut builder)?,
-                v: pack_conv3d_bf16(&st, &format!("{pfx}encoder.mid.attn_1.v"), &mut builder)?,
+                q: pack_conv3d_bf16(st, &format!("{pfx}encoder.mid.attn_1.q"), builder)?,
+                k: pack_conv3d_bf16(st, &format!("{pfx}encoder.mid.attn_1.k"), builder)?,
+                v: pack_conv3d_bf16(st, &format!("{pfx}encoder.mid.attn_1.v"), builder)?,
                 proj_out: pack_conv3d_bf16(
-                    &st,
+                    st,
                     &format!("{pfx}encoder.mid.attn_1.proj_out"),
-                    &mut builder,
+                    builder,
                 )?,
             };
-            let em2 = pack_hy_resblock(
-                &st,
-                &format!("{pfx}encoder.mid.block_2"),
-                is_hy15,
-                &mut builder,
-            )?;
-            let en_out = pack_hy_norm(
-                &st,
-                &format!("{pfx}encoder.norm_out"),
-                is_hy15,
-                &mut builder,
-            )?;
-            let ec_out = pack_conv3d_bf16(&st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
-            let qc = if has_conv3d_pfx(&st, &format!("{pfx}quant_conv")) {
-                Some(pack_conv3d_bf16(
-                    &st,
-                    &format!("{pfx}quant_conv"),
-                    &mut builder,
-                )?)
+            let em2 = pack_hy_resblock(st, &format!("{pfx}encoder.mid.block_2"), is_hy15, builder)?;
+            let en_out = pack_hy_norm(st, &format!("{pfx}encoder.norm_out"), is_hy15, builder)?;
+            let ec_out = pack_conv3d_bf16(st, &format!("{pfx}encoder.conv_out"), builder)?;
+            let qc = if has_conv3d_pfx(st, &format!("{pfx}quant_conv")) {
+                Some(pack_conv3d_bf16(st, &format!("{pfx}quant_conv"), builder)?)
             } else {
                 None
             };
@@ -1017,11 +971,8 @@ impl HunyuanVideoVaeEngine {
             None
         };
 
-        let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            decoder: HyDecoderSpec {
+        Ok((
+            HyDecoderSpec {
                 is_hy15,
                 z_channels,
                 scale_factor,
@@ -1036,8 +987,7 @@ impl HunyuanVideoVaeEngine {
                 conv_out: dec_conv_out,
             },
             encoder,
-            weights_vmm,
-        })
+        ))
     }
 
     pub fn z_channels(&self) -> usize {
@@ -1189,10 +1139,10 @@ impl HunyuanVideoVaeEngine {
             .max(b * t_lat * h_lat * w_lat * 8192 * 2)
             .max(IM2COL_TILE_CAP_BYTES);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         if let Some(pqc) = &dec.post_quant_conv {
             cur = exec_conv3d_ndhwc_gpu(
@@ -1557,10 +1507,10 @@ impl HunyuanVideoVaeEngine {
 
         let max_buf_bytes = (b * t_px * h_px * w_px * 128 * 2).max(IM2COL_TILE_CAP_BYTES);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
@@ -1920,7 +1870,7 @@ impl HunyuanVideoVaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "hunyuan_video_vae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -1933,15 +1883,15 @@ impl ParkableStage for HunyuanVideoVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        self.weights_vmm.park()
+        self.weights.park_to_pinned_host()
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -1976,8 +1926,8 @@ struct SeedVrMidAttn2d {
     proj_out: Conv3dSpec,
 }
 
-pub struct SeedVr2VaeEngine {
-    backend: Arc<CudaBackend>,
+#[derive(Clone)]
+struct SeedVr2VaeSpec {
     dec_conv_in: Conv3dSpec,
     dec_mid1: SeedVrRes3d,
     dec_mid_attn: SeedVrMidAttn2d,
@@ -1994,7 +1944,13 @@ pub struct SeedVr2VaeEngine {
         GroupNormSpec,
         Conv3dSpec,
     )>,
-    weights_vmm: ResidentWeights,
+}
+
+pub struct SeedVr2VaeEngine {
+    backend: Arc<CudaBackend>,
+    spec: SeedVr2VaeSpec,
+    weights: BlockStreamer,
+    weight_bytes: usize,
 }
 
 impl SeedVr2VaeEngine {
@@ -2002,36 +1958,52 @@ impl SeedVr2VaeEngine {
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(&st, &mut layout)?;
+        let (spec, weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            &st,
+            "seedvr2_vae.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            spec,
+            weights,
+            weight_bytes,
+        })
+    }
 
-        let pack_rb = |pfx: &str, b: &mut BlobBuilder| -> Result<SeedVrRes3d> {
+    fn pack<B: BlobSink>(st: &SafetensorsFile, builder: &mut B) -> Result<SeedVr2VaeSpec> {
+        let pack_rb = |pfx: &str, b: &mut B| -> Result<SeedVrRes3d> {
             let shortcut = if st.contains(&format!("{pfx}.conv_shortcut.weight")) {
-                Some(pack_conv3d_bf16(&st, &format!("{pfx}.conv_shortcut"), b)?)
+                Some(pack_conv3d_bf16(st, &format!("{pfx}.conv_shortcut"), b)?)
             } else {
                 None
             };
             Ok(SeedVrRes3d {
-                norm1: pack_groupnorm_f32(&st, &format!("{pfx}.norm1"), 32, 1e-6, b)?,
-                conv1: pack_conv3d_bf16(&st, &format!("{pfx}.conv1"), b)?,
-                norm2: pack_groupnorm_f32(&st, &format!("{pfx}.norm2"), 32, 1e-6, b)?,
-                conv2: pack_conv3d_bf16(&st, &format!("{pfx}.conv2"), b)?,
+                norm1: pack_groupnorm_f32(st, &format!("{pfx}.norm1"), 32, 1e-6, b)?,
+                conv1: pack_conv3d_bf16(st, &format!("{pfx}.conv1"), b)?,
+                norm2: pack_groupnorm_f32(st, &format!("{pfx}.norm2"), 32, 1e-6, b)?,
+                conv2: pack_conv3d_bf16(st, &format!("{pfx}.conv2"), b)?,
                 shortcut,
             })
         };
-        let pack_attn = |pfx: &str, b: &mut BlobBuilder| -> Result<SeedVrMidAttn2d> {
+        let pack_attn = |pfx: &str, b: &mut B| -> Result<SeedVrMidAttn2d> {
             Ok(SeedVrMidAttn2d {
-                norm: pack_groupnorm_f32(&st, &format!("{pfx}.group_norm"), 32, 1e-6, b)?,
-                q: pack_conv3d_bf16(&st, &format!("{pfx}.to_q"), b)?,
-                k: pack_conv3d_bf16(&st, &format!("{pfx}.to_k"), b)?,
-                v: pack_conv3d_bf16(&st, &format!("{pfx}.to_v"), b)?,
-                proj_out: pack_conv3d_bf16(&st, &format!("{pfx}.to_out.0"), b)?,
+                norm: pack_groupnorm_f32(st, &format!("{pfx}.group_norm"), 32, 1e-6, b)?,
+                q: pack_conv3d_bf16(st, &format!("{pfx}.to_q"), b)?,
+                k: pack_conv3d_bf16(st, &format!("{pfx}.to_k"), b)?,
+                v: pack_conv3d_bf16(st, &format!("{pfx}.to_v"), b)?,
+                proj_out: pack_conv3d_bf16(st, &format!("{pfx}.to_out.0"), b)?,
             })
         };
 
-        let dec_conv_in = pack_conv3d_bf16(&st, "decoder.conv_in", &mut builder)?;
-        let dec_mid1 = pack_rb("decoder.mid_block.resnets.0", &mut builder)?;
-        let dec_mid_attn = pack_attn("decoder.mid_block.attentions.0", &mut builder)?;
-        let dec_mid2 = pack_rb("decoder.mid_block.resnets.1", &mut builder)?;
+        let dec_conv_in = pack_conv3d_bf16(st, "decoder.conv_in", builder)?;
+        let dec_mid1 = pack_rb("decoder.mid_block.resnets.0", builder)?;
+        let dec_mid_attn = pack_attn("decoder.mid_block.attentions.0", builder)?;
+        let dec_mid2 = pack_rb("decoder.mid_block.resnets.1", builder)?;
 
         let mut dec_ups = Vec::new();
         let mut lvl = 0usize;
@@ -2043,7 +2015,7 @@ impl SeedVr2VaeEngine {
             )) {
                 blks.push(pack_rb(
                     &format!("decoder.up_blocks.{lvl}.resnets.{bi}"),
-                    &mut builder,
+                    builder,
                 )?);
                 bi += 1;
             }
@@ -2051,14 +2023,14 @@ impl SeedVr2VaeEngine {
                 "decoder.up_blocks.{lvl}.upsamplers.0.upscale_conv.weight"
             )) {
                 let usc = pack_conv3d_bf16(
-                    &st,
+                    st,
                     &format!("decoder.up_blocks.{lvl}.upsamplers.0.upscale_conv"),
-                    &mut builder,
+                    builder,
                 )?;
                 let conv = pack_conv3d_bf16(
-                    &st,
+                    st,
                     &format!("decoder.up_blocks.{lvl}.upsamplers.0.conv"),
-                    &mut builder,
+                    builder,
                 )?;
                 let out_c = conv.c_out;
                 let ratio_vol = usc.c_out / out_c;
@@ -2076,12 +2048,11 @@ impl SeedVr2VaeEngine {
             dec_ups.push((blks, up));
             lvl += 1;
         }
-        let dec_norm_out =
-            pack_groupnorm_f32(&st, "decoder.conv_norm_out", 32, 1e-6, &mut builder)?;
-        let dec_conv_out = pack_conv3d_bf16(&st, "decoder.conv_out", &mut builder)?;
+        let dec_norm_out = pack_groupnorm_f32(st, "decoder.conv_norm_out", 32, 1e-6, builder)?;
+        let dec_conv_out = pack_conv3d_bf16(st, "decoder.conv_out", builder)?;
 
         let enc = if st.contains("encoder.conv_in.weight") {
-            let e_in = pack_conv3d_bf16(&st, "encoder.conv_in", &mut builder)?;
+            let e_in = pack_conv3d_bf16(st, "encoder.conv_in", builder)?;
             let mut downs = Vec::new();
             let mut dl = 0usize;
             while st.contains(&format!("encoder.down_blocks.{dl}.resnets.0.conv1.weight")) {
@@ -2092,7 +2063,7 @@ impl SeedVr2VaeEngine {
                 )) {
                     blks.push(pack_rb(
                         &format!("encoder.down_blocks.{dl}.resnets.{bi}"),
-                        &mut builder,
+                        builder,
                     )?);
                     bi += 1;
                 }
@@ -2100,9 +2071,9 @@ impl SeedVr2VaeEngine {
                     "encoder.down_blocks.{dl}.downsamplers.0.conv.weight"
                 )) {
                     let c = pack_conv3d_bf16(
-                        &st,
+                        st,
                         &format!("encoder.down_blocks.{dl}.downsamplers.0.conv"),
-                        &mut builder,
+                        builder,
                     )?;
                     let st_d = if c.kt >= 3 { 2usize } else { 1usize };
                     Some((st_d, c))
@@ -2112,21 +2083,17 @@ impl SeedVr2VaeEngine {
                 downs.push((blks, ds));
                 dl += 1;
             }
-            let em1 = pack_rb("encoder.mid_block.resnets.0", &mut builder)?;
-            let ema = pack_attn("encoder.mid_block.attentions.0", &mut builder)?;
-            let em2 = pack_rb("encoder.mid_block.resnets.1", &mut builder)?;
-            let eno = pack_groupnorm_f32(&st, "encoder.conv_norm_out", 32, 1e-6, &mut builder)?;
-            let eco = pack_conv3d_bf16(&st, "encoder.conv_out", &mut builder)?;
+            let em1 = pack_rb("encoder.mid_block.resnets.0", builder)?;
+            let ema = pack_attn("encoder.mid_block.attentions.0", builder)?;
+            let em2 = pack_rb("encoder.mid_block.resnets.1", builder)?;
+            let eno = pack_groupnorm_f32(st, "encoder.conv_norm_out", 32, 1e-6, builder)?;
+            let eco = pack_conv3d_bf16(st, "encoder.conv_out", builder)?;
             Some((e_in, downs, em1, ema, em2, eno, eco))
         } else {
             None
         };
 
-        let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let _ = std::mem::size_of::<Conv2dNhwcSpec>();
-
-        Ok(Self {
-            backend: Arc::clone(backend),
+        Ok(SeedVr2VaeSpec {
             dec_conv_in,
             dec_mid1,
             dec_mid_attn,
@@ -2135,7 +2102,6 @@ impl SeedVr2VaeEngine {
             dec_norm_out,
             dec_conv_out,
             enc,
-            weights_vmm,
         })
     }
 
@@ -2255,14 +2221,14 @@ impl SeedVr2VaeEngine {
             .max(b * t_lat * h_lat * w_lat * 4096 * 2)
             .max(IM2COL_TILE_CAP_BYTES);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
-            &self.dec_conv_in,
+            &self.spec.dec_conv_in,
             w_base,
             &cur,
             b,
@@ -2276,7 +2242,7 @@ impl SeedVr2VaeEngine {
         .0;
         cur = Self::exec_res(
             &self.backend,
-            &self.dec_mid1,
+            &self.spec.dec_mid1,
             w_base,
             &cur,
             b,
@@ -2289,7 +2255,7 @@ impl SeedVr2VaeEngine {
         // Per-frame 2D spatial self-attention `rearrange("b c t h w -> (b t) c h w")`!
         let normed = run_groupnorm_3d_gpu(
             &self.backend,
-            &self.dec_mid_attn.norm,
+            &self.spec.dec_mid_attn.norm,
             w_base,
             &cur,
             b * cur_t,
@@ -2300,10 +2266,10 @@ impl SeedVr2VaeEngine {
         )?;
         cur = exec_single_head_attn_ndhwc_gpu(
             &self.backend,
-            &self.dec_mid_attn.q,
-            &self.dec_mid_attn.k,
-            &self.dec_mid_attn.v,
-            &self.dec_mid_attn.proj_out,
+            &self.spec.dec_mid_attn.q,
+            &self.spec.dec_mid_attn.k,
+            &self.spec.dec_mid_attn.v,
+            &self.spec.dec_mid_attn.proj_out,
             w_base,
             &normed,
             &cur,
@@ -2314,7 +2280,7 @@ impl SeedVr2VaeEngine {
         )?;
         cur = Self::exec_res(
             &self.backend,
-            &self.dec_mid2,
+            &self.spec.dec_mid2,
             w_base,
             &cur,
             b,
@@ -2325,7 +2291,7 @@ impl SeedVr2VaeEngine {
             &out_vmm,
         )?;
 
-        for (blks, up_opt) in self.dec_ups.clone() {
+        for (blks, up_opt) in self.spec.dec_ups.clone() {
             for rb in &blks {
                 cur = Self::exec_res(
                     &self.backend,
@@ -2415,7 +2381,7 @@ impl SeedVr2VaeEngine {
 
         let tail = run_groupnorm_3d_gpu(
             &self.backend,
-            &self.dec_norm_out,
+            &self.spec.dec_norm_out,
             w_base,
             &cur,
             b,
@@ -2426,7 +2392,7 @@ impl SeedVr2VaeEngine {
         )?;
         let (out_3, _, _, _) = exec_conv3d_ndhwc_gpu(
             &self.backend,
-            &self.dec_conv_out,
+            &self.spec.dec_conv_out,
             w_base,
             &tail,
             b,
@@ -2448,7 +2414,7 @@ impl SeedVr2VaeEngine {
         h_px: usize,
         w_px: usize,
     ) -> Result<Vec<f32>> {
-        let Some((e_in, downs, em1, ema, em2, eno, eco)) = self.enc.clone() else {
+        let Some((e_in, downs, em1, ema, em2, eno, eco)) = self.spec.enc.clone() else {
             bail!("SeedVR2 VAE checkpoint does not contain encoder weights");
         };
         if x_bcthw.len() != b * 3 * t_px * h_px * w_px {
@@ -2461,10 +2427,10 @@ impl SeedVr2VaeEngine {
         let mut cur = bcthw_f32_to_ndhwc_bf16(x_bcthw, b, 3, t_px, h_px, w_px, 1.0);
         let max_buf = (b * t_px * h_px * w_px * 128 * 2).max(IM2COL_TILE_CAP_BYTES);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
@@ -2612,7 +2578,7 @@ impl SeedVr2VaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "seedvr2_video_vae",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -2625,14 +2591,14 @@ impl ParkableStage for SeedVr2VaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        self.weights_vmm.park()
+        self.weights.park_to_pinned_host()
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
