@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -893,14 +893,15 @@ impl FluxEngine {
             };
             block_caps.push(cap_b);
         }
-        // Reserve activation headroom (1.25 GiB if budget >= 4 GiB, else 25% of budget)
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "flux.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
+            move |st, idx, writer| {
                 if idx < depth_double {
                     Ok(FluxBlockSpec::Double(pack_double_block(
                         st,
@@ -923,33 +924,6 @@ impl FluxEngine {
                         writer,
                     )?))
                 }
-            },
-            |idx| {
-                let cap_hint = block_caps[idx];
-                let mut b = BlobBuilder::with_capacity(cap_hint);
-                let sp = if idx < depth_double {
-                    FluxBlockSpec::Double(pack_double_block(
-                        st,
-                        pfx,
-                        idx,
-                        no_block_mod,
-                        mlp_silu_act,
-                        yak_mlp,
-                        &mut b,
-                    )?)
-                } else {
-                    FluxBlockSpec::Single(pack_single_block(
-                        st,
-                        pfx,
-                        idx - depth_double,
-                        hidden_size,
-                        no_block_mod,
-                        mlp_silu_act,
-                        yak_mlp,
-                        &mut b,
-                    )?)
-                };
-                Ok((sp, b.finish_vec()))
             },
         )?;
 

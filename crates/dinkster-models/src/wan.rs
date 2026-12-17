@@ -35,7 +35,6 @@ use dinkster_nn::window_plan::{
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
     BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
-    SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -586,7 +585,7 @@ impl WanEngine {
         } else {
             usize::MAX
         };
-        let vace_idx_for_layer = |idx: usize| -> Option<usize> {
+        let vace_idx_for_layer = move |idx: usize| -> Option<usize> {
             if vace_layers > 0 && idx % vace_step == 0 && (idx / vace_step) < vace_layers {
                 Some(idx / vace_step)
             } else {
@@ -594,7 +593,6 @@ impl WanEngine {
             }
         };
 
-        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, SVDQuant, and VACE!
         let mut block_caps = Vec::with_capacity(num_layers);
         for idx in 0..num_layers {
             let bp = format!("{pfx}blocks.{idx}");
@@ -645,18 +643,13 @@ impl WanEngine {
         }
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "wan.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
-                pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), writer)
-            },
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, idx, writer| pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), writer),
         )?;
 
         let mut has_int8 = patch_embedding.needs_quant_scratch()
