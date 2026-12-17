@@ -1322,6 +1322,32 @@ mod tests {
     }
 
     #[test]
+    fn refused_unmap_keeps_the_page_charged() {
+        let _device = crate::device_test_guard();
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let page = be.pool().page_bytes(&be);
+        let before = be.allocated_vram_bytes();
+        let mut range = VmmSpanRange::reserve(&be, 2 * page).unwrap();
+        range.map(0, page).unwrap();
+        let held = be.pool().stats().held_bytes();
+        // CUDA rejects an unaligned address. The valid mapping and its handle
+        // must survive so the owner can release them at the correct address.
+        be.pool().unmap(
+            &be,
+            range.ptr_offset(1),
+            page,
+            range.spans[0].2,
+            PoolUse::Weights,
+        );
+        assert_eq!(be.pool().stats().held_bytes(), held);
+        assert_eq!(be.allocated_vram_bytes(), before + page);
+        range.unmap(0);
+        assert_eq!(be.allocated_vram_bytes(), before);
+    }
+
+    #[test]
     fn idle_reclaim_counts_only_its_net_driver_returns() {
         struct Holder {
             be: Arc<CudaBackend>,
