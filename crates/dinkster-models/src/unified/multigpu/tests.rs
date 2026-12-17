@@ -110,17 +110,89 @@ impl DiffusionModel for Rank {
         _: usize,
         sigma: f32,
         cond: &DiffusionConditioning,
-        _: (f32, f32),
+        tile: (f32, f32),
         _: Option<(usize, usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.calls.push((self.start, shape.f, cond.is_uncond_lane));
-        let offset = self.start as f32 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
+        let offset =
+            self.start as f32 + tile.0 + tile.1 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
         let predict = |x: &f32| x * sigma + offset;
         Ok((
             video.iter().map(predict).collect(),
             audio.iter().map(predict).collect(),
         ))
     }
+}
+
+#[test]
+fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
+    let engine = |workers| -> Result<UniversalMultiGpuEngine> {
+        let workgroup = PersistentDiffusionWorkgroup::spawn(workers, |_| {
+            let rank = Rank {
+                backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
+                calls: Vec::new(),
+                start: 0,
+            };
+            Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
+        })?;
+        Ok(UniversalMultiGpuEngine {
+            workgroup,
+            family_kind: DiffusionFamilyKind::Flux1,
+            media_desc: FamilyMediaDescriptor::flux_mmdit(),
+            in_channels: 2,
+            out_channels: 2,
+            context_dim: 1,
+            patch_size: 1,
+        })
+    };
+    let shape = DiffusionTensorShape {
+        b: 1,
+        c: 2,
+        f: 1,
+        h: 8,
+        w: 8,
+    };
+    let layers = [WindowPlanLayer::spatial_multidiffusion(
+        5,
+        5,
+        2,
+        2,
+        ContextFuseKind::Pyramid,
+    )];
+    let cond = DiffusionConditioning::default();
+    let eval = |engine: &UniversalMultiGpuEngine, mode, plan: &[WindowPlanLayer]| {
+        engine.eval_step_velocity_f32(
+            mode,
+            &[0.4; 128],
+            shape,
+            0.5,
+            1.,
+            0,
+            &cond,
+            Some(&cond),
+            2.,
+            plan,
+        )
+    };
+    let one = engine(1)?;
+    let two = engine(2)?;
+    let reference = eval(&one, MultiGpuDiffusionMode::Window, &layers)?;
+    assert!((reference[63] - 6.9).abs() < 1e-5);
+    let untiled = eval(&two, MultiGpuDiffusionMode::Guidance, &[])?;
+    assert!((untiled[63] - 0.9).abs() < 1e-5);
+    for engine in [&one, &two] {
+        let tiled = eval(engine, MultiGpuDiffusionMode::Guidance, &layers)?;
+        assert!(
+            tiled
+                .iter()
+                .zip(&reference)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+            "last pixel {}",
+            tiled[63]
+        );
+    }
+    assert!(eval(&two, MultiGpuDiffusionMode::Sequence, &layers).is_err());
+    Ok(())
 }
 
 #[test]

@@ -5,9 +5,24 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-// ============================================================================
-// Blanket Multi-GPU Engine (`UniversalMultiGpuEngine`) across ALL Families!
-// ============================================================================
+// A window changes the model prediction, so it takes precedence over splitting CFG.
+fn split_guidance<T>(
+    mode: MultiGpuDiffusionMode,
+    workers: usize,
+    cfg_scale: f32,
+    negative: Option<&T>,
+    has_windows: bool,
+) -> Result<Option<&T>> {
+    match mode {
+        MultiGpuDiffusionMode::Sequence => {
+            bail!("Unified diffusion workers cannot split attention sequences")
+        }
+        MultiGpuDiffusionMode::Window => Ok(None),
+        MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
+            Ok(negative.filter(|_| workers >= 2 && !has_windows && (cfg_scale - 1.0).abs() > 1e-6))
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct UniversalRankTaskCond {
@@ -130,8 +145,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
     }
 }
 
-/// Blanket persistent Multi-GPU engine supporting `Auto`, `Guidance` (split-CFG), and `Window`
-/// (MultiDiffusion / temporal context-window scatter-gather) for **every** `DiffusionModel` family!
+/// Persistent replicas that distribute guidance branches or independent windows.
 pub struct UniversalMultiGpuEngine {
     workgroup: PersistentDiffusionWorkgroup<UniversalDiffusionRank>,
     family_kind: DiffusionFamilyKind,
@@ -298,28 +312,6 @@ impl UniversalMultiGpuEngine {
         cfg_scale: f32,
         window_layers: &[WindowPlanLayer],
     ) -> Result<Vec<f32>> {
-        let p_ranks = self.world_size();
-        let out_shape_5d = DiffusionTensorShape {
-            c: self.out_channels,
-            ..shape
-        }
-        .to_canonical_5d(self.family_kind);
-        let plan_opt = if !window_layers.is_empty() {
-            let pl = CompositeWindowPlan::compile(
-                self.media_desc.clone(),
-                out_shape_5d,
-                0,
-                window_layers.to_vec(),
-            )?;
-            if pl.is_active() {
-                Some(Arc::new(pl))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let pos_rc = UniversalRankTaskCond {
             cond: pos_cond.clone(),
             batch_size: shape.b,
@@ -340,71 +332,55 @@ impl UniversalMultiGpuEngine {
         });
         let geo = shape.to_latent_geometry(self.out_channels);
 
-        let effective_mode = match mode {
-            MultiGpuDiffusionMode::Auto => {
-                if plan_opt.is_some() {
-                    MultiGpuDiffusionMode::Window
-                } else if p_ranks >= 2 && neg_rc.is_some() && (cfg_scale - 1.0).abs() > 1e-6 {
-                    MultiGpuDiffusionMode::Guidance
-                } else {
-                    MultiGpuDiffusionMode::Window
-                }
-            }
-            other => other,
+        let (vp, _) = if let Some(neg) = split_guidance(
+            mode,
+            self.world_size(),
+            cfg_scale,
+            neg_rc.as_ref(),
+            !window_layers.is_empty(),
+        )? {
+            self.workgroup.eval_step_guidance(
+                cfg_scale,
+                &pos_rc,
+                neg,
+                x_f32,
+                &[],
+                sigma,
+                step_idx,
+                geo,
+            )?
+        } else {
+            let plan = Arc::new(self.window_plan(shape, window_layers)?);
+            self.workgroup.eval_step_window_parallel(
+                &plan,
+                cfg_scale,
+                &pos_rc,
+                neg_rc.as_ref(),
+                x_f32,
+                &[],
+                sigma,
+                step_idx,
+                geo,
+            )?
         };
+        Ok(vp)
+    }
 
-        match effective_mode {
-            MultiGpuDiffusionMode::Window if plan_opt.is_some() => {
-                let (vp, _) = self.workgroup.eval_step_window_parallel(
-                    plan_opt.as_ref().unwrap(),
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-            MultiGpuDiffusionMode::Guidance
-                if p_ranks >= 2 && neg_rc.is_some() && (cfg_scale - 1.0).abs() > 1e-6 =>
-            {
-                let (vp, _) = self.workgroup.eval_step_guidance(
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref().unwrap(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-            _ => {
-                // Single-window / 1-rank fallback via identity 1-window plan on rank 0
-                let id_plan = Arc::new(CompositeWindowPlan::compile(
-                    self.media_desc.clone(),
-                    out_shape_5d,
-                    0,
-                    Vec::new(),
-                )?);
-                let (vp, _) = self.workgroup.eval_step_window_parallel(
-                    &id_plan,
-                    cfg_scale,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    x_f32,
-                    &[],
-                    sigma,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-        }
+    fn window_plan(
+        &self,
+        shape: DiffusionTensorShape,
+        layers: &[WindowPlanLayer],
+    ) -> Result<CompositeWindowPlan> {
+        let output = DiffusionTensorShape {
+            c: self.out_channels,
+            ..shape
+        };
+        CompositeWindowPlan::compile(
+            self.media_desc.clone(),
+            output.to_canonical_5d(self.family_kind),
+            0,
+            layers.to_vec(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -448,63 +424,34 @@ impl UniversalMultiGpuEngine {
             sampler,
             ..Default::default()
         };
-        let out_shape_5d = DiffusionTensorShape {
-            c: self.out_channels,
-            ..shape
-        }
-        .to_canonical_5d(self.family_kind);
-
-        let effective_mode = match mode {
-            MultiGpuDiffusionMode::Auto => {
-                if !window_layers.is_empty() {
-                    MultiGpuDiffusionMode::Window
-                } else if self.world_size() >= 2
-                    && neg_rc.is_some()
-                    && (cfg_scale - 1.0).abs() > 1e-6
-                {
-                    MultiGpuDiffusionMode::Guidance
-                } else {
-                    MultiGpuDiffusionMode::Window
-                }
-            }
-            other => other,
-        };
-
-        match effective_mode {
-            MultiGpuDiffusionMode::Guidance
-                if self.world_size() >= 2
-                    && neg_rc.is_some()
-                    && (cfg_scale - 1.0).abs() > 1e-6
-                    && window_layers.is_empty() =>
-            {
-                self.workgroup.sample_guidance(
-                    &guider,
-                    &pos_rc,
-                    neg_rc.as_ref().unwrap(),
-                    init_latent_f32,
-                    Vec::new(),
-                    sigmas,
-                    geo,
-                )
-            }
-            _ => {
-                let plan = CompositeWindowPlan::compile(
-                    self.media_desc.clone(),
-                    out_shape_5d,
-                    0,
-                    window_layers.to_vec(),
-                )?;
-                self.workgroup.sample_window_parallel(
-                    &guider,
-                    &plan,
-                    &pos_rc,
-                    neg_rc.as_ref(),
-                    init_latent_f32,
-                    Vec::new(),
-                    sigmas,
-                    geo,
-                )
-            }
+        if let Some(neg) = split_guidance(
+            mode,
+            self.world_size(),
+            cfg_scale,
+            neg_rc.as_ref(),
+            !window_layers.is_empty(),
+        )? {
+            self.workgroup.sample_guidance(
+                &guider,
+                &pos_rc,
+                neg,
+                init_latent_f32,
+                Vec::new(),
+                sigmas,
+                geo,
+            )
+        } else {
+            let plan = self.window_plan(shape, window_layers)?;
+            self.workgroup.sample_window_parallel(
+                &guider,
+                &plan,
+                &pos_rc,
+                neg_rc.as_ref(),
+                init_latent_f32,
+                Vec::new(),
+                sigmas,
+                geo,
+            )
         }
     }
 }
@@ -528,13 +475,14 @@ pub fn sample_diffusion_gang_borrowed_f32(
     if ranks.is_empty() {
         bail!("sample_diffusion_gang_borrowed_f32 requires >= 1 leased GPU model");
     }
-    // A window plan changes the prediction. Splitting guidance must never bypass it.
-    let split_cfg = matches!(
+    let Some(negative) = split_guidance(
         mode,
-        MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance
-    ) && neg_cond.is_some()
-        && (guider_template.cfg_scale - 1.0).abs() > 1e-6;
-    if ranks.len() == 1 || !window_layers.is_empty() || !split_cfg {
+        ranks.len(),
+        guider_template.cfg_scale,
+        neg_cond,
+        !window_layers.is_empty(),
+    )?
+    else {
         let (first, peers) = ranks.split_first_mut().unwrap();
         return sample_with_window_ranks(
             *first,
@@ -549,7 +497,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
             neg_cond,
             window_layers,
         );
-    }
+    };
     if sigmas.len() < 2 {
         bail!("sigmas schedule requires at least 2 entries");
     }
@@ -576,7 +524,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
     let max_sigma = sigmas[0];
     let cfg_scale = guider_template.cfg_scale;
 
-    let tagged_neg = neg_cond.unwrap().clone().as_uncond_lane(true);
+    let tagged_neg = negative.clone().as_uncond_lane(true);
 
     struct BorrowedGangModel<'r, 'm, 'c> {
         ranks: &'r mut [&'m mut dyn DiffusionModel],
