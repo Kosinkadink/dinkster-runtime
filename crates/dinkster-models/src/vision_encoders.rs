@@ -31,7 +31,9 @@ use dinkster_nn::control_slots::{
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::ResidentWeights;
-use dinkster_nn::{exec_linear, pack_linear, BlobBuilder, BlobSink, LinearScratch, LinearSpec};
+use dinkster_nn::{
+    exec_linear, pack_linear, BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
+};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -1204,7 +1206,7 @@ impl ParkableStage for VisionEncoderEngine {
 
 pub struct FluxReduxProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
     in_dim: usize,  // 1152
     mid_dim: usize, // 12288
     out_dim: usize, // 4096
@@ -1212,6 +1214,24 @@ pub struct FluxReduxProjector {
     redux_down: LinearSpec,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
+}
+
+impl ParkableStage for FluxReduxProjector {
+    fn stage_name(&self) -> &str {
+        "flux_redux"
+    }
+    fn is_parked(&self) -> bool {
+        self.weights.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.backend.sync_compute()?;
+        let scratch = self.scratch_vmm.take().map_or(0, |v| v.mapped_bytes());
+        self.scratch_cap = 0;
+        Ok(scratch + self.weights.park_to_pinned_host()?)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
+    }
 }
 
 impl FluxReduxProjector {
@@ -1229,16 +1249,24 @@ impl FluxReduxProjector {
                 st.path().display()
             );
         }
-        let mut b = BlobBuilder::with_capacity(128 << 20);
-        let redux_up = pack_linear(st, "redux_up", DType::BF16, None, &mut b)?;
-        let redux_down = pack_linear(st, "redux_down", DType::BF16, None, &mut b)?;
-        let blob = b.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
+        let cap = crate::stem_capacity(st, "", &["redux_up.", "redux_down."])?;
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "flux_redux.weights",
+            &[cap],
+            0,
+            |st, _, b| {
+                Ok((
+                    pack_linear(st, "redux_up", DType::BF16, None, b)?,
+                    pack_linear(st, "redux_down", DType::BF16, None, b)?,
+                ))
+            },
+        )?;
+        let (redux_up, redux_down) = specs.pop().context("missing Redux projections")?;
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            weights,
             in_dim: redux_up.in_features,
             mid_dim: redux_up.out_features,
             out_dim: redux_down.out_features,
@@ -1292,7 +1320,7 @@ impl FluxReduxProjector {
         cur += align(rows * 4);
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.scratch_cap < cur || self.scratch_vmm.is_none() {
             if self.scratch_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1325,7 +1353,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_up,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_in_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1348,7 +1376,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_down,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_mid_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1763,6 +1791,7 @@ impl UsoStyleProjector {
 // 3. `IpAdapterEngine` (`ImageProjModel`, `PerceiverResampler` Plus, & `MLPProjModel` Full)
 // ============================================================================
 
+#[derive(Clone)]
 struct PerceiverLayerSpec {
     norm1_w_off: usize,
     norm1_b_off: usize,
@@ -1777,6 +1806,7 @@ struct PerceiverLayerSpec {
     ff_2: LinearSpec,
 }
 
+#[derive(Clone)]
 enum IpProjKind {
     /// Standard `IP-Adapter` (`image_proj.proj` `[N_tok * D_cross, D_clip]` + `image_proj.norm` `LayerNorm(D_cross)`).
     Standard {
@@ -1807,6 +1837,7 @@ enum IpProjKind {
     },
 }
 
+#[derive(Clone)]
 struct IpKvLayerSpec {
     ip_odd_key: usize, // `1, 3, 5, ..., 31` (or `1..139` on SDXL)
     inner_dim: usize,
@@ -1816,7 +1847,7 @@ struct IpKvLayerSpec {
 
 pub struct IpAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
 
     is_plus: bool,
     is_sdxl: bool,
@@ -1860,19 +1891,59 @@ impl IpAdapterEngine {
             );
         }
         let output_cross_dim = st.meta("ip_adapter.1.to_k_ip.weight")?.shape[1];
-        let is_sdxl = output_cross_dim == 2048;
-        let mut b = BlobBuilder::with_capacity(256 << 20);
+        let mut cap = crate::stem_capacity(st, "", &["image_proj.", "ip_adapter."])?;
+        if st.contains("image_proj.latents") {
+            cap += st
+                .bf16_byte_len("image_proj.latents")?
+                .next_multiple_of(256);
+        }
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "ip_adapter.weights",
+            &[cap],
+            0,
+            move |st, _, writer| Self::pack(st, writer, output_cross_dim),
+        )?;
+        let (proj, clip_in_dim, kv_layers) =
+            specs.pop().context("missing IP-Adapter projections")?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights,
+            is_plus: !matches!(proj, IpProjKind::Standard { .. }),
+            is_sdxl: output_cross_dim == 2048,
+            clip_in_dim,
+            output_cross_dim,
+            proj,
+            kv_layers,
+            slot_to_kv: HashMap::new(),
+            kv_bank_vmm: None,
+            kv_bank_cap: 0,
+            bank_b_lanes: 0,
+            bank_s_ip: 0,
+            scratch_vmm: None,
+            scratch_cap: 0,
+            strength: 1.0,
+            schedule_table: std::ptr::null(),
+            single_lane_is_uncond: false,
+        })
+    }
 
-        let (proj, is_plus, clip_in_dim) = if st.contains("image_proj.latents") {
+    fn pack(
+        st: &SafetensorsFile,
+        b: &mut impl BlobSink,
+        output_cross_dim: usize,
+    ) -> Result<(IpProjKind, usize, Vec<IpKvLayerSpec>)> {
+        let (proj, clip_in_dim) = if st.contains("image_proj.latents") {
             let lat_shape = &st.meta("image_proj.latents")?.shape;
             let num_queries = lat_shape[1];
             let resampler_dim = lat_shape[2];
-            let latents_bf16_off = pack_bf16_vec(st, "image_proj.latents", &mut b)?;
-            let proj_in = pack_linear(st, "image_proj.proj_in", DType::BF16, None, &mut b)?;
+            let latents_bf16_off = pack_bf16_vec(st, "image_proj.latents", b)?;
+            let proj_in = pack_linear(st, "image_proj.proj_in", DType::BF16, None, b)?;
             let clip_in_dim = proj_in.in_features;
-            let proj_out = pack_linear(st, "image_proj.proj_out", DType::BF16, None, &mut b)?;
-            let norm_out_w_off = pack_bf16_vec(st, "image_proj.norm_out.weight", &mut b)?;
-            let norm_out_b_off = pack_bf16_vec(st, "image_proj.norm_out.bias", &mut b)?;
+            let proj_out = pack_linear(st, "image_proj.proj_out", DType::BF16, None, b)?;
+            let norm_out_w_off = pack_bf16_vec(st, "image_proj.norm_out.weight", b)?;
+            let norm_out_b_off = pack_bf16_vec(st, "image_proj.norm_out.bias", b)?;
 
             let mut depth = 0usize;
             while st.contains(&format!("image_proj.layers.{depth}.0.to_q.weight")) {
@@ -1882,22 +1953,20 @@ impl IpAdapterEngine {
             let inner_q = st.meta("image_proj.layers.0.0.to_q.weight")?.shape[0];
             let heads = inner_q / head_dim;
             let mut layers = Vec::with_capacity(depth);
-            let mut ff_dim = 0usize;
             for li in 0..depth {
                 let p0 = format!("image_proj.layers.{li}.0");
                 let p1 = format!("image_proj.layers.{li}.1");
-                let norm1_w_off = pack_bf16_vec(st, &format!("{p0}.norm1.weight"), &mut b)?;
-                let norm1_b_off = pack_bf16_vec(st, &format!("{p0}.norm1.bias"), &mut b)?;
-                let norm2_w_off = pack_bf16_vec(st, &format!("{p0}.norm2.weight"), &mut b)?;
-                let norm2_b_off = pack_bf16_vec(st, &format!("{p0}.norm2.bias"), &mut b)?;
-                let to_q = pack_linear(st, &format!("{p0}.to_q"), DType::BF16, None, &mut b)?;
-                let to_kv = pack_linear(st, &format!("{p0}.to_kv"), DType::BF16, None, &mut b)?;
-                let to_out = pack_linear(st, &format!("{p0}.to_out"), DType::BF16, None, &mut b)?;
-                let ff_ln_w_off = pack_bf16_vec(st, &format!("{p1}.0.weight"), &mut b)?;
-                let ff_ln_b_off = pack_bf16_vec(st, &format!("{p1}.0.bias"), &mut b)?;
-                let ff_1 = pack_linear(st, &format!("{p1}.1"), DType::BF16, None, &mut b)?;
-                let ff_2 = pack_linear(st, &format!("{p1}.3"), DType::BF16, None, &mut b)?;
-                ff_dim = ff_dim.max(ff_1.out_features);
+                let norm1_w_off = pack_bf16_vec(st, &format!("{p0}.norm1.weight"), b)?;
+                let norm1_b_off = pack_bf16_vec(st, &format!("{p0}.norm1.bias"), b)?;
+                let norm2_w_off = pack_bf16_vec(st, &format!("{p0}.norm2.weight"), b)?;
+                let norm2_b_off = pack_bf16_vec(st, &format!("{p0}.norm2.bias"), b)?;
+                let to_q = pack_linear(st, &format!("{p0}.to_q"), DType::BF16, None, b)?;
+                let to_kv = pack_linear(st, &format!("{p0}.to_kv"), DType::BF16, None, b)?;
+                let to_out = pack_linear(st, &format!("{p0}.to_out"), DType::BF16, None, b)?;
+                let ff_ln_w_off = pack_bf16_vec(st, &format!("{p1}.0.weight"), b)?;
+                let ff_ln_b_off = pack_bf16_vec(st, &format!("{p1}.0.bias"), b)?;
+                let ff_1 = pack_linear(st, &format!("{p1}.1"), DType::BF16, None, b)?;
+                let ff_2 = pack_linear(st, &format!("{p1}.3"), DType::BF16, None, b)?;
                 layers.push(PerceiverLayerSpec {
                     norm1_w_off,
                     norm1_b_off,
@@ -1925,15 +1994,14 @@ impl IpAdapterEngine {
                     norm_out_w_off,
                     norm_out_b_off,
                 },
-                true,
                 clip_in_dim,
             )
         } else if st.contains("image_proj.proj.3.weight") {
-            let proj_0 = pack_linear(st, "image_proj.proj.0", DType::BF16, None, &mut b)?;
+            let proj_0 = pack_linear(st, "image_proj.proj.0", DType::BF16, None, b)?;
             let clip_in_dim = proj_0.in_features;
-            let proj_2 = pack_linear(st, "image_proj.proj.2", DType::BF16, None, &mut b)?;
-            let norm_w_off = pack_bf16_vec(st, "image_proj.proj.3.weight", &mut b)?;
-            let norm_b_off = pack_bf16_vec(st, "image_proj.proj.3.bias", &mut b)?;
+            let proj_2 = pack_linear(st, "image_proj.proj.2", DType::BF16, None, b)?;
+            let norm_w_off = pack_bf16_vec(st, "image_proj.proj.3.weight", b)?;
+            let norm_b_off = pack_bf16_vec(st, "image_proj.proj.3.bias", b)?;
             (
                 IpProjKind::FullMlp {
                     proj_0,
@@ -1941,15 +2009,14 @@ impl IpAdapterEngine {
                     norm_w_off,
                     norm_b_off,
                 },
-                true,
                 clip_in_dim,
             )
         } else {
-            let proj = pack_linear(st, "image_proj.proj", DType::BF16, None, &mut b)?;
+            let proj = pack_linear(st, "image_proj.proj", DType::BF16, None, b)?;
             let clip_in_dim = proj.in_features;
             let num_tokens = proj.out_features / output_cross_dim;
-            let norm_w_off = pack_bf16_vec(st, "image_proj.norm.weight", &mut b)?;
-            let norm_b_off = pack_bf16_vec(st, "image_proj.norm.bias", &mut b)?;
+            let norm_w_off = pack_bf16_vec(st, "image_proj.norm.weight", b)?;
+            let norm_b_off = pack_bf16_vec(st, "image_proj.norm.bias", b)?;
             (
                 IpProjKind::Standard {
                     proj,
@@ -1957,7 +2024,6 @@ impl IpAdapterEngine {
                     norm_b_off,
                     num_tokens,
                 },
-                false,
                 clip_in_dim,
             )
         };
@@ -1983,14 +2049,14 @@ impl IpAdapterEngine {
                 &format!("ip_adapter.{ok}.to_k_ip"),
                 DType::BF16,
                 None,
-                &mut b,
+                b,
             )?;
             let to_v_ip = pack_linear(
                 st,
                 &format!("ip_adapter.{ok}.to_v_ip"),
                 DType::BF16,
                 None,
-                &mut b,
+                b,
             )?;
             kv_layers.push(IpKvLayerSpec {
                 ip_odd_key: ok,
@@ -2000,31 +2066,7 @@ impl IpAdapterEngine {
             });
         }
 
-        let blob = b.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
-            is_plus,
-            is_sdxl,
-            clip_in_dim,
-            output_cross_dim,
-            proj,
-            kv_layers,
-            slot_to_kv: HashMap::new(),
-            kv_bank_vmm: None,
-            kv_bank_cap: 0,
-            bank_b_lanes: 0,
-            bank_s_ip: 0,
-            scratch_vmm: None,
-            scratch_cap: 0,
-            strength: 1.0,
-            schedule_table: std::ptr::null(),
-            single_lane_is_uncond: false,
-        })
+        Ok((proj, clip_in_dim, kv_layers))
     }
 
     pub fn is_plus(&self) -> bool {
@@ -2163,7 +2205,7 @@ impl IpAdapterEngine {
             bail!("IpAdapterEngine matched 0 UNet cross-attention blocks");
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.kv_bank_cap < bank_cur || self.kv_bank_vmm.is_none() {
             if self.kv_bank_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -2210,7 +2252,7 @@ impl IpAdapterEngine {
         )?;
 
         unsafe {
-            let w_void = weights.as_ptr();
+            let w_void = weights[0];
             let w_u8 = w_void as *const u8;
             let lscratch = LinearScratch {
                 q_act_i8: s_base.add(off_qi8) as *mut i8,
@@ -2670,7 +2712,7 @@ impl IpAdapterEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .kv_bank_vmm
                 .as_ref()
@@ -2838,7 +2880,7 @@ impl ParkableStage for IpAdapterEngine {
         "ip_adapter"
     }
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
     fn park_to_host(&mut self) -> Result<usize> {
         self.backend.sync_compute()?;
@@ -2851,11 +2893,11 @@ impl ParkableStage for IpAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.kv_bank_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
