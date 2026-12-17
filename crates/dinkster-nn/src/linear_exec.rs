@@ -242,8 +242,22 @@ pub unsafe fn exec_attention_bf16(
 pub struct LinearScratch {
     pub q_act_i8: *mut i8,    // [max_M, max_K]
     pub row_scales: *mut f32, // [max_M]
-    pub c_i32: *mut i32,      // [max_M, max_N]
+    pub c_i32: *mut i32,      // [max_M, max_N] for integer products or 32 MiB for dequantization
     pub act_buf: *mut c_void, // [max_M, max_K] for dense fallback input_act
+}
+
+/// A full projection writes directly to its destination. A partial projection
+/// also needs the packed output after the aligned weights, before the next activation.
+fn dequant_columns(m: usize, k: usize, n: usize) -> Result<usize> {
+    const BYTES: usize = 32 << 20;
+    if n <= BYTES / (2 * k) {
+        return Ok(n);
+    }
+    let cols = ((BYTES - 255) / (2 * (k + m))) & !15;
+    if cols == 0 {
+        bail!("Dequantization scratch cannot fit 16 columns for {m} rows and {k} inputs");
+    }
+    Ok(cols)
 }
 
 /// Pre-warms cached cuBLASLt plans for `spec` at batch/row count `m` outside CUDA Graph capture.
@@ -251,6 +265,16 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
     if m == 0 {
         return Ok(());
     }
+    let prewarm_tiles = |bias| -> Result<()> {
+        let cols = dequant_columns(m, spec.in_features, spec.out_features)?;
+        for width in [cols, spec.out_features % cols] {
+            if width != 0 {
+                let _ =
+                    backend.prewarm_gemm(m, width, spec.in_features, DType::BF16.gemm_code(), bias);
+            }
+        }
+        Ok(())
+    };
     match &spec.encoding {
         LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
@@ -279,15 +303,8 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
                     4,
                     bias_out_off.is_some(),
                 );
-            } else {
-                let _ = backend.prewarm_gemm(
-                    m,
-                    spec.out_features,
-                    spec.in_features,
-                    DType::BF16.gemm_code(),
-                    bias_out_off.is_some(),
-                );
             }
+            prewarm_tiles(bias_out_off.is_some())?;
             if let Some(sv) = svd {
                 let _ = backend.prewarm_gemm(
                     m,
@@ -339,16 +356,7 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
                     return Ok(());
                 }
             }
-            let max_tile_bytes = 24usize << 20;
-            let tile_n =
-                ((max_tile_bytes / (spec.in_features * 2).max(1)).max(64)).min(spec.out_features);
-            let _ = backend.prewarm_gemm(
-                m,
-                tile_n,
-                spec.in_features,
-                DType::BF16.gemm_code(),
-                bias_out_off.is_some(),
-            );
+            prewarm_tiles(bias_out_off.is_some())?;
             if let Some(sv) = svd {
                 let _ = backend.prewarm_gemm(
                     m,
@@ -367,36 +375,17 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
             }
             Ok(())
         }
-        LinearEncoding::Gguf { bias_out_off, .. } => {
-            if spec.out_features * spec.in_features * 2 <= (36usize << 20) {
-                let _ = backend.prewarm_gemm(
-                    m,
-                    spec.out_features,
-                    spec.in_features,
-                    DType::BF16.gemm_code(),
-                    bias_out_off.is_some(),
-                );
-            } else {
-                let max_tile_bytes = 24usize << 20;
-                let tile_n = (((max_tile_bytes / (spec.in_features * 2).max(1)) & !15).max(64))
-                    .min(spec.out_features);
-                let _ = backend.prewarm_gemm(
-                    m,
-                    tile_n,
-                    spec.in_features,
-                    DType::BF16.gemm_code(),
-                    bias_out_off.is_some(),
-                );
-            }
-            Ok(())
-        }
+        LinearEncoding::Gguf { bias_out_off, .. } => prewarm_tiles(bias_out_off.is_some()),
         LinearEncoding::MixedSiblings { parts } => {
             for part in parts {
                 prewarm_linear(backend, &part.spec, m)?;
             }
             Ok(())
         }
-        LinearEncoding::NvFp4 { svd, .. } => {
+        LinearEncoding::NvFp4 {
+            svd, bias_out_off, ..
+        } => {
+            prewarm_tiles(bias_out_off.is_some())?;
             if let Some(sv) = svd {
                 let _ = backend.prewarm_gemm(
                     m,
@@ -2792,8 +2781,7 @@ pub unsafe fn exec_linear(
                 m * n * act_dtype.byte_size(),
                 stream,
             )?;
-            let max_tile_bytes = 24usize << 20;
-            let tile_n = ((max_tile_bytes / (k * elem_sz).max(1)).max(64)).min(n);
+            let tile_n = dequant_columns(m, k, n)?;
             if tile_n == n {
                 dk_fp8_dequant_tile(
                     w_ptr,
@@ -3104,8 +3092,7 @@ pub unsafe fn exec_linear(
             }
 
             if !ran_hw_mxfp8 {
-                let max_tile_bytes = 24usize << 20;
-                let tile_n = (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n);
+                let tile_n = dequant_columns(m, k, n)?;
                 if tile_n == n {
                     dk_mxfp8_dequant_tile(
                         w_ptr,
@@ -3263,13 +3250,7 @@ pub unsafe fn exec_linear(
                 m * n * act_dtype.byte_size(),
                 stream,
             )?;
-            let max_tile_bytes = 24usize << 20;
-            let single_shot = n * k * elem_sz <= (36usize << 20);
-            let tile_n = if single_shot {
-                n
-            } else {
-                (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n)
-            };
+            let tile_n = dequant_columns(m, k, n)?;
             if tile_n == n {
                 if !dk_gguf_dequant_tile(
                     w_ptr,
@@ -3689,8 +3670,7 @@ pub unsafe fn exec_linear(
                 false
             };
 
-            let max_tile_bytes = 24usize << 20;
-            let tile_n = (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n);
+            let tile_n = dequant_columns(m, k, n)?;
             if ran_w4a16 {
                 // Handled directly by fused W4A16 MMA!
             } else if tile_n == n {
@@ -4631,6 +4611,77 @@ pub unsafe fn exec_linear_gemv_m1_f32(
 mod tests {
     use super::*;
     use half::bf16;
+
+    #[test]
+    fn fp8_column_tiles_leave_the_next_activation_intact() -> Result<()> {
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(4 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        // A 24 MiB weight tile produces 12 MiB of output here. Leave padding
+        // beyond the sentinel so even a regression stays inside the allocation.
+        let (m, k, n) = (2048, 4096, 4112);
+        let scale = k * n;
+        let x = scale + 256;
+        let out = x + m * k * 2;
+        let scratch = out + m * n * 2;
+        let next = scratch + (32 << 20);
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, next + (16 << 20))?;
+        let stream = be.compute_stream();
+        let sentinel = [0x5au8; 256];
+        ws.upload_slice(0, &vec![0x38u8; k * n], stream)?; // E4M3 1.0
+        ws.upload_slice(scale, &[1.0f32], stream)?;
+        ws.upload_slice(x, &vec![bf16::ONE; m * k], stream)?;
+        ws.upload_slice(next, &sentinel, stream)?;
+        let spec = LinearSpec {
+            in_features: k,
+            out_features: n,
+            encoding: LinearEncoding::Fp8E4M3 {
+                w_off: 0,
+                w_scale_f32_off: scale,
+                w_scale_is_scalar: true,
+                input_scale_f32_off: None,
+                bias_f32_off: None,
+                bias_out_off: None,
+                full_precision_mm: true,
+                svd: None,
+            },
+        };
+        unsafe {
+            exec_linear(
+                &be,
+                &spec,
+                ws.ptr_offset(0),
+                ws.ptr_offset(x),
+                m,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                ws.ptr_offset(out),
+                &LinearScratch {
+                    q_act_i8: std::ptr::null_mut(),
+                    row_scales: std::ptr::null_mut(),
+                    c_i32: ws.ptr_offset(scratch).cast(),
+                    act_buf: ws.ptr_offset(next),
+                },
+            )?;
+        }
+        be.sync_compute()?;
+        assert_eq!(ws.download_vec::<u8>(next, sentinel.len())?, sentinel);
+        assert!(ws
+            .download_vec::<bf16>(out, m * n)?
+            .iter()
+            .all(|x| x.to_f32() == k as f32));
+        Ok(())
+    }
 
     /// A residual of 0.3 of the BF16 step at each output survives `AddBeforeRound`: the sum
     /// rounds once, so part of the outputs move one step away from zero and none move
