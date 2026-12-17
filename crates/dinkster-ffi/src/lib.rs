@@ -1739,6 +1739,11 @@ pub unsafe extern "C" fn dk_llm_engine_create(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_resident_ram_bytes(h: *const DkLlmEngineHandle) -> usize {
+    h.as_ref().map_or(0, |handle| handle.engine.resident_ram_bytes())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_destroy(h: *mut DkLlmEngineHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));

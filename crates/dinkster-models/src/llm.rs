@@ -1990,6 +1990,15 @@ pub struct Qwen3LlmModel {
 }
 
 impl Qwen3LlmModel {
+    /// RAM attributable to this decoder at admission, excluding device allocations.
+    pub fn resident_ram_bytes(&self) -> usize {
+        let mut bytes = self.streamer.held_checkpoint_bytes();
+        if self.backend.computes_in_host_memory() {
+            bytes += self.core.ws.mapped_bytes() + self.core.kv_cache_gpu.mapped_bytes();
+        }
+        bytes
+    }
+
     /// Loads the whole model onto `backend`.
     pub fn load(
         backend: &Arc<CudaBackend>,

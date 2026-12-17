@@ -1125,6 +1125,14 @@ impl BlockStreamer {
         }
     }
 
+    /// Snapshot of packed RAM backing this stream and its stem. Other model
+    /// handles can share the same bytes, and pressure can release them later.
+    pub fn held_checkpoint_bytes(&self) -> usize {
+        use dinkster_hal::HostRamReclaimer;
+        self.shared_host_weights().map_or(0, |h| h.held_host_bytes())
+            + self.stem.as_ref().map_or(0, |s| s.held_checkpoint_bytes())
+    }
+
     /// Keeps blocks that are read in place in host memory there for a pass.
     fn hold_host_blocks(&self) -> Result<Option<HostBlocksHold>> {
         match &self.resident_storage {

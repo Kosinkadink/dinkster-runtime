@@ -1,15 +1,12 @@
 """Single-turn Qwen3 text generation for Dinkster's Generate Text node."""
 
 import json
-from threading import Lock
-
-from .patcher import DinksterBackend, DinksterLlmEngine
 
 
 class Qwen3TextEncoder:
     """Keep the three asset grants with the resident decoder across graph runs."""
 
-    def __init__(self, *, weights, config, tokenizer):
+    def __init__(self, *, weights, config, tokenizer, get_engine):
         from tokenizers import Tokenizer
 
         self._assets = (weights, config, tokenizer)
@@ -19,13 +16,8 @@ class Qwen3TextEncoder:
         self.stop_ids = {self.tokenizer.token_to_id(s) for s in ("<|im_end|>", "<|endoftext|>")}
         if None in self.stop_ids or self.tokenizer.token_to_id("<|im_start|>") is None:
             raise ValueError("Missing Qwen3 chat tokens")
-        # The native handle reuses the same KV cache and scratch space across calls.
-        self._lock = Lock()
-        self.engine = DinksterLlmEngine(DinksterBackend(), weights.local_path())
-
-    def close(self):
-        with self._lock:
-            self.engine.close()
+        self.engine = get_engine()
+        self._dinkster_resident_refs = (self.engine,)
 
     def tokenize(self, prompt, *, skip_template, thinking, system_prompt, image, audio, video, min_length):
         if any(x is not None for x in (image, audio, video)):
@@ -44,15 +36,14 @@ class Qwen3TextEncoder:
                  repetition_penalty, presence_penalty, seed, mtp):
         if mtp not in (True, False):
             raise ValueError("Qwen3 does not support an explicit MTP depth")
-        with self._lock:
-            # The loader can be a cache hit after a mount was revoked or edited.
-            for asset in self._assets:
-                asset.local_path()
-            ids, _ = self.engine.generate(
-                [token for token, _ in tokens[0]], max_new_tokens=max_length, do_sample=do_sample,
-                temperature=temperature, top_k=top_k, top_p=top_p, seed=0 if seed is None else seed,
-                min_p=min_p, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
-            )
+        # The loader can be a cache hit after a mount was revoked or edited.
+        for asset in self._assets:
+            asset.local_path()
+        ids, _ = self.engine.generate(
+            [token for token, _ in tokens[0]], max_new_tokens=max_length, do_sample=do_sample,
+            temperature=temperature, top_k=top_k, top_p=top_p, seed=0 if seed is None else seed,
+            min_p=min_p, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
+        )
         for i, token in enumerate(ids):
             if token in self.stop_ids:
                 return ids[:i]

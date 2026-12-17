@@ -5,8 +5,10 @@ Install dinkster-engine, dinkster-llm and dinkster-runtime[text]. Pass a Qwen3 m
 
 import argparse
 import asyncio
+import gc
 import importlib.util
 import json
+import weakref
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -25,8 +27,10 @@ async def main():
     from dinkster_caches import MemoryLRUCache
     from dinkster_engine import Engine
     from dinkster_graph import Graph, GraphNode, Link
+    from dinkster_memory import PressureSignal
+    from dinkster_memory.resident import default_pool
     from dinkster_schema import elaborate
-    from dinkster_values import TypeRegistry, register_core_types
+    from dinkster_values import ResourcePins, TypeRegistry, register_core_types
     from dinkster_workers.host import load_pack
     from dinkster_workers.manifest import load_manifest
 
@@ -37,7 +41,12 @@ async def main():
     path = distribution("dinkster-llm").locate_file("dinkster_llm/dinkster-pack.toml")
     worker, registry, _, _ = load_pack(load_manifest(path), import_from_pack_root=True, registry=registry)
     schema = worker.schemas["dinkster.llm.text_generate"]
-    engine = Engine(schemas=worker.schemas, registry=registry, worker=worker, cache=MemoryLRUCache())
+    pool = default_pool()
+    cache = MemoryLRUCache()
+    pins = ResourcePins()
+    pool.register_invalidator(cache.drop_referencing)
+    pool.register_pins(pins)
+    engine = Engine(schemas=worker.schemas, registry=registry, worker=worker, cache=cache, pins=pins)
     kind = "model/text-encoder"
     root = args.model.resolve()
     mounts.add(MountDef("qwen", root, kind=kind))
@@ -77,7 +86,34 @@ async def main():
             stop = next((i for i, token in enumerate(ids) if token in clip.stop_ids), len(ids))
             assert text == clip.decode(ids[:stop]).strip()
             print(json.dumps({"prompt": prompt, "tokens": ids[:stop], "text": text}))
+
+        # A graph cache miss must not create a second decoder for the same assets.
+        cache.clear()
+        result = await engine.run(graph, ["load", "generate"])
+        assert "load" in result.executed and result.outputs["load"]["CLIP"].resolve() is clip
+        cost = pool.footprint("ram")
+        assert len(pool) == 2 and cost == clip.engine.resident_ram_bytes + assets["tokenizer"]["size"]
+        pressure = PressureSignal("ram", cost)
+        candidates = pool.propose_release(pressure)
+        for candidate in candidates:
+            pinned = pins.pin(candidate.resource_id)
+            assert pinned
+        released = await pool.shed(pressure)
+        assert released == 0
+        for candidate in candidates:
+            pins.unpin(candidate.resource_id)
+        refs = [weakref.ref(item) for item in (clip, clip.engine, clip.engine.backend)]
+        del clip, previous, result
+        released = await pool.shed(pressure)
+        assert released == cost and pool.footprint("ram") == 0
+        gc.collect()
+        assert not any(ref() is not None for ref in refs)
+        result = await engine.run(graph, ["load", "generate"])
+        assert "load" in result.executed and "generate" in result.executed
+        assert result.outputs["generate"]["generated_text"].resolve() == text
+        print(json.dumps({"resident_ram_bytes": cost, "reload_matched": True}))
     finally:
+        await pool.full_release()
         await worker.close()
 
 

@@ -19,6 +19,7 @@ import time
 import uuid
 import weakref
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 _LIB_CACHE: ctypes.CDLL | None = None
@@ -386,6 +387,9 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_float,
     ]
     lib.dk_llm_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
 
     lib.dk_llm_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_destroy.restype = None
@@ -2333,6 +2337,8 @@ class DinksterLlmEngine:
         max_prefill_len: int = 1024,
         rope_theta_override: float = 0.0,
     ) -> None:
+        # Encoders with different tokenizers can share this decoder's KV cache and scratch.
+        self._lock = Lock()
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
@@ -2346,10 +2352,16 @@ class DinksterLlmEngine:
         if not self._handle:
             _raise_last_err(self._lib, "dk_llm_engine_create")
 
+    @property
+    def resident_ram_bytes(self) -> int:
+        with self._lock:
+            return self._lib.dk_llm_engine_resident_ram_bytes(self._handle)
+
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self._lib.dk_llm_engine_destroy(self._handle)
-            self._handle = None
+        with self._lock:
+            if getattr(self, "_handle", None):
+                self._lib.dk_llm_engine_destroy(self._handle)
+                self._handle = None
 
     def __del__(self) -> None:
         self.close()
@@ -2372,22 +2384,23 @@ class DinksterLlmEngine:
         p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
         out_arr = (ctypes.c_int32 * max_new_tokens)()
         m_arr = (ctypes.c_double * 8)()
-        rc = self._lib.dk_llm_generate_with_penalties(
-            self._handle,
-            ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
-            p_len,
-            int(max_new_tokens),
-            1 if do_sample else 0,
-            float(temperature),
-            int(top_k),
-            float(top_p),
-            int(seed),
-            ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
-            ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
-            float(min_p),
-            float(repetition_penalty),
-            float(presence_penalty),
-        )
+        with self._lock:
+            rc = self._lib.dk_llm_generate_with_penalties(
+                self._handle,
+                ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
+                p_len,
+                int(max_new_tokens),
+                1 if do_sample else 0,
+                float(temperature),
+                int(top_k),
+                float(top_p),
+                int(seed),
+                ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
+                ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
+                float(min_p),
+                float(repetition_penalty),
+                float(presence_penalty),
+            )
         if rc != 0:
             _raise_last_err(self._lib, "dk_llm_generate_with_penalties")
         metrics = {
