@@ -83,14 +83,14 @@ struct DiffSynthBlockWiseSpec {
 }
 
 #[derive(Clone)]
-struct DiffSynthHint {
+struct ControlLatent {
     values: Arc<crate::unified::ConditioningBuffer>,
     b: usize,
     h: usize,
     w: usize,
 }
 
-impl DiffSynthHint {
+impl ControlLatent {
     fn projected_bytes(&self, dim: usize) -> usize {
         self.b * self.h.div_ceil(2) * self.w.div_ceil(2) * dim * 2
     }
@@ -106,7 +106,7 @@ pub struct QwenImageDiffSynthBlockWiseEngine {
     img_in: LinearSpec,
     blocks: Vec<DiffSynthBlockWiseSpec>,
     y_vmm: Option<VmmAllocation>,
-    hint: Option<DiffSynthHint>,
+    hint: Option<ControlLatent>,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     strength: f32,
@@ -312,7 +312,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
         }
 
         // The source latent is much smaller than its projected tokens and can rebuild them after parking.
-        let hint = DiffSynthHint {
+        let hint = ControlLatent {
             values: crate::unified::ConditioningBuffer::shared(cond_nchw),
             b,
             h: h_lat,
@@ -324,7 +324,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
         Ok(())
     }
 
-    fn project_hint(&mut self, hint: &DiffSynthHint) -> Result<VmmAllocation> {
+    fn project_hint(&mut self, hint: &ControlLatent) -> Result<VmmAllocation> {
         let weights = self.weights.hold_all()?;
         let (b, h_lat, w_lat) = (hint.b, hint.h, hint.w);
         let full_c = self.hint_channels;
@@ -1970,6 +1970,12 @@ impl ParkableStage for QwenImageFunControlEngine {
 // 3. `NextDiTFunControlEngine` (`Z-Image-Turbo-Fun-Controlnet-Union-2.1*` & `lite`)
 // ============================================================================
 
+struct NextDiTFunBlock {
+    spec: NextDiTFunBlockEntry,
+    weights: BlockStreamer,
+}
+
+#[derive(Clone)]
 struct NextDiTFunBlockEntry {
     inner: NextDiTBlockSpec,
     before_proj: Option<LinearSpec>,
@@ -2103,7 +2109,7 @@ fn pack_zimage_fun_block(
 
 pub struct NextDiTFunControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    stem: BlockStreamer,
     dim: usize,
     n_heads: usize,
     n_kv_heads: usize,
@@ -2114,13 +2120,11 @@ pub struct NextDiTFunControlEngine {
     refiner_control: bool,
     broken: bool,
     x_embedder: LinearSpec,
-    noise_refiners: Vec<NextDiTFunBlockEntry>,
-    control_layers: Vec<NextDiTFunBlockEntry>,
+    noise_refiners: Vec<NextDiTFunBlock>,
+    control_layers: Vec<NextDiTFunBlock>,
 
     cond_embed_vmm: Option<VmmAllocation>, // `[B_cond, S_img_raw, dim]` BF16 (`control_all_x_embedder(patchify(cond))`)
-    cond_embed_cap: usize,
-    cond_b: usize,
-    cond_s_img: usize,
+    hint: Option<ControlLatent>,
 
     state_vmm: Option<VmmAllocation>,
     state_cap: usize,
@@ -2153,14 +2157,20 @@ impl NextDiTFunControlEngine {
                 )
             })?;
 
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-        let x_embedder = pack_linear(
-            st,
-            &format!("{pfx}control_all_x_embedder.2-1"),
-            DType::BF16,
-            None,
-            &mut builder,
+        let name = format!("{pfx}control_all_x_embedder.2-1");
+        let cap = estimate_packed_linear_bytes(st, &name, DType::BF16)?;
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "zimage_fun.stem",
+            &[cap],
+            0,
+            move |st, _, writer| pack_linear(st, &name, DType::BF16, None, writer),
         )?;
+        let x_embedder = specs.pop().context("missing Z-Image input projection")?;
+        if !matches!(x_embedder.in_features, 64 | 132) {
+            bail!("Z-Image control expects 16 or 33 channels");
+        }
         let dim = x_embedder.out_features;
         let hint_channels = x_embedder.in_features / 4;
 
@@ -2198,46 +2208,56 @@ impl NextDiTFunControlEngine {
             }
         }
 
-        let mut noise_refiners = Vec::with_capacity(n_refiner);
-        for i in 0..n_refiner {
-            noise_refiners.push(pack_zimage_fun_block(
-                st,
-                &format!("{pfx}control_noise_refiner.{i}"),
-                NextDiTStageKind::NoiseRefiner,
-                &mut builder,
-            )?);
-        }
-        let mut control_layers = Vec::with_capacity(n_control_layers);
-        for i in 0..n_control_layers {
-            control_layers.push(pack_zimage_fun_block(
-                st,
-                &format!("{pfx}control_layers.{i}"),
-                NextDiTStageKind::JointLayer,
-                &mut builder,
-            )?);
-        }
+        // Refiner and joint hooks read individual layers between base-model blocks.
+        let load_blocks = |prefix: &str, count: usize, stage| -> Result<Vec<NextDiTFunBlock>> {
+            (0..count)
+                .map(|i| {
+                    let bp = format!("{pfx}{prefix}.{i}");
+                    let cap = crate::stem_capacity(st, &bp, &["."])?;
+                    let role = format!("zimage_fun.{prefix}.{i}");
+                    let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+                        backend,
+                        st.path(),
+                        &role,
+                        &[cap],
+                        0,
+                        move |st, _, writer| pack_zimage_fun_block(st, &bp, stage, writer),
+                    )?;
+                    Ok(NextDiTFunBlock {
+                        spec: specs.pop().context("missing Z-Image control block")?,
+                        weights,
+                    })
+                })
+                .collect()
+        };
+        let noise_refiners = load_blocks(
+            "control_noise_refiner",
+            n_refiner,
+            NextDiTStageKind::NoiseRefiner,
+        )?;
+        let control_layers = load_blocks(
+            "control_layers",
+            n_control_layers,
+            NextDiTStageKind::JointLayer,
+        )?;
 
-        let qkv_out = control_layers[0].inner.qkv.out_features;
-        let attn_in = control_layers[0].inner.attn_out.in_features;
+        let qkv_out = control_layers[0].spec.inner.qkv.out_features;
+        let attn_in = control_layers[0].spec.inner.attn_out.in_features;
         let n_heads = attn_in / head_dim;
         let kv_dim = (qkv_out - attn_in) / 2;
         let n_kv_heads = kv_dim / head_dim;
-        let ffn_dim = control_layers[0].inner.ffn_w2.in_features;
+        let ffn_dim = control_layers[0].spec.inner.ffn_w2.in_features;
         let adaln_dim = control_layers[0]
+            .spec
             .inner
             .adaln
             .as_ref()
             .map(|a| a.in_features)
             .unwrap_or(256);
 
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            stem,
             dim,
             n_heads,
             n_kv_heads,
@@ -2251,9 +2271,7 @@ impl NextDiTFunControlEngine {
             noise_refiners,
             control_layers,
             cond_embed_vmm: None,
-            cond_embed_cap: 0,
-            cond_b: 0,
-            cond_s_img: 0,
+            hint: None,
             state_vmm: None,
             state_cap: 0,
             temp_layer_idx: -1,
@@ -2311,106 +2329,94 @@ impl NextDiTFunControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let hw = h_lat * w_lat;
         let full_c = self.hint_channels;
-        let mut cond = vec![0.0f32; b * full_c * hw];
-
-        let flux_norm = |v: f32| -> f32 {
+        if h_lat % 2 != 0 || w_lat % 2 != 0 {
+            bail!("Z-Image control requires even latent dimensions");
+        }
+        if control_latent_f32.is_none() && inpaint_latent_f32.is_none() {
+            bail!("Z-Image control requires a control or inpaint latent");
+        }
+        if let Some(control) = control_latent_f32 {
+            crate::controlnet::check_input(
+                "Z-Image control",
+                control.len(),
+                &[b, c_ctrl, h_lat, w_lat],
+            )?;
+            if c_ctrl != 16 && c_ctrl != full_c {
+                bail!("Incompatible Z-Image control channel count {c_ctrl}");
+            }
+        }
+        if (full_c == 16 || c_ctrl == 33)
+            && (mask_nchw_f32.is_some() || inpaint_latent_f32.is_some())
+        {
+            bail!(
+                "Separate mask and inpaint inputs require a 33-channel model without a packed hint"
+            );
+        }
+        if let Some(inp) = inpaint_latent_f32 {
+            crate::controlnet::check_input("Z-Image inpaint", inp.len(), &[b, 16, h_lat, w_lat])?;
+        }
+        let hw = h_lat * w_lat;
+        if let Some(mask) = mask_nchw_f32 {
+            if mask.len() != hw && mask.len() != b * hw {
+                bail!("Expected one Z-Image mask or one per batch item");
+            }
+        }
+        let normalize = |values: &mut [f32]| {
             if apply_flux_process_in {
-                (v - 0.1159) * 0.3611
-            } else {
-                v
+                for value in values {
+                    *value = (*value - 0.1159) * 0.3611;
+                }
             }
         };
-
-        if let Some(cl) = control_latent_f32 {
-            if c_ctrl == full_c && mask_nchw_f32.is_none() && inpaint_latent_f32.is_none() {
-                cond.copy_from_slice(&cl[..b * full_c * hw]);
-                if apply_flux_process_in {
-                    for bi in 0..b {
-                        for c in 0..16.min(full_c) {
-                            let sl = &mut cond[(bi * full_c + c) * hw..(bi * full_c + c + 1) * hw];
-                            for p in sl.iter_mut() {
-                                *p = (*p - 0.1159) * 0.3611;
-                            }
-                        }
-                    }
+        let mut cond = vec![0.; b * full_c * hw];
+        for (bi, item) in cond.chunks_exact_mut(full_c * hw).enumerate() {
+            if let Some(control) = control_latent_f32 {
+                let stride = c_ctrl * hw;
+                item[..stride].copy_from_slice(&control[bi * stride..(bi + 1) * stride]);
+                normalize(&mut item[..16 * hw]);
+                if c_ctrl == 33 {
+                    normalize(&mut item[17 * hw..]);
                 }
-            } else {
-                let copy_c = c_ctrl.min(16).min(full_c);
-                let cb = (cl.len() / (c_ctrl.max(1) * hw)).max(1);
-                for bi in 0..b {
-                    let sbi = bi.min(cb - 1);
-                    for c in 0..copy_c {
-                        let src = &cl[(sbi * c_ctrl + c) * hw..(sbi * c_ctrl + c + 1) * hw];
-                        let dst = &mut cond[(bi * full_c + c) * hw..(bi * full_c + c + 1) * hw];
-                        for p in 0..hw {
-                            dst[p] = flux_norm(src[p]);
-                        }
+            }
+            if let Some(mask) = mask_nchw_f32 {
+                let start = if mask.len() == hw { 0 } else { bi * hw };
+                let keep = &mut item[16 * hw..17 * hw];
+                keep.copy_from_slice(&mask[start..start + hw]);
+                if inpaint_mask_is_regen {
+                    for v in keep {
+                        *v = 1.0 - *v;
                     }
                 }
             }
-        }
-
-        if full_c >= 33 && (mask_nchw_f32.is_some() || inpaint_latent_f32.is_some() || c_ctrl < 33)
-        {
-            for bi in 0..b {
-                let dst_m = &mut cond[(bi * full_c + 16) * hw..(bi * full_c + 17) * hw];
-                if let Some(m) = mask_nchw_f32 {
-                    let mb = (m.len() / hw).max(1);
-                    let src_m = &m[bi.min(mb - 1) * hw..(bi.min(mb - 1) + 1) * hw];
-                    for p in 0..hw {
-                        dst_m[p] = if inpaint_mask_is_regen {
-                            1.0 - src_m[p]
-                        } else {
-                            src_m[p]
-                        };
-                    }
-                } else if c_ctrl < 33 {
-                    // Notice `ZImageControlPatch.encode_latent_cond` (`nodes_model_patch.py:67`):
-                    // when `mask is None` and `inpaint_image is None`, `mask = torch.zeros(...)` (NOT ones)
-                    // Wait: check `nodes_model_patch.py:63-67`: `mask = torch.ones(...)` ONLY when `inpaint_image is not None`, else `torch.zeros(...)`.
-                    let fill_v = if inpaint_latent_f32.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    dst_m.fill(fill_v);
-                }
-                if let Some(il) = inpaint_latent_f32 {
-                    let ib = (il.len() / (16 * hw)).max(1);
-                    let sbi = bi.min(ib - 1);
-                    for c in 0..16 {
-                        let src = &il[(sbi * 16 + c) * hw..(sbi * 16 + c + 1) * hw];
-                        let dst =
-                            &mut cond[(bi * full_c + 17 + c) * hw..(bi * full_c + 18 + c) * hw];
-                        for p in 0..hw {
-                            dst[p] = flux_norm(src[p]);
-                        }
-                    }
-                }
+            if let Some(inp) = inpaint_latent_f32 {
+                let dst = &mut item[17 * hw..];
+                dst.copy_from_slice(&inp[bi * 16 * hw..(bi + 1) * 16 * hw]);
+                normalize(dst);
             }
         }
+        let hint = ControlLatent {
+            values: crate::unified::ConditioningBuffer::shared(cond),
+            b,
+            h: h_lat,
+            w: w_lat,
+        };
+        let embedding = self.project_hint(&hint)?;
+        self.hint = Some(hint);
+        self.cond_embed_vmm = Some(embedding);
+        Ok(())
+    }
 
-        let h_tok = h_lat / 2;
-        let w_tok = w_lat / 2;
-        let s_img = h_tok * w_tok;
-        let embed_bytes = (b * s_img * self.dim * 2).max(4096);
-        if self.cond_embed_cap < embed_bytes || self.cond_embed_vmm.is_none() {
-            if self.cond_embed_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.cond_embed_vmm = None;
-            self.cond_embed_vmm = Some(VmmAllocation::alloc(&self.backend, embed_bytes)?);
-            self.cond_embed_cap = embed_bytes;
-        }
-
+    fn project_hint(&mut self, hint: &ControlLatent) -> Result<VmmAllocation> {
+        let weights = self.stem.hold_all()?;
+        let (b, h_lat, w_lat) = (hint.b, hint.h, hint.w);
+        let full_c = self.hint_channels;
+        let s_img = (h_lat / 2) * (w_lat / 2);
+        let embedding = VmmAllocation::alloc(&self.backend, hint.projected_bytes(self.dim))?;
         let align = |v: usize| (v + 255) & !255;
         let mut cur = 0usize;
         let off_in_f32 = cur;
-        cur += align(cond.len() * 4);
+        cur += align(hint.values.len() * 4);
         let off_patch = cur;
         cur += align(b * s_img * self.x_embedder.in_features * 2);
         let max_emb_k = self.dim.max(self.x_embedder.in_features);
@@ -2426,12 +2432,12 @@ impl NextDiTFunControlEngine {
         let stream = self.backend.compute_stream();
         self.state_vmm.as_ref().unwrap().copy_from_host_async(
             off_in_f32,
-            bytemuck::cast_slice(&cond),
+            bytemuck::cast_slice(hint.values.as_slice()),
             stream,
         )?;
 
         unsafe {
-            // `c_innermost = 1` (`(B, H/2, W/2, 2, 2, C)`) matching `ZImage_Control.forward` line 132!
+            // Z-Image packs channels inside each 2x2 patch position.
             dk_patchify_3d_ex_to_bf16(
                 s_base.add(off_in_f32) as *const c_void,
                 s_base.add(off_patch) as *mut c_void,
@@ -2456,7 +2462,7 @@ impl NextDiTFunControlEngine {
             exec_linear(
                 &self.backend,
                 &self.x_embedder,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_patch) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -2467,14 +2473,12 @@ impl NextDiTFunControlEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                self.cond_embed_vmm.as_ref().unwrap().as_ptr() as *mut c_void,
+                embedding.as_ptr() as *mut c_void,
                 &lscratch,
             )?;
         }
         self.backend.sync_compute()?;
-        self.cond_b = b;
-        self.cond_s_img = s_img;
-        Ok(())
+        Ok(embedding)
     }
 
     /// Layout of `state_vmm` during a step (`b_lanes * s_img_raw` tokens):
@@ -2574,8 +2578,6 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             _,
@@ -2600,7 +2602,7 @@ impl NextDiTFunControlEngine {
         let cond_ptr = self.cond_embed_vmm.as_ref().unwrap().as_ptr() as *const u8;
         let single_bytes = s_img_raw * self.dim * 2;
         for bi in 0..b_lanes {
-            let src_bi = bi % self.cond_b;
+            let src_bi = bi % self.hint.as_ref().unwrap().b;
             dinkster_hal::d2d_copy_async(
                 s_base.add(off_c + bi * single_bytes) as *mut c_void,
                 cond_ptr.add(src_bi * single_bytes) as *const c_void,
@@ -2609,7 +2611,6 @@ impl NextDiTFunControlEngine {
             )?;
         }
 
-        // `if not self.refiner_control: for layer in self.control_noise_refiner: control_context = layer(control_context, ...)`
         if !self.refiner_control && !self.noise_refiners.is_empty() {
             let dummy_hooks = NextDiTBlockHookIds {
                 adaln: None,
@@ -2624,14 +2625,15 @@ impl NextDiTFunControlEngine {
                 c_i32: s_base.add(off_ci32) as *mut i32,
                 act_buf: s_base.add(off_act) as *mut c_void,
             };
-            for ri in 0..self.noise_refiners.len() {
+            for refiner in &self.noise_refiners {
+                let weights = refiner.weights.hold_all()?;
                 NextDiTEngine::exec_block(
                     backend,
-                    &self.noise_refiners[ri].inner,
+                    &refiner.spec.inner,
                     &dummy_hooks,
                     None,
                     std::ptr::null_mut(),
-                    weights.as_ptr(),
+                    weights[0],
                     s_base.add(off_c) as *mut c_void,
                     s_img_raw,
                     b_lanes,
@@ -2678,7 +2680,6 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
-        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             off_x_pre,
@@ -2703,7 +2704,9 @@ impl NextDiTFunControlEngine {
         } else {
             &self.control_layers[idx]
         };
-        let w_base = weights.as_ptr();
+        let weights = entry.weights.hold_all()?;
+        let w_base = weights[0];
+        let entry = &entry.spec;
         let c_ptr = s_base.add(off_c) as *mut c_void;
         let x_pre_ptr = s_base.add(off_x_pre) as *mut c_void;
         let skip_ptr = s_base.add(off_skip) as *mut c_void;
@@ -2873,7 +2876,13 @@ impl NextDiTFunControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
+            + self
+                .noise_refiners
+                .iter()
+                .chain(&self.control_layers)
+                .map(|block| block.weights.mapped_vmm_bytes())
+                .sum::<usize>()
             + self
                 .cond_embed_vmm
                 .as_ref()
@@ -2889,14 +2898,56 @@ impl NextDiTFunControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "nextdit_fun_controlnet",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.state_cap + self.cond_embed_cap),
-            Vec::new(),
+            self.stem.block_caps_bytes()[0],
+            scratch_estimate_bytes.max(
+                self.state_cap
+                    + self
+                        .hint
+                        .as_ref()
+                        .map_or(0, |hint| hint.projected_bytes(self.dim)),
+            ),
+            self.noise_refiners
+                .iter()
+                .chain(&self.control_layers)
+                .map(|block| block.weights.block_caps_bytes()[0])
+                .collect(),
         )
     }
 }
 
 impl NextDiTControlHook for NextDiTFunControlEngine {
+    fn prepare_step(
+        &mut self,
+        batch: usize,
+        h_tok: usize,
+        w_tok: usize,
+        dim: usize,
+        head_dim: usize,
+    ) -> Result<usize> {
+        if dim != self.dim || head_dim != self.head_dim {
+            bail!("Z-Image control dimensions do not match the base model");
+        }
+        let hint = self
+            .hint
+            .as_ref()
+            .context("Z-Image control requires a prepared hint")?;
+        if batch == 0 || batch % hint.b != 0 || (h_tok, w_tok) != (hint.h / 2, hint.w / 2) {
+            bail!("Z-Image control hint does not match the latent batch or token grid");
+        }
+        if self.is_parked() {
+            self.resume_on_gpu(0)?;
+        }
+        let (.., total) = self.step_offsets(batch, h_tok * w_tok);
+        self.ensure_state(total)?;
+        Ok(self
+            .noise_refiners
+            .iter()
+            .chain(&self.control_layers)
+            .map(|block| block.weights.block_caps_bytes()[0])
+            .max()
+            .unwrap())
+    }
+
     unsafe fn on_pre_noise_refiner(
         &mut self,
         backend: &CudaBackend,
@@ -2910,9 +2961,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         _h_tok: usize,
         _w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         self.reset_c_and_run_model_forward(
             backend,
             noise_pe_f32,
@@ -2955,7 +3003,7 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         h_tok: usize,
         w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 || !self.refiner_control {
+        if !self.refiner_control {
             self.temp_layer_idx += 1;
             return Ok(());
         }
@@ -3035,9 +3083,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         s_img_raw: usize,
         s_img_pad: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         let (_, off_x_pre, .., total) = self.step_offsets(b_lanes, s_img_raw);
         let s_base = self.ensure_state(total)?;
         let stream = backend.compute_stream();
@@ -3055,12 +3100,8 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
             self.dim as i32,
             stream,
         );
-        // Notice `ZImageControlPatch` (`nodes_model_patch.py:597-602`):
-        // If `noise_refiner` ran (`2` blocks starting at `-3`), `self.temp_layer_idx` is `-1 <= 0` so `c` is NOT reset!
-        // If `n_noise_refiner == 0` (`temp_layer_idx` wasn't `-1`), we mark `-1` so `on_after_joint_layer(0)` starts at `control_layers[0]`.
-        if self.temp_layer_idx > 0 {
-            self.temp_layer_idx = -1;
-        }
+        // Joint control starts at layer zero with the state produced by the refiners.
+        self.temp_layer_idx = -1;
         Ok(())
     }
 
@@ -3080,9 +3121,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         h_tok: usize,
         w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         let cnet_blocks = self.control_layers.len();
         let div = ((total_joint_layers as f32) / (cnet_blocks as f32))
             .round()
@@ -3148,7 +3186,7 @@ impl ParkableStage for NextDiTFunControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.stem.is_parked() || (self.hint.is_some() && self.cond_embed_vmm.is_none())
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -3161,13 +3199,36 @@ impl ParkableStage for NextDiTFunControlEngine {
         if let Some(v) = self.cond_embed_vmm.take() {
             freed += v.mapped_bytes();
         }
-        self.cond_embed_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
+        for block in self
+            .noise_refiners
+            .iter_mut()
+            .chain(&mut self.control_layers)
+        {
+            freed += block.weights.park_to_pinned_host()?;
+        }
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
+        for block in self
+            .noise_refiners
+            .iter_mut()
+            .chain(&mut self.control_layers)
+        {
+            if !block.weights.in_weight_arena() {
+                mapped += block.weights.resume_from_pinned_host(0)?;
+            }
+        }
+        if self.cond_embed_vmm.is_none() {
+            if let Some(hint) = self.hint.clone() {
+                let embedding = self.project_hint(&hint)?;
+                mapped += embedding.mapped_bytes();
+                self.cond_embed_vmm = Some(embedding);
+            }
+        }
+        Ok(mapped)
     }
 }
 

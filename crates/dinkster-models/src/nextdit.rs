@@ -76,6 +76,15 @@ pub(crate) struct NextDiTBlockHookIds {
 
 /// Per-stage hook interface for `NextDiTFunControlEngine` (`Z-Image-Turbo-Fun-Controlnet-Union-2.1` & `lite`).
 pub trait NextDiTControlHook: Send {
+    fn prepare_step(
+        &mut self,
+        batch: usize,
+        h_tok: usize,
+        w_tok: usize,
+        dim: usize,
+        head_dim: usize,
+    ) -> Result<usize>;
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn on_pre_noise_refiner(
         &mut self,
@@ -1985,6 +1994,21 @@ impl NextDiTEngine {
             && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
         {
             self.step_graphs.clear();
+        }
+        if !self.control_hooks.is_empty() {
+            if self.n_noise_refiner == 0 {
+                bail!("Z-Image control requires a noise refiner");
+            }
+            // The base arena cannot yield while a hook runs. Only one control layer is read at a time.
+            let mut largest = 0;
+            for &hook in &self.control_hooks {
+                largest =
+                    largest.max((&mut *hook).prepare_step(b, h_p, w_p, dim, self.head_dim)?);
+            }
+            let short = largest.saturating_sub(self.backend.free_device_bytes());
+            if short > 0 {
+                self.backend.reclaim_vram(short, false);
+            }
         }
         let all_resident = self.streamer.num_resident() == self.blocks.len();
         let step_key = NextDiTStepGraphKey {

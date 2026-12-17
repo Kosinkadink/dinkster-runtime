@@ -916,8 +916,7 @@ impl DiffusionModel for UnifiedNextDiTModel {
                 .ckpt_path
                 .as_ref()
                 .context("NextDiT control_slot requires 'ckpt_path'")?;
-            let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
-            let (b_c, c_c, h_lat, w_lat) = if !spec.hint_shape.is_empty() {
+            let (b_c, c_c, h_lat, w_lat) = if spec.hint_f32.is_some() {
                 if spec.hint_shape.len() != 4 {
                     bail!(
                         "NextDiT Fun control 'hint' expected 4D [B, C, H, W], got {:?}",
@@ -946,6 +945,11 @@ impl DiffusionModel for UnifiedNextDiTModel {
             } else {
                 bail!("NextDiT Fun control slot requires 'hint' or 'inpaint' latent tensor");
             };
+            if spec.inpaint_f32.is_some() && spec.inpaint_shape != [b_c, 16, h_lat, w_lat] {
+                bail!("Z-Image inpaint must match the hint batch and spatial dimensions with 16 channels");
+            }
+            check_control_mask_shape(&spec, h_lat, w_lat)?;
+            let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
             eng.prepare_latent_cond_host_f32(
                 spec.hint_f32.as_deref().map(|v| v.as_slice()),
                 spec.mask_f32.as_deref().map(|v| v.as_slice()),
@@ -1113,12 +1117,12 @@ impl DiffusionModel for UnifiedNextDiTModel {
     }
 }
 
-fn check_qwen_mask_shape(spec: &ControlSlotSpec, h: usize, w: usize) -> Result<()> {
+fn check_control_mask_shape(spec: &ControlSlotSpec, h: usize, w: usize) -> Result<()> {
     if let Some(mask) = &spec.mask_f32 {
         if !spec.mask_shape.is_empty() {
             crate::controlnet::check_input("mask", mask.len(), &spec.mask_shape)?;
             if !spec.mask_shape.ends_with(&[h, w]) {
-                bail!("Qwen ControlNet mask must match the latent height and width");
+                bail!("ControlNet mask must match the latent height and width");
             }
         }
     }
@@ -1158,7 +1162,7 @@ fn pack_qwen_fun_hint(spec: &ControlSlotSpec) -> Result<(Vec<f32>, usize, [usize
         crate::controlnet::check_input("inpaint", inp.len(), &spec.inpaint_shape)?;
     }
     let hw = h_lat * w_lat;
-    check_qwen_mask_shape(spec, h_lat, w_lat)?;
+    check_control_mask_shape(spec, h_lat, w_lat)?;
     if let Some(mask) = &spec.mask_f32 {
         if mask.len() != hw && mask.len() != b_h * hw {
             bail!("Qwen Fun requires one mask or one per batch item at latent resolution");
@@ -1437,7 +1441,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             other
                         ),
                     };
-                    check_qwen_mask_shape(&spec, h_lat, w_lat)?;
+                    check_control_mask_shape(&spec, h_lat, w_lat)?;
                     let mut eng =
                         QwenImageDiffSynthBlockWiseEngine::from_archive(&self.backend, &st)?;
                     eng.prepare_latent_hint_host_f32(
