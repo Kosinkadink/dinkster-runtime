@@ -20,7 +20,9 @@ use crate::autoencoder_kl::{
 use crate::tiled_nd::{should_auto_tile_vmm, tiled_scale_multidim_f32};
 use crate::video_vae_ext::SeedVr2VaeEngine;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{
+    ComputeBackend, CudaBackend, DType, HostRamPool, HostRamReclaimer, VmmAllocation,
+};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_concat_last_dim_bf16, dk_groupnorm_silu_nhwc_bf16,
     dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_relu_bf16, dk_rms_norm_bf16, dk_scale_bf16,
@@ -28,10 +30,10 @@ use dinkster_kernels::{
     flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
+use dinkster_nn::shared_host::DiskSourceStamp;
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
+    BlobSink, BlockStreamer, LinearScratch, LinearSpec, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{prepare_seed_noise_f32, SeedNoiseMode};
@@ -39,36 +41,8 @@ use half::bf16;
 use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-fn upload_blob_vmm(
-    backend: &Arc<CudaBackend>,
-    st: &SafetensorsFile,
-    builder: BlobBuilder,
-) -> Result<ResidentWeights> {
-    let blob_vec = builder.finish_vec();
-    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
-    if !blob_vec.is_empty() {
-        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(
-                &mut pinned.as_mut_slice()[..take],
-                &blob_vec[off..off + take],
-            );
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
-        }
-    }
-    if backend.memory_telemetry().is_integrated {
-        let _ = st.evict_os_page_cache();
-    }
-    Ok(weights_vmm)
-}
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 unsafe fn apply_lrelu_gpu_bf16(
     backend: &CudaBackend,
@@ -84,41 +58,6 @@ unsafe fn apply_lrelu_gpu_bf16(
     dk_relu_bf16(tmp, tmp, n, stream);
     dk_scale_bf16(buf, neg_slope, n, stream);
     dk_scaled_add_bf16(buf, tmp as *const c_void, 1.0f32 - neg_slope, n, stream);
-}
-
-fn pack_raw_conv2d_f32_to_nhwc_bf16(
-    w_oihw: &[f32],
-    bias_opt: Option<&[f32]>,
-    c_out: usize,
-    c_in: usize,
-    kh: usize,
-    kw: usize,
-    builder: &mut impl BlobSink,
-) -> Conv2dNhwcSpec {
-    assert_eq!(w_oihw.len(), c_out * c_in * kh * kw);
-    let mut w_ohwi = vec![bf16::ZERO; w_oihw.len()];
-    let k_plane = kh * kw;
-    for co in 0..c_out {
-        for ci in 0..c_in {
-            for ky in 0..kh {
-                for kx in 0..kw {
-                    let src = ((co * c_in + ci) * kh + ky) * kw + kx;
-                    let dst = ((co * k_plane + (ky * kw + kx)) * c_in) + ci;
-                    w_ohwi[dst] = bf16::from_f32(w_oihw[src]);
-                }
-            }
-        }
-    }
-    let w_bf16_off = builder.push_pod(&w_ohwi);
-    let bias_f32_off = bias_opt.map(|b| builder.push_pod(b));
-    Conv2dNhwcSpec {
-        c_in,
-        c_out,
-        kh,
-        kw,
-        w_bf16_off,
-        bias_f32_off,
-    }
 }
 
 fn pixel_shuffle_nchw(x: &[f32], b: usize, c_out: usize, r: usize, h: usize, w: usize) -> Vec<f32> {
@@ -368,14 +307,130 @@ enum PixelUpscalerBody {
     SwinIrHat(SwinIrHatSpec),
 }
 
+struct PixelSpec {
+    arch: PixelUpscalerArchKind,
+    scale: usize,
+    in_channels: usize,
+    out_channels: usize,
+    body: PixelUpscalerBody,
+}
+
+// RealPLKSR and SwinIR/HAT execute some layers on the CPU. Their tensors
+// must be reclaimable independently of the packed GPU convolutions.
+struct PixelHost {
+    source: DiskSourceStamp,
+    slot: Mutex<Option<Arc<PixelLayout>>>,
+    last_use: AtomicU64,
+}
+
+struct PixelLayout {
+    spec: PixelSpec,
+    host_bytes: usize,
+    weight_bytes: usize,
+}
+
+impl Drop for PixelLayout {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(self.host_bytes);
+    }
+}
+
+impl PixelHost {
+    fn acquire(&self) -> Result<Arc<PixelLayout>> {
+        let pool = HostRamPool::global();
+        let mut slot = self.slot.lock().unwrap();
+        let previous = self.last_use.swap(pool.next_tick(), Ordering::Relaxed);
+        if let Some(layout) = slot.as_ref() {
+            return Ok(layout.clone());
+        }
+        self.source.verify()?;
+        let st = SafetensorsFile::open(&self.source.canonical_path)?;
+        let mut layout = WindowBlobSink::measure();
+        let mut host_bytes = 0;
+        let mut spec = PixelUpscaleEngine::pack(&st, &mut layout, |key, zero_len| {
+            let count = if zero_len > 0 && !st.contains(key) {
+                zero_len
+            } else {
+                st.meta(key)?.numel()
+            };
+            host_bytes += count * size_of::<f32>();
+            Ok(Vec::new())
+        })?;
+        if host_bytes > 0 {
+            pool.ensure_host_ram_budget(host_bytes, self.host_holder_id());
+            spec =
+                PixelUpscaleEngine::pack(&st, &mut WindowBlobSink::measure(), |key, zero_len| {
+                    if zero_len > 0 && !st.contains(key) {
+                        Ok(vec![0.0; zero_len])
+                    } else {
+                        Ok(st.read_f32_vec(key)?)
+                    }
+                })?;
+        }
+        self.source.verify()?;
+        pool.note_alloc(host_bytes);
+        if previous != 0 {
+            pool.note_reload(host_bytes);
+        }
+        let loaded = Arc::new(PixelLayout {
+            spec,
+            host_bytes,
+            weight_bytes: layout.next_offset(),
+        });
+        *slot = Some(loaded.clone());
+        Ok(loaded)
+    }
+}
+
+impl HostRamReclaimer for PixelHost {
+    fn host_holder_id(&self) -> usize {
+        self as *const Self as usize
+    }
+    fn last_used_tick(&self) -> u64 {
+        self.last_use.load(Ordering::Relaxed)
+    }
+    fn is_active_in_dma(&self) -> bool {
+        false
+    }
+    fn registered_pinned_bytes(&self) -> usize {
+        0
+    }
+    fn unregister_pinned_bytes(&self, _: usize) -> usize {
+        0
+    }
+    fn can_evict_to_disk(&self) -> bool {
+        true
+    }
+    fn held_host_bytes(&self) -> usize {
+        self.slot
+            .try_lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|v| v.host_bytes))
+            .unwrap_or(0)
+    }
+    fn evict_host_to_disk(&self, target: usize) -> usize {
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return 0;
+        };
+        let Some(layout) = slot.as_ref() else {
+            return 0;
+        };
+        if target == 0 || layout.host_bytes == 0 || Arc::strong_count(layout) > 1 {
+            return 0;
+        }
+        slot.take().unwrap().host_bytes
+    }
+}
+
 pub struct PixelUpscaleEngine {
     backend: Arc<CudaBackend>,
     arch: PixelUpscalerArchKind,
     scale: usize,
     in_channels: usize,
     out_channels: usize,
-    body: PixelUpscalerBody,
-    weights_vmm: ResidentWeights,
+    host: Arc<PixelHost>,
+    weights: BlockStreamer,
+    weight_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 }
@@ -395,6 +450,18 @@ fn pack_span_conv3xc(
         let (mid0, c_in) = (m0.shape[0], m0.shape[1]);
         let mid1 = m1.shape[0];
         let c_out = m2.shape[0];
+        let (w_bf16_off, dst) = builder.alloc_aligned_slice(c_out * c_in * 9 * 2);
+        let spec = |bias| Conv2dNhwcSpec {
+            c_in,
+            c_out,
+            kh: 3,
+            kw: 3,
+            w_bf16_off,
+            bias_f32_off: Some(bias),
+        };
+        if dst.is_empty() {
+            return Ok(spec(builder.alloc_aligned_slice(c_out * 4).0));
+        }
 
         let w1 = st.read_f32_vec(&k0)?; // [mid0, c_in, 1, 1]
         let b1 = st.read_f32_vec(&format!("{pfx}.conv.0.bias"))?;
@@ -442,15 +509,16 @@ fn pack_span_conv3xc(
             }
             b_cat[co] = b_acc as f32;
         }
-        return Ok(pack_raw_conv2d_f32_to_nhwc_bf16(
-            &w_cat,
-            Some(&b_cat),
-            c_out,
-            c_in,
-            3,
-            3,
-            builder,
-        ));
+        let ohwi = bytemuck::cast_slice_mut::<u8, bf16>(dst);
+        for co in 0..c_out {
+            for k in 0..9 {
+                for ci in 0..c_in {
+                    ohwi[(co * 9 + k) * c_in + ci] =
+                        bf16::from_f32(w_cat[(co * c_in + ci) * 9 + k]);
+                }
+            }
+        }
+        return Ok(spec(builder.push_pod(&b_cat)));
     }
     pack_conv2d_nhwc_bf16(st, &format!("{pfx}.eval_conv"), builder)
 }
@@ -470,10 +538,42 @@ fn deduce_pixelshuffle_scale_and_out_ch(ps_channels: usize, in_ch: usize) -> (us
 
 impl PixelUpscaleEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let path = ckpt_path.as_ref();
-        let st = SafetensorsFile::open(path)
-            .with_context(|| format!("open pixel upscaler checkpoint {}", path.display()))?;
-        let mut builder = BlobBuilder::with_capacity(4 << 20);
+        static HOSTS: crate::HostRegistry<PixelHost> = OnceLock::new();
+        let host = crate::shared_host_owner(&HOSTS, ckpt_path.as_ref(), |source| PixelHost {
+            source,
+            slot: Mutex::default(),
+            last_use: AtomicU64::default(),
+        })?;
+        let layout = host.acquire()?;
+        let (_, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &host.source.canonical_path,
+            "pixel_upscaler.weights",
+            &[layout.weight_bytes],
+            0,
+            |st, _, writer| Self::pack(st, writer, |_, _| Ok(Vec::new())).map(drop),
+        )?;
+        host.source.verify()?;
+        Ok(Self {
+            backend: backend.clone(),
+            arch: layout.spec.arch,
+            scale: layout.spec.scale,
+            in_channels: layout.spec.in_channels,
+            out_channels: layout.spec.out_channels,
+            host,
+            weights,
+            weight_bytes: layout.weight_bytes,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    fn pack(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+        mut load: impl FnMut(&str, usize) -> Result<Vec<f32>>,
+    ) -> Result<PixelSpec> {
+        let path = st.path();
 
         // 1. SPAN (`conv_1.sk.weight` + `block_1.c1_r` + `conv_cat.weight` + `upsampler.0.weight`)
         if st.contains("conv_1.sk.weight")
@@ -486,24 +586,22 @@ impl PixelUpscaleEngine {
             let up_m = st.meta("upsampler.0.weight")?;
             let (scale, out_ch) = deduce_pixelshuffle_scale_and_out_ch(up_m.shape[0], in_ch);
             let use_norm = !st.contains("no_norm");
-            let conv_1 = pack_span_conv3xc(&st, "conv_1", &mut builder)?;
+            let conv_1 = pack_span_conv3xc(st, "conv_1", builder)?;
             let mut blocks_vec = Vec::with_capacity(6);
             for bi in 1..=6 {
                 blocks_vec.push(SpabSpec {
-                    c1: pack_span_conv3xc(&st, &format!("block_{bi}.c1_r"), &mut builder)?,
-                    c2: pack_span_conv3xc(&st, &format!("block_{bi}.c2_r"), &mut builder)?,
-                    c3: pack_span_conv3xc(&st, &format!("block_{bi}.c3_r"), &mut builder)?,
+                    c1: pack_span_conv3xc(st, &format!("block_{bi}.c1_r"), builder)?,
+                    c2: pack_span_conv3xc(st, &format!("block_{bi}.c2_r"), builder)?,
+                    c3: pack_span_conv3xc(st, &format!("block_{bi}.c3_r"), builder)?,
                 });
             }
             let blocks: [SpabSpec; 6] = blocks_vec
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("SPAN expected 6 SPAB blocks"))?;
-            let conv_2 = pack_span_conv3xc(&st, "conv_2", &mut builder)?;
-            let conv_cat = pack_conv2d_nhwc_bf16(&st, "conv_cat", &mut builder)?;
-            let upsampler_conv = pack_conv2d_nhwc_bf16(&st, "upsampler.0", &mut builder)?;
-            let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-            return Ok(Self {
-                backend: Arc::clone(backend),
+            let conv_2 = pack_span_conv3xc(st, "conv_2", builder)?;
+            let conv_cat = pack_conv2d_nhwc_bf16(st, "conv_cat", builder)?;
+            let upsampler_conv = pack_conv2d_nhwc_bf16(st, "upsampler.0", builder)?;
+            return Ok(PixelSpec {
                 arch: PixelUpscalerArchKind::Span,
                 scale,
                 in_channels: in_ch,
@@ -520,9 +618,6 @@ impl PixelUpscaleEngine {
                     conv_cat,
                     upsampler_conv,
                 }),
-                weights_vmm,
-                scratch_vmm: None,
-                scratch_cap: 0,
             });
         }
 
@@ -534,49 +629,43 @@ impl PixelUpscaleEngine {
             let m0 = st.meta("feats.0.weight")?;
             let dim = m0.shape[0];
             let in_ch = m0.shape[1];
-            let conv_in = pack_conv2d_nhwc_bf16(&st, "feats.0", &mut builder)?;
+            let conv_in = pack_conv2d_nhwc_bf16(st, "feats.0", builder)?;
             let mut blocks = Vec::new();
             let mut idx = 1usize;
             while st.contains(&format!("feats.{idx}.refine.weight")) {
                 let bp = format!("feats.{idx}");
                 let layer_norm = if st.contains(&format!("{bp}.layer_norm.weight")) {
                     Some((
-                        st.read_f32_vec(&format!("{bp}.layer_norm.weight"))?,
-                        st.read_f32_vec(&format!("{bp}.layer_norm.bias"))?,
+                        load(&format!("{bp}.layer_norm.weight"), 0)?,
+                        load(&format!("{bp}.layer_norm.bias"), 0)?,
                     ))
                 } else {
                     None
                 };
-                let cm0 =
-                    pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.0"), &mut builder)?;
-                let cm2 =
-                    pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.2"), &mut builder)?;
+                let cm0 = pack_conv2d_nhwc_bf16(st, &format!("{bp}.channel_mixer.0"), builder)?;
+                let cm2 = pack_conv2d_nhwc_bf16(st, &format!("{bp}.channel_mixer.2"), builder)?;
                 let lkm = st.meta(&format!("{bp}.lk.conv.weight"))?;
                 let pdim = lkm.shape[0];
                 let lk_k = lkm.shape[2];
-                let lk_w_oihw = st.read_f32_vec(&format!("{bp}.lk.conv.weight"))?;
-                let lk_b = if st.contains(&format!("{bp}.lk.conv.bias")) {
-                    st.read_f32_vec(&format!("{bp}.lk.conv.bias"))?
-                } else {
-                    vec![0.0; pdim]
-                };
+                let lk_w_oihw = load(&format!("{bp}.lk.conv.weight"), 0)?;
+                let lk_b = load(&format!("{bp}.lk.conv.bias"), pdim)?;
                 let ea_conv = if st.contains(&format!("{bp}.attn.f.0.weight")) {
                     Some(pack_conv2d_nhwc_bf16(
-                        &st,
+                        st,
                         &format!("{bp}.attn.f.0"),
-                        &mut builder,
+                        builder,
                     )?)
                 } else {
                     None
                 };
-                let refine = pack_conv2d_nhwc_bf16(&st, &format!("{bp}.refine"), &mut builder)?;
+                let refine = pack_conv2d_nhwc_bf16(st, &format!("{bp}.refine"), builder)?;
                 let group_norm = if st.contains(&format!("{bp}.norm.weight")) {
                     Some(pack_groupnorm_f32(
-                        &st,
+                        st,
                         &format!("{bp}.norm"),
                         4,
                         1e-5,
-                        &mut builder,
+                        builder,
                     )?)
                 } else {
                     None
@@ -603,10 +692,8 @@ impl PixelUpscaleEngine {
             };
             let tail_m = st.meta(&format!("feats.{tail_idx}.weight"))?;
             let (scale, out_ch) = deduce_pixelshuffle_scale_and_out_ch(tail_m.shape[0], in_ch);
-            let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("feats.{tail_idx}"), &mut builder)?;
-            let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-            return Ok(Self {
-                backend: Arc::clone(backend),
+            let conv_out = pack_conv2d_nhwc_bf16(st, &format!("feats.{tail_idx}"), builder)?;
+            return Ok(PixelSpec {
                 arch: PixelUpscalerArchKind::RealPlksr,
                 scale,
                 in_channels: in_ch,
@@ -620,9 +707,6 @@ impl PixelUpscaleEngine {
                     blocks,
                     conv_out,
                 }),
-                weights_vmm,
-                scratch_vmm: None,
-                scratch_cap: 0,
             });
         }
 
@@ -633,7 +717,7 @@ impl PixelUpscaleEngine {
             let cf_m = st.meta("conv_first.weight")?;
             let embed_dim = cf_m.shape[0];
             let in_ch = cf_m.shape[1];
-            let conv_first = pack_conv2d_nhwc_bf16(&st, "conv_first", &mut builder)?;
+            let conv_first = pack_conv2d_nhwc_bf16(st, "conv_first", builder)?;
             let mean_vec = if st.contains("mean") {
                 st.read_f32_vec("mean")?
             } else {
@@ -662,25 +746,17 @@ impl PixelUpscaleEngine {
                     let bp = format!("layers.{gi}.residual_group.blocks.{bi}");
                     let cab = if st.contains(&format!("{bp}.conv_block.cab.0.weight")) {
                         Some((
+                            pack_conv2d_nhwc_bf16(st, &format!("{bp}.conv_block.cab.0"), builder)?,
+                            pack_conv2d_nhwc_bf16(st, &format!("{bp}.conv_block.cab.2"), builder)?,
                             pack_conv2d_nhwc_bf16(
-                                &st,
-                                &format!("{bp}.conv_block.cab.0"),
-                                &mut builder,
-                            )?,
-                            pack_conv2d_nhwc_bf16(
-                                &st,
-                                &format!("{bp}.conv_block.cab.2"),
-                                &mut builder,
-                            )?,
-                            pack_conv2d_nhwc_bf16(
-                                &st,
+                                st,
                                 &format!("{bp}.conv_block.cab.3.attention.1"),
-                                &mut builder,
+                                builder,
                             )?,
                             pack_conv2d_nhwc_bf16(
-                                &st,
+                                st,
                                 &format!("{bp}.conv_block.cab.3.attention.3"),
-                                &mut builder,
+                                builder,
                             )?,
                             0.01f32,
                         ))
@@ -690,25 +766,23 @@ impl PixelUpscaleEngine {
                     blks.push(SwinAttnBlockSpec {
                         num_heads,
                         shift_size: if bi % 2 == 1 { window_size / 2 } else { 0 },
-                        norm1_w: st.read_f32_vec(&format!("{bp}.norm1.weight"))?,
-                        norm1_b: st.read_f32_vec(&format!("{bp}.norm1.bias"))?,
-                        qkv_w: st.read_f32_vec(&format!("{bp}.attn.qkv.weight"))?,
-                        qkv_b: if st.contains(&format!("{bp}.attn.qkv.bias")) {
-                            st.read_f32_vec(&format!("{bp}.attn.qkv.bias"))?
-                        } else {
-                            vec![0.0; 3 * embed_dim]
-                        },
-                        rel_pos_bias_table: st
-                            .read_f32_vec(&format!("{bp}.attn.relative_position_bias_table"))?,
-                        proj_w: st.read_f32_vec(&format!("{bp}.attn.proj.weight"))?,
-                        proj_b: st.read_f32_vec(&format!("{bp}.attn.proj.bias"))?,
+                        norm1_w: load(&format!("{bp}.norm1.weight"), 0)?,
+                        norm1_b: load(&format!("{bp}.norm1.bias"), 0)?,
+                        qkv_w: load(&format!("{bp}.attn.qkv.weight"), 0)?,
+                        qkv_b: load(&format!("{bp}.attn.qkv.bias"), 3 * embed_dim)?,
+                        rel_pos_bias_table: load(
+                            &format!("{bp}.attn.relative_position_bias_table"),
+                            0,
+                        )?,
+                        proj_w: load(&format!("{bp}.attn.proj.weight"), 0)?,
+                        proj_b: load(&format!("{bp}.attn.proj.bias"), 0)?,
                         cab,
-                        norm2_w: st.read_f32_vec(&format!("{bp}.norm2.weight"))?,
-                        norm2_b: st.read_f32_vec(&format!("{bp}.norm2.bias"))?,
-                        fc1_w: st.read_f32_vec(&format!("{bp}.mlp.fc1.weight"))?,
-                        fc1_b: st.read_f32_vec(&format!("{bp}.mlp.fc1.bias"))?,
-                        fc2_w: st.read_f32_vec(&format!("{bp}.mlp.fc2.weight"))?,
-                        fc2_b: st.read_f32_vec(&format!("{bp}.mlp.fc2.bias"))?,
+                        norm2_w: load(&format!("{bp}.norm2.weight"), 0)?,
+                        norm2_b: load(&format!("{bp}.norm2.bias"), 0)?,
+                        fc1_w: load(&format!("{bp}.mlp.fc1.weight"), 0)?,
+                        fc1_b: load(&format!("{bp}.mlp.fc1.bias"), 0)?,
+                        fc2_w: load(&format!("{bp}.mlp.fc2.weight"), 0)?,
+                        fc2_b: load(&format!("{bp}.mlp.fc2.bias"), 0)?,
                     });
                     bi += 1;
                 }
@@ -721,30 +795,24 @@ impl PixelUpscaleEngine {
                     Some(OcaBlockSpec {
                         num_heads: o_heads,
                         overlap_win_size,
-                        norm1_w: st.read_f32_vec(&format!("{op}.norm1.weight"))?,
-                        norm1_b: st.read_f32_vec(&format!("{op}.norm1.bias"))?,
-                        qkv_w: st.read_f32_vec(&format!("{op}.qkv.weight"))?,
-                        qkv_b: if st.contains(&format!("{op}.qkv.bias")) {
-                            st.read_f32_vec(&format!("{op}.qkv.bias"))?
-                        } else {
-                            vec![0.0; 3 * embed_dim]
-                        },
-                        rel_pos_bias_table: st
-                            .read_f32_vec(&format!("{op}.relative_position_bias_table"))?,
-                        proj_w: st.read_f32_vec(&format!("{op}.proj.weight"))?,
-                        proj_b: st.read_f32_vec(&format!("{op}.proj.bias"))?,
-                        norm2_w: st.read_f32_vec(&format!("{op}.norm2.weight"))?,
-                        norm2_b: st.read_f32_vec(&format!("{op}.norm2.bias"))?,
-                        fc1_w: st.read_f32_vec(&format!("{op}.mlp.fc1.weight"))?,
-                        fc1_b: st.read_f32_vec(&format!("{op}.mlp.fc1.bias"))?,
-                        fc2_w: st.read_f32_vec(&format!("{op}.mlp.fc2.weight"))?,
-                        fc2_b: st.read_f32_vec(&format!("{op}.mlp.fc2.bias"))?,
+                        norm1_w: load(&format!("{op}.norm1.weight"), 0)?,
+                        norm1_b: load(&format!("{op}.norm1.bias"), 0)?,
+                        qkv_w: load(&format!("{op}.qkv.weight"), 0)?,
+                        qkv_b: load(&format!("{op}.qkv.bias"), 3 * embed_dim)?,
+                        rel_pos_bias_table: load(&format!("{op}.relative_position_bias_table"), 0)?,
+                        proj_w: load(&format!("{op}.proj.weight"), 0)?,
+                        proj_b: load(&format!("{op}.proj.bias"), 0)?,
+                        norm2_w: load(&format!("{op}.norm2.weight"), 0)?,
+                        norm2_b: load(&format!("{op}.norm2.bias"), 0)?,
+                        fc1_w: load(&format!("{op}.mlp.fc1.weight"), 0)?,
+                        fc1_b: load(&format!("{op}.mlp.fc1.bias"), 0)?,
+                        fc2_w: load(&format!("{op}.mlp.fc2.weight"), 0)?,
+                        fc2_b: load(&format!("{op}.mlp.fc2.bias"), 0)?,
                     })
                 } else {
                     None
                 };
-                let res_conv =
-                    pack_conv2d_nhwc_bf16(&st, &format!("layers.{gi}.conv"), &mut builder)?;
+                let res_conv = pack_conv2d_nhwc_bf16(st, &format!("layers.{gi}.conv"), builder)?;
                 groups.push(SwinResidualGroupSpec {
                     blocks: blks,
                     ocab,
@@ -752,18 +820,18 @@ impl PixelUpscaleEngine {
                 });
                 gi += 1;
             }
-            let norm_w = st.read_f32_vec("norm.weight")?;
-            let norm_b = st.read_f32_vec("norm.bias")?;
+            let norm_w = load("norm.weight", 0)?;
+            let norm_b = load("norm.bias", 0)?;
             let conv_after_body = if st.contains("conv_after_body.weight") {
-                pack_conv2d_nhwc_bf16(&st, "conv_after_body", &mut builder)?
+                pack_conv2d_nhwc_bf16(st, "conv_after_body", builder)?
             } else {
-                pack_conv2d_nhwc_bf16(&st, "conv_after_body.0", &mut builder)?
+                pack_conv2d_nhwc_bf16(st, "conv_after_body.0", builder)?
             };
             let conv_before_upsample = if st.contains("conv_before_upsample.0.weight") {
                 Some(pack_conv2d_nhwc_bf16(
-                    &st,
+                    st,
                     "conv_before_upsample.0",
-                    &mut builder,
+                    builder,
                 )?)
             } else {
                 None
@@ -777,18 +845,16 @@ impl PixelUpscaleEngine {
                     let r = ((um.shape[0] / um.shape[1]) as f64).sqrt().round() as usize;
                     scale *= r.max(1);
                     upsample_convs.push(pack_conv2d_nhwc_bf16(
-                        &st,
+                        st,
                         &format!("upsample.{ui}"),
-                        &mut builder,
+                        builder,
                     )?);
                 }
             }
             let cl_m = st.meta("conv_last.weight")?;
             let out_ch = cl_m.shape[0];
-            let conv_last = pack_conv2d_nhwc_bf16(&st, "conv_last", &mut builder)?;
-            let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-            return Ok(Self {
-                backend: Arc::clone(backend),
+            let conv_last = pack_conv2d_nhwc_bf16(st, "conv_last", builder)?;
+            return Ok(PixelSpec {
                 arch: PixelUpscalerArchKind::SwinIrHat,
                 scale,
                 in_channels: in_ch,
@@ -810,9 +876,6 @@ impl PixelUpscaleEngine {
                     upsample_convs,
                     conv_last,
                 }),
-                weights_vmm,
-                scratch_vmm: None,
-                scratch_cap: 0,
             });
         }
 
@@ -827,7 +890,7 @@ impl PixelUpscaleEngine {
             let fea_m = st.meta(&format!("{fea_pfx}.weight"))?;
             let nf = fea_m.shape[0];
             let raw_in_nc = fea_m.shape[1];
-            let fea_conv = pack_conv2d_nhwc_bf16(&st, fea_pfx, &mut builder)?;
+            let fea_conv = pack_conv2d_nhwc_bf16(st, fea_pfx, builder)?;
 
             let mut blocks = Vec::new();
             let mut bi = 0usize;
@@ -862,7 +925,7 @@ impl PixelUpscaleEngine {
                         } else {
                             format!("{rpfx}.conv{ci}")
                         };
-                        convs_vec.push(pack_conv2d_nhwc_bf16(&st, &cpfx, &mut builder)?);
+                        convs_vec.push(pack_conv2d_nhwc_bf16(st, &cpfx, builder)?);
                     }
                     let c1x1_pfx = if is_old {
                         format!("{rpfx}.conv1x1.0")
@@ -870,12 +933,12 @@ impl PixelUpscaleEngine {
                         format!("{rpfx}.conv1x1")
                     };
                     let conv1x1 = if st.contains(&format!("{c1x1_pfx}.weight")) {
-                        Some(pack_conv2d_nhwc_bf16(&st, &c1x1_pfx, &mut builder)?)
+                        Some(pack_conv2d_nhwc_bf16(st, &c1x1_pfx, builder)?)
                     } else if st.contains(&format!("{rpfx}.conv1x1.weight")) {
                         Some(pack_conv2d_nhwc_bf16(
-                            &st,
+                            st,
                             &format!("{rpfx}.conv1x1"),
-                            &mut builder,
+                            builder,
                         )?)
                     } else {
                         None
@@ -899,10 +962,10 @@ impl PixelUpscaleEngine {
             } else {
                 "trunk_conv".to_string()
             };
-            let trunk_conv = pack_conv2d_nhwc_bf16(&st, &trunk_pfx, &mut builder)?;
+            let trunk_conv = pack_conv2d_nhwc_bf16(st, &trunk_pfx, builder)?;
 
             let mut upconvs = Vec::new();
-            if is_old {
+            let (hr_conv, conv_last) = if is_old {
                 // Old-arch indices: `model.3`, `model.6`, `model.9`... until `HRconv` (`hr_idx`) and `conv_last` (`hr_idx + 2`)
                 let mut max_model_idx = 0usize;
                 for k in st.tensor_names() {
@@ -920,51 +983,17 @@ impl PixelUpscaleEngine {
                 while u_idx < hr_idx {
                     if st.contains(&format!("model.{u_idx}.weight")) {
                         upconvs.push(pack_conv2d_nhwc_bf16(
-                            &st,
+                            st,
                             &format!("model.{u_idx}"),
-                            &mut builder,
+                            builder,
                         )?);
                     }
                     u_idx += 3;
                 }
-                let hr_conv = pack_conv2d_nhwc_bf16(&st, &format!("model.{hr_idx}"), &mut builder)?;
+                let hr_conv = pack_conv2d_nhwc_bf16(st, &format!("model.{hr_idx}"), builder)?;
                 let conv_last =
-                    pack_conv2d_nhwc_bf16(&st, &format!("model.{max_model_idx}"), &mut builder)?;
-                let out_nc = conv_last.c_out;
-                let internal_scale = 1usize << upconvs.len();
-                let (shuffle_factor, in_nc) = if raw_in_nc == out_nc * 4 && internal_scale >= 2 {
-                    (2usize, out_nc)
-                } else if raw_in_nc == out_nc * 16 && internal_scale >= 4 {
-                    (4usize, out_nc)
-                } else {
-                    (1usize, raw_in_nc)
-                };
-                let true_scale = (internal_scale / shuffle_factor).max(1);
-                let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-                return Ok(Self {
-                    backend: Arc::clone(backend),
-                    arch: PixelUpscalerArchKind::EsrganRrdb,
-                    scale: true_scale,
-                    in_channels: in_nc,
-                    out_channels: out_nc,
-                    body: PixelUpscalerBody::Esrgan(EsrganSpec {
-                        nf,
-                        gc,
-                        in_nc,
-                        out_nc,
-                        shuffle_factor,
-                        true_scale,
-                        fea_conv,
-                        blocks,
-                        trunk_conv,
-                        upconvs,
-                        hr_conv,
-                        conv_last,
-                    }),
-                    weights_vmm,
-                    scratch_vmm: None,
-                    scratch_cap: 0,
-                });
+                    pack_conv2d_nhwc_bf16(st, &format!("model.{max_model_idx}"), builder)?;
+                (hr_conv, conv_last)
             } else {
                 let mut ui = 1usize;
                 loop {
@@ -976,7 +1005,7 @@ impl PixelUpscaleEngine {
                         None
                     };
                     if let Some(p) = up_p {
-                        upconvs.push(pack_conv2d_nhwc_bf16(&st, &p, &mut builder)?);
+                        upconvs.push(pack_conv2d_nhwc_bf16(st, &p, builder)?);
                         ui += 1;
                     } else {
                         break;
@@ -987,44 +1016,40 @@ impl PixelUpscaleEngine {
                 } else {
                     "HRconv"
                 };
-                let hr_conv = pack_conv2d_nhwc_bf16(&st, hr_pfx, &mut builder)?;
-                let conv_last = pack_conv2d_nhwc_bf16(&st, "conv_last", &mut builder)?;
-                let out_nc = conv_last.c_out;
-                let internal_scale = 1usize << upconvs.len();
-                let (shuffle_factor, in_nc) = if raw_in_nc == out_nc * 4 && internal_scale >= 2 {
-                    (2usize, out_nc)
-                } else if raw_in_nc == out_nc * 16 && internal_scale >= 4 {
-                    (4usize, out_nc)
-                } else {
-                    (1usize, raw_in_nc)
-                };
-                let true_scale = (internal_scale / shuffle_factor).max(1);
-                let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-                return Ok(Self {
-                    backend: Arc::clone(backend),
-                    arch: PixelUpscalerArchKind::EsrganRrdb,
-                    scale: true_scale,
-                    in_channels: in_nc,
-                    out_channels: out_nc,
-                    body: PixelUpscalerBody::Esrgan(EsrganSpec {
-                        nf,
-                        gc,
-                        in_nc,
-                        out_nc,
-                        shuffle_factor,
-                        true_scale,
-                        fea_conv,
-                        blocks,
-                        trunk_conv,
-                        upconvs,
-                        hr_conv,
-                        conv_last,
-                    }),
-                    weights_vmm,
-                    scratch_vmm: None,
-                    scratch_cap: 0,
-                });
-            }
+                let hr_conv = pack_conv2d_nhwc_bf16(st, hr_pfx, builder)?;
+                let conv_last = pack_conv2d_nhwc_bf16(st, "conv_last", builder)?;
+                (hr_conv, conv_last)
+            };
+            let out_nc = conv_last.c_out;
+            let internal_scale = 1usize << upconvs.len();
+            let (shuffle_factor, in_nc) = if raw_in_nc == out_nc * 4 && internal_scale >= 2 {
+                (2usize, out_nc)
+            } else if raw_in_nc == out_nc * 16 && internal_scale >= 4 {
+                (4usize, out_nc)
+            } else {
+                (1usize, raw_in_nc)
+            };
+            let true_scale = (internal_scale / shuffle_factor).max(1);
+            return Ok(PixelSpec {
+                arch: PixelUpscalerArchKind::EsrganRrdb,
+                scale: true_scale,
+                in_channels: in_nc,
+                out_channels: out_nc,
+                body: PixelUpscalerBody::Esrgan(EsrganSpec {
+                    nf,
+                    gc,
+                    in_nc,
+                    out_nc,
+                    shuffle_factor,
+                    true_scale,
+                    fea_conv,
+                    blocks,
+                    trunk_conv,
+                    upconvs,
+                    hr_conv,
+                    conv_last,
+                }),
+            });
         }
 
         bail!(
@@ -1052,12 +1077,7 @@ impl PixelUpscaleEngine {
     pub fn exact_footprint(&self, tile_hw: usize) -> ExactFootprint {
         let out_hw = tile_hw * self.scale;
         let est_scratch = out_hw * out_hw * 256 * 2 * 4 + IM2COL_TILE_CAP_BYTES;
-        ExactFootprint::new(
-            "pixel_upscaler",
-            self.weights_vmm.len_bytes(),
-            est_scratch,
-            Vec::new(),
-        )
+        ExactFootprint::new("pixel_upscaler", self.weight_bytes, est_scratch, Vec::new())
     }
 
     fn ensure_scratch(&mut self, bytes: usize) -> Result<*mut c_void> {
@@ -1108,6 +1128,7 @@ impl PixelUpscaleEngine {
         let oh = h * self.scale;
         let ow = w * self.scale;
         let out_c = self.out_channels;
+        let layout = self.host.acquire()?;
 
         let mut out = if use_tiling && (h > tile || w > tile) {
             let s = self.scale as f64;
@@ -1122,12 +1143,12 @@ impl PixelUpscaleEngine {
                 &[s, s],
                 |tile_in, t_sh| {
                     let (tb, _, th, tw) = (t_sh[0], t_sh[1], t_sh[2], t_sh[3]);
-                    let y = self.forward_untiled_nchw(tile_in, tb, th, tw)?;
+                    let y = self.forward_untiled_nchw(&layout.spec.body, tile_in, tb, th, tw)?;
                     Ok((y, vec![th * sc, tw * sc]))
                 },
             )?
         } else {
-            self.forward_untiled_nchw(img_01, b, h, w)?
+            self.forward_untiled_nchw(&layout.spec.body, img_01, b, h, w)?
         };
 
         for v in &mut out {
@@ -1138,16 +1159,17 @@ impl PixelUpscaleEngine {
 
     fn forward_untiled_nchw(
         &mut self,
+        body: &PixelUpscalerBody,
         x: &[f32],
         b: usize,
         h: usize,
         w: usize,
     ) -> Result<Vec<f32>> {
-        match self.body.clone() {
-            PixelUpscalerBody::Esrgan(spec) => self.exec_esrgan_gpu(&spec, x, b, h, w),
-            PixelUpscalerBody::Span(spec) => self.exec_span_gpu(&spec, x, b, h, w),
-            PixelUpscalerBody::RealPlksr(spec) => self.exec_realplksr_gpu(&spec, x, b, h, w),
-            PixelUpscalerBody::SwinIrHat(spec) => self.exec_swinir_hat_gpu(&spec, x, b, h, w),
+        match body {
+            PixelUpscalerBody::Esrgan(spec) => self.exec_esrgan_gpu(spec, x, b, h, w),
+            PixelUpscalerBody::Span(spec) => self.exec_span_gpu(spec, x, b, h, w),
+            PixelUpscalerBody::RealPlksr(spec) => self.exec_realplksr_gpu(spec, x, b, h, w),
+            PixelUpscalerBody::SwinIrHat(spec) => self.exec_swinir_hat_gpu(spec, x, b, h, w),
         }
     }
 
@@ -1183,9 +1205,9 @@ impl PixelUpscaleEngine {
         let io_f32_b = align((x_feed.len().max(b * spec.out_nc * max_hw)) * 4);
         let total_ws = slot_nf * 4 + slot_cat * 2 + slot_gc * 3 + im2col_b + io_f32_b;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1512,9 +1534,9 @@ impl PixelUpscaleEngine {
         let io_f32_b = align((x_pre.len().max(b * ps_ch * hw)) * 4);
         let total_ws = slot_nf * 7 + slot_4nf + im2col_b + io_f32_b;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1776,9 +1798,9 @@ impl PixelUpscaleEngine {
         let io_f32_b = align((x_nchw.len().max(b * ps_ch * hw)) * 4);
         let total_ws = slot_2d * 4 + im2col_b + io_f32_b;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2149,9 +2171,9 @@ impl PixelUpscaleEngine {
         let io_f32_b = align((b * dim.max(256) * max_up_hw) * 4);
         let total_ws = slot_b * 3 + im2col_b + io_f32_b;
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = weights.as_ptr() as *const u8;
+        let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2869,7 +2891,7 @@ impl ParkableStage for PixelUpscaleEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -2879,12 +2901,12 @@ impl ParkableStage for PixelUpscaleEngine {
             freed += s.unmap();
         }
         self.scratch_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
