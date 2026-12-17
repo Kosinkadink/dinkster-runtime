@@ -850,6 +850,14 @@ impl CudaBackend {
         unsafe { (self.hal.device_ordinal)(self.raw.as_ptr()).max(0) as usize }
     }
 
+    /// Ordinals are process-local and may be reordered by CUDA_VISIBLE_DEVICES.
+    pub fn device_uuid(&self) -> Option<[u8; 16]> {
+        let read = self.hal.device_uuid?;
+        let mut uuid = [0; 16];
+        let rc = unsafe { read(self.raw.as_ptr(), uuid.as_mut_ptr()) };
+        (rc == 0 && uuid != [0; 16]).then_some(uuid)
+    }
+
     /// Enables peer-to-peer (`cuCtxEnablePeerAccess` + automatic VMM `cuMemSetAccess`) across a workgroup of GPUs.
     /// Returns `Ok(true)` when full direct P2P access is active across every pair `(i, j)`.
     pub fn enable_p2p_clique(backends: &[Arc<Self>]) -> Result<bool> {

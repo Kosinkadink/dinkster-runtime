@@ -113,6 +113,7 @@ struct Holder {
 }
 
 pub struct PhysicalVmmPool {
+    id: u64,
     kind: BackendKind,
     device_ordinal: usize,
     /// Whether the device maps memory into a reserved address range page by page. Without
@@ -194,7 +195,11 @@ impl PhysicalVmmPool {
         {
             return pool;
         }
+        // Pool 1 is the process-wide host pool. A recreated device pool must
+        // not inherit its predecessor's outstanding worker reports.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(2);
         let pool = Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             device_ordinal,
             maps_pages: std::sync::OnceLock::new(),
@@ -386,6 +391,25 @@ impl PhysicalVmmPool {
             0
         } else {
             2 * DRIVER_FLOOR - free
+        }
+    }
+
+    /// The host counter is sampled while the device accounting is locked.
+    /// Serialize only reports, so even two devices sharing the same host pool
+    /// cannot publish an older host reading with a newer revision.
+    pub fn residency(&self) -> PoolResidency {
+        static REVISION: Mutex<u64> = Mutex::new(0);
+        let host = HostRamPool::global();
+        let mut revision = REVISION.lock().unwrap();
+        let st = self.state.lock().unwrap();
+        *revision += 1;
+        PoolResidency {
+            revision: *revision,
+            host_pool: 1,
+            host_bytes: host.held_bytes(),
+            device_pool: self.id,
+            held: st.held,
+            spare_bytes: st.spare_bytes,
         }
     }
 
@@ -1157,6 +1181,16 @@ enum SpanBacking {
     Paged(Vec<u64>),
 }
 
+/// Pool identifiers and revisions are scoped to this runtime process.
+pub struct PoolResidency {
+    pub revision: u64,
+    pub host_pool: u64,
+    pub host_bytes: usize,
+    pub device_pool: u64,
+    pub held: [usize; USES],
+    pub spare_bytes: usize,
+}
+
 pub struct StreamingPassGuard<'a> {
     pool: &'a PhysicalVmmPool,
     _guard: std::sync::MutexGuard<'a, ()>,
@@ -1270,6 +1304,12 @@ mod tests {
         assert_eq!(a.allocated_vram_bytes() - a0, wa.mapped_bytes());
         assert_eq!(b.allocated_vram_bytes() - b0, wb.mapped_bytes());
         let stats = pool.stats();
+        let first = a.pool().residency();
+        let second = b.pool().residency();
+        assert_eq!(first.device_pool, second.device_pool);
+        assert_eq!(first.held, second.held);
+        assert_eq!(first.held, stats.held);
+        assert!(first.revision < second.revision);
         assert_eq!(
             stats.held_bytes() - held,
             wa.mapped_bytes() + wb.mapped_bytes()
@@ -1410,6 +1450,7 @@ mod tests {
         let request = pool.request_with_page(&be, be.vram_budget_bytes(), page);
         be.set_host_reclaimer(None);
         assert_eq!(pool.stats().spare_bytes, page);
+        assert_eq!(pool.residency().spare_bytes, page);
         assert_eq!(be.allocated_vram_bytes(), before + page);
         drop(request);
         assert_eq!(pool.stats().spare_bytes, 0);

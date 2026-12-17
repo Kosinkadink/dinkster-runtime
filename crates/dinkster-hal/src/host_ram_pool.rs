@@ -287,10 +287,14 @@ impl HostRamPool {
         self.tier2_reload_events.store(0, Ordering::Relaxed);
     }
 
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> HostRamPoolStats {
         let snap = query_os_host_memory_snapshot();
         HostRamPoolStats {
-            held_host_bytes: self.held_bytes.load(Ordering::Relaxed),
+            held_host_bytes: self.held_bytes(),
             peak_held_host_bytes: self.peak_held_bytes.load(Ordering::Relaxed),
             explicit_cap_bytes: self.explicit_cap_bytes.load(Ordering::Relaxed),
             headroom_bytes: self.headroom_bytes(),

@@ -575,6 +575,46 @@ pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
     }
 }
 
+/// The UUID identifies the CUDA device across workers. Pool IDs and revision
+/// are process-local. The six held counts follow `PoolUse` order; spares are
+/// additional physical memory, not a subset of those counts.
+#[repr(C)]
+pub struct DkPoolResidency {
+    device_uuid: [u8; 16],
+    revision: u64,
+    host_pool: u64,
+    host_bytes: u64,
+    device_pool: u64,
+    held: [u64; 6],
+    spare_bytes: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_pool_residency(
+    h: *const DkBackendHandle,
+    out: *mut DkPoolResidency,
+    size: usize,
+) -> i32 {
+    if h.is_null() || out.is_null() || size != std::mem::size_of::<DkPoolResidency>() {
+        return -1;
+    }
+    let be = &(*h).backend;
+    let Some(device_uuid) = be.device_uuid() else {
+        return -2;
+    };
+    let snap = be.pool().residency();
+    out.write(DkPoolResidency {
+        device_uuid,
+        revision: snap.revision,
+        host_pool: snap.host_pool,
+        host_bytes: snap.host_bytes as u64,
+        device_pool: snap.device_pool,
+        held: snap.held.map(|n| n as u64),
+        spare_bytes: snap.spare_bytes as u64,
+    });
+    0
+}
+
 /// Writes the state of the backend's device memory pool to `out`, up to `cap` values, and
 /// returns how many there are: bytes held for weights, the weight ring, workspaces, the
 /// library workspace, exportable memory, and unclassified allocations; spare bytes; peak

@@ -26,6 +26,24 @@ _LIB_CACHE: ctypes.CDLL | None = None
 _DINKSTER_HOOK_REF_PATHS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
 
+_POOL_USES = (
+    "weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes",
+    "exportable_bytes", "unclassified_bytes",
+)
+
+
+class _PoolResidency(ctypes.Structure):
+    _fields_ = [
+        ("device_uuid", ctypes.c_ubyte * 16),
+        ("revision", ctypes.c_uint64),
+        ("host_pool", ctypes.c_uint64),
+        ("host_bytes", ctypes.c_uint64),
+        ("device_pool", ctypes.c_uint64),
+        ("held", ctypes.c_uint64 * len(_POOL_USES)),
+        ("spare_bytes", ctypes.c_uint64),
+    ]
+
+
 def _find_ffi_library() -> Path:
     from .client import _auto_configure_cublaslt_env
 
@@ -107,6 +125,10 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_backend_pool_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.dk_backend_pool_stats.restype = ctypes.c_size_t
+
+    if hasattr(lib, "dk_backend_pool_residency"):
+        lib.dk_backend_pool_residency.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PoolResidency), ctypes.c_size_t]
+        lib.dk_backend_pool_residency.restype = ctypes.c_int32
 
     if hasattr(lib, "dk_backend_memory_telemetry"):
         lib.dk_backend_memory_telemetry.argtypes = [
@@ -1099,11 +1121,36 @@ class DinksterBackend:
     def hardware_delta_bytes(self) -> int:
         return int(self._lib.dk_backend_hardware_delta_bytes(self._handle))
 
+    def pool_residency(self) -> dict[str, int | str]:
+        """Return native CUDA and host pool charges, excluding external allocations.
+
+        Group devices across workers by UUID. Within a worker keep the newest
+        revision per pool, counting the host pool once across all devices.
+        Device bytes include spares and all six usage categories.
+        """
+        if not hasattr(self._lib, "dk_backend_pool_residency"):
+            raise RuntimeError("The native library does not support pool residency")
+        snap = _PoolResidency()
+        rc = self._lib.dk_backend_pool_residency(self._handle, ctypes.byref(snap), ctypes.sizeof(snap))
+        if rc == -2:
+            raise RuntimeError("The backend could not identify a physical CUDA device")
+        if rc != 0:
+            raise RuntimeError(f"dk_backend_pool_residency failed: {rc}")
+        return {
+            "device_uuid": f"GPU-{uuid.UUID(bytes=bytes(snap.device_uuid))}",
+            "revision": snap.revision,
+            "host_pool": snap.host_pool,
+            "host_bytes": snap.host_bytes,
+            "device_pool": snap.device_pool,
+            "device_bytes": sum(snap.held) + snap.spare_bytes,
+            "spare_bytes": snap.spare_bytes,
+            **dict(zip(_POOL_USES, snap.held)),
+        }
+
     def pool_stats(self) -> dict[str, int]:
         """The state of the device memory pool this backend takes its memory from."""
         names = (
-            "weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes", "exportable_bytes",
-            "unclassified_bytes", "spare_bytes", "peak_bytes", "driver_calls", "refused", "reclaimed_bytes",
+            *_POOL_USES, "spare_bytes", "peak_bytes", "driver_calls", "refused", "reclaimed_bytes",
             "kernel_fallback_bytes", "free_bytes", "context_allocated_bytes",
         )
         values = (ctypes.c_uint64 * len(names))()

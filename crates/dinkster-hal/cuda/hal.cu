@@ -94,7 +94,6 @@ struct NvmlMemInfo {
 using NvmlInitFn = int (*)();
 using NvmlGetByUuidFn = int (*)(const char*, void**);
 using NvmlGetByPciFn = int (*)(const char*, void**);
-using NvmlGetByIdxFn = int (*)(unsigned int, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
 static void* load_dyn_symbol(void* lib, const char* sym) {
@@ -740,6 +739,7 @@ struct DkCudaContext {
 
     std::shared_ptr<DkDeviceLedger> ledger;
 
+    CUuuid uuid;
     void* nvml_lib;
     void* nvml_dev;
     NvmlGetMemFn nvml_get_mem;
@@ -829,6 +829,11 @@ int dk_cuda_device_ordinal(DkCudaContext* ctx) {
     return ctx ? ctx->device_ordinal : 0;
 }
 
+int dk_cuda_device_uuid(DkCudaContext* ctx, uint8_t* out) {
+    memcpy(out, ctx->uuid.bytes, sizeof(ctx->uuid.bytes));
+    return 0;
+}
+
 int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext** out_ctx) {
     if (!out_ctx || device_ordinal < 0) return -1;
 
@@ -838,8 +843,10 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     CUdevice cu_dev = 0;
     if (cuDeviceGet(&cu_dev, device_ordinal) != CUDA_SUCCESS) return -4;
 
-    // Probe NVML before CUDA context touches the device so baseline_used is exact!
-    // Match by PCI Bus ID first so multi-GPU / iGPU+dGPU machines never mismatch FASTEST_FIRST vs PCI order.
+    // Measure the baseline before creating the context. CUDA ordinals and
+    // NVML indices can name different cards even without CUDA_VISIBLE_DEVICES.
+    CUuuid uuid{};
+    const bool has_uuid = cuDeviceGetUuid(&uuid, cu_dev) == CUDA_SUCCESS;
 #ifdef _WIN32
     void* nvml_lib = reinterpret_cast<void*>(LoadLibraryA("nvml.dll"));
 #else
@@ -852,44 +859,21 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         auto fn_init = reinterpret_cast<NvmlInitFn>(load_dyn_symbol(nvml_lib, "nvmlInit_v2"));
         auto fn_pci = reinterpret_cast<NvmlGetByPciFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByPciBusId_v2"));
         auto fn_uuid = reinterpret_cast<NvmlGetByUuidFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByUUID"));
-        auto fn_idx = reinterpret_cast<NvmlGetByIdxFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
         nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetMemoryInfo"));
         if (fn_init && nvml_get_mem && fn_init() == 0) {
             char pci_bus_id[64] = {0};
             if (fn_pci && cuDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), cu_dev) == CUDA_SUCCESS) {
-                fn_pci(pci_bus_id, &nvml_dev);
+                if (fn_pci(pci_bus_id, &nvml_dev) != 0) nvml_dev = nullptr;
             }
-            const char* vis = getenv("CUDA_VISIBLE_DEVICES");
-            if (!nvml_dev && vis && *vis) {
-                // Advance to the `device_ordinal`-th comma-separated token in CUDA_VISIBLE_DEVICES
-                const char* cur = vis;
-                int tok_idx = 0;
-                while (*cur && tok_idx < device_ordinal) {
-                    const char* c = strchr(cur, ',');
-                    if (!c) { cur = nullptr; break; }
-                    cur = c + 1;
-                    ++tok_idx;
+            if (!nvml_dev && has_uuid && fn_uuid) {
+                char id[41] = "GPU-";
+                size_t pos = 4;
+                for (int i = 0; i < 16; ++i) {
+                    if (i == 4 || i == 6 || i == 8 || i == 10) id[pos++] = '-';
+                    snprintf(id + pos, 3, "%02x", (unsigned char)uuid.bytes[i]);
+                    pos += 2;
                 }
-                if (cur && *cur) {
-                    const char* comma = strchr(cur, ',');
-                    size_t len = comma ? (size_t)(comma - cur) : strlen(cur);
-                    char tok_buf[128] = {0};
-                    if (len > 0 && len < sizeof(tok_buf)) {
-                        memcpy(tok_buf, cur, len);
-                        if (strncmp(tok_buf, "GPU-", 4) == 0 && fn_uuid) {
-                            fn_uuid(tok_buf, &nvml_dev);
-                        } else if (fn_idx) {
-                            char* endp = nullptr;
-                            long idx_val = strtol(tok_buf, &endp, 10);
-                            if (endp && *endp == '\0' && idx_val >= 0) {
-                                fn_idx((unsigned int)idx_val, &nvml_dev);
-                            }
-                        }
-                    }
-                }
-            }
-            if (!nvml_dev && fn_idx) {
-                fn_idx((unsigned int)device_ordinal, &nvml_dev);
+                if (fn_uuid(id, &nvml_dev) != 0) nvml_dev = nullptr;
             }
             if (nvml_dev) {
                 NvmlMemInfo info{};
@@ -916,6 +900,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     ctx->sm_arch = cc_maj * 10 + cc_min;
     ctx->cu_dev = cu_dev;
     ctx->cu_ctx = cu_ctx;
+    ctx->uuid = has_uuid ? uuid : CUuuid{};
     ctx->nvml_lib = nvml_lib;
     ctx->nvml_dev = nvml_dev;
     ctx->nvml_get_mem = nvml_get_mem;
@@ -1074,6 +1059,7 @@ int dk_cuda_clone_lane(DkCudaContext* parent, DkCudaContext** out_ctx) {
     ctx->autotune_enabled = false;
     ctx->vmm_granularity = parent->vmm_granularity;
     ctx->ledger = parent->ledger;
+    ctx->uuid = parent->uuid;
     ctx->nvml_lib = nullptr;
     ctx->nvml_dev = parent->nvml_dev;
     ctx->nvml_get_mem = parent->nvml_get_mem;
