@@ -489,8 +489,12 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     );
     let pure_st = SafetensorsFile::open(&pure_f32_path).unwrap();
     assert!(!pure_st.has_mixed_non_f32_weights());
+    let mut layout = WindowBlobSink::measure();
+    pack_linear(&pure_st, "lin", DType::BF16, None, &mut layout).unwrap();
+    assert_eq!(layout.len(), n * k * 2);
     let mut pure_b = BlobBuilder::with_capacity(0);
     let pure_spec = pack_linear(&pure_st, "lin", DType::BF16, None, &mut pure_b).unwrap();
+    assert_eq!(layout.next_offset(), pure_b.next_offset());
     assert!(matches!(
         pure_spec.encoding,
         LinearEncoding::Dense {

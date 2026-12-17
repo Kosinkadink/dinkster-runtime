@@ -1858,8 +1858,7 @@ fn pack_linear_pieces(
                 (off, msc)
             } else {
                 // Push directly from zero-copy mmap slice without allocating an intermediate Vec<u8>.
-                let (off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-                par_copy_bytes(dst_q, raw_q);
+                let off = builder.push_aligned(raw_q);
                 (off, raw_sc)
             };
             let full_scales: std::borrow::Cow<'_, [f32]> = if scales.len() == 1 {
@@ -1907,15 +1906,15 @@ fn pack_linear_pieces(
                     } else {
                         let len = st.bf16_byte_len(&w_key)?;
                         let (off, dst) = builder.alloc_aligned_slice(len);
-                        st.write_bf16_into(&w_key, dst)?;
+                        if !dst.is_empty() {
+                            st.write_bf16_into(&w_key, dst)?;
+                        }
                         off
                     }
                 }
                 DType::F16 => {
                     let base = st.read_f16_bytes(&format!("{prefix}.weight"))?;
-                    let (off, dst) = builder.alloc_aligned_slice(base.len());
-                    par_copy_bytes(dst, &base);
-                    off
+                    builder.push_aligned(&base)
                 }
                 DType::F32 => {
                     let mut fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
@@ -2061,9 +2060,8 @@ fn pack_linear_pieces(
                     )
                 } else {
                     let (woff, dst_w) = builder.alloc_aligned_slice(out_features * in_features);
-                    for r in 0..out_features {
-                        dst_w[r * in_features..(r + 1) * in_features]
-                            .copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
+                    for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
+                        row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
                     }
                     let mut cropped_unsw = vec![0u8; out_features * k_blks];
                     for r in 0..out_features {
@@ -2123,7 +2121,9 @@ fn pack_linear_pieces(
                 } else {
                     let len = st.bf16_byte_len(&w_key)?;
                     let (off, dst) = builder.alloc_aligned_slice(len);
-                    st.write_bf16_into(&w_key, dst)?;
+                    if !dst.is_empty() {
+                        st.write_bf16_into(&w_key, dst)?;
+                    }
                     off
                 };
                 let bias_off = if has_bias {
@@ -2167,8 +2167,10 @@ fn pack_linear_pieces(
         QuantSpec::NvFp4 { full_precision_mm } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-            // Convert ComfyUI `hi_first` -> hardware `lo_first` once at load time!
-            swap_nibbles_into(raw_q, dst_q);
+            if !dst_q.is_empty() {
+                // ComfyUI stores the high nibble first; hardware reads the low nibble first.
+                swap_nibbles_into(raw_q, dst_q);
+            }
 
             let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
             let unsw_bs = unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16);
