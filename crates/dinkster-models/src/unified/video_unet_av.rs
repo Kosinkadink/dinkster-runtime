@@ -1900,7 +1900,7 @@ impl UnifiedMiniMaxH3Model {
             r
         } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
             // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
-            let fp = hash_f32_slice_fast(&cond.context_f32);
+            let fp = crate::conditioning_key::<f32>(&cond.context_f32);
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -1924,7 +1924,7 @@ impl UnifiedMiniMaxH3Model {
             if cond.s_txt == 0 || cond.context_f32.is_empty() {
                 bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
             }
-            let fp = hash_f32_slice_fast(&cond.context_f32);
+            let fp = crate::conditioning_key::<f32>(&cond.context_f32);
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -2515,7 +2515,7 @@ impl UnifiedLtx2Model {
         if cond.s_txt == 0 || cond.context_f32.is_empty() {
             bail!("LTX-2.5 requires non-empty text context embeddings");
         }
-        let fp = hash_f32_slice_fast(&cond.context_f32);
+        let fp = crate::conditioning_key::<f32>(&cond.context_f32);
         if let Some((_, _, _, vc, ac, ct)) = self
             .ctx_cache
             .iter()

@@ -4735,13 +4735,7 @@ impl ConvUNetEngine {
             );
         }
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        // Fast FNV-1a sample fingerprint
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let fp = crate::conditioning_key(&ctx_bf16);
 
         let stream = self.backend.compute_stream();
         let x_vmm = VmmAllocation::alloc(&self.backend, x_nchw.len() * 4)?;

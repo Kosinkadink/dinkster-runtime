@@ -3725,12 +3725,7 @@ impl WanEngine {
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
 
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let fp = crate::conditioning_key(&ctx_bf16);
         let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
         ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
 
@@ -3795,12 +3790,7 @@ impl WanEngine {
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
 
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let fp = crate::conditioning_key(&ctx_bf16);
         let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
         ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
 
@@ -3928,12 +3918,11 @@ impl WanConditioning {
         s_clip: usize,
     ) -> Self {
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let text_key = crate::conditioning_key(&ctx_bf16);
+        let fp = match clip_f32 {
+            Some(clip) => crate::conditioning_key(&[text_key, crate::conditioning_key(clip)]),
+            None => text_key,
+        };
         Self {
             context_bf16: Arc::new(ctx_bf16),
             b_ctx,
@@ -3944,6 +3933,20 @@ impl WanConditioning {
             s_clip,
         }
     }
+}
+
+#[test]
+fn wan_context_distinguishes_edits_to_text_and_image_embeddings() {
+    let key =
+        |text: &[f32], image: &[f32]| WanConditioning::from_f32(text, 1, 1, Some(image), 1).ctx_fp;
+    let mut text = vec![0.0; 4096];
+    let mut image = vec![0.0; 1280];
+    let initial = key(&text, &image);
+    text[103] = 1.0;
+    let edited = key(&text, &image);
+    assert_ne!(initial, edited);
+    image[103] = 1.0;
+    assert_ne!(edited, key(&text, &image));
 }
 
 struct WanRankWorker {

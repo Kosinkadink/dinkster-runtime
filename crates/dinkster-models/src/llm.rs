@@ -1,27 +1,8 @@
-//! SOTA Native Autoregressive LLM / VLM Text Decode Engine (`Qwen3LlmModel`).
-//.
-//! Supports `Qwen3` (`0.6B` / `1.7B` / `4B` / `8B` / `14B` / `32B`), `Qwen3-VL` (`2B` / `4B` / `8B` / `32B`),
-//! `Qwen2.5`, and `Llama-3` / `Mistral` architectures in both **Dense `BF16`** and **`INT8 ConvRot`**.
-//.
-//! Key performance innovations over ComfyUI / `dinkster-inference` (`llama.py`):
-//! 1. **Sibling Weight Fusion (`[q_proj, k_proj, v_proj]` & `[gate_proj, up_proj]`)** for both `BF16` and `INT8 ConvRot`
-//!    (whereas `dinkster-inference` falls back to 5 separate `cuBLAS` `M=1` GEMMs per layer on `BF16` `Qwen3-4B`).
-//! 2. **Bandwidth-Optimal Fused `M=1` `BF16` & `INT8 ConvRot` GEMV Kernels** (`dk_bf16_gemv_fused` &
-//!    `dk_int8_gemv_convrot_fused`), folding `RMSNorm` / `SwiGLU` prologues and `AddResidual` epilogues directly
-//!    into shared-memory 128-bit `uint4`/`int4` streaming GEMVs (including fusing `final_norm` into `lm_head`).
-//! 3. **Tensor-Core GQA Split-KV FlashDecoding** (`dk_fa2_splitkv_decode`) with `seqlenq_ngroups_swapped`,
-//!    device-resident `*cache_pos_dev`, and fused `K_new`/`V_new` KV-cache append (`0` LSE HBM writes).
-//! 4. **On-Device Parallel Token Sampler** (`dk_llm_sample_token_bf16`: deterministic Greedy Argmax or
-//!    `Temperature + Top-K + Top-P` nucleus sampling) updating `*cur_tok_dev`, `gen_ids_dev[*step]`, and `*cache_pos_dev += 1` on GPU.
-//! 5. **Single Whole-Model `CudaGraph` Decode**: When all layers reside in VMM (`>= 12 GiB` for `4B`/`8B`),
-//!    all 36 layers + embedding gather + `final_norm` + `lm_head` + token sampler capture into **ONE single `CUgraph`**
-//!    replayed `N - 1` times back-to-back on the CUDA stream (`0` Python per-token overhead, `0` `.item()` stream stalls).
-//!    Under tight `8 GiB` VRAM budgets, `BlockStreamer` automatically streams tail blocks with per-block `CUgraph`s.
-//! 6. **FP32 activations** for the whole model of BF16 or GGUF weights on CUDA and the CPU
-//!    (`keeps_f32_activations`): the hidden states, every projection and the logits stay FP32 from
-//!    the embedding to the sampler, as in llama.cpp and PyTorch, and only attention's queries, keys,
-//!    values and output and the KV cache are FP16. Shards of a workgroup and the other weight
-//!    encodings round every activation to BF16.
+//! Prompt prefill and autoregressive decoding for `Qwen3LlmModel`.
+//!
+//! A model owns either the whole network or one shard of a `Qwen3LlmWorkgroup`.
+//! Each generation holds its KV cache and scratch space until the last token. To reuse
+//! a prefix across calls, capture a `LlmPrefixKvSnapshot` before releasing that state.
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
@@ -858,11 +839,6 @@ struct ShardCore {
     /// embedding to the sampler, with attention and the KV cache in FP16
     /// (`keeps_f32_activations`). Otherwise every activation is rounded to BF16.
     f32_acts: bool,
-    /// How a prompt's matrix products read their FP32 input on a GPU: as one matrix of 16-bit
-    /// floats for one product (`F32ProductInput::RoundedTo16Bits`), or under
-    /// `DK_EXACT_PREFILL` to 16 significant bits for two. The hidden states, the sums and the outputs are FP32 either way, and a decode
-    /// step rounds nothing.
-    prefill_input: F32ProductInput,
     /// `[layers, 2, max_seq_len, num_kv_heads, head_dim]` of 16-bit floats for the shard's
     /// layers: FP16 with `f32_acts`, else BF16. Like
     /// `ws`, mapped while a call runs (`take_scratch`) and idle between calls, when it goes
@@ -1526,7 +1502,7 @@ impl ShardCore {
                 std::ptr::null_mut(),
                 qkv.add(r0 * qkv_dim * 4) as *mut c_void,
                 scratch,
-                self.prefill_input,
+                F32ProductInput::RoundedTo16Bits,
             )?;
         }
 
@@ -1637,7 +1613,7 @@ impl ShardCore {
                 h_chunk,
                 h_chunk,
                 scratch,
-                self.prefill_input,
+                F32ProductInput::RoundedTo16Bits,
             )?;
             exec_linear_over_f32(
                 be,
@@ -1652,7 +1628,7 @@ impl ShardCore {
                 std::ptr::null_mut(),
                 gate_up,
                 scratch,
-                self.prefill_input,
+                F32ProductInput::RoundedTo16Bits,
             )?;
             exec_linear_over_f32(
                 be,
@@ -1667,7 +1643,7 @@ impl ShardCore {
                 h_chunk,
                 h_chunk,
                 scratch,
-                self.prefill_input,
+                F32ProductInput::RoundedTo16Bits,
             )?;
         }
         Ok(())
@@ -1866,17 +1842,13 @@ impl ShardCore {
     }
 }
 
-/// Whether the whole model of these layers and this head keeps its activations in FP32, as
-/// llama.cpp and PyTorch do for a model of 16-bit or GGUF weights: every matrix is BF16 or
-/// GGUF blocks, read as stored, on a backend that has the FP32 kernels. The others, and any
-/// model under `DK_BF16_ACTIVATIONS`, round every activation to BF16.
+/// The entire path from embedding to output head must support FP32 activations.
 fn keeps_f32_activations(
     backend: &CudaBackend,
     specs: &[LlmBlockSpec],
     head: &LlmHeadPart,
 ) -> bool {
     matches!(backend.kind(), BackendKind::Cuda | BackendKind::Cpu)
-        && std::env::var_os("DK_BF16_ACTIVATIONS").is_none()
         && specs.iter().all(|sp| {
             [&sp.qkv, &sp.o_proj, &sp.gate_up, &sp.down_proj]
                 .into_iter()
@@ -1965,6 +1937,7 @@ struct StageCall {
 /// holds everything (`load`).
 pub struct Qwen3LlmModel {
     backend: Arc<CudaBackend>,
+    prefix_owner: Arc<()>,
     /// The whole model's shapes.
     cfg: LlmArchConfig,
     /// The decoder layers this shard holds.
@@ -2126,6 +2099,7 @@ impl Qwen3LlmModel {
 
         let mut model = Self {
             backend: Arc::clone(backend),
+            prefix_owner: Arc::new(()),
             cfg,
             layers,
             core: ShardCore {
@@ -2135,11 +2109,6 @@ impl Qwen3LlmModel {
                 head,
                 specs,
                 f32_acts,
-                prefill_input: if std::env::var_os("DK_EXACT_PREFILL").is_some() {
-                    F32ProductInput::Exact
-                } else {
-                    F32ProductInput::RoundedTo16Bits
-                },
                 kv_cache_gpu: ManagedWorkspace::new(backend),
                 layer_kv_stride_elems,
                 ws: ManagedWorkspace::new(backend),
@@ -2982,7 +2951,7 @@ impl Qwen3LlmModel {
         let n = stages.len();
         let last = n - 1;
         let rows = prompt_ids.len();
-        let prefix_len = prefix.map_or(0, |snap| snap.prefix_ids.len());
+        let prefix_len = prefix.map_or(0, |snap| snap.len);
         let max_new = sampling.max_new_tokens;
         stages[0].check_call_lengths(prefix_len, rows, max_new, prefix.is_some())?;
 
@@ -3124,10 +3093,15 @@ impl Qwen3LlmModel {
             layer_kv.push((k_vec, v_vec));
         }
         Ok(LlmPrefixKvSnapshot {
-            prefix_ids: prefix_ids.to_vec(),
-            kv_dim,
-            kv_dtype: core.kv_dtype(),
-            layer_kv,
+            len: p_len,
+            kv: crate::PrefixKv::capture(
+                &self.prefix_owner,
+                core.kv_dtype(),
+                p_len,
+                kv_dim,
+                self.cfg.num_layers,
+                layer_kv,
+            )?,
         })
     }
 
@@ -3136,7 +3110,7 @@ impl Qwen3LlmModel {
     fn restore_prefix_kv(&self, snap: &LlmPrefixKvSnapshot) -> Result<()> {
         let stream = self.backend.compute_stream();
         let half_bytes = self.core.layer_kv_stride_elems * 2;
-        for (bi, (k_bytes, v_bytes)) in snap.layer_kv[self.layers.clone()].iter().enumerate() {
+        for (bi, (k_bytes, v_bytes)) in snap.kv.layers[self.layers.clone()].iter().enumerate() {
             self.core
                 .kv_cache_gpu
                 .copy_from_host_async(bi * 2 * half_bytes, k_bytes, stream)?;
@@ -3158,20 +3132,7 @@ impl Qwen3LlmModel {
         sampling: &LlmSamplingParams,
     ) -> Result<LlmGenerateResult> {
         self.require_whole_model("generate_with_prefix_kv")?;
-        if snap.layer_kv.len() != self.cfg.num_layers {
-            bail!(
-                "Prefix KV snapshot layer count {} != model layers {}",
-                snap.layer_kv.len(),
-                self.cfg.num_layers
-            );
-        }
-        if snap.kv_dtype != self.core.kv_dtype() {
-            bail!(
-                "the prefix's keys and values are {:?}, and this model attends in {:?}",
-                snap.kv_dtype,
-                self.core.kv_dtype()
-            );
-        }
+        snap.kv.check(&self.prefix_owner, self.core.kv_dtype())?;
         Self::run_stages(
             std::slice::from_mut(self),
             None,
@@ -3185,11 +3146,8 @@ impl Qwen3LlmModel {
 
 #[derive(Debug, Clone)]
 pub struct LlmPrefixKvSnapshot {
-    pub prefix_ids: Vec<i32>,
-    pub kv_dim: usize,
-    /// 16-bit float type of `layer_kv`: the one the model that captured the prefix attends in.
-    pub kv_dtype: DType,
-    pub layer_kv: Vec<(Vec<u8>, Vec<u8>)>,
+    len: usize,
+    kv: crate::PrefixKv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

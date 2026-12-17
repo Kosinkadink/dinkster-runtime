@@ -2536,108 +2536,34 @@ fn h3_cond_fingerprint(
     aud_t: usize,
     cond: &H3Conditioning,
 ) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |acc: &mut u64, v: u64| {
-        *acc ^= v;
-        *acc = acc.wrapping_mul(0x1000_0000_01b3);
-    };
-    mix(&mut h, text_len as u64);
-    mix(&mut h, vid_t as u64);
-    mix(&mut h, orig_h as u64);
-    mix(&mut h, orig_w as u64);
-    mix(&mut h, aud_t as u64);
-    mix(&mut h, cond.seed);
-    mix(&mut h, cond.visual_cond_noise_aug.to_bits() as u64);
-    mix(&mut h, cond.audio_cond_noise_aug.to_bits() as u64);
-    if let Some(((yp, xp), (fh, fw))) = cond.spatial_tile_view {
-        mix(
-            &mut h,
-            ((yp as u64) << 48) | ((xp as u64) << 32) | ((fh as u64) << 16) | (fw as u64),
-        );
-    } else {
-        mix(&mut h, u64::MAX);
-    }
-    mix(&mut h, cond.keyframes.len() as u64);
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let key = |v: &Option<Vec<f32>>| v.as_deref().map(crate::conditioning_key);
+    (text_len, vid_t, orig_h, orig_w, aud_t).hash(&mut h);
+    cond.seed.hash(&mut h);
+    cond.visual_cond_noise_aug.to_bits().hash(&mut h);
+    cond.audio_cond_noise_aug.to_bits().hash(&mut h);
+    cond.spatial_tile_view.hash(&mut h);
+    cond.keyframes.len().hash(&mut h);
     for kf in &cond.keyframes {
-        mix(&mut h, kf.resolved_frame_index.to_bits());
-        mix(
-            &mut h,
-            ((kf.vt as u64) << 32) | ((kf.lat_h as u64) << 16) | (kf.lat_w as u64),
-        );
-        mix(&mut h, kf.rt as u64);
-        if let Some(ref vl) = kf.video_latent {
-            mix(&mut h, vl.len() as u64);
-            if !vl.is_empty() {
-                mix(
-                    &mut h,
-                    (vl[0].to_bits() as u64) << 32 | (vl[vl.len() / 2].to_bits() as u64),
-                );
-            }
-        }
-        if let Some(ref al) = kf.audio_latent {
-            mix(&mut h, al.len() as u64);
-            if !al.is_empty() {
-                mix(&mut h, al[0].to_bits() as u64);
-            }
-        }
+        kf.resolved_frame_index.to_bits().hash(&mut h);
+        (kf.vt, kf.lat_h, kf.lat_w, kf.rt).hash(&mut h);
+        key(&kf.video_latent).hash(&mut h);
+        key(&kf.audio_latent).hash(&mut h);
     }
-    mix(&mut h, cond.refs.len() as u64);
+    cond.refs.len().hash(&mut h);
     for r in &cond.refs {
-        mix(&mut h, r.kind as u64);
-        mix(
-            &mut h,
-            ((r.latent_t as u64) << 32) | ((r.latent_h as u64) << 16) | (r.latent_w as u64),
-        );
-        mix(&mut h, r.ref_audio_t as u64);
-        match r.sparse_prune_ratio {
-            Some(pr) => {
-                mix(&mut h, 1);
-                mix(&mut h, pr.to_bits() as u64);
-            }
-            None => mix(&mut h, 0),
-        }
-        match &r.keep_token_indices {
-            Some(keep) => {
-                mix(&mut h, (keep.len() as u64) | (1u64 << 62));
-                let step = (keep.len() / 32).max(1);
-                for &idx in keep.iter().step_by(step) {
-                    mix(&mut h, idx as u64);
-                }
-            }
-            None => mix(&mut h, 0),
-        }
-        if let Some(ref vl) = r.video_latent {
-            mix(&mut h, vl.len() as u64);
-            let step = (vl.len() / 16).max(1);
-            for &v in vl.iter().step_by(step) {
-                mix(&mut h, v.to_bits() as u64);
-            }
-        }
-        if let Some(ref al) = r.audio_latent {
-            mix(&mut h, al.len() as u64);
-            let step = (al.len() / 16).max(1);
-            for &v in al.iter().step_by(step) {
-                mix(&mut h, v.to_bits() as u64);
-            }
-        }
+        (r.kind as u8).hash(&mut h);
+        (r.latent_t, r.latent_h, r.latent_w, r.ref_audio_t).hash(&mut h);
+        r.sparse_prune_ratio.map(f32::to_bits).hash(&mut h);
+        r.keep_token_indices.hash(&mut h);
+        key(&r.video_latent).hash(&mut h);
+        key(&r.audio_latent).hash(&mut h);
     }
-    mix(
-        &mut h,
-        ((cond.denoise_mask_h as u64) << 16) | (cond.denoise_mask_w as u64),
-    );
-    if let Some(ref dm) = cond.denoise_mask {
-        mix(&mut h, dm.len() as u64);
-        if !dm.is_empty() {
-            mix(
-                &mut h,
-                (dm[0].to_bits() as u64) << 32 | (dm[dm.len() - 1].to_bits() as u64),
-            );
-        }
-    }
-    if let Some(ref adm) = cond.audio_denoise_mask {
-        mix(&mut h, adm.len() as u64);
-    }
-    h
+    (cond.denoise_mask_h, cond.denoise_mask_w).hash(&mut h);
+    key(&cond.denoise_mask).hash(&mut h);
+    key(&cond.audio_denoise_mask).hash(&mut h);
+    h.finish()
 }
 
 /// Pure single-step conditioning payload passed into `MiniMaxH3Model` via `DiffusionVelocityModel` / `CFGGuider`.

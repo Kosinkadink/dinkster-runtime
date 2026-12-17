@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -1433,8 +1434,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._queued_sigmas: set[float] = set()
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
-        self._cached_ctx_entry: dict[Any, tuple[Any, int]] = {}
-        self._cached_tags_entry: dict[Any, Any] = {}
         self._refined_text_cache: dict[Any, Any] = {}
         self._init_unified_state()
 
@@ -1580,18 +1579,15 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         import torch
 
         t_bf16 = qwen_hidden_torch.detach().to(device="cpu", dtype=torch.bfloat16)
-        t_cpu = t_bf16.to(dtype=torch.float32).contiguous()
-        if t_cpu.ndim == 3:
-            t_cpu = t_cpu[0]
-        flat = t_bf16.reshape(-1).view(torch.uint16)
-        n_el = int(flat.numel())
-        head_b = flat[: min(16, n_el)].numpy().tobytes()
-        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
+        if t_bf16.ndim == 3:
+            t_bf16 = t_bf16[0]
+        digest = hashlib.sha256(t_bf16.contiguous().view(torch.uint8).numpy()).digest()
         ref_sig = self._refiner_lora_state[0] if self._refiner_lora_state is not None else None
-        cache_key = (tuple(t_cpu.shape), head_b, tail_b, ref_sig, self._lora_b)
+        cache_key = (tuple(t_bf16.shape), digest, ref_sig, self._lora_b)
         if cache_key in self._refined_text_cache:
-            return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device)
+            return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device, copy=True)
 
+        t_cpu = t_bf16.to(dtype=torch.float32).contiguous()
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
         if self._refiner_lora_state is not None:
@@ -1631,7 +1627,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if len(self._refined_text_cache) >= 16:
             self._refined_text_cache.pop(next(iter(self._refined_text_cache)))
         self._refined_text_cache[cache_key] = refined_cpu
-        return refined_cpu.to(device=qwen_hidden_torch.device)
+        return refined_cpu.to(device=qwen_hidden_torch.device, copy=True)
 
     def forward_velocity(
         self,
@@ -1653,29 +1649,15 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        if ctx_id in self._cached_ctx_entry:
-            ctx_u8, text_len = self._cached_ctx_entry[ctx_id]
-        else:
-            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-            if ctx_cpu.ndim == 3:
-                ctx_cpu = ctx_cpu[0]
-            text_len = int(ctx_cpu.shape[0])
-            ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
-            if len(self._cached_ctx_entry) >= 16:
-                self._cached_ctx_entry.pop(next(iter(self._cached_ctx_entry)))
-            self._cached_ctx_entry[ctx_id] = (ctx_u8, text_len)
+        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        if ctx_cpu.ndim == 3:
+            ctx_cpu = ctx_cpu[0]
+        text_len = int(ctx_cpu.shape[0])
+        ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
 
         tags_t = payload.get("text_token_tags")
         if tags_t is not None:
-            t_id = (int(tags_t.data_ptr()), int(tags_t.numel()))
-            if t_id in self._cached_tags_entry:
-                tags_cpu = self._cached_tags_entry[t_id]
-            else:
-                tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
-                if len(self._cached_tags_entry) >= 16:
-                    self._cached_tags_entry.pop(next(iter(self._cached_tags_entry)))
-                self._cached_tags_entry[t_id] = tags_cpu
+            tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
         else:
             tags_cpu = torch.ones((text_len,), dtype=torch.int64, device="cpu")
 
@@ -1783,7 +1765,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         )
         self._ensure_resumed_for_forward()
 
-        # Zero-Copy GPU Device-Pointer fast path whenever `video_x` is on CUDA and non-windowed!
         dt_code = _torch_dtype_code(vid_dtype)
         if video_x.is_cuda and window_meta is None and dt_code >= 0:
             vx_dev = video_x.detach().contiguous()
@@ -1898,7 +1879,6 @@ class DinksterLtx2Engine:
         self._init_ctx_tok = int(init_ctx_tok)
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
-        self._cached_ctx_entries: dict[Any, tuple[Any, Any, int]] = {}
         self._preproc_text_cache: dict[Any, Any] = {}
         self._pending_sigmas: list[float] | None = None
 
@@ -1954,13 +1934,9 @@ class DinksterLtx2Engine:
         c_cpu = context_torch.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if c_cpu.ndim == 3:
             c_cpu = c_cpu[0]
-        flat = c_cpu.reshape(-1)
-        n_el = int(flat.numel())
-        head_b = flat[: min(16, n_el)].numpy().tobytes()
-        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
-        cache_key = (tuple(c_cpu.shape), head_b, tail_b)
+        cache_key = (tuple(c_cpu.shape), hashlib.sha256(c_cpu.numpy()).digest())
         if cache_key in self._preproc_text_cache:
-            return self._preproc_text_cache[cache_key].to(device=context_torch.device)
+            return self._preproc_text_cache[cache_key].to(device=context_torch.device, copy=True)
 
         t_in = int(c_cpu.shape[0])
         s_conn = math.ceil(max(1024, t_in) / 128) * 128
@@ -1996,7 +1972,7 @@ class DinksterLtx2Engine:
         if len(self._preproc_text_cache) >= 16:
             self._preproc_text_cache.pop(next(iter(self._preproc_text_cache)))
         self._preproc_text_cache[cache_key] = cat_cpu
-        return cat_cpu.to(device=context_torch.device)
+        return cat_cpu.to(device=context_torch.device, copy=True)
 
     @property
     def mapped_vmm_bytes(self) -> int:
@@ -2019,23 +1995,15 @@ class DinksterLtx2Engine:
         return int(mapped.value)
 
     def _context_bytes(self, context_bf16: Any) -> tuple[Any, Any, int]:
-        """The video and audio halves of one sample's text context as host bytes, cached."""
+        """The video and audio halves of one sample's text context as host bytes."""
         import torch
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        cached = self._cached_ctx_entries.get(ctx_id)
-        if cached is not None:
-            return cached
         ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         if ctx_cpu.ndim == 3:
             ctx_cpu = ctx_cpu[0]
         ctx_tok = int(ctx_cpu.shape[0])
         v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
         a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
-        # One entry per batch lane; the oldest goes first.
-        if len(self._cached_ctx_entries) >= 16:
-            self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
-        self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
         return v_ctx_u8, a_ctx_u8, ctx_tok
 
     def forward_velocity_lanes(
@@ -2222,7 +2190,7 @@ class DinksterLtx2Engine:
 
 
 class DinksterLlmEngine:
-    """SOTA Autoregressive LLM / VLM Decode Engine wrapping `Qwen3LlmModel` over C-ABI."""
+    """Runs autoregressive decoding through the native `Qwen3LlmModel` API."""
 
     def __init__(
         self,
@@ -2972,8 +2940,7 @@ def create_dinkster_lora_hook(
     keyframes: Any = None,
 ) -> Any:
     """Creates a ComfyUI `HookGroup` containing a `WeightHook` backed directly by `lora_path` on disk.
-    Avoids loading LoRA tensors into Python RAM when `strength_clip == 0` while remaining 100% compatible
-    with `comfy.hooks.set_hooks_for_conditioning`, `HookKeyframeGroup`, and `ConditioningSetProperties`."""
+    The hook does not load LoRA tensors into Python when `strength_clip == 0`."""
     try:
         import comfy.hooks as c_hooks
         import comfy.utils as c_utils
@@ -4340,9 +4307,7 @@ def patch_dinkster_model(
             engine._ensure_loaded()
             return model.model, conds, aux_models
 
-        # Pre-refine / pre-connect text conditioning BEFORE loading all DiT blocks into VMM so transient
-        # connector/refiner VMM buffers (1.0-1.6 GiB) run when VMM usage is 0 MiB and never collide with
-        # full 50/50 or 48/48 DiT block residency under a 24 GiB budget!
+        # Run the text connector or refiner before loading DiT blocks to reduce peak device memory.
         if isinstance(conds, dict):
             for cond_list in conds.values():
                 if not isinstance(cond_list, (list, tuple)):
@@ -4424,9 +4389,7 @@ def patch_dinkster_model(
         if control is not None or t_opts.get("patches") or t_opts.get("patches_replace"):
             return _stock_forward(executor, x, timesteps, context, y, control, t_opts, **kwargs)
         cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
-        # Collapse ComfyUI's frame-repeated `[B_cond * F, L, D]` context back to `[B_cond, L, D]`
-        # whenever each conditioning lane has a uniform (`shape[0] == 1`) text embedding, enabling
-        # 100% static `K_ctx/V_ctx` hoisting + zero-copy `k_stride_b = 0` broadcast across all windows!
+        # Uniform lanes can share one text embedding across frames and windows.
         if (
             run_state["single_cond_pair"]
             and run_state["uniform_frame_ctx"]
@@ -5324,7 +5287,7 @@ class DinksterMiniMaxVideoVaeDecoder:
 
 
 class DinksterQwen3VlPrefixCache:
-    """Opaque device-resident prefix KV cache handle for `DinksterQwen3VlEncoder`."""
+    """Host snapshot of one encoder's hidden states, keys and values. Release with close()."""
 
     def __init__(self, lib: ctypes.CDLL, handle: int, prefix_len: int) -> None:
         self._lib = lib
@@ -5341,7 +5304,7 @@ class DinksterQwen3VlPrefixCache:
 
 
 class DinksterQwen3VlEncoder:
-    """Native 4-bit / 8-bit / BF16 Qwen3-VL encoder with `< 30 ms` persistent prefix KV caching & VMM stage parking."""
+    """Qwen3-VL encoder with reusable prefixes bound to this encoder instance."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
@@ -5362,18 +5325,26 @@ class DinksterQwen3VlEncoder:
     def __del__(self) -> None:
         self.close()
 
+    @staticmethod
+    def _token_buffers(ids: list[int], tags: list[int] | None) -> tuple[Any, Any]:
+        # The native call takes one length for both arrays. Empty suffixes still need
+        # valid pointers for Rust's zero-length slices.
+        n = len(ids)
+        if tags is not None and len(tags) != n:
+            raise ValueError("Expected one modality tag per token")
+        tokens = ctypes.c_int64 * n
+        return tokens(*ids), tokens(*([1] * n if tags is None else tags))
+
     def encode(self, token_ids: list[int], modality_tags: list[int] | None = None) -> Any:
         import torch
 
         n = len(token_ids)
-        tags = modality_tags if modality_tags is not None else [1] * n
-        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(token_ids, modality_tags)
         out = torch.empty((n, self.hidden_size), dtype=torch.float32)
         rc = self._lib.dk_qwen3vl_encoder_encode(
             self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             n,
             ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
             out.numel(),
@@ -5397,8 +5368,7 @@ class DinksterQwen3VlEncoder:
         import torch
 
         n = len(token_ids)
-        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(modality_tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(token_ids, modality_tags)
         count = len(images)
         size_array = ctypes.c_size_t * count
         index = size_array(*[int(im[0]) for im in images])
@@ -5410,8 +5380,8 @@ class DinksterQwen3VlEncoder:
         out = torch.empty((n, self.hidden_size), dtype=torch.float32)
         rc = self._lib.dk_qwen3vl_encoder_encode_images(
             self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             n,
             count,
             index,
@@ -5431,16 +5401,12 @@ class DinksterQwen3VlEncoder:
         prefix_ids: list[int],
         prefix_tags: list[int] | None = None,
     ) -> DinksterQwen3VlPrefixCache:
-        import torch
-
         n = len(prefix_ids)
-        tags = prefix_tags if prefix_tags is not None else [1] * n
-        ids_t = torch.tensor(prefix_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(prefix_ids, prefix_tags)
         ph = self._lib.dk_qwen3vl_encoder_cache_prefix(
             self._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             n,
         )
         if not ph:
@@ -5457,15 +5423,13 @@ class DinksterQwen3VlEncoder:
 
         sn = len(suffix_ids)
         total_n = prefix.prefix_len + sn
-        tags = suffix_tags if suffix_tags is not None else [1] * sn
-        ids_t = torch.tensor(suffix_ids, dtype=torch.int64).contiguous()
-        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ids, tags = self._token_buffers(suffix_ids, suffix_tags)
         out = torch.empty((total_n, self.hidden_size), dtype=torch.float32)
         rc = self._lib.dk_qwen3vl_encoder_encode_with_prefix(
             self._handle,
             prefix._handle,
-            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
-            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ids,
+            tags,
             sn,
             ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
             out.numel(),

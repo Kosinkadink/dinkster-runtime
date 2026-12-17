@@ -1,14 +1,5 @@
-//! Qwen3 / Qwen3-VL Text Conditioning Encoder (50-layer MiniMax H3 32B & 36-layer 8B/9B variants).
-//.
-//! Architectural highlights:
-//! - Supports `BF16`, `FP8 E4M3`, `INT8 ConvRot`, `W4A8 ConvRot`, `NVFP4`, `NVFP4-AWQ` (`pre_quant_scale`),
-//!   and `SVDQuant` checkpoints with exact tight per-layer VMM byte reservation (`~12.0 GiB` for 32B `NVFP4-AWQ`,
-//!   keeping all `50/50` layers 100% resident inside a single `24 GiB` GPU).
-//! - Activations in FP32 over weights as the checkpoint stores them, as PyTorch computes a text
-//!   encoder, where `keeps_f32_activations` holds; BF16 activations elsewhere.
-//! - Direct zero-VRAM CPU mmap gather on `embed_tokens.weight` across `BF16`/`F16`/`F32`, `FP8 E4M3`, and `INT8 ConvRot`.
-//! - Persistent `Qwen3VlEncoder` with `Qwen3VlPrefixCache` (`cache_prefix` + `encode_with_prefix` for sub-30 ms
-//!   prefix-cached prompt conditioning) and `ParkableStage` integration with `VramOrchestrator`.
+//! Qwen3 and Qwen3-VL text conditioning. `Qwen3VlPrefixCache` retains the hidden
+//! states, keys and values of a shared prompt prefix so only its suffix needs encoding.
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::multigpu::MultiGpuCommClique;
@@ -931,14 +922,10 @@ unsafe fn add_deepstack_f32(
     }
 }
 
-/// Whether an encoder of these layers keeps its activations in FP32, as PyTorch does: every
-/// layer's weights are BF16 or decode to BF16 a tile at a time, on one device whose backend
-/// has the FP32 kernels. The others, and any encoder under `DK_BF16_ACTIVATIONS`, round
-/// every activation to BF16.
+/// FP32 activations require a single device and compatible projections in every layer.
 fn keeps_f32_activations(backend: &CudaBackend, specs: &[QwenBlockSpec], tp: TpShardConfig) -> bool {
     !tp.is_sharded()
         && matches!(backend.kind(), BackendKind::Cuda | BackendKind::Cpu)
-        && std::env::var_os("DK_BF16_ACTIVATIONS").is_none()
         && specs.iter().all(|sp| {
             [&sp.qkv, &sp.o_proj, &sp.gate_up, &sp.down_proj]
                 .into_iter()
@@ -948,21 +935,16 @@ fn keeps_f32_activations(backend: &CudaBackend, specs: &[QwenBlockSpec], tp: TpS
 
 #[derive(Debug, Clone)]
 pub struct Qwen3VlPrefixCache {
-    pub prefix_token_ids: Vec<i64>,
-    pub prefix_token_tags: Vec<i64>,
-    pub prefix_hidden_states: Vec<f32>,
-    pub kv_dim: usize,
-    /// 16-bit float type of `layer_kv`: the one the encoder that cached the prefix attends in.
-    pub kv_dtype: DType,
-    /// Each layer's keys and values over the prefix.
-    pub layer_kv: Vec<(Vec<u8>, Vec<u8>)>,
+    prefix_token_ids: Vec<i64>,
+    prefix_token_tags: Vec<i64>,
+    prefix_hidden_states: Vec<f32>,
+    kv: crate::PrefixKv,
 }
 
-/// Persistent `Qwen3` / `Qwen3-VL` Text Encoder keeping resident 4-bit / 8-bit / BF16 blocks in VMM across prompts,
-/// supporting sub-30 ms system-template prefix KV caching (`cache_prefix` + `encode_with_prefix`), and
-/// participating in `VramOrchestrator` multi-stage `park_to_host()` / `resume_to_gpu()`.
+/// A text encoder that can park its weights between prompts.
 pub struct Qwen3VlEncoder {
     backend: Arc<CudaBackend>,
+    prefix_owner: Arc<()>,
     ckpt_path: PathBuf,
     st: SafetensorsFile,
     arch: QwenEncoderArch,
@@ -1000,6 +982,7 @@ impl Qwen3VlEncoder {
         };
         Ok(Self {
             backend: Arc::clone(backend),
+            prefix_owner: Arc::new(()),
             ckpt_path: ckpt_buf,
             st,
             arch,
@@ -1054,6 +1037,7 @@ impl Qwen3VlEncoder {
         .context("Failed to stream-build TP-sharded Qwen3-VL encoder blocks")?;
         Ok(Self {
             backend: Arc::clone(backend),
+            prefix_owner: Arc::new(()),
             ckpt_path: ckpt_buf,
             st,
             arch,
@@ -1099,6 +1083,7 @@ impl Qwen3VlEncoder {
         };
         Ok(Self {
             backend: Arc::clone(backend),
+            prefix_owner: Arc::new(()),
             ckpt_path: ckpt_buf,
             st,
             arch,
@@ -2327,14 +2312,22 @@ impl Qwen3VlEncoder {
         prefix_ids: &[i64],
         prefix_tags: &[i64],
     ) -> Result<Qwen3VlPrefixCache> {
+        if prefix_ids.len() != prefix_tags.len() {
+            bail!("expected one tag per prefix token");
+        }
         let (out, kv_opt) = self.encode_internal(prefix_ids, prefix_tags, None, true, &[])?;
         Ok(Qwen3VlPrefixCache {
             prefix_token_ids: out.token_ids,
             prefix_token_tags: out.token_tags,
             prefix_hidden_states: out.hidden_states,
-            kv_dim: self.arch.num_kv_heads * self.arch.head_dim,
-            kv_dtype: self.kv_dtype(),
-            layer_kv: kv_opt.unwrap(),
+            kv: crate::PrefixKv::capture(
+                &self.prefix_owner,
+                self.kv_dtype(),
+                prefix_ids.len(),
+                self.arch.num_kv_heads * self.arch.head_dim,
+                self.specs.len(),
+                kv_opt.context("encoder did not capture prefix keys and values")?,
+            )?,
         })
     }
 
@@ -2346,6 +2339,10 @@ impl Qwen3VlEncoder {
         suffix_ids: &[i64],
         suffix_tags: &[i64],
     ) -> Result<TextEncodeOutput> {
+        prefix.kv.check(&self.prefix_owner, self.kv_dtype())?;
+        if suffix_ids.len() != suffix_tags.len() {
+            bail!("expected one tag per suffix token");
+        }
         if suffix_ids.is_empty() {
             return Ok(TextEncodeOutput {
                 token_ids: prefix.prefix_token_ids.clone(),
@@ -2504,7 +2501,7 @@ impl Qwen3VlEncoder {
             self.streamer.run_all(None, |i, blob_ptr, be| unsafe {
                 let s_ptr = be.compute_stream();
                 if let Some(pfx_cache) = prefix {
-                    let (ref pk, ref pv) = pfx_cache.layer_kv[i];
+                    let (ref pk, ref pv) = pfx_cache.kv.layers[i];
                     ws.copy_from_host_async(lay.off_k_full, pk, s_ptr)?;
                     ws.copy_from_host_async(lay.off_v_full, pv, s_ptr)?;
                 }
@@ -2562,9 +2559,6 @@ impl Qwen3VlEncoder {
         }
         if !vision.is_empty() && (prefix.is_some() || capture_kv) {
             bail!("a prompt with images cannot be encoded against a cached prefix");
-        }
-        if prefix.is_some_and(|p| p.kv_dtype != self.kv_dtype()) {
-            bail!("the cached prefix is of an encoder that attends in another 16-bit type");
         }
         if self.f32_acts {
             return self.encode_internal_f32(token_ids, token_tags, prefix, capture_kv, vision);
@@ -2746,7 +2740,7 @@ impl Qwen3VlEncoder {
                 );
 
                 if let Some(pfx_cache) = prefix {
-                    let (ref pk, ref pv) = pfx_cache.layer_kv[i];
+                    let (ref pk, ref pv) = pfx_cache.kv.layers[i];
                     ws.copy_from_host_async(off_k_full, pk, s_ptr)?;
                     ws.copy_from_host_async(off_v_full, pv, s_ptr)?;
                     let kf_ptr = ws.ptr_offset(off_k_full);

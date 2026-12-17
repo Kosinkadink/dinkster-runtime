@@ -1583,6 +1583,9 @@ impl DaemonState {
                         (full_ids, full_tags, split)
                     };
 
+                if tags.len() != ids.len() {
+                    bail!("expected one modality tag per token");
+                }
                 let st = self.qwen3vl_engines.get_mut(&digest).unwrap();
                 let d_model = st.engine.arch().hidden_size;
                 let t_exec = Instant::now();
@@ -5543,4 +5546,3 @@ fn parse_devices_arg(devices_opt: Option<&str>) -> Result<Option<Vec<usize>>> {
     out.sort_unstable();
     Ok(Some(out))
 }
-

@@ -1336,21 +1336,6 @@ pub struct Ltx2Cond<'a> {
     pub attn: AttentionConfig,
 }
 
-fn hash_ctx_pair(v: &[u8], a: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let step_v = (v.len() / 64).max(1);
-    for &b in v.iter().step_by(step_v) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    let step_a = (a.len() / 64).max(1);
-    for &b in a.iter().step_by(step_a) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    h ^ ((v.len() as u64) << 32) ^ (a.len() as u64)
-}
-
 /// Pure 48-layer `LTXAVModel` diffusion velocity operator, cleanly separated from `CFGGuider` & samplers.
 pub struct Ltx2AvModel {
     backend: Arc<CudaBackend>,
@@ -1372,7 +1357,7 @@ pub struct Ltx2AvModel {
     prewarmed_shapes: Vec<(usize, usize, usize)>,
     warmed_graph_sigs: Vec<u64>,
     cached_rope_key: Option<(usize, usize, usize, usize, u32, usize, usize, usize, usize)>,
-    cached_ctx_key: Option<(u64, usize)>,
+    cached_ctx_key: Option<(u64, u64, usize)>,
     /// Most batch lanes one call has asked for; the workspace keeps room for that many.
     want_lanes: usize,
     ext_in_ev: GpuEvent,
@@ -2587,7 +2572,11 @@ impl Ltx2AvModel {
             self.cached_rope_key = Some(rope_key);
         }
 
-        let ctx_key = (hash_ctx_pair(v_ctx_bf16, a_ctx_bf16), ctx_tok);
+        let ctx_key = (
+            crate::conditioning_key(v_ctx_bf16),
+            crate::conditioning_key(a_ctx_bf16),
+            ctx_tok,
+        );
         if self.cached_ctx_key != Some(ctx_key) {
             self.ws
                 .copy_from_host_async(self.wsl.off_v_ctx, v_ctx_bf16, stream)?;

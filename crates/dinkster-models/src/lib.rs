@@ -1,10 +1,4 @@
-//! Model Implementations for `dinkster-runtime`:
-//! - `llm`: SOTA Autoregressive LLM Decode Engine (`Qwen3` / `Qwen3-VL` / `Llama` in `BF16` & `INT8 ConvRot` + Whole-Model `CUgraph`)
-//! - `qwen3_vl`: Qwen3-VL-32B (50-layer truncated INT8 ConvRot + Sibling QKV/GateUp Fusion + Zero-VRAM Embedding Gather)
-//! - `minimax_h3`: MiniMax H3 Joint Audio+Video DiT (`T2VA`, `I2VA`/`FL2VA`, `AddGuide`, `Ref2VA`, Window-Fused `ContextWindows`)
-//! - `ltx2`: LTX-2.5 22B Joint Audio+Video DiT (48-layer Dual-Stream AV DiT + 8-layer Connectors on shared `BlockStreamer`)
-//! - `minimax_video_vae`: MiniMax H3 3D ViT Video VAE Decoder (36-layer + Batched Tile Decoding + BlockStreamer CudaGraphs)
-//! - `minimax_audio_vae`: MiniMax H3 32kHz Stereo Audio VAE Decoder (BigVGAN + Fused Kaiser-Sinc SnakeBeta)
+//! Native model implementations and their shared diffusion interface.
 
 pub mod audio_music;
 pub mod autoencoder_kl;
@@ -40,3 +34,53 @@ pub mod vision_preprocessors;
 pub mod wan;
 pub mod wan_ext;
 pub mod wan_vae;
+
+// Keep an identity alive without retaining the model or relying on a reusable address.
+#[derive(Debug, Clone)]
+struct PrefixKv {
+    owner: std::sync::Arc<()>,
+    dtype: dinkster_hal::DType,
+    layers: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl PrefixKv {
+    fn capture(
+        owner: &std::sync::Arc<()>,
+        dtype: dinkster_hal::DType,
+        tokens: usize,
+        kv_dim: usize,
+        layer_count: usize,
+        layers: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> anyhow::Result<Self> {
+        let bytes = tokens * kv_dim * 2;
+        if layers.len() != layer_count
+            || layers
+                .iter()
+                .any(|(k, v)| k.len() != bytes || v.len() != bytes)
+        {
+            anyhow::bail!(
+                "prefix needs {layer_count} layers with {bytes} bytes each for keys and values"
+            );
+        }
+        Ok(Self {
+            owner: owner.clone(),
+            dtype,
+            layers,
+        })
+    }
+
+    fn check(&self, owner: &std::sync::Arc<()>, dtype: dinkster_hal::DType) -> anyhow::Result<()> {
+        if !std::sync::Arc::ptr_eq(&self.owner, owner) || self.dtype != dtype {
+            anyhow::bail!("cached prefix belongs to another model instance or attention precision");
+        }
+        Ok(())
+    }
+}
+
+// A mask edit or a single changed token can leave every sampled value unchanged.
+fn conditioning_key<T: bytemuck::NoUninit>(values: &[T]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(bytemuck::cast_slice(values));
+    hash.finish()
+}

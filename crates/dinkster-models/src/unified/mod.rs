@@ -6,7 +6,7 @@
 //! `MiniMax-H3` (`AV` & `H3-Image`), and `LTX-2.5 22B` (`AV` & `Video`)):
 //! 1. One auto-detecting loader over `.safetensors`, `.ckpt`/`.pt`/`.pth`, and `.gguf` archives.
 //! 2. Zero-copy device pointer execution (`forward_raw_device` for `CUDA IPC` & GPU pipelines)
-//!    with FNV-1a-cached BF16 conditioning VMM buffers (`0` per-step conditioning uploads).
+//!    with cached BF16 conditioning buffers.
 //! 3. Exact `ModelSampling` (`CONST`, `DiscreteFlow(1000)`, `DiscreteEPS`) `sigma -> velocity`
 //!    normalization so `CFGGuider` and `PersistentDiffusionWorkgroup` drive every family identically.
 //! 4. Blanket Multi-GPU (`Auto`, `Guidance` split-CFG, and `Window` MultiDiffusion/context-window
@@ -250,7 +250,7 @@ impl DiffusionTensorShape {
 #[derive(Clone, Debug, Default)]
 pub struct H3UnifiedCondExt {
     /// Optional pre-refined `[s_txt, 5376]` BF16 bytes (`2 * 5376 * s_txt`). When `None`,
-    /// `UnifiedMiniMaxH3Model` refines `cond.context_f32` (`[s_txt, 5120]`) once and caches it by FNV-1a hash.
+    /// `UnifiedMiniMaxH3Model` refines and caches `cond.context_f32` (`[s_txt, 5120]`).
     pub refined_text_bf16: Option<Arc<Vec<u8>>>,
     /// Optional `[s_txt]` token tags (`1` = text; defaults to `vec![1; s_txt]`).
     pub token_tags: Option<Arc<Vec<i64>>>,
@@ -802,20 +802,6 @@ unsafe fn download_device_tensor_to_f32(
     }
 }
 
-fn hash_f32_slice_fast(vals: &[f32]) -> u64 {
-    let mut fp = 0xcbf29ce484222325u64 ^ (vals.len() as u64);
-    let step = (vals.len() / 64).max(1);
-    for &v in vals.iter().step_by(step) {
-        fp ^= v.to_bits() as u64;
-        fp = fp.wrapping_mul(0x100000001b3);
-    }
-    if let Some(&last) = vals.last() {
-        fp ^= last.to_bits() as u64;
-        fp = fp.wrapping_mul(0x100000001b3);
-    }
-    fp
-}
-
 struct CondDeviceCache {
     ctx_fp: u64,
     ctx_len: usize,
@@ -862,7 +848,7 @@ impl CondDeviceCache {
         slot_vmm: &mut Option<VmmAllocation>,
         vals: &[f32],
     ) -> Result<(*const c_void, u64)> {
-        let fp = hash_f32_slice_fast(vals);
+        let fp = crate::conditioning_key(vals);
         if *slot_fp == fp && *slot_len == vals.len() {
             if let Some(ref vmm) = slot_vmm {
                 return Ok((vmm.as_ptr(), fp));
@@ -917,20 +903,21 @@ impl CondDeviceCache {
         } else {
             std::ptr::null()
         };
-        let clip_ptr = if let Some(ref c) = cond.clip_fea_f32 {
-            Self::ensure_bf16_slot(
+        // Wan caches the projections of both text and image under one key.
+        let (clip_ptr, ctx_fp) = if let Some(ref c) = cond.clip_fea_f32 {
+            let (ptr, clip_fp) = Self::ensure_bf16_slot(
                 backend,
                 &mut self.clip_fp,
                 &mut self.clip_len,
                 &mut self.clip_vmm,
                 c,
-            )?
-            .0
+            )?;
+            (ptr, crate::conditioning_key(&[ctx_fp, clip_fp]))
         } else {
-            std::ptr::null()
+            (std::ptr::null(), ctx_fp)
         };
         let vace_ptr = if let Some(ref vc) = cond.vace_context_f32 {
-            let fp = hash_f32_slice_fast(vc);
+            let fp = crate::conditioning_key::<f32>(vc);
             if self.vace_fp != fp || self.vace_len != vc.len() || self.vace_vmm.is_none() {
                 let need = (vc.len() * 4).max(256);
                 let realloc = self
