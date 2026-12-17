@@ -198,6 +198,10 @@ def main() -> None:
     tp2 = mode_b2["tp2"]
     pp2 = mode_b2["pp2"]
     tt = mode_b2["four_piece_turn_taking_2x14gib"]
+    precise = mode_b2["encoder_activation_precision"]["fp32_tp2_vs_fp32_1gpu"]
+    for metric in ("per_token_cos", "refined_conditioning_cos"):
+        if not float(precise[metric]) >= 0.9999:
+            failures.append(f"Mode B2 FP32 TP2 {metric} = {precise[metric]:.6f}, expected >= 0.9999")
     check_pool_clean("Mode B2 TP2 gpu0", tp2["gpu0_pool"], failures)
     check_pool_clean("Mode B2 TP2 gpu1", tp2["gpu1_pool"], failures)
     check_pool_clean("Mode B2 PP2 gpu0", pp2["gpu0_pool"], failures)

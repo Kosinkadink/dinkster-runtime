@@ -973,8 +973,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     HostRamPool::global().reset_stats();
     let check_tok = &long_tok[..256];
     let check_tags = &long_tags[..256];
-    // The tensor-parallel encoder rounds its activations to BF16, so its parity is measured
-    // against one GPU doing the same; the ground truth keeps them in FP32.
+    // Compare each activation precision against the same precision on one GPU.
     let (bf16_gt_hidden, bf16_acts_1gpu_hidden) = {
         let be = CudaBackend::new_on_device(0, usize::MAX)?;
         let mut q_bf16 = Qwen3VlEncoder::load(&be, &ckpts.qwen_bf16)?;
@@ -1000,8 +999,8 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     ) = {
         let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
         let be1 = CudaBackend::new_on_device(1, usize::MAX)?;
-        let q0 = Qwen3VlEncoder::load_tp(&be0, &ckpts.qwen_bf16, TpShardConfig::new(0, 2)?)?;
-        let q1 = Qwen3VlEncoder::load_tp(&be1, &ckpts.qwen_bf16, TpShardConfig::new(1, 2)?)?;
+        let mut q0 = Qwen3VlEncoder::load_tp(&be0, &ckpts.qwen_bf16, TpShardConfig::new(0, 2)?)?;
+        let mut q1 = Qwen3VlEncoder::load_tp(&be1, &ckpts.qwen_bf16, TpShardConfig::new(1, 2)?)?;
         let d_full = MiniMaxH3Model::load(
             &be0,
             &ckpts.dit,
@@ -1021,6 +1020,10 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             16384,
             64 << 20,
         )?;
+        let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+        let precise = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
+        q0.round_activations_to_bf16();
+        q1.round_activations_to_bf16();
         let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
         let out = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
         let hd = q0.arch().hidden_size;
@@ -1051,6 +1054,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         };
         let (rounded, vv_rounded, av_rounded) = predict(&bf16_acts_1gpu_hidden)?;
         let (tp, vv_tp, av_tp) = predict(&out.hidden_states)?;
+        let (fp, vv_fp, av_fp) = predict(&precise.hidden_states)?;
         let (reference, vv_ref, av_ref) = predict(&bf16_gt_hidden)?;
         let cond_cos = cosine_and_max_diff(&tp, &rounded).0;
         let step0_v_cos = cosine_and_max_diff(&vv_tp, &vv_rounded).0;
@@ -1071,6 +1075,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             serde_json::json!({
                 "tokens": check_tok.len(),
                 "sigma": sigmas[0],
+                "fp32_tp2_vs_fp32_1gpu": vs_reference(&precise.hidden_states, &fp, &vv_fp, &av_fp),
                 "bf16_1gpu_vs_fp32_1gpu": vs_reference(&bf16_acts_1gpu_hidden, &rounded, &vv_rounded, &av_rounded),
                 "bf16_tp2_vs_fp32_1gpu": vs_reference(&out.hidden_states, &tp, &vv_tp, &av_tp),
                 "bf16_tp2_vs_bf16_1gpu_step0_audio_cos": cosine_and_max_diff(&av_tp, &av_rounded).0,
