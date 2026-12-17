@@ -3,7 +3,7 @@
 use super::*;
 pub use crate::weight_arena::AddressLease;
 use crate::shared_host::{
-    insert_shared_checkpoint, lookup_shared_checkpoint, CachedCheckpointEntry, DiskBlockRepacker,
+    checkpoint_slot, CachedCheckpointEntry, DiskBlockRepacker,
     DiskSourceStamp, HostSliceHandle, SharedCheckpointKey, SharedHostWeights,
 };
 use crate::weight_arena::{PagingScope, SharedArena, WeightArena};
@@ -747,19 +747,22 @@ impl BlockStreamer {
         };
         let pack_arc = Arc::new(pack_fn);
 
-        if backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated {
-            if let Some(cached) = lookup_shared_checkpoint(&key) {
-                if let Some(specs_ref) = cached.specs_any.downcast_ref::<Vec<Spec>>() {
-                    let specs = specs_ref.clone();
-                    let streamer = Self::attach_to_cached_checkpoint(
-                        backend,
-                        block_caps_bytes,
-                        headroom_bytes,
-                        Arc::clone(&cached),
-                        &pack_arc,
-                    )?;
-                    return Ok((specs, streamer));
-                }
+        let slot = (backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated)
+            .then(|| checkpoint_slot(key));
+        // Only a complete entry is published. A failed pack leaves the slot reusable.
+        let loading = slot.as_ref().map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(cached) = loading.as_ref().and_then(|entry| entry.upgrade()) {
+            if let Some(specs) = cached.specs_any.downcast_ref::<Vec<Spec>>() {
+                drop(loading);
+                let specs = specs.clone();
+                let streamer = Self::attach_to_cached_checkpoint(
+                    backend,
+                    block_caps_bytes,
+                    headroom_bytes,
+                    cached,
+                    &pack_arc,
+                )?;
+                return Ok((specs, streamer));
             }
         }
 
@@ -823,7 +826,9 @@ impl BlockStreamer {
                     linear_scratch_shapes,
                     specs_any: Arc::new(specs.clone()),
                 });
-                insert_shared_checkpoint(key, &entry);
+                if let Some(mut slot) = loading {
+                    *slot = Arc::downgrade(&entry);
+                }
                 streamer._cached_checkpoint = Some(entry);
             }
             return Ok((specs, streamer));

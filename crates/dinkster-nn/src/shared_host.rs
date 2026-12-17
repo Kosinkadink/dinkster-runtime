@@ -1127,27 +1127,22 @@ impl CachedCheckpointEntry {
     }
 }
 
-static SHARED_CHECKPOINT_REGISTRY: OnceLock<
-    Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>>,
-> = OnceLock::new();
+type CheckpointSlot = Arc<Mutex<Weak<CachedCheckpointEntry>>>;
 
-fn registry() -> &'static Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>> {
-    SHARED_CHECKPOINT_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<HashMap<SharedCheckpointKey, CheckpointSlot>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<SharedCheckpointKey, CheckpointSlot>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn lookup_shared_checkpoint(key: &SharedCheckpointKey) -> Option<Arc<CachedCheckpointEntry>> {
+// Concurrent ranks must agree on a slot before packing. Never wait for a
+// loader under the registry lock: unrelated checkpoints can load in parallel.
+pub(crate) fn checkpoint_slot(key: SharedCheckpointKey) -> CheckpointSlot {
     let mut map = registry().lock().unwrap();
-    map.retain(|_, w| w.strong_count() > 0);
-    map.get(key).and_then(Weak::upgrade)
-}
-
-pub fn insert_shared_checkpoint(
-    key: SharedCheckpointKey,
-    entry: &Arc<CachedCheckpointEntry>,
-) {
-    let mut map = registry().lock().unwrap();
-    map.retain(|_, w| w.strong_count() > 0);
-    map.insert(key, Arc::downgrade(entry));
+    map.retain(|_, slot| match Arc::get_mut(slot) {
+        Some(idle) => idle.get_mut().unwrap_or_else(|e| e.into_inner()).strong_count() > 0,
+        None => true,
+    });
+    Arc::clone(map.entry(key).or_default())
 }
 
 pub fn clear_shared_checkpoint_registry() {
@@ -1470,6 +1465,28 @@ mod tests {
 
         let ckpt_a = make_temp_ckpt("a", num_blocks, block_bytes, 0x5A);
         let ckpt_b = make_temp_ckpt("b", num_blocks, block_bytes, 0xA5);
+
+        if !Arc::ptr_eq(&be0, &be1) {
+            let start = std::sync::Barrier::new(2);
+            let load = |be: &Arc<CudaBackend>| {
+                be.bind_thread();
+                start.wait();
+                BlockStreamer::build_streaming_from_checkpoint(
+                    be, &ckpt_a, "test.concurrent", &caps, 0, |st, i, sw| {
+                        Ok(sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?))
+                    },
+                ).unwrap().1
+            };
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| load(&be1));
+                let first = load(&be0);
+                let second = other.join().unwrap();
+                assert!(Arc::ptr_eq(
+                    &first.shared_host_weights().unwrap(),
+                    &second.shared_host_weights().unwrap(),
+                ));
+            });
+        }
 
         let (_, mut s_a0) = BlockStreamer::build_streaming_from_checkpoint(
             &be0,
