@@ -2032,6 +2032,65 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
 }
 
 impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        if shape.b != 1 || shape.c != 24 || (aud_t > 0 && self.engine.is_image_model()) {
+            bail!("Invalid MiniMax-H3 sequence input shape");
+        }
+        let mut group = SequenceRanks::new(self, peers, |ranks, cfg| {
+            for rank in ranks.iter() {
+                if rank.engine.is_image_model() != ranks[0].engine.is_image_model()
+                    || !rank.fun_slots.is_empty()
+                    || !rank.window_layers.is_empty()
+                {
+                    bail!("MiniMax-H3 sequence splitting requires matching models without controls or windows");
+                }
+            }
+            let mut capacity = 0;
+            for cond in conditions {
+                let (_, tags, h3, _) = ranks[0].resolve_refined_text_and_tags(cond)?;
+                capacity = capacity.max(ranks[0].engine.sequence_capacity(
+                    cfg,
+                    tags.len(),
+                    [shape.f, shape.h, shape.w, aud_t],
+                    &h3,
+                ));
+            }
+            Ok(capacity)
+        })?;
+        Ok(Box::new(move |video, audio, sigma, cond| {
+            group.models[0].backend.bind_thread();
+            let (text, tags, h3, attn) = group.models[0].resolve_refined_text_and_tags(cond)?;
+            let mut lanes: Vec<_> = group
+                .models
+                .iter()
+                .map(|r| &r.engine)
+                .zip(&mut group.contexts)
+                .collect();
+            MiniMaxH3Model::forward_usp2d_velocity(
+                &mut lanes,
+                &group.clique,
+                group.config,
+                &text,
+                &tags,
+                video,
+                audio,
+                shape.f,
+                shape.h,
+                shape.w,
+                aud_t,
+                sigma,
+                &h3,
+                &attn,
+            )
+        }))
+    }
+
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::MiniMaxH3
     }

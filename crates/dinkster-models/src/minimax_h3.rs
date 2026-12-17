@@ -3334,6 +3334,17 @@ impl MiniMaxH3Model {
         self.a_patch_spec.is_none()
     }
 
+    pub(crate) fn sequence_capacity(
+        &self,
+        cfg: Usp2dConfig,
+        text_len: usize,
+        [t, h, w, audio]: [usize; 4],
+        cond: &H3Conditioning,
+    ) -> usize {
+        let geo = build_general_packed_geometry(text_len, t, h, w, audio, cond, &self.inv_freq);
+        cfg.required_large_cap_bytes(1, geo.seq_len, NUM_HEADS, NUM_HEADS, HEAD_DIM)
+    }
+
     pub unsafe fn set_control_hooks(&mut self, hooks: Vec<*mut dyn MiniMaxH3ControlHook>) {
         let same = self.control_hooks.len() == hooks.len()
             && self
@@ -6396,10 +6407,20 @@ impl MiniMaxH3Model {
             );
         }
 
-        for (rank, (_, ctx)) in ranks_and_ctxs.iter().enumerate() {
+        for (rank, (model, ctx)) in ranks_and_ctxs.iter().enumerate() {
+            if model.hook_rt.is_some() || !model.control_hooks.is_empty() {
+                bail!("MiniMax-H3 sequence splitting cannot apply adapter or control hooks");
+            }
             if !Arc::ptr_eq(ctx.backend(), clique.backend(rank)) {
                 bail!("USP rank {rank} does not match its communication lane");
             }
+        }
+        if !NUM_HEADS.is_multiple_of(usp_cfg.ulysses_degree)
+            || refined_text_bf16.len() != token_tags.len() * HIDDEN_SIZE * 2
+            || video_x.len() != VIDEO_CHANNELS * vid_t * orig_h * orig_w
+            || audio_carried.len() != AUDIO_CHANNELS * 2 * aud_t
+        {
+            bail!("Invalid MiniMax-H3 sequence partition or input dimensions");
         }
         let first_m = ranks_and_ctxs[0].0;
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
@@ -6452,6 +6473,7 @@ impl MiniMaxH3Model {
         // The rank threads meet twice on the host: before any of them waits in a kernel, and
         // after the part of the pass they run together.
         let rendezvous = RankRendezvous::new(p);
+        let attention_step = dinkster_nn::current_attention_step_context();
         let rank_results: Vec<Result<Option<(Vec<f32>, Vec<f32>)>>> = std::thread::scope(|s| {
             let geo_ref = &geo;
             let unique_t_ref = &unique_t;
@@ -6467,6 +6489,7 @@ impl MiniMaxH3Model {
                 let ctx_cur: &mut ExecutionContext = *ctx_ref;
                 handles.push(s.spawn(move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
                     let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
+                    let _attention = attention_step.install();
                     ctx_cur.backend().bind_thread();
                     ctx_cur.check_cancelled()?;
                     let has_non_int8_attn = m_cur.specs.iter().any(|b| {

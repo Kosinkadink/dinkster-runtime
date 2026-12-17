@@ -1071,7 +1071,17 @@ pub fn discrete_eps_sigma_to_timestep(sigma: f32) -> f32 {
 }
 
 /// Unified single-step & sampling contract implemented across every diffusion model family.
-pub trait DiffusionModel: ParkableStage + Send + 'static {
+pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        _peers: &'a mut [&mut dyn DiffusionModel],
+        _shape: DiffusionTensorShape,
+        _aud_t: usize,
+        _conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        bail!("{} does not support sequence splitting", self.family_name())
+    }
+
     fn family_kind(&self) -> DiffusionFamilyKind;
     fn family_name(&self) -> &'static str {
         self.family_kind().as_str()
@@ -1657,18 +1667,19 @@ pub fn load_any_diffusion_model(
     load_any_diffusion_model_from_archive(backend, &st)
 }
 
-struct SingleGpuVelocityAdapter<'m> {
-    model: &'m mut dyn DiffusionModel,
-    shape: DiffusionTensorShape,
-    aud_t: usize,
-    max_sigma: f32,
+pub type SequenceVelocity<'a> =
+    dyn FnMut(&[f32], &[f32], f32, &DiffusionConditioning) -> Result<(Vec<f32>, Vec<f32>)> + 'a;
+
+struct VelocityAdapter<'m> {
+    forward: Box<SequenceVelocity<'m>>,
+    resident: usize,
 }
 
-impl<'m> DiffusionVelocityModel for SingleGpuVelocityAdapter<'m> {
+impl DiffusionVelocityModel for VelocityAdapter<'_> {
     type Cond<'a> = DiffusionConditioning;
 
     fn num_resident_blocks(&self) -> usize {
-        self.model.num_resident_blocks()
+        self.resident
     }
 
     fn load_seconds(&self) -> f64 {
@@ -1683,42 +1694,7 @@ impl<'m> DiffusionVelocityModel for SingleGpuVelocityAdapter<'m> {
         _step_idx: usize,
         cond: &Self::Cond<'_>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let lane_ovr = if self.shape.b == 1 && cond.is_uncond_lane {
-            Some([0.0f32, 1.0f32])
-        } else {
-            None
-        };
-        if let Some(ref ovr) = lane_ovr {
-            let _ = self
-                .model
-                .update_hook_step_scales(sigma, self.max_sigma, 2, Some(ovr))?;
-        } else {
-            let _ = self.model.update_hook_step_scales(
-                sigma,
-                self.max_sigma,
-                self.shape.b.max(1),
-                None,
-            )?;
-        }
-        self.model.update_control_step(
-            sigma,
-            self.max_sigma,
-            None,
-            Some(self.shape.f.max(1)),
-            None,
-            (0.0, 1.0),
-            (0.0, 1.0),
-        )?;
-        self.model.eval_dual_velocity_host_f32(
-            x_primary,
-            x_secondary,
-            self.shape,
-            self.aud_t,
-            sigma,
-            cond,
-            (0.0, 0.0),
-            None,
-        )
+        (self.forward)(x_primary, x_secondary, sigma, cond)
     }
 }
 
@@ -1736,9 +1712,10 @@ pub fn sample_diffusion_model_dual_f32(
     neg_cond: Option<&DiffusionConditioning>,
     window_layers: &[WindowPlanLayer],
 ) -> Result<GuiderSampleResult> {
-    sample_with_window_ranks(
+    sample_with_ranks(
         model,
         &mut [],
+        MultiGpuDiffusionMode::Auto,
         guider_template,
         init_latent_f32,
         init_secondary_f32,
@@ -1752,9 +1729,10 @@ pub fn sample_diffusion_model_dual_f32(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_with_window_ranks(
+fn sample_with_ranks(
     model: &mut dyn DiffusionModel,
     peers: &mut [&mut dyn DiffusionModel],
+    mode: MultiGpuDiffusionMode,
     guider_template: &CFGGuider<'_>,
     init_latent_f32: Vec<f32>,
     init_secondary_f32: Vec<f32>,
@@ -2130,12 +2108,54 @@ fn sample_with_window_ranks(
         model.set_window_plan_layers(window_layers.to_vec());
     }
 
-    let mut adapter = SingleGpuVelocityAdapter {
-        model,
-        shape,
-        aud_t: eff_aud_t,
-        max_sigma,
+    let mut resident = model.num_resident_blocks();
+    let forward: Box<SequenceVelocity<'_>> = if mode == MultiGpuDiffusionMode::Sequence {
+        if peers.is_empty() {
+            bail!("Sequence splitting requires at least two ranks");
+        }
+        if guider.slg.is_some() || guider.pag_or_stg.is_some() || guider.modality_guidance.is_some()
+        {
+            bail!("Sequence splitting does not support guidance perturbations");
+        }
+        for peer in peers.iter_mut() {
+            peer.backend().bind_thread();
+            peer.set_active_sample_sigmas(sigmas);
+            resident = resident.min(peer.num_resident_blocks());
+        }
+        model.backend().bind_thread();
+        let conditions: Vec<_> = std::iter::once(pos_cond)
+            .chain(tagged_neg.as_ref())
+            .collect();
+        model.sequence_velocity(peers, shape, eff_aud_t, &conditions)?
+    } else {
+        Box::new(|primary, secondary, sigma, cond| {
+            if shape.b == 1 && cond.is_uncond_lane {
+                model.update_hook_step_scales(sigma, max_sigma, 2, Some(&[0., 1.]))?;
+            } else {
+                model.update_hook_step_scales(sigma, max_sigma, shape.b.max(1), None)?;
+            }
+            model.update_control_step(
+                sigma,
+                max_sigma,
+                None,
+                Some(shape.f.max(1)),
+                None,
+                (0., 1.),
+                (0., 1.),
+            )?;
+            model.eval_dual_velocity_host_f32(
+                primary,
+                secondary,
+                shape,
+                eff_aud_t,
+                sigma,
+                cond,
+                (0., 0.),
+                None,
+            )
+        })
     };
+    let mut adapter = VelocityAdapter { forward, resident };
     let res = guider.sample_from_state(
         &mut adapter,
         pos_cond,
@@ -2147,6 +2167,7 @@ fn sample_with_window_ranks(
         0,
         true,
     );
+    drop(adapter);
     if !window_layers.is_empty() {
         model.clear_window_plan();
     }

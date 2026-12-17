@@ -5,6 +5,48 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+pub(super) struct SequenceRanks<'a, M> {
+    pub models: Vec<&'a mut M>,
+    pub contexts: Vec<dinkster_nn::ExecutionContext>,
+    pub clique: Arc<dinkster_hal::multigpu::MultiGpuCommClique>,
+    pub config: dinkster_nn::Usp2dConfig,
+}
+
+impl<'a, M: DiffusionModel> SequenceRanks<'a, M> {
+    pub fn new(
+        first: &'a mut M,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        capacity: impl FnOnce(&mut [&mut M], dinkster_nn::Usp2dConfig) -> Result<usize>,
+    ) -> Result<Self> {
+        let config = dinkster_nn::Usp2dConfig::new(peers.len() + 1, 1, false)?;
+        let mut models = vec![first];
+        for peer in peers {
+            models.push(
+                (&mut **peer as &mut dyn std::any::Any)
+                    .downcast_mut::<M>()
+                    .context("Sequence ranks must use the same model family")?,
+            );
+        }
+        let backends: Vec<_> = models.iter().map(|m| m.backend().clone()).collect();
+        if !crate::distinct_gpus(&backends) || backends[0].kind() != dinkster_hal::BackendKind::Cuda
+        {
+            bail!("Sequence splitting requires distinct CUDA GPUs");
+        }
+        let bytes = capacity(&mut models, config)?;
+        let contexts = backends
+            .iter()
+            .map(dinkster_nn::ExecutionContext::from_backend)
+            .collect();
+        let clique = dinkster_hal::multigpu::MultiGpuCommClique::new(backends, 16384, bytes)?;
+        Ok(Self {
+            models,
+            contexts,
+            clique,
+            config,
+        })
+    }
+}
+
 fn split_guidance<T>(
     mode: MultiGpuDiffusionMode,
     workers: usize,
@@ -13,10 +55,7 @@ fn split_guidance<T>(
     has_windows: bool,
 ) -> Result<Option<&T>> {
     match mode.with_windows(has_windows)? {
-        MultiGpuDiffusionMode::Sequence => {
-            bail!("Unified diffusion workers cannot split attention sequences")
-        }
-        MultiGpuDiffusionMode::Window => Ok(None),
+        MultiGpuDiffusionMode::Sequence | MultiGpuDiffusionMode::Window => Ok(None),
         MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
             Ok(negative.filter(|_| workers >= 2 && (cfg_scale - 1.0).abs() > 1e-6))
         }
@@ -426,6 +465,9 @@ impl UniversalMultiGpuEngine {
         if secondary_len != Some(secondary.len()) {
             bail!("Secondary input length does not match the model and audio duration");
         }
+        if mode == MultiGpuDiffusionMode::Sequence {
+            bail!("Sequence splitting requires an exclusive sample_f32 call");
+        }
         let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
         let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
         let geo = shape.to_dual_latent_geometry(self.out_channels, channels, spatial, aud_t);
@@ -537,9 +579,10 @@ pub fn sample_diffusion_gang_borrowed_f32(
     )?
     else {
         let (first, peers) = ranks.split_first_mut().unwrap();
-        return sample_with_window_ranks(
+        return sample_with_ranks(
             *first,
             peers,
+            mode,
             guider_template,
             init_latent_f32,
             init_secondary_f32,

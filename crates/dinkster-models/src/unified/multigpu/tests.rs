@@ -23,6 +23,41 @@ impl ParkableStage for Rank {
 }
 
 impl DiffusionModel for Rank {
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        _: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        let [peer] = peers else {
+            bail!("expected two ranks")
+        };
+        Ok(Box::new(move |video, audio, sigma, cond| {
+            let (v, _) = self.eval_dual_velocity_host_f32(
+                video,
+                audio,
+                shape,
+                aud_t,
+                sigma,
+                cond,
+                (0., 0.),
+                None,
+            )?;
+            let (_, a) = peer.eval_dual_velocity_host_f32(
+                video,
+                audio,
+                shape,
+                aud_t,
+                sigma,
+                cond,
+                (0., 0.),
+                None,
+            )?;
+            Ok((v, a))
+        }))
+    }
+
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::MiniMaxH3
     }
@@ -255,6 +290,50 @@ fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
     )?;
     assert_eq!(raw[0], 5.75);
     assert_eq!(raw[63], 11.75);
+    Ok(())
+}
+
+#[test]
+fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> {
+    let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
+    let rank = || Rank {
+        backend: backend.clone(),
+        calls: Vec::new(),
+        start: 0,
+    };
+    let (mut reference, mut first, mut second) = (rank(), rank(), rank());
+    let guider = CFGGuider {
+        cfg_scale: 1.0,
+        secondary_cfg_scale: Some(2.5),
+        sampler: SamplerKind::Res3s,
+        ..Default::default()
+    };
+    let cond = DiffusionConditioning::default();
+    let run = |ranks: &mut [&mut dyn DiffusionModel], mode| {
+        sample_diffusion_gang_borrowed_f32(
+            ranks,
+            mode,
+            &guider,
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.7, 0.3, 0.],
+            &cond,
+            Some(&cond),
+            &[],
+        )
+    };
+    let expected = run(&mut [&mut reference], MultiGpuDiffusionMode::Auto)?;
+    let result = run(
+        &mut [&mut first, &mut second],
+        MultiGpuDiffusionMode::Sequence,
+    )?;
+    assert!(reference.calls.iter().any(|call| call.2));
+    assert_eq!(first.calls, reference.calls);
+    assert_eq!(second.calls, reference.calls);
+    assert_eq!(result.final_video_latent, expected.final_video_latent);
+    assert_eq!(result.final_audio_latent, expected.final_audio_latent);
     Ok(())
 }
 
