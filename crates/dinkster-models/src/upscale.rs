@@ -3112,14 +3112,24 @@ pub fn apply_seedvr2_color_fix_pm1(
     out_pm1
 }
 
-#[derive(Clone)]
-struct SeedVrBranchSpec {
+#[derive(Default)]
+struct SeedVrModulation {
     ada_attn_shift: Vec<f32>,
     ada_attn_scale: Vec<f32>,
     ada_attn_gate: Vec<f32>,
-    ada_mlp_shift: Option<Vec<f32>>,
-    ada_mlp_scale: Option<Vec<f32>>,
-    ada_mlp_gate: Option<Vec<f32>>,
+    ada_mlp_shift: Vec<f32>,
+    ada_mlp_scale: Vec<f32>,
+    ada_mlp_gate: Vec<f32>,
+}
+
+struct SeedVrHostBlock {
+    rope_freqs: Vec<f32>,
+    vid: SeedVrModulation,
+    txt: Option<SeedVrModulation>,
+}
+
+#[derive(Clone)]
+struct SeedVrBranchSpec {
     norm_q_off: usize,
     norm_k_off: usize,
     proj_qkv: LinearSpec,
@@ -3133,7 +3143,6 @@ struct SeedVrBlockSpec {
     is_last_layer: bool,
     is_swiglu: bool,
     shifted_window: bool,
-    rope_freqs: Vec<f32>,
     vid: SeedVrBranchSpec,
     txt: Option<SeedVrBranchSpec>,
 }
@@ -3188,19 +3197,6 @@ fn pack_seedvr_branch(
     is_swiglu: bool,
     b: &mut impl BlobSink,
 ) -> Result<SeedVrBranchSpec> {
-    let ada_pfx = format!("blocks.{bi}.ada.{tag}");
-    let ada_attn_shift = st.read_f32_vec(&format!("{ada_pfx}.attn_shift"))?;
-    let ada_attn_scale = st.read_f32_vec(&format!("{ada_pfx}.attn_scale"))?;
-    let ada_attn_gate = st.read_f32_vec(&format!("{ada_pfx}.attn_gate"))?;
-    let (ada_mlp_shift, ada_mlp_scale, ada_mlp_gate) = if has_mlp {
-        (
-            Some(st.read_f32_vec(&format!("{ada_pfx}.mlp_shift"))?),
-            Some(st.read_f32_vec(&format!("{ada_pfx}.mlp_scale"))?),
-            Some(st.read_f32_vec(&format!("{ada_pfx}.mlp_gate"))?),
-        )
-    } else {
-        (None, None, None)
-    };
     let norm_q_off =
         b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.{tag}.weight"))?);
     let norm_k_off =
@@ -3251,12 +3247,6 @@ fn pack_seedvr_branch(
         (None, None)
     };
     Ok(SeedVrBranchSpec {
-        ada_attn_shift,
-        ada_attn_scale,
-        ada_attn_gate,
-        ada_mlp_shift,
-        ada_mlp_scale,
-        ada_mlp_gate,
         norm_q_off,
         norm_k_off,
         proj_qkv,
@@ -3276,68 +3266,22 @@ fn pack_seedvr_block(
 ) -> Result<SeedVrBlockSpec> {
     let shared_weights = st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"));
     let is_last_layer = (bi + 1 == num_layers) && !is_7b;
-    let rope_freqs = st.read_f32_vec(&format!("blocks.{bi}.attn.rope.rope.freqs"))?;
     if shared_weights {
         let vid = pack_seedvr_branch(st, bi, "all", true, is_swiglu, b)?;
         Ok(SeedVrBlockSpec {
             is_last_layer,
             is_swiglu,
             shifted_window: bi % 2 == 1,
-            rope_freqs,
             vid,
             txt: None,
         })
     } else {
         let vid = pack_seedvr_branch(st, bi, "vid", true, is_swiglu, b)?;
-        let txt = if is_last_layer && !st.contains(&format!("blocks.{bi}.ada.txt.attn_shift")) {
-            // Last layer when `vid_only = True` on `mlp`/`ada`, while `attn` still has `.txt`!
-            let norm_q_off = b
-                .push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.txt.weight"))?);
-            let norm_k_off = b
-                .push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_k.txt.weight"))?);
-            let proj_qkv = pack_linear(
-                st,
-                &format!("blocks.{bi}.attn.proj_qkv.txt"),
-                DType::BF16,
-                None,
-                b,
-            )?;
-            let proj_out = pack_linear(
-                st,
-                &format!("blocks.{bi}.attn.proj_out.txt"),
-                DType::BF16,
-                None,
-                b,
-            )?;
-            Some(SeedVrBranchSpec {
-                ada_attn_shift: Vec::new(),
-                ada_attn_scale: Vec::new(),
-                ada_attn_gate: Vec::new(),
-                ada_mlp_shift: None,
-                ada_mlp_scale: None,
-                ada_mlp_gate: None,
-                norm_q_off,
-                norm_k_off,
-                proj_qkv,
-                proj_out,
-                mlp_gate_or_in: None,
-                mlp_out: None,
-            })
-        } else {
-            Some(pack_seedvr_branch(
-                st,
-                bi,
-                "txt",
-                !is_last_layer,
-                is_swiglu,
-                b,
-            )?)
-        };
+        let txt = Some(pack_seedvr_branch(st, bi, "txt", !is_last_layer, is_swiglu, b)?);
         Ok(SeedVrBlockSpec {
             is_last_layer,
             is_swiglu,
             shifted_window: bi % 2 == 1,
-            rope_freqs,
             vid,
             txt,
         })
@@ -3454,6 +3398,7 @@ pub struct SeedVr2RestorerEngine {
 }
 
 struct SeedVrHost {
+    blocks: Vec<SeedVrHostBlock>,
     pos_cond_f32: Vec<f32>,
     pos_tokens: usize,
     negative: Option<(Vec<f32>, usize)>,
@@ -3473,8 +3418,44 @@ struct SeedVrHost {
 
 impl HostSpec for SeedVrHost {
     fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let is_7b = st.meta("vid_in.proj.weight")?.shape[0] == 3072;
+        let num_layers = (0..).take_while(|bi| {
+            st.contains(&format!("blocks.{bi}.attn.proj_qkv.vid.weight"))
+                || st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"))
+        }).count();
+        if num_layers == 0 {
+            bail!("SeedVR2 checkpoint has no attention blocks");
+        }
         let load = |read: &mut dyn FnMut(&str) -> Result<Vec<f32>>| -> Result<Self> {
+            let mut blocks = Vec::with_capacity(num_layers);
+            for bi in 0..num_layers {
+                let shared = st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"));
+                let last = !is_7b && bi + 1 == num_layers;
+                let mut modulation = |tag: &str| -> Result<SeedVrModulation> {
+                    let p = format!("blocks.{bi}.ada.{tag}");
+                    let mut ada = SeedVrModulation::default();
+                    // Some final video-only blocks still project text without modulating it.
+                    if last && tag == "txt" && !st.contains(&format!("{p}.attn_shift")) {
+                        return Ok(ada);
+                    }
+                    ada.ada_attn_shift = read(&format!("{p}.attn_shift"))?;
+                    ada.ada_attn_scale = read(&format!("{p}.attn_scale"))?;
+                    ada.ada_attn_gate = read(&format!("{p}.attn_gate"))?;
+                    if !last || tag != "txt" {
+                        ada.ada_mlp_shift = read(&format!("{p}.mlp_shift"))?;
+                        ada.ada_mlp_scale = read(&format!("{p}.mlp_scale"))?;
+                        ada.ada_mlp_gate = read(&format!("{p}.mlp_gate"))?;
+                    }
+                    Ok(ada)
+                };
+                blocks.push(SeedVrHostBlock {
+                    vid: modulation(if shared { "all" } else { "vid" })?,
+                    txt: if shared { None } else { Some(modulation("txt")?) },
+                    rope_freqs: read(&format!("blocks.{bi}.attn.rope.rope.freqs"))?,
+                });
+            }
             Ok(Self {
+                blocks,
                 pos_cond_f32: read("positive_conditioning")?,
                 pos_tokens: st.meta("positive_conditioning")?.shape[0],
                 negative: if st.contains("negative_conditioning") {
@@ -3546,14 +3527,7 @@ impl SeedVr2RestorerEngine {
         };
         let mlp_hidden = mlp_m.shape[0];
 
-        let mut num_layers = 0usize;
-        while st.contains(&format!("blocks.{num_layers}.attn.proj_qkv.vid.weight"))
-            || st.contains(&format!("blocks.{num_layers}.attn.proj_qkv.all.weight"))
-        {
-            num_layers += 1;
-        }
-
-        host.acquire()?;
+        let num_layers = host.acquire()?.spec.blocks.len();
         let mut block_caps = Vec::with_capacity(num_layers);
         for bi in 0..num_layers {
             let shared = st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"));
@@ -3888,6 +3862,9 @@ impl SeedVr2RestorerEngine {
             };
             let v_br = &sp.vid;
             let t_br = sp.txt.as_ref().unwrap_or(&sp.vid);
+            let block = &host.blocks[bi];
+            let v_mod = &block.vid;
+            let t_mod = block.txt.as_ref().unwrap_or(v_mod);
 
             let mut cur_vid = ws.download_vec::<u16>(off_vid, l_vid * dim)?;
             let mut cur_txt = ws.download_vec::<u16>(off_txt, l_txt * dim)?;
@@ -3897,15 +3874,15 @@ impl SeedVr2RestorerEngine {
                 &cur_vid,
                 &emb_attn_shift,
                 &emb_attn_scale,
-                &v_br.ada_attn_shift,
-                &v_br.ada_attn_scale,
+                &v_mod.ada_attn_shift,
+                &v_mod.ada_attn_scale,
             );
             let t_normed = apply_rms_adaln_host(
                 &cur_txt,
                 &emb_attn_shift,
                 &emb_attn_scale,
-                &t_br.ada_attn_shift,
-                &t_br.ada_attn_scale,
+                &t_mod.ada_attn_shift,
+                &t_mod.ada_attn_scale,
             );
             ws.upload_slice(off_norm_v, &v_normed, st_stream)?;
             ws.upload_slice(off_norm_t, &t_normed, st_stream)?;
@@ -4006,7 +3983,7 @@ impl SeedVr2RestorerEngine {
             };
 
             // Pre-normalize text Q, K (+ `mmrope3d` on 3B!)
-            let f_len = sp.rope_freqs.len(); // `21` on 3B (`rot_d = 126`), `10` on 7B (`rot_d = 60`)
+            let f_len = block.rope_freqs.len();
             let mut txt_q = vec![0.0f32; l_txt * dim];
             let mut txt_k = vec![0.0f32; l_txt * dim];
             let mut txt_v_bf = vec![0u16; l_txt * dim];
@@ -4023,7 +4000,7 @@ impl SeedVr2RestorerEngine {
                     // `mmrope3d` repeats `pos = ti` across all 3 axes!
                     for axis in 0..3 {
                         for fi in 0..f_len {
-                            let ang = (ti as f32) * sp.rope_freqs[fi];
+                            let ang = (ti as f32) * block.rope_freqs[fi];
                             let (cs, sn) = (ang.cos(), ang.sin());
                             let pair_off = (axis * f_len + fi) * 2;
                             for h_i in 0..heads {
@@ -4094,9 +4071,7 @@ impl SeedVr2RestorerEngine {
                             };
                             for axis in 0..3 {
                                 for fi in 0..f_len {
-                                    // Note: in `RotaryEmbedding(freqs_for='pixel')`, `plain_rope` recomputes
-                                    // `linspace(1.0, 128.0, f_len) * pi` (which equals `sp.rope_freqs[fi]`)!
-                                    let ang = coords[axis] * sp.rope_freqs[fi];
+                                    let ang = coords[axis] * block.rope_freqs[fi];
                                     let (cs, sn) = (ang.cos(), ang.sin());
                                     let pair_off = (axis * f_len + fi) * 2;
                                     for h_i in 0..heads {
@@ -4216,13 +4191,13 @@ impl SeedVr2RestorerEngine {
             be.sync_compute()?;
             let v_proj_d = ws.download_vec::<u16>(off_qkv_v, l_vid * dim)?;
             let t_proj_d = ws.download_vec::<u16>(off_qkv_t, l_txt * dim)?;
-            apply_gate_residual_host(&mut cur_vid, &v_proj_d, &emb_attn_gate, &v_br.ada_attn_gate);
+            apply_gate_residual_host(&mut cur_vid, &v_proj_d, &emb_attn_gate, &v_mod.ada_attn_gate);
             if !sp.is_last_layer {
                 apply_gate_residual_host(
                     &mut cur_txt,
                     &t_proj_d,
                     &emb_attn_gate,
-                    &t_br.ada_attn_gate,
+                    &t_mod.ada_attn_gate,
                 );
             }
 
@@ -4231,8 +4206,8 @@ impl SeedVr2RestorerEngine {
                 &cur_vid,
                 &emb_mlp_shift,
                 &emb_mlp_scale,
-                v_br.ada_mlp_shift.as_ref().unwrap(),
-                v_br.ada_mlp_scale.as_ref().unwrap(),
+                &v_mod.ada_mlp_shift,
+                &v_mod.ada_mlp_scale,
             );
             ws.upload_slice(off_norm_v, &v_mlp_in, st_stream)?;
             unsafe {
@@ -4304,19 +4279,15 @@ impl SeedVr2RestorerEngine {
                 &mut cur_vid,
                 &v_mlp_d,
                 &emb_mlp_gate,
-                v_br.ada_mlp_gate.as_ref().unwrap(),
+                &v_mod.ada_mlp_gate,
             );
 
             if !sp.is_last_layer {
-                if let (Some(ms_b), Some(mc_b), Some(mg_b), Some(m_in), Some(m_out)) = (
-                    &t_br.ada_mlp_shift,
-                    &t_br.ada_mlp_scale,
-                    &t_br.ada_mlp_gate,
-                    &t_br.mlp_gate_or_in,
-                    &t_br.mlp_out,
-                ) {
-                    let t_mlp_in =
-                        apply_rms_adaln_host(&cur_txt, &emb_mlp_shift, &emb_mlp_scale, ms_b, mc_b);
+                if let (Some(m_in), Some(m_out)) = (&t_br.mlp_gate_or_in, &t_br.mlp_out) {
+                    let t_mlp_in = apply_rms_adaln_host(
+                        &cur_txt, &emb_mlp_shift, &emb_mlp_scale,
+                        &t_mod.ada_mlp_shift, &t_mod.ada_mlp_scale,
+                    );
                     ws.upload_slice(off_norm_t, &t_mlp_in, st_stream)?;
                     unsafe {
                         exec_linear(
@@ -4383,7 +4354,7 @@ impl SeedVr2RestorerEngine {
                     }
                     be.sync_compute()?;
                     let t_mlp_d = ws.download_vec::<u16>(off_qkv_t, l_txt * dim)?;
-                    apply_gate_residual_host(&mut cur_txt, &t_mlp_d, &emb_mlp_gate, mg_b);
+                    apply_gate_residual_host(&mut cur_txt, &t_mlp_d, &emb_mlp_gate, &t_mod.ada_mlp_gate);
                 }
             }
 
