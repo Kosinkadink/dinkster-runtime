@@ -2589,14 +2589,19 @@ impl MappingUse {
     /// left in the file cache.
     #[cfg(unix)]
     fn forget_read_ahead(&self) {
+        for i in 0..self.chunks.len() {
+            self.unclaim_chunk(i);
+        }
+    }
+
+    #[cfg(unix)]
+    fn unclaim_chunk(&self, i: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        for chunk in &self.chunks {
-            if chunk
-                .compare_exchange(CHUNK_READ_AHEAD, CHUNK_UNREAD, Relaxed, Relaxed)
-                .is_ok()
-            {
-                self.chunks_read_ahead.fetch_sub(1, Relaxed);
-            }
+        if self.chunks[i]
+            .compare_exchange(CHUNK_READ_AHEAD, CHUNK_UNREAD, Relaxed, Relaxed)
+            .is_ok()
+        {
+            self.chunks_read_ahead.fetch_sub(1, Relaxed);
         }
     }
 
@@ -2653,9 +2658,38 @@ pub fn direct_read_bytes() -> u64 {
     }
 }
 
+/// Anonymous mappings return checkpoint scratch space to the OS on drop. Charge the
+/// mapping while a reader or the reuse pool owns it, not once per read.
+#[cfg(unix)]
+struct ReadBuffer(memmap2::MmapMut);
+
+#[cfg(unix)]
+impl ReadBuffer {
+    fn new(bytes: usize) -> Option<Self> {
+        // Direct and speculative readers compete for the same room. Never call a
+        // weight reclaimer here: it may be holding a lock while loading this file.
+        static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ADMISSION.lock().unwrap();
+        let pool = dinkster_hal::HostRamPool::global();
+        if pool.compute_tier2_shortfall(bytes) != 0 {
+            return None;
+        }
+        let mapping = MmapOptions::new().len(bytes).map_anon().ok()?;
+        pool.note_alloc(mapping.len());
+        Some(Self(mapping))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.0.len());
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod direct_read {
-    use super::{MappingUse, OPEN_MAPPINGS};
+    use super::{MappingUse, ReadBuffer, OPEN_MAPPINGS};
     use rayon::prelude::*;
     use std::fs::File;
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -2691,28 +2725,12 @@ mod direct_read {
         fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
     }
 
-    /// A page-aligned buffer of `CHUNK + ALIGN` bytes that a direct read fills before its
-    /// bytes are copied to where they belong, which is rarely aligned itself. It is a mapping
-    /// of its own, which goes back to the system when dropped; a heap allocation of this
-    /// size can stay with the allocator once freed.
-    struct Staging(memmap2::MmapMut);
-
-    impl Staging {
-        fn new() -> Option<Self> {
-            memmap2::MmapOptions::new().len(CHUNK + ALIGN).map_anon().ok().map(Self)
-        }
-
-        fn as_mut_slice(&mut self) -> &mut [u8] {
-            &mut self.0
-        }
-    }
-
     /// The staging buffers not in use, and how many exist. Taking one is also what bounds
     /// the requests in flight.
-    static STAGING: (Mutex<(Vec<Staging>, usize)>, Condvar) =
+    static STAGING: (Mutex<(Vec<ReadBuffer>, usize)>, Condvar) =
         (Mutex::new((Vec::new(), 0)), Condvar::new());
 
-    fn take_staging() -> Option<Staging> {
+    fn take_staging() -> Option<ReadBuffer> {
         let (lock, returned) = &STAGING;
         let mut pool = lock.lock().unwrap();
         loop {
@@ -2720,7 +2738,8 @@ mod direct_read {
                 return Some(buf);
             }
             if pool.1 < MAX_IN_FLIGHT {
-                let buf = Staging::new()?;
+                // An unaligned file offset can span one extra page.
+                let buf = ReadBuffer::new(CHUNK + ALIGN)?;
                 pool.1 += 1;
                 return Some(buf);
             }
@@ -2728,7 +2747,7 @@ mod direct_read {
         }
     }
 
-    fn return_staging(buf: Staging) {
+    fn return_staging(buf: ReadBuffer) {
         let (lock, returned) = &STAGING;
         lock.lock().unwrap().0.push(buf);
         returned.notify_one();
@@ -2740,6 +2759,7 @@ mod direct_read {
         let mut pool = STAGING.0.lock().unwrap();
         pool.1 -= pool.0.len();
         pool.0.clear();
+        STAGING.1.notify_all();
     }
 
     fn direct_file(mapping: &MappingUse) -> Option<&File> {
@@ -2791,7 +2811,7 @@ mod direct_read {
         let from = off / ALIGN * ALIGN;
         let skip = off - from;
         let want = (skip + dst.len()).div_ceil(ALIGN) * ALIGN;
-        let buf = &mut staging.as_mut_slice()[..want];
+        let buf = &mut staging.0[..want];
         let mut got = 0usize;
         // The last request of a file ends past its end and comes back short.
         while got < skip + dst.len() {
@@ -2847,15 +2867,15 @@ mod direct_read {
             .enumerate()
             .for_each(|(i, (d, s))| {
                 let off = file_off + i * CHUNK;
-                let read = if in_file_cache(s) {
-                    read_cached(&mapping, off, d)
-                } else {
-                    read_chunk(file, off, d)
-                };
-                if !read {
+                let direct = !in_file_cache(s) && read_chunk(file, off, d);
+                if !direct && !read_cached(&mapping, off, d) {
                     d.copy_from_slice(s);
                 }
             });
+        // Rebuilding a discarded block can read outside an OpenFileReadAhead scope.
+        if super::LOADS_READING.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            drop_idle_staging();
+        }
         true
     }
 }
@@ -3047,15 +3067,6 @@ static LOADS_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 const READ_AHEAD_THREADS: usize = 8;
 const READ_AHEAD_CHUNK: usize = 8 << 20;
 
-/// The buffer a thread that reads ahead reads into, in a mapping of its own, which goes back
-/// to the system when the thread ends. A heap allocation of this size can stay with the
-/// allocator once freed, and the process would then hold `READ_AHEAD_THREADS` buffers its
-/// loads have no further use for.
-#[cfg(unix)]
-fn read_ahead_buffer() -> Option<memmap2::MmapMut> {
-    MmapOptions::new().len(READ_AHEAD_CHUNK).map_anon().ok()
-}
-
 /// Reads the file in chunks, each thread taking the next chunk not yet taken, and discards
 /// what it reads: the pages stay in the file cache for the mapping.
 #[cfg(unix)]
@@ -3065,20 +3076,23 @@ fn read_whole_file_ahead(path: &Path, len: u64, next: &std::sync::atomic::Atomic
         return;
     };
     let chunk = READ_AHEAD_CHUNK as u64;
-    let Some(mut buf) = read_ahead_buffer() else {
-        return;
-    };
+    let mut buffer = None;
     loop {
         // A load that is reading has the disk before a file read on speculation.
         while LOADS_READING.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            buffer = None;
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let off = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
         if off >= len {
             return;
         }
+        if buffer.is_none() {
+            buffer = ReadBuffer::new(READ_AHEAD_CHUNK);
+        }
+        let Some(buf) = &mut buffer else { return };
         let take = chunk.min(len - off) as usize;
-        let _ = file.read_exact_at(&mut buf[..take], off);
+        let _ = file.read_exact_at(&mut buf.0[..take], off);
     }
 }
 
@@ -3114,9 +3128,7 @@ fn read_ahead_of_readers(
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering::Relaxed;
     let mut opened: Vec<Option<File>> = files.iter().map(|_| None).collect();
-    let Some(mut buf) = read_ahead_buffer() else {
-        return;
-    };
+    let mut buffer = None;
     while !stop.load(Relaxed) {
         // Pages read ahead and not yet used, over every file: these are what a full file
         // cache would have to give up. Each thread may always have one chunk on its way.
@@ -3145,11 +3157,19 @@ fn read_ahead_of_readers(
             opened[f] = File::open(&mapping.path).ok();
         }
         let Some(file) = &opened[f] else {
-            continue;
+            mapping.unclaim_chunk(chunk);
+            return;
+        };
+        if buffer.is_none() {
+            buffer = ReadBuffer::new(READ_AHEAD_CHUNK);
+        }
+        let Some(buf) = &mut buffer else {
+            mapping.unclaim_chunk(chunk);
+            return;
         };
         let off = chunk * READ_AHEAD_CHUNK;
         let take = READ_AHEAD_CHUNK.min(mapping.len - off);
-        let _ = file.read_exact_at(&mut buf[..take], off as u64);
+        let _ = file.read_exact_at(&mut buf.0[..take], off as u64);
     }
 }
 
