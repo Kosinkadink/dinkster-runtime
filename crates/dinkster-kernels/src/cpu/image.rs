@@ -57,6 +57,90 @@ pub(crate) unsafe fn dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, _str
     map_bf16(x, y, n, silu);
 }
 
+pub(crate) unsafe fn dk_relu_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
+    map_bf16(x, y, n, |v| v.max(0.0));
+}
+
+pub(crate) unsafe fn dk_accum_modulated_control_bf16(
+    src: *const c_void, src_stride: i64, dst: *mut c_void, dst_stride: i64, offset: i64,
+    scales: *const f32, weights: *const f32, block: i32, scalar: f32, mask: *const f32,
+    lanes: i32, src_b: i32, frames: i32, h: i32, w: i32, c: i32,
+    mf: i32, mh: i32, mw: i32, accumulate: i32, _stream: *mut c_void,
+) {
+    if lanes <= 0 || frames <= 0 || h <= 0 || w <= 0 || c <= 0 {
+        return;
+    }
+    let weight = if weights.is_null() { scalar } else { *weights.add(block as usize) };
+    let (h, w, c, frames) = (h as usize, w as usize, c as usize, frames as usize);
+    let tokens = frames * h * w;
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    let (scales, mask) = (SharedConst(scales), SharedConst(mask));
+    let total = lanes as usize * tokens;
+    for_each_run(total, 16, total * c, move |first, count| {
+        let (src, dst, scales, mask) = (src, dst, scales, mask);
+        for p in first..first + count {
+            let (lane, tok) = (p / tokens, p % tokens);
+            let frame = tok / (h * w);
+            let mut scale = weight;
+            if !scales.0.is_null() {
+                scale *= *scales.0.add(lane * frames + frame);
+            }
+            if !mask.0.is_null() && mf > 0 && mh > 0 && mw > 0 {
+                let (mh, mw) = (mh as usize, mw as usize);
+                let plane = mask.0.add((frame % mf as usize) * mh * mw);
+                // Sample at pixel centers, clamping the border as in CUDA.
+                let axis = |i: usize, from: usize, to: usize| {
+                    let v = ((i as f32 + 0.5) * (from as f32 / to as f32) - 0.5).max(0.0);
+                    let lo = (v as usize).min(from - 1);
+                    (lo, (lo + 1).min(from - 1), v - lo as f32)
+                };
+                let (x0, x1, dx) = axis(tok % w, mw, w);
+                let (y0, y1, dy) = axis(tok / w % h, mh, h);
+                let row = |y| {
+                    let a = *plane.add(y * mw + x0);
+                    a + dx * (*plane.add(y * mw + x1) - a)
+                };
+                let top = row(y0);
+                scale *= top + dy * (row(y1) - top);
+            }
+            if accumulate != 0 && scale == 0.0 {
+                continue;
+            }
+            let input = src.0.add((lane % src_b.max(1) as usize) * src_stride as usize + tok * c);
+            let output = dst.0.add(lane * dst_stride as usize + (offset as usize + tok) * c);
+            for k in 0..c {
+                let value = scale * bf(*input.add(k));
+                *output.add(k) = to_bf(if accumulate != 0 { value + bf(*output.add(k)) } else { value });
+            }
+        }
+    });
+}
+
+pub(crate) unsafe fn dk_avgpool2x_nhwc_bf16(
+    src: *const c_void, dst: *mut c_void, n: i32, h: i32, w: i32, c: i32, _stream: *mut c_void,
+) {
+    if n <= 0 || h < 2 || w < 2 || c <= 0 {
+        return;
+    }
+    let (h, w, c) = (h as usize, w as usize, c as usize);
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    let pixels = n as usize * (h / 2) * (w / 2);
+    for_each_run(pixels, 16, pixels * c * 4, move |first, count| {
+        let (src, dst) = (src, dst);
+        for p in first..first + count {
+            let row = p / (w / 2);
+            let y = row / (h / 2) * h + 2 * (row % (h / 2));
+            let top = src.0.add((y * w + 2 * (p % (w / 2))) * c);
+            let bottom = top.add(w * c);
+            for k in 0..c {
+                let a = bf(*top.add(k)) + bf(*top.add(c + k));
+                let b = bf(*bottom.add(k)) + bf(*bottom.add(c + k));
+                *dst.0.add(p * c + k) = to_bf((a + b) * 0.25);
+            }
+        }
+    });
+}
+
 pub(crate) unsafe fn dk_quick_gelu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, _stream: *mut c_void) {
     map_bf16(x_bf16, out_bf16, n, |v| v / (1.0 + (-1.702 * v).exp()));
 }

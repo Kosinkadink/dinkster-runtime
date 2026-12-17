@@ -31,10 +31,12 @@ pub(crate) use llm_f32::*;
 /// The kernel entries `CPU_KERNEL_VTABLE` implements. Prewarm and workspace entries, which
 /// have nothing to do on a CPU, are not listed.
 pub const IMPLEMENTED: &[&str] = &[
+    "dk_accum_modulated_control_bf16",
     "dk_act_f32_split",
     "dk_add_emb_nhwc_bf16",
     "dk_add_inplace_bf16",
     "dk_add_inplace_f32",
+    "dk_avgpool2x_nhwc_bf16",
     "dk_bf16_gemv_fused",
     "dk_bias_add_residual_bf16",
     "dk_cast_bf16_to_f32",
@@ -69,6 +71,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_qk_rms_rope_split_half_f32_w16",
     "dk_qkv_rms_rope_decode_f32_to_f16",
     "dk_quick_gelu_bf16",
+    "dk_relu_bf16",
     "dk_rms_norm_bf16",
     "dk_scaled_add_bf16",
     "dk_silu_bf16",
@@ -451,6 +454,30 @@ mod tests {
             add(dst.as_mut_ptr().cast(), src.as_ptr().cast(), 0.0, 3, std::ptr::null_mut());
         }
         assert_eq!(dst, as_bf16(&[-1.0, -0.5, 7.0]));
+    }
+
+    #[test]
+    fn adapter_pooling_and_masked_control_preserve_batch_boundaries() {
+        let k = &crate::vtable::CPU_KERNEL_VTABLE;
+        let stream = std::ptr::null_mut();
+        let mut x = as_bf16(&[-1., 2., 9., 4., 6., 9., 9., 9., 9., 8., 2., 9., 4., 6., 9., 9., 9., 9.]);
+        let mut pool = [0u16; 2];
+        unsafe {
+            (k.dk_relu_bf16)(x.as_ptr().cast(), x.as_mut_ptr().cast(), 18, stream);
+            (k.dk_avgpool2x_nhwc_bf16)(x.as_ptr().cast(), pool.as_mut_ptr().cast(), 2, 3, 3, 1, stream);
+        }
+        assert_eq!(pool.map(bf), [3., 5.]);
+
+        let src = as_bf16(&[2., 4., 6., 8., 10., 12.]);
+        let mut dst = [to_bf(1.); 16];
+        unsafe {
+            (k.dk_accum_modulated_control_bf16)(
+                src.as_ptr().cast(), 6, dst.as_mut_ptr().cast(), 8, 1,
+                [1., 0., -0.5, 0.5].as_ptr(), [3., 2.].as_ptr(), 1, 9., [0., 1.].as_ptr(),
+                2, 1, 2, 1, 3, 1, 1, 1, 2, 1, stream,
+            );
+        }
+        assert_eq!(dst.map(bf), [1., 1., 5., 13., 1., 1., 1., 1., 1., 1., -1., -5., 1., 6., 13., 1.]);
     }
 
     #[test]
