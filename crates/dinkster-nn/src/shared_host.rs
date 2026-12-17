@@ -98,12 +98,22 @@ pub struct AccountedHostBuffer {
 
 impl AccountedHostBuffer {
     pub fn new(buf: PinnedHostBuffer) -> Arc<Self> {
+        Arc::new(Self::owned(buf))
+    }
+
+    fn for_repack(bytes: usize) -> Result<Self> {
+        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
+        buf.use_ordinary_pages();
+        Ok(Self::owned(buf))
+    }
+
+    fn owned(buf: PinnedHostBuffer) -> Self {
         let accounted_bytes = buf.host_mapped_bytes();
         HostRamPool::global().note_alloc(accounted_bytes);
-        Arc::new(Self {
+        Self {
             buf,
             accounted_bytes,
-        })
+        }
     }
 
     #[inline]
@@ -700,29 +710,29 @@ impl SharedHostWeights {
         HostRamPool::global().ensure_host_ram_budget(est_need, self.id);
 
         let st = SafetensorsFile::open(&repacker.stamp.canonical_path)?;
-        let repacked: Vec<Result<(usize, usize, usize, PinnedHostBuffer)>> = missing
+        // Charge each mapping before packing: parallel readers can hold a whole
+        // checkpoint here before any of the finished blocks enter their slots.
+        let repacked: Vec<Result<(usize, usize, usize, AccountedHostBuffer)>> = missing
             .par_iter()
             .map(|&(i, need_from, cap_i)| {
-                let mut tmp = PinnedHostBuffer::alloc_huge_unpinned(cap_i.max(4096))?;
-                tmp.use_ordinary_pages();
-                let mut sw = SliceBlobWriter::new(&mut tmp.as_mut_slice()[..cap_i]);
+                let mut tmp = AccountedHostBuffer::for_repack(cap_i)?;
+                let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap_i]);
                 (repacker.repack_fn)(&st, i, &mut sw)?;
                 let written_len = sw.len();
                 if need_from == 0 {
-                    self.try_register_with_tier1(&tmp);
+                    self.try_register_with_tier1(tmp.inner());
                     Ok((i, 0, written_len, tmp))
                 } else {
                     let keep_len = written_len.saturating_sub(need_from);
-                    let mut tail = PinnedHostBuffer::alloc_huge_unpinned(keep_len.max(4096))?;
-                    tail.use_ordinary_pages();
+                    let mut tail = AccountedHostBuffer::for_repack(keep_len)?;
                     if keep_len > 0 {
                         crate::par_copy_bytes(
-                            &mut tail.as_mut_slice()[..keep_len],
+                            &mut tail.buf.as_mut_slice()[..keep_len],
                             &tmp.as_slice()[need_from..written_len],
                         );
                     }
                     drop(tmp);
-                    self.try_register_with_tier1(&tail);
+                    self.try_register_with_tier1(tail.inner());
                     Ok((i, need_from, written_len, tail))
                 }
             })
@@ -742,7 +752,7 @@ impl SharedHostWeights {
             slot.pieces = vec![SharedHostPiece {
                 start: need_from,
                 len: piece_len,
-                buf: AccountedHostBuffer::new(buf),
+                buf: Arc::new(buf),
             }];
             slot.evicted_to_disk = false;
             total_reloaded += piece_len;
@@ -1342,8 +1352,13 @@ mod tests {
         let st = SafetensorsFile::open(&path).unwrap();
         let mut layout = crate::WindowBlobSink::measure();
         layout.push_aligned(st.bytes("blk.0.raw").unwrap());
+        let baseline = HostRamPool::global().stats().held_host_bytes;
+        let first = std::sync::atomic::AtomicBool::new(true);
         let (_, weights, bytes) = BlockStreamer::build_checkpoint_block(
-            &be, &st, "test.cpu_changed", layout, |st, writer| {
+            &be, &st, "test.cpu_changed", layout, move |st, writer| {
+                if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    assert!(HostRamPool::global().stats().held_host_bytes >= baseline + 4352);
+                }
                 Ok(writer.push_aligned(st.bytes("blk.0.raw")?))
             },
         )
@@ -1355,6 +1370,9 @@ mod tests {
         assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
         drop(held);
         assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        drop(weights.hold_all().unwrap());
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        assert_eq!(HostRamPool::global().stats().held_host_bytes, baseline);
         std::fs::write(&path, b"replaced").unwrap();
         let err = weights.hold_all().err().expect("accepted a changed checkpoint");
         assert!(format!("{err:#}").contains("changed on disk while weights were evicted"));
