@@ -4,7 +4,10 @@
 //! and Multimodal `ContextWindowScheduler` with Window-Fused `BlockStreamer::run_windows`).
 
 use anyhow::{Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{
+    ComputeBackend, CudaBackend, DType, GpuEvent, HostRamPool, HostRamReclaimer, PinnedHostBuffer,
+    VmmAllocation,
+};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_apply_head_sigmoid_gate_bf16, dk_cast_f32_to_bf16,
     dk_gated_residual_segmented_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16,
@@ -19,6 +22,7 @@ use dinkster_nn::{
     orchestrator::{ExactFootprint, ParkableStage},
     pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{AttentionConfig, ContextWindowConfig, StepCacheConfig, StepCacheStats},
+    shared_host::DiskSourceStamp,
     BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
@@ -27,10 +31,11 @@ use dinkster_samplers::{
 };
 use half::bf16;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 pub const LTX2_NUM_LAYERS: usize = 48;
@@ -790,7 +795,7 @@ const BLK_V_MOD_FLOATS: usize = 16 * LTX2_V_DIM; // 65,536
 const BLK_A_MOD_FLOATS: usize = 16 * LTX2_A_DIM; // 32,768
 const BLK_TOTAL_MOD_FLOATS: usize = BLK_V_MOD_FLOATS + BLK_A_MOD_FLOATS; // 98,304
 
-struct Ltx2AdaBank {
+struct AdaWeights {
     v_main: AdaSingleWeights,
     v_prompt: AdaSingleWeights,
     a_main: AdaSingleWeights,
@@ -802,10 +807,39 @@ struct Ltx2AdaBank {
     blocks: Vec<BlockAdaTables>,
     out_v_ss: Vec<f32>, // [2 * 4096]
     out_a_ss: Vec<f32>, // [2 * 2048]
-    cache: BTreeMap<(u32, u32), (Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
-impl Ltx2AdaBank {
+impl AdaWeights {
+    fn bytes(&self) -> usize {
+        let mut floats = self.out_v_ss.capacity() + self.out_a_ss.capacity();
+        for w in [
+            &self.v_main,
+            &self.v_prompt,
+            &self.a_main,
+            &self.a_prompt,
+            &self.ca_v_ss,
+            &self.ca_a_ss,
+            &self.ca_a2v_g,
+            &self.ca_v2a_g,
+        ] {
+            floats += w.w1.capacity()
+                + w.b1.capacity()
+                + w.w2.capacity()
+                + w.b2.capacity()
+                + w.wl.capacity()
+                + w.bl.capacity();
+        }
+        for b in &self.blocks {
+            floats += b.v_ss.capacity()
+                + b.a_ss.capacity()
+                + b.v_prompt_ss.capacity()
+                + b.a_prompt_ss.capacity()
+                + b.ca_v_ss.capacity()
+                + b.ca_a_ss.capacity();
+        }
+        floats * size_of::<f32>()
+    }
+
     fn load(st: &SafetensorsFile, pfx: &str) -> Result<Self> {
         let v_main = AdaSingleWeights::load(st, &format!("{pfx}adaln_single"))?;
         let v_prompt = AdaSingleWeights::load(st, &format!("{pfx}prompt_adaln_single"))?;
@@ -833,7 +867,7 @@ impl Ltx2AdaBank {
         let out_v_ss = st.read_f32_vec(&format!("{pfx}scale_shift_table"))?;
         let out_a_ss = st.read_f32_vec(&format!("{pfx}audio_scale_shift_table"))?;
 
-        Ok(Self {
+        let weights = Self {
             v_main,
             v_prompt,
             a_main,
@@ -845,8 +879,9 @@ impl Ltx2AdaBank {
             blocks,
             out_v_ss,
             out_a_ss,
-            cache: BTreeMap::new(),
-        })
+        };
+        HostRamPool::global().note_alloc(weights.bytes());
+        Ok(weights)
     }
 
     #[inline]
@@ -857,7 +892,7 @@ impl Ltx2AdaBank {
         }
     }
 
-    fn eval_pair(&self, v_sigma: f32, a_sigma: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn eval_pair(&self, v_sigma: f32, a_sigma: f32) -> Arc<AdaStep> {
         let v_ts_in = v_sigma * 1000.0;
         let a_ts_in = a_sigma * 1000.0;
 
@@ -933,38 +968,249 @@ impl Ltx2AdaBank {
             &self.out_a_ss[LTX2_A_DIM..],
             &a_emb,
         );
-        (all_blk, v_final, a_final)
+        HostRamPool::global().note_alloc(ADA_STEP_BYTES);
+        Arc::new(AdaStep {
+            all_blk,
+            v_final,
+            a_final,
+        })
+    }
+}
+
+impl Drop for AdaWeights {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(self.bytes());
+    }
+}
+
+const ADA_STEP_BYTES: usize =
+    (LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS + 2 * (LTX2_V_DIM + LTX2_A_DIM)) * size_of::<f32>();
+
+struct AdaStep {
+    all_blk: Vec<f32>,
+    v_final: Vec<f32>,
+    a_final: Vec<f32>,
+}
+
+impl Drop for AdaStep {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(ADA_STEP_BYTES);
+    }
+}
+
+#[derive(Default)]
+struct AdaCache {
+    schedule: BTreeMap<u32, Arc<AdaStep>>,
+    // A custom sampler may request a different pair on every call. Keep only the
+    // latest pair for the other guidance lane or a repeated window.
+    last: Option<((u32, u32), Arc<AdaStep>)>,
+}
+
+struct Ltx2AdaBank {
+    source: DiskSourceStamp,
+    weights: Mutex<Option<Arc<AdaWeights>>>,
+    cache: Mutex<AdaCache>,
+    precomputing: Mutex<()>,
+    last_use: AtomicU64,
+}
+
+impl Ltx2AdaBank {
+    fn shared(st: &SafetensorsFile) -> Result<Arc<Self>> {
+        static BANKS: OnceLock<Mutex<HashMap<DiskSourceStamp, Weak<Ltx2AdaBank>>>> =
+            OnceLock::new();
+        let source = DiskSourceStamp::capture(st.path())?;
+        let mut banks = BANKS.get_or_init(Default::default).lock().unwrap();
+        banks.retain(|_, bank| bank.strong_count() > 0);
+        if let Some(bank) = banks.get(&source).and_then(Weak::upgrade) {
+            drop(banks);
+            bank.weights(Some(st))?;
+            return Ok(bank);
+        }
+        let pool = HostRamPool::global();
+        let bank = Arc::new(Self {
+            source: source.clone(),
+            weights: Mutex::new(None),
+            cache: Mutex::default(),
+            precomputing: Mutex::new(()),
+            last_use: AtomicU64::new(pool.next_tick()),
+        });
+        let holder: Arc<dyn HostRamReclaimer> = bank.clone();
+        pool.register_holder(Arc::downgrade(&holder));
+        banks.insert(source, Arc::downgrade(&bank));
+        drop(banks);
+        bank.weights(Some(st))?;
+        Ok(bank)
     }
 
-    fn prehoist_sigmas(&mut self, sigmas: &[f32]) {
-        let mut todo = Vec::new();
-        for &s in sigmas {
-            if s > 0.0 {
-                let key = (s.to_bits(), s.to_bits());
-                if !self.cache.contains_key(&key) && !todo.contains(&(key, s)) {
-                    todo.push((key, s));
-                }
+    fn weights(&self, initial: Option<&SafetensorsFile>) -> Result<Arc<AdaWeights>> {
+        let mut slot = self.weights.lock().unwrap();
+        if let Some(weights) = slot.as_ref() {
+            return Ok(weights.clone());
+        }
+        self.source.verify()?;
+        let reopened;
+        let st = match initial {
+            Some(st) => st,
+            None => {
+                reopened = SafetensorsFile::open(&self.source.canonical_path)?;
+                &reopened
+            }
+        };
+        let prefix = detect_key_prefix(st);
+        let mut bytes = 0;
+        for name in st.tensor_names() {
+            let Some(key) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            if key.contains("adaln_single.") || key.contains("scale_shift_table") {
+                bytes += st.meta(name)?.numel() * size_of::<f32>();
             }
         }
-        if todo.is_empty() {
+        HostRamPool::global().ensure_host_ram_budget(bytes, self.host_holder_id());
+        let weights = Arc::new(AdaWeights::load(st, prefix)?);
+        if initial.is_none() {
+            HostRamPool::global().note_reload(weights.bytes());
+        }
+        *slot = Some(weights.clone());
+        Ok(weights)
+    }
+
+    fn prehoist_sigmas(&self, sigmas: &[f32]) {
+        // Ranks often submit the same schedule together. A second caller can
+        // evaluate misses on demand rather than wait on a Rayon worker.
+        let Ok(_building) = self.precomputing.try_lock() else {
+            return;
+        };
+        let pool = HostRamPool::global();
+        let mut keys: Vec<_> = sigmas
+            .iter()
+            .copied()
+            .filter(|s| *s > 0.0)
+            .map(f32::to_bits)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.last = None;
+            cache.schedule.retain(|k, _| keys.binary_search(k).is_ok());
+            keys.retain(|k| !cache.schedule.contains_key(k));
+            if keys.is_empty() {
+                return;
+            }
+        }
+        // Precomputation is optional. Never reload evicted weights or displace
+        // another model to populate a schedule ahead of demand.
+        if pool.compute_tier2_shortfall(keys.len().saturating_mul(ADA_STEP_BYTES)) != 0 {
             return;
         }
-        let evaluated: Vec<((u32, u32), (Vec<f32>, Vec<f32>, Vec<f32>))> = todo
+        let Some(weights) = self.weights.lock().unwrap().clone() else {
+            return;
+        };
+        let steps: Vec<_> = keys
             .into_par_iter()
-            .map(|(key, s)| (key, self.eval_pair(s, s)))
+            .map(|key| {
+                let s = f32::from_bits(key);
+                (key, weights.eval_pair(s, s))
+            })
             .collect();
-        for (key, val) in evaluated {
-            self.cache.insert(key, val);
+        if pool.over_budget_bytes() == 0 {
+            self.cache.lock().unwrap().schedule.extend(steps);
         }
     }
 
-    fn eval_or_get(&mut self, v_sigma: f32, a_sigma: f32) -> &(Vec<f32>, Vec<f32>, Vec<f32>) {
-        let key = (v_sigma.to_bits(), a_sigma.to_bits());
-        if !self.cache.contains_key(&key) {
-            let val = self.eval_pair(v_sigma, a_sigma);
-            self.cache.insert(key, val);
+    fn eval_or_get(&self, video: f32, audio: f32) -> Result<Arc<AdaStep>> {
+        let pool = HostRamPool::global();
+        self.last_use.store(pool.next_tick(), Ordering::Relaxed);
+        let key = (video.to_bits(), audio.to_bits());
+        {
+            let cache = self.cache.lock().unwrap();
+            if key.0 == key.1 {
+                if let Some(step) = cache.schedule.get(&key.0) {
+                    return Ok(step.clone());
+                }
+            }
+            if let Some((_, step)) = cache.last.as_ref().filter(|(k, _)| *k == key) {
+                return Ok(step.clone());
+            }
         }
-        &self.cache[&key]
+        let step = self.weights(None)?.eval_pair(video, audio);
+        if pool.over_budget_bytes() == 0 {
+            self.cache.lock().unwrap().last = Some((key, step.clone()));
+        }
+        Ok(step)
+    }
+}
+
+impl HostRamReclaimer for Ltx2AdaBank {
+    fn host_holder_id(&self) -> usize {
+        self as *const Self as usize
+    }
+    fn last_used_tick(&self) -> u64 {
+        self.last_use.load(Ordering::Relaxed)
+    }
+    fn registered_pinned_bytes(&self) -> usize {
+        0
+    }
+    fn unregister_pinned_bytes(&self, _: usize) -> usize {
+        0
+    }
+    fn is_active_in_dma(&self) -> bool {
+        false
+    }
+    fn can_evict_to_disk(&self) -> bool {
+        true
+    }
+    fn held_host_bytes(&self) -> usize {
+        let weights = self
+            .weights
+            .try_lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(|w| w.bytes()))
+            .unwrap_or(0);
+        let steps = self
+            .cache
+            .try_lock()
+            .map(|c| c.schedule.len() + usize::from(c.last.is_some()))
+            .unwrap_or(0);
+        weights + steps * ADA_STEP_BYTES
+    }
+    fn discard_cached_results(&self, target: usize) -> usize {
+        let Ok(mut cache) = self.cache.try_lock() else {
+            return 0;
+        };
+        let mut freed = 0;
+        if target > 0
+            && cache
+                .last
+                .as_ref()
+                .is_some_and(|(_, s)| Arc::strong_count(s) == 1)
+        {
+            cache.last = None;
+            freed += ADA_STEP_BYTES;
+        }
+        cache.schedule.retain(|_, step| {
+            if freed >= target || Arc::strong_count(step) > 1 {
+                return true;
+            }
+            freed += ADA_STEP_BYTES;
+            false
+        });
+        freed
+    }
+    fn evict_host_to_disk(&self, target: usize) -> usize {
+        let Ok(mut slot) = self.weights.try_lock() else {
+            return 0;
+        };
+        let Some(weights) = slot.as_ref() else {
+            return 0;
+        };
+        if target == 0 || Arc::strong_count(weights) > 1 {
+            return 0;
+        }
+        let bytes = weights.bytes();
+        *slot = None;
+        bytes
     }
 }
 
@@ -1342,7 +1588,7 @@ pub struct Ltx2Cond<'a> {
 pub struct Ltx2AvModel {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,
-    ada_bank: Ltx2AdaBank,
+    ada_bank: Arc<Ltx2AdaBank>,
     head: BlockStreamer,
     parked: bool,
     v_patch_proj: LinearSpec,
@@ -1409,7 +1655,7 @@ impl Ltx2AvModel {
     ) -> Result<Self> {
         let key_pfx = detect_key_prefix(st);
 
-        let ada_bank = Ltx2AdaBank::load(st, key_pfx)?;
+        let ada_bank = Ltx2AdaBank::shared(st)?;
 
         let projections = [
             "patchify_proj",
@@ -2581,16 +2827,13 @@ impl Ltx2AvModel {
             self.cached_ctx_key = Some(ctx_key);
         }
 
-        let (blk_mods, v_final_ss, a_final_ss) = {
-            let (bm, vf, af) = self.ada_bank.eval_or_get(v_sigma, a_sigma);
-            (bm.clone(), vf.clone(), af.clone())
-        };
+        let step = self.ada_bank.eval_or_get(v_sigma, a_sigma)?;
         let off_v_fin = self.wsl.off_step_mods + LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS * 4;
         let off_a_fin = off_v_fin + 2 * LTX2_V_DIM * 4;
         self.ws
-            .upload_slice(self.wsl.off_step_mods, &blk_mods, stream)?;
-        self.ws.upload_slice(off_v_fin, &v_final_ss, stream)?;
-        self.ws.upload_slice(off_a_fin, &a_final_ss, stream)?;
+            .upload_slice(self.wsl.off_step_mods, &step.all_blk, stream)?;
+        self.ws.upload_slice(off_v_fin, &step.v_final, stream)?;
+        self.ws.upload_slice(off_a_fin, &step.a_final, stream)?;
         unsafe {
             dk_cast_f32_to_bf16(
                 self.ws.ptr_offset(self.wsl.off_step_mods) as *const f32,

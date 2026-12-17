@@ -77,6 +77,18 @@ def main() -> None:
         ltx_av = ltx.forward_velocity_buffer(lv, la, (video, audio), 0.8, 0.6, 24)
         ltx_video, no_audio = ltx.forward_velocity_buffer(lv, None, (video, audio), 0.8, 0.6, 24)
         assert no_audio is None
+        ltx.park_to_host()
+        one_step = backend.host_ram_pool_stats()["held_host_bytes"]
+        ltx.prehoist_sigmas([0.8, 0.7, 0.7, 0.5])
+        assert backend.host_ram_pool_stats()["held_host_bytes"] > one_step
+        ltx.prehoist_sigmas([0.7])
+        assert backend.host_ram_pool_stats()["held_host_bytes"] == one_step
+        evicted = backend.host_ram_pool_stats()["tier2_evicted_bytes"]
+        assert backend.release_host_ram(1) > 0
+        assert backend.host_ram_pool_stats()["tier2_evicted_bytes"] == evicted
+        backend.release_host_ram(one_step)
+        assert backend.host_ram_pool_stats()["held_host_bytes"] == 0
+        assert ltx.forward_velocity_buffer(lv, la, (video, audio), 0.8, 0.6, 24) == ltx_av
     finally:
         del sys.modules["torch"], sys.modules["numpy"]
 
