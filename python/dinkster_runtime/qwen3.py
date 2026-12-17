@@ -19,8 +19,9 @@ class Qwen3TextEncoder:
         self.engine = get_engine()
         self._dinkster_resident_refs = (self.engine,)
 
-    def tokenize(self, prompt, *, skip_template, thinking, system_prompt, image, audio, video, min_length):
-        if any(x is not None for x in (image, audio, video)):
+    def tokenize(self, prompt, *, skip_template, thinking, system_prompt, image, audio, video,
+                 images, audios, videos, min_length):
+        if images or audios or videos or any(x is not None for x in (image, audio, video)):
             raise ValueError("Qwen3 text models do not accept image, audio or video inputs")
         if not skip_template:
             prefix = f"<|im_start|>system\n{system_prompt}<|im_end|>\n" if system_prompt else ""
@@ -33,7 +34,10 @@ class Qwen3TextEncoder:
         return [[(token, 1.0) for token in ids]]
 
     def generate(self, tokens, *, do_sample, max_length, temperature, top_k, top_p, min_p,
-                 repetition_penalty, presence_penalty, seed, mtp):
+                 repetition_penalty, presence_penalty, seed, mtp, state):
+        # A resident snapshot can have tensors=None until it is read back.
+        if state.metadata or state.tensors != {} or state.patcher is not None:
+            raise ValueError("Qwen3 single-turn generation requires an empty model state")
         if mtp not in (True, False):
             raise ValueError("Qwen3 does not support an explicit MTP depth")
         # The loader can be a cache hit after a mount was revoked or edited.
