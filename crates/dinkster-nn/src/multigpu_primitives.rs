@@ -862,6 +862,14 @@ impl Usp2dConfig {
         self.ulysses_degree * self.ring_degree
     }
 
+    fn peer_slots(&self) -> usize {
+        if self.ring_degree == 1 && !self.p2p_fp8 {
+            4 // Q, K, V and the reverse scatter
+        } else {
+            8
+        }
+    }
+
     /// Computes `(s_padded, s_local, s_ring)` for an arbitrary global sequence length `s_global`.
     #[inline]
     pub fn partition_seq(&self, s_global: usize) -> (usize, usize, usize) {
@@ -888,7 +896,7 @@ impl Usp2dConfig {
         let slot_bf16 = b * s_ring * hq_local.max(hkv_local) * head_dim * 2;
         let slot_u_out = b * s_local * hq * head_dim * 2;
         let slot_need = align256(slot_bf16.max(slot_u_out) + 4096);
-        (8 * slot_need).max(16 << 20)
+        (self.peer_slots() * slot_need).max(16 << 20)
     }
 }
 
@@ -918,6 +926,17 @@ impl Usp2dScratchLayout {
         let elems = vecs * head_dim;
 
         let off_step_o_bf16 = align256(base_offset);
+        if cfg.ring_degree == 1 {
+            // Only the attention output is live without ring accumulation.
+            return Self {
+                off_step_o_bf16: 0,
+                off_step_lse_f32: 0,
+                off_acc_o_f32: 0,
+                off_acc_lse_f32: 0,
+                off_u_attn_bf16: off_step_o_bf16,
+                total_bytes: align256(elems * 2),
+            };
+        }
         let off_step_lse_f32 = align256(off_step_o_bf16 + elems * 2);
         let off_acc_o_f32 = align256(off_step_lse_f32 + vecs * 4);
         let off_acc_lse_f32 = align256(off_acc_o_f32 + elems * 4);
@@ -936,9 +955,8 @@ impl Usp2dScratchLayout {
 
 /// Per-rank execution state for `2D USP` (`Ulysses` `AllToAll` x Overlapped `LSE Ring Attention`).
 ///
-/// Partitions each rank's `MultiGpuCommClique::large_ptrs_dev()[rank]` into 8 equal 256B-aligned
-/// slots (`0..8`) so intra-Ulysses `AllToAll`, double-buffered Ring KV `slot 0 / slot 1`, and
-/// optional `FP8 E4M3` pack/unpack buffers never alias or race.
+/// BF16 Ulysses needs four peer slots. Ring and FP8 use eight to accommodate
+/// double-buffered keys and values or packed transfers.
 pub struct Usp2dAttentionContext<'a> {
     pub clique: &'a MultiGpuCommClique,
     pub lane_backend: &'a Arc<CudaBackend>,
@@ -951,8 +969,8 @@ pub struct Usp2dAttentionContext<'a> {
     pub acc_o_f32: *mut f32,
     pub acc_lse_f32: *mut f32,
     pub u_attn_bf16: *mut c_void,
-    pub dma_ready_ev: GpuEvent,
-    pub dma_done_ev: GpuEvent,
+    ring_events: Option<(GpuEvent, GpuEvent)>,
+    local_prefix: usize,
 }
 
 impl<'a> Usp2dAttentionContext<'a> {
@@ -972,9 +990,15 @@ impl<'a> Usp2dAttentionContext<'a> {
                 cfg.world_size()
             );
         }
-        let slot_cap_bytes = (clique.large_cap_bytes() / 8) & !255;
-        let dma_ready_ev = GpuEvent::new_on(lane_backend)?;
-        let dma_done_ev = GpuEvent::new_on(lane_backend)?;
+        let slot_cap_bytes = (clique.large_cap_bytes() / cfg.peer_slots()) & !255;
+        let ring_events = if cfg.ring_degree > 1 {
+            Some((
+                GpuEvent::new_on(lane_backend)?,
+                GpuEvent::new_on(lane_backend)?,
+            ))
+        } else {
+            None
+        };
         unsafe {
             Ok(Self {
                 clique,
@@ -988,18 +1012,33 @@ impl<'a> Usp2dAttentionContext<'a> {
                 acc_o_f32: ws_base.add(layout.off_acc_o_f32) as *mut f32,
                 acc_lse_f32: ws_base.add(layout.off_acc_lse_f32) as *mut f32,
                 u_attn_bf16: ws_base.add(layout.off_u_attn_bf16) as *mut c_void,
-                dma_ready_ev,
-                dma_done_ev,
+                ring_events,
+                local_prefix: 0,
             })
         }
     }
 
+    /// Each rank holds a slice of both streams. Noncausal queries can stay in
+    /// rank order, but KV reductions should see the original stream order.
+    pub fn with_split_prefix(mut self, tokens: usize) -> Result<Self> {
+        let (padded, local, _) = self.cfg.partition_seq(self.s_global);
+        if self.cfg.ring_degree != 1
+            || self.cfg.p2p_fp8
+            || padded != self.s_global
+            || tokens > local
+        {
+            bail!("Split prefixes require unpadded BF16 Ulysses attention");
+        }
+        self.local_prefix = tokens;
+        Ok(self)
+    }
+
     #[inline]
     fn peer_region(&self, peer_rank: usize, region_idx: usize) -> *mut c_void {
-        debug_assert!(region_idx < 8);
+        debug_assert!(region_idx < self.cfg.peer_slots());
         unsafe {
-            (self.clique.large_rank_ptr(peer_rank) as *mut u8)
-                .add(region_idx * self.slot_cap_bytes) as *mut c_void
+            (self.clique.large_rank_ptr(peer_rank) as *mut u8).add(region_idx * self.slot_cap_bytes)
+                as *mut c_void
         }
     }
 }
@@ -1047,6 +1086,9 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
     if is_causal && uc.cfg.ring_degree > 1 {
         bail!("exec_usp2d_attention_bf16: causal masking with ring_degree > 1 is not yet wired");
     }
+    if is_causal && uc.local_prefix != 0 {
+        bail!("Split prefixes require noncausal attention");
+    }
 
     let u_deg = uc.cfg.ulysses_degree;
     let r_deg = uc.cfg.ring_degree;
@@ -1088,7 +1130,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
     //   0: u_q_bf16       ([B, s_ring, hq_local, D] BF16)
     //   1: kv_k_slot[0]   ([B, s_ring, hkv_local, D] BF16)
     //   2: kv_v_slot[0]   ([B, s_ring, hkv_local, D] BF16)
-    //   3: kv_k_slot[1]   ([B, s_ring, hkv_local, D] BF16)
+    //   3: BF16 Ulysses output or kv_k_slot[1] with Ring
     //   4: kv_v_slot[1]   ([B, s_ring, hkv_local, D] BF16)
     //   5: u_out_buf      ([B, s_local, hq, D] BF16 or FP8 packed)
     //   6: fp8_aux_a      (FP8 scatter/ring staging A)
@@ -1118,33 +1160,53 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 head_dim as i32,
                 stream,
             );
-            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                k,
-                k_stride_b as i64,
-                k_stride_s as i64,
-                u_peers_1.as_ptr(),
-                u_idx as i32,
-                u_deg as i32,
-                b as i32,
-                s_local as i32,
-                hkv_local as i32,
-                head_dim as i32,
+            for (src, sb, ss, peers) in [
+                (k, k_stride_b, k_stride_s, u_peers_1),
+                (v, v_stride_b, v_stride_s, u_peers_2),
+            ] {
+                let scatter = |input, outputs: &[*mut c_void], batch, count| {
+                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                        input,
+                        sb as i64,
+                        ss as i64,
+                        outputs.as_ptr(),
+                        u_idx as i32,
+                        u_deg as i32,
+                        batch,
+                        count,
+                        hkv_local as i32,
+                        head_dim as i32,
+                        stream,
+                    );
+                };
+                let prefix = uc.local_prefix;
+                if prefix == 0 || prefix == s_local {
+                    scatter(src, &peers, b as i32, s_local as i32);
+                } else {
+                    for bi in 0..b {
+                        for (start, count) in [(0, prefix), (prefix, s_local - prefix)] {
+                            let offset = (bi * s_ring + start * u_deg) * dkv_local * 2;
+                            let mut dst = peers;
+                            for ptr in &mut dst[..u_deg] {
+                                *ptr = ptr.byte_add(offset);
+                            }
+                            scatter(
+                                src.byte_add((bi * sb + start * ss) * 2),
+                                &dst,
+                                1,
+                                count as i32,
+                            );
+                        }
+                    }
+                }
+            }
+            dk_mgpu_system_barrier(
+                bar_seq,
+                bar_ready,
+                uc.rank as i32,
+                world_size as i32,
                 stream,
             );
-            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                v,
-                v_stride_b as i64,
-                v_stride_s as i64,
-                u_peers_2.as_ptr(),
-                u_idx as i32,
-                u_deg as i32,
-                b as i32,
-                s_local as i32,
-                hkv_local as i32,
-                head_dim as i32,
-                stream,
-            );
-            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
         } else {
             for u in 0..u_deg {
                 let g = ring_idx * u_deg + u;
@@ -1298,6 +1360,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             stream,
         )?;
     } else {
+        let (dma_ready_ev, dma_done_ev) = uc.ring_events.as_ref().unwrap();
         // Count which ring steps carry valid (non-padded) KV tokens for this rank so the final
         // valid step writes the normalized BF16 output directly in `dk_lse_ring_update_bf16`.
         let mut last_valid_step = 0usize;
@@ -1327,8 +1390,8 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             //    runs CuTe FlashAttention-2 + online LSE accumulation on `slot`!
             if step + 1 < r_deg {
                 if !uc.cfg.p2p_fp8 {
-                    uc.dma_ready_ev.record(stream)?;
-                    uc.dma_ready_ev.wait_on(dma_stream)?;
+                    dma_ready_ev.record(stream)?;
+                    dma_ready_ev.wait_on(dma_stream)?;
                     p2p_copy_stream_to_peer(
                         uc.clique,
                         uc.peer_region(next_ring_peer, nxt_k_reg),
@@ -1349,7 +1412,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         dma_stream,
                         None,
                     )?;
-                    uc.dma_done_ev.record(dma_stream)?;
+                    dma_done_ev.record(dma_stream)?;
                 } else {
                     // Pack outgoing K, V into local `fp8_aux_a` (region 6) / `fp8_aux_b` (region 7)
                     // and DMA into `next_ring_peer`'s `nxt_k_reg` / `nxt_v_reg`, then unpack after barrier!
@@ -1390,8 +1453,8 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         head_dim,
                         stream,
                     );
-                    uc.dma_ready_ev.record(stream)?;
-                    uc.dma_ready_ev.wait_on(dma_stream)?;
+                    dma_ready_ev.record(stream)?;
+                    dma_ready_ev.wait_on(dma_stream)?;
                     p2p_copy_stream_to_peer(
                         uc.clique,
                         recv_k_fp8,
@@ -1412,7 +1475,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         dma_stream,
                         None,
                     )?;
-                    uc.dma_done_ev.record(dma_stream)?;
+                    dma_done_ev.record(dma_stream)?;
                 }
             }
 
@@ -1470,7 +1533,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
 
             // 3. Join `dma_stream` and synchronize ring peers before advancing to `step + 1`.
             if step + 1 < r_deg {
-                uc.dma_done_ev.wait_on(stream)?;
+                dma_done_ev.wait_on(stream)?;
                 dk_mgpu_system_barrier(
                     bar_seq,
                     bar_ready,
@@ -1523,9 +1586,10 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
     // Reverse Ulysses `heads -> seq` scatter when `u_deg > 1`.
     if u_deg > 1 {
         let mut u_out_peers = [std::ptr::null_mut(); 8];
+        let out_slot = if uc.cfg.peer_slots() == 4 { 3 } else { 5 };
         for u in 0..u_deg {
             let g = ring_idx * u_deg + u;
-            u_out_peers[u] = uc.peer_region(g, 5);
+            u_out_peers[u] = uc.peer_region(g, out_slot);
         }
         if !uc.cfg.p2p_fp8 {
             dk_ulysses_scatter_heads_to_seq_p2p_bf16(
@@ -1542,7 +1606,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
-            let my_out = uc.peer_region(uc.rank, 5);
+            let my_out = uc.peer_region(uc.rank, out_slot);
             if out != my_out {
                 dk_copy_2d_strided_bf16(
                     my_out as *const c_void,
