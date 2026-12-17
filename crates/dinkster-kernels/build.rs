@@ -671,6 +671,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_rocm_kernels)");
     println!("cargo:rustc-check-cfg=cfg(dk_has_metal_kernels)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/sampling.cu");
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
     println!("cargo:rerun-if-changed=cuda/implicit_conv.cu");
@@ -738,6 +739,7 @@ fn main() {
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
+        ("sampling", "cuda/sampling.cu"),
         ("quant4", "cuda/quant4.cu"),
         ("vae3d_dit_te", "cuda/vae3d_dit_te.cu"),
         ("implicit_conv", "cuda/implicit_conv.cu"),

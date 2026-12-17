@@ -11,9 +11,31 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[repr(C)]
+pub struct TokenSampling {
+    pub logits: *const c_void,
+    pub scratch: *mut c_void,
+    pub scratch_bytes: usize,
+    pub current: *mut i32,
+    pub generated: *mut i32,
+    pub step: *mut i32,
+    pub position: *mut i32,
+    pub rng: *mut u64,
+    pub vocab: i32,
+    pub max_steps: i32,
+    pub fp32: i32,
+    pub top_k: i32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition: f32,
+    pub presence: f32,
+}
+
+#[repr(C)]
 #[allow(clippy::type_complexity)]
 pub struct KernelVtable {
     pub kind: BackendKind,
+    pub sample_sorted: Option<unsafe extern "C" fn(&TokenSampling, *mut c_void) -> i32>,
     pub supports_ck_int8_sdpa: bool,
     pub supports_sol_spark_sparse: bool,
     pub has_cutlass_int8: fn() -> bool,
@@ -1587,6 +1609,7 @@ pub(crate) mod cpu_stubs {
 
 pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    sample_sorted: None,
     supports_ck_int8_sdpa: false,
     supports_sol_spark_sparse: false,
     has_cutlass_int8: cpu_stubs::has_cutlass_int8,
@@ -1814,6 +1837,7 @@ mod cuda_ffi {
     use super::*;
     #[allow(improper_ctypes)]
     extern "C" {
+        fn dk_cuda_sample_sorted(params: &TokenSampling, stream: *mut c_void) -> i32;
         fn dk_cutlass_fallback_workspace_bytes() -> u64;
         fn dk_cutlass_workspace_probe_begin();
         fn dk_cutlass_workspace_probe_end() -> usize;
@@ -2811,6 +2835,7 @@ mod cuda_ffi {
 
     pub static VTABLE: KernelVtable = KernelVtable {
         kind: BackendKind::Cuda,
+        sample_sorted: Some(dk_cuda_sample_sorted),
         supports_ck_int8_sdpa: true,
         supports_sol_spark_sparse: true,
         has_cutlass_int8: cuda_has_cutlass_int8,
@@ -4767,6 +4792,7 @@ mod vulkan_vtable {
 /// every other entry.
 pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    sample_sorted: Some(crate::cpu::sample_sorted),
     dk_gguf_gemm_f32: crate::cpu::dk_gguf_gemm_f32,
     dk_llm_embed_gather_gguf_f32: crate::cpu::dk_llm_embed_gather_gguf_f32,
     dk_llm_embed_gather_bf16_table_f32: crate::cpu::dk_llm_embed_gather_bf16_table_f32,

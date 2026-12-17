@@ -79,6 +79,9 @@ pub struct LlmSamplingParams {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
     pub seed: u64,
     pub stop_tokens: Vec<i32>,
     /// Keep `false` (default) during pure decode throughput benchmarks or fixed-length generation;
@@ -94,6 +97,9 @@ impl Default for LlmSamplingParams {
             temperature: 1.0,
             top_k: 50,
             top_p: 0.9,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
             seed: 42,
             stop_tokens: vec![151643, 151645],
             truncate_at_eos: false,
@@ -640,7 +646,7 @@ fn build_llm_head_streamer(
 
 /// What a captured decode graph depends on: the sampling settings and every address the
 /// graph reads or writes.
-type DecodeGraphKey = ((bool, u32, usize, u32), Vec<usize>);
+type DecodeGraphKey = ((bool, u32, usize, u32, u32, u32, u32), Vec<usize>);
 
 fn decode_graph_key(sampling: &LlmSamplingParams, layers: &[*const c_void], others: &[usize]) -> DecodeGraphKey {
     (
@@ -649,6 +655,9 @@ fn decode_graph_key(sampling: &LlmSamplingParams, layers: &[*const c_void], othe
             sampling.temperature.to_bits(),
             sampling.top_k,
             sampling.top_p.to_bits(),
+            sampling.min_p.to_bits(),
+            sampling.repetition_penalty.to_bits(),
+            sampling.presence_penalty.to_bits(),
         ),
         layers.iter().map(|p| *p as usize).chain(others.iter().copied()).collect(),
     )
@@ -982,22 +991,49 @@ impl ShardCore {
                 )?;
                 dk_llm_sample_token_bf16
             };
-            sample(
-                logits,
-                ws.ptr_offset(wsl.off_sampler_scratch),
-                self.cur_tok_ptr(),
-                ws.ptr_offset(wsl.off_gen_ids) as *mut i32,
-                ws.ptr_offset(wsl.off_step_idx) as *mut i32,
-                self.cache_pos_ptr(),
-                ws.ptr_offset(wsl.off_rng_state) as *mut u64,
-                self.cfg.vocab_size as i32,
-                wsl.max_gen_steps as i32,
-                i32::from(sampling.do_sample),
-                sampling.temperature,
-                sampling.top_k as i32,
-                sampling.top_p,
-                stream,
-            );
+            let stochastic = sampling.do_sample && sampling.temperature > 1e-5 && sampling.top_k != 1;
+            let penalize = sampling.repetition_penalty != 1.0 || sampling.presence_penalty != 0.0;
+            if penalize || (stochastic && (sampling.min_p != 0.0 || dinkster_kernels::active_kernel_vtable().sample_sorted.is_some())) {
+                // The output projection has finished with its accumulator. Reuse that
+                // space on the same stream without allocating during graph capture.
+                let params = dinkster_kernels::vtable::TokenSampling {
+                    logits,
+                    scratch: ws.ptr_offset(wsl.off_ci32),
+                    scratch_bytes: wsl.off_act - wsl.off_ci32,
+                    current: self.cur_tok_ptr(),
+                    generated: ws.ptr_offset(wsl.off_gen_ids).cast(),
+                    step: ws.ptr_offset(wsl.off_step_idx).cast(),
+                    position: self.cache_pos_ptr(),
+                    rng: ws.ptr_offset(wsl.off_rng_state).cast(),
+                    vocab: self.cfg.vocab_size as i32,
+                    max_steps: wsl.max_gen_steps as i32,
+                    fp32: i32::from(self.f32_acts),
+                    top_k: if stochastic { sampling.top_k.min(self.cfg.vocab_size) as i32 } else { 1 },
+                    temperature: sampling.temperature,
+                    top_p: sampling.top_p,
+                    min_p: sampling.min_p,
+                    repetition: sampling.repetition_penalty,
+                    presence: sampling.presence_penalty,
+                };
+                dinkster_kernels::dk_llm_sample_sorted(&params, stream)?;
+            } else {
+                sample(
+                    logits,
+                    ws.ptr_offset(wsl.off_sampler_scratch),
+                    self.cur_tok_ptr(),
+                    ws.ptr_offset(wsl.off_gen_ids) as *mut i32,
+                    ws.ptr_offset(wsl.off_step_idx) as *mut i32,
+                    self.cache_pos_ptr(),
+                    ws.ptr_offset(wsl.off_rng_state) as *mut u64,
+                    self.cfg.vocab_size as i32,
+                    wsl.max_gen_steps as i32,
+                    i32::from(sampling.do_sample),
+                    sampling.temperature,
+                    sampling.top_k as i32,
+                    sampling.top_p,
+                    stream,
+                );
+            }
         }
         if let Some(clique) = &self.clique {
             let (tok_seq, tok_ready, tok_ring) = clique.token_bcast_ptrs(self.tp.rank);
@@ -2954,6 +2990,13 @@ impl Qwen3LlmModel {
         let prefix_len = prefix.map_or(0, |snap| snap.len);
         let max_new = sampling.max_new_tokens;
         stages[0].check_call_lengths(prefix_len, rows, max_new, prefix.is_some())?;
+        if !(0.0..=1.0).contains(&sampling.min_p) || !(0.0..=1.0).contains(&sampling.top_p)
+            || !sampling.repetition_penalty.is_finite() || sampling.repetition_penalty <= 0.0
+            || !sampling.presence_penalty.is_finite() || !sampling.temperature.is_finite()
+            || sampling.temperature < 0.0
+        {
+            bail!("Expected probabilities in [0,1], a positive repetition penalty and finite sampling settings with nonnegative temperature");
+        }
 
         // Everything a call sets up before it is timed: scratch, head, decode graphs, and
         // the KV cache of a prefix.

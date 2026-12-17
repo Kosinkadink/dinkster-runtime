@@ -15,6 +15,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("prompts", nargs="+")
+    parser.add_argument("--sample", action="store_true", help="Exercise the node's sampling defaults")
     args = parser.parse_args()
     if importlib.util.find_spec("torch") is not None:
         raise RuntimeError("Use an environment without torch")
@@ -41,13 +42,22 @@ async def main():
                 "max_length": registry.wrap("INT", 12),
                 "use_default_template": registry.wrap("BOOLEAN", False),
             }
-            effective = elaborate(schema, inputs, slot_variants={"sampling_mode": "off"})
+            mode = "on" if args.sample else "off"
+            effective = elaborate(schema, inputs, slot_variants={"sampling_mode": mode})
+            # Direct worker invocation bypasses graph input binding.
+            options = {}
+            for spec in effective.inputs:
+                if spec.id.startswith("sampling_mode."):
+                    inputs[spec.id] = registry.wrap(spec.type.types[0], spec.default)
+                    options[spec.id.removeprefix("sampling_mode.")] = spec.default
             result = await worker.invoke(Invocation(str(i), "generate", schema.node_type, inputs, effective))
             if result.error:
                 raise RuntimeError(result.error.message)
             text = result.outputs["generated_text"].resolve()
             assert result.outputs["thinking"].resolve() == ""
-            ids, _ = clip.engine.generate(clip.tokenizer.encode(prompt).ids, max_new_tokens=12)
+            ids, _ = clip.engine.generate(
+                clip.tokenizer.encode(prompt).ids, max_new_tokens=12, do_sample=args.sample, **options
+            )
             stop = next((i for i, token in enumerate(ids) if token in clip.stop_ids), len(ids))
             assert text == clip.decode(ids[:stop]).strip()
             print(json.dumps({"prompt": prompt, "tokens": ids[:stop], "text": text}))

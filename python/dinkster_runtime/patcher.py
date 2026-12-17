@@ -404,6 +404,8 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double),
     ]
     lib.dk_llm_generate.restype = ctypes.c_int32
+    lib.dk_llm_generate_with_penalties.argtypes = lib.dk_llm_generate.argtypes + [ctypes.c_float] * 3
+    lib.dk_llm_generate_with_penalties.restype = ctypes.c_int32
 
     # ConvUNet (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`) + Native `AnimateDiff-Evolved`
     lib.dk_unet_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -2362,12 +2364,15 @@ class DinksterLlmEngine:
         top_k: int = 50,
         top_p: float = 0.9,
         seed: int = 42,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
     ) -> tuple[list[int], dict[str, Any]]:
         p_len = len(prompt_ids)
         p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
         out_arr = (ctypes.c_int32 * max_new_tokens)()
         m_arr = (ctypes.c_double * 8)()
-        rc = self._lib.dk_llm_generate(
+        rc = self._lib.dk_llm_generate_with_penalties(
             self._handle,
             ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
             p_len,
@@ -2379,9 +2384,12 @@ class DinksterLlmEngine:
             int(seed),
             ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
             ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
+            float(min_p),
+            float(repetition_penalty),
+            float(presence_penalty),
         )
         if rc != 0:
-            _raise_last_err(self._lib, "dk_llm_generate")
+            _raise_last_err(self._lib, "dk_llm_generate_with_penalties")
         metrics = {
             "load_s": float(m_arr[0]),
             "prefill_ms": float(m_arr[1]),

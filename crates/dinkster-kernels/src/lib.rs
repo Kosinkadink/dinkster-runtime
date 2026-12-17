@@ -17,6 +17,21 @@ pub mod trace;
 pub mod vtable;
 pub use vtable::{active_kernel_vtable, kernel_vtable_for, KernelVtable};
 
+/// Draw from the full vocabulary using the current generation's token history.
+/// All pointers must belong to the active backend and remain valid through stream completion.
+pub unsafe fn dk_llm_sample_sorted(params: &vtable::TokenSampling, stream: *mut c_void) -> Result<()> {
+    let table = active_kernel_vtable();
+    let Some(draw) = table.sample_sorted else {
+        bail!("Token penalties and minimum probability are unavailable on {:?}", table.kind);
+    };
+    trace::note("dk_llm_sample_sorted");
+    let rc = draw(params, stream);
+    if rc != 0 {
+        bail!("Token sampling failed on {:?} with code {rc}", table.kind);
+    }
+    Ok(())
+}
+
 #[cfg(dk_has_metal_kernels)]
 #[path = "../metal/mod.rs"]
 pub mod metal;

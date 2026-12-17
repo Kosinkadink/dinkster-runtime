@@ -64,6 +64,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_llm_embed_gather_gguf_f32",
     "dk_llm_sample_token_bf16",
     "dk_llm_sample_token_f32",
+    "dk_llm_sample_sorted",
     "dk_masked_biased_sdpa_bf16",
     "dk_nchw_to_nhwc_bf16",
     "dk_nhwc_bf16_to_nchw",

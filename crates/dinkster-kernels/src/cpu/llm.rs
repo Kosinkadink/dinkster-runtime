@@ -503,25 +503,11 @@ pub(crate) unsafe fn gqa_decode_16(
     });
 }
 
-/// Candidates the sampler draws from: the four largest logits of each of `SHARDS` shards,
-/// where index `i` belongs to shard `(i / 256) % SHARDS`. The CUDA sampler reduces the
-/// vocabulary to these before it samples, so a top-k of more than four can miss a token
-/// whose shard holds more than four of the largest.
-const SHARDS: usize = 64;
-const PER_SHARD: usize = 4;
-
-/// Whether candidate `(v, i)` comes before `(bv, bi)`: the larger logit, then the lower
-/// index; an empty slot (`index < 0`) comes last.
-#[inline(always)]
-fn comes_before(v: f32, i: i32, bv: f32, bi: i32) -> bool {
-    v > bv || (v == bv && i >= 0 && (bi < 0 || i < bi))
-}
-
 /// Picks the next token from `logits`, writes it to `*cur_tok_dev` and
 /// `gen_ids_dev[*step_idx_dev]`, and advances `*step_idx_dev` and `*cache_pos_dev`.
 ///
 /// Greedy when `do_sample == 0`, the temperature is zero or `top_k == 1`: the largest
-/// logit, the lowest index among equals. Otherwise it samples from the `top_k` (at most 64)
+/// logit, the lowest index among equals. Otherwise it samples from the `top_k` (zero means all)
 /// best candidates after temperature and the `top_p` cutoff, with an xorshift64* draw from
 /// `*rng_state_dev`. `sampler_scratch_dev` is not used.
 #[allow(clippy::too_many_arguments)]
@@ -557,7 +543,40 @@ pub(crate) unsafe fn dk_llm_sample_token_bf16(
         temperature,
         top_k,
         top_p,
+        0.0,
     );
+}
+
+pub(crate) unsafe extern "C" fn sample_sorted(s: &crate::vtable::TokenSampling, _stream: *mut c_void) -> i32 {
+    let n = s.vocab as usize;
+    let seen = if s.repetition != 1.0 || s.presence != 0.0 {
+        if s.scratch_bytes < n {
+            return -1;
+        }
+        let mask = std::slice::from_raw_parts_mut(s.scratch.cast::<u8>(), n);
+        mask.fill(0);
+        for &id in std::slice::from_raw_parts(s.generated, *s.step as usize) {
+            mask[id as usize] = 1;
+        }
+        Some(mask)
+    } else {
+        None
+    };
+    let logits = (0..n).map(|i| {
+        let x = if s.fp32 != 0 {
+            *s.logits.cast::<f32>().add(i)
+        } else {
+            bf(*s.logits.cast::<u16>().add(i))
+        };
+        if seen.as_ref().is_some_and(|mask| mask[i] != 0) {
+            (if x < 0.0 { x * s.repetition } else { x / s.repetition }) - s.presence
+        } else {
+            x
+        }
+    });
+    sample_token(logits, s.current, s.generated, s.step, s.position, s.rng, s.max_steps,
+        1, s.temperature, s.top_k, s.top_p, s.min_p);
+    0
 }
 
 /// `dk_llm_sample_token_bf16` over the logits `logits` yields in vocabulary order.
@@ -574,77 +593,43 @@ pub(crate) unsafe fn sample_token(
     temperature: f32,
     top_k: i32,
     top_p: f32,
+    min_p: f32,
 ) {
-    let mut cand_v = [-1e30f32; SHARDS * PER_SHARD];
-    let mut cand_i = [-1i32; SHARDS * PER_SHARD];
-    for (i, v) in logits.enumerate() {
-        let slot = ((i / 256) % SHARDS) * PER_SHARD;
-        let (sv, si) = (&mut cand_v[slot..slot + PER_SHARD], &mut cand_i[slot..slot + PER_SHARD]);
-        if v > sv[PER_SHARD - 1] {
-            let mut p = PER_SHARD - 1;
-            while p > 0 && v > sv[p - 1] {
-                sv[p] = sv[p - 1];
-                si[p] = si[p - 1];
-                p -= 1;
-            }
-            sv[p] = v;
-            si[p] = i as i32;
-        }
-    }
-
-    let best = |cand_v: &[f32], cand_i: &[i32]| -> usize {
-        let mut b = 0usize;
-        for c in 1..cand_v.len() {
-            if comes_before(cand_v[c], cand_i[c], cand_v[b], cand_i[b]) {
-                b = c;
-            }
-        }
-        b
-    };
-
     let chosen = if do_sample == 0 || temperature <= 1e-5 || top_k == 1 {
-        cand_i[best(&cand_v, &cand_i)].max(0)
-    } else {
-        let eff_k = if top_k > 0 && top_k < 64 { top_k as usize } else { 64 };
-        let mut top_v = [0f32; 64];
-        let mut top_i = [-1i32; 64];
-        for k in 0..eff_k {
-            let b = best(&cand_v, &cand_i);
-            top_v[k] = cand_v[b];
-            top_i[k] = cand_i[b];
-            cand_v[b] = -1e30;
-            cand_i[b] = -1;
+        let mut best = f32::NEG_INFINITY;
+        let mut token = 0;
+        for (i, v) in logits.enumerate() {
+            if v > best {
+                best = v;
+                token = i as i32;
+            }
         }
-        let inv_t = 1.0 / temperature;
-        let max_logit = top_v[0] * inv_t;
-        let mut probs = [0f32; 64];
-        let mut sum_p = 0f32;
-        let mut valid_k = 0usize;
-        for k in 0..eff_k {
-            if top_i[k] < 0 {
+        token
+    } else {
+        let mut candidates: Vec<_> = logits.enumerate().map(|(i, v)| (i as i32, v)).collect();
+        let rank = |a: &(i32, f32), b: &(i32, f32)| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
+        if top_k > 0 && (top_k as usize) < candidates.len() {
+            candidates.select_nth_unstable_by(top_k as usize, rank);
+            candidates.truncate(top_k as usize);
+        }
+        candidates.sort_unstable_by(rank);
+        let max = candidates[0].1;
+        for (_, v) in &mut candidates {
+            *v = ((*v - max) / temperature).exp();
+        }
+        let keep = candidates.partition_point(|&(_, p)| p >= min_p);
+        candidates.truncate(keep.max(1));
+        let sum: f32 = candidates.iter().map(|&(_, p)| p).sum();
+        let mut kept_sum = 0.0;
+        for (k, &(_, p)) in candidates.iter().enumerate() {
+            kept_sum += p;
+            if top_p < 1.0 && kept_sum >= top_p * sum {
+                candidates.truncate(k + 1);
                 break;
             }
-            probs[k] = (top_v[k] * inv_t - max_logit).exp();
-            sum_p += probs[k];
-            valid_k += 1;
         }
-        if valid_k == 0 || sum_p <= 0.0 {
-            valid_k = 1;
-            probs[0] = 1.0;
-            sum_p = 1.0;
-        }
-        let mut keep_k = valid_k;
-        if top_p > 0.0 && top_p < 1.0 {
-            let mut cum = 0f32;
-            for (k, &p) in probs[..valid_k].iter().enumerate() {
-                cum += p / sum_p;
-                if cum >= top_p {
-                    keep_k = k + 1;
-                    break;
-                }
-            }
-        }
-        let kept_sum: f32 = probs[..keep_k].iter().sum();
 
         let mut st = *rng_state_dev;
         if st == 0 {
@@ -657,16 +642,15 @@ pub(crate) unsafe fn sample_token(
         let rnd = st.wrapping_mul(0x2545_F491_4F6C_DD1D);
         let u = ((rnd >> 40) as f32 * (1.0 / 16_777_216.0)) * kept_sum;
 
-        let mut chosen = top_i[0];
         let mut acc_p = 0f32;
-        for k in 0..keep_k {
-            acc_p += probs[k];
-            if u <= acc_p || k == keep_k - 1 {
-                chosen = top_i[k];
-                break;
-            }
-        }
-        chosen.max(0)
+        candidates
+            .iter()
+            .find(|(_, p)| {
+                acc_p += p;
+                u < acc_p
+            })
+            .unwrap_or_else(|| candidates.last().unwrap())
+            .0
     };
 
     *cur_tok_dev = chosen;
@@ -952,6 +936,49 @@ mod tests {
         let (cur, gen, step, pos) = sample(&logits, false, 1.0, 50, 0.9, &mut rng);
         assert_eq!((cur, gen, step, pos), (17_003, [-1, 17_003], 2, 11));
         assert_eq!(rng, 1, "greedy sampling drew a random number");
+    }
+
+    #[test]
+    fn sampling_keeps_clustered_candidates_and_honors_unlimited_k() {
+        // Seed 35 draws 0.994016, in the last bucket for each of these uniform sets.
+        let logits = vec![to_bf(1.0); 100];
+        for (k, expected) in [(5, 4), (80, 79), (0, 99)] {
+            let (cur, ..) = sample(&logits, true, 1.0, k, 1.0, &mut 35);
+            assert_eq!(cur, expected, "top_k={k}");
+        }
+    }
+
+    #[test]
+    fn penalties_apply_once_per_generated_token_before_filtering() {
+        // Token 0 was generated twice. Its score becomes 4 / 2 - 0.5 = 1.5,
+        // so it survives min-p 0.5 against 2.0, but not min-p 0.7.
+        let logits = [4.0f32, 2.0, -3.0];
+        for (min_p, expected) in [(0.5, 0), (0.7, 1)] {
+            let mut mask = [0u8; 3];
+            let mut ids = [0, 0, -1];
+            let (mut current, mut step, mut position, mut rng) = (-1, 2, 12, 35);
+            let params = crate::vtable::TokenSampling {
+                logits: logits.as_ptr().cast(),
+                scratch: mask.as_mut_ptr().cast(),
+                scratch_bytes: mask.len(),
+                current: &mut current,
+                generated: ids.as_mut_ptr(),
+                step: &mut step,
+                position: &mut position,
+                rng: &mut rng,
+                vocab: 3,
+                max_steps: 3,
+                fp32: 1,
+                top_k: 0,
+                temperature: 1.0,
+                top_p: 1.0,
+                min_p,
+                repetition: 2.0,
+                presence: 0.5,
+            };
+            assert_eq!(unsafe { sample_sorted(&params, std::ptr::null_mut()) }, 0);
+            assert_eq!((current, ids[2], step, position), (expected, expected, 3, 13));
+        }
     }
 
     /// Sampling draws only from the top-k candidates, more often from the likelier ones,

@@ -46,12 +46,11 @@ class Qwen3TextEncoder:
                  repetition_penalty, presence_penalty, seed, mtp):
         if mtp not in (True, False):
             raise ValueError("Qwen3 does not support an explicit MTP depth")
-        if min_p or repetition_penalty != 1.0 or presence_penalty:
-            raise ValueError("Native Qwen3 requires min_p=0, repetition_penalty=1 and presence_penalty=0")
         with self._lock:
             ids, _ = self.engine.generate(
                 [token for token, _ in tokens[0]], max_new_tokens=max_length, do_sample=do_sample,
                 temperature=temperature, top_k=top_k, top_p=top_p, seed=0 if seed is None else seed,
+                min_p=min_p, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
             )
         for i, token in enumerate(ids):
             if token in self.stop_ids:

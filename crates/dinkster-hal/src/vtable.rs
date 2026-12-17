@@ -2212,7 +2212,7 @@ static HAL_VTABLES: [AtomicPtr<HalDriverVtable>; 6] = [
     AtomicPtr::new((&CPU_HAL_VTABLE as *const HalDriverVtable).cast_mut()),
 ];
 
-pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1215;
+pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1217;
 
 /// Versioned C-ABI bundle exported by `libdinkster_driver.so` / `dinkster_driver.dll` via
 /// `dk_driver_get_abi_bundle()`, carrying all 6 backend `HalDriverVtable` and `KernelVtable`

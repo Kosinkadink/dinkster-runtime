@@ -1494,6 +1494,7 @@ fn run_bench_llm(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let _ = engine.generate(&prompt_ids, &warm_sp)?;
 
@@ -1507,6 +1508,7 @@ fn run_bench_llm(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let res = engine.generate(&prompt_ids, &sp)?;
         let stage_nvml = poller.read_stage_peak();

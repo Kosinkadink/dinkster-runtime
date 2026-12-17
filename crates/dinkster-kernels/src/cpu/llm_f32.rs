@@ -305,6 +305,7 @@ pub(crate) unsafe fn dk_llm_sample_token_f32(
         temperature,
         top_k,
         top_p,
+        0.0,
     );
 }
 
