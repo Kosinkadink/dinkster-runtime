@@ -1,5 +1,4 @@
-//! Pure-Rust zero-PyTorch verification gate for Foundation Item 3 (Universal Multi-GPU Modes
-//! across `gpu1 + gpu2` with zero bespoke per-model `*MultiGpuEngine` structs).
+//! Multi-GPU execution checks on two physical GPUs without PyTorch.
 //!
 //! Subcommands (`--mode <mode>`):
 //! - `mode-a`: Cross-card stage pinning (`Qwen3-VL 32B TE + Audio/Video VAE` on GPU 0, `DiT` on
@@ -13,8 +12,8 @@
 //!   `25..50`, `0.5x` `weights_bytes`/GPU, `cos >= 0.9999`) + full 4-piece stage turn-taking across
 //!   both GPUs under `2x 14.0 GiB` capped budgets.
 //! - `mode-c`: `1x`-Host-RAM `2D USP` (`Ulysses` `AllToAll` x Overlapped `LSE Ring Attention`)
-//!   across `(U=2, R=1)`, `(U=1, R=2)`, and 4-rank `(U=2, R=2)` in both lossless `BF16`
-//!   (`cos >= 0.9999`) and `FP8 E4M3` P2P (`cos >= 0.9990`) on an unaligned prompt length,
+//!   across `(U=2, R=1)`, `(U=1, R=2)`, and 4-rank `(U=2, R=2)` in both `BF16`
+//!   and `FP8 E4M3` P2P on an uneven packed sequence,
 //!   `1.0x` shared host RAM (`VmRSS <= 1.05x`), 2-GPU DiT step speedup on a high-token video
 //!   sequence, and 2-GPU `MiniMaxVideoVaeDecoder::decode_multigpu` temporal-chunk speedup
 //!   (`max_abs_diff == 0.0`).
@@ -1583,9 +1582,7 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
         (h1, h2, rss1, rss2)
     };
 
-    // 2. Mathematical 2D USP parity across (2,1), (1,2), and 4-rank (2,2) in BOTH BF16 & FP8 P2P,
-    //    using an UNALIGNED prompt length (23 tokens -> total seq_len not divisible by 4!) to test
-    //    exact `skv_valid` tail-padding exclusion!
+    // 22 text + 34 audio + 243 video tokens leave one padding row on both 2 and 4 ranks.
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
     let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
@@ -1593,8 +1590,8 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
 
     let unaligned_tok = vec![
         151644i64, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 785, 6832, 315, 279,
-        9966, 3555, 389, 458, 14589, 14098, 304, 13,
-    ]; // 23 tokens (prime!)
+        9966, 3555, 389, 458, 14589, 14098, 304,
+    ];
     let unaligned_tags = vec![1i64; unaligned_tok.len()];
 
     let mut dit0 = MiniMaxH3Model::load(
@@ -1638,7 +1635,13 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
     let vid_t_p = 3usize;
     let lat_h_p = 18usize;
     let lat_w_p = 18usize;
-    let aud_t_p = 17usize; // odd audio length -> unaligned total token count!
+    let aud_t_p = 17usize;
+    let packed_tokens = unaligned_tok.len() + 2 * aud_t_p + vid_t_p * (lat_h_p / 2) * (lat_w_p / 2);
+    assert_eq!(
+        packed_tokens % 4,
+        3,
+        "expected one padding row on 2 and 4 ranks"
+    );
     let v_p = pytorch_cpu_randn_f32(303, VIDEO_CHANNELS * vid_t_p * lat_h_p * lat_w_p);
     let a_p = pytorch_cpu_randn_f32(30300, AUDIO_CHANNELS * 2 * aud_t_p);
     let attn = AttentionConfig::default();
@@ -1994,6 +1997,7 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
         },
         "usp2d_unaligned_parity": {
             "prompt_tokens": unaligned_tok.len(),
+            "packed_tokens": packed_tokens,
             "u2_r1_bf16_video_cos": u2r1_bf16_v,
             "u2_r1_bf16_audio_cos": u2r1_bf16_a,
             "u2_r1_fp8_video_cos": u2r1_fp8_v,

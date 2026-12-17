@@ -1164,12 +1164,11 @@ impl<'a> Usp2dAttentionContext<'a> {
 
 /// Universal 2D `(ulysses_degree, ring_degree)` sequence-parallel FlashAttention-2 executor:
 /// - `U = 1, R = 1`: zero-overhead pass-through to `flash_attn_bf16_strided_out_checked`.
-/// - `U > 1`: intra-ring-group P2P `AllToAll` (`seq -> heads` and `heads -> seq`) in either
-///   lossless `BF16` or `~1.94x` compressed `FP8 E4M3` (+ per-head scale).
+/// - `U > 1`: exchange sequence slices for heads and back. Queries and keys stay in
+///   BF16. Optional FP8 E4M3 compression applies to values and attention outputs.
 /// - `R > 1`: online natural-log `LSE` Ring Attention overlapping async `dma_stream` P2P KV
 ///   transfers (`slot -> (ring_idx + 1) % R`'s `next_slot`) behind Tensor Core FlashAttention-2
-///   compute, excluding tail padding via exact `skv_valid` per ring group so arbitrary odd/unaligned
-///   sequence lengths match single-GPU unpadded attention to `cos >= 0.9999` (`BF16`) / `>= 0.9990` (`FP8`).
+///   compute, excluding tail padding via `skv_valid` per ring group.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn exec_usp2d_attention_bf16_strided_out(
     q: *const c_void,
@@ -1259,30 +1258,46 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
         let mut u_peers_0: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
         let mut u_peers_1: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
         let mut u_peers_2: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
-        if !uc.cfg.p2p_fp8 {
-            for u in 0..u_deg {
-                let g = ring_idx * u_deg + u;
-                u_peers_0[u] = uc.peer_region(g, 0);
-                u_peers_1[u] = uc.peer_region(g, 1);
-                u_peers_2[u] = uc.peer_region(g, 2);
-            }
-            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                q,
-                q_stride_b as i64,
-                q_stride_s as i64,
-                u_peers_0.as_ptr(),
-                u_idx as i32,
-                u_deg as i32,
-                b as i32,
-                s_local as i32,
-                hq_local as i32,
-                head_dim as i32,
-                stream,
-            );
-            for (src, sb, ss, peers) in [
-                (k, k_stride_b, k_stride_s, u_peers_1),
-                (v, v_stride_b, v_stride_s, u_peers_2),
-            ] {
+        // Rounding both operands before the dot product can change which tokens dominate softmax.
+        let v_slot = if uc.cfg.p2p_fp8 { 7 } else { 2 };
+        for u in 0..u_deg {
+            let g = ring_idx * u_deg + u;
+            u_peers_0[u] = uc.peer_region(g, 0);
+            u_peers_1[u] = uc.peer_region(g, 1);
+            u_peers_2[u] = uc.peer_region(g, v_slot);
+        }
+        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+            q,
+            q_stride_b as i64,
+            q_stride_s as i64,
+            u_peers_0.as_ptr(),
+            u_idx as i32,
+            u_deg as i32,
+            b as i32,
+            s_local as i32,
+            hq_local as i32,
+            head_dim as i32,
+            stream,
+        );
+        for (src, sb, ss, peers, compress) in [
+            (k, k_stride_b, k_stride_s, u_peers_1, false),
+            (v, v_stride_b, v_stride_s, u_peers_2, uc.cfg.p2p_fp8),
+        ] {
+            if compress {
+                dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
+                    src,
+                    sb,
+                    ss,
+                    peers.as_ptr(),
+                    u_idx,
+                    u_deg,
+                    b,
+                    s_local,
+                    hkv_local,
+                    head_dim,
+                    stream,
+                );
+            } else {
                 let scatter = |input, outputs: &[*mut c_void], batch, count| {
                     dk_ulysses_scatter_seq_to_heads_p2p_bf16(
                         input,
@@ -1319,82 +1334,15 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     }
                 }
             }
-            dk_mgpu_system_barrier(
-                bar_seq,
-                bar_ready,
-                uc.rank as i32,
-                world_size as i32,
-                stream,
-            );
-        } else {
-            for u in 0..u_deg {
-                let g = ring_idx * u_deg + u;
-                u_peers_0[u] = uc.peer_region(g, 5);
-                u_peers_1[u] = uc.peer_region(g, 6);
-                u_peers_2[u] = uc.peer_region(g, 7);
-            }
-            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
-                q,
-                q_stride_b,
-                q_stride_s,
-                u_peers_0.as_ptr(),
-                u_idx,
-                u_deg,
-                b,
-                s_local,
-                hq_local,
-                head_dim,
-                stream,
-            );
-            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
-                k,
-                k_stride_b,
-                k_stride_s,
-                u_peers_1.as_ptr(),
-                u_idx,
-                u_deg,
-                b,
-                s_local,
-                hkv_local,
-                head_dim,
-                stream,
-            );
-            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
-                v,
-                v_stride_b,
-                v_stride_s,
-                u_peers_2.as_ptr(),
-                u_idx,
-                u_deg,
-                b,
-                s_local,
-                hkv_local,
-                head_dim,
-                stream,
-            );
-            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
-            dk_p2p_unpack_fp8_to_bf16_checked(
-                uc.peer_region(uc.rank, 5),
-                uc.peer_region(uc.rank, 0),
-                s_ring * dq_local,
-                dq_local,
-                b,
-                s_ring,
-                hq_local,
-                head_dim,
-                stream,
-            );
-            dk_p2p_unpack_fp8_to_bf16_checked(
-                uc.peer_region(uc.rank, 6),
-                uc.peer_region(uc.rank, 1),
-                s_ring * dkv_local,
-                dkv_local,
-                b,
-                s_ring,
-                hkv_local,
-                head_dim,
-                stream,
-            );
+        }
+        dk_mgpu_system_barrier(
+            bar_seq,
+            bar_ready,
+            uc.rank as i32,
+            world_size as i32,
+            stream,
+        );
+        if uc.cfg.p2p_fp8 {
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 7),
                 uc.peer_region(uc.rank, 2),
@@ -1406,8 +1354,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 head_dim,
                 stream,
             );
-            // Barrier so every rank has read its regions 5..7 before a peer writes into them
-            // again: a Ring FP8 send when `R > 1`, and the reverse scatter into region 5.
+            // Ring receives reuse region 7 after all ranks unpack their values.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
         }
         (
@@ -1764,7 +1711,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 head_dim,
                 stream,
             );
-            // Barrier so region 5 is consumed before the next layer's forward FP8 Q scatter!
+            // Finish reading the output before peers reuse the workspace.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
         }
     }
