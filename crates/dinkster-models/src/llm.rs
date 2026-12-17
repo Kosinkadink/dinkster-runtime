@@ -3335,7 +3335,7 @@ impl Qwen3LlmWorkgroup {
                 shards: vec![model],
             });
         }
-        if !Self::distinct_gpus(&backends) {
+        if !crate::distinct_gpus(&backends) {
             bail!("parallel generation requires distinct GPUs of one kind");
         }
         let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
@@ -3398,7 +3398,7 @@ impl Qwen3LlmWorkgroup {
         }
         let backends: Vec<Arc<CudaBackend>> =
             stages.iter().map(|(be, _)| Arc::clone(be)).collect();
-        let clique = if backends.len() > 1 && Self::distinct_gpus(&backends) {
+        let clique = if backends.len() > 1 && crate::distinct_gpus(&backends) {
             Some(Self::clique_for(&backends, &cfg, opts)?)
         } else {
             None
@@ -3420,16 +3420,6 @@ impl Qwen3LlmWorkgroup {
             clique,
             shards,
             load_s: t0.elapsed().as_secs_f64(),
-        })
-    }
-
-    fn distinct_gpus(backends: &[Arc<CudaBackend>]) -> bool {
-        backends.iter().enumerate().all(|(r, be)| {
-            !be.computes_in_host_memory()
-                && be.kind() == backends[0].kind()
-                && backends[..r]
-                    .iter()
-                    .all(|other| other.device_ordinal() != be.device_ordinal())
         })
     }
 

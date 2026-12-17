@@ -39,6 +39,17 @@ pub mod wan_vae;
 use dinkster_nn::shared_host::DiskSourceStamp;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+fn distinct_gpus(backends: &[Arc<dinkster_hal::CudaBackend>]) -> bool {
+    use dinkster_hal::ComputeBackend;
+    !backends.is_empty() && backends.iter().enumerate().all(|(r, be)| {
+        !be.computes_in_host_memory()
+            && be.kind() == backends[0].kind()
+            && backends[..r]
+                .iter()
+                .all(|other| other.device_ordinal() != be.device_ordinal())
+    })
+}
+
 type HostRegistry<T> = OnceLock<Mutex<std::collections::HashMap<DiskSourceStamp, Weak<T>>>>;
 
 // Publish only the owner under the registry lock. Each owner serializes its

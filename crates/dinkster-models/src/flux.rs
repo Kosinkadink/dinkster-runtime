@@ -4436,6 +4436,20 @@ impl FluxMultiGpuEngine {
         for ord in 0..num_gpus {
             backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
         }
+        let mut engine = Self::load_on_backends(backends, ckpt_path)?;
+        engine.load_s = t0.elapsed().as_secs_f64();
+        Ok(engine)
+    }
+
+    pub fn load_on_backends(
+        backends: Vec<Arc<CudaBackend>>,
+        ckpt_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let t0 = std::time::Instant::now();
+        if !crate::distinct_gpus(&backends) {
+            bail!("Flux requires distinct GPUs of one kind");
+        }
+        let num_gpus = backends.len();
         // 384 MiB P2P region per rank (`4 x 96 MiB` regions for zero-copy Ulysses AllToAll up to 16.8 MP)
         let clique = MultiGpuCommClique::new(backends, 8192, 384 << 20)?;
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
@@ -5037,47 +5051,32 @@ impl FluxMultiGpuEngine {
             }
             MultiGpuDiffusionMode::Guidance => {
                 let x_arc = Arc::new(x_nchw.to_vec());
-                if let Some(nc) = neg_cond {
-                    if (cfg_scale - 1.0).abs() > 1e-6 && p_ranks >= 2 {
-                        let (tx0, rx0) = std::sync::mpsc::channel();
-                        let (tx1, rx1) = std::sync::mpsc::channel();
-                        self.senders[0].send(FluxMgpuCmd::EvalFull {
-                            x_nchw: Arc::clone(&x_arc),
-                            timestep,
-                            cond: pos_cond.clone(),
-                            b,
-                            h_orig,
-                            w_orig,
-                            reply: tx0,
-                        })?;
-                        self.senders[1].send(FluxMgpuCmd::EvalFull {
-                            x_nchw: x_arc,
-                            timestep,
-                            cond: nc.clone(),
-                            b,
-                            h_orig,
-                            w_orig,
-                            reply: tx1,
-                        })?;
-                        let mut vp = rx0.recv()??;
-                        let vn = rx1.recv()??;
-                        for (p_val, &u_val) in vp.iter_mut().zip(vn.iter()) {
-                            *p_val = u_val + cfg_scale * (*p_val - u_val);
-                        }
-                        return Ok(vp);
-                    }
+                let submit = |rank: usize, cond: &FluxConditioning| -> Result<_> {
+                    let (reply, rx) = std::sync::mpsc::channel();
+                    self.senders[rank].send(FluxMgpuCmd::EvalFull {
+                        x_nchw: Arc::clone(&x_arc),
+                        timestep,
+                        cond: cond.clone(),
+                        b,
+                        h_orig,
+                        w_orig,
+                        reply,
+                    })?;
+                    Ok(rx)
+                };
+                let positive = submit(0, pos_cond)?;
+                let Some(nc) = neg_cond.filter(|_| (cfg_scale - 1.0).abs() > 1e-6) else {
+                    return positive.recv()?;
+                };
+                // A single worker runs both branches in queue order.
+                let negative = submit(usize::from(p_ranks > 1), nc)?;
+                let (pos, neg) = (positive.recv(), negative.recv());
+                let mut vp = pos??;
+                let vn = neg??;
+                for (p_val, &u_val) in vp.iter_mut().zip(vn.iter()) {
+                    *p_val = u_val + cfg_scale * (*p_val - u_val);
                 }
-                let (tx0, rx0) = std::sync::mpsc::channel();
-                self.senders[0].send(FluxMgpuCmd::EvalFull {
-                    x_nchw: x_arc,
-                    timestep,
-                    cond: pos_cond.clone(),
-                    b,
-                    h_orig,
-                    w_orig,
-                    reply: tx0,
-                })?;
-                rx0.recv()?
+                Ok(vp)
             }
             MultiGpuDiffusionMode::Sequence => {
                 let run_one_ulysses = |cond: &FluxConditioning| -> Result<Vec<f32>> {

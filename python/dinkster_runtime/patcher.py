@@ -682,8 +682,10 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_mgpu_llm_generate.restype = ctypes.c_int32
 
-    lib.dk_mgpu_flux_engine_create.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p]
-    lib.dk_mgpu_flux_engine_create.restype = ctypes.c_void_p
+    for family in ("flux", "wan"):
+        create = getattr(lib, f"dk_mgpu_{family}_engine_create_on_backends")
+        create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p]
+        create.restype = ctypes.c_void_p
     lib.dk_mgpu_flux_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_mgpu_flux_engine_destroy.restype = None
     lib.dk_mgpu_flux_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -716,8 +718,6 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_mgpu_flux_forward_f32.restype = ctypes.c_int32
 
-    lib.dk_mgpu_wan_engine_create.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p]
-    lib.dk_mgpu_wan_engine_create.restype = ctypes.c_void_p
     lib.dk_mgpu_wan_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_mgpu_wan_engine_destroy.restype = None
     lib.dk_mgpu_wan_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -5083,42 +5083,52 @@ class DinksterMultiGpuLlmEngine:
         }
 
 
-class DinksterMultiGpuFluxEngine:
-    """Multi-GPU Flux MMDiT Engine supporting `guidance`, `window` (MultiDiffusion), and `sequence` (Ulysses)."""
+class _MultiGpuDiffusionEngine:
+    _family: str
 
     def __init__(
         self,
         checkpoint_path: str | Path,
         *,
-        num_gpus: int = 2,
-        per_gpu_budget_gib: float = 24.0,
+        backends: tuple[DinksterBackend, ...] | None = None,
+        num_gpus: int | None = None,
+        per_gpu_budget_gib: float | None = None,
     ) -> None:
         self._lib = _get_ffi()
-        self.num_gpus = int(num_gpus)
-        budget_b = int(float(per_gpu_budget_gib) * (1024**3))
-        self._handle = self._lib.dk_mgpu_flux_engine_create(
-            self.num_gpus,
-            budget_b,
-            str(checkpoint_path).encode("utf-8"),
-        )
+        if backends is None:
+            count = 2 if num_gpus is None else int(num_gpus)
+            budget = 24.0 if per_gpu_budget_gib is None else float(per_gpu_budget_gib)
+            backends = tuple(DinksterBackend(budget, i) for i in range(count))
+        elif num_gpus is not None or per_gpu_budget_gib is not None:
+            raise ValueError("Assigned backends already specify GPU count and budgets")
+        self.backends = backends
+        self.num_gpus = len(backends)
+        handles = (ctypes.c_void_p * self.num_gpus)(*(be._handle for be in backends))
+        name = f"dk_mgpu_{self._family}_engine_create_on_backends"
+        self._handle = getattr(self._lib, name)(handles, len(handles), str(checkpoint_path).encode())
         if not self._handle:
-            _raise_last_err(self._lib, "dk_mgpu_flux_engine_create")
+            _raise_last_err(self._lib, name)
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
-            self._lib.dk_mgpu_flux_engine_destroy(self._handle)
+            getattr(self._lib, f"dk_mgpu_{self._family}_engine_destroy")(self._handle)
             self._handle = None
+            self.backends = ()
 
     def __del__(self) -> None:
         self.close()
 
     def set_window_plan(self, layers: dict[str, Any]) -> None:
-        rc = self._lib.dk_mgpu_flux_set_window_plan(
-            self._handle,
-            json.dumps(layers).encode("utf-8"),
-        )
+        name = f"dk_mgpu_{self._family}_set_window_plan"
+        rc = getattr(self._lib, name)(self._handle, json.dumps(layers).encode("utf-8"))
         if rc != 0:
-            _raise_last_err(self._lib, "dk_mgpu_flux_set_window_plan")
+            _raise_last_err(self._lib, name)
+
+
+class DinksterMultiGpuFluxEngine(_MultiGpuDiffusionEngine):
+    """Flux supports guidance, window and sequence splitting."""
+
+    _family = "flux"
 
     def forward(
         self,
@@ -5201,42 +5211,10 @@ class DinksterMultiGpuFluxEngine:
         return out_f32.to(device=orig_dev, dtype=orig_dt)
 
 
-class DinksterMultiGpuWanEngine:
-    """Multi-GPU Wan 2.1 / 2.2 DiT Engine supporting `guidance` (split-CFG) and `window` scatter-gather."""
+class DinksterMultiGpuWanEngine(_MultiGpuDiffusionEngine):
+    """Wan supports guidance and window splitting."""
 
-    def __init__(
-        self,
-        checkpoint_path: str | Path,
-        *,
-        num_gpus: int = 2,
-        per_gpu_budget_gib: float = 24.0,
-    ) -> None:
-        self._lib = _get_ffi()
-        self.num_gpus = int(num_gpus)
-        budget_b = int(float(per_gpu_budget_gib) * (1024**3))
-        self._handle = self._lib.dk_mgpu_wan_engine_create(
-            self.num_gpus,
-            budget_b,
-            str(checkpoint_path).encode("utf-8"),
-        )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_mgpu_wan_engine_create")
-
-    def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self._lib.dk_mgpu_wan_engine_destroy(self._handle)
-            self._handle = None
-
-    def __del__(self) -> None:
-        self.close()
-
-    def set_window_plan(self, layers: dict[str, Any]) -> None:
-        rc = self._lib.dk_mgpu_wan_set_window_plan(
-            self._handle,
-            json.dumps(layers).encode("utf-8"),
-        )
-        if rc != 0:
-            _raise_last_err(self._lib, "dk_mgpu_wan_set_window_plan")
+    _family = "wan"
 
     def forward(
         self,

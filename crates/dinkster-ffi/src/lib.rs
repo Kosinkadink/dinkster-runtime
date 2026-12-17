@@ -79,6 +79,19 @@ pub struct DkBackendHandle {
     pub backend: Arc<CudaBackend>,
 }
 
+unsafe fn assigned_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+) -> Result<Vec<Arc<CudaBackend>>> {
+    if handles.is_null() || count == 0 {
+        bail!("Expected at least one backend");
+    }
+    std::slice::from_raw_parts(handles, count)
+        .iter()
+        .map(|&handle| Ok(Arc::clone(&handle.as_ref().context("Null DkBackendHandle")?.backend)))
+        .collect()
+}
+
 pub struct DkH3EngineHandle {
     pub engine: MiniMaxH3Model,
 }
@@ -1775,20 +1788,13 @@ pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
     let res = (|| -> Result<DkLlmEngineHandle> {
-        if handles.is_null() || count == 0 {
-            bail!("generation requires at least one backend");
-        }
+        let backends = assigned_backends(handles, count)?;
         let mode = match (count, mode.is_null()) {
             (1, true) => LlmParallelMode::PipelineParallel,
             (1, false) => bail!("parallel generation requires at least two backends"),
             (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
             (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?)?,
         };
-        let mut backends = Vec::with_capacity(count);
-        for &handle in std::slice::from_raw_parts(handles, count) {
-            let handle = handle.as_ref().context("Null DkBackendHandle")?;
-            backends.push(Arc::clone(&handle.backend));
-        }
         let ckpt = cstr_to_str(ckpt_path)?;
         let opts = LlmLoadOptions {
             max_seq_len: max_seq_len.max(256),
@@ -2926,16 +2932,28 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    let res = (|| -> Result<DkMgpuFluxHandle> {
-        let path_s = cstr_to_str(ckpt_path)?;
-        let engine = FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
-        Ok(DkMgpuFluxHandle {
+    flux_handle(cstr_to_str(ckpt_path).and_then(|path| {
+        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path)
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuFluxHandle {
+    flux_handle(assigned_backends(handles, count).and_then(|backends| {
+        FluxMultiGpuEngine::load_on_backends(backends, cstr_to_str(ckpt_path)?)
+    }))
+}
+
+fn flux_handle(result: Result<FluxMultiGpuEngine>) -> *mut DkMgpuFluxHandle {
+    match result {
+        Ok(engine) => Box::into_raw(Box::new(DkMgpuFluxHandle {
             engine,
             window_layers: Vec::new(),
-        })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        })),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -3069,9 +3087,24 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    let res = (|| -> Result<DkMgpuWanHandle> {
-        let path_s = cstr_to_str(ckpt_path)?;
-        let engine = UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path_s)?;
+    wan_handle(cstr_to_str(ckpt_path).and_then(|path| {
+        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path)
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuWanHandle {
+    wan_handle(assigned_backends(handles, count).and_then(|backends| {
+        UniversalMultiGpuEngine::spawn_on_backends(backends, cstr_to_str(ckpt_path)?)
+    }))
+}
+
+fn wan_handle(result: Result<UniversalMultiGpuEngine>) -> *mut DkMgpuWanHandle {
+    let res = result.and_then(|engine| {
         if engine.family_kind() != DiffusionFamilyKind::Wan {
             bail!("Expected a Wan checkpoint");
         }
@@ -3079,7 +3112,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
             engine,
             window_layers: Vec::new(),
         })
-    })();
+    });
     match res {
         Ok(h) => Box::into_raw(Box::new(h)),
         Err(e) => {

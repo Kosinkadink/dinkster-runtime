@@ -211,6 +211,27 @@ impl UniversalMultiGpuEngine {
         if device_ordinals.is_empty() {
             bail!("UniversalMultiGpuEngine::spawn_on_devices requires >= 1 GPU ordinal");
         }
+        let ords = device_ordinals.to_vec();
+        Self::spawn_ranks(ords.len(), ckpt_path, move |rank| {
+            CudaBackend::new_on_device(ords[rank], per_gpu_budget_bytes)
+        })
+    }
+
+    pub fn spawn_on_backends(
+        backends: Vec<Arc<CudaBackend>>,
+        ckpt_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        if !crate::distinct_gpus(&backends) {
+            bail!("Parallel diffusion requires distinct GPUs of one kind");
+        }
+        Self::spawn_ranks(backends.len(), ckpt_path, move |rank| Ok(Arc::clone(&backends[rank])))
+    }
+
+    fn spawn_ranks(
+        count: usize,
+        ckpt_path: impl AsRef<Path>,
+        backend: impl Fn(usize) -> Result<Arc<CudaBackend>> + Send + Sync + 'static,
+    ) -> Result<Self> {
         let path: PathBuf = ckpt_path.as_ref().to_path_buf();
         let st_meta = SafetensorsFile::open(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
@@ -219,11 +240,9 @@ impl UniversalMultiGpuEngine {
 
         let (meta_tx, meta_rx) =
             std::sync::mpsc::channel::<(FamilyMediaDescriptor, usize, usize, usize, usize)>();
-        let ords = device_ordinals.to_vec();
-        let workgroup = PersistentDiffusionWorkgroup::spawn(ords.len(), move |rank| {
+        let workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
             let t0 = Instant::now();
-            let ord = ords[rank];
-            let be = CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?;
+            let be = backend(rank)?;
             be.bind_thread();
             let model = load_any_diffusion_model(&be, &path)?;
             if rank == 0 {
