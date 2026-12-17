@@ -1,29 +1,27 @@
 """Single-turn Qwen3 text generation for Dinkster's Generate Text node."""
 
 import json
-from pathlib import Path
 from threading import Lock
 
 from .patcher import DinksterBackend, DinksterLlmEngine
 
 
 class Qwen3TextEncoder:
-    """Load a local Qwen3 model directory on a caller-owned backend."""
+    """Keep the three asset grants with the resident decoder across graph runs."""
 
-    def __init__(self, backend: DinksterBackend, directory: str | Path):
+    def __init__(self, *, weights, config, tokenizer):
         from tokenizers import Tokenizer
 
-        root = Path(directory)
-        config = json.loads((root / "config.json").read_text(encoding="utf-8"))
-        if config.get("model_type") != "qwen3":
+        self._assets = (weights, config, tokenizer)
+        if json.loads(config.read_bytes()).get("model_type") != "qwen3":
             raise ValueError("Expected a Qwen3 text model")
-        self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+        self.tokenizer = Tokenizer.from_buffer(tokenizer.read_bytes())
         self.stop_ids = {self.tokenizer.token_to_id(s) for s in ("<|im_end|>", "<|endoftext|>")}
         if None in self.stop_ids or self.tokenizer.token_to_id("<|im_start|>") is None:
             raise ValueError("Missing Qwen3 chat tokens")
         # The native handle reuses the same KV cache and scratch space across calls.
         self._lock = Lock()
-        self.engine = DinksterLlmEngine(backend, root / "model.safetensors")
+        self.engine = DinksterLlmEngine(DinksterBackend(), weights.local_path())
 
     def close(self):
         with self._lock:
@@ -47,6 +45,9 @@ class Qwen3TextEncoder:
         if mtp not in (True, False):
             raise ValueError("Qwen3 does not support an explicit MTP depth")
         with self._lock:
+            # The loader can be a cache hit after a mount was revoked or edited.
+            for asset in self._assets:
+                asset.local_path()
             ids, _ = self.engine.generate(
                 [token for token, _ in tokens[0]], max_new_tokens=max_length, do_sample=do_sample,
                 temperature=temperature, top_k=top_k, top_p=top_p, seed=0 if seed is None else seed,
