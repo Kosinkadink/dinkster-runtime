@@ -96,6 +96,40 @@ using NvmlGetByUuidFn = int (*)(const char*, void**);
 using NvmlGetByPciFn = int (*)(const char*, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
+// nvmlDeviceGetComputeRunningProcesses_v3 uses nvmlProcessInfo_v2_t.
+struct NvmlProcessInfo {
+    unsigned int pid;
+    unsigned long long usedGpuMemory;
+    unsigned int gpuInstanceId;
+    unsigned int computeInstanceId;
+};
+using NvmlProcessesFn = int (*)(void*, unsigned int*, NvmlProcessInfo*);
+
+static size_t process_gpu_bytes(void* dev, NvmlProcessesFn processes) {
+    if (!dev || !processes) return SIZE_MAX;
+#ifdef _WIN32
+    const unsigned int pid = GetCurrentProcessId();
+#else
+    const unsigned int pid = (unsigned int)getpid();
+#endif
+    NvmlProcessInfo local[16];
+    unsigned int count = 16;
+    NvmlProcessInfo* entries = local;
+    std::vector<NvmlProcessInfo> extra;
+    int rc = processes(dev, &count, entries);
+    if (rc == 7) { // NVML_ERROR_INSUFFICIENT_SIZE
+        extra.resize(count + 8);
+        count = (unsigned int)extra.size();
+        entries = extra.data();
+        rc = processes(dev, &count, entries);
+    }
+    if (rc != 0) return SIZE_MAX;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (entries[i].pid == pid) return (size_t)entries[i].usedGpuMemory;
+    }
+    return 0;
+}
+
 static void* load_dyn_symbol(void* lib, const char* sym) {
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), sym));
@@ -884,6 +918,11 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         }
     }
 
+    // Card-wide usage includes other processes starting at the same time. Only charge
+    // the growth of this process; global free memory still limits physical allocations.
+    auto processes = nvml_dev ? reinterpret_cast<NvmlProcessesFn>(
+        load_dyn_symbol(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v3")) : nullptr;
+    const size_t process_base = process_gpu_bytes(nvml_dev, processes);
     if (cudaSetDevice(device_ordinal) != cudaSuccess) return -3;
     cudaFree(nullptr); // force primary context initialization on `device_ordinal`
 
@@ -1003,14 +1042,11 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         ctx->vmm_granularity = 2ULL << 20;
     }
 
-    size_t cur_nvml = nvml_base;
-    if (ctx->nvml_dev && ctx->nvml_get_mem) {
-        NvmlMemInfo info{};
-        if (ctx->nvml_get_mem(ctx->nvml_dev, &info) == 0) {
-            cur_nvml = (size_t)info.used;
-        }
-    }
-    size_t measured_ctx = (cur_nvml > nvml_base) ? (cur_nvml - nvml_base) : (320ULL << 20);
+    const size_t process_now = process_gpu_bytes(nvml_dev, processes);
+    // NVML reports unavailable usage on WDDM. Keep the context estimate when the
+    // driver cannot attribute memory or the primary context was already active.
+    size_t measured_ctx = (process_now != SIZE_MAX && process_now > process_base)
+        ? process_now - process_base : (320ULL << 20);
     // Reserve extra cushion for CUDA driver page-tables/module lazy loading under tight VRAM budgets
     // so external NVML delta never creeps above `budget_bytes`.
     size_t driver_cushion = (budget_bytes <= (24ULL << 30)) ? (224ULL << 20) : (64ULL << 20);
