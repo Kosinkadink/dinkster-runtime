@@ -145,6 +145,10 @@ pub(crate) unsafe fn dk_quick_gelu_bf16(x_bf16: *const c_void, out_bf16: *mut c_
     map_bf16(x_bf16, out_bf16, n, |v| v / (1.0 + (-1.702 * v).exp()));
 }
 
+pub(crate) unsafe fn dk_gelu_exact_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
+    map_bf16(x, y, n, gelu_exact);
+}
+
 pub(crate) unsafe fn dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, _stream: *mut c_void) {
     map_bf16(x, y, n, gelu_tanh);
 }

@@ -47,6 +47,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_fa2_fwd",
     "dk_gated_residual_adaln_bf16",
     "dk_geglu_bf16",
+    "dk_gelu_exact_bf16",
     "dk_gelu_tanh_bf16",
     "dk_gemv_fused_f32",
     "dk_gguf_dequant_tile",
@@ -522,14 +523,18 @@ mod tests {
     }
 
     #[test]
-    fn tanh_gelu_runs_in_place_on_bf16_projections() {
-        let mut x = as_bf16(&[-3., -1., 0., 1., 3.]);
-        unsafe {
-            (crate::vtable::CPU_KERNEL_VTABLE.dk_gelu_tanh_bf16)(
-                x.as_ptr().cast(), x.as_mut_ptr().cast(), 5, std::ptr::null_mut(),
-            );
+    fn gelu_variants_run_in_place_on_bf16_projections() {
+        let table = &crate::vtable::CPU_KERNEL_VTABLE;
+        for (kernel, expected) in [
+            (table.dk_gelu_tanh_bf16, [-0.00363739, -0.158808, 0., 0.841192, 2.996363]),
+            (table.dk_gelu_exact_bf16, [-0.00404969, -0.158655, 0., 0.841345, 2.995950]),
+        ] {
+            let mut x = as_bf16(&[-3., -1., 0., 1., 3.]);
+            unsafe {
+                kernel(x.as_ptr().cast(), x.as_mut_ptr().cast(), 5, std::ptr::null_mut());
+            }
+            assert_eq!(x, as_bf16(&expected));
         }
-        assert_eq!(x, as_bf16(&[-0.00363739, -0.158808, 0., 0.841192, 2.996363]));
     }
 
     #[test]
