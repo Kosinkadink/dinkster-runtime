@@ -2236,11 +2236,16 @@ impl DaemonState {
                 }
                 let aud_t = if a_shape.len() == 3 { a_shape[2] } else { 0 };
                 let (qh_shape, qwen_hidden) = pview.require_f32("qwen_hidden")?;
-                let text_len = qh_shape[0];
+                let [text_len, 5120] = qh_shape[..] else {
+                    bail!("MiniMax-H3 qwen_hidden expected [tokens, 5120], got {qh_shape:?}");
+                };
                 let tags = pview
                     .optional_i64("modality_tags")?
                     .map(|(_, t)| t)
                     .unwrap_or_else(|| vec![0i64; text_len]);
+                if tags.len() != text_len || text_len == 0 {
+                    bail!("MiniMax-H3 needs nonempty text and one modality tag per token");
+                }
                 let sigma = req
                     .get("sigma")
                     .and_then(|v| v.as_f64())
@@ -2286,7 +2291,7 @@ impl DaemonState {
                 }
 
                 let t_exec = Instant::now();
-                let mut h3_tables: Vec<ControlScheduleDeviceTable> = Vec::new();
+                let mut active_controls = Vec::new();
                 if let Some(cs_val) = req.get("control_slots") {
                     let mut ipc_scope = CudaIpcScope::new(&be);
                     let parsed_slots =
@@ -2366,10 +2371,9 @@ impl DaemonState {
                             }
                         }
                         let c_in = match spec.hint_shape.as_slice() {
-                            &[c, _, _, _] => c,
-                            &[1, c, _, _, _] => c,
+                            &[c, t, h, w] | &[1, c, t, h, w] if (t, h, w) == (vid_t, lat_h, lat_w) => c,
                             other => bail!(
-                                "MiniMax-H3 Fun control 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                                "MiniMax-H3 Fun hint expected [C, {vid_t}, {lat_h}, {lat_w}] with optional leading 1, got {:?}",
                                 other
                             ),
                         };
@@ -2412,39 +2416,14 @@ impl DaemonState {
                             let mut tbl = ControlScheduleDeviceTable::new(&be, 64 << 10)?;
                             tbl.set_host_b_lanes(1);
                             tbl.upload(&lf2, &bw, spec.envelope.weight_mask.as_ref())?;
-                            h3_tables.push(tbl);
+                            // Repeated checkpoints share weights but need independent hints and skips.
+                            let stage = self.h3_fun_control_engines.remove(&c_dig).unwrap();
+                            active_controls.push((stage, tbl));
                         }
                     }
                 }
 
                 let st = self.h3_engines.get_mut(&digest).unwrap();
-                st.engine.clear_control_hooks();
-                if !h3_tables.is_empty() {
-                    let mut hooks: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
-                    let mut ti = 0usize;
-                    if let Some(cs_val) = req.get("control_slots").and_then(|v| v.as_array()) {
-                        for item in cs_val {
-                            if let Some(cp) = item.get("ckpt_path").and_then(|v| v.as_str()) {
-                                let (_, c_dig) = compute_asset_digest(Path::new(cp))?;
-                                if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
-                                    if ti < h3_tables.len() {
-                                        unsafe {
-                                            cst.engine.set_schedule_table(
-                                                &h3_tables[ti] as *const ControlScheduleDeviceTable,
-                                            );
-                                        }
-                                        hooks.push(&mut cst.engine as *mut dyn MiniMaxH3ControlHook);
-                                        ti += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    unsafe {
-                        st.engine.set_control_hooks(hooks);
-                    }
-                }
-
                 let qwen_fp = {
                     let mut h = 0xcbf29ce484222325u64 ^ (qwen_hidden.len() as u64);
                     for &v in &qwen_hidden {
@@ -2466,7 +2445,13 @@ impl DaemonState {
                     self.h3_refined_text_cache.insert(cache_key, r.clone());
                     r
                 };
-                let st = self.h3_engines.get_mut(&digest).unwrap();
+                // Neither the engines nor their schedules move until the hooks are cleared.
+                let mut hooks = Vec::with_capacity(active_controls.len());
+                for (stage, table) in &mut active_controls {
+                    unsafe { stage.engine.set_schedule_table(table) };
+                    hooks.push(&mut stage.engine as *mut dyn MiniMaxH3ControlHook);
+                }
+                unsafe { st.engine.set_control_hooks(hooks) };
                 let cond = H3Conditioning::default();
                 let fwd_res = st.engine.forward_raw_velocity(
                     &refined_bf16,
@@ -2482,7 +2467,10 @@ impl DaemonState {
                     &attn_cfg,
                 );
                 st.engine.clear_control_hooks();
-                drop(h3_tables);
+                for (mut stage, _) in active_controls {
+                    unsafe { stage.engine.set_schedule_table(std::ptr::null()) };
+                    self.h3_fun_control_engines.entry(stage.digest.clone()).or_insert(stage);
+                }
                 let (vel_v, vel_a) = fwd_res?;
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 resp_payload.push_f32("velocity_video", "comfy.LATENT.video", v_shape, &vel_v);
