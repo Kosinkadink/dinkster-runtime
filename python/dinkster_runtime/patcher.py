@@ -1401,19 +1401,38 @@ class _DinksterUnifiedEngineMixin:
         return int(mapped.value)
 
 
+def _f32_input(view: memoryview) -> Any:
+    if view.format != "f" or not view.c_contiguous:
+        raise ValueError("Expected contiguous native float32 input")
+    rows = ctypes.c_float * (view.nbytes // 4)
+    if view.readonly:
+        return rows.from_buffer_copy(view)
+    values = rows.from_buffer(view)
+    if ctypes.addressof(values) % ctypes.alignment(ctypes.c_float):
+        raise ValueError("Expected aligned float32 input")
+    return values
+
+
 def _text_rows(data: Any, width: int) -> tuple[Any, int]:
     view = memoryview(data)
     if view.ndim != 2 or not view.shape[0] or view.shape[1] != width:
         raise ValueError(f"Expected nonempty [tokens, {width}] text features, got {view.shape}")
-    if view.format != "f" or not view.c_contiguous:
-        raise ValueError("Expected contiguous native float32 text features")
-    rows = ctypes.c_float * (view.nbytes // 4)
-    if view.readonly:
-        return rows.from_buffer_copy(view), view.shape[0]
-    values = rows.from_buffer(view)
-    if ctypes.addressof(values) % ctypes.alignment(ctypes.c_float):
-        raise ValueError("Expected aligned float32 text features")
-    return values, view.shape[0]
+    return _f32_input(view), view.shape[0]
+
+
+def _bf16_rows(data: Any, width: int) -> tuple[Any, int]:
+    view = memoryview(data)
+    if (view.ndim != 2 or not view.shape[0] or view.shape[1] != width
+            or view.format != "H" or not view.c_contiguous):
+        raise ValueError(f"Expected contiguous BF16 bits [tokens, {width}]")
+    raw = ctypes.c_uint8 * view.nbytes
+    return (raw.from_buffer_copy(view) if view.readonly else raw.from_buffer(view)), view.shape[0]
+
+
+def _velocity_buffers(video: memoryview, audio: memoryview | None):
+    out_v = memoryview(bytearray(video.nbytes)).cast("f", video.shape)
+    out_a = memoryview(bytearray(audio.nbytes)).cast("f", audio.shape) if audio is not None else None
+    return out_v, out_a
 
 
 class DinksterH3Engine(_DinksterUnifiedEngineMixin):
@@ -1642,6 +1661,61 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
                 _raise_last_err(self._lib, "dk_h3_refine_text")
         return memoryview(output).cast("H", (text_len, 5376))
 
+    def _prepare_velocity(self, vid_t, orig_h, orig_w, aud_t, text_len, window_meta, references):
+        eff_t = min(vid_t, int(window_meta["context_length"]) + 1) if window_meta else vid_t
+        tokens = eff_t * ((orig_h + 1) // 2) * ((orig_w + 1) // 2) + aud_t + text_len
+        capacity = ((tokens + 4096 + 127) // 128) * 128
+        self._ensure_loaded(
+            req_s_len=capacity,
+            req_embed_rows=capacity,
+            req_t_slots=max(8, 4 + 2 * references),
+            window_meta=window_meta,
+            vid_t=vid_t,
+        )
+        self._ensure_resumed_for_forward()
+
+    def forward_velocity_buffer(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: Any,
+        sigma: float,
+        *,
+        token_tags: list[int] | None = None,
+    ) -> tuple[memoryview, memoryview | None]:
+        """One text-conditioned step. Return owned f32 velocities matching the input shapes.
+
+        Borrow writable contiguous host buffers until return; copy read-only inputs.
+        Context holds the native unsigned short BF16 bits from refine_text_buffer.
+        """
+        video = memoryview(video_x)
+        if video.ndim != 5 or video.shape[:2] != (1, 24) or not video.nbytes:
+            raise ValueError("Expected nonempty video [1, 24, T, H, W]")
+        vx = _f32_input(video)
+        vid_t, height, width = video.shape[2:]
+        audio = memoryview(audio_x) if audio_x is not None else None
+        if audio is not None and (audio.ndim != 4 or audio.shape[:3] != (1, 32, 2) or not audio.nbytes):
+            raise ValueError("Expected nonempty audio [1, 32, 2, T]")
+        ax = _f32_input(audio) if audio is not None else None
+        aud_t = audio.shape[-1] if audio is not None else 0
+        context, text_len = _bf16_rows(context_bf16, 5376)
+        if token_tags is None:
+            token_tags = [1] * text_len
+        if len(token_tags) != text_len:
+            raise ValueError("Expected one tag per text token")
+        tags = (ctypes.c_int64 * text_len)(*token_tags)
+        self._prepare_velocity(vid_t, height, width, aud_t, text_len, None, 0)
+        out_v, out_a = _velocity_buffers(video, audio)
+        rc = self._lib.dk_h3_forward_velocity(
+            self._handle, context, len(context), tags, text_len, vx, ax,
+            vid_t, height, width, aud_t, float(sigma), 0,
+            b"{}", None, None, 0, json.dumps(self._attn_meta).encode(), None,
+            _f32_input(out_v), _f32_input(out_a) if out_a is not None else None,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_h3_forward_velocity")
+        return out_v, out_a
+
     def forward_velocity(
         self,
         video_x: Any,
@@ -1665,12 +1739,16 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         if ctx_cpu.ndim == 3:
             ctx_cpu = ctx_cpu[0]
+        if ctx_cpu.ndim != 2 or not ctx_cpu.shape[0] or ctx_cpu.shape[1] != 5376:
+            raise ValueError("Expected refined text [tokens, 5376]")
         text_len = int(ctx_cpu.shape[0])
         ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
 
         tags_t = payload.get("text_token_tags")
         if tags_t is not None:
             tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
+            if tags_cpu.numel() != text_len:
+                raise ValueError("Expected one tag per text token")
         else:
             tags_cpu = torch.ones((text_len,), dtype=torch.int64, device="cpu")
 
@@ -1767,16 +1845,9 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         attn_b = json.dumps(attn_meta).encode("utf-8")
         win_b = json.dumps(window_meta).encode("utf-8") if window_meta else None
 
-        eff_t = min(int(vid_t), int(window_meta["context_length"]) + 1) if window_meta else int(vid_t)
-        est_s_len = ((eff_t * ((orig_h + 1) // 2) * ((orig_w + 1) // 2) + aud_t + text_len + 4096 + 127) // 128) * 128
-        self._ensure_loaded(
-            req_s_len=est_s_len,
-            req_embed_rows=est_s_len,
-            req_t_slots=max(8, 4 + 2 * (len(kf_descs) + len(ref_descs))),
-            window_meta=window_meta,
-            vid_t=int(vid_t),
+        self._prepare_velocity(
+            int(vid_t), int(orig_h), int(orig_w), aud_t, text_len, window_meta, len(kf_descs) + len(ref_descs)
         )
-        self._ensure_resumed_for_forward()
 
         dt_code = _torch_dtype_code(vid_dtype)
         if video_x.is_cuda and window_meta is None and dt_code >= 0:
@@ -1990,6 +2061,49 @@ class DinksterLtx2Engine:
         if s_out.value != s_conn:
             raise RuntimeError(f"Expected {s_conn} connector rows, got {s_out.value}")
         return memoryview(video).cast("H", (s_conn, 4096)), memoryview(audio).cast("H", (s_conn, 2048))
+
+    def forward_velocity_buffer(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: tuple[memoryview, memoryview],
+        v_sigma: float,
+        a_sigma: float,
+        frame_rate: float,
+    ) -> tuple[memoryview, memoryview | None]:
+        """Use the two preprocess_text_buffer outputs directly, returning owned f32 velocities.
+
+        Borrow writable contiguous host buffers until return; copy read-only inputs.
+        """
+        video = memoryview(video_x)
+        if video.ndim != 5 or video.shape[:2] != (1, 128) or not video.nbytes:
+            raise ValueError("Expected nonempty video [1, 128, T, H, W]")
+        vx = _f32_input(video)
+        frames, height, width = video.shape[2:]
+        audio = memoryview(audio_x) if audio_x is not None else None
+        if audio is not None and (
+            audio.ndim != 4 or audio.shape[:2] != (1, 8) or audio.shape[-1] != 16 or not audio.nbytes
+        ):
+            raise ValueError("Expected nonempty audio [1, 8, T, 16]")
+        ax = _f32_input(audio) if audio is not None else None
+        aud_t = audio.shape[2] if audio is not None else 0
+        video_ctx, audio_ctx = context_bf16
+        vc, tokens = _bf16_rows(video_ctx, 4096)
+        ac, audio_tokens = _bf16_rows(audio_ctx, 2048)
+        if tokens != audio_tokens:
+            raise ValueError("Video and audio context lengths must match")
+        if self.is_parked:
+            self.resume_on_gpu()
+        self._ensure_loaded(frames * height * width, aud_t, tokens)
+        out_v, out_a = _velocity_buffers(video, audio)
+        rc = self._lib.dk_ltx2_forward_velocity(
+            self._handle, vc, ac, tokens, vx, ax, frames, height, width, aud_t,
+            float(v_sigma), float(a_sigma), float(frame_rate), json.dumps(self._attn_meta).encode(),
+            _f32_input(out_v), _f32_input(out_a) if out_a is not None else None,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_ltx2_forward_velocity")
+        return out_v, out_a
 
     @property
     def mapped_vmm_bytes(self) -> int:
