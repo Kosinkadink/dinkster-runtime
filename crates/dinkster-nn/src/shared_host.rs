@@ -286,6 +286,7 @@ pub struct SharedHostWeights {
     id: usize,
     last_tick: AtomicU64,
     active_users: Arc<AtomicUsize>,
+    admission_holds: AtomicUsize,
     attached_arenas: AtomicUsize,
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
     save_mu: Mutex<()>,
@@ -319,6 +320,7 @@ impl SharedHostWeights {
             id,
             last_tick: AtomicU64::new(tick),
             active_users: Arc::new(AtomicUsize::new(0)),
+            admission_holds: AtomicUsize::new(0),
             attached_arenas: AtomicUsize::new(0),
             attached_backends: Mutex::new(Vec::new()),
             save_mu: Mutex::new(()),
@@ -401,6 +403,9 @@ impl SharedHostWeights {
         let _save_guard = self.lock_save();
         for blk in &self.blocks {
             let mut slot = blk.lock().unwrap();
+            if self.admission_holds.load(Ordering::Acquire) != 0 {
+                return false;
+            }
             if slot.packed_len == 0 || slot.dirty_host_mutation {
                 continue;
             }
@@ -483,6 +488,17 @@ impl SharedHostWeights {
         self.repacker.read().unwrap().is_some()
     }
 
+    /// A partial host tail can stay in place: the next pass requests missing
+    /// ranges from the checkpoint. Never discard the only copy of a mutation.
+    pub(crate) fn can_park_without_copy(&self) -> bool {
+        let reloadable = self.has_disk_repacker();
+        self.blocks.iter().all(|block| {
+            let slot = block.lock().unwrap();
+            slot.covers(0, slot.packed_len)
+                || (reloadable && (!slot.dirty_host_mutation || slot.merge_lost))
+        })
+    }
+
     pub fn set_packed_len(&self, i: usize, len: usize) {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.packed_len = len;
@@ -536,14 +552,18 @@ impl SharedHostWeights {
 
     /// Marks block `i` as clean on disk without allocating a host copy (used when `HostRamPool`
     /// budget is already full while parking/shrinking a disk-backed block).
-    pub fn mark_evicted_on_park(&self, i: usize) {
+    pub fn try_evict_on_park(&self, i: usize) -> bool {
         let mut slot = self.blocks[i].lock().unwrap();
+        if self.admission_holds.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         slot.pieces.clear();
         slot.evicted_to_disk = true;
         slot.merge_lost = slot.dirty_host_mutation;
         if slot.merge_lost {
             self.any_merge_lost.store(true, Ordering::Release);
         }
+        true
     }
 
     /// Whether block `i` can be given back without a host copy: its bytes come from the
@@ -936,6 +956,12 @@ fn extract_slices(slot: &SharedBlockSlot, from: usize, to: usize) -> Vec<HostSli
     out
 }
 
+impl dinkster_hal::HostWeightOwner for SharedHostWeights {
+    fn admission_holds(&self) -> &AtomicUsize {
+        &self.admission_holds
+    }
+}
+
 impl HostRamReclaimer for SharedHostWeights {
     fn host_holder_id(&self) -> usize {
         self.id
@@ -1013,6 +1039,9 @@ impl HostRamReclaimer for SharedHostWeights {
                 break;
             }
             let mut slot = blk.lock().unwrap();
+            if self.admission_holds.load(Ordering::Acquire) != 0 {
+                break;
+            }
             if slot.dirty_host_mutation || slot.pieces.is_empty() {
                 continue;
             }
@@ -1086,6 +1115,9 @@ impl HostRamReclaimer for SharedHostWeights {
                 break;
             }
             let mut slot = blk.lock().unwrap();
+            if self.admission_holds.load(Ordering::Acquire) != 0 {
+                break;
+            }
             if slot.pieces.is_empty() || (slot.dirty_host_mutation && !merges_come_back) {
                 continue;
             }
@@ -1387,6 +1419,19 @@ mod tests {
         assert_eq!(held[0], weights.hold_all().unwrap()[0]);
         assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
         drop(held);
+        let owner: Arc<dyn dinkster_hal::HostWeightOwner> = host.clone();
+        let mut first = dinkster_hal::HostWeightHold::default();
+        let mut second_hold = dinkster_hal::HostWeightHold::default();
+        let credited = first.protect(&owner);
+        assert!(credited > 0);
+        assert_eq!(first.protect(&owner), 0);
+        assert_eq!(second_hold.protect(&owner), credited);
+        drop(first);
+        assert!(!host.try_evict_on_park(0));
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        assert_eq!(host.held_host_bytes(), credited);
+        drop(second_hold);
+        drop(owner);
         assert!(host.evict_host_to_disk(usize::MAX) > 0);
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -1462,6 +1507,14 @@ mod tests {
 
         // The next pass reads from the checkpoint what it finds missing.
         HostRamPool::global().set_explicit_cap_bytes(None);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+
+        // Physical RAM is available now, but the idle model has no grant for it.
+        be.require_host_grants();
+        HostRamPool::global().release(usize::MAX >> 1);
+        assert_eq!(sh.held_host_bytes(), 0);
+        assert!(be.reclaim_physical_vram(1 << 30) > 0);
+        assert_eq!(sh.held_host_bytes(), 0);
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         drop(s);
         let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());

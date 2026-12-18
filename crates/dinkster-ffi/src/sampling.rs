@@ -30,6 +30,20 @@ pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_on_backends(
     )
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_add_replica(
+    handle: &mut DkDiffusionHandle,
+    backend: &DkBackendHandle,
+) -> i32 {
+    match handle.engine.add_replica(backend.backend.clone()) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
 unsafe fn text(ptr: *const f32, len: usize, width: usize) -> Result<DiffusionConditioning> {
     ensure!(
         !ptr.is_null() && len > 0 && len % width == 0,
@@ -44,8 +58,9 @@ unsafe fn text(ptr: *const f32, len: usize, width: usize) -> Result<DiffusionCon
 }
 
 /// Full denoise from empty video and audio latents. Lengths are in f32 elements.
+/// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_empty_av_f32(
+pub unsafe extern "C" fn dk_sample_empty_av_f32_with_cancel(
     handle: *mut DkDiffusionHandle,
     seed: u64,
     steps: usize,
@@ -64,8 +79,9 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32(
     video_len: usize,
     audio: *mut f32,
     audio_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
 ) -> i32 {
-    let result = (|| -> Result<()> {
+    let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
@@ -151,7 +167,7 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32(
         std::ptr::copy_nonoverlapping(out.final_video_latent.as_ptr(), video, video_len);
         std::ptr::copy_nonoverlapping(out.final_audio_latent.as_ptr(), audio, audio_len);
         Ok(())
-    })();
+    });
     match result {
         Ok(()) => 0,
         Err(e) => {

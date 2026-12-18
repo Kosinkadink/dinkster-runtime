@@ -52,7 +52,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -1618,6 +1618,20 @@ impl Drop for CurveWeights {
 
 const ADALN_ROW_BYTES: usize = (NUM_LAYERS * 18 + 2) * HIDDEN_SIZE * size_of::<f32>();
 
+fn projection_name(i: usize) -> String {
+    if i < NUM_LAYERS {
+        format!("blocks.{i}.adaln_proj.linear")
+    } else {
+        "final_layer.adaln_proj.linear".to_string()
+    }
+}
+
+fn projection_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
+    (0..=NUM_LAYERS)
+        .map(|i| Ok(estimate_packed_linear_bytes(st, &projection_name(i), DType::BF16)? + (8 << 20)))
+        .collect()
+}
+
 struct AdalnRow {
     blocks: Vec<f32>,
     final_layer: Vec<f32>,
@@ -1632,7 +1646,46 @@ impl Drop for AdalnRow {
 #[derive(Default)]
 struct AdalnRows {
     schedule: BTreeMap<u32, f32>,
-    values: BTreeMap<u32, AdalnRow>,
+    values: BTreeMap<u32, Arc<AdalnRow>>,
+}
+
+/// Admission can overlap a different schedule on the same checkpoint. Keep
+/// credited rows in the bank across both schedule changes and pool reclaim.
+#[derive(Default)]
+pub struct H3ScheduleHold {
+    weights: dinkster_hal::HostWeightHold,
+    rows: Vec<Arc<AdalnRow>>,
+}
+
+impl H3ScheduleHold {
+    pub fn reserve(
+        owners: impl Iterator<Item = Arc<dyn dinkster_hal::HostWeightOwner>>,
+        steps: usize,
+        sampler: SamplerKind,
+        base: usize,
+        projections: usize,
+    ) -> Result<(Self, usize)> {
+        let keys = MiniMaxH3Model::schedule_keys(steps, sampler)?;
+        let mut hold = Self::default();
+        let mut held = 0;
+        for owner in owners {
+            if let Some(bank) = (&*owner as &dyn std::any::Any).downcast_ref::<AdalnBackend>() {
+                if let AdalnData::Unpruned(cache) = &bank.data {
+                    if let Ok(rows) = cache.try_lock() {
+                        hold.rows.extend(keys.iter().filter_map(|k| rows.values.get(k).cloned()));
+                    }
+                    continue;
+                }
+            }
+            held += hold.weights.protect(&owner);
+        }
+        let missing = keys.len() - hold.rows.len();
+        let mut request = base.saturating_sub(held) + missing * ADALN_ROW_BYTES;
+        if missing != 0 {
+            request += projections;
+        }
+        Ok((hold, request))
+    }
 }
 
 enum AdalnData {
@@ -1644,6 +1697,13 @@ struct AdalnBackend {
     source: crate::DiskSourceStamp,
     data: AdalnData,
     last_use: AtomicU64,
+    admission_holds: AtomicUsize,
+}
+
+impl dinkster_hal::HostWeightOwner for AdalnBackend {
+    fn admission_holds(&self) -> &AtomicUsize {
+        &self.admission_holds
+    }
 }
 
 impl HostRamReclaimer for AdalnBackend {
@@ -1685,11 +1745,18 @@ impl HostRamReclaimer for AdalnBackend {
         let Ok(mut rows) = cache.try_lock() else {
             return 0;
         };
-        let count = rows.values.len().min(target.div_ceil(ADALN_ROW_BYTES));
-        for _ in 0..count {
-            rows.values.pop_first();
+        if self.admission_holds.load(Ordering::Acquire) != 0 {
+            return 0;
         }
-        count * ADALN_ROW_BYTES
+        let mut freed = 0;
+        rows.values.retain(|_, row| {
+            if freed >= target || Arc::strong_count(row) > 1 {
+                return true;
+            }
+            freed += ADALN_ROW_BYTES;
+            false
+        });
+        freed
     }
     fn evict_host_to_disk(&self, target: usize) -> usize {
         let AdalnData::Curve(slot) = &self.data else {
@@ -1701,7 +1768,7 @@ impl HostRamReclaimer for AdalnBackend {
         let Some(weights) = slot.as_ref() else {
             return 0;
         };
-        if target == 0 || Arc::strong_count(weights) > 1 {
+        if target == 0 || Arc::strong_count(weights) > 1 || self.admission_holds.load(Ordering::Acquire) != 0 {
             return 0;
         }
         let bytes = weights.bytes();
@@ -1721,6 +1788,7 @@ impl AdalnBackend {
                 AdalnData::Unpruned(Mutex::default())
             },
             last_use: AtomicU64::new(HostRamPool::global().next_tick()),
+            admission_holds: AtomicUsize::new(0),
         })?;
         bank.curve(Some(st))?;
         Ok(bank)
@@ -1783,8 +1851,8 @@ impl AdalnBackend {
         let mut rows = cache.lock().unwrap();
         rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
         let AdalnRows { schedule, values } = &mut *rows;
-        values.retain(|k, _| schedule.contains_key(k));
-        let need = (schedule.len() - values.len()).saturating_mul(ADALN_ROW_BYTES);
+        values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
+        let need = schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES;
         if HostRamPool::global().compute_tier2_shortfall(need) > 0 {
             return Ok(());
         }
@@ -1797,7 +1865,7 @@ impl AdalnBackend {
         &self,
         backend: &Arc<CudaBackend>,
         t_vals: &[f32],
-        guard: &mut BTreeMap<u32, AdalnRow>,
+        guard: &mut BTreeMap<u32, Arc<AdalnRow>>,
     ) -> Result<()> {
         let mut missing: Vec<f32> = {
             t_vals
@@ -1866,18 +1934,7 @@ impl AdalnBackend {
         let off_act = align(off_ci32 + (m_rows * out_dim * 4).max(48 << 20));
         let ws_bytes = align(off_act + m_rows * (3 * t_dim + out_dim) * 2 + 4096);
 
-        // The projections of the 50 blocks and of the final layer are the blocks of one pass
-        // of a weight arena of their own, which keeps on the device what fits there.
-        let name = |i: usize| {
-            if i < NUM_LAYERS {
-                format!("blocks.{i}.adaln_proj.linear")
-            } else {
-                "final_layer.adaln_proj.linear".to_string()
-            }
-        };
-        let caps = (0..=NUM_LAYERS)
-            .map(|i| Ok(estimate_packed_linear_bytes(&st, &name(i), DType::BF16)? + (8 << 20)))
-            .collect::<Result<Vec<usize>>>()?;
+        let caps = projection_capacities(&st)?;
         let ws = ManagedWorkspace::with_bytes(backend, ws_bytes)?;
         let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
@@ -1885,7 +1942,7 @@ impl AdalnBackend {
             "minimax_h3.adaln_projections",
             &caps,
             0,
-            move |st, i, sw| pack_linear(st, &name(i), DType::BF16, None, sw),
+            |st, i, sw| pack_linear(st, &projection_name(i), DType::BF16, None, sw),
         )
         .context("Failed to load the MiniMax H3 adaln_proj weights")?;
         let stream = backend.compute_stream();
@@ -1949,10 +2006,10 @@ impl AdalnBackend {
                 HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
                 guard.insert(
                     adaln_t_key(tv),
-                    AdalnRow {
+                    Arc::new(AdalnRow {
                         blocks: std::mem::take(&mut per_row_blocks[r]),
                         final_layer: fvec,
-                    },
+                    }),
                 );
             }
         }
@@ -2059,12 +2116,12 @@ impl AdalnBackend {
                     .iter()
                     .filter_map(|&t| adaln_cached_key(values, t))
                     .collect();
-                values.retain(|k, _| schedule.contains_key(k) || hits.contains(k));
+                values.retain(|k, row| schedule.contains_key(k) || hits.contains(k) || Arc::strong_count(row) > 1);
                 if HostRamPool::global()
                     .compute_tier2_shortfall((wanted.len() - hits.len()) * ADALN_ROW_BYTES)
                     > 0
                 {
-                    values.retain(|k, _| hits.contains(k));
+                    values.retain(|k, row| hits.contains(k) || Arc::strong_count(row) > 1);
                 }
                 self.fill_rows(backend, &wanted, values)?;
                 let out_dim = 18 * HIDDEN_SIZE;
@@ -2074,7 +2131,7 @@ impl AdalnBackend {
                     let AdalnRow {
                         blocks: b_raw,
                         final_layer: f_raw,
-                    } = &values[&key];
+                    } = values[&key].as_ref();
                     for bi in 0..NUM_LAYERS {
                         let dst_blk =
                             &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
@@ -2699,7 +2756,6 @@ impl WorkspaceLayout {
 enum WindowStateStorage {
     Vmm {
         buf: ManagedWorkspace,
-        slot_stride_bytes: usize,
     },
     HostPinned {
         slots: Vec<PinnedHostBuffer>,
@@ -2814,7 +2870,80 @@ pub struct H3BatchLaneInput<'a> {
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
 
+fn head_capacity(st: &SafetensorsFile) -> Result<usize> {
+    let mut bytes = estimate_packed_linear_bytes(st, "video_patch_proj", DType::F32)?
+        + estimate_packed_linear_bytes(st, "final_layer.video_out", DType::F32)?
+        + (2 << 20);
+    for name in ["audio_patch_proj", "final_layer.audio_out"] {
+        if st.contains(&format!("{name}.weight")) {
+            bytes += estimate_packed_linear_bytes(st, name, DType::F32)?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
+    let mut caps = Vec::with_capacity(NUM_LAYERS);
+    for bi in 0..NUM_LAYERS {
+        let mut bytes = 4 << 20;
+        for name in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
+            bytes += estimate_packed_linear_bytes(st, &format!("blocks.{bi}.{name}"), DType::BF16)?;
+        }
+        caps.push(bytes.next_multiple_of(2 << 20));
+    }
+    Ok(caps)
+}
+
 impl MiniMaxH3Model {
+    pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        (self.lora_path.is_none() && self.hook_rt.is_none() && self.control_hooks.is_empty())
+            .then_some(&self.adaln.source)
+    }
+
+    pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.clone()];
+        for host in self.streamer.host_weight_owners() {
+            owners.push(host);
+        }
+        owners
+    }
+
+    /// Persistent backing and temporary projection weights, shared across replicas.
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let mut caps = block_capacities(&st)?;
+        caps.push(head_capacity(&st)?);
+        let base = crate::host_layout::mapped_blocks(&caps);
+        if !st.contains("adaln_t_table") {
+            return Ok((base, crate::host_layout::mapped_blocks(&projection_capacities(&st)?)));
+        }
+        let shape = &st.meta("adaln_t_table")?.shape;
+        let &[rows, width] = shape.as_slice() else {
+            bail!("Expected a two-dimensional MiniMax H3 timestep table");
+        };
+        let curve = rows * width * size_of::<f32>() + (width + 1) * ADALN_ROW_BYTES;
+        Ok((base + curve, 0))
+    }
+
+    pub(crate) fn active_timesteps(sigmas: &[f32], substeps: &[f32]) -> Vec<f32> {
+        let evaluations: Vec<_> = sigmas.iter().chain(substeps).copied()
+            .filter(|&s| s > 1e-6).collect();
+        Self::expand_sigmas_to_adaln_t_vals(&evaluations)
+    }
+
+    fn schedule_keys(steps: usize, sampler: SamplerKind) -> Result<Vec<u32>> {
+        if !(1..=1000).contains(&steps) {
+            bail!("Invalid MiniMax step count");
+        }
+        let sigmas = simple_scheduler_sigmas(steps);
+        let guider = CFGGuider { sampler, ..Default::default() };
+        let mut keys: Vec<_> = Self::active_timesteps(&sigmas, &guider.substep_sigmas(&sigmas))
+            .into_iter().map(adaln_t_key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
     /// Loads a MiniMax H3 checkpoint (+ optional LoRA), reserving workspace for up to `init_cap_s_len` tokens.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
@@ -2897,20 +3026,11 @@ impl MiniMaxH3Model {
             };
             Ok((v_patch, a_patch, final_norm, v_out, a_out))
         }
-        let mut head_cap = estimate_packed_linear_bytes(st, "video_patch_proj", DType::F32)?
-            + estimate_packed_linear_bytes(st, "final_layer.video_out", DType::F32)?
-            + (2 << 20);
-        if st.contains("audio_patch_proj.weight") {
-            head_cap += estimate_packed_linear_bytes(st, "audio_patch_proj", DType::F32)?;
-        }
-        if st.contains("final_layer.audio_out.weight") {
-            head_cap += estimate_packed_linear_bytes(st, "final_layer.audio_out", DType::F32)?;
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
-            &[head_cap],
+            &[head_capacity(st)?],
             0,
             |st_file, _, sw| pack_dit_head(st_file, sw),
         )
@@ -2935,20 +3055,7 @@ impl MiniMaxH3Model {
         // hand; the capacities given at load are only a first layout.
         let ws = ManagedWorkspace::new(backend);
 
-        let mut block_caps = Vec::with_capacity(NUM_LAYERS);
-        for bi in 0..NUM_LAYERS {
-            let pfx = format!("blocks.{bi}");
-            let est =
-                estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{pfx}.attn.out_proj"),
-                        DType::BF16,
-                    )?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?;
-            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
-        }
+        let block_caps = block_capacities(st)?;
 
         fn pack_dit_sink(
             st: &SafetensorsFile,
@@ -3189,20 +3296,11 @@ impl MiniMaxH3Model {
             };
             Ok((v_patch, a_patch, final_norm, v_out, a_out))
         }
-        let mut head_cap = estimate_packed_linear_bytes(&st, "video_patch_proj", DType::F32)?
-            + estimate_packed_linear_bytes(&st, "final_layer.video_out", DType::F32)?
-            + (2 << 20);
-        if st.contains("audio_patch_proj.weight") {
-            head_cap += estimate_packed_linear_bytes(&st, "audio_patch_proj", DType::F32)?;
-        }
-        if st.contains("final_layer.audio_out.weight") {
-            head_cap += estimate_packed_linear_bytes(&st, "final_layer.audio_out", DType::F32)?;
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
-            &[head_cap],
+            &[head_capacity(&st)?],
             0,
             |st_file, _, sw| pack_dit_head_range(st_file, sw),
         )
@@ -3224,20 +3322,7 @@ impl MiniMaxH3Model {
         );
         let ws = ManagedWorkspace::new(backend);
 
-        let mut block_caps = Vec::with_capacity(NUM_LAYERS);
-        for bi in 0..NUM_LAYERS {
-            let pfx = format!("blocks.{bi}");
-            let est =
-                estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(
-                        &st,
-                        &format!("{pfx}.attn.out_proj"),
-                        DType::BF16,
-                    )?
-                    + estimate_packed_linear_bytes(&st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(&st, &format!("{pfx}.mlp.fc2"), DType::BF16)?;
-            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
-        }
+        let block_caps = block_capacities(&st)?;
 
         fn pack_dit_range_sink(
             st: &SafetensorsFile,
@@ -3405,7 +3490,7 @@ impl MiniMaxH3Model {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         let win_bytes = match &self.win_storage {
-            Some(WindowStateStorage::Vmm { buf, .. }) => buf.mapped_bytes(),
+            Some(WindowStateStorage::Vmm { buf }) => buf.mapped_bytes(),
             _ => 0,
         };
         let hook_bytes = self
@@ -3573,6 +3658,11 @@ impl MiniMaxH3Model {
 
     pub fn leave_workspace_idle(&mut self) {
         self.ws.leave_idle();
+        match &mut self.win_storage {
+            Some(WindowStateStorage::Vmm { buf }) => buf.leave_idle(),
+            Some(WindowStateStorage::HostPinned { .. }) => self.win_storage = None,
+            None => {}
+        }
     }
 
     fn ensure_workspace_capacity(
@@ -7153,12 +7243,16 @@ impl MiniMaxH3Model {
         let slot_off_mods = align256(slot_off_sin + max_s_len * ROT_PAIRS * 4);
         let max_mods_bytes = NUM_LAYERS * 6 * (3 * max_t_slots) * HIDDEN_SIZE * 4;
         let slot_stride = align256(slot_off_mods + max_mods_bytes);
-        let needed_vmm = k_wins * slot_stride;
+        let needed_vmm = k_wins
+            .checked_mul(slot_stride)
+            .context("window storage size overflow")?;
 
         let mut win_storage = self.win_storage.take();
-        let need_alloc = match &win_storage {
+        let need_alloc = match &mut win_storage {
             None => true,
-            Some(WindowStateStorage::Vmm { buf, .. }) => buf.len_bytes() < needed_vmm,
+            Some(WindowStateStorage::Vmm { buf }) => {
+                !buf.take_active() || buf.len_bytes() < needed_vmm
+            }
             Some(WindowStateStorage::HostPinned { slots }) => {
                 slots.len() < k_wins || slots[0].as_slice().len() < max_s_len * HIDDEN_SIZE * 2
             }
@@ -7169,12 +7263,9 @@ impl MiniMaxH3Model {
             // small share of the memory within reach: on the host every block of every
             // window copies its state both ways, which costs far more than the weights the
             // state displaces. Beyond that share, or when it is refused, it is on the host.
-            if k_wins <= 8 && ManagedWorkspace::pick(&self.backend, &[needed_vmm, 0]) == 0 {
+            if ManagedWorkspace::pick(&self.backend, &[needed_vmm, 0]) == 0 {
                 if let Ok(buf) = ManagedWorkspace::with_bytes(&self.backend, needed_vmm) {
-                    win_storage = Some(WindowStateStorage::Vmm {
-                        buf,
-                        slot_stride_bytes: slot_stride,
-                    });
+                    win_storage = Some(WindowStateStorage::Vmm { buf });
                 }
             }
             if win_storage.is_none() {
@@ -7190,15 +7281,12 @@ impl MiniMaxH3Model {
         let _head_held = self.head_weights()?;
         let stream = self.backend.compute_stream();
 
-        // Embed all `K` windows BEFORE the single `0..50` block loop!
+        // Only the allocation survives a layout change. Use this pass's stride
+        // for every upload, block evaluation and output read.
         match win_storage.as_mut().unwrap() {
-            WindowStateStorage::Vmm {
-                buf,
-                slot_stride_bytes,
-            } => {
-                let stride = *slot_stride_bytes;
+            WindowStateStorage::Vmm { buf } => {
                 for (wi, (w, p)) in windows.iter().zip(preps.iter()).enumerate() {
-                    let base = wi * stride;
+                    let base = wi * slot_stride;
                     let sub_v = ContextWindowScheduler::slice_5d_temporal(
                         video_x,
                         VIDEO_CHANNELS,
@@ -7276,7 +7364,6 @@ impl MiniMaxH3Model {
 
         let (sol_sigma_start, sol_sigma_end) = (0.0f32, 1.0f32);
 
-        // Run all 50 blocks in ONE `BlockStreamer::run_windows` pass across all `K` windows!
         let specs = &self.specs;
         let wsl = &self.wsl;
         let ws = &self.ws;
@@ -7288,30 +7375,31 @@ impl MiniMaxH3Model {
         let hook_mask = hook_rt_ref.map(|rt| rt.active_hook_bitmask()).unwrap_or(0);
 
         match win_storage.as_mut().unwrap() {
-            WindowStateStorage::Vmm {
-                buf,
-                slot_stride_bytes,
-            } => {
-                let stride = *slot_stride_bytes;
-                let base_addr = buf.as_ptr() as u64;
+            WindowStateStorage::Vmm { buf } => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
                 let window_sigs: Vec<Option<u64>> = preps
                     .iter()
                     .enumerate()
                     .map(|(wi, p)| {
-                        let num_mod_segs = 3 * p.unique_t.len();
-                        let sig = (base_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                            ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95)
-                            ^ ((wi as u64) << 40)
-                            ^ ((p.geo.seq_len as u64) << 16)
-                            ^ ((num_mod_segs as u64) << 2);
-                        hook_pass.is_none().then_some(sig)
+                        hook_pass.is_none().then(|| {
+                            // A neighboring window can change this window's captured
+                            // addresses even when its own token count is unchanged.
+                            let mut h = DefaultHasher::new();
+                            buf.ptr_offset(wi * slot_stride).hash(&mut h);
+                            (slot_off_seg, slot_off_cos, slot_off_sin, slot_off_mods).hash(&mut h);
+                            (hook_mask, p.geo.seq_len, p.unique_t.len()).hash(&mut h);
+                            p.geo.layout
+                                .sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows)
+                                .hash(&mut h);
+                            h.finish()
+                        })
                     })
                     .collect();
 
                 self.streamer
                     .run_windows(&window_sigs, |wi, bi, blob_ptr, be| unsafe {
                         let p = &preps[wi];
-                        let base = wi * stride;
+                        let base = wi * slot_stride;
                         let num_mod_segs = 3 * p.unique_t.len();
                         Self::exec_one_block_on_state(
                             specs,
@@ -7396,10 +7484,9 @@ impl MiniMaxH3Model {
         let mut win_a_outs: Vec<Vec<f32>> = Vec::with_capacity(k_wins);
         for (wi, (w, p)) in windows.iter().zip(preps.iter()).enumerate() {
             let src_h_ptr = match win_storage.as_ref().unwrap() {
-                WindowStateStorage::Vmm {
-                    buf,
-                    slot_stride_bytes,
-                } => buf.ptr_offset(wi * (*slot_stride_bytes) + slot_off_h) as *const c_void,
+                WindowStateStorage::Vmm { buf } => {
+                    buf.ptr_offset(wi * slot_stride + slot_off_h) as *const c_void
+                }
                 WindowStateStorage::HostPinned { slots } => {
                     let h_bytes = p.geo.seq_len * HIDDEN_SIZE * 2;
                     self.ws.copy_from_host_async(
@@ -7740,7 +7827,7 @@ impl ParkableStage for MiniMaxH3Model {
         let mut freed = 0usize;
         self.prewarmed_s_lens.clear();
         self.cached_rope_uploaded_key = None;
-        if let Some(WindowStateStorage::Vmm { buf, .. }) = self.win_storage.take() {
+        if let Some(WindowStateStorage::Vmm { buf }) = self.win_storage.take() {
             freed += buf.mapped_bytes();
         }
         freed += self.ws.release()?;
@@ -8161,6 +8248,55 @@ pub fn refine_minimax_h3_text_embeds_with_hooks(
 mod tests {
     use super::*;
     use dinkster_nn::runtime_ext::{ContextFuseKind, ContextScheduleKind};
+
+    #[test]
+    fn schedule_capacity_counts_each_stream_and_substep_once() {
+        let bytes = |steps, sampler| {
+            H3ScheduleHold::reserve(std::iter::empty(), steps, sampler, 0, 0).map(|(_, size)| size)
+        };
+        // Both streams start at zero. Held video and audio use distinct conditioning floors.
+        assert_eq!(MiniMaxH3Model::schedule_keys(1, SamplerKind::Res3s).unwrap(),
+            [0, 999_000, 1_000_000]);
+        assert_eq!(bytes(1, SamplerKind::Res3s).unwrap(), 3 * ADALN_ROW_BYTES);
+        assert_eq!(bytes(2, SamplerKind::ResMultistep).unwrap(), 5 * ADALN_ROW_BYTES);
+        assert_eq!(bytes(2, SamplerKind::Res2s).unwrap(), 7 * ADALN_ROW_BYTES);
+        assert_eq!(bytes(2, SamplerKind::Res3s).unwrap(), 9 * ADALN_ROW_BYTES);
+        assert_eq!(bytes(3, SamplerKind::Res3s).unwrap(), 15 * ADALN_ROW_BYTES);
+    }
+
+    #[test]
+    fn overlapping_schedule_holds_protect_only_matching_rows_until_release() {
+        let kind = SamplerKind::ResMultistep;
+        let mut rows = AdalnRows::default();
+        for key in MiniMaxH3Model::schedule_keys(2, kind).unwrap() {
+            HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
+            rows.values.insert(key, Arc::new(AdalnRow {
+                blocks: Vec::new(),
+                final_layer: Vec::new(),
+            }));
+        }
+        let bank = Arc::new(AdalnBackend {
+            source: crate::DiskSourceStamp::capture(&std::env::current_exe().unwrap()).unwrap(),
+            data: AdalnData::Unpruned(Mutex::new(rows)),
+            last_use: AtomicU64::new(0),
+            admission_holds: AtomicUsize::new(0),
+        });
+        let reserve = |steps, sampler| {
+            let owner: Arc<dyn dinkster_hal::HostWeightOwner> = bank.clone();
+            H3ScheduleHold::reserve(std::iter::once(owner), steps, sampler, 0, 123).unwrap()
+        };
+        let (full, bytes) = reserve(2, kind);
+        assert_eq!(bytes, 0);
+        assert_eq!(reserve(2, SamplerKind::Res2s).1, 123 + 2 * ADALN_ROW_BYTES);
+        let (changed, bytes) = reserve(3, kind);
+        assert_eq!(bytes, 123 + 4 * ADALN_ROW_BYTES);
+        assert_eq!(bank.discard_cached_results(usize::MAX), 0);
+        drop(full);
+        assert_eq!(bank.discard_cached_results(usize::MAX), 2 * ADALN_ROW_BYTES);
+        assert_eq!(reserve(2, kind).1, 123 + 2 * ADALN_ROW_BYTES);
+        drop(changed);
+        assert_eq!(bank.discard_cached_results(usize::MAX), 3 * ADALN_ROW_BYTES);
+    }
 
     #[test]
     fn test_pytorch_cpu_randn_exact_mt19937_parity() {

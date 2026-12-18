@@ -3,8 +3,9 @@ use dinkster_nn::runtime_ext::ContextFuseKind;
 
 struct Rank {
     backend: Arc<CudaBackend>,
-    calls: Vec<(usize, usize, bool)>,
+    calls: Vec<(usize, usize, bool, bool)>,
     start: usize,
+    active: bool,
 }
 
 impl ParkableStage for Rank {
@@ -23,6 +24,15 @@ impl ParkableStage for Rank {
 }
 
 impl DiffusionModel for Rank {
+    fn set_active_sample_sigmas(&mut self, _: &[f32], _: &[f32]) {
+        assert!(!self.active, "previous sample still holds scratch");
+        self.active = true;
+    }
+
+    fn leave_workspace_idle(&mut self) {
+        self.active = false;
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         peers: &'a mut [&mut dyn DiffusionModel],
@@ -160,7 +170,17 @@ impl DiffusionModel for Rank {
         tile: (f32, f32),
         _: Option<(usize, usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.calls.push((self.start, shape.f, cond.is_uncond_lane));
+        self.backend.check_cancelled()?;
+        let carry = cond.h3_ext.as_ref().is_some_and(|ext| {
+            let Some(mask) = &ext.h3_cond.denoise_mask else {
+                return false;
+            };
+            assert_eq!(mask, &[1., 1., 1., 1., 1., 0., 0., 1., 1., 1., 1., 1.]);
+            let audio_mask = ext.h3_cond.audio_denoise_mask.as_ref().unwrap();
+            assert!(audio_mask.starts_with(&[0.]) && audio_mask.ends_with(&[1.]));
+            true
+        });
+        self.calls.push((self.start, shape.f, cond.is_uncond_lane, carry));
         let offset =
             self.start as f32 + tile.0 + tile.1 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
         let predict = |x: &f32| x * sigma + offset;
@@ -177,11 +197,13 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
             backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
             calls: Vec::new(),
             start: 0,
+            active: false,
         };
         Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
     })?;
     Ok(UniversalMultiGpuEngine {
         workgroup,
+        host_weights: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,
@@ -300,6 +322,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         backend: backend.clone(),
         calls: Vec::new(),
         start: 0,
+        active: false,
     };
     let (mut reference, mut first, mut second) = (rank(), rank(), rank());
     let guider = CFGGuider {
@@ -330,6 +353,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         MultiGpuDiffusionMode::Sequence,
     )?;
     assert!(reference.calls.iter().any(|call| call.2));
+    assert!(!reference.active && !first.active && !second.active);
     assert_eq!(first.calls, reference.calls);
     assert_eq!(second.calls, reference.calls);
     assert_eq!(result.final_video_latent, expected.final_video_latent);
@@ -372,6 +396,13 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     assert!(err.is::<dinkster_hal::RequestCancelledError>());
     cancel.store(false, Ordering::Relaxed);
     guider.progress_cb = None;
+    extern "C" fn cancelled() -> bool {
+        true
+    }
+    let err = dinkster_hal::with_cancel_probe(Some(cancelled), || sample(&guider))
+        .err()
+        .expect("guidance ranks must observe host cancellation");
+    assert!(err.is::<dinkster_hal::RequestCancelledError>());
     let result = sample(&guider)?;
     assert_eq!(result.final_video_latent.len(), 24);
     assert_eq!(result.final_audio_latent.len(), 32);
@@ -386,6 +417,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         backend: backend.clone(),
         calls: Vec::new(),
         start: 0,
+        active: false,
     };
     let shape = DiffusionTensorShape {
         b: 1,
@@ -429,6 +461,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         };
         let mut single = rank();
         let reference = run(&mut [&mut single])?;
+        assert_eq!(single.calls.iter().any(|call| call.3), warmup > 0);
         let sampled = resident.sample_f32(
             mode,
             &guider,
@@ -445,6 +478,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         assert_eq!(sampled.final_audio_latent, reference.final_audio_latent);
         let (mut a, mut b) = (rank(), rank());
         let result = run(&mut [&mut a, &mut b])?;
+        assert!(!single.active && !a.active && !b.active);
         assert!(!b.calls.is_empty());
         a.calls.extend(b.calls);
         a.calls.sort();

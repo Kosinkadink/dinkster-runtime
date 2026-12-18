@@ -18,6 +18,8 @@ import tempfile
 import time
 import uuid
 import weakref
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -84,6 +86,7 @@ def _find_ffi_library() -> Path:
 
 
 _HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
+_CANCEL_PROBE = ctypes.CFUNCTYPE(ctypes.c_bool)
 
 
 def _get_ffi() -> ctypes.CDLL:
@@ -119,6 +122,29 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_backend_reclaim_vram.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.dk_backend_reclaim_vram.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_backend_resize_budget"):
+        lib.dk_backend_resize_budget.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.dk_backend_resize_budget.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_h3_host_capacities"):
+        for fn in (lib.dk_diffusion_weight_owners, lib.dk_qwen3vl_weight_owners):
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_void_p
+        for fn in (lib.dk_weight_owners_destroy, lib.dk_host_weights_release):
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = None
+        lib.dk_host_weights_hold.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+        ]
+        lib.dk_host_weights_hold.restype = ctypes.c_void_p
+        lib.dk_h3_host_capacities.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t)]
+        lib.dk_h3_host_capacities.restype = ctypes.c_size_t
+        lib.dk_h3_hold_schedule.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.dk_h3_hold_schedule.restype = ctypes.c_void_p
+        lib.dk_h3_release_schedule.argtypes = [ctypes.c_void_p]
+        lib.dk_h3_release_schedule.restype = None
 
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
@@ -699,14 +725,16 @@ def _get_ffi() -> ctypes.CDLL:
         windows = getattr(lib, f"dk_mgpu_{family}_set_window_plan")
         windows.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         windows.restype = ctypes.c_int32
+    lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.dk_diffusion_add_replica.restype = ctypes.c_int32
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_empty_av_f32.argtypes = [
+    lib.dk_sample_empty_av_f32_with_cancel.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p, ctypes.c_char_p,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
-        floats, ctypes.c_size_t, floats, ctypes.c_size_t,
+        floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
     ]
-    lib.dk_sample_empty_av_f32.restype = ctypes.c_int32
+    lib.dk_sample_empty_av_f32_with_cancel.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1140,9 +1168,10 @@ class DinksterBackend:
         return int(self._lib.dk_backend_hardware_delta_bytes(self._handle))
 
     def pool_residency(self) -> dict[str, int | str]:
-        """Return native CUDA and host pool charges, excluding external allocations.
+        """Return native device and host pool charges, excluding external allocations.
 
-        Group devices across workers by UUID. Within a worker keep the newest
+        CPU device-pool allocations count as RAM separately from the host pool.
+        Group GPUs across workers by UUID. Within a worker keep the newest
         revision per pool, counting the host pool once across all devices.
         Device bytes include spares and all six usage categories.
         """
@@ -1155,7 +1184,7 @@ class DinksterBackend:
         if rc != 0:
             raise RuntimeError(f"dk_backend_pool_residency failed: {rc}")
         return {
-            "device_uuid": f"GPU-{uuid.UUID(bytes=bytes(snap.device_uuid))}",
+            "device_uuid": f"GPU-{uuid.UUID(bytes=bytes(snap.device_uuid))}" if any(snap.device_uuid) else "cpu",
             "revision": snap.revision,
             "host_pool": snap.host_pool,
             "host_bytes": snap.host_bytes,
@@ -1265,6 +1294,16 @@ class DinksterBackend:
 
         self._host_reclaim_cb = _HOST_RECLAIM_FN(guarded)
         self._lib.dk_backend_set_host_reclaimer(self._handle, self._host_reclaim_cb)
+
+    def resize_budget(self, nbytes: int) -> int:
+        """Apply a new total byte limit while idle, parking weights if needed."""
+        if not 0 < nbytes <= ctypes.c_size_t(-1).value:
+            raise ValueError("Expected a positive device budget in bytes")
+        limit = int(self._lib.dk_backend_resize_budget(self._handle, nbytes))
+        if not limit:
+            raise MemoryError(f"Cannot fit live device allocations in {nbytes} bytes")
+        self.budget_gib = limit / (1024**3)
+        return limit
 
     def reclaim_vram(self, nbytes: int) -> int:
         """Ask idle models to release VRAM, parking them if necessary.
@@ -5178,14 +5217,69 @@ class _MultiGpuDiffusionEngine(_AssignedDiffusionEngine):
             _raise_last_err(self._lib, name)
 
 
+@contextmanager
+def hold_host_weights(models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder]) -> Iterator[int]:
+    """Protect existing backing across admission, counting shared owners once."""
+    lib = _get_ffi()
+    owners = (ctypes.c_void_p * len(models))(*(model._weight_owners for model in models))
+    size = ctypes.c_size_t()
+    hold = lib.dk_host_weights_hold(owners, len(models), ctypes.byref(size))
+    try:
+        yield size.value
+    finally:
+        lib.dk_host_weights_release(hold)
+
+
 class DinksterDiffusionSampler(_AssignedDiffusionEngine):
     """Sample empty MiniMax-H3 AV latents on the host's assigned backends."""
 
     _family = "diffusion"
 
+    @staticmethod
+    def host_capacities(checkpoint: str | Path, *, encoder: bool) -> tuple[int, int]:
+        """Packed host weights and temporary unpruned projection weights, in bytes."""
+        lib = _get_ffi()
+        temporary = ctypes.c_size_t()
+        size = lib.dk_h3_host_capacities(str(checkpoint).encode(), encoder, ctypes.byref(temporary))
+        if not size:
+            _raise_last_err(lib, "dk_h3_host_capacities")
+        return int(size), temporary.value
+
+    @staticmethod
+    @contextmanager
+    def hold_schedule(
+        resident: DinksterDiffusionSampler | None, steps: int, sampler: str, base: int, projections: int,
+    ) -> Iterator[int]:
+        """Yield the additional host bytes needed while matching rows are protected."""
+        lib = _get_ffi()
+        size = ctypes.c_size_t()
+        hold = lib.dk_h3_hold_schedule(
+            resident._weight_owners if resident is not None else None,
+            steps, sampler.encode(), base, projections, ctypes.byref(size),
+        )
+        if not hold:
+            _raise_last_err(lib, "dk_h3_hold_schedule")
+        try:
+            yield size.value
+        finally:
+            lib.dk_h3_release_schedule(hold)
+
     def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...]) -> None:
         self._lock = Lock()
         super().__init__(checkpoint_path, backends=backends)
+        self._weight_owners = self._lib.dk_diffusion_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
+
+    def ensure_backends(self, backends: tuple[DinksterBackend, ...]) -> None:
+        """Keep existing ranks and load only newly admitted replicas."""
+        with self._lock:
+            if not self._handle or any(a is not b for a, b in zip(self.backends, backends)):
+                raise ValueError("Resident diffusion ranks require the original backends")
+            for backend in backends[self.num_gpus:]:
+                if self._lib.dk_diffusion_add_replica(self._handle, backend._handle) != 0:
+                    _raise_last_err(self._lib, "dk_diffusion_add_replica")
+                self.backends += (backend,)
+                self.num_gpus += 1
 
     def close(self) -> None:
         with self._lock:
@@ -5196,6 +5290,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
         windows: dict[str, Any] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule."""
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
@@ -5210,14 +5305,28 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         neg = text(negative) if negative is not None else None
         video = (ctypes.c_float * (24 * frames * height * width))()
         audio = (ctypes.c_float * (64 * audio_frames))()
+        probe_error = None
+
+        def check_cancelled() -> bool:
+            nonlocal probe_error
+            try:
+                return cancelled is not None and cancelled()
+            except BaseException as exc:
+                # ctypes cannot propagate an exception across the callback boundary.
+                probe_error = exc
+                return True
+
         with self._lock:
-            rc = self._lib.dk_sample_empty_av_f32(
+            rc = self._lib.dk_sample_empty_av_f32_with_cancel(
                 self._handle, seed, steps, cfg, sampler.encode(), json.dumps(windows or {}).encode(), pos, len(pos),
                 neg, len(neg) if neg is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
+                _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
             )
+            if probe_error is not None:
+                raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_empty_av_f32")
+                _raise_last_err(self._lib, "dk_sample_empty_av_f32_with_cancel")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
@@ -5606,6 +5715,8 @@ class DinksterQwen3VlEncoder:
         if not self._handle:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_create")
         self.hidden_size = int(self._lib.dk_qwen3vl_encoder_hidden_size(self._handle))
+        self._weight_owners = self._lib.dk_qwen3vl_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     def close(self) -> None:
         if getattr(self, "_handle", None):

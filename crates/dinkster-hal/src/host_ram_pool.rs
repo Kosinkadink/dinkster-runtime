@@ -50,6 +50,35 @@ pub trait HostRamReclaimer: Send + Sync {
     fn evict_host_to_disk(&self, target_bytes: usize) -> usize;
 }
 
+/// Owners must check this counter under the same locks used to count and
+/// discard their storage. An eviction already in progress then either finishes
+/// before the snapshot or observes the hold before dropping any credited bytes.
+pub trait HostWeightOwner: HostRamReclaimer + std::any::Any {
+    fn admission_holds(&self) -> &AtomicUsize;
+}
+
+#[derive(Default)]
+pub struct HostWeightHold(Vec<Arc<dyn HostWeightOwner>>);
+
+impl HostWeightHold {
+    pub fn protect(&mut self, owner: &Arc<dyn HostWeightOwner>) -> usize {
+        if self.0.iter().any(|held| Arc::ptr_eq(held, owner)) {
+            return 0;
+        }
+        owner.admission_holds().fetch_add(1, Ordering::AcqRel);
+        self.0.push(owner.clone());
+        owner.held_host_bytes()
+    }
+}
+
+impl Drop for HostWeightHold {
+    fn drop(&mut self) {
+        for owner in &self.0 {
+            owner.admission_holds().fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostRamPoolStats {
     pub held_host_bytes: usize,

@@ -1024,15 +1024,12 @@ impl WeightArena {
                         .saturating_add(need_i)
                         .saturating_add(expected_load),
                 ) > 0
+                && self.host.try_evict_on_park(i)
             {
-                // Under host-RAM pressure a disk-backed block that leaves the device for
-                // another user, whole or in part, drops straight to `EvictedToDisk` (`0` host
-                // RAM allocated, `0` DtoH PCIe traffic) with what the host held of it.
-                self.host.mark_evicted_on_park(i);
-            } else {
-                planned_dtoh_bytes += need_i;
-                to_dtoh.push((i, from, to));
+                continue;
             }
+            planned_dtoh_bytes += need_i;
+            to_dtoh.push((i, from, to));
         }
         if to_dtoh.is_empty() {
             return Ok(());
@@ -1720,9 +1717,20 @@ impl WeightArena {
         {
             return 0;
         }
+        // A refit can repack missing blocks even while yielding (for example
+        // when switching to operation paging). Defer to give_way in that case.
+        let mut hold = dinkster_hal::HostWeightHold::default();
+        if self.backend.requires_host_grants() {
+            let owner: Arc<dyn dinkster_hal::HostWeightOwner> = self.host.clone();
+            hold.protect(&owner);
+            if (0..self.dev.len()).any(|i| self.host_start(i) != 0) {
+                return 0;
+            }
+        }
         self.yielding = true;
         let freed = self.shrink(bytes).unwrap_or(0);
         self.yielding = false;
+        drop(hold);
         if !idle && freed > 0 {
             self.latch_stage_ceiling();
         }
@@ -1742,7 +1750,16 @@ impl WeightArena {
         {
             return 0;
         }
-        let mut freed = self.park().unwrap_or(0);
+        let mut freed = if self.backend.requires_host_grants() {
+            if !self.host.can_park_without_copy() {
+                return 0;
+            }
+            let held = self.held_bytes();
+            self.release_all();
+            held
+        } else {
+            self.park().unwrap_or(0)
+        };
         // The asker gets the LoRA factors and the merge scratch along with the weights.
         if let Some(ctrl) = self.static_lora.as_mut() {
             freed += ctrl.release_scratch();

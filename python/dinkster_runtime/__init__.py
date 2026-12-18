@@ -34,6 +34,7 @@ from .patcher import (
     create_dinkster_lora_hook,
     cuda_visible_device_count,
     decode_minimax_image_vae,
+    hold_host_weights,
     load_dinkster_model,
     patch_dinkster_model,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "create_dinkster_lora_hook",
     "cuda_visible_device_count",
     "decode_minimax_image_vae",
+    "hold_host_weights",
     "find_dinkster_cli_binary",
     "load_dinkster_model",
     "patch_dinkster_model",

@@ -12,7 +12,7 @@
 //!   Shards sequence tokens `S / P` across `P` GPUs and performs P2P `AllToAll` `(S/P, H, D) <-> (S, H/P, D)`
 //!   around FlashAttention-2 inside `dinkster-models`.
 //! - **`MultiGpuDiffusionMode::Auto`**: Prioritizes active windows, then split guidance,
-//!   then sequence splitting where supported or single-rank evaluation.
+//!   then single-rank evaluation. Sequence splitting requires explicit selection.
 
 use crate::LatentGeometry;
 use anyhow::{bail, Context, Result};
@@ -155,9 +155,28 @@ impl<E> PersistentDiffusionWorkgroup<E>
 where
     E: MultiGpuRankEvaluator,
 {
-    /// Spawns `num_ranks` persistent OS worker threads, constructing each rank's model via `build_rank(rank)`
-    /// concurrently across all GPUs so multi-GPU initialization scales in parallel!
+    /// Construct each rank on its own persistent thread.
     pub fn spawn<F>(num_ranks: usize, build_rank: F) -> Result<Self>
+    where
+        F: Fn(usize) -> Result<E> + Send + Sync + 'static,
+    {
+        Self::spawn_at(0, num_ranks, build_rank)
+    }
+
+    /// Publish the additional rank only after its model is ready.
+    pub fn add_rank<F>(&mut self, build_rank: F) -> Result<()>
+    where
+        F: Fn(usize) -> Result<E> + Send + Sync + 'static,
+    {
+        let mut next = Self::spawn_at(self.world_size(), 1, build_rank)?;
+        self.senders.append(&mut next.senders);
+        self.handles.append(&mut next.handles);
+        self.num_resident_min = self.num_resident_min.min(next.num_resident_min);
+        self.max_load_s = self.max_load_s.max(next.max_load_s);
+        Ok(())
+    }
+
+    fn spawn_at<F>(first: usize, num_ranks: usize, build_rank: F) -> Result<Self>
     where
         F: Fn(usize) -> Result<E> + Send + Sync + 'static,
     {
@@ -169,7 +188,7 @@ where
         let mut handles = Vec::with_capacity(num_ranks);
         let (ready_tx, ready_rx) = mpsc::channel::<(usize, Result<(usize, f64)>)>();
 
-        for rank in 0..num_ranks {
+        for rank in first..first + num_ranks {
             let (tx, rx): (
                 Sender<WorkerTask<E, E::Cond>>,
                 Receiver<WorkerTask<E, E::Cond>>,
@@ -675,10 +694,17 @@ mod tests {
 
     #[test]
     fn test_multigpu_guidance_and_window_scatter_gather_and_failure_slot() {
-        let wg = PersistentDiffusionWorkgroup::spawn(2, |_r| {
+        let mut wg = PersistentDiffusionWorkgroup::spawn(1, |_r| {
             Ok(ToyRankEval {
                 fail_on_window: None,
             })
+        })
+        .unwrap();
+        assert!(wg.add_rank(|_| bail!("load failed")).is_err());
+        assert_eq!(wg.world_size(), 1);
+        wg.add_rank(|rank| {
+            assert_eq!(rank, 1);
+            Ok(ToyRankEval { fail_on_window: None })
         })
         .unwrap();
 

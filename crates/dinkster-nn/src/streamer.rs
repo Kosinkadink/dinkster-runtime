@@ -1125,14 +1125,18 @@ impl BlockStreamer {
         }
     }
 
+    pub fn host_weight_owners(&self) -> impl Iterator<Item = Arc<SharedHostWeights>> + '_ {
+        std::iter::successors(Some(self), |s| s.stem.as_deref())
+            .filter_map(Self::shared_host_weights)
+    }
+
     /// Count each packed host allocation once, including stems shared by several ranks.
     pub fn held_checkpoint_bytes_for<'a>(streams: impl IntoIterator<Item = &'a Self>) -> usize {
         use dinkster_hal::HostRamReclaimer;
         let mut seen = std::collections::HashSet::new();
         streams
             .into_iter()
-            .flat_map(|s| std::iter::successors(Some(s), |s| s.stem.as_deref()))
-            .filter_map(Self::shared_host_weights)
+            .flat_map(Self::host_weight_owners)
             .filter(|host| seen.insert(Arc::as_ptr(host)))
             .map(|host| host.held_host_bytes())
             .sum()
@@ -4482,10 +4486,8 @@ impl BlockStreamer {
         Ok(())
     }
 
-    /// Window-Fused Multimodal Context Window Execution (`run_windows`):
-    /// Evaluates `K = window_sigs.len()` active context windows in a SINGLE `0..num_blocks` pass!
-    /// Each offloaded block `num_resident..num_blocks` is DMA-transferred over PCIe ONCE per step
-    /// instead of `K` times per step, while multi-bucket `CUgraph`s replay per `(window, shape)`.
+    /// Evaluate every window before advancing to the next block so the windows
+    /// can share a transfer when the entire block fits on the device.
     pub fn run_windows<F>(
         &mut self,
         window_sigs: &[Option<u64>],
@@ -4525,9 +4527,16 @@ impl BlockStreamer {
         let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
         let may_cudnn = current_step_may_use_cudnn();
 
+        // A later lookup must not evict a bucket whose index this pass still
+        // holds. Run windows beyond the cache capacity without graph replay.
+        let graphs = block_graphs_enabled() && self.backend.supports_command_graph();
         let bucket_indices: Vec<Option<usize>> = window_sigs
             .iter()
-            .map(|opt| {
+            .enumerate()
+            .map(|(wi, opt)| {
+                if !graphs || wi >= MAX_GRAPH_BUCKETS {
+                    return None;
+                }
                 opt.and_then(|sig| {
                     let msig = sig
                         ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
@@ -4736,6 +4745,52 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen, lens.len());
+    }
+
+    #[test]
+    fn each_window_writes_its_own_output_beyond_the_graph_cache_limit() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(1 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let n = MAX_GRAPH_BUCKETS + 1;
+        let mut output = PinnedHostBuffer::alloc(n).unwrap();
+        let (_, mut streamer) = BlockStreamer::build_streaming_with_caps(
+            &be,
+            &[4096],
+            0,
+            |_, w: &mut SliceBlobWriter<'_>| {
+                w.push_aligned(&block_pattern(1, 4096));
+                Ok(())
+            },
+            |_| Ok(((), block_pattern(1, 4096))),
+        )
+        .unwrap();
+        let sigs: Vec<_> = (0..n).map(|i| Some(i as u64)).collect();
+        for count in [n - 1, n, n - 1] {
+            output.as_mut_slice().fill(0);
+            let dst = output.as_mut_slice().as_mut_ptr();
+            streamer
+                .run_windows(&sigs[..count], |wi, _, ptr, be| {
+                    let rc = unsafe {
+                        (be.hal_vtable().memcpy_d2h_async)(
+                            dst.add(wi).cast(),
+                            ptr.cast::<u8>().add(wi).cast(),
+                            1,
+                            be.compute_stream(),
+                        )
+                    };
+                    assert_eq!(rc, 0);
+                    Ok(())
+                })
+                .unwrap();
+            be.sync_all().unwrap();
+            assert_eq!(&output.as_slice()[..count], block_pattern(1, count));
+        }
     }
 
     /// A model's blocks read back as packed whether it was loaded into less memory than it

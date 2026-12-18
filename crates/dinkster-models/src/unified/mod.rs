@@ -1072,6 +1072,15 @@ pub fn discrete_eps_sigma_to_timestep(sigma: f32) -> f32 {
 
 /// Unified single-step & sampling contract implemented across every diffusion model family.
 pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
+    /// Return the checkpoint only if a fresh replica would match this rank's state.
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        None
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        Vec::new()
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         _peers: &'a mut [&mut dyn DiffusionModel],
@@ -1108,7 +1117,9 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
     fn default_cache_shift_hint(&self) -> f64 {
         1.0
     }
-    fn set_active_sample_sigmas(&mut self, _sigmas: &[f32]) {}
+    fn set_active_sample_sigmas(&mut self, _sigmas: &[f32], _substeps: &[f32]) {}
+    /// Scratch can give way to other nodes once all sampling ranks have joined.
+    fn leave_workspace_idle(&mut self) {}
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize>;
     fn clear_adapter_hooks(&mut self);
@@ -1712,9 +1723,8 @@ pub fn sample_diffusion_model_dual_f32(
     neg_cond: Option<&DiffusionConditioning>,
     window_layers: &[WindowPlanLayer],
 ) -> Result<GuiderSampleResult> {
-    sample_with_ranks(
-        model,
-        &mut [],
+    sample_diffusion_gang_borrowed_f32(
+        &mut [model],
         MultiGpuDiffusionMode::Auto,
         guider_template,
         init_latent_f32,
@@ -1747,7 +1757,8 @@ fn sample_with_ranks(
         bail!("sigmas schedule requires at least 2 entries");
     }
     model.backend().bind_thread();
-    model.set_active_sample_sigmas(sigmas);
+    let substeps = guider_template.substep_sigmas(sigmas);
+    model.set_active_sample_sigmas(sigmas, &substeps);
     let max_sigma = sigmas[0];
     let eff_aud_t = if init_secondary_f32.is_empty() {
         0
@@ -1930,12 +1941,16 @@ fn sample_with_ranks(
                     )?;
                     let mut eff_v_holder: Option<Vec<f32>> = None;
                     let mut eff_a_holder: Option<Vec<f32>> = None;
-                    // Crop MiniMax-H3 window keyframes/refs/masks (+ sequential warmup carry) when evaluating temporal sub-window:
-                    let cropped_cond_holder: Option<DiffusionConditioning> = if let Some(ref ext) =
-                        cond.h3_ext
-                    {
+                    // Plain text has no H3 extension until a window carries earlier frames.
+                    let carry_ext = (cond.h3_ext.is_none()
+                        && warmup_carry.is_some_and(|c| {
+                            c.primary_mask_1d.is_some() || c.secondary_mask_1d.is_some()
+                        })
+                        && self.model.family_kind() == DiffusionFamilyKind::MiniMaxH3)
+                        .then(H3UnifiedCondExt::default);
+                    let cropped_cond_holder = if let Some(ext) = cond.h3_ext.as_deref().or(carry_ext.as_ref()) {
                         if sub_f < self.full_frames || warmup_carry.is_some() {
-                            let mut c_ext = (**ext).clone();
+                            let mut c_ext = ext.clone();
                             if sub_f < self.full_frames {
                                 let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
                                     video_indices: window.t_indices.clone(),
@@ -1962,7 +1977,7 @@ fn sample_with_ranks(
                                 if let Some(pm) = carry.primary_mask_1d {
                                     for (ti, &m) in pm.iter().enumerate() {
                                         if m < 0.5 && ti < sub_f {
-                                            for c in 0..24 {
+                                            for c in 0..self.model.out_channels() {
                                                 let base = (c * sub_f + ti) * hw;
                                                 for px in 0..hw {
                                                     ev[base + px] = crate::minimax_h3::VISUAL_COND_TIMESTEP
@@ -1992,7 +2007,7 @@ fn sample_with_ranks(
                                 if let Some(sm) = carry.secondary_mask_1d {
                                     for (ti, &m) in sm.iter().enumerate() {
                                         if m < 0.5 && ti < sub_aud_t {
-                                            for ch in 0..64 {
+                                            for ch in 0..self.model.secondary_channels() * self.model.secondary_spatial_per_t() {
                                                 let idx = ch * sub_aud_t + ti;
                                                 if idx < ea.len()
                                                     && idx < carry.clean_secondary.len()
@@ -2077,7 +2092,7 @@ fn sample_with_ranks(
                 }
                 let mut workers = vec![make_eval(model)];
                 for peer in peers {
-                    peer.set_active_sample_sigmas(sigmas);
+                    peer.set_active_sample_sigmas(sigmas, &substeps);
                     if needs_schedule {
                         peer.set_window_plan_layers(window_layers.to_vec());
                     }
@@ -2119,7 +2134,7 @@ fn sample_with_ranks(
         }
         for peer in peers.iter_mut() {
             peer.backend().bind_thread();
-            peer.set_active_sample_sigmas(sigmas);
+            peer.set_active_sample_sigmas(sigmas, &substeps);
             resident = resident.min(peer.num_resident_blocks());
         }
         model.backend().bind_thread();

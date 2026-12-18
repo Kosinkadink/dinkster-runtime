@@ -1090,7 +1090,38 @@ impl<'a> Default for CFGGuider<'a> {
     }
 }
 
+const RES2S_STAGES: [f64; 1] = [0.5];
+const RES3S_STAGES: [f64; 2] = [1.0 / 3.0, 2.0 / 3.0];
+
+fn res_stages<const N: usize>(sigma: f32, down: f32, stages: [f64; N]) -> (f64, [f32; N]) {
+    let h = (-(down as f64).ln() + (sigma as f64).ln()).max(1e-8);
+    (h, stages.map(|c| (sigma as f64 * (-c * h).exp()) as f32))
+}
+
 impl<'a> CFGGuider<'a> {
+    /// Additional model evaluations for precomputing timestep embeddings. These
+    /// do not advance the scheduler, window plan or progress counter.
+    pub fn substep_sigmas(&self, sigmas: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        if !matches!(self.sampler, SamplerKind::Res2s | SamplerKind::Res3s) {
+            return out;
+        }
+        let eta = self.sde.unwrap_or_default().eta;
+        for pair in sigmas.windows(2) {
+            let (sigma, next) = (pair[0], pair[1]);
+            if next == 0.0 {
+                continue;
+            }
+            let (down, _, _) = compute_sde_step_params(sigma, next, eta, sigmas[0] <= 1.0001);
+            if self.sampler == SamplerKind::Res2s {
+                out.extend(res_stages(sigma, down, RES2S_STAGES).1);
+            } else {
+                out.extend(res_stages(sigma, down, RES3S_STAGES).1);
+            }
+        }
+        out
+    }
+
     pub fn with_attention_policy(
         mut self,
         policy: dinkster_nn::AttentionPrecisionPolicy,
@@ -1903,10 +1934,8 @@ impl<'a> CFGGuider<'a> {
                             is_rectified_flow,
                         );
                         let t = -(sigma as f64).ln();
-                        let t_end = -(s_down as f64).ln();
-                        let h = (t_end - t).max(1e-8);
-                        let c2 = 0.5f64;
-                        let sigma_mid_target = (sigma as f64 * (-c2 * h).exp()) as f32;
+                        let [c2] = RES2S_STAGES;
+                        let (h, [sigma_mid_target]) = res_stages(sigma, s_down, RES2S_STAGES);
                         let (s_mid_down, alpha_mid, s_mid_up) = if sde_cfg.sub_stage_noise {
                             compute_sde_step_params(
                                 sigma,
@@ -1988,14 +2017,10 @@ impl<'a> CFGGuider<'a> {
                             sde_cfg.eta,
                             is_rectified_flow,
                         );
-                        let t = -(sigma as f64).ln();
-                        let t_end = -(s_down as f64).ln();
-                        let h = (t_end - t).max(1e-8);
-                        let c2 = 1.0f64 / 3.0f64;
-                        let c3 = 2.0f64 / 3.0f64;
+                        let [c2, c3] = RES3S_STAGES;
+                        let (h, [sigma_2, sigma_3]) = res_stages(sigma, s_down, RES3S_STAGES);
 
                         // Stage 2 at `c2 = 1/3`:
-                        let sigma_2 = (sigma as f64 * (-c2 * h).exp()) as f32;
                         let e_c2 = (-c2 * h).exp() as f32;
                         let w_21 = (h * c2 * exp_phi1(-c2 * h)) as f32;
                         let xv_2: Vec<f32> = x_v
@@ -2021,7 +2046,6 @@ impl<'a> CFGGuider<'a> {
                         )?;
 
                         // Stage 3 at `c3 = 2/3`:
-                        let sigma_3 = (sigma as f64 * (-c3 * h).exp()) as f32;
                         let e_c3 = (-c3 * h).exp() as f32;
                         let a32 = (c3 * c3 / c2) * exp_phi2(-c3 * h);
                         let a31 = c3 * exp_phi1(-c3 * h) - a32;
@@ -3350,6 +3374,7 @@ mod tests {
         // At equal log-sigma intervals from 1 to 1/8, the two substages are 1/2 and 1/4.
         let mut staged = guider.clone_with_cfg_scale(2.0);
         staged.sampler = SamplerKind::Res3s;
+        assert_eq!(staged.substep_sigmas(&[1.0, 0.125, 0.0]), [0.5, 0.25]);
         let mut tiles = ToyWindowEval::default();
         staged
             .sample_windowed(

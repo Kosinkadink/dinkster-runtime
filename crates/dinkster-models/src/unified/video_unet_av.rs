@@ -2081,6 +2081,17 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
 }
 
 impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.fun_slots.is_empty() || !self.window_layers.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.host_weight_owners()
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         peers: &'a mut [&mut dyn DiffusionModel],
@@ -2221,24 +2232,14 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         crate::minimax_h3::SHIFT_VIDEO as f64
     }
 
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], substeps: &[f32]) {
         self.engine.set_sample_sigmas(sigmas);
-        let mut t_vals = Vec::with_capacity(sigmas.len() * 2 + 4);
-        t_vals.push(0.0);
-        t_vals.push(1.0 - crate::minimax_h3::VISUAL_COND_TIMESTEP);
-        t_vals.push(1.0 - crate::minimax_h3::AUDIO_COND_TIMESTEP);
-        for &s in sigmas {
-            if s > 1e-6 {
-                t_vals.push(1.0 - s);
-                let sa = dinkster_samplers::time_shift_sigma(
-                    s,
-                    crate::minimax_h3::SHIFT_VIDEO,
-                    crate::minimax_h3::SHIFT_AUDIO,
-                );
-                t_vals.push(1.0 - sa);
-            }
-        }
+        let t_vals = MiniMaxH3Model::active_timesteps(sigmas, substeps);
         let _ = self.engine.prehoist_timesteps(&t_vals);
+    }
+
+    fn leave_workspace_idle(&mut self) {
+        self.engine.leave_workspace_idle();
     }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
@@ -2743,7 +2744,7 @@ impl DiffusionModel for UnifiedLtx2Model {
         2.05
     }
 
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], _: &[f32]) {
         self.engine.prehoist_sigmas(sigmas);
     }
 
@@ -3001,7 +3002,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
     fn default_cache_shift_hint(&self) -> f64 {
         7.0
     }
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], _: &[f32]) {
         self.active_sigmas = sigmas.to_vec();
     }
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {

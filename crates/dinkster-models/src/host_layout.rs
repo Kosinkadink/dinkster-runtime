@@ -7,6 +7,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// CPU and CUDA pack each checkpoint block in its own huge-page mapping.
+pub(crate) fn mapped_blocks(caps: &[usize]) -> usize {
+    caps.iter().map(|n| n.next_multiple_of(2 << 20)).sum()
+}
+
 pub(crate) trait HostSpec: Sized + Send + Sync + 'static {
     /// Returns the CPU layout, its tensor bytes and the matching device block size.
     fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)>;

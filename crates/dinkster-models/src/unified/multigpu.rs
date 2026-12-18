@@ -227,6 +227,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
 /// Persistent replicas that distribute guidance branches or independent windows.
 pub struct UniversalMultiGpuEngine {
     workgroup: PersistentDiffusionWorkgroup<UniversalDiffusionRank>,
+    host_weights: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>,
     family_kind: DiffusionFamilyKind,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
@@ -297,6 +298,7 @@ impl UniversalMultiGpuEngine {
                     (model.secondary_channels(), model.secondary_spatial_per_t()),
                     model.context_dim(),
                     model.patch_size(),
+                    model.host_weight_owners(),
                 ));
             }
             Ok(UniversalDiffusionRank::new(
@@ -304,13 +306,14 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
+        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size, host_weights) =
             meta_rx
                 .recv()
                 .context("Failed to receive Rank 0 model metadata")?;
 
         Ok(Self {
             workgroup,
+            host_weights,
             family_kind,
             media_desc,
             in_channels,
@@ -319,6 +322,46 @@ impl UniversalMultiGpuEngine {
             context_dim,
             patch_size,
         })
+    }
+
+    /// Expand an unmodified checkpoint without replacing its resident primary rank.
+    pub fn add_replica(&mut self, backend: Arc<CudaBackend>) -> Result<()> {
+        let source = self.workgroup.with_ranks(|ranks| {
+            let source = ranks[0].model.replica_source()
+                .context("Cannot replicate the current model state from a checkpoint")?;
+            let mut devices = vec![backend.clone()];
+            for rank in ranks.iter() {
+                if rank.model.replica_source() != Some(source) {
+                    bail!("Diffusion ranks have different checkpoint state");
+                }
+                devices.push(rank.model.backend().clone());
+            }
+            if !crate::distinct_gpus(&devices) || devices.iter().any(|be| {
+                !be.pool().maps_pages(be) || be.memory_telemetry().is_integrated
+            }) {
+                bail!("Adding a replica requires distinct GPUs with shared paged weights");
+            }
+            Ok(source.clone())
+        })?;
+        let owners = self.host_weights.clone();
+        self.workgroup.add_rank(move |_| {
+            let start = Instant::now();
+            backend.bind_thread();
+            source.verify()?;
+            let model = load_any_diffusion_model(&backend, &source.canonical_path)?;
+            let replica = model.host_weight_owners();
+            if owners.is_empty() || replica.len() != owners.len()
+                || !owners.iter().zip(&replica).all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                bail!("Replica did not reuse the admitted checkpoint backing");
+            }
+            Ok(UniversalDiffusionRank::new(model, start.elapsed().as_secs_f64()))
+        })
+    }
+
+    /// Replicas share checkpoint backing. Rank zero describes it once.
+    pub fn host_weight_owners(&self) -> &[Arc<dyn dinkster_hal::HostWeightOwner>] {
+        &self.host_weights
     }
 
     pub fn world_size(&self) -> usize {
@@ -570,6 +613,16 @@ pub fn sample_diffusion_gang_borrowed_f32(
     if ranks.is_empty() {
         bail!("sample_diffusion_gang_borrowed_f32 requires >= 1 leased GPU model");
     }
+    struct SamplingRanks<'a, 'm>(&'a mut [&'m mut dyn DiffusionModel]);
+    impl Drop for SamplingRanks<'_, '_> {
+        fn drop(&mut self) {
+            for rank in self.0.iter_mut() {
+                rank.leave_workspace_idle();
+            }
+        }
+    }
+    let sampling = SamplingRanks(ranks);
+    let ranks = &mut *sampling.0;
     let Some(negative) = split_guidance(
         mode,
         ranks.len(),
@@ -598,8 +651,9 @@ pub fn sample_diffusion_gang_borrowed_f32(
         bail!("sigmas schedule requires at least 2 entries");
     }
 
+    let substeps = guider_template.substep_sigmas(sigmas);
     for r in ranks.iter_mut() {
-        r.set_active_sample_sigmas(sigmas);
+        r.set_active_sample_sigmas(sigmas, &substeps);
     }
 
     let eff_aud_t = if init_secondary_f32.is_empty() {
@@ -665,7 +719,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
             let r_neg: &mut dyn DiffusionModel = rest[0];
 
             let (res_pos, res_neg) = std::thread::scope(|s| {
-                let h_pos = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                let h_pos = s.spawn(dinkster_hal::inherit_cancel_probe(move || {
                     let _attn_guard = attn_ctx.install();
                     r_pos.backend().bind_thread();
                     let _ =
@@ -689,8 +743,8 @@ pub fn sample_diffusion_gang_borrowed_f32(
                         (0.0, 0.0),
                         None,
                     )
-                });
-                let h_neg = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                }));
+                let h_neg = s.spawn(dinkster_hal::inherit_cancel_probe(move || {
                     let _attn_guard = attn_ctx.install();
                     r_neg.backend().bind_thread();
                     let ovr = if shape.b == 1 {
@@ -727,7 +781,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
                         (0.0, 0.0),
                         None,
                     )
-                });
+                }));
                 let p = h_pos
                     .join()
                     .map_err(|_| anyhow::anyhow!("Guidance rank 0 thread panicked"))?;
@@ -835,7 +889,7 @@ impl<E: dinkster_samplers::WindowedVelocityEvaluator + Send>
             for (r_idx, worker) in self.workers.iter_mut().take(num_wins).enumerate() {
                 let win_ref = &windows;
                 handles.push(
-                    s.spawn(move || -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+                    s.spawn(dinkster_hal::inherit_cancel_probe(move || {
                         let _attn_guard = attn_ctx.install();
                         let mut outs = Vec::new();
                         for (wi, jw) in win_ref.iter().enumerate().skip(r_idx).step_by(p_ranks) {
@@ -856,8 +910,8 @@ impl<E: dinkster_samplers::WindowedVelocityEvaluator + Send>
                             )?;
                             outs.push((wi, vp, vs));
                         }
-                        Ok(outs)
-                    }),
+                        Ok::<_, anyhow::Error>(outs)
+                    })),
                 );
             }
             let mut gathered = Vec::with_capacity(handles.len());

@@ -267,10 +267,14 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
     }
     let prewarm_tiles = |bias| -> Result<()> {
         let cols = dequant_columns(m, spec.in_features, spec.out_features)?;
+        let code = if cols < spec.out_features {
+            backend.column_tile_gemm_code(DType::BF16)
+        } else {
+            DType::BF16.gemm_code()
+        };
         for width in [cols, spec.out_features % cols] {
             if width != 0 {
-                let _ =
-                    backend.prewarm_gemm(m, width, spec.in_features, DType::BF16.gemm_code(), bias);
+                let _ = backend.prewarm_gemm(m, width, spec.in_features, code, bias);
             }
         }
         Ok(())
@@ -567,6 +571,36 @@ unsafe fn gemm_target(
         }
         other => Ok((tmp, 0.0, other)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_column_tile(
+    backend: &CudaBackend,
+    a: *const c_void,
+    b: *const c_void,
+    bias: *const c_void,
+    tile: *mut c_void,
+    m: usize,
+    cols: usize,
+    k: usize,
+    dtype: DType,
+    beta: f32,
+) -> Result<()> {
+    if beta != 0.0 && !bias.is_null() {
+        return gemm_float_beta(backend, a, b, bias, tile, m, cols, k, dtype, beta, None);
+    }
+    backend.gemm_float_plan_raw(
+        a,
+        b,
+        bias,
+        tile,
+        m,
+        cols,
+        k,
+        backend.column_tile_gemm_code(dtype),
+        1.0,
+        beta,
+    )
 }
 
 /// Bytes of FP32 product `gemm_float_beta` sums at once.
@@ -2833,7 +2867,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_float_beta(
+                    gemm_column_tile(
                         backend,
                         x_eff,
                         tile_w_buf as *const c_void,
@@ -2844,7 +2878,6 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
-                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -3142,7 +3175,7 @@ pub unsafe fn exec_linear(
                         if beta != 0.0 {
                             load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                         }
-                        gemm_float_beta(
+                        gemm_column_tile(
                             backend,
                             x_eff,
                             tile_w_buf as *const c_void,
@@ -3153,7 +3186,6 @@ pub unsafe fn exec_linear(
                             k,
                             act_dtype,
                             beta,
-                            None,
                         )?;
                         dk_copy_2d_strided_bf16(
                             tile_out_buf as *const c_void,
@@ -3304,7 +3336,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_float_beta(
+                    gemm_column_tile(
                         backend,
                         x_eff,
                         tile_w_buf as *const c_void,
@@ -3315,7 +3347,6 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
-                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -3724,7 +3755,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_float_beta(
+                    gemm_column_tile(
                         backend,
                         x_for_main,
                         tile_w_buf as *const c_void,
@@ -3735,7 +3766,6 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
-                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,

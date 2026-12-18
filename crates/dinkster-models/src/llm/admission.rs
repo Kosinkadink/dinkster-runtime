@@ -182,16 +182,14 @@ pub fn estimate_generation(
             bail!("invalid mapping granularity");
         }
         let align = |bytes: usize| bytes.div_ceil(gran) * gran;
-        // Both CPU and CUDA pack each host block in its own huge-page mapping.
-        let host_mapping = |&n: &usize| n.div_ceil(2 << 20) * (2 << 20);
         let plan = part.plan(&st, &cfg, opts)?;
         let which = LlmHeadPart::blocks(&cfg, plan.want_embed, plan.want_lm_head);
         let head = head_caps(&st, &cfg, &which)?;
         // The streamer keys the entire stem by its block list, not individual matrices.
         if heads.insert(which) {
-            host_bytes += head.iter().map(host_mapping).sum::<usize>();
+            host_bytes += crate::host_layout::mapped_blocks(&head);
         }
-        host_bytes += plan.block_caps.iter().map(host_mapping).sum::<usize>();
+        host_bytes += crate::host_layout::mapped_blocks(&plan.block_caps);
         let weight_bytes = if cpu {
             0
         } else {

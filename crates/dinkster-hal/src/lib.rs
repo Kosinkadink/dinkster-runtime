@@ -35,6 +35,30 @@ impl std::fmt::Display for RequestCancelledError {
 
 impl std::error::Error for RequestCancelledError {}
 
+thread_local! {
+    // A node can share a backend with other invocations. Its host cancellation
+    // callback belongs to this call and its scoped ranks, never to the device.
+    static CANCEL_PROBE: std::cell::Cell<Option<extern "C" fn() -> bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn with_cancel_probe<T>(probe: Option<extern "C" fn() -> bool>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<extern "C" fn() -> bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL_PROBE.set(self.0);
+        }
+    }
+    let _restore = Restore(CANCEL_PROBE.replace(probe));
+    run()
+}
+
+/// Pass the calling invocation's cancellation check to a scoped rank thread.
+pub fn inherit_cancel_probe<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let probe = CANCEL_PROBE.get();
+    move || with_cancel_probe(probe, run)
+}
+
 #[inline]
 pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RequestCancelledError>().is_some()
@@ -62,7 +86,7 @@ use pool::PoolSpan;
 pub mod host_ram_pool;
 pub use host_ram_pool::{
     query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
-    OsHostMemorySnapshot,
+    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot,
 };
 
 mod workspace;
@@ -494,6 +518,7 @@ pub type GpuContext = CudaBackend;
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
+    host_grants: Arc<AtomicBool>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -713,6 +738,7 @@ impl CudaBackend {
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
+            host_grants: Arc::new(AtomicBool::new(false)),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -763,6 +789,7 @@ impl CudaBackend {
             let be = Arc::new(Self {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
+                host_grants: self.host_grants.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -826,12 +853,12 @@ impl CudaBackend {
         self.capturing_graph.load(Ordering::Relaxed)
     }
 
-    /// Zero-GPU-overhead (`~0.3 ns` host L1 load), `CUgraph`-safe cancellation check.
-    /// Never aborts while CUDA stream graph capture is active; drains async DMA & compute streams on trip.
+    /// Defer cancellation during graph capture and drain queued work before returning.
     #[inline(always)]
     pub fn check_cancelled(&self) -> Result<()> {
         if !self.capturing_graph.load(Ordering::Relaxed)
-            && self.cancel_tripped.load(Ordering::Relaxed)
+            && (self.cancel_tripped.load(Ordering::Relaxed)
+                || CANCEL_PROBE.get().is_some_and(|cancelled| cancelled()))
         {
             let _ = self.sync_all();
             return Err(RequestCancelledError.into());
@@ -1031,6 +1058,15 @@ impl CudaBackend {
             pinned_host_bytes: ph,
             pinned_quota_bytes: pq,
         }
+    }
+
+    /// A worker grants RAM separately from device memory, across all its lanes.
+    pub fn require_host_grants(&self) {
+        self.host_grants.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn requires_host_grants(&self) -> bool {
+        self.host_grants.load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -1239,6 +1275,32 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        self.gemm_float_plan_raw(a, b, bias, c, m, n, k, dtype.gemm_code(), alpha, beta)
+    }
+
+    pub fn column_tile_gemm_code(&self, dtype: DType) -> i32 {
+        if dtype == DType::BF16 && self.kind() == BackendKind::Cuda {
+            9 // CUDA BF16 without split-K
+        } else {
+            dtype.gemm_code()
+        }
+    }
+
+    /// Use the same floating-point plan code as `prewarm_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_float_plan_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
         let rc = (self.hal.gemm_float)(
             self.raw.as_ptr(),
             a,
@@ -1248,12 +1310,12 @@ impl CudaBackend {
             m as i64,
             n as i64,
             k as i64,
-            dtype.gemm_code(),
+            dtype_code,
             alpha,
             beta,
         );
         if rc != 0 {
-            bail!("dk_gemm_float failed ({rc}): m={m} n={n} k={k} dtype={dtype:?}");
+            bail!("dk_gemm_float failed ({rc}): m={m} n={n} k={k} dtype_code={dtype_code}");
         }
         Ok(())
     }
@@ -1575,6 +1637,11 @@ impl Drop for CudaBackend {
         }
         self.pool.release_spares(self);
         unsafe { (self.hal.destroy)(self.raw.as_ptr()) };
+        // A full release must not advertise an empty pool while the OS still
+        // holds queued weight pages. Keep ordinary model swaps asynchronous.
+        if HostRamPool::global().held_bytes() == 0 {
+            unsafe { (self.hal.host_decommit_flush)() };
+        }
     }
 }
 
@@ -3071,6 +3138,55 @@ fn _check_pod() {
 pub fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
     static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod gemm_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_projection_rounds_after_the_full_dot_product() -> Result<()> {
+        let _device = device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != BackendKind::Cuda {
+            return Ok(());
+        }
+        // MiniMax's last column tile can split the dot product three ways.
+        // Rounding either large partial sum to BF16 loses its unit contribution.
+        let (m, n, k) = (3072, 576, 14336);
+        let mut row = vec![bf16::ZERO; k];
+        row[0] = bf16::from_f32(4096.0);
+        row[1] = bf16::ONE;
+        row[k / 2] = bf16::ONE;
+        row[k - 2] = bf16::from_f32(-4096.0);
+        row[k - 1] = bf16::ONE;
+        let weights = m * k * 2;
+        let out = weights + n * k * 2;
+        let ws = ManagedWorkspace::with_bytes(&be, out + m * n * 2)?;
+        ws.upload_slice(0, &row.repeat(m), be.compute_stream())?;
+        ws.upload_slice(weights, &vec![bf16::ONE; n * k], be.compute_stream())?;
+        unsafe {
+            be.gemm_float_plan_raw(
+                ws.ptr_offset(0),
+                ws.ptr_offset(weights),
+                std::ptr::null(),
+                ws.ptr_offset(out),
+                m,
+                n,
+                k,
+                be.column_tile_gemm_code(DType::BF16),
+                1.0,
+                0.0,
+            )?;
+        }
+        for value in ws.download_vec::<bf16>(out, m * n)? {
+            assert_eq!(value.to_f32(), 3.0);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -598,8 +598,8 @@ pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
     }
 }
 
-/// The UUID identifies the CUDA device across workers. Pool IDs and revision
-/// are process-local. The six held counts follow `PoolUse` order; spares are
+/// The UUID identifies the CUDA device across workers; zero denotes CPU RAM.
+/// Pool IDs and revision are process-local. Held counts follow `PoolUse` order; spares are
 /// additional physical memory, not a subset of those counts.
 #[repr(C)]
 pub struct DkPoolResidency {
@@ -622,8 +622,10 @@ pub unsafe extern "C" fn dk_backend_pool_residency(
         return -1;
     }
     let be = &(*h).backend;
-    let Some(device_uuid) = be.device_uuid() else {
-        return -2;
+    let device_uuid = match be.device_uuid() {
+        Some(uuid) => uuid,
+        None if be.computes_in_host_memory() => [0; 16],
+        None => return -2,
     };
     let snap = be.pool().residency();
     out.write(DkPoolResidency {
@@ -731,6 +733,29 @@ pub unsafe extern "C" fn dk_backend_hardware_delta_bytes(h: *const DkBackendHand
         return 0;
     }
     (*h).backend.hardware_used_delta_bytes()
+}
+
+/// Resize an idle backend, including its execution lanes. A failed shrink
+/// restores the previous limit; released pages remain available to the host.
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_resize_budget(h: *const DkBackendHandle, bytes: usize) -> usize {
+    if h.is_null() || bytes == 0 {
+        return 0;
+    }
+    let be = &(*h).backend;
+    let previous = be.vram_budget_bytes();
+    be.require_host_grants();
+    be.set_budget_bytes(bytes);
+    let limit = be.vram_budget_bytes();
+    let excess = be.allocated_vram_bytes().saturating_sub(limit);
+    if excess > 0 {
+        be.reclaim_physical_vram(excess);
+    }
+    if limit > bytes || be.allocated_vram_bytes() > limit {
+        be.set_budget_bytes(previous);
+        return 0;
+    }
+    limit
 }
 
 /// Call while idle. Returns net bytes returned to the driver by this call,
@@ -1776,6 +1801,91 @@ unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode>
         (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
         (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?),
     }
+}
+
+// Capture weak references at construction so planning never borrows a running engine.
+pub struct DkWeightOwners(Vec<std::sync::Weak<dyn dinkster_hal::HostWeightOwner>>);
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(
+        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(
+        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_weight_owners_destroy(h: *mut DkWeightOwners) {
+    drop(Box::from_raw(h));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_weights_hold(
+    owners: *const *const DkWeightOwners, count: usize, bytes: &mut usize,
+) -> *mut dinkster_hal::HostWeightHold {
+    let mut hold = Box::<dinkster_hal::HostWeightHold>::default();
+    *bytes = 0;
+    for &group in std::slice::from_raw_parts(owners, count) {
+        for owner in (*group).0.iter().filter_map(std::sync::Weak::upgrade) {
+            *bytes += hold.protect(&owner);
+        }
+    }
+    Box::into_raw(hold)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_weights_release(hold: *mut dinkster_hal::HostWeightHold) {
+    drop(Box::from_raw(hold));
+}
+
+/// Capacity of shared host weights before any backend is created.
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_host_capacities(checkpoint: *const c_char, encoder: bool, temporary: *mut usize) -> usize {
+    let result = cstr_to_str(checkpoint).and_then(|path| {
+        let out = temporary.as_mut().context("Null temporary capacity output")?;
+        if encoder {
+            *out = 0;
+            Qwen3VlEncoder::host_weight_capacity(Path::new(path))
+        } else {
+            let (base, projections) = MiniMaxH3Model::host_weight_capacity(Path::new(path))?;
+            *out = projections;
+            Ok(base)
+        }
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_hold_schedule(
+    owners: *const DkWeightOwners, steps: usize, sampler: *const c_char,
+    base: usize, projections: usize, request: &mut usize,
+) -> *mut dinkster_models::minimax_h3::H3ScheduleHold {
+    let live = owners.as_ref().into_iter().flat_map(|group| group.0.iter()).filter_map(std::sync::Weak::upgrade);
+    match cstr_to_str(sampler).and_then(dinkster_samplers::SamplerKind::from_name)
+        .and_then(|kind| dinkster_models::minimax_h3::H3ScheduleHold::reserve(live, steps, kind, base, projections)) {
+        Ok((hold, bytes)) => {
+            *request = bytes;
+            Box::into_raw(Box::new(hold))
+        }
+        Err(err) => {
+            set_err(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_release_schedule(hold: *mut dinkster_models::minimax_h3::H3ScheduleHold) {
+    drop(Box::from_raw(hold));
 }
 
 /// Writes a JSON capacity estimate without opening a backend. The input and output

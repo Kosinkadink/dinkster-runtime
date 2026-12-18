@@ -37,7 +37,7 @@ struct PlanKey {
     int64_t m;
     int64_t n;
     int64_t k;
-    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32, 8=f16_f32
+    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32, 6=mxfp8_bf16, 8=f16_f32, 9=bf16_unsplit
     int has_bias;
     bool operator==(const PlanKey& o) const {
         return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
@@ -2497,7 +2497,7 @@ static CachedGemmPlan* get_or_create_plan(
         a_type = b_type = c_type = CUDA_R_16F;
         scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
-    } else if (dtype_code == 2) { // BF16
+    } else if (dtype_code == 2 || dtype_code == 9) { // BF16, optionally with an unsplit dot product
         a_type = b_type = c_type = CUDA_R_16BF;
         scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
@@ -2564,15 +2564,23 @@ static CachedGemmPlan* get_or_create_plan(
 
     cublasLtMatmulPreference_t pref = nullptr;
     lt.pref_create(&pref);
-    lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
+    cublasStatus_t st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
+    if (st == CUBLAS_STATUS_SUCCESS && dtype_code == 9) {
+        // A column tile can otherwise round partial sums to BF16 or change
+        // the order of FP32 additions when the available scratch space changes.
+        const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
+    }
 
     constexpr int kMaxHeur = 16;
     cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
     int returned = 0;
-    cublasStatus_t st = lt.get_heuristic(
-        ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-        pref, kMaxHeur, heur, &returned
-    );
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        st = lt.get_heuristic(
+            ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+            pref, kMaxHeur, heur, &returned
+        );
+    }
     lt.pref_destroy(pref);
     int n_valid = 0;
     if (st == CUBLAS_STATUS_SUCCESS) {

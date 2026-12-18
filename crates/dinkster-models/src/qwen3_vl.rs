@@ -992,6 +992,16 @@ pub struct Qwen3VlEncoder {
 }
 
 impl Qwen3VlEncoder {
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
+    pub fn host_weight_capacity(path: &Path) -> Result<usize> {
+        let st = SafetensorsFile::open(path)?;
+        let arch = QwenEncoderArch::detect(&st)?;
+        Ok(crate::host_layout::mapped_blocks(&estimate_qwen_block_caps(&st, &arch)?))
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         backend.bind_thread();
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
