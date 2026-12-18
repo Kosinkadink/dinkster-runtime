@@ -785,6 +785,7 @@ mod tests {
     /// budget, and copies and syncs as a device would.
     #[test]
     fn the_cpu_device_allocates_within_its_budget_and_copies_through_its_streams() {
+        let _device = crate::device_test_guard();
         let be = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 << 20).unwrap();
         assert_eq!(be.kind(), BackendKind::Cpu);
         let caps = crate::DeviceBackend::capabilities(&*be);

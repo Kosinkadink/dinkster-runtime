@@ -12,6 +12,27 @@ pub(crate) fn mapped_blocks(caps: &[usize]) -> usize {
     caps.iter().map(|n| n.next_multiple_of(2 << 20)).sum()
 }
 
+/// Consecutive checkpoint blocks that can share a temporary host grant.
+pub(crate) fn staging_ranges(caps: &[usize], limit: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut remaining = limit;
+    for (i, cap) in caps.iter().enumerate() {
+        let bytes = mapped_blocks(std::slice::from_ref(cap));
+        anyhow::ensure!(bytes <= limit, "block {i} needs {bytes} host bytes, granted {limit}");
+        if bytes > remaining {
+            ranges.push(start..i);
+            start = i;
+            remaining = limit;
+        }
+        remaining -= bytes;
+    }
+    if start < caps.len() {
+        ranges.push(start..caps.len());
+    }
+    Ok(ranges)
+}
+
 pub(crate) trait HostSpec: Sized + Send + Sync + 'static {
     /// Returns the CPU layout, its tensor bytes and the matching device block size.
     fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)>;

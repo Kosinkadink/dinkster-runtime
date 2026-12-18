@@ -4,9 +4,10 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_models::{
-    minimax_h3::simple_scheduler_sigmas,
+    minimax_h3::{latent_pixel_starts, simple_scheduler_sigmas, H3Conditioning, H3Keyframe},
     unified::{
-        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, UniversalMultiGpuEngine,
+        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, H3UnifiedCondExt,
+        UniversalMultiGpuEngine,
     },
 };
 use dinkster_samplers::{
@@ -57,10 +58,51 @@ unsafe fn text(ptr: *const f32, len: usize, width: usize) -> Result<DiffusionCon
     ))
 }
 
+/// Native AV requests supply negative conditioning whenever CFG differs from one.
+#[no_mangle]
+pub extern "C" fn dk_h3_sampling_ranks(
+    available: usize,
+    steps: usize,
+    cfg: f32,
+    windows: *const c_char,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+) -> usize {
+    let result = crate::parse_ffi_window_plan(windows).and_then(|layers| {
+        ensure!(
+            available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
+            "Invalid device count, steps or CFG"
+        );
+        dinkster_models::unified::automatic_av_ranks(
+            DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
+            audio_frames,
+            steps,
+            cfg,
+            cfg != 1.0,
+            &layers,
+            available,
+        )
+    });
+    result.unwrap_or_else(|e| {
+        set_err(&e);
+        0
+    })
+}
+
+/// Each guide points to one normalized [24, height, width] frame at the target resolution.
+#[repr(C)]
+pub struct DkFrameGuide {
+    frame: usize,
+    data: *const f32,
+    len: usize,
+}
+
 /// Full denoise from empty video and audio latents. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_empty_av_f32_with_cancel(
+pub unsafe extern "C" fn dk_sample_guided_av_f32_with_cancel(
     handle: *mut DkDiffusionHandle,
     seed: u64,
     steps: usize,
@@ -71,6 +113,8 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32_with_cancel(
     positive_len: usize,
     negative: *const f32,
     negative_len: usize,
+    guides: *const DkFrameGuide,
+    guide_count: usize,
     frames: usize,
     height: usize,
     width: usize,
@@ -116,7 +160,38 @@ pub unsafe extern "C" fn dk_sample_empty_av_f32_with_cancel(
             );
         }
         let dim = h.engine.context_dim();
-        let pos = text(positive, positive_len, dim)?;
+        let mut pos = text(positive, positive_len, dim)?;
+        if guide_count != 0 {
+            ensure!(!guides.is_null(), "Missing frame guides");
+            let end = latent_pixel_starts(frames)[frames];
+            let mut keyframes = Vec::with_capacity(guide_count);
+            for guide in std::slice::from_raw_parts(guides, guide_count) {
+                ensure!(
+                    (guide.frame as f64) < end
+                        && !guide.data.is_null()
+                        && guide.len == video_len / frames,
+                    "Invalid MiniMax frame guide at frame {}",
+                    guide.frame
+                );
+                keyframes.push(H3Keyframe {
+                    resolved_frame_index: guide.frame as f64,
+                    video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
+                    vt: 1,
+                    lat_h: height,
+                    lat_w: width,
+                    audio_latent: None,
+                    rt: 0,
+                });
+            }
+            pos = pos.with_h3_ext(H3UnifiedCondExt {
+                h3_cond: H3Conditioning {
+                    keyframes,
+                    seed,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
         let neg = if negative.is_null() && negative_len == 0 && cfg == 1.0 {
             None
         } else {

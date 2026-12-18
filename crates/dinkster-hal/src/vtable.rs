@@ -309,6 +309,9 @@ pub struct HalDriverVtable {
     pub set_external_inproc_bytes: unsafe fn(device_ordinal: i32, bytes: usize),
     pub invalidate_pressure_poll: unsafe fn(ctx: *mut RawCudaCtx),
     pub device_uuid: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, out: *mut u8) -> i32>,
+    pub context_bytes: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, growth_only: i32) -> usize>,
+    pub idle_context_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
+    pub process_vram_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
 }
 
 unsafe fn cpu_capabilities(_ctx: *mut RawCudaCtx) -> BackendCapabilities {
@@ -431,6 +434,9 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     set_external_inproc_bytes: stub_set_external_inproc_bytes,
     invalidate_pressure_poll: stub_invalidate_pressure_poll,
     device_uuid: None,
+    context_bytes: None,
+    idle_context_bytes: None,
+    process_vram_bytes: None,
 };
 
 /// The CPU backend: host memory as device memory, and work that runs when it is called. See
@@ -491,6 +497,9 @@ mod cuda_ffi {
         fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
         fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
         fn dk_cuda_device_uuid(ctx: *mut RawCudaCtx, out: *mut u8) -> i32;
+        fn dk_cuda_context_bytes(ctx: *mut RawCudaCtx, growth_only: i32) -> usize;
+        fn dk_cuda_idle_context_bytes(ordinal: i32) -> usize;
+        fn dk_cuda_process_vram_bytes(ordinal: i32) -> usize;
         fn dk_cuda_init_device(
             device_ordinal: i32,
             budget_bytes: usize,
@@ -895,6 +904,9 @@ mod cuda_ffi {
         set_external_inproc_bytes: w_set_ext_inproc,
         invalidate_pressure_poll: w_invalidate_poll,
         device_uuid: Some(dk_cuda_device_uuid),
+        context_bytes: Some(dk_cuda_context_bytes),
+        idle_context_bytes: Some(dk_cuda_idle_context_bytes),
+        process_vram_bytes: Some(dk_cuda_process_vram_bytes),
     };
 
     unsafe fn w_clone_lane(parent: *mut RawCudaCtx, out: *mut *mut RawCudaCtx) -> i32 {
@@ -2216,7 +2228,7 @@ static HAL_VTABLES: [AtomicPtr<HalDriverVtable>; 6] = [
     AtomicPtr::new((&CPU_HAL_VTABLE as *const HalDriverVtable).cast_mut()),
 ];
 
-pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1218;
+pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1219;
 
 /// Versioned C-ABI bundle exported by `libdinkster_driver.so` / `dinkster_driver.dll` via
 /// `dk_driver_get_abi_bundle()`, carrying all 6 backend `HalDriverVtable` and `KernelVtable`

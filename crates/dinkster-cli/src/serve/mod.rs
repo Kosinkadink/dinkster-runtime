@@ -1200,6 +1200,7 @@ impl DaemonState {
             "model_allocated_vmm_bytes": self.model_vmm_bytes(),
             "peak_vmm_bytes": peak_vmm,
             "hardware_vram_delta_bytes": hw_delta,
+            "process_vram_bytes": mem_tel.process_vram_bytes,
             "free_hardware_vram_bytes": hw_free,
             "cached_stage_count": stages.len(),
             "qwen3vl_prefix_cache_entries": total_prefix_entries,
@@ -2251,16 +2252,6 @@ impl DaemonState {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.5) as f32;
 
-                let has_ctrl_req = req
-                    .get("control_slots")
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false);
-                let h3_headroom = if has_ctrl_req {
-                    (2816 << 20).min(self.budget_bytes / 4)
-                } else {
-                    DEFAULT_HEADROOM_BYTES
-                };
                 let cache_hit = self.h3_engines.contains_key(&digest);
                 if !cache_hit {
                     let est_s = text_len + vid_t * (lat_h / 2).max(1) * (lat_w / 2).max(1) + aud_t + 256;
@@ -2274,7 +2265,7 @@ impl DaemonState {
                         4,
                         &attn_cfg,
                         None,
-                        h3_headroom,
+                        0,
                     )?;
                     self.h3_engines.insert(
                         digest.clone(),
@@ -2286,7 +2277,7 @@ impl DaemonState {
                     );
                 } else if let Some(st) = self.h3_engines.get_mut(&digest) {
                     if st.engine.is_parked() {
-                        st.engine.resume_on_gpu(h3_headroom)?;
+                        st.engine.resume_on_gpu(0)?;
                     }
                 }
 
@@ -2322,18 +2313,6 @@ impl DaemonState {
                             .context("MiniMax-H3 Fun control_slot requires 'hint' tensor")?;
                         let (c_canon, c_dig) = compute_asset_digest(ckpt_p)?;
                         if !self.h3_fun_control_engines.contains_key(&c_dig) {
-                            let avail = be
-                                .vram_budget_bytes()
-                                .saturating_sub(be.allocated_vram_bytes());
-                            let mut parked_h3_for_ctrl = false;
-                            if avail < (2688 << 20) {
-                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
-                                    if !hst.engine.is_parked() {
-                                        hst.engine.park_to_host()?;
-                                        parked_h3_for_ctrl = true;
-                                    }
-                                }
-                            }
                             let fc_eng = MiniMaxH3FunControlEngine::load(&be, &c_canon)?;
                             self.h3_fun_control_engines.insert(
                                 c_dig.clone(),
@@ -2343,31 +2322,9 @@ impl DaemonState {
                                     engine: fc_eng,
                                 },
                             );
-                            if parked_h3_for_ctrl {
-                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
-                                    hst.engine.resume_on_gpu(512 << 20)?;
-                                }
-                            }
                         } else if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
                             if cst.engine.is_parked() {
-                                let avail = be
-                                    .vram_budget_bytes()
-                                    .saturating_sub(be.allocated_vram_bytes());
-                                let mut parked_h3_for_ctrl = false;
-                                if avail < (2688 << 20) {
-                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
-                                        if !hst.engine.is_parked() {
-                                            hst.engine.park_to_host()?;
-                                            parked_h3_for_ctrl = true;
-                                        }
-                                    }
-                                }
-                                cst.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
-                                if parked_h3_for_ctrl {
-                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
-                                        hst.engine.resume_on_gpu(512 << 20)?;
-                                    }
-                                }
+                                cst.engine.resume_on_gpu(0)?;
                             }
                         }
                         let c_in = match spec.hint_shape.as_slice() {

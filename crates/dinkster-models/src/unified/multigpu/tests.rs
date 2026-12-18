@@ -2,8 +2,11 @@ use super::*;
 use dinkster_nn::runtime_ext::ContextFuseKind;
 
 struct Rank {
+    index: usize,
+    controlled: bool,
     backend: Arc<CudaBackend>,
     calls: Vec<(usize, usize, bool, bool)>,
+    preparations: usize,
     start: usize,
     active: bool,
 }
@@ -26,6 +29,7 @@ impl ParkableStage for Rank {
 impl DiffusionModel for Rank {
     fn set_active_sample_sigmas(&mut self, _: &[f32], _: &[f32]) {
         assert!(!self.active, "previous sample still holds scratch");
+        self.preparations += 1;
         self.active = true;
     }
 
@@ -118,6 +122,16 @@ impl DiffusionModel for Rank {
         unreachable!()
     }
     fn clear_adapter_hooks(&mut self) {}
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        if self.index == 0 {
+            bail!("control does not fit on rank zero");
+        }
+        self.controlled = true;
+        Ok(slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.controlled = false;
+    }
     fn update_hook_step_scales(
         &mut self,
         _: f32,
@@ -183,7 +197,7 @@ impl DiffusionModel for Rank {
         self.calls.push((self.start, shape.f, cond.is_uncond_lane, carry));
         let offset =
             self.start as f32 + tile.0 + tile.1 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
-        let predict = |x: &f32| x * sigma + offset;
+        let predict = |x: &f32| x * sigma + offset + if self.controlled { 1.0 } else { 0.0 };
         Ok((
             video.iter().map(predict).collect(),
             audio.iter().map(predict).collect(),
@@ -192,10 +206,13 @@ impl DiffusionModel for Rank {
 }
 
 fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
-    let workgroup = PersistentDiffusionWorkgroup::spawn(workers, |_| {
+    let workgroup = PersistentDiffusionWorkgroup::spawn(workers, |index| {
         let rank = Rank {
+            index,
+            controlled: false,
             backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
             calls: Vec::new(),
+            preparations: 0,
             start: 0,
             active: false,
         };
@@ -244,6 +261,10 @@ fn guidance_preserves_both_streams_on_one_and_two_workers() -> Result<()> {
         assert_eq!((video.len(), audio.len()), (24, 32));
         assert!(video.iter().all(|v| (v - 0.9).abs() < 1e-5));
         assert!(audio.iter().all(|v| (v - 0.6).abs() < 1e-5));
+        if workers == 2 {
+            assert!(group.attach_control_slots(vec![ControlSlotSpec::default()]).is_err());
+            assert_eq!(eval(&[-0.2; 32])?, (video, audio));
+        }
     }
     Ok(())
 }
@@ -319,8 +340,11 @@ fn forced_guidance_keeps_spatial_tiles() -> Result<()> {
 fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> {
     let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
     let rank = || Rank {
+        index: 0,
+        controlled: false,
         backend: backend.clone(),
         calls: Vec::new(),
+        preparations: 0,
         start: 0,
         active: false,
     };
@@ -410,12 +434,68 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
 }
 
 #[test]
+fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<()> {
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    for (length, warmup, cfg, peer) in [
+        (39, 1, 1.0, true),
+        (39, 3, 2.0, false),
+        (39, 4, 2.0, false),
+        (56, 0, 2.0, false),
+        (73, 0, 2.0, false),
+        (0, 0, 1.000002, true),
+        (0, 0, 1.0000005, false),
+        (39, 2, 1.0, true),
+    ] {
+        let layers = (length > 0).then(|| {
+            WindowPlanLayer::minimax_h3_real_frames(length, 22, ContextFuseKind::Pyramid, warmup, 5)
+        });
+        group.sample_f32(
+            MultiGpuDiffusionMode::Auto,
+            &CFGGuider {
+                cfg_scale: cfg,
+                sampler: SamplerKind::ResMultistep,
+                ..Default::default()
+            },
+            vec![0.4; 136],
+            vec![-0.2; 184],
+            DiffusionTensorShape::bcfhw(1, 2, 17, 2, 2),
+            92,
+            &[1., 0.7, 0.3, 0.],
+            &cond,
+            Some(&cond),
+            layers.as_slice(),
+        )?;
+        group.workgroup.with_ranks(|ranks| {
+            for (index, rank) in ranks.iter_mut().enumerate() {
+                let probe = (rank.model.as_mut() as &mut dyn std::any::Any)
+                    .downcast_mut::<Rank>()
+                    .unwrap();
+                let expected = index == 0 || peer;
+                assert_eq!(probe.preparations, usize::from(expected));
+                assert_eq!(!probe.calls.is_empty(), expected);
+                probe.preparations = 0;
+                probe.calls.clear();
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
     let mut resident = engine(2)?;
     let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
     let rank = || Rank {
+        index: 0,
+        controlled: false,
         backend: backend.clone(),
         calls: Vec::new(),
+        preparations: 0,
         start: 0,
         active: false,
     };

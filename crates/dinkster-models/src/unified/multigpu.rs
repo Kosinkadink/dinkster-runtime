@@ -62,6 +62,42 @@ fn split_guidance<T>(
     }
 }
 
+/// Auto selects window dispatch even when the configured window covers the clip.
+/// Only joint steps can distribute windows; sequential carry stays on rank zero.
+pub fn automatic_av_ranks(
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+    steps: usize,
+    cfg: f32,
+    has_negative: bool,
+    layers: &[WindowPlanLayer],
+    available: usize,
+) -> Result<usize> {
+    if layers.is_empty() {
+        let split = split_guidance(
+            MultiGpuDiffusionMode::Auto,
+            available,
+            cfg,
+            has_negative.then_some(&()),
+            false,
+        )?;
+        return Ok(1 + usize::from(split.is_some()));
+    }
+    let plan = CompositeWindowPlan::compile(
+        FamilyMediaDescriptor::minimax_h3_av(),
+        shape.to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
+        aud_t,
+        layers.to_vec(),
+    )?;
+    Ok(
+        if plan.is_active() && plan.warmup_config().sequential_steps < steps {
+            available
+        } else {
+            1
+        },
+    )
+}
+
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
 #[derive(Clone, Copy, Debug)]
 pub enum StepInput {
@@ -402,15 +438,18 @@ impl UniversalMultiGpuEngine {
 
     pub fn attach_adapter_hooks(&self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
         let n = hooks.len();
-        self.workgroup.broadcast_mut(move |_rank, eng| {
+        if n == 0 {
+            self.clear_adapter_hooks()?;
+            return Ok(0);
+        }
+        if let Err(error) = self.workgroup.broadcast_mut(move |_rank, eng| {
             eng.model.backend().bind_thread();
-            if hooks.is_empty() {
-                eng.model.clear_adapter_hooks();
-            } else {
-                eng.model.attach_adapter_hooks(hooks.clone())?;
-            }
+            eng.model.attach_adapter_hooks(hooks.clone())?;
             Ok(())
-        })?;
+        }) {
+            self.clear_adapter_hooks().with_context(|| format!("Failed to clear adapters after {error:#}"))?;
+            return Err(error);
+        }
         Ok(n)
     }
 
@@ -424,15 +463,18 @@ impl UniversalMultiGpuEngine {
 
     pub fn attach_control_slots(&self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
         let n = slots.len();
-        self.workgroup.broadcast_mut(move |_rank, eng| {
+        if n == 0 {
+            self.clear_control_slots()?;
+            return Ok(0);
+        }
+        if let Err(error) = self.workgroup.broadcast_mut(move |_rank, eng| {
             eng.model.backend().bind_thread();
-            if slots.is_empty() {
-                eng.model.clear_control_slots();
-            } else {
-                eng.model.attach_control_slots(slots.clone())?;
-            }
+            eng.model.attach_control_slots(slots.clone())?;
             Ok(())
-        })?;
+        }) {
+            self.clear_control_slots().with_context(|| format!("Failed to clear controls after {error:#}"))?;
+            return Err(error);
+        }
         Ok(n)
     }
 
@@ -573,7 +615,23 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
     ) -> Result<GuiderSampleResult> {
-        let mut result = self.workgroup.with_ranks(|ranks| {
+        let available = self.workgroup.world_size();
+        let active = if matches!(mode, MultiGpuDiffusionMode::Auto)
+            && self.family_kind == DiffusionFamilyKind::MiniMaxH3
+        {
+            automatic_av_ranks(
+                shape,
+                aud_t,
+                sigmas.len().saturating_sub(1),
+                guider.cfg_scale,
+                neg_cond.is_some(),
+                window_layers,
+                available,
+            )?
+        } else {
+            available
+        };
+        let mut result = self.workgroup.with_active_ranks(active, |ranks| {
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
             sample_diffusion_gang_borrowed_f32(
                 &mut models,

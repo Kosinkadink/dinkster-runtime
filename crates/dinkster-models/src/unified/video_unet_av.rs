@@ -2243,19 +2243,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
     }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
-        let temp_park = !self.engine.is_parked() && avail < (1024 << 20);
-        if temp_park {
-            self.engine.park_to_host()?;
-        }
-        let res = self.engine.attach_adapter_hooks(hooks);
-        if temp_park {
-            self.engine.resume_on_gpu(512 << 20)?;
-        }
-        res
+        self.engine.attach_adapter_hooks(hooks)
     }
 
     fn clear_adapter_hooks(&mut self) {
@@ -2283,20 +2271,10 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
 
     fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
         self.clear_control_slots();
-        if slots.is_empty() {
-            return Ok(0);
-        }
-        let needed_vmm = slots.len() * (2560 << 20);
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
-        let temp_park = !self.engine.is_parked() && avail < needed_vmm;
-        if temp_park {
-            self.engine.park_to_host()?;
-        }
-        let load_res = (|| -> Result<()> {
-            for spec in slots {
+        // A failed load must not leave a subset of the controls active on retry.
+        self.fun_slots = slots
+            .into_iter()
+            .map(|spec| {
                 let ckpt = spec
                     .ckpt_path
                     .as_ref()
@@ -2315,21 +2293,16 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 MiniMaxH3FunControlEngine::check_hint(hint.len(), hint_shape)?;
                 let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
                 let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
-                self.fun_slots.push(Box::new(H3FunLoadedSlot {
+                Ok(Box::new(H3FunLoadedSlot {
                     engine: fc_eng,
                     table,
                     envelope: spec.envelope,
                     hint,
                     hint_shape,
                     prepared_window: None,
-                }));
-            }
-            Ok(())
-        })();
-        if temp_park {
-            self.engine.resume_on_gpu(768 << 20)?;
-        }
-        load_res?;
+                }))
+            })
+            .collect::<Result<_>>()?;
         Ok(self.fun_slots.len())
     }
 

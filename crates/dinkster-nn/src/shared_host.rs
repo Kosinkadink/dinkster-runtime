@@ -101,7 +101,7 @@ impl AccountedHostBuffer {
         Arc::new(Self::owned(buf))
     }
 
-    fn for_repack(bytes: usize) -> Result<Self> {
+    pub(crate) fn for_repack(bytes: usize) -> Result<Self> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
         buf.use_ordinary_pages();
         Ok(Self::owned(buf))
@@ -119,6 +119,10 @@ impl AccountedHostBuffer {
     #[inline]
     pub fn inner(&self) -> &PinnedHostBuffer {
         &self.buf
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_mut_slice()
     }
 
     #[inline]
@@ -537,6 +541,10 @@ impl SharedHostWeights {
     }
 
     pub fn set_host_block(&self, i: usize, len: usize, buf: PinnedHostBuffer) {
+        self.set_accounted_block(i, len, AccountedHostBuffer::owned(buf));
+    }
+
+    pub(crate) fn set_accounted_block(&self, i: usize, len: usize, buf: AccountedHostBuffer) {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.packed_len = len;
         if !slot.evicted_to_disk && !slot.pieces.is_empty() && slot.host_start() == 0 {
@@ -545,7 +553,7 @@ impl SharedHostWeights {
         slot.pieces = vec![SharedHostPiece {
             start: 0,
             len,
-            buf: AccountedHostBuffer::new(buf),
+            buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
     }
@@ -696,7 +704,11 @@ impl SharedHostWeights {
                         "weight block {i} was given back with a merge in it and is read before the merge was made again"
                     );
                 }
-                let need_from = if slot.evicted_to_disk || slot.pieces.is_empty() {
+                // A grant covers a packed block once. Keeping the full mapping
+                // avoids a second tail allocation while the pack is still live.
+                let need_from = if self.admission_holds.load(Ordering::Acquire) != 0 {
+                    0
+                } else if slot.evicted_to_disk || slot.pieces.is_empty() {
                     from
                 } else {
                     from.min(slot.host_start())
@@ -753,11 +765,15 @@ impl SharedHostWeights {
         HostRamPool::global().ensure_host_ram_budget(est_need, self.id);
 
         let pack = repacker.open()?;
+        let backend = self.attached_backends.lock().unwrap().iter().find_map(Weak::upgrade);
         // Charge each mapping before packing: parallel readers can hold a whole
         // checkpoint here before any of the finished blocks enter their slots.
         let repacked: Vec<Result<(usize, usize, usize, AccountedHostBuffer)>> = missing
             .par_iter()
             .map(|&(i, need_from, cap_i)| {
+                if let Some(be) = &backend {
+                    be.bind_thread();
+                }
                 let mut tmp = AccountedHostBuffer::for_repack(cap_i)?;
                 let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap_i]);
                 pack(i, &mut sw)?;
@@ -840,6 +856,43 @@ impl SharedHostWeights {
             );
         }
         Ok(extract_slices(&slot, from, req_to))
+    }
+
+    /// A pageable staging block can be replaced as soon as the HAL has
+    /// copied its bytes. Never expose it as a pinned asynchronous DMA source.
+    pub(crate) fn staged_slices(
+        &self, i: usize, from: usize, to: usize,
+        staging: &Mutex<Option<(usize, Arc<AccountedHostBuffer>)>>,
+    ) -> Result<Vec<HostSliceHandle>> {
+        let slot = self.blocks[i].lock().unwrap();
+        let to = to.min(slot.packed_len);
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        if slot.covers(from, to) {
+            return Ok(extract_slices(&slot, from, to));
+        }
+        if slot.dirty_host_mutation || slot.merge_lost {
+            bail!("cannot stage modified block {i} from its base checkpoint");
+        }
+        let cap = slot.cap_bytes;
+        let len = slot.packed_len;
+        drop(slot);
+        let mut cache = staging.lock().unwrap();
+        if cache.as_ref().map(|(idx, _)| *idx) != Some(i) {
+            *cache = None;
+            let repacker = self.repacker.read().unwrap().clone().context("missing checkpoint backing")?;
+            let pack = repacker.open()?;
+            let mut tmp = AccountedHostBuffer::for_repack(cap)?;
+            let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap]);
+            pack(i, &mut sw)?;
+            if sw.len() != len {
+                bail!("repacked block {i} changed size");
+            }
+            HostRamPool::global().note_reload(len);
+            *cache = Some((i, Arc::new(tmp)));
+        }
+        Ok(vec![HostSliceHandle { buf: cache.as_ref().unwrap().1.clone(), range: from..to }])
     }
 
     /// Creates a private deep copy of `self` when `MergedHost` static LoRA is about to mutate
@@ -1033,6 +1086,9 @@ impl HostRamReclaimer for SharedHostWeights {
         if self.is_active_in_dma() || self.attached_arenas.load(Ordering::Acquire) != 1 {
             return 0;
         }
+        // A partial copy cannot be credited toward a whole-block reload.
+        let whole_only = self.attached_backends.lock().unwrap().iter()
+            .filter_map(Weak::upgrade).any(|be| be.requires_host_grants());
         let mut freed = 0usize;
         for blk in &self.blocks {
             if freed >= target_bytes {
@@ -1064,7 +1120,7 @@ impl HostRamReclaimer for SharedHostWeights {
                     break;
                 }
             }
-            if freed < target_bytes {
+            if !whole_only && freed < target_bytes {
                 if let Some(first) = slot.pieces.first() {
                     if first.start < res
                         && res < first.start + first.len
@@ -1464,9 +1520,9 @@ mod tests {
         if be.kind() != dinkster_hal::BackendKind::Cuda {
             return;
         }
-        be.set_budget_bytes(be.allocated_vram_bytes() + (256 << 20));
+        be.set_budget_bytes(be.allocated_vram_bytes() + (384 << 20));
         let num_blocks = 6usize;
-        let block_bytes = 8 << 20;
+        let block_bytes = 40 << 20;
         let caps = vec![block_bytes + 4096; num_blocks];
         let ckpt = make_temp_ckpt("given_back", num_blocks, block_bytes, 0x77);
 
@@ -1515,7 +1571,38 @@ mod tests {
         assert_eq!(sh.held_host_bytes(), 0);
         assert!(be.reclaim_physical_vram(1 << 30) > 0);
         assert_eq!(sh.held_host_bytes(), 0);
+        // The reload grant covers one rounded mapping, not the entire checkpoint.
+        let staging = caps[0].next_multiple_of(2 << 20);
+        be.set_host_staging_bytes(0, staging);
+        be.set_budget_bytes(be.allocated_vram_bytes() + (244 << 20));
+        HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, num_blocks);
+        assert!(HostRamPool::global().stats().peak_held_host_bytes <= held_before + staging);
+        let streamed = num_blocks - s.num_resident();
+        assert!(streamed > 0 && streamed < num_blocks);
+        HostRamPool::global().reset_stats();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, streamed);
+        assert_eq!(sh.held_host_bytes(), 0);
+
+        // A model can advertise adapter support without having any patches applied.
+        s.register_static_lora_sites(Vec::new());
+        assert!(s.park_to_pinned_host().unwrap() > 0);
+        assert_eq!(sh.held_host_bytes(), 0);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+
+        // The first block now has a RAM copy. Keeping it on the device instead
+        // of a missing block would force one extra repack on every pass.
+        assert!(be.reclaim_physical_vram(1 << 30) > 0);
+        be.set_host_staging_bytes(0, 2 * staging);
+        sh.ensure_ranges_in_ram(&[(0, 0, block_bytes)]).unwrap();
+        HostRamPool::global().reset_stats();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, num_blocks - 1);
+        HostRamPool::global().reset_stats();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, streamed - 1);
         drop(s);
         let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
     }

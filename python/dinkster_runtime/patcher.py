@@ -43,6 +43,7 @@ class _PoolResidency(ctypes.Structure):
         ("device_pool", ctypes.c_uint64),
         ("held", ctypes.c_uint64 * len(_POOL_USES)),
         ("spare_bytes", ctypes.c_uint64),
+        ("shared_context_bytes", ctypes.c_uint64),
     ]
 
 
@@ -89,6 +90,34 @@ _HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
 _CANCEL_PROBE = ctypes.CFUNCTYPE(ctypes.c_bool)
 
 
+class _FrameGuide(ctypes.Structure):
+    _fields_ = [
+        ("frame", ctypes.c_size_t),
+        ("data", ctypes.POINTER(ctypes.c_float)),
+        ("length", ctypes.c_size_t),
+    ]
+
+
+# Rust shares the callback across a device pool. A sibling backend or an
+# in-flight allocation can outlive the Python handle that installed it.
+_RECLAIM_CALLBACKS: dict[int, Any] = {}
+_RECLAIM_OWNERS: weakref.WeakValueDictionary[int, DinksterBackend] = weakref.WeakValueDictionary()
+
+
+def _device_reclaimer(ordinal: int) -> Any:
+    def guarded(nbytes: int) -> int:
+        owner = _RECLAIM_OWNERS.get(ordinal)
+        if owner is None or not owner._handle:
+            return 0
+        try:
+            return max(int(owner._host_reclaim(int(nbytes))), 0)
+        except Exception:
+            logging.exception("dinkster-runtime: freeing the application's device memory failed")
+            return 0
+
+    return _RECLAIM_CALLBACKS.setdefault(ordinal, _HOST_RECLAIM_FN(guarded))
+
+
 def _get_ffi() -> ctypes.CDLL:
     global _LIB_CACHE
     if _LIB_CACHE is not None:
@@ -125,7 +154,14 @@ def _get_ffi() -> ctypes.CDLL:
     if hasattr(lib, "dk_backend_resize_budget"):
         lib.dk_backend_resize_budget.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.dk_backend_resize_budget.restype = ctypes.c_size_t
-    if hasattr(lib, "dk_h3_host_capacities"):
+    if hasattr(lib, "dk_h3_frame_host_layout"):
+        lib.dk_h3_frame_host_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+        lib.dk_h3_frame_host_layout.restype = ctypes.c_size_t
+        lib.dk_h3_frame_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.dk_h3_frame_encoder_create.restype = ctypes.c_void_p
+        lib.dk_h3_frame_weight_owners.argtypes = [ctypes.c_void_p]
+        lib.dk_h3_frame_weight_owners.restype = ctypes.c_void_p
+    if hasattr(lib, "dk_h3_host_layout"):
         for fn in (lib.dk_diffusion_weight_owners, lib.dk_qwen3vl_weight_owners):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = ctypes.c_void_p
@@ -136,8 +172,16 @@ def _get_ffi() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
         ]
         lib.dk_host_weights_hold.restype = ctypes.c_void_p
-        lib.dk_h3_host_capacities.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t)]
-        lib.dk_h3_host_capacities.restype = ctypes.c_size_t
+        lib.dk_h3_host_layout.argtypes = [
+            ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.dk_h3_host_layout.restype = ctypes.c_size_t
+        lib.dk_h3_projection_bytes.argtypes = [ctypes.c_void_p]
+        lib.dk_h3_projection_bytes.restype = ctypes.c_size_t
+        lib.dk_h3_missing_row_bytes.argtypes = [ctypes.c_void_p]
+        lib.dk_h3_missing_row_bytes.restype = ctypes.c_size_t
+        lib.dk_backend_set_host_staging.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        lib.dk_backend_set_host_staging.restype = None
         lib.dk_h3_hold_schedule.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
             ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
@@ -155,6 +199,11 @@ def _get_ffi() -> ctypes.CDLL:
     if hasattr(lib, "dk_backend_pool_residency"):
         lib.dk_backend_pool_residency.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PoolResidency), ctypes.c_size_t]
         lib.dk_backend_pool_residency.restype = ctypes.c_int32
+        lib.dk_idle_context_bytes.argtypes = [ctypes.c_int32]
+        lib.dk_idle_context_bytes.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_last_process_vram_bytes"):
+        lib.dk_last_process_vram_bytes.argtypes = [ctypes.c_int32]
+        lib.dk_last_process_vram_bytes.restype = ctypes.c_size_t
 
     if hasattr(lib, "dk_backend_memory_telemetry"):
         lib.dk_backend_memory_telemetry.argtypes = [
@@ -727,14 +776,20 @@ def _get_ffi() -> ctypes.CDLL:
         windows.restype = ctypes.c_int32
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
+    lib.dk_h3_sampling_ranks.argtypes = [
+        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p,
+        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+    ]
+    lib.dk_h3_sampling_ranks.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_empty_av_f32_with_cancel.argtypes = [
+    lib.dk_sample_guided_av_f32_with_cancel.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p, ctypes.c_char_p,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t,
+        ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
     ]
-    lib.dk_sample_empty_av_f32_with_cancel.restype = ctypes.c_int32
+    lib.dk_sample_guided_av_f32_with_cancel.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1163,6 +1218,19 @@ class DinksterBackend:
     def allocated_vmm_bytes(self) -> int:
         return int(self._lib.dk_backend_allocated_vram_bytes(self._handle))
 
+    @staticmethod
+    def idle_context_bytes(ordinal: int) -> int:
+        return int(_get_ffi().dk_idle_context_bytes(ordinal))
+
+    @staticmethod
+    def last_process_vram_bytes(ordinal: int) -> int | None:
+        """Read the last accounting sample without touching a live backend."""
+        read = getattr(_get_ffi(), "dk_last_process_vram_bytes", None)
+        if read is None:
+            return None
+        value = read(ordinal)
+        return None if value == ctypes.c_size_t(-1).value else value
+
     @property
     def hardware_delta_bytes(self) -> int:
         return int(self._lib.dk_backend_hardware_delta_bytes(self._handle))
@@ -1173,7 +1241,8 @@ class DinksterBackend:
         CPU device-pool allocations count as RAM separately from the host pool.
         Group GPUs across workers by UUID. Within a worker keep the newest
         revision per pool, counting the host pool once across all devices.
-        Device bytes include spares and all six usage categories.
+        Device bytes include spares and all six usage categories. Add the
+        shared context charge once per device for the worker footprint.
         """
         if not hasattr(self._lib, "dk_backend_pool_residency"):
             raise RuntimeError("The native library does not support pool residency")
@@ -1190,6 +1259,7 @@ class DinksterBackend:
             "host_bytes": snap.host_bytes,
             "device_pool": snap.device_pool,
             "device_bytes": sum(snap.held) + snap.spare_bytes,
+            "shared_context_bytes": snap.shared_context_bytes,
             "spare_bytes": snap.spare_bytes,
             **dict(zip(_POOL_USES, snap.held)),
         }
@@ -1211,7 +1281,7 @@ class DinksterBackend:
         self._lib.dk_backend_reset_peak_stats(self._handle)
 
     def memory_telemetry(self) -> dict[str, Any]:
-        """WDDM / D3DKMT Local vs NonLocal (Shared GPU Memory) and pinned host telemetry."""
+        """Process VRAM includes other allocators and is None without a driver measurement."""
         if not hasattr(self._lib, "dk_backend_memory_telemetry"):
             return {}
         names = (
@@ -1225,12 +1295,15 @@ class DinksterBackend:
             "free_hardware_vram_bytes",
             "pinned_host_bytes",
             "pinned_quota_bytes",
+            "process_vram_bytes",
         )
         values = (ctypes.c_uint64 * len(names))()
         count = int(self._lib.dk_backend_memory_telemetry(self._handle, values, len(names)))
-        if count != len(names):
+        if count < len(names) - 1:
             return {}
         out: dict[str, Any] = dict(zip(names, (int(v) for v in values)))
+        if count < len(names) or out["process_vram_bytes"] == (1 << 64) - 1:
+            out["process_vram_bytes"] = None
         mode_map = {0: "none", 1: "windows_d3dkmt", 2: "wsl2_dxg_d3dkmt"}
         out["wddm_mode"] = mode_map.get(int(out["wddm_mode_code"]), "none")
         return out
@@ -1284,16 +1357,14 @@ class DinksterBackend:
         """Sets what the backend calls when an allocation is refused while a model runs:
         `reclaim(nbytes)` frees device memory the application holds and returns the bytes freed.
         """
+        self._host_reclaim = reclaim
+        _RECLAIM_OWNERS[self.device_ordinal] = self
+        self._lib.dk_backend_set_host_reclaimer(self._handle, _device_reclaimer(self.device_ordinal))
 
-        def guarded(nbytes: int) -> int:
-            try:
-                return max(int(reclaim(int(nbytes))), 0)
-            except Exception:
-                logging.exception("dinkster-runtime: freeing the application's device memory failed")
-                return 0
-
-        self._host_reclaim_cb = _HOST_RECLAIM_FN(guarded)
-        self._lib.dk_backend_set_host_reclaimer(self._handle, self._host_reclaim_cb)
+    def set_host_staging(self, nbytes: int | None, cache: int | None) -> None:
+        if any(n is not None and n < 0 for n in (nbytes, cache)):
+            raise MemoryError("Host grant cannot cover persistent allocations")
+        self._lib.dk_backend_set_host_staging(self._handle, -1 if nbytes is None else nbytes, -1 if cache is None else cache)
 
     def resize_budget(self, nbytes: int) -> int:
         """Apply a new total byte limit while idle, parking weights if needed."""
@@ -1585,8 +1656,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         req_s_len: int = 0,
         req_embed_rows: int = 0,
         req_t_slots: int = 0,
-        window_meta: dict[str, Any] | None = None,
-        vid_t: int = 0,
     ) -> None:
         if self._handle is not None:
             return
@@ -1600,14 +1669,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             ts_ptr = ctypes.POINTER(ctypes.c_float)()
             ts_len = 0
 
-        extra_hr = self._extra_vmm_headroom_bytes
-        if extra_hr == 0 and window_meta is not None and getattr(self.backend, "budget_gib", 24.0) >= 11.0:
-            ctx_len = max(1, int(window_meta.get("context_length", 17)))
-            ov = min(ctx_len - 1, int(window_meta.get("context_overlap", 5)))
-            step = max(1, ctx_len - ov)
-            est_windows = max(2, (max(vid_t, ctx_len) + step - 1) // step + 1)
-            extra_hr = est_windows * (64 << 20)
-
         self._handle = self._lib.dk_h3_engine_create(
             self.backend._handle,
             self._ckpt_b,
@@ -1619,7 +1680,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             attn_b,
             ts_ptr,
             ts_len,
-            extra_hr,
+            self._extra_vmm_headroom_bytes,
         )
         if not self._handle:
             _raise_last_err(self._lib, "dk_h3_engine_create")
@@ -1778,8 +1839,6 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             req_s_len=capacity,
             req_embed_rows=capacity,
             req_t_slots=max(8, 4 + 2 * references),
-            window_meta=window_meta,
-            vid_t=vid_t,
         )
         self._ensure_resumed_for_forward()
 
@@ -4659,21 +4718,13 @@ def patch_dinkster_model(
                 oh = int(v_sh[3]) if len(v_sh) >= 5 else 45
                 ow = int(v_sh[4]) if len(v_sh) >= 5 else 80
                 at = int(a_sh[-1]) if len(a_sh) >= 1 else 250
-                wm = None
                 cur_ch = m_opts.get("context_handler")
-                if cur_ch is not None and hasattr(cur_ch, "context_length"):
-                    wm = {
-                        "context_length": int(cur_ch.context_length),
-                        "context_overlap": int(cur_ch.context_overlap),
-                    }
-                eff_t = min(vt, wm["context_length"] + 1) if wm else vt
+                eff_t = min(vt, int(getattr(cur_ch, "context_length", vt)) + 1)
                 est_s = ((eff_t * ((oh + 1) // 2) * ((ow + 1) // 2) + at + 8192 + 127) // 128) * 128
                 engine._ensure_loaded(
                     req_s_len=est_s,
                     req_embed_rows=est_s,
                     req_t_slots=12,
-                    window_meta=wm,
-                    vid_t=vt,
                 )
 
         return model.model, conds, aux_models
@@ -5218,7 +5269,9 @@ class _MultiGpuDiffusionEngine(_AssignedDiffusionEngine):
 
 
 @contextmanager
-def hold_host_weights(models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder]) -> Iterator[int]:
+def hold_host_weights(
+    models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder | DinksterMiniMaxFrameEncoder],
+) -> Iterator[int]:
     """Protect existing backing across admission, counting shared owners once."""
     lib = _get_ffi()
     owners = (ctypes.c_void_p * len(models))(*(model._weight_owners for model in models))
@@ -5236,21 +5289,38 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
     _family = "diffusion"
 
     @staticmethod
-    def host_capacities(checkpoint: str | Path, *, encoder: bool) -> tuple[int, int]:
-        """Packed host weights and temporary unpruned projection weights, in bytes."""
+    def sampling_ranks(
+        devices: int, steps: int, cfg: float, windows: dict[str, Any] | None,
+        video: Sequence[int], audio: Sequence[int],
+    ) -> int:
+        """Plan from latent shapes before opening a backend or reading sample data."""
+        if (len(video) != 5 or tuple(video[:2]) != (1, 24) or len(audio) != 4
+                or tuple(audio[:3]) != (1, 32, 2) or min(*video[2:], audio[3]) < 1):
+            raise ValueError("Expected MiniMax H3 AV shapes")
         lib = _get_ffi()
-        temporary = ctypes.c_size_t()
-        size = lib.dk_h3_host_capacities(str(checkpoint).encode(), encoder, ctypes.byref(temporary))
+        count = lib.dk_h3_sampling_ranks(
+            devices, steps, cfg, json.dumps(windows or {}).encode(), *video[2:], audio[3],
+        )
+        if not count:
+            _raise_last_err(lib, "dk_h3_sampling_ranks")
+        return count
+
+    @staticmethod
+    def host_capacities(checkpoint: str | Path, *, encoder: bool) -> tuple[int, int, int, int, int]:
+        """Persistent capacity, then total and largest for projections and streamed weights."""
+        lib = _get_ffi()
+        layout = (ctypes.c_size_t * 4)()
+        size = lib.dk_h3_host_layout(str(checkpoint).encode(), encoder, layout)
         if not size:
-            _raise_last_err(lib, "dk_h3_host_capacities")
-        return int(size), temporary.value
+            _raise_last_err(lib, "dk_h3_host_layout")
+        return int(size), layout[0], layout[1], layout[2], layout[3]
 
     @staticmethod
     @contextmanager
     def hold_schedule(
         resident: DinksterDiffusionSampler | None, steps: int, sampler: str, base: int, projections: int,
-    ) -> Iterator[int]:
-        """Yield the additional host bytes needed while matching rows are protected."""
+    ) -> Iterator[tuple[int, int, int]]:
+        """Yield incremental host bytes, uncached projections and missing timestep rows."""
         lib = _get_ffi()
         size = ctypes.c_size_t()
         hold = lib.dk_h3_hold_schedule(
@@ -5260,7 +5330,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         if not hold:
             _raise_last_err(lib, "dk_h3_hold_schedule")
         try:
-            yield size.value
+            yield size.value, lib.dk_h3_projection_bytes(hold), lib.dk_h3_missing_row_bytes(hold)
         finally:
             lib.dk_h3_release_schedule(hold)
 
@@ -5290,6 +5360,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
         windows: dict[str, Any] | None = None,
+        keyframes: tuple[tuple[int, memoryview], ...] = (),
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule."""
@@ -5303,6 +5374,13 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
 
         pos = text(positive)
         neg = text(negative) if negative is not None else None
+        guides = (_FrameGuide * len(keyframes))()
+        for i, (frame, view) in enumerate(keyframes):
+            if (not 0 <= frame < 2**64 or view.format != "f" or not view.c_contiguous
+                    or view.shape != (1, 24, 1, height, width)):
+                raise ValueError("Expected a nonnegative frame and a float32 [1, 24, 1, H, W] guide")
+            data = (ctypes.c_float * (view.nbytes // 4)).from_buffer_copy(view)
+            guides[i] = _FrameGuide(frame, data, len(data))
         video = (ctypes.c_float * (24 * frames * height * width))()
         audio = (ctypes.c_float * (64 * audio_frames))()
         probe_error = None
@@ -5317,16 +5395,16 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 return True
 
         with self._lock:
-            rc = self._lib.dk_sample_empty_av_f32_with_cancel(
+            rc = self._lib.dk_sample_guided_av_f32_with_cancel(
                 self._handle, seed, steps, cfg, sampler.encode(), json.dumps(windows or {}).encode(), pos, len(pos),
-                neg, len(neg) if neg is not None else 0, frames, height, width, audio_frames,
+                neg, len(neg) if neg is not None else 0, guides, len(guides), frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
                 _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
             )
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_empty_av_f32_with_cancel")
+                _raise_last_err(self._lib, "dk_sample_guided_av_f32_with_cancel")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
@@ -5585,6 +5663,44 @@ class DinksterMiniMaxAudioVaeDecoder:
         return int(freed.value)
 
 
+class DinksterMiniMaxFrameEncoder:
+    """Encode guide images without loading the video decoder."""
+
+    @staticmethod
+    def host_capacities(checkpoint: str | Path) -> tuple[int, int]:
+        lib = _get_ffi()
+        block = ctypes.c_size_t()
+        total = lib.dk_h3_frame_host_layout(str(checkpoint).encode(), ctypes.byref(block))
+        if not total:
+            _raise_last_err(lib, "dk_h3_frame_host_layout")
+        return total, block.value
+
+    def __init__(self, backend: DinksterBackend, checkpoint: str | Path) -> None:
+        self.backend = backend
+        self._lib = _get_ffi()
+        self._handle = self._lib.dk_h3_frame_encoder_create(backend._handle, str(checkpoint).encode())
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_h3_frame_encoder_create")
+        self.close = weakref.finalize(self, self._lib.dk_minimax_video_vae_destroy, self._handle)
+        self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
+
+    def encode_buffer(self, pixels: memoryview) -> memoryview:
+        if not self.close.alive:
+            raise RuntimeError("Frame encoder is closed")
+        if (pixels.ndim != 3 or pixels.shape[0] != 3 or pixels.format != "f"
+                or not pixels.c_contiguous or pixels.readonly
+                or any(n <= 0 or n % 16 for n in pixels.shape[1:])):
+            raise ValueError("Expected writable contiguous float32 RGB [3,H,W] with sides divisible by 16")
+        _, height, width = pixels.shape
+        shape = (1, 24, 1, height // 16, width // 16)
+        out = (ctypes.c_float * (24 * shape[3] * shape[4]))()
+        src = (ctypes.c_float * (3 * height * width)).from_buffer(pixels)
+        if self._lib.dk_minimax_video_vae_encode_frame_f32(self._handle, src, height, width, out, len(out)):
+            _raise_last_err(self._lib, "dk_minimax_video_vae_encode_frame_f32")
+        return memoryview(out).cast("B").cast("f", shape)
+
+
 class DinksterMiniMaxVideoVaeDecoder:
     """The MiniMax-H3 video VAE decoder, loaded at its first use and kept: its weights give
     way to other users of the device between uses. Loading it when the workflow names it would
@@ -5768,17 +5884,42 @@ class DinksterQwen3VlEncoder:
         """
         import torch
 
+        buffers = [
+            (i, h, w, memoryview(p.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()))
+            for i, h, w, p in images
+        ]
+        features = self.encode_images_buffer(token_ids, modality_tags, buffers)
+        return torch.frombuffer(features, dtype=torch.float32).reshape(features.shape)
+
+    def encode_images_buffer(
+        self,
+        token_ids: list[int],
+        modality_tags: list[int],
+        images: list[tuple[int, int, int, memoryview]],
+    ) -> memoryview:
+        """Return owned f32 hidden states for a prompt with merged 2x2 vision tokens."""
         n = len(token_ids)
-        ids, tags = self._token_buffers(token_ids, modality_tags)
         count = len(images)
+        if not count:
+            return self.encode_buffer(token_ids, modality_tags)
+        ids, tags = self._token_buffers(token_ids, modality_tags)
+        end = 0
+        for start, h, w, view in images:
+            if (start < end or h <= 0 or w <= 0 or h % 2 or w % 2 or start + h * w // 4 > n
+                    or view.shape != (h * w, 1536) or view.format != "f" or not view.c_contiguous):
+                raise ValueError("Expected ordered image spans with float32 [grid_h * grid_w, 1536] patches")
+            end = start + h * w // 4
         size_array = ctypes.c_size_t * count
         index = size_array(*[int(im[0]) for im in images])
         grid_h = size_array(*[int(im[1]) for im in images])
         grid_w = size_array(*[int(im[2]) for im in images])
-        patches = torch.cat(
-            [im[3].to(device="cpu", dtype=torch.float32).reshape(-1) for im in images]
-        ).contiguous()
-        out = torch.empty((n, self.hidden_size), dtype=torch.float32)
+        first = images[0][3]
+        if count == 1 and not first.readonly:
+            patches = (ctypes.c_float * (first.nbytes // 4)).from_buffer(first)
+        else:
+            packed = bytearray().join(view.cast("B") for _, _, _, view in images)
+            patches = (ctypes.c_float * (len(packed) // 4)).from_buffer(packed)
+        out = (ctypes.c_float * (n * self.hidden_size))()
         rc = self._lib.dk_qwen3vl_encoder_encode_images(
             self._handle,
             ids,
@@ -5788,14 +5929,14 @@ class DinksterQwen3VlEncoder:
             index,
             grid_h,
             grid_w,
-            ctypes.cast(patches.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            patches.numel(),
-            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            out.numel(),
+            patches,
+            len(patches),
+            out,
+            len(out),
         )
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode_images")
-        return out
+        return memoryview(out).cast("B").cast("f", (n, self.hidden_size))
 
     def cache_prefix(
         self,

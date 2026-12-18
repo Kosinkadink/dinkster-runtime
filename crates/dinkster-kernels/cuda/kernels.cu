@@ -539,8 +539,8 @@ __global__ void rms_adaln_segmented_kernel(
 // ============================================================================
 // 3. Fused In-Place Strided QK-RMSNorm + Split-Half Partial RoPE
 // ============================================================================
-// Grid: (S, H_q + H_k), Block: 32 (1 warp per head)
-template <typename T, typename W>
+// Group adjacent heads to reuse the position tables and keep strided QKV loads local.
+template <typename T, typename W, int Warps = 1>
 __global__ void qk_rms_rope_split_half_inplace_kernel(
     T* __restrict__ q_base,
     int64_t q_stride_s,
@@ -557,8 +557,9 @@ __global__ void qk_rms_rope_split_half_inplace_kernel(
     float eps,
     int add_one
 ) {
-    int64_t s = blockIdx.x;
-    int head_idx = blockIdx.y;
+    int64_t s = Warps == 1 ? blockIdx.x : blockIdx.y;
+    int head_idx = Warps == 1 ? blockIdx.y : blockIdx.x * Warps + threadIdx.y;
+    if (head_idx >= h_q + h_k) return;
     int lane = threadIdx.x; // 0..31
 
     bool is_q = (head_idx < h_q);
@@ -579,8 +580,8 @@ __global__ void qk_rms_rope_split_half_inplace_kernel(
         inv_rms = rsqrtf(sum_sq / (float)head_dim + eps);
     }
 
-    // Normalize in registers / shared 128-element buffer
-    __shared__ float sh_head[256];
+    __shared__ float heads[Warps][256];
+    float* sh_head = heads[threadIdx.y];
     for (int d = lane; d < head_dim; d += 32) {
         float w = nw ? to_f32<W>(nw[d]) : 1.0f;
         if (add_one) w += 1.0f;
@@ -2376,6 +2377,17 @@ void dk_qk_rms_rope_split_half_bf16(
     float eps, int add_one, void* stream
 ) {
     if (seq_len <= 0) return;
+    // Longer sequences need the larger grid.x range for the sequence axis.
+    if (seq_len <= 65535) {
+        constexpr int warps = 4;
+        dim3 grouped((h_q + h_k + warps - 1) / warps, seq_len);
+        qk_rms_rope_split_half_inplace_kernel<__nv_bfloat16, __nv_bfloat16, warps><<<grouped, dim3(32, warps), 0, (cudaStream_t)stream>>>(
+            (__nv_bfloat16*)q_base, q_stride_s, (__nv_bfloat16*)k_base, k_stride_s,
+            (const __nv_bfloat16*)q_norm_w, (const __nv_bfloat16*)k_norm_w,
+            cos_table, sin_table, h_q, h_k, head_dim, rot_dim, eps, add_one
+        );
+        return;
+    }
     dim3 grid((unsigned int)seq_len, (unsigned int)(h_q + h_k));
     qk_rms_rope_split_half_inplace_kernel<__nv_bfloat16, __nv_bfloat16><<<grid, 32, 0, (cudaStream_t)stream>>>(
         (__nv_bfloat16*)q_base, q_stride_s, (__nv_bfloat16*)k_base, k_stride_s,

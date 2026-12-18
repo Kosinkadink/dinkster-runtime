@@ -610,6 +610,7 @@ pub struct DkPoolResidency {
     device_pool: u64,
     held: [u64; 6],
     spare_bytes: u64,
+    shared_context_bytes: u64,
 }
 
 #[no_mangle]
@@ -636,6 +637,7 @@ pub unsafe extern "C" fn dk_backend_pool_residency(
         device_pool: snap.device_pool,
         held: snap.held.map(|n| n as u64),
         spare_bytes: snap.spare_bytes as u64,
+        shared_context_bytes: be.shared_context_bytes() as u64,
     });
     0
 }
@@ -702,13 +704,15 @@ pub unsafe extern "C" fn dk_backend_memory_telemetry(
         tel.free_hardware_vram_bytes as u64,
         tel.pinned_host_bytes as u64,
         tel.pinned_quota_bytes as u64,
+        tel.process_vram_bytes.map_or(u64::MAX, |bytes| bytes as u64),
     ];
-    if !out.is_null() {
-        for (i, v) in values.iter().take(cap).enumerate() {
-            *out.add(i) = *v;
-        }
+    if out.is_null() || cap == 0 {
+        return values.len();
     }
-    values.len()
+    // Older bindings require the returned count to match their shorter buffer.
+    let written = values.len().min(cap);
+    std::ptr::copy_nonoverlapping(values.as_ptr(), out, written);
+    written
 }
 
 #[no_mangle]
@@ -1846,22 +1850,36 @@ pub unsafe extern "C" fn dk_host_weights_release(hold: *mut dinkster_hal::HostWe
 
 /// Capacity of shared host weights before any backend is created.
 #[no_mangle]
-pub unsafe extern "C" fn dk_h3_host_capacities(checkpoint: *const c_char, encoder: bool, temporary: *mut usize) -> usize {
+pub unsafe extern "C" fn dk_h3_host_layout(checkpoint: *const c_char, encoder: bool, layout: &mut [usize; 4]) -> usize {
     let result = cstr_to_str(checkpoint).and_then(|path| {
-        let out = temporary.as_mut().context("Null temporary capacity output")?;
-        if encoder {
-            *out = 0;
-            Qwen3VlEncoder::host_weight_capacity(Path::new(path))
+        let (base, projections, block, blocks, scratch) = if encoder {
+            let (base, blocks, scratch) = Qwen3VlEncoder::host_weight_capacity(Path::new(path))?;
+            (base, 0, 0, blocks, scratch)
         } else {
-            let (base, projections) = MiniMaxH3Model::host_weight_capacity(Path::new(path))?;
-            *out = projections;
-            Ok(base)
-        }
+            MiniMaxH3Model::host_weight_capacity(Path::new(path))?
+        };
+        *layout = [projections, block, blocks, scratch];
+        Ok(base)
     });
     result.unwrap_or_else(|err| {
         set_err(&err);
         0
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_set_host_staging(h: &DkBackendHandle, bytes: usize, cache: usize) {
+    h.backend.set_host_staging_bytes(bytes, cache);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_missing_row_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
+    hold.missing_row_bytes
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_projection_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
+    hold.projection_bytes
 }
 
 #[no_mangle]
@@ -2978,6 +2996,16 @@ pub extern "C" fn dk_cuda_visible_device_count() -> usize {
 }
 
 #[no_mangle]
+pub extern "C" fn dk_idle_context_bytes(ordinal: i32) -> usize {
+    CudaBackend::idle_context_bytes(ordinal)
+}
+
+#[no_mangle]
+pub extern "C" fn dk_last_process_vram_bytes(ordinal: i32) -> usize {
+    CudaBackend::last_process_vram_bytes(ordinal).unwrap_or(usize::MAX)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_backend_create_on_device(
     device_ordinal: usize,
     budget_bytes: usize,
@@ -3996,11 +4024,38 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
 // ============================================================================
 
 pub struct DkMiniMaxVideoVaeHandle {
-    pub decoder: MiniMaxVideoVaeDecoder,
+    decoder: Option<MiniMaxVideoVaeDecoder>,
     backend: Arc<CudaBackend>,
     ckpt: String,
-    /// Loaded by the first frame encoded.
     encoder: Option<MiniMaxVideoVaeFrameEncoder>,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_host_layout(path: *const c_char, block: &mut usize) -> usize {
+    match cstr_to_str(path).and_then(|p| MiniMaxVideoVaeFrameEncoder::host_weight_capacity(Path::new(p))) {
+        Ok((total, bytes)) => {
+            *block = bytes;
+            total
+        }
+        Err(e) => {
+            set_err(&e);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_weight_owners(h: &DkMiniMaxVideoVaeHandle) -> *mut DkWeightOwners {
+    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners());
+    Box::into_raw(Box::new(DkWeightOwners(owners.map(|owner| Arc::downgrade(&owner)).collect())))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_encoder_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkMiniMaxVideoVaeHandle {
+    video_vae_handle(backend_h, ckpt_path, true)
 }
 
 #[no_mangle]
@@ -4008,17 +4063,25 @@ pub unsafe extern "C" fn dk_minimax_video_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    video_vae_handle(backend_h, ckpt_path, false)
+}
+
+unsafe fn video_vae_handle(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+    encode_only: bool,
+) -> *mut DkMiniMaxVideoVaeHandle {
     let res = (|| -> Result<DkMiniMaxVideoVaeHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
         let ckpt = cstr_to_str(ckpt_path)?;
-        let decoder = MiniMaxVideoVaeDecoder::load(&(*backend_h).backend, ckpt)?;
+        let backend = &(*backend_h).backend;
         Ok(DkMiniMaxVideoVaeHandle {
-            decoder,
-            backend: Arc::clone(&(*backend_h).backend),
+            decoder: (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?,
+            backend: Arc::clone(backend),
             ckpt: ckpt.to_string(),
-            encoder: None,
+            encoder: encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?,
         })
     })();
     match res {
@@ -4050,7 +4113,8 @@ pub unsafe extern "C" fn dk_minimax_video_vae_output_shape(
     if h.is_null() || out_shape5.is_null() {
         return -1;
     }
-    let shape = (*h).decoder.output_shape(t_lat, h_lat, w_lat);
+    let Some(decoder) = (*h).decoder.as_ref() else { return -1 };
+    let shape = decoder.output_shape(t_lat, h_lat, w_lat);
     std::ptr::copy_nonoverlapping(shape.as_ptr(), out_shape5, 5);
     0
 }
@@ -4072,7 +4136,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        (*h).decoder
+        (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();
@@ -4090,7 +4154,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.mapped_vmm_bytes()
+    (*h).decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
         + (*h)
             .encoder
             .as_ref()
@@ -4143,7 +4207,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideo
         return 0;
     }
     i32::from(
-        (*h).decoder.is_parked()
+        (*h).decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
             && (*h)
                 .encoder
                 .as_ref()
@@ -4160,7 +4224,10 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
         }
-        let mut freed = (*h).decoder.park_to_host()?;
+        let mut freed = 0;
+        if let Some(decoder) = (*h).decoder.as_mut() {
+            freed += decoder.park_to_host()?;
+        }
         if let Some(encoder) = (*h).encoder.as_mut() {
             freed += encoder.park_to_host()?;
         }
@@ -5551,7 +5618,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).decoder
+        (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();

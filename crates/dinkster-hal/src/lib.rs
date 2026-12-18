@@ -219,6 +219,8 @@ pub struct CudaMemoryTelemetry {
     pub nonlocal_budget_bytes: usize,
     pub nonlocal_spill_bytes: usize,
     pub free_hardware_vram_bytes: usize,
+    /// Process-wide device usage, including other allocators. None if the probe failed.
+    pub process_vram_bytes: Option<usize>,
     pub pinned_host_bytes: usize,
     pub pinned_quota_bytes: usize,
 }
@@ -519,6 +521,8 @@ pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
     host_grants: Arc<AtomicBool>,
+    host_staging_bytes: Arc<AtomicUsize>,
+    host_cache_bytes: Arc<AtomicUsize>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -703,6 +707,18 @@ impl CudaBackend {
         Self::device_count_for(kind)
     }
 
+    /// Driver storage left after the last budget closed, until the next open.
+    pub fn idle_context_bytes(ordinal: i32) -> usize {
+        hal_vtable_for(BackendKind::Cuda).idle_context_bytes.map_or(0, |read| unsafe { read(ordinal) })
+    }
+
+    /// Last CUDA accounting sample, including the final release. Never opens a context.
+    pub fn last_process_vram_bytes(ordinal: i32) -> Option<usize> {
+        let read = hal_vtable_for(BackendKind::Cuda).process_vram_bytes?;
+        let bytes = unsafe { read(ordinal) };
+        (bytes != usize::MAX).then_some(bytes)
+    }
+
     pub fn new(vram_budget_bytes: usize) -> Result<Arc<Self>> {
         Self::new_on_device(0, vram_budget_bytes)
     }
@@ -739,6 +755,8 @@ impl CudaBackend {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
             host_grants: Arc::new(AtomicBool::new(false)),
+            host_staging_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
+            host_cache_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -790,6 +808,8 @@ impl CudaBackend {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
                 host_grants: self.host_grants.clone(),
+                host_staging_bytes: self.host_staging_bytes.clone(),
+                host_cache_bytes: self.host_cache_bytes.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -1013,6 +1033,16 @@ impl CudaBackend {
         unsafe { (self.hal.free_hw_bytes)(self.raw.as_ptr()) }
     }
 
+    /// Driver growth since primary context creation at the last hardware probe.
+    pub fn context_growth_bytes(&self) -> usize {
+        self.hal.context_bytes.map_or(0, |read| unsafe { read(self.raw.as_ptr(), 1) })
+    }
+
+    /// Primary context and module charges shared by all budgets on this device.
+    pub fn shared_context_bytes(&self) -> usize {
+        self.hal.context_bytes.map_or(0, |read| unsafe { read(self.raw.as_ptr(), 0) })
+    }
+
     #[inline]
     pub fn query_wddm_pressure(&self) -> WddmMemoryPressure {
         let (mut lb, mut lu, mut nlu) = (0usize, 0usize, 0usize);
@@ -1055,6 +1085,11 @@ impl CudaBackend {
             nonlocal_budget_bytes: nlb,
             nonlocal_spill_bytes: nls,
             free_hardware_vram_bytes: fh,
+            process_vram_bytes: if self.kind == BackendKind::Cuda {
+                Self::last_process_vram_bytes(self.device_ordinal() as i32)
+            } else {
+                None
+            },
             pinned_host_bytes: ph,
             pinned_quota_bytes: pq,
         }
@@ -1062,11 +1097,32 @@ impl CudaBackend {
 
     /// A worker grants RAM separately from device memory, across all its lanes.
     pub fn require_host_grants(&self) {
+        #[cfg(dk_has_cuda_hal)]
+        if self.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_cuda_require_host_grants(ctx: *mut RawCudaCtx);
+            }
+            unsafe { dk_cuda_require_host_grants(self.raw.as_ptr()) };
+        }
         self.host_grants.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn requires_host_grants(&self) -> bool {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Temporary checkpoint backing left after persistent weights and outputs.
+    pub fn set_host_staging_bytes(&self, bytes: usize, cache: usize) {
+        self.host_staging_bytes.store(bytes, Ordering::Release);
+        self.host_cache_bytes.store(cache, Ordering::Release);
+    }
+
+    pub fn host_cache_bytes(&self) -> usize {
+        self.host_cache_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn host_staging_bytes(&self) -> usize {
+        self.host_staging_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1140,6 +1196,7 @@ impl CudaBackend {
     }
 
     pub fn vram_pressure_deficit(&self, min_free_headroom: usize) -> usize {
+        let tel = self.memory_telemetry();
         let used = self.allocated_vram_bytes();
         let budget = self.vram_budget_bytes();
         let mut deficit = used.saturating_sub(budget);
@@ -1148,14 +1205,12 @@ impl CudaBackend {
             let wddm_def =
                 unsafe { (self.hal.wddm_deficit_bytes)(self.raw.as_ptr(), min_free_headroom) };
             deficit = deficit.max(wddm_def);
-            let tel = self.memory_telemetry();
             if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
                 deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
             }
             return deficit;
         }
 
-        let tel = self.memory_telemetry();
         if tel.wddm_mode.is_wddm() {
             if tel.nonlocal_spill_bytes > 0 {
                 deficit = deficit.max(tel.nonlocal_spill_bytes.saturating_add(min_free_headroom));
@@ -2543,8 +2598,7 @@ impl PinnedHostBuffer {
     }
 
     /// Transfers `self[src_offset .. src_offset + len]` into `dst[dst_offset .. dst_offset + len]`
-    /// via zero-copy async DMA when registered, or via `dst.backend`'s double-buffered `2 x 32 MiB`
-    /// pinned staging ring when unregistered under WDDM aperture caps.
+    /// using the destination backend's transfer policy.
     pub fn copy_to_vmm(
         &self,
         src_offset: usize,
@@ -2578,8 +2632,7 @@ impl PinnedHostBuffer {
     }
 
     /// Transfers `src[src_offset .. src_offset + len]` into `self[dst_offset .. dst_offset + len]`
-    /// via zero-copy async DMA when registered, or via `src.backend`'s double-buffered `2 x 32 MiB`
-    /// pinned staging ring when unregistered under WDDM aperture caps.
+    /// using the source backend's transfer policy.
     pub fn copy_from_vmm(
         &mut self,
         dst_offset: usize,
@@ -3376,8 +3429,7 @@ mod ipc_tests {
             assert!(tel.local_budget_bytes > 0);
         }
 
-        // Verify 72 MiB unregistered VirtualAlloc/mmap buffer round-trips across 3 x 32 MiB chunks
-        // of the double-buffered pinned DMA staging ring with bit-exact fidelity.
+        // Cross multiple transfer slots, including a short final chunk.
         let byte_len = 72 << 20;
         let mut unpinned_src = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
         assert!(!unpinned_src.is_registered());
@@ -3388,18 +3440,27 @@ mod ipc_tests {
         }
 
         let vmm = VmmAllocation::alloc(&be, byte_len).unwrap();
-        unpinned_src
-            .copy_to_vmm(0, byte_len, &vmm, 0, be.dma_stream())
-            .unwrap();
-
         let mut unpinned_dst = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
         assert!(!unpinned_dst.is_registered());
-        unpinned_dst
-            .copy_from_vmm(0, byte_len, &vmm, 0, be.dma_stream())
-            .unwrap();
-        be.sync_dma().unwrap();
-
-        assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
+        let pool = HostRamPool::global();
+        let baseline = pool.held_bytes();
+        for tag in [71, 119] {
+            unpinned_src.as_mut_slice()[byte_len - 1] = tag;
+            unpinned_src.copy_to_vmm(0, byte_len, &vmm, 0, be.dma_stream()).unwrap();
+            unpinned_dst.copy_from_vmm(0, byte_len, &vmm, 0, be.dma_stream()).unwrap();
+            be.sync_dma().unwrap();
+            assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
+            let after = be.memory_telemetry();
+            assert!(after.pinned_host_bytes <= after.pinned_quota_bytes, "{after:?}");
+            if be.kind() == BackendKind::Cuda {
+                let staging = after.pinned_host_bytes - tel.pinned_host_bytes;
+                assert!(staging > 0);
+                assert_eq!(pool.held_bytes(), baseline + staging);
+                assert_eq!(pool.release(staging), staging);
+                assert_eq!(pool.held_bytes(), baseline);
+                assert_eq!(be.memory_telemetry().pinned_host_bytes, tel.pinned_host_bytes);
+            }
+        }
     }
 }
 

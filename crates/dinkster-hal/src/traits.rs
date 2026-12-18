@@ -65,6 +65,7 @@ pub struct BackendMemoryTelemetry {
     pub nonlocal_budget_bytes: usize,
     pub nonlocal_spill_bytes: usize,
     pub free_hardware_vram_bytes: usize,
+    pub process_vram_bytes: Option<usize>,
     pub pinned_host_bytes: usize,
     pub pinned_quota_bytes: usize,
 }
@@ -80,6 +81,7 @@ impl From<CudaMemoryTelemetry> for BackendMemoryTelemetry {
             nonlocal_budget_bytes: t.nonlocal_budget_bytes,
             nonlocal_spill_bytes: t.nonlocal_spill_bytes,
             free_hardware_vram_bytes: t.free_hardware_vram_bytes,
+            process_vram_bytes: t.process_vram_bytes,
             pinned_host_bytes: t.pinned_host_bytes,
             pinned_quota_bytes: t.pinned_quota_bytes,
         }

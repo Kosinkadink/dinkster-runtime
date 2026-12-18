@@ -128,6 +128,22 @@ def _get_cuda_driver_lib() -> Any:
     raise OSError("Could not load CUDA driver library (libcuda.so.1 / nvcuda.dll)")
 
 
+def cuda_device_capacity(ordinal: int) -> int:
+    """Addressable bytes on a visible CUDA device, without creating a context."""
+    driver = _get_cuda_driver_lib()
+    device = ctypes.c_int()
+    total = ctypes.c_size_t()
+    for call, args in (
+        (driver.cuInit, (0,)),
+        (driver.cuDeviceGet, (ctypes.byref(device), ordinal)),
+        (driver.cuDeviceTotalMem_v2, (ctypes.byref(total), device)),
+    ):
+        status = call(*args)
+        if status:
+            raise RuntimeError(f"{call.__name__} failed for cuda:{ordinal} (CUDA error {status})")
+    return total.value
+
+
 @dataclasses.dataclass
 class WireTensor:
     """Typed binary tensor carried in a `DKSV` v1 request or response frame (in-band or zero-copy `CUDA IPC`)."""

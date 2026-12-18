@@ -996,11 +996,14 @@ impl Qwen3VlEncoder {
         self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
     }
 
-    pub fn host_weight_capacity(path: &Path) -> Result<usize> {
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let arch = QwenEncoderArch::detect(&st)?;
-        Ok(crate::host_layout::mapped_blocks(&estimate_qwen_block_caps(&st, &arch)?)
-            + dinkster_safetensors::OpenFileReadAhead::host_capacity())
+        let caps = estimate_qwen_block_caps(&st, &arch)?;
+        let blocks = crate::host_layout::mapped_blocks(&caps);
+        let largest = caps.into_iter().max().context("Empty Qwen encoder")?;
+        Ok((blocks + dinkster_safetensors::OpenFileReadAhead::host_capacity(),
+            blocks, crate::host_layout::mapped_blocks(&[largest])))
     }
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
@@ -1034,7 +1037,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer,
+            streamer: streamer.for_single_pass(),
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1089,7 +1092,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer,
+            streamer: streamer.for_single_pass(),
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1134,7 +1137,7 @@ impl Qwen3VlEncoder {
             layer_range: (start_layer, end_layer),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer,
+            streamer: streamer.for_single_pass(),
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })

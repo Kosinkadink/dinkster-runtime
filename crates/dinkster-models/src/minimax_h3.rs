@@ -1322,7 +1322,7 @@ fn build_step_seg_ids_and_unique_t(
     (t_set, seg_ids, final_seg_ids)
 }
 
-fn latent_pixel_starts(latent_t: usize) -> Vec<f64> {
+pub fn latent_pixel_starts(latent_t: usize) -> Vec<f64> {
     let mut starts = Vec::with_capacity(latent_t + 1);
     starts.push(0.0);
     let mut acc = 0.0;
@@ -1655,6 +1655,8 @@ struct AdalnRows {
 pub struct H3ScheduleHold {
     weights: dinkster_hal::HostWeightHold,
     rows: Vec<Arc<AdalnRow>>,
+    pub projection_bytes: usize,
+    pub missing_row_bytes: usize,
 }
 
 impl H3ScheduleHold {
@@ -1680,8 +1682,10 @@ impl H3ScheduleHold {
             held += hold.weights.protect(&owner);
         }
         let missing = keys.len() - hold.rows.len();
-        let mut request = base.saturating_sub(held) + missing * ADALN_ROW_BYTES;
+        hold.missing_row_bytes = missing * ADALN_ROW_BYTES;
+        let mut request = base.saturating_sub(held) + hold.missing_row_bytes;
         if missing != 0 {
+            hold.projection_bytes = projections;
             request += projections;
         }
         Ok((hold, request))
@@ -1936,15 +1940,6 @@ impl AdalnBackend {
 
         let caps = projection_capacities(&st)?;
         let ws = ManagedWorkspace::with_bytes(backend, ws_bytes)?;
-        let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
-            backend,
-            st.path(),
-            "minimax_h3.adaln_projections",
-            &caps,
-            0,
-            |st, i, sw| pack_linear(st, &projection_name(i), DType::BF16, None, sw),
-        )
-        .context("Failed to load the MiniMax H3 adaln_proj weights")?;
         let stream = backend.compute_stream();
         ws.copy_from_host_async(off_te, bytemuck::cast_slice(&t_emb_silu_bf16), stream)?;
 
@@ -1958,12 +1953,12 @@ impl AdalnBackend {
         let fout_dim = 2 * HIDDEN_SIZE;
         let mut per_row_blocks = vec![vec![0.0f32; NUM_LAYERS * out_dim]; m_rows];
         let mut fraw = Vec::new();
-        weights.run_all(None, |bi, base, be| {
+        let mut project = |bi: usize, spec: &LinearSpec, base, be: &CudaBackend| -> Result<()> {
             let cols = if bi < NUM_LAYERS { out_dim } else { fout_dim };
             unsafe {
                 exec_linear(
                     be,
-                    &specs[bi],
+                    spec,
                     base,
                     ws.ptr_offset(off_te),
                     m_rows,
@@ -1995,9 +1990,22 @@ impl AdalnBackend {
                 fraw = raw;
             }
             Ok(())
-        })?;
-        backend.sync_all()?;
-        drop(weights);
+        };
+        for range in crate::host_layout::staging_ranges(&caps, backend.host_staging_bytes())? {
+            let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint_range(
+                backend,
+                st.path(),
+                "minimax_h3.adaln_projections",
+                &caps,
+                range.start,
+                range.end,
+                0,
+                |st, i, sw| pack_linear(st, &projection_name(i), DType::BF16, None, sw),
+            )
+            .context("Failed to load the MiniMax H3 adaln_proj weights")?;
+            weights.run_all(None, |i, base, be| project(range.start + i, &specs[i], base, be))?;
+            backend.sync_all()?;
+        }
         drop(ws);
 
         {
@@ -2899,6 +2907,18 @@ fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
     Ok(caps)
 }
 
+enum VelocityBuffers<'a> {
+    Host(&'a [f32], &'a [f32]),
+    Device {
+        video: *const c_void,
+        audio: *const c_void,
+        input: DType,
+        out_video: *mut c_void,
+        out_audio: *mut c_void,
+        output: DType,
+    },
+}
+
 impl MiniMaxH3Model {
     pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
         (self.lora_path.is_none() && self.hook_rt.is_none() && self.control_hooks.is_empty())
@@ -2914,23 +2934,27 @@ impl MiniMaxH3Model {
     }
 
     /// Peak host backing and separately scheduled unpruned projections.
-    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize)> {
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let mut caps = block_capacities(&st)?;
+        let blocks = crate::host_layout::mapped_blocks(&caps);
+        let scratch = crate::host_layout::mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
         caps.push(head_capacity(&st)?);
         // A new prompt can load the refiner while the entire denoiser is resident.
         caps.push(token_refiner_capacity(&st)?);
         let base = crate::host_layout::mapped_blocks(&caps)
             + dinkster_safetensors::OpenFileReadAhead::host_capacity();
         if !st.contains("adaln_t_table") {
-            return Ok((base, crate::host_layout::mapped_blocks(&projection_capacities(&st)?)));
+            let projections = projection_capacities(&st)?;
+            let largest = projections.iter().copied().max().unwrap();
+            return Ok((base, crate::host_layout::mapped_blocks(&projections), crate::host_layout::mapped_blocks(&[largest]), blocks, scratch));
         }
         let shape = &st.meta("adaln_t_table")?.shape;
         let &[rows, width] = shape.as_slice() else {
             bail!("Expected a two-dimensional MiniMax H3 timestep table");
         };
         let curve = rows * width * size_of::<f32>() + (width + 1) * ADALN_ROW_BYTES;
-        Ok((base + curve, 0))
+        Ok((base + curve, 0, 0, blocks, scratch))
     }
 
     pub(crate) fn active_timesteps(sigmas: &[f32], substeps: &[f32]) -> Vec<f32> {
@@ -3748,7 +3772,7 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
-        let _ = self.streamer.govern_wddm_spillover(64 << 20)?;
+        let _ = self.streamer.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
         let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             unsafe {
@@ -5120,6 +5144,36 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
+        self.evaluate_velocity(
+            refined_text_bf16,
+            token_tags,
+            VelocityBuffers::Device {
+                video: vx_dev,
+                audio: ax_dev,
+                input: in_dtype,
+                out_video: out_vx_dev,
+                out_audio: out_ax_dev,
+                output: out_dtype,
+            },
+            vid_t, orig_h, orig_w, aud_t, sigma, cond, attn_cfg, caller_stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn evaluate_velocity(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        buffers: VelocityBuffers<'_>,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+        caller_stream: *mut c_void,
+    ) -> Result<()> {
         self.backend.bind_thread();
         let text_len = token_tags.len();
         let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
@@ -5173,6 +5227,26 @@ impl MiniMaxH3Model {
             self.ext_in_ev.wait_on(stream)?;
         }
 
+        // Under pressure the workspace may shrink during preparation. Stage only
+        // after its final layout is known so both reads and writes use live pages.
+        let (vx_dev, ax_dev, in_dtype, out_vx_dev, out_ax_dev, out_dtype) = match buffers {
+            VelocityBuffers::Device { video, audio, input, out_video, out_audio, output } => {
+                (video, audio, input, out_video, out_audio, output)
+            }
+            VelocityBuffers::Host(video, audio) => {
+                let v = self.wsl.off_act;
+                let a = (v + std::mem::size_of_val(video)).next_multiple_of(256);
+                self.ws.upload_slice(v, video, stream)?;
+                let vx = self.ws.ptr_offset(v);
+                let ax = if aud_t > 0 {
+                    self.ws.upload_slice(a, audio, stream)?;
+                    self.ws.ptr_offset(a)
+                } else {
+                    std::ptr::null_mut()
+                };
+                (vx.cast_const(), ax.cast_const(), DType::F32, vx, ax, DType::F32)
+            }
+        };
         let _head_held = self.head_weights()?;
         let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
         self.ws
@@ -5371,67 +5445,15 @@ impl MiniMaxH3Model {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.backend.bind_thread();
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
-        let align256 = |x: usize| (x + 255) & !255;
-
-        // Ensure capacity before staging raw input latents into `off_act`.
-        let text_len = token_tags.len();
-        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
-        if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
-            let g = build_general_packed_geometry(
-                text_len,
-                vid_t,
-                orig_h,
-                orig_w,
-                aud_t,
-                cond,
-                &self.inv_freq,
-            );
-            self.cached_geo = Some((gkey, g));
-            self.cached_rope_uploaded_key = None;
-        }
-        let (seq_len, max_embed) = {
-            let g = &self.cached_geo.as_ref().unwrap().1;
-            (
-                g.seq_len,
-                g.total_video_embed_rows.max(g.total_audio_embed_rows),
-            )
-        };
-        self.ensure_workspace_capacity(seq_len, max_embed, 4, attn_cfg)?;
-        {
-            if !self.prewarmed_s_lens.contains(&seq_len) {
-                let (_, g) = self.cached_geo.take().unwrap();
-                self.ensure_prewarmed(&g, attn_cfg)?;
-                self.cached_geo = Some((gkey, g));
-            }
-        }
-
-        let stream = self.backend.compute_stream();
-        let off_v_stage = self.wsl.off_act;
-        let off_a_stage = align256(off_v_stage + v_elems * 4);
-        self.ws.upload_slice(off_v_stage, video_x, stream)?;
-        if a_elems > 0 {
-            self.ws.upload_slice(off_a_stage, audio_carried, stream)?;
-        }
-        let vx_dev = self.ws.ptr_offset(off_v_stage);
-        let ax_dev = if a_elems > 0 {
-            self.ws.ptr_offset(off_a_stage)
-        } else {
-            std::ptr::null_mut()
-        };
-
+        anyhow::ensure!(video_x.len() == v_elems && audio_carried.len() == a_elems,
+            "MiniMax velocity input does not match the video/audio geometry");
         unsafe {
-            self.forward_raw_velocity_device(
+            self.evaluate_velocity(
                 refined_text_bf16,
                 token_tags,
-                vx_dev,
-                ax_dev,
-                DType::F32,
-                vx_dev,
-                ax_dev,
-                DType::F32,
+                VelocityBuffers::Host(video_x, audio_carried),
                 vid_t,
                 orig_h,
                 orig_w,
@@ -5439,9 +5461,11 @@ impl MiniMaxH3Model {
                 sigma,
                 cond,
                 attn_cfg,
-                stream,
+                self.backend.compute_stream(),
             )?;
         }
+        let off_v_stage = self.wsl.off_act;
+        let off_a_stage = (off_v_stage + v_elems * 4).next_multiple_of(256);
         let vv = self.ws.download_vec::<f32>(off_v_stage, v_elems)?;
         let va = if a_elems > 0 {
             self.ws.download_vec::<f32>(off_a_stage, a_elems)?

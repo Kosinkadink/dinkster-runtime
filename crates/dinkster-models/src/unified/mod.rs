@@ -1584,7 +1584,6 @@ pub fn load_any_diffusion_model_from_archive(
             )))
         }
         DiffusionFamilyKind::MiniMaxH3 => {
-            let h3_headroom = (2560 << 20).min(backend.vram_budget_bytes() / 5);
             let eng = MiniMaxH3Model::load_from_st(
                 backend,
                 st,
@@ -1597,7 +1596,7 @@ pub fn load_any_diffusion_model_from_archive(
                 4,
                 &AttentionConfig::default(),
                 None,
-                h3_headroom,
+                0,
                 Instant::now(),
             )?;
             Ok(Box::new(UnifiedMiniMaxH3Model::new(

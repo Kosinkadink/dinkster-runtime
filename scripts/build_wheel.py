@@ -151,7 +151,7 @@ def create_wheel(
         "License: Apache-2.0\n"
         "Requires-Python: >=3.10\n"
         "Provides-Extra: text\n"
-        "Requires-Dist: tokenizers; extra == 'text'\n"
+        "Requires-Dist: tokenizers>=0.23,<1; extra == 'text'\n"
         "Description-Content-Type: text/markdown\n\n"
         f"{readme_text}"
     )

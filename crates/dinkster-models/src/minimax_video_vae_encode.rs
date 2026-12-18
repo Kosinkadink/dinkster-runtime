@@ -261,6 +261,19 @@ pub struct MiniMaxVideoVaeFrameEncoder {
 }
 
 impl MiniMaxVideoVaeFrameEncoder {
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let mut layout = WindowBlobSink::measure();
+        let spec = pack_encoder(&st, &mut layout)?;
+        ensure!(spec.ratio == 16 && spec.quant.c_out == 48, "Expected a MiniMax H3 video VAE");
+        let block = crate::host_layout::mapped_blocks(&[layout.next_offset()]);
+        Ok((block + dinkster_safetensors::OpenFileReadAhead::host_capacity(), block))
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, vae_ckpt: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
         let l_mean = if st.contains("latents_mean") {

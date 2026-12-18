@@ -5,7 +5,7 @@
 //!   When `cudaHostRegisterPortable` quota reaches `compute_pinned_host_quota_bytes()`,
 //!   unregisters LRU idle buffers (`2 GiB` hysteresis, matching ComfyUI's
 //!   `REGISTERABLE_PIN_HYSTERESIS`) back to ordinary RAM pages (`0` disk reload; still
-//!   DMA-streamable through the `2 x 32 MiB` double-buffered staging ring).
+//!   DMA-streamable through the staging ring).
 //! - **Tier 2 (OS RAM Exhaustion / Explicit Cap -> Evict to Disk)**:
 //!   Evicts LRU idle disk-backed host weight blocks to `EvictedToDisk` when either an
 //!   explicit host-RAM cap is exceeded or live OS available RAM drops below ComfyUI's
@@ -22,6 +22,33 @@ pub const HOST_RAM_EVICTION_HYSTERESIS_BYTES: usize = 256 << 20;
 pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
 pub const WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES: usize = 1 << 30;
 pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500; // 5.00% in basis points
+
+// Registered weights already belong to their host owners. Only the separate
+// CUDA transfer buffers add storage to the pool.
+#[cfg(dk_has_cuda_hal)]
+#[no_mangle]
+extern "C" fn dk_stage_reserve(bytes: usize) -> bool {
+    let pool = HostRamPool::global();
+    let cap = pool.explicit_cap_bytes().unwrap_or(usize::MAX);
+    let Ok(old) = pool.held_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+        held.checked_add(bytes).filter(|&total| total <= cap)
+    }) else {
+        return false;
+    };
+    pool.peak_held_bytes.fetch_max(old + bytes, Ordering::Relaxed);
+    true
+}
+
+#[cfg(dk_has_cuda_hal)]
+#[no_mangle]
+extern "C" fn dk_stage_return(bytes: usize) {
+    HostRamPool::global().note_free(bytes);
+}
+
+#[cfg(dk_has_cuda_hal)]
+extern "C" {
+    fn dk_cuda_trim_staging(bytes: usize) -> usize;
+}
 
 /// Implemented by `SharedHostWeights` so `HostRamPool` can reclaim CUDA pinned-page
 /// registrations (Tier 1) or evict disk-repackable blocks to `.safetensors` (Tier 2).
@@ -265,18 +292,7 @@ impl HostRamPool {
             return;
         }
         let cur = self.held_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let mut peak = self.peak_held_bytes.load(Ordering::Relaxed);
-        while cur > peak {
-            match self.peak_held_bytes.compare_exchange_weak(
-                peak,
-                cur,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => peak = actual,
-            }
-        }
+        self.peak_held_bytes.fetch_max(cur, Ordering::Relaxed);
     }
 
     pub fn note_free(&self, bytes: usize) {
@@ -501,8 +517,14 @@ impl HostRamPool {
 
     fn evict_idle_host_bytes(&self, shortfall: usize, exclude_id: usize) -> usize {
         let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
-        let holders = self.snapshot_holders_lru();
+        #[cfg(dk_has_cuda_hal)]
+        let mut trimmed_ram = unsafe { dk_cuda_trim_staging(shortfall) };
+        #[cfg(not(dk_has_cuda_hal))]
         let mut trimmed_ram = 0usize;
+        if trimmed_ram >= shortfall {
+            return trimmed_ram;
+        }
+        let holders = self.snapshot_holders_lru();
 
         // Pass 0 (0 disk I/O): drop host pieces that merely duplicate bytes currently resident in
         // GPU VRAM before ever evicting non-resident weights to disk.

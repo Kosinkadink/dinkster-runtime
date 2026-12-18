@@ -37,13 +37,18 @@ use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramRec
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
 const DEFAULT_SLACK_MIB: usize = 0;
-use dinkster_hal::pool::DRIVER_FLOOR;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
+}
+
+enum SaveReason {
+    Park,
+    Refit { drops_parts: bool },
+    PreserveBeforeMerge,
 }
 
 /// What stays resident of each block, and the ring for the rest.
@@ -111,6 +116,13 @@ struct OpPaging {
 
 static NEXT_ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+struct StageCeiling {
+    held: usize,
+    external: usize,
+    beside: usize,
+    budget: usize,
+}
+
 pub(crate) struct WeightArena {
     arena_id: usize,
     backend: Arc<CudaBackend>,
@@ -152,6 +164,7 @@ pub(crate) struct WeightArena {
     /// Shared `1x` portable host copy across multi-GPU ranks and concurrent handles, with
     /// Two-Tier `HostRamPool` pin-unregistration and `EvictedToDisk` reload.
     host: Arc<SharedHostWeights>,
+    staged: Mutex<Option<(usize, Arc<crate::shared_host::AccountedHostBuffer>)>>,
     active_host_guard: Option<SharedHostActiveGuard>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
@@ -188,6 +201,8 @@ pub(crate) struct WeightArena {
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
     transient: Option<usize>,
+    previous_context_bytes: Option<usize>,
+    driver_growth: usize,
     /// Device memory left unused after growing, on top of `transient`.
     slack: usize,
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
@@ -198,11 +213,9 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
-    /// Downward residency ceiling `(max_held_bytes, ext_phys_used_at_shrink, beside_at_shrink)`
-    /// latched on active-stage pressure shrink; prevents mid-stage bounce under WDDM/external
-    /// jitter while lifting on stage switch, full park, `>= 512 MiB` drop in external physical
-    /// GPU usage, or `>= 64 MiB` drop in co-resident pool workspace (`ManagedWorkspace` shrink).
-    stage_ceiling: Option<(usize, usize, usize)>,
+    /// Avoid repeatedly reloading weights while the same pressure persists.
+    stage_ceiling: Option<StageCeiling>,
+    pub(crate) single_pass: bool,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
     linear_scratch_shapes: Vec<(u32, u32, u8)>,
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
@@ -475,6 +488,7 @@ impl WeightArena {
             caps: aligned_caps.to_vec(),
             dev,
             host,
+            staged: Mutex::new(None),
             active_host_guard: None,
             ring: None,
             next_copy: 0,
@@ -489,11 +503,14 @@ impl WeightArena {
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             epoch: 0,
             transient: None,
+            previous_context_bytes: None,
+            driver_growth: 0,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
             stage_ceiling: None,
+            single_pass: false,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
             static_lora: None,
@@ -653,29 +670,36 @@ impl WeightArena {
 
     pub(crate) fn latch_stage_ceiling(&mut self) {
         let held = self.held_bytes();
-        let ext = self.backend.pool().external_phys_used_bytes(&self.backend);
+        let external = self.backend.pool().external_phys_used_bytes(&self.backend);
         let beside = self.backend.pool().held_beside(&self.backend, held);
-        self.stage_ceiling = Some(match self.stage_ceiling {
-            Some((prev_cap, prev_ext, prev_beside)) if held >= prev_cap => {
-                (prev_cap, prev_ext.max(ext), prev_beside.max(beside))
+        let budget = self.backend.vram_budget_bytes();
+        if let Some(prev) = &mut self.stage_ceiling {
+            if held >= prev.held && budget == prev.budget {
+                prev.external = prev.external.max(external);
+                prev.beside = prev.beside.max(beside);
+                return;
             }
-            _ => (held, ext, beside),
-        });
+        }
+        self.stage_ceiling = Some(StageCeiling { held, external, beside, budget });
     }
 
     pub(crate) fn active_stage_ceiling(&self) -> Option<usize> {
-        let (cap, ext_at_shrink, beside_at_shrink) = self.stage_ceiling?;
+        let ceiling = self.stage_ceiling.as_ref()?;
+        // An explicit larger grant can arrive without switching models on this GPU.
+        if self.backend.requires_host_grants() && self.backend.vram_budget_bytes() > ceiling.budget {
+            return None;
+        }
         let cur_ext = self.backend.pool().external_phys_used_bytes(&self.backend);
         let cur_beside = self
             .backend
             .pool()
             .held_beside(&self.backend, self.held_bytes());
-        if ext_at_shrink.saturating_sub(cur_ext) >= (512 << 20)
-            || beside_at_shrink.saturating_sub(cur_beside) >= (64 << 20)
+        if ceiling.external.saturating_sub(cur_ext) >= (512 << 20)
+            || ceiling.beside.saturating_sub(cur_beside) >= (64 << 20)
         {
             None
         } else {
-            Some(cap)
+            Some(ceiling.held)
         }
     }
 
@@ -786,6 +810,29 @@ impl WeightArena {
             });
         }
         let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
+        // A checkpoint repack produces the entire block even for a short tail.
+        // Keep missing blocks whole on the device before duplicating RAM copies.
+        if self.stages_blocks() && self.dev.iter().all(|&(_, len)| len > 0) {
+            // The short lookahead must not displace a block when even the
+            // largest transfer is smaller than the link's lookahead distance.
+            let ahead = self.lookahead_pages_for(top, whole_lookahead);
+            let ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
+            if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
+                let (missing, cached): (Vec<_>, Vec<_>) =
+                    (0..n).partition(|&i| self.host_start(i) == self.dev[i].1);
+                if missing.iter().any(|&i| self.caps[i] <= room) {
+                    let mut tail_pages = vec![0; n];
+                    for i in missing.into_iter().chain(cached) {
+                        if self.caps[i] <= room {
+                            room -= self.caps[i];
+                        } else {
+                            tail_pages[i] = self.max_tail_pages(i);
+                        }
+                    }
+                    return Ok(Plan { tail_pages, ring_pages, by_op: false });
+                }
+            }
+        }
         let need = |limit: usize, ahead: usize| -> usize {
             let resident: usize = (0..n)
                 .map(|i| self.prefix_for(i, self.tail_under(i, limit)))
@@ -832,12 +879,6 @@ impl WeightArena {
         self.plan(avail_bytes).is_ok()
     }
 
-    /// Whether a model can be loaded straight into `avail_bytes`. Streaming by operation
-    /// needs the blocks packed first, so a model that would need it loads parked.
-    pub(crate) fn can_load_in(&self, avail_bytes: usize) -> bool {
-        self.plan_blocks(avail_bytes).is_ok()
-    }
-
     /// Whether blocks are streamed by operation.
     #[inline]
     #[cfg(test)]
@@ -881,19 +922,6 @@ impl WeightArena {
             self.range.unmap(self.dev[i].0 + at);
         }
         self.prefix[i] = to;
-    }
-
-    /// Maps every block whole; used when the model fits and blocks are then copied in one
-    /// by one.
-    pub(crate) fn map_all(&mut self) -> Result<()> {
-        for i in 0..self.dev.len() {
-            self.map_prefix(i, self.caps[i])?;
-        }
-        self.tail_pages.fill(0);
-        self.streamed.clear();
-        self.parked = false;
-        self.epoch = self.epoch.wrapping_add(1);
-        Ok(())
     }
 
     #[inline]
@@ -964,27 +992,42 @@ impl WeightArena {
     /// The host copy of bytes `from..to` of block `i`, in order, each with whether it is
     /// page-locked for the device.
     fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
+        if self.stages_blocks() {
+            return self.host.staged_slices(i, from, to, &self.staged);
+        }
         self.host.host_slices(i, from, to)
+    }
+
+    fn stages_blocks(&self) -> bool {
+        self.backend.host_cache_bytes() != usize::MAX && self.host.has_disk_repacker()
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
     /// `keep(i)` bytes on, synchronizes `dma_stream`, and publishes the completed pieces into
     /// `SharedHostWeights`.
     ///
-    /// Without host memory to spare, a block the checkpoint gives back is not copied when it
-    /// leaves the device whole in a park (`is_parking_all`) or, with `drops_parts`, in part.
+    /// Registering adapter sites does not modify the checkpoint. Only an actual
+    /// merge needs its original weights preserved before it writes device pages.
     fn save_to_host(
         &mut self,
         keep: impl Fn(usize) -> usize,
-        is_parking_all: bool,
-        drops_parts: bool,
+        reason: SaveReason,
     ) -> Result<()> {
         let _active = self.host.enter_active();
         let _save_guard = self.host.lock_save();
+        let is_parking_all = matches!(reason, SaveReason::Park);
+        let drops_parts = matches!(reason, SaveReason::Refit { drops_parts: true });
         if is_parking_all {
             self.host.clear_gpu_resident_prefixes();
         } else {
             self.host.clamp_gpu_resident_prefixes(&keep);
+        }
+        if self.backend.requires_host_grants()
+            && !matches!(reason, SaveReason::PreserveBeforeMerge)
+            && !self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival() || c.has_merged_host_dirty())
+            && self.host.can_park_without_copy()
+        {
+            return Ok(());
         }
         let unsaved: Vec<(usize, usize, usize)> = (0..self.dev.len())
             .filter_map(|i| {
@@ -1041,9 +1084,13 @@ impl WeightArena {
         // Host buffers are made side by side: page-locking one takes from tens of
         // milliseconds to over a second.
         let shared_host = Arc::clone(&self.host);
+        let backend = &self.backend;
         let bufs: Vec<Result<PinnedHostBuffer>> = to_dtoh
             .par_iter()
-            .map(|&(_, from, to)| Self::host_buffer(&shared_host, to - from))
+            .map(|&(_, from, to)| {
+                backend.bind_thread();
+                Self::host_buffer(&shared_host, to - from)
+            })
             .collect();
         let buffers_s = trace.map(|t| t.elapsed().as_secs_f64());
         let mut locked_bytes = 0usize;
@@ -1177,22 +1224,37 @@ impl WeightArena {
     /// has a tail: the caller gives a block with a resident part to `copy_block_in` and the
     /// rest of it, when it has a tail, to `set_host_tail`; a block with nothing resident goes
     /// to `set_host_block`. Then it calls `finish_load`.
-    pub(crate) fn begin_load(&mut self, avail_bytes: usize) -> Result<Vec<(usize, bool)>> {
-        let plan = self.plan_blocks(avail_bytes)?;
-        for i in 0..self.dev.len() {
-            self.map_prefix(i, self.prefix_for(i, plan.tail_pages[i]))?;
+    pub(crate) fn begin_load(&mut self, mut avail: usize) -> Result<Vec<(usize, bool)>> {
+        // Before packing there is no data to copy back. Retry the placement
+        // using only the bytes actually mapped before a refused page.
+        while let Ok(plan) = self.plan_blocks(avail) {
+            let beside = self.backend.allocated_vram_bytes();
+            let result = dinkster_hal::pool::with_elastic_refit(|| {
+                for i in 0..self.dev.len() {
+                    self.map_prefix(i, self.prefix_for(i, plan.tail_pages[i]))?;
+                }
+                self.place_tails(plan)
+            });
+            let used = dinkster_hal::pool::take_elastic_fail_used_bytes();
+            let Err(error) = result else {
+                self.parked = false;
+                return Ok((0..self.dev.len())
+                    .map(|i| (self.prefix[i], self.tail_pages[i] > 0))
+                    .collect());
+            };
+            if self.backend.pool().is_wddm(&self.backend) {
+                break;
+            }
+            let Some(next) = used.map(|u| u.saturating_sub(beside)).filter(|&n| n < avail) else {
+                return Err(error);
+            };
+            self.release_all();
+            avail = next.min(self.backend.free_device_bytes());
         }
-        self.place_tails(plan)?;
-        Ok((0..self.dev.len())
-            .map(|i| (self.prefix[i], self.tail_pages[i] > 0))
-            .collect())
-    }
-
-    /// Starts a load that leaves the arena parked, for a device with no room to run the
-    /// model now. The caller gives every block to `set_host_block`; `resume` places them.
-    pub(crate) fn begin_load_parked(&mut self) -> Vec<(usize, bool)> {
+        // Operation paging needs packed block metadata. Load parked and let
+        // the first pass place the model once that metadata is available.
         self.release_all();
-        vec![(0, true); self.dev.len()]
+        Ok(vec![(0, true); self.dev.len()])
     }
 
     /// Ends the load `begin_load` started, once every block has been handed over.
@@ -1204,7 +1266,7 @@ impl WeightArena {
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
     /// reads the ring.
     fn measure_link(&mut self) -> Result<()> {
-        if self.by_op.is_some() || self.yielding {
+        if self.by_op.is_some() || self.yielding || self.backend.host_cache_bytes() != usize::MAX {
             return Ok(());
         }
         let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
@@ -1283,6 +1345,12 @@ impl WeightArena {
     /// `wanted_lookahead_pending`), waiting on the last streamed block's completion event only
     /// on the one or two passes per shape that still need a lookahead sample.
     pub(crate) fn note_between_passes(&mut self) {
+        // Kernels can load after the host queues the last block. Compare the
+        // probes at successive pass boundaries, without synchronizing the GPU.
+        let current = self.backend.context_growth_bytes();
+        if let Some(previous) = self.previous_context_bytes.replace(current) {
+            self.driver_growth = self.driver_growth.max(current.saturating_sub(previous));
+        }
         if self.pass_open || self.pass_began.is_none() {
             return;
         }
@@ -1298,8 +1366,12 @@ impl WeightArena {
         self.close_pass_period(std::time::Instant::now());
     }
 
-    /// Says which shape the passes from here on have. Each shape keeps its own timing.
-    pub(crate) fn set_shape(&mut self, shape: u64) {
+    pub(crate) fn note_pass_footprint(&mut self, beside: usize) {
+        // A workspace asks us to shrink before its own pages are charged.
+        if let Some(ceiling) = &mut self.stage_ceiling {
+            ceiling.beside = ceiling.beside.max(beside);
+        }
+        let shape = (beside >> 26) as u64;
         if shape == self.timing.shape {
             return;
         }
@@ -1392,7 +1464,7 @@ impl WeightArena {
     fn refit(&mut self, avail_bytes: usize) -> Result<()> {
         self.remake_lost_merges()?;
         let is_wddm = self.backend.pool().is_wddm(&self.backend);
-        let max_attempts = if is_wddm { 6usize } else { 1usize };
+        let max_attempts = 6usize;
         let mut cur_avail = avail_bytes;
         for attempt in 0..max_attempts {
             let plan = self.plan(cur_avail)?;
@@ -1400,11 +1472,12 @@ impl WeightArena {
                 .backend
                 .pool()
                 .held_beside(&self.backend, self.held_bytes());
-            let moved = if is_wddm && attempt + 1 < max_attempts {
-                dinkster_hal::pool::with_elastic_wddm_refit(|| self.apply(plan, cur_avail))
+            let moved = if attempt + 1 < max_attempts {
+                dinkster_hal::pool::with_elastic_refit(|| self.apply(plan, cur_avail))
             } else {
                 self.apply(plan, cur_avail)
             };
+            self.staged.get_mut().unwrap().take();
             if moved.is_ok() {
                 let _ = dinkster_hal::pool::take_elastic_fail_used_bytes();
                 if !self.yielding {
@@ -1417,11 +1490,7 @@ impl WeightArena {
                 }
                 return Ok(());
             }
-            let fail_used = if is_wddm {
-                dinkster_hal::pool::take_elastic_fail_used_bytes()
-            } else {
-                None
-            };
+            let fail_used = dinkster_hal::pool::take_elastic_fail_used_bytes();
             // Capture WDDM `VidMm`'s contracted `Local.Budget` and the peak arena footprint
             // reached right at the `-105` refusal (before `VmmRing::Drop` or `release_all()`
             // unmaps partial pages and lets `VidMm` report an idle budget again).
@@ -1447,15 +1516,7 @@ impl WeightArena {
                 let from_budget = if tel.local_budget_bytes > 0 {
                     let beside_local = tel.local_usage_bytes.saturating_sub(self.held_bytes());
                     let beside = beside_local.max(beside_before);
-                    let mut b = tel
-                        .local_budget_bytes
-                        .saturating_sub(beside.saturating_add(64 << 20));
-                    if !self.can_run_in(b) {
-                        b = tel
-                            .local_budget_bytes
-                            .saturating_sub(beside.saturating_add(self.page));
-                    }
-                    b
+                    tel.local_budget_bytes.saturating_sub(beside)
                 } else {
                     usize::MAX
                 };
@@ -1467,14 +1528,23 @@ impl WeightArena {
                 // Part way through, the tails have no ring behind them. Everything goes to the
                 // host so the arena is whole again, parked.
                 self.clear_ring();
-                if self.save_to_host(|_| 0, true, false).is_ok() && self.backend.sync_dma().is_ok() {
+                if self.save_to_host(|_| 0, SaveReason::Park).is_ok() && self.backend.sync_dma().is_ok() {
                     self.release_all();
                 }
             } else {
                 self.release_all();
             }
-            if !is_wddm || !self.parked || attempt + 1 >= max_attempts {
+            if !self.parked || attempt + 1 >= max_attempts {
                 return moved;
+            }
+            if !is_wddm {
+                let Some(used) = fail_used else { return moved };
+                let next = used.saturating_sub(beside_before).min(self.backend.free_device_bytes());
+                if next >= cur_avail || !self.can_run_in(next) {
+                    return moved;
+                }
+                cur_avail = next;
+                continue;
             }
             let fresh_unused = self.backend.free_device_bytes();
             let mut retry_avail = contracted.min(fresh_unused.saturating_sub(64 << 20));
@@ -1505,7 +1575,10 @@ impl WeightArena {
         let _active = self.host.enter_active();
         // Streaming by operation places what it keeps resident from the host copies, so the
         // blocks are copied there and the host is brought back within its budget afterwards.
-        self.save_to_host(|i| target[i], false, self.yielding && !plan.by_op)?;
+        self.save_to_host(
+            |i| target[i],
+            SaveReason::Refit { drops_parts: self.yielding && !plan.by_op },
+        )?;
         self.backend.sync_dma()?;
         self.clear_ring();
         for i in 0..n {
@@ -1514,7 +1587,7 @@ impl WeightArena {
             }
         }
         if plan.by_op {
-            if !self.yielding {
+            if !self.yielding && !self.stages_blocks() {
                 let reqs: Vec<(usize, usize, usize)> =
                     (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
                 self.host.ensure_ranges_in_ram(&reqs)?;
@@ -1575,7 +1648,7 @@ impl WeightArena {
                 needed_host.push((i, from, need_end));
             }
         }
-        if !needed_host.is_empty() {
+        if !needed_host.is_empty() && !self.stages_blocks() {
             self.host.ensure_ranges_in_ram(&needed_host)?;
             for i in 0..n {
                 let pl = self.host.packed_len(i);
@@ -1626,8 +1699,35 @@ impl WeightArena {
         if self.parked {
             0
         } else {
-            self.backend.pool().driver_deficit(&self.backend)
+            let deficit = self.backend.pool().driver_deficit(&self.backend);
+            // First use can load kernels while the pass holds its addresses.
+            // Use observed driver growth as a placement hint, never an admission cost.
+            if self.transient.is_none() || self.driver_growth > 0 {
+                let free = self.backend.free_device_bytes();
+                deficit.max(self.driver_headroom().saturating_sub(free))
+            } else {
+                deficit
+            }
         }
+    }
+
+    fn driver_headroom(&self) -> usize {
+        if self.transient.is_none() {
+            self.backend.context_growth_bytes().div_ceil(self.page) * self.page
+        } else {
+            self.driver_growth
+        }
+    }
+
+    /// Keep the ceiling for actual pressure, not for a first-pass estimate.
+    pub(crate) fn shrink_for_pass(&mut self, deficit: usize, driver: usize) -> Result<usize> {
+        let pressure = deficit > 0 || self.backend.pool().driver_deficit(&self.backend) > 0;
+        let freed = self.shrink(deficit)?;
+        let total = freed + self.shrink_of_own_accord(driver.saturating_sub(freed))?;
+        if pressure && total > 0 && !self.parked {
+            self.latch_stage_ceiling();
+        }
+        Ok(total)
     }
 
     /// The memory to take when free memory exceeds what a pass has been seen to need: the
@@ -1640,8 +1740,12 @@ impl WeightArena {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
-        let keep_free =
-            self.transient.unwrap_or(0) + self.slack + headroom_bytes.max(DRIVER_FLOOR);
+        let keep_free = self.transient.unwrap_or(0)
+            + self.slack
+            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_headroom());
+        if self.single_pass {
+            return Some((0, keep_free));
+        }
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
@@ -1650,7 +1754,7 @@ impl WeightArena {
     pub(crate) fn growth_target(&self) -> Option<usize> {
         self.growth_target_with_unused(
             self.backend.free_device_bytes(),
-            self.transient? + self.slack + DRIVER_FLOOR,
+            self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend).max(self.driver_growth),
         )
     }
 
@@ -1890,7 +1994,7 @@ impl WeightArena {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0, true, false)?;
+        self.save_to_host(|_| 0, SaveReason::Park)?;
         self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
@@ -1965,11 +2069,7 @@ impl WeightArena {
             // host once so the driver unclamps to true remaining physical VRAM, then resume into
             // what genuinely fits (never exceeding `max_keep`) when at least `min_bytes()` remains.
             self.park()?;
-            let unused = self.backend.free_device_bytes();
-            let mut avail = unused.saturating_sub(64 << 20).min(max_keep);
-            if !self.can_run_in(avail) {
-                avail = unused.saturating_sub(32 << 20).min(max_keep);
-            }
+            let avail = self.backend.free_device_bytes().min(max_keep);
             if self.can_run_in(avail) {
                 self.resume(avail)?;
             }
@@ -2381,9 +2481,11 @@ impl WeightArena {
             self.active_host_guard = Some(self.host.enter_active());
         }
         if self.by_op.is_some() {
-            let reqs: Vec<(usize, usize, usize)> =
-                (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
-            self.host.ensure_ranges_in_ram(&reqs)?;
+            if !self.stages_blocks() {
+                let reqs: Vec<(usize, usize, usize)> =
+                    (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
+                self.host.ensure_ranges_in_ram(&reqs)?;
+            }
             self.backend.reset_vmm_high_water();
             return self.op_begin_pass(pass_backend);
         }
@@ -2395,7 +2497,9 @@ impl WeightArena {
             .iter()
             .map(|&i| (i, self.prefix[i], self.dev[i].1))
             .collect();
-        self.host.ensure_ranges_in_ram(&reqs)?;
+        if !self.stages_blocks() {
+            self.host.ensure_ranges_in_ram(&reqs)?;
+        }
         self.backend.reset_vmm_high_water();
         let dma_stream = self.backend.dma_stream();
         if self.pass_open {
@@ -2428,6 +2532,7 @@ impl WeightArena {
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
+        self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;
     }
 
@@ -2479,7 +2584,7 @@ impl WeightArena {
     /// unmerged host copy and LoRA changes never read from disk.
     pub(crate) fn ensure_full_host_backing(&mut self) -> Result<()> {
         self.host.clear_gpu_resident_prefixes();
-        self.save_to_host(|_| 0, false, false)?;
+        self.save_to_host(|_| 0, SaveReason::PreserveBeforeMerge)?;
         self.backend.sync_dma()
     }
 
@@ -3046,8 +3151,14 @@ impl WeightArena {
         } else if self.tail_pages[i] > 0 {
             self.compute_done[i].record(compute_stream)?;
             let k = self.stream_idx[i];
-            // After the last tail this queues the first one for the next pass.
-            self.queue_streamed(k + 1)?;
+            // Do not repack a missing block speculatively for a future pass.
+            let first = self.streamed[0];
+            if k + 1 < self.streamed.len()
+                || !self.stages_blocks()
+                || self.host_start(first) <= self.prefix[first]
+            {
+                self.queue_streamed(k + 1)?;
+            }
         }
         if i + 1 == self.dev.len() && self.pass_open {
             self.pass_open = false;
