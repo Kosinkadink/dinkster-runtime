@@ -2705,6 +2705,7 @@ mod direct_read {
     /// File offsets, lengths and buffer addresses of a direct read are multiples of this.
     const ALIGN: usize = 4096;
     const PAGE: usize = 4096;
+    pub(super) const STAGING_BYTES: usize = MAX_IN_FLIGHT * (CHUNK + ALIGN);
 
     pub(super) static READ_BYTES: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
@@ -2929,6 +2930,19 @@ pub struct OpenFileReadAhead {
 }
 
 impl OpenFileReadAhead {
+    /// One checkpoint load can use speculative readers and direct reads together.
+    pub const fn host_capacity() -> usize {
+        #[cfg(target_os = "linux")]
+        let direct = direct_read::STAGING_BYTES;
+        #[cfg(not(target_os = "linux"))]
+        let direct = 0;
+        #[cfg(unix)]
+        let readers = READ_AHEAD_THREADS * READ_AHEAD_CHUNK;
+        #[cfg(not(unix))]
+        let readers = 0;
+        direct + readers
+    }
+
     pub fn start() -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(not(unix))]

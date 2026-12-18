@@ -2157,6 +2157,19 @@ impl AdalnBackend {
     }
 }
 
+fn token_refiner_capacity(st: &SafetensorsFile) -> Result<usize> {
+    let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
+    for i in 0..REFINER_LAYERS {
+        let pfx = format!("token_refiner.blocks.{i}");
+        ref_cap += estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
+            + (2 << 20);
+    }
+    Ok(ref_cap)
+}
+
 /// Releases the projection and token refiner before the denoiser needs the device memory.
 fn run_hoisted_token_refiner(
     backend: &Arc<CudaBackend>,
@@ -2172,15 +2185,7 @@ fn run_hoisted_token_refiner(
         );
     }
     backend.bind_thread();
-    let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
-    for i in 0..REFINER_LAYERS {
-        let pfx = format!("token_refiner.blocks.{i}");
-        ref_cap += estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
-            + (2 << 20);
-    }
+    let ref_cap = token_refiner_capacity(st)?;
     type RefinerBlock = (
         usize,
         usize,
@@ -2908,12 +2913,15 @@ impl MiniMaxH3Model {
         owners
     }
 
-    /// Persistent backing and temporary projection weights, shared across replicas.
+    /// Peak host backing and separately scheduled unpruned projections.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let mut caps = block_capacities(&st)?;
         caps.push(head_capacity(&st)?);
-        let base = crate::host_layout::mapped_blocks(&caps);
+        // A new prompt can load the refiner while the entire denoiser is resident.
+        caps.push(token_refiner_capacity(&st)?);
+        let base = crate::host_layout::mapped_blocks(&caps)
+            + dinkster_safetensors::OpenFileReadAhead::host_capacity();
         if !st.contains("adaln_t_table") {
             return Ok((base, crate::host_layout::mapped_blocks(&projection_capacities(&st)?)));
         }

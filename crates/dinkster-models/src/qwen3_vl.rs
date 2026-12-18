@@ -999,7 +999,8 @@ impl Qwen3VlEncoder {
     pub fn host_weight_capacity(path: &Path) -> Result<usize> {
         let st = SafetensorsFile::open(path)?;
         let arch = QwenEncoderArch::detect(&st)?;
-        Ok(crate::host_layout::mapped_blocks(&estimate_qwen_block_caps(&st, &arch)?))
+        Ok(crate::host_layout::mapped_blocks(&estimate_qwen_block_caps(&st, &arch)?)
+            + dinkster_safetensors::OpenFileReadAhead::host_capacity())
     }
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
