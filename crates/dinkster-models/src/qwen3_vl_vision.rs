@@ -11,6 +11,7 @@
 //! stay 16-bit in the arena, as the checkpoint stores them, and each is widened into the
 //! workspace for the layer that reads it.
 
+use crate::host_layout::{mapped_blocks, CheckpointHost, HostSpec};
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
@@ -368,13 +369,24 @@ pub struct VisionTowerOutput {
     pub deepstack: Vec<Vec<f32>>,
 }
 
+struct PositionGrid(Vec<f32>);
+
+impl HostSpec for PositionGrid {
+    fn load_host(st: &SafetensorsFile, _: usize) -> Result<(Self, usize, usize)> {
+        let arch = Qwen3VlVisionArch::detect(st)?.context("Missing Qwen3-VL vision tower")?;
+        let grid = st.read_f32_vec(&format!("{}pos_embed.weight", arch.key_prefix))?;
+        let bytes = grid.len() * size_of::<f32>();
+        Ok((Self(grid), bytes, 0))
+    }
+}
+
 /// The Qwen3-VL vision tower with its weights in the weight arena.
 pub struct Qwen3VlVisionTower {
     backend: Arc<CudaBackend>,
     arch: Qwen3VlVisionArch,
     /// The learned position embeddings, `[pos_grid_side^2, hidden_size]`. They are
     /// interpolated on the host for each grid, so they hold no device memory.
-    pos_embed: Vec<f32>,
+    pos_embed: Arc<CheckpointHost<PositionGrid>>,
     /// The type the checkpoint stores `pos_embed` in. PyTorch interpolates the table in it.
     pos_embed_dtype: DType,
     specs: Vec<VisionBlockSpec>,
@@ -384,6 +396,20 @@ pub struct Qwen3VlVisionTower {
 }
 
 impl Qwen3VlVisionTower {
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let arch = Qwen3VlVisionArch::detect(&st)?.context("Missing Qwen3-VL vision tower")?;
+        let caps = vision_block_caps(&st, &arch)?;
+        let blocks = mapped_blocks(&caps);
+        let grid = arch.pos_grid_side.pow(2) * arch.hidden_size * size_of::<f32>();
+        let largest = caps.into_iter().max().context("Empty vision tower")?;
+        Ok((blocks + grid, blocks, mapped_blocks(&[largest])))
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     /// `None` when the checkpoint has no vision tower.
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Option<Self>> {
         let st = SafetensorsFile::open(ckpt_path.as_ref())?;
@@ -391,7 +417,8 @@ impl Qwen3VlVisionTower {
             return Ok(None);
         };
         let pos_embed_key = format!("{}pos_embed.weight", arch.key_prefix);
-        let pos_embed = st.read_f32_vec(&pos_embed_key)?;
+        static HOSTS: crate::HostRegistry<CheckpointHost<PositionGrid>> = std::sync::OnceLock::new();
+        let pos_embed = CheckpointHost::shared(&HOSTS, st.path())?;
         let pos_embed_dtype = st.meta(&pos_embed_key)?.dtype;
         let caps = vision_block_caps(&st, &arch)?;
         let arch_for_pack = arch.clone();
@@ -424,15 +451,15 @@ impl Qwen3VlVisionTower {
         self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
     }
 
-    fn position_embeddings(&self, grid_h: usize, grid_w: usize) -> Vec<f32> {
-        interpolate_position_grid(
-            &self.pos_embed,
+    fn position_embeddings(&self, grid_h: usize, grid_w: usize) -> Result<Vec<f32>> {
+        Ok(interpolate_position_grid(
+            &self.pos_embed.acquire()?.spec.0,
             self.arch.pos_grid_side,
             self.arch.hidden_size,
             self.pos_embed_dtype,
             grid_h,
             grid_w,
-        )
+        ))
     }
 
     /// Rotary tables `[patches, head_dim / 2]`: the first half of a row turns by the
@@ -531,7 +558,7 @@ impl Qwen3VlVisionTower {
         let (cos, sin) = self.rotary_tables(grid_h, grid_w);
         ws.upload_slice(off_cos, &cos, stream)?;
         ws.upload_slice(off_sin, &sin, stream)?;
-        let pos = self.position_embeddings(grid_h, grid_w);
+        let pos = self.position_embeddings(grid_h, grid_w)?;
 
         let specs = &self.specs;
         let arch = &self.arch;

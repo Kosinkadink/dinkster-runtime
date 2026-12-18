@@ -1825,6 +1825,27 @@ pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) ->
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_vision_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
+    let Some(tower) = &h.vision else { return std::ptr::null_mut() };
+    Box::into_raw(Box::new(DkWeightOwners(
+        tower.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_vision_layout(checkpoint: *const c_char, layout: &mut [usize; 2]) -> usize {
+    let result = cstr_to_str(checkpoint).and_then(|path| {
+        let (size, blocks, scratch) = Qwen3VlVisionTower::host_weight_capacity(Path::new(path))?;
+        *layout = [blocks, scratch];
+        Ok(size)
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_weight_owners_destroy(h: *mut DkWeightOwners) {
     drop(Box::from_raw(h));
 }

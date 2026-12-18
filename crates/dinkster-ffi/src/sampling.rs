@@ -45,17 +45,49 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     }
 }
 
-unsafe fn text(ptr: *const f32, len: usize, width: usize) -> Result<DiffusionConditioning> {
+#[repr(C)]
+pub struct DkH3Prompt {
+    data: *const f32,
+    len: usize,
+    tags: *const u8,
+    tag_count: usize,
+}
+
+unsafe fn text(prompt: &DkH3Prompt, width: usize) -> Result<DiffusionConditioning> {
+    let DkH3Prompt {
+        data: ptr,
+        len,
+        tags,
+        tag_count,
+    } = *prompt;
     ensure!(
         !ptr.is_null() && len > 0 && len % width == 0,
         "Expected nonempty text rows of width {width}"
     );
-    Ok(DiffusionConditioning::new(
+    let mut cond = DiffusionConditioning::new(
         std::slice::from_raw_parts(ptr, len).to_vec(),
         1,
         len / width,
         width,
-    ))
+    );
+    if tag_count != 0 {
+        ensure!(
+            !tags.is_null() && tag_count == len / width,
+            "Expected one tag per prompt row"
+        );
+        let tags = std::slice::from_raw_parts(tags, tag_count);
+        ensure!(
+            tags.iter().all(|&tag| tag <= 1),
+            "Expected vision or text tags"
+        );
+        cond = cond.with_h3_ext(H3UnifiedCondExt {
+            token_tags: Some(std::sync::Arc::new(
+                tags.iter().copied().map(i64::from).collect(),
+            )),
+            ..Default::default()
+        });
+    }
+    Ok(cond)
 }
 
 /// Native AV requests supply negative conditioning whenever CFG differs from one.
@@ -102,17 +134,15 @@ pub struct DkFrameGuide {
 /// Full denoise from empty video and audio latents. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_guided_av_f32_with_cancel(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel(
     handle: *mut DkDiffusionHandle,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
     windows: *const c_char,
-    positive: *const f32,
-    positive_len: usize,
-    negative: *const f32,
-    negative_len: usize,
+    positive: &DkH3Prompt,
+    negative: *const DkH3Prompt,
     guides: *const DkFrameGuide,
     guide_count: usize,
     frames: usize,
@@ -160,7 +190,7 @@ pub unsafe extern "C" fn dk_sample_guided_av_f32_with_cancel(
             );
         }
         let dim = h.engine.context_dim();
-        let mut pos = text(positive, positive_len, dim)?;
+        let mut pos = text(positive, dim)?;
         if guide_count != 0 {
             ensure!(!guides.is_null(), "Missing frame guides");
             let end = latent_pixel_starts(frames)[frames];
@@ -183,19 +213,20 @@ pub unsafe extern "C" fn dk_sample_guided_av_f32_with_cancel(
                     rt: 0,
                 });
             }
-            pos = pos.with_h3_ext(H3UnifiedCondExt {
-                h3_cond: H3Conditioning {
-                    keyframes,
-                    seed,
-                    ..Default::default()
-                },
+            let ext = pos.h3_ext.get_or_insert_with(Default::default);
+            std::sync::Arc::make_mut(ext).h3_cond = H3Conditioning {
+                keyframes,
+                seed,
                 ..Default::default()
-            });
+            };
         }
-        let neg = if negative.is_null() && negative_len == 0 && cfg == 1.0 {
+        let neg = if negative.is_null() && cfg == 1.0 {
             None
         } else {
-            Some(text(negative, negative_len, dim)?)
+            Some(text(
+                negative.as_ref().context("Missing negative prompt")?,
+                dim,
+            )?)
         };
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
