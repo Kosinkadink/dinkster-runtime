@@ -4802,6 +4802,7 @@ pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_gguf_gemv_fused_f32: crate::cpu::dk_gguf_gemv_fused_f32,
     dk_gemv_fused_f32: crate::cpu::dk_gemv_fused_f32,
     dk_cast_f32_to_f16: crate::cpu::dk_cast_f32_to_f16,
+    dk_cast_f16_to_bf16: crate::cpu::dk_cast_f16_to_bf16,
     dk_cast_f16_to_f32: crate::cpu::dk_cast_f16_to_f32,
     dk_add_inplace_f32: crate::cpu::dk_add_inplace_f32,
     dk_act_f32_split: crate::cpu::dk_act_f32_split,

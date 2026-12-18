@@ -40,6 +40,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_bf16_gemv_fused",
     "dk_bias_add_residual_bf16",
     "dk_cast_bf16_to_f32",
+    "dk_cast_f16_to_bf16",
     "dk_cast_f16_to_f32",
     "dk_cast_f32_to_f16",
     "dk_concat_last_dim_bf16",

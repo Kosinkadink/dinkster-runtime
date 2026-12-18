@@ -178,6 +178,20 @@ pub(crate) unsafe fn dk_cast_f32_to_f16(src: *const f32, dst: *mut c_void, n: i6
     });
 }
 
+pub(crate) unsafe fn dk_cast_f16_to_bf16(src: *const c_void, dst: *mut c_void, n: i64, _stream: *mut c_void) {
+    if n <= 0 {
+        return;
+    }
+    let n = n as usize;
+    let (src, dst) = (SharedConst(src as *const u16), Shared(dst as *mut u16));
+    for_each_run(n, 4096, n, move |first, count| {
+        let (src, dst) = (src, dst);
+        for i in first..first + count {
+            *dst.0.add(i) = to_bf(f16::from_bits(*src.0.add(i)).to_f32());
+        }
+    });
+}
+
 /// `dst[i] = src[i]` widened from FP16.
 pub(crate) unsafe fn dk_cast_f16_to_f32(src: *const c_void, dst: *mut f32, n: i64, _stream: *mut c_void) {
     if n <= 0 {

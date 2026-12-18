@@ -15,11 +15,14 @@ use crate::autoencoder_kl::{
 };
 use crate::minimax_video_vae::{DEFAULT_H3_LATENTS_MEAN, DEFAULT_H3_LATENTS_STD};
 use anyhow::{bail, ensure, Context, Result};
-use dinkster_hal::{CudaBackend, ManagedWorkspace};
-use dinkster_kernels::{dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
+use dinkster_kernels::{
+    dk_cast_bf16_to_f32, dk_cast_f16_to_bf16, dk_cast_f32_to_f16, dk_copy_2d_strided_bf16,
+    dk_im2col_2d_slice_nhwc_bf16,
+};
 use dinkster_nn::{BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
-use half::bf16;
+use half::{bf16, f16};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,7 +51,9 @@ enum Layer {
 
 #[derive(Clone)]
 struct EncoderSpec {
-    conv_in: Conv2dNhwcSpec,
+    rgb_weights_f16: usize,
+    rgb_bias_f16: Option<usize>,
+    rgb_channels: usize,
     layers: Vec<Layer>,
     norm_out: GroupNormSpec,
     conv_out: Conv2dNhwcSpec,
@@ -59,20 +64,20 @@ struct EncoderSpec {
     widest_channels: usize,
 }
 
-/// Packs the last temporal slice of the convolution at `prefix` in the layout
-/// `exec_conv2d_nhwc_bf16` reads: `[c_out, kh, kw, c_in]`.
-fn pack_last_slice(
+/// Packs the last temporal slice as `[c_out, kh, kw, c_in]`.
+fn pack_weights(
     st: &SafetensorsFile,
     prefix: &str,
     b: &mut impl BlobSink,
-) -> Result<Conv2dNhwcSpec> {
+    encode: impl Fn(f32) -> u16,
+) -> Result<(usize, [usize; 4])> {
     let w_key = format!("{prefix}.weight");
     let shape = st.meta(&w_key)?.shape.clone();
     let [c_out, c_in, kt, kh, kw] = shape[..] else {
         bail!("{w_key} is not a 3D convolution: {shape:?}");
     };
     let area = kh * kw;
-    let w_bf16_off = b.push_made(c_out * area * c_in * 2, || -> Result<Vec<u8>> {
+    let offset = b.push_made(c_out * area * c_in * 2, || -> Result<Vec<u8>> {
         let w = st.read_f32_vec(&w_key)?;
         let mut out = vec![0u8; c_out * area * c_in * 2];
         for co in 0..c_out {
@@ -80,12 +85,22 @@ fn pack_last_slice(
                 let src = &w[((co * c_in + ci) * kt + (kt - 1)) * area..][..area];
                 for (k, v) in src.iter().enumerate() {
                     let at = ((co * area + k) * c_in + ci) * 2;
-                    out[at..at + 2].copy_from_slice(&bf16::from_f32(*v).to_bits().to_le_bytes());
+                    out[at..at + 2].copy_from_slice(&encode(*v).to_le_bytes());
                 }
             }
         }
         Ok(out)
     })?;
+    Ok((offset, [c_out, kh, kw, c_in]))
+}
+
+fn pack_last_slice(
+    st: &SafetensorsFile,
+    prefix: &str,
+    b: &mut impl BlobSink,
+) -> Result<Conv2dNhwcSpec> {
+    let (w_bf16_off, [c_out, kh, kw, c_in]) =
+        pack_weights(st, prefix, b, |v| bf16::from_f32(v).to_bits())?;
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
         Some(b.push_made(c_out * 4, || {
@@ -106,10 +121,22 @@ fn pack_last_slice(
 }
 
 fn pack_encoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<EncoderSpec> {
-    let conv_in = pack_last_slice(st, "encoder.conv_in", b)?;
+    let (rgb_weights_f16, [rgb_channels, kh, kw, inputs]) =
+        pack_weights(st, "encoder.conv_in", b, |v| f16::from_f32(v).to_bits())?;
+    ensure!(
+        (kh, kw, inputs) == (3, 3, 3),
+        "expected a 3x3 RGB projection"
+    );
+    let rgb_bias_f16 = if st.contains("encoder.conv_in.bias") {
+        Some(b.push_made(rgb_channels * 2, || {
+            st.read_f16_bytes("encoder.conv_in.bias")
+        })?)
+    } else {
+        None
+    };
     let mut layers = Vec::new();
     let mut ratio = 1usize;
-    let mut channels = conv_in.c_out;
+    let mut channels = rgb_channels;
     let mut widest_channels = channels;
     let mut level = 0;
     while st.contains(&format!("encoder.down.{level}.block.0.conv1.weight"))
@@ -168,7 +195,9 @@ fn pack_encoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<EncoderSp
     let conv_out = pack_last_slice(st, "encoder.conv_out", b)?;
     let quant = pack_last_slice(st, "quant_conv", b)?;
     Ok(EncoderSpec {
-        conv_in,
+        rgb_weights_f16,
+        rgb_bias_f16,
+        rgb_channels,
         layers,
         norm_out,
         conv_out,
@@ -510,7 +539,7 @@ impl MiniMaxVideoVaeFrameEncoder {
                 stream,
             )?;
             unsafe {
-                dk_cast_f32_to_bf16(
+                dk_cast_f32_to_f16(
                     ws.ptr_offset(off_in) as *const f32,
                     ws.ptr_offset(off(norm)),
                     (n * th * tw * 3) as i64,
@@ -555,7 +584,60 @@ impl MiniMaxVideoVaeFrameEncoder {
                         0,
                     )
                 };
-                conv3(&spec.conv_in, norm, a, None, rows, cols)?;
+                // Rounding normalized RGB to BF16 before the first filters loses fine contrast.
+                // Padding and im2col only copy 16-bit lanes. Round to BF16 after projection.
+                reflect_pad(
+                    ws.ptr_offset(off(norm)),
+                    ws.ptr_offset(off(pad)),
+                    n,
+                    rows,
+                    cols,
+                    3,
+                    1,
+                    stream,
+                );
+                let m = n * rows * cols;
+                ensure!(
+                    m * 27 * 2 <= im2col,
+                    "RGB projection exceeds im2col workspace"
+                );
+                dk_im2col_2d_slice_nhwc_bf16(
+                    ws.ptr_offset(off(pad)),
+                    im2col_ptr,
+                    0,
+                    m as i64,
+                    (rows + 2) as i32,
+                    (cols + 2) as i32,
+                    3,
+                    rows as i32,
+                    cols as i32,
+                    3,
+                    3,
+                    1,
+                    1,
+                    0,
+                    0,
+                    stream,
+                );
+                be.gemm_float_raw(
+                    im2col_ptr,
+                    base.add(spec.rgb_weights_f16).cast(),
+                    spec.rgb_bias_f16
+                        .map_or(std::ptr::null(), |o| base.add(o).cast()),
+                    ws.ptr_offset(off(h)),
+                    m,
+                    spec.rgb_channels,
+                    27,
+                    DType::F16,
+                    1.0,
+                    0.0,
+                )?;
+                dk_cast_f16_to_bf16(
+                    ws.ptr_offset(off(h)),
+                    ws.ptr_offset(off(a)),
+                    (m * spec.rgb_channels) as i64,
+                    stream,
+                );
                 for layer in &spec.layers {
                     match layer {
                         Layer::Res(block) => {
@@ -768,6 +850,52 @@ unsafe fn reflect_pad(
 #[cfg(test)]
 mod tests {
     use super::split_tiles;
+
+    #[test]
+    fn guide_preserves_contrast_smaller_than_one_bf16_step() -> anyhow::Result<()> {
+        // A horizontal difference filter sees alternating normalized reds of 1 and
+        // 1 + 1/512. Both would round to 1 if converted to BF16 before filtering.
+        let mut filter = [0.0; 32 * 3 * 9];
+        filter[3] = -1.0;
+        filter[4] = 1.0;
+        let mut shortcut = [0.0; 32 * 32];
+        shortcut[0] = 1.0;
+        let mut output = [0.0; 32 * 9];
+        output[4] = 1.0;
+        let path = std::env::temp_dir().join(format!("guide-{}.safetensors", std::process::id()));
+        std::fs::File::create_new(&path)?;
+        dinkster_safetensors::write_f32_safetensors(
+            &path,
+            &[
+                ("encoder.conv_in.weight", &[32, 3, 1, 3, 3], &filter),
+                (
+                    "encoder.down.0.block.0.nin_shortcut.weight",
+                    &[32, 32, 1, 1, 1],
+                    &shortcut,
+                ),
+                ("encoder.norm_out.weight", &[32], &[1.0; 32]),
+                ("encoder.norm_out.bias", &[32], &[0.0; 32]),
+                ("encoder.conv_out.weight", &[1, 32, 1, 3, 3], &output),
+                ("quant_conv.weight", &[2, 1, 1, 1, 1], &[1.0, 0.0]),
+                ("latents_mean", &[1], &[0.0]),
+                ("latents_std", &[1], &[1.0]),
+            ],
+        )?;
+        let backend = super::CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
+        let mut encoder = super::MiniMaxVideoVaeFrameEncoder::load(&backend, &path)?;
+        let mut pixels = [0.0; 3 * 16 * 16];
+        for (i, red) in pixels[..256].iter_mut().enumerate() {
+            *red = 2.0 * (0.485 + 0.229 * (1.0 + (i % 2) as f32 / 512.0)) - 1.0;
+        }
+        let latent = encoder.encode_frame(&pixels, 16, 16)?;
+        drop(encoder);
+        std::fs::remove_file(path)?;
+        assert_eq!(latent.len(), 256);
+        for pair in latent.chunks_exact(2) {
+            assert!(pair[0] < 0.0 && pair[1] > 0.0, "{pair:?}");
+        }
+        Ok(())
+    }
 
     /// Tile starts and overlaps for a 768 by 1344 frame and for a side just over one tile,
     /// as `MiniMaxH3VideoVAE.split_tiles` of ComfyUI `9088485` returns them.
