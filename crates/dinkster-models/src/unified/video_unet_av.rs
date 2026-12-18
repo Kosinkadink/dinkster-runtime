@@ -1903,6 +1903,7 @@ pub struct UnifiedMiniMaxH3Model {
     step_state: ActiveStepState,
     window_layers: Vec<WindowPlanLayer>,
     fun_slots: Vec<Box<H3FunLoadedSlot>>,
+    refiner_hooks: Vec<AdapterHookSpec>,
     refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
     host_io: ReusableHostIo,
 }
@@ -1917,6 +1918,7 @@ impl UnifiedMiniMaxH3Model {
             step_state: ActiveStepState::new(),
             window_layers: Vec::new(),
             fun_slots: Vec::new(),
+            refiner_hooks: Vec::new(),
             refined_cache: Vec::new(),
             host_io: ReusableHostIo::default(),
         }
@@ -1986,10 +1988,11 @@ impl UnifiedMiniMaxH3Model {
             {
                 Arc::clone(cached)
             } else {
-                let bytes = Arc::new(
-                    self.engine
-                        .refine_text_embeds(&cond.context_f32, cond.s_txt)?,
-                );
+                let bytes = Arc::new(if self.refiner_hooks.is_empty() {
+                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)?
+                } else {
+                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)?
+                });
                 if self.refined_cache.len() >= 16 {
                     self.refined_cache.remove(0);
                 }
@@ -2081,6 +2084,23 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
 }
 
 impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn load_static_loras(&mut self, mut hooks: Vec<AdapterHookSpec>) -> Result<()> {
+        self.engine.set_static_lora_merge(
+            Some(dinkster_nn::static_lora::StaticLoraStorageMode::OnArrival), hooks.clone(),
+        )?;
+        // The short-lived refiner uses the same bypass math as the standalone H3 loader.
+        for hook in &mut hooks {
+            hook.force_bypass = true;
+        }
+        self.refiner_hooks = hooks;
+        self.refined_cache.clear();
+        Ok(())
+    }
+
+    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.factor_owner()
+    }
+
     fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
         if !self.fun_slots.is_empty() || !self.window_layers.is_empty() {
             return None;

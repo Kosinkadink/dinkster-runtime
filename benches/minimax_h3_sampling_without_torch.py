@@ -35,7 +35,7 @@ def main() -> None:
         try:
             outputs = []
             for plan in (None, windows, None):
-                video, audio = engine.sample_empty_av(
+                video, audio = engine.sample_av(
                     prompt, None, frames=12, height=8, width=12, audio_frames=65,
                     seed=42, steps=2, cfg=1.0, sampler="res_multistep", windows=plan,
                 )

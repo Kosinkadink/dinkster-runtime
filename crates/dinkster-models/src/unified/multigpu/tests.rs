@@ -221,6 +221,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
     Ok(UniversalMultiGpuEngine {
         workgroup,
         host_weights: Vec::new(),
+        adapters: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,

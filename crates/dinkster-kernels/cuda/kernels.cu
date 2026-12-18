@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <mma.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <type_traits>
@@ -1435,7 +1436,39 @@ __global__ void __launch_bounds__(256) dequant_convrot_i8_kernel(
     }
 }
 
-// Fast warp-shuffle dequantizer for group_size == 256: 1 warp per (row, 256-group), zero SMEM, zero barriers!
+// Keep the four terms in column order: reassociation can change the row scale.
+__device__ __forceinline__ void rotate_weight_group(float (&v)[8], int lane) {
+    #pragma unroll
+    for (int stage = 0; stage < 2; ++stage) {
+        int sh = (stage == 0) ? 1 : 4;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = (lane / sh) & 3;
+            const int first = lane - d * sh;
+            v[j] = h4_bfly(d, __shfl_sync(0xffffffffu, v[j], first),
+                __shfl_sync(0xffffffffu, v[j], first + sh),
+                __shfl_sync(0xffffffffu, v[j], first + 2 * sh),
+                __shfl_sync(0xffffffffu, v[j], first + 3 * sh));
+        }
+    }
+
+    float nv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int lo = j & ~1;
+        nv[j] = h4_bfly((lane >> 4) + 2 * (j & 1),
+            __shfl_sync(0xffffffffu, v[lo], lane & 15), __shfl_sync(0xffffffffu, v[lo], lane | 16),
+            __shfl_sync(0xffffffffu, v[lo+1], lane & 15), __shfl_sync(0xffffffffu, v[lo+1], lane | 16));
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int d3 = j >> 1;
+        int j0 = j & 1;
+        v[j] = h4_bfly(d3, nv[j0], nv[j0 + 2], nv[j0 + 4], nv[j0 + 6]);
+    }
+}
+
 template <typename OutT>
 __global__ void __launch_bounds__(32) dequant_convrot256_i8_warp_kernel(
     const int8_t* __restrict__ q_weight,
@@ -1445,61 +1478,37 @@ __global__ void __launch_bounds__(32) dequant_convrot256_i8_warp_kernel(
     int64_t K
 ) {
     int64_t row = blockIdx.x;
-    int g_idx = blockIdx.y;
     int lane = threadIdx.x;
     float ws = w_scale_is_scalar ? w_scales[0] : w_scales[row];
-
-    int d0 = lane & 3;
-    int d1 = (lane >> 2) & 3;
-    int e_of[8];
+    int64_t base = row * K + (int64_t)blockIdx.y * 256 + lane;
     float v[8];
-    int64_t base = row * K + (int64_t)g_idx * 256;
-
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int d2 = ((lane >> 4) & 1) | ((j & 1) << 1);
-        int d3 = j >> 1;
-        e_of[j] = d0 + 4 * d1 + 16 * d2 + 64 * d3;
-        v[j] = (float)q_weight[base + e_of[j]] * ws;
-    }
-
+    for (int j = 0; j < 8; ++j) v[j] = (float)q_weight[base + j * 32] * ws;
+    rotate_weight_group(v, lane);
     #pragma unroll
-    for (int stage = 0; stage < 2; ++stage) {
-        int sh = (stage == 0) ? 1 : 4;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float s0 = v[j];
-            float a1 = __shfl_xor_sync(0xffffffffu, s0, sh);
-            float a2 = __shfl_xor_sync(0xffffffffu, s0, 2 * sh);
-            float a3 = __shfl_xor_sync(0xffffffffu, s0, 3 * sh);
-            v[j] = 0.5f * ((s0 + a1) + (a2 - a3));
-        }
-    }
-
-    float nv[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float s0 = v[j];
-        float p_lane = __shfl_xor_sync(0xffffffffu, s0, 16);
-        float s1 = v[j ^ 1];
-        float p_both = __shfl_xor_sync(0xffffffffu, s1, 16);
-        nv[j] = 0.5f * ((s0 + p_lane) + (s1 - p_both));
-    }
-
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int d3 = j >> 1;
-        int j0 = j & 1;
-        float out_v = h4_bfly(d3, nv[j0], nv[j0 + 2], nv[j0 + 4], nv[j0 + 6]);
-        out_w[base + e_of[j]] = from_f32<OutT>(__half2float(__float2half_rn(out_v)));
-    }
+    for (int j = 0; j < 8; ++j) out_w[base + j * 32] = from_f32<OutT>(v[j]);
 }
 
-// Exact PCG-32 stochastic rounding matching `comfy_kitchen/backends/cuda/ops/int8_linear.cu` (`InputType = __half` for CUDA LoRA merge)
 __device__ __forceinline__ uint32_t ck_pcg_hash(uint32_t x) {
     uint32_t state = x * 747796405u + 2891336453u;
     uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     return (word >> 22u) ^ word;
+}
+
+// Comfy Kitchen keeps the row maximum in FP32 but rounds the divide and
+// stochastic addition in the merge dtype, including for BF16 weights.
+template <typename T>
+__device__ __forceinline__ int8_t quantize_weight(float value, float scale, uint64_t seed, int64_t idx) {
+    float scaled = to_f32(from_f32<T>(to_f32(from_f32<T>(value)) / scale));
+    if (seed != 0) {
+        uint64_t key = (uint64_t)idx + seed;
+        uint32_t folded = (uint32_t)key ^ (uint32_t)(key >> 32);
+        T noise = from_f32<T>((float)(ck_pcg_hash(folded) >> 8) * 0x1.0p-24f);
+        scaled = floorf(to_f32(from_f32<T>(scaled + to_f32(noise))));
+    } else {
+        scaled = nearbyintf(scaled);
+    }
+    return (int8_t)fminf(127.f, fmaxf(-128.f, scaled));
 }
 
 template <typename InT, int BLOCK_THREADS, int MAX_GROUPS_PER_WARP>
@@ -1512,23 +1521,13 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_w
 ) {
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
     __shared__ float warp_smem[NUM_WARPS];
-    __shared__ float block_sc_h;
+    __shared__ float block_scale;
 
     int64_t row = blockIdx.x;
     int tid = threadIdx.x;
     int lane = tid & 31;
     int wid = tid >> 5;
     int n_groups = (int)(K / 256);
-
-    int d0 = lane & 3;
-    int d1 = (lane >> 2) & 3;
-    int e_of[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int d2 = ((lane >> 4) & 1) | ((j & 1) << 1);
-        int d3 = j >> 1;
-        e_of[j] = d0 + 4 * d1 + 16 * d2 + 64 * d3;
-    }
 
     float v[MAX_GROUPS_PER_WARP][8];
     const InT* w_row = w_in + row * K;
@@ -1539,7 +1538,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_w
             int64_t base = (int64_t)g_idx * 256;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                v[it][j] = __half2float(__float2half_rn(to_f32(w_row[base + e_of[j]])));
+                v[it][j] = to_f32(w_row[base + lane + j * 32]);
             }
         } else {
             #pragma unroll
@@ -1551,36 +1550,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_w
     for (int it = 0; it < MAX_GROUPS_PER_WARP; ++it) {
         if (it * NUM_WARPS + wid >= n_groups) continue;
 
-        #pragma unroll
-        for (int stage = 0; stage < 2; ++stage) {
-            int sh = (stage == 0) ? 1 : 4;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float s0 = v[it][j];
-                float a1 = __shfl_xor_sync(0xffffffffu, s0, sh);
-                float a2 = __shfl_xor_sync(0xffffffffu, s0, 2 * sh);
-                float a3 = __shfl_xor_sync(0xffffffffu, s0, 3 * sh);
-                // Since 3 - d == d ^ 3 for 2-bit d, m[3 - d] is always a3! Zero stack frame, zero branches!
-                v[it][j] = 0.5f * ((s0 + a1) + (a2 - a3));
-            }
-        }
-
-        float nv[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float s0 = v[it][j];
-            float p_lane = __shfl_xor_sync(0xffffffffu, s0, 16);
-            float s1 = v[it][j ^ 1];
-            float p_both = __shfl_xor_sync(0xffffffffu, s1, 16);
-            nv[j] = 0.5f * ((s0 + p_lane) + (s1 - p_both));
-        }
-
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int d3 = j >> 1;
-            int j0 = j & 1;
-            v[it][j] = __half2float(__float2half_rn(h4_bfly(d3, nv[j0], nv[j0 + 2], nv[j0 + 4], nv[j0 + 6])));
-        }
+        rotate_weight_group(v[it], lane);
     }
 
     float local_max = 0.0f;
@@ -1600,14 +1570,13 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_w
         float rmax = (lane < NUM_WARPS) ? warp_smem[lane] : 0.0f;
         rmax = warp_reduce_max(rmax);
         if (lane == 0) {
-            float abs_max = fminf(rmax, 65504.0f);
+            float abs_max = fminf(rmax, std::is_same_v<InT, float> ? FLT_MAX : 3.38953139e38f);
             float sc = fmaxf(abs_max * (1.0f / 127.0f), 1e-30f);
             w_scales[row] = sc;
-            block_sc_h = __half2float(__float2half_rn(sc));
+            block_scale = to_f32(from_f32<InT>(sc));
         }
     }
     __syncthreads();
-    float sc_h = block_sc_h;
 
     int8_t* q_row = q_out + row * K;
     #pragma unroll
@@ -1617,20 +1586,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_w
         int64_t base = (int64_t)g_idx * 256;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            int64_t col = base + e_of[j];
-            int64_t idx = row * K + col;
-            float val_h = __half2float(__float2half_rn(v[it][j]));
-            float scaled = __half2float(__float2half_rn(val_h / sc_h));
-            int qv;
-            if (sr_seed != 0) {
-                uint64_t key = (uint64_t)idx + sr_seed;
-                uint32_t folded = (uint32_t)key ^ (uint32_t)(key >> 32);
-                __half noise = __float2half_rn((float)(ck_pcg_hash(folded) >> 8) * 0x1.0p-24f);
-                qv = (int)floorf(__half2float(__hadd(__float2half_rn(scaled), noise)));
-            } else {
-                qv = (int)nearbyintf(scaled);
-            }
-            q_row[col] = (int8_t)max(-128, min(127, qv));
+            int64_t col = base + lane + j * 32;
+            q_row[col] = quantize_weight<InT>(v[it][j], block_scale, sr_seed, row * K + col);
         }
     }
 }
@@ -1654,12 +1611,12 @@ __global__ void __launch_bounds__(256) rotate_quant_to_i8_fallback_kernel(
 
     for (int b = 0; b < num_blocks; ++b) {
         int64_t col = (int64_t)b * 256 + tid;
-        float v = (col < K) ? __half2float(__float2half_rn(to_f32(w_in[row * K + col]))) : 0.0f;
-        if (group_size == 64) {
+        float v = (col < K) ? to_f32(w_in[row * K + col]) : 0.0f;
+        if (group_size == 64 || group_size == 256) {
             smem_rot[tid] = v;
             __syncthreads();
             #pragma unroll
-            for (int stride = 1; stride <= 16; stride *= 4) {
+            for (int stride = 1; stride < group_size; stride *= 4) {
                 int q = (tid / stride) & 3;
                 int base = tid - q * stride;
                 float nxt = 0.5f * (((smem_rot[base] + smem_rot[base + stride]) + smem_rot[base + 2 * stride]) + smem_rot[base + 3 * stride]
@@ -1674,19 +1631,19 @@ __global__ void __launch_bounds__(256) rotate_quant_to_i8_fallback_kernel(
         __syncthreads();
     }
 
-    float abs_max = fminf(block_reduce_max_256(local_max, smem_red), 65504.0f);
+    float abs_max = fminf(block_reduce_max_256(local_max, smem_red), std::is_same_v<InT, float> ? FLT_MAX : 3.38953139e38f);
     float sc = fmaxf(abs_max * (1.0f / 127.0f), 1e-30f);
     if (tid == 0) w_scales[row] = sc;
-    float sc_h = __half2float(__float2half_rn(sc));
+    float scale = to_f32(from_f32<InT>(sc));
 
     for (int b = 0; b < num_blocks; ++b) {
         int64_t col = (int64_t)b * 256 + tid;
-        float v = (col < K) ? __half2float(__float2half_rn(to_f32(w_in[row * K + col]))) : 0.0f;
-        if (group_size == 64) {
+        float v = (col < K) ? to_f32(w_in[row * K + col]) : 0.0f;
+        if (group_size == 64 || group_size == 256) {
             smem_rot[tid] = v;
             __syncthreads();
             #pragma unroll
-            for (int stride = 1; stride <= 16; stride *= 4) {
+            for (int stride = 1; stride < group_size; stride *= 4) {
                 int q = (tid / stride) & 3;
                 int base = tid - q * stride;
                 float nxt = 0.5f * (((smem_rot[base] + smem_rot[base + stride]) + smem_rot[base + 2 * stride]) + smem_rot[base + 3 * stride]
@@ -1699,18 +1656,7 @@ __global__ void __launch_bounds__(256) rotate_quant_to_i8_fallback_kernel(
         }
         if (col < K) {
             int64_t idx = row * K + col;
-            float val_h = __half2float(__float2half_rn(v));
-            float scaled = __half2float(__float2half_rn(val_h / sc_h));
-            int qv;
-            if (sr_seed != 0) {
-                uint64_t key = (uint64_t)idx + sr_seed;
-                uint32_t folded = (uint32_t)key ^ (uint32_t)(key >> 32);
-                __half noise = __float2half_rn((float)(ck_pcg_hash(folded) >> 8) * 0x1.0p-24f);
-                qv = (int)floorf(__half2float(__hadd(__float2half_rn(scaled), noise)));
-            } else {
-                qv = (int)nearbyintf(scaled);
-            }
-            q_out[idx] = (int8_t)max(-128, min(127, qv));
+            q_out[idx] = quantize_weight<InT>(v, scale, sr_seed, idx);
         }
         __syncthreads();
     }

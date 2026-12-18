@@ -2895,11 +2895,42 @@ fn head_capacity(st: &SafetensorsFile) -> Result<usize> {
     Ok(bytes)
 }
 
+const BLOCK_LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
+
+/// Each rank packs its own BF16 factors, independently of the shared checkpoint.
+pub fn lora_host_capacity(path: &Path) -> Result<usize> {
+    let archive = LoraArchive::open(path, 1.0)?;
+    let mut bytes = 0;
+    for (prefix, count) in [("blocks", NUM_LAYERS), ("token_refiner.blocks", REFINER_LAYERS)] {
+        for i in 0..count {
+            for (name, (input, output)) in BLOCK_LINEARS.into_iter().zip([
+                (HIDDEN_SIZE, QKV_DIM), (ATTN_INNER, HIDDEN_SIZE),
+                (HIDDEN_SIZE, FFN_FC1_OUT), (FFN_HIDDEN, HIDDEN_SIZE),
+            ]) {
+                let key = format!("{prefix}.{i}.{name}");
+                if let Some(pair) = archive.get_pair(&key)? {
+                    anyhow::ensure!((pair.in_features, pair.out_features) == (input, output),
+                        "Incompatible LoRA dimensions for {key}");
+                    bytes += (input * pair.rank * 2).next_multiple_of(256)
+                        + (output * pair.rank * 2).next_multiple_of(256);
+                }
+            }
+        }
+    }
+    if let Some(pair) = archive.get_pair("condition_proj")? {
+        anyhow::ensure!((pair.in_features, pair.out_features) == (TEXT_DIM, HIDDEN_SIZE),
+            "Incompatible LoRA dimensions for condition_proj");
+        bytes += (TEXT_DIM + HIDDEN_SIZE) * pair.rank * 2;
+    }
+    anyhow::ensure!(bytes > 0, "No supported MiniMax H3 LoRA pairs");
+    Ok(crate::host_layout::mapped_blocks(&[bytes]))
+}
+
 fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
     let mut caps = Vec::with_capacity(NUM_LAYERS);
     for bi in 0..NUM_LAYERS {
         let mut bytes = 4 << 20;
-        for name in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
+        for name in BLOCK_LINEARS {
             bytes += estimate_packed_linear_bytes(st, &format!("blocks.{bi}.{name}"), DType::BF16)?;
         }
         caps.push(bytes.next_multiple_of(2 << 20));
@@ -2923,6 +2954,10 @@ impl MiniMaxH3Model {
     pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
         (self.lora_path.is_none() && self.hook_rt.is_none() && self.control_hooks.is_empty())
             .then_some(&self.adaln.source)
+    }
+
+    pub(crate) fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.factor_owner()
     }
 
     pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -2994,17 +3029,11 @@ impl MiniMaxH3Model {
         backend.bind_thread();
         let ckpt_path = dit_ckpt.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_path)?;
-        let lora_archive = if let Some(lp) = lora_ckpt {
-            Some(LoraArchive::open(lp, lora_strength)?)
-        } else {
-            None
-        };
         Self::load_from_st(
             backend,
             &st,
             ckpt_path,
             lora_ckpt,
-            lora_archive.as_ref(),
             lora_strength,
             init_cap_s_len,
             init_max_embed_rows,
@@ -3022,7 +3051,6 @@ impl MiniMaxH3Model {
         st: &SafetensorsFile,
         ckpt_path: PathBuf,
         lora_ckpt: Option<&Path>,
-        lora_archive: Option<&LoraArchive>,
         lora_strength: f32,
         init_cap_s_len: usize,
         init_max_embed_rows: usize,
@@ -3132,13 +3160,27 @@ impl MiniMaxH3Model {
             })
         }
 
-        // A LoRA is merged on the device as each block is packed, so the thread that packs
-        // is bound to it.
-        let merger = match lora_archive {
-            Some(_) => Some(GpuLoraMerger::new(backend, 1024 << 20)?),
-            None => None,
-        };
-        let lora_opt = lora_archive.zip(merger.as_ref());
+        // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
+        // a different packed layout when a LoRA is attached (notably GGUF).
+        let arena_lora = lora_ckpt.filter(|_| {
+            BlockStreamer::uses_weight_arena(backend)
+                && (0..NUM_LAYERS).all(|i| {
+                    BLOCK_LINEARS.iter().all(|name| {
+                        matches!(
+                            st.module_quant_spec(&format!("blocks.{i}.{name}")),
+                            Ok(dinkster_safetensors::QuantSpec::Int8Tensorwise { .. })
+                        )
+                    })
+                })
+        });
+        let lora_archive = lora_ckpt
+            .filter(|_| arena_lora.is_none())
+            .map(|path| LoraArchive::open(path, lora_strength))
+            .transpose()?;
+        let merger = lora_archive.as_ref()
+            .map(|_| GpuLoraMerger::new(backend, 1024 << 20))
+            .transpose()?;
+        let lora_opt = lora_archive.as_ref().zip(merger.as_ref());
         let (specs, mut streamer) = if lora_opt.is_none() {
             BlockStreamer::build_streaming_from_checkpoint(
                 backend,
@@ -3175,12 +3217,8 @@ impl MiniMaxH3Model {
         if streamer.in_weight_arena() {
             let mut static_sites = Vec::with_capacity(NUM_LAYERS * 4);
             for (bi, sp) in specs.iter().enumerate() {
-                for (name, lspec) in [
-                    ("attn.qkv_proj", &sp.qkv_proj),
-                    ("attn.out_proj", &sp.out_proj),
-                    ("mlp.fc1", &sp.fc1),
-                    ("mlp.fc2", &sp.fc2),
-                ] {
+                let linears = [&sp.qkv_proj, &sp.out_proj, &sp.fc1, &sp.fc2];
+                for (name, lspec) in BLOCK_LINEARS.into_iter().zip(linears) {
                     static_sites.push(StaticLoraLayerSite {
                         block_idx: bi,
                         checkpoint_prefix: format!("blocks.{bi}.{name}"),
@@ -3189,6 +3227,16 @@ impl MiniMaxH3Model {
                 }
             }
             streamer.register_static_lora_sites(static_sites);
+        }
+        if let Some(path) = arena_lora {
+            let mut hook = AdapterHookSpec::new_bypass(path, lora_strength);
+            hook.force_bypass = false;
+            // Keep the base checkpoint shareable instead of staging a second model in RAM.
+            streamer.apply_static_lora_merge(
+                Some(StaticLoraStorageMode::OnArrival),
+                &[hook],
+                Some(&ckpt_path),
+            )?;
         }
 
         let mut hook_targets = Vec::with_capacity(NUM_LAYERS * 4);
@@ -3624,6 +3672,10 @@ impl MiniMaxH3Model {
         self.streamer
             .apply_static_lora_merge(None, &[], Some(&self.ckpt_path))
             .map(|_| ())
+    }
+
+    pub(crate) fn refine_with_adapters(&self, hooks: Vec<AdapterHookSpec>, text: &[f32], len: usize) -> Result<Vec<u8>> {
+        refine_minimax_h3_text_embeds_with_hooks(&self.backend, &self.ckpt_path, hooks, text, len)
     }
 
     /// Runs `condition_proj + token_refiner` on raw `[text_len, 5120]` Qwen3-VL embeddings, returning `[text_len, 5376]` BF16 bytes.
@@ -8049,11 +8101,6 @@ pub fn sample_minimax_h3_with_options(
     } else {
         simple_scheduler_sigmas(steps)
     };
-    let lora_archive = if let Some(lp) = lora_ckpt {
-        Some(LoraArchive::open(lp, lora_strength)?)
-    } else {
-        None
-    };
     let refined_text_bf16 = run_hoisted_token_refiner(
         backend,
         &st,
@@ -8168,7 +8215,6 @@ pub fn sample_minimax_h3_with_options(
         &st,
         ckpt_buf,
         lora_ckpt,
-        lora_archive.as_ref(),
         lora_strength,
         init_s_len,
         init_embed_rows,
@@ -8459,7 +8505,7 @@ mod tests {
                     rt: 0,
                 },
                 H3Keyframe {
-                    resolved_frame_index: 108.0, // last pixel frame of 37 latent frames (`starts[36] = 108`)
+                    resolved_frame_index: 123.0,
                     video_latent: Some(vec![2.0f32; 24 * 1 * 4 * 4]),
                     vt: 1,
                     lat_h: 4,
@@ -8489,11 +8535,46 @@ mod tests {
         let c0 = crop_conditioning_for_window(&cond, &wins[0], 37, 204);
         let c1 = crop_conditioning_for_window(&cond, &wins[1], 37, 204);
         let c2 = crop_conditioning_for_window(&cond, &wins[2], 37, 204);
-        // Window 0 (0..17) gets ONLY first_frame keyframe; Window 1 (12..29) gets NEITHER; Window 2 (20..37) gets ONLY last_frame!
         assert_eq!(c0.keyframes.len(), 1);
         assert_eq!(c0.keyframes[0].resolved_frame_index, 0.0);
         assert_eq!(c1.keyframes.len(), 0);
         assert_eq!(c2.keyframes.len(), 1);
+
+        // Two 22-frame windows share pixel frames 17 through 21.
+        let cw = ContextWindowConfig {
+            context_length: 7,
+            context_overlap: 2,
+            causal_window_fix: false,
+            ..cw
+        };
+        let wins = ContextWindowScheduler::prepare_multimodal_windows(
+            &cw,
+            12,
+            65,
+            0,
+            ContextWindowScheduler::map_h3_window_to_audio,
+        );
+        let guides = H3Conditioning {
+            keyframes: [16., 17., 19., 21., 22.]
+                .into_iter()
+                .map(|index| H3Keyframe {
+                    resolved_frame_index: index,
+                    ..cond.keyframes[0].clone()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let positions: Vec<Vec<_>> = wins
+            .iter()
+            .map(|window| {
+                crop_conditioning_for_window(&guides, window, 12, 65)
+                    .keyframes
+                    .iter()
+                    .map(|guide| guide.resolved_frame_index)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(positions, [vec![16., 17., 19., 21.], vec![0., 2., 4., 5.]]);
     }
 
     #[test]

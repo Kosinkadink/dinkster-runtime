@@ -1818,6 +1818,19 @@ pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *m
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
+    match h.engine.factor_owner(rank) {
+        Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
+            owner.iter().map(Arc::downgrade).collect(),
+        ))),
+        Err(error) => {
+            set_err(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
     Box::into_raw(Box::new(DkWeightOwners(
         h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),

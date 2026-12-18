@@ -90,12 +90,29 @@ _HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
 _CANCEL_PROBE = ctypes.CFUNCTYPE(ctypes.c_bool)
 
 
+class _H3Image(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.POINTER(ctypes.c_float)),
+        ("length", ctypes.c_size_t),
+        ("height", ctypes.c_size_t),
+        ("width", ctypes.c_size_t),
+    ]
+
+
+class _H3Audio(ctypes.Structure):
+    _fields_ = [("data", ctypes.POINTER(ctypes.c_float)), ("length", ctypes.c_size_t)]
+
+
 class _H3Prompt(ctypes.Structure):
     _fields_ = [
         ("data", ctypes.POINTER(ctypes.c_float)),
         ("length", ctypes.c_size_t),
         ("tags", ctypes.c_char_p),
         ("tag_count", ctypes.c_size_t),
+        ("images", ctypes.POINTER(_H3Image)),
+        ("image_count", ctypes.c_size_t),
+        ("audio", ctypes.POINTER(_H3Audio)),
+        ("audio_count", ctypes.c_size_t),
     ]
 
 
@@ -173,6 +190,8 @@ def _get_ffi() -> ctypes.CDLL:
     if hasattr(lib, "dk_h3_host_layout"):
         lib.dk_qwen3vl_vision_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
         lib.dk_qwen3vl_vision_layout.restype = ctypes.c_size_t
+        lib.dk_diffusion_factor_owners.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.dk_diffusion_factor_owners.restype = ctypes.c_void_p
         for fn in (lib.dk_diffusion_weight_owners, lib.dk_qwen3vl_weight_owners, lib.dk_qwen3vl_vision_owners):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = ctypes.c_void_p
@@ -775,8 +794,12 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_mgpu_llm_generate.restype = ctypes.c_int32
 
     for family in ("flux", "wan", "diffusion"):
-        create = getattr(lib, f"dk_mgpu_{family}_engine_create_on_backends")
-        create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p]
+        suffix = "with_adapters" if family == "diffusion" else "on_backends"
+        create = getattr(lib, f"dk_mgpu_{family}_engine_create_{suffix}")
+        args = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p]
+        if family == "diffusion":
+            args.append(ctypes.c_char_p)
+        create.argtypes = args
         create.restype = ctypes.c_void_p
         destroy = getattr(lib, f"dk_mgpu_{family}_engine_destroy")
         destroy.argtypes = [ctypes.c_void_p]
@@ -785,6 +808,8 @@ def _get_ffi() -> ctypes.CDLL:
         windows = getattr(lib, f"dk_mgpu_{family}_set_window_plan")
         windows.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         windows.restype = ctypes.c_int32
+    lib.dk_h3_lora_host_capacity.argtypes = [ctypes.c_char_p]
+    lib.dk_h3_lora_host_capacity.restype = ctypes.c_size_t
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
     lib.dk_h3_sampling_ranks.argtypes = [
@@ -793,14 +818,15 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_sampling_ranks.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_cancel.argtypes = [
+    lib.dk_sample_conditioned_av_f32_with_cancel_v4.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
         ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
+        floats, ctypes.c_size_t, floats, ctypes.c_size_t,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
     ]
-    lib.dk_sample_conditioned_av_f32_with_cancel.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_cancel_v4.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5245,6 +5271,7 @@ class _AssignedDiffusionEngine:
         backends: tuple[DinksterBackend, ...] | None = None,
         num_gpus: int | None = None,
         per_gpu_budget_gib: float | None = None,
+        _adapters: bytes | None = None,
     ) -> None:
         self._lib = _get_ffi()
         if backends is None:
@@ -5256,8 +5283,10 @@ class _AssignedDiffusionEngine:
         self.backends = backends
         self.num_gpus = len(backends)
         handles = (ctypes.c_void_p * self.num_gpus)(*(be._handle for be in backends))
-        name = f"dk_mgpu_{self._family}_engine_create_on_backends"
-        self._handle = getattr(self._lib, name)(handles, len(handles), str(checkpoint_path).encode())
+        suffix = "with_adapters" if _adapters is not None else "on_backends"
+        name = f"dk_mgpu_{self._family}_engine_create_{suffix}"
+        extra = () if _adapters is None else (_adapters,)
+        self._handle = getattr(self._lib, name)(handles, len(handles), str(checkpoint_path).encode(), *extra)
         if not self._handle:
             _raise_last_err(self._lib, name)
 
@@ -5285,11 +5314,17 @@ def hold_host_weights(
     *, vision: bool = False,
 ) -> Iterator[int]:
     """Protect existing backing across admission, counting shared owners once."""
-    lib = _get_ffi()
     groups = [model._weight_owners for model in models]
     if vision:
         groups.extend(model._vision_owners for model in models
                       if isinstance(model, DinksterQwen3VlEncoder) and model._vision_owners)
+    with _hold_groups(groups) as size:
+        yield size
+
+
+@contextmanager
+def _hold_groups(groups: Sequence[int]) -> Iterator[int]:
+    lib = _get_ffi()
     owners = (ctypes.c_void_p * len(groups))(*groups)
     size = ctypes.c_size_t()
     hold = lib.dk_host_weights_hold(owners, len(groups), ctypes.byref(size))
@@ -5350,11 +5385,37 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         finally:
             lib.dk_h3_release_schedule(hold)
 
-    def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...]) -> None:
+    @staticmethod
+    def lora_host_capacity(path: str | Path) -> int:
+        lib = _get_ffi()
+        size = lib.dk_h3_lora_host_capacity(str(path).encode())
+        if not size:
+            _raise_last_err(lib, "dk_h3_lora_host_capacity")
+        return int(size)
+
+    def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
+                 adapters: Sequence[tuple[str | Path, float]] = ()) -> None:
         self._lock = Lock()
-        super().__init__(checkpoint_path, backends=backends)
+        files = json.dumps([(str(path), strength) for path, strength in adapters], allow_nan=False)
+        super().__init__(checkpoint_path, backends=backends, _adapters=files.encode())
         self._weight_owners = self._lib.dk_diffusion_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
+        self._factor_owners: list[int] = []
+        if adapters:
+            self._track_factors()
+
+    def _track_factors(self) -> None:
+        for rank in range(len(self._factor_owners), self.num_gpus):
+            group = self._lib.dk_diffusion_factor_owners(self._handle, rank)
+            if not group:
+                _raise_last_err(self._lib, "dk_diffusion_factor_owners")
+            weakref.finalize(self, self._lib.dk_weight_owners_destroy, group)
+            self._factor_owners.append(group)
+
+    @contextmanager
+    def hold_factors(self, active: int) -> Iterator[int]:
+        with _hold_groups(self._factor_owners[:active]) as size:
+            yield size
 
     def ensure_backends(self, backends: tuple[DinksterBackend, ...]) -> None:
         """Keep existing ranks and load only newly admitted replicas."""
@@ -5366,34 +5427,54 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                     _raise_last_err(self._lib, "dk_diffusion_add_replica")
                 self.backends += (backend,)
                 self.num_gpus += 1
+            if self._factor_owners:
+                self._track_factors()
 
     def close(self) -> None:
         with self._lock:
             super().close()
 
-    def sample_empty_av(
+    def sample_av(
         self, positive: memoryview, negative: memoryview | None, *,
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
         windows: dict[str, Any] | None = None,
         keyframes: tuple[tuple[int, memoryview], ...] = (),
         positive_tags: bytes = b"", negative_tags: bytes = b"",
+        positive_images: tuple[memoryview, ...] = (), negative_images: tuple[memoryview, ...] = (),
+        positive_audio: tuple[memoryview, ...] = (), negative_audio: tuple[memoryview, ...] = (),
+        prefix: tuple[memoryview, memoryview] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule."""
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
 
-        def text(view: memoryview, tags: bytes) -> _H3Prompt:
+        def prompt(view: memoryview, tags: bytes, images: tuple[memoryview, ...],
+                   clips: tuple[memoryview, ...]) -> _H3Prompt:
             if view.format != "f" or view.ndim != 2 or view.shape[1] != 5120 or not view.c_contiguous:
                 raise ValueError("Expected contiguous float32 [tokens, 5120] text")
             if tags and (len(tags) != view.shape[0] or max(tags) > 1):
                 raise ValueError("Expected one vision or text tag per prompt row")
             data = (ctypes.c_float * (view.nbytes // 4)).from_buffer_copy(view)
-            return _H3Prompt(data, len(data), tags, len(tags))
+            refs = (_H3Image * len(images))()
+            for i, image in enumerate(images):
+                if (image.format != "f" or not image.c_contiguous or image.ndim != 5
+                        or image.shape[:3] != (1, 24, 1)):
+                    raise ValueError("Expected a float32 [1, 24, 1, H, W] reference image latent")
+                pixels = (ctypes.c_float * (image.nbytes // 4)).from_buffer_copy(image)
+                refs[i] = _H3Image(pixels, len(pixels), *image.shape[-2:])
+            audio_refs = (_H3Audio * len(clips))()
+            for i, clip in enumerate(clips):
+                if (clip.format != "f" or not clip.c_contiguous or clip.ndim != 4
+                        or clip.shape[:3] != (1, 32, 2) or not clip.shape[3]):
+                    raise ValueError("Expected a float32 [1, 32, 2, T] reference audio latent")
+                samples = (ctypes.c_float * (clip.nbytes // 4)).from_buffer_copy(clip)
+                audio_refs[i] = _H3Audio(samples, len(samples))
+            return _H3Prompt(data, len(data), tags, len(tags), refs, len(refs), audio_refs, len(audio_refs))
 
-        pos = text(positive, positive_tags)
-        neg = text(negative, negative_tags) if negative is not None else None
+        pos = prompt(positive, positive_tags, positive_images, positive_audio)
+        neg = prompt(negative, negative_tags, negative_images, negative_audio) if negative is not None else None
         guides = (_FrameGuide * len(keyframes))()
         for i, (frame, view) in enumerate(keyframes):
             if (not 0 <= frame < 2**64 or view.format != "f" or not view.c_contiguous
@@ -5403,6 +5484,16 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             guides[i] = _FrameGuide(frame, data, len(data))
         video = (ctypes.c_float * (24 * frames * height * width))()
         audio = (ctypes.c_float * (64 * audio_frames))()
+        vp = ap = None
+        if prefix is not None:
+            v, a = prefix
+            if (v.ndim != 5 or v.shape[:2] != (1, 24) or v.shape[3:] != (height, width)
+                    or a.ndim != 4 or a.shape[:3] != (1, 32, 2)
+                    or not 0 < v.shape[2] < frames or not 0 < a.shape[3] < audio_frames
+                    or any(x.format != 'f' or not x.c_contiguous for x in prefix)):
+                raise ValueError("Expected a shorter float32 AV prefix at the target resolution")
+            vp = (ctypes.c_float * (v.nbytes // 4)).from_buffer_copy(v)
+            ap = (ctypes.c_float * (a.nbytes // 4)).from_buffer_copy(a)
         probe_error = None
 
         def check_cancelled() -> bool:
@@ -5415,16 +5506,17 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 return True
 
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel(
+            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v4(
                 self._handle, seed, steps, cfg, sampler.encode(), json.dumps(windows or {}).encode(),
-                pos, neg, guides, len(guides), frames, height, width, audio_frames,
+                pos, neg, guides, len(guides), vp, len(vp) if vp is not None else 0,
+                ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
                 _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
             )
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v4")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),

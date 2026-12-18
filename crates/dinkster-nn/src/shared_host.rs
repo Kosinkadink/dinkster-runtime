@@ -895,8 +895,7 @@ impl SharedHostWeights {
         Ok(vec![HostSliceHandle { buf: cache.as_ref().unwrap().1.clone(), range: from..to }])
     }
 
-    /// Creates a private deep copy of `self` when `MergedHost` static LoRA is about to mutate
-    /// host bytes while another handle shares this `Arc<SharedHostWeights>`.
+    /// Fork the block metadata. Only pieces changed by the merge need private buffers.
     pub fn fork_independent(&self) -> Result<Arc<Self>> {
         let caps: Vec<usize> = self
             .blocks
@@ -925,7 +924,7 @@ impl SharedHostWeights {
     /// Copy-on-Write if an `Arc<AccountedHostBuffer>` is still shared with a parent snapshot.
     pub fn apply_host_byte_updates(
         &self,
-        updates: &[(usize, usize, Vec<u8>)],
+        updates: &[(usize, usize, &[u8])],
         mark_dirty: bool,
     ) -> Result<()> {
         for (i, off, data) in updates {

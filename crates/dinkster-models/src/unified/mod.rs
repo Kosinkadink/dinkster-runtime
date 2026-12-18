@@ -1077,6 +1077,14 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         None
     }
 
+    fn load_static_loras(&mut self, _hooks: Vec<AdapterHookSpec>) -> Result<()> {
+        bail!("This model does not support static LoRAs")
+    }
+
+    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        None
+    }
+
     fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
         Vec::new()
     }
@@ -1588,7 +1596,6 @@ pub fn load_any_diffusion_model_from_archive(
                 backend,
                 st,
                 st.path().to_path_buf(),
-                None,
                 None,
                 1.0,
                 4096,
@@ -2179,7 +2186,7 @@ fn sample_with_ranks(
         sigmas,
         &geo,
         0,
-        true,
+        None,
     );
     drop(adapter);
     if !window_layers.is_empty() {

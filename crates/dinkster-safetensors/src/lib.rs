@@ -1737,13 +1737,13 @@ pub fn write_f32_safetensors(path: impl AsRef<Path>, tensors: &[(&str, &[usize],
     Ok(())
 }
 
-/// Exact CRC32 seed matching `dinkster_inference/utils.py:string_to_seed("diffusion_model.{key}.weight")`.
+/// DynamicVRAM seeds stochastic rounding with the module name, not the tensor name.
 pub fn deterministic_layer_seed(key: &str) -> u64 {
     let bare = key
         .strip_prefix("model.diffusion_model.")
         .or_else(|| key.strip_prefix("diffusion_model."))
         .unwrap_or(key);
-    let full = format!("diffusion_model.{bare}.weight");
+    let full = format!("diffusion_model.{bare}");
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in full.as_bytes() {
         crc ^= b as u32;
@@ -1761,6 +1761,15 @@ pub fn deterministic_layer_seed(key: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_rounding_uses_the_same_module_seed_for_all_checkpoint_prefixes() {
+        // zlib.crc32(b"diffusion_model.blocks.17.mlp.fc2")
+        for prefix in ["", "diffusion_model.", "model.diffusion_model."] {
+            let module = format!("{prefix}blocks.17.mlp.fc2");
+            assert_eq!(deterministic_layer_seed(&module), 0x07e6_43f8);
+        }
+    }
 
     fn build_minimal_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();

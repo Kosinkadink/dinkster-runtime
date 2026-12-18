@@ -263,6 +263,7 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
 /// Persistent replicas that distribute guidance branches or independent windows.
 pub struct UniversalMultiGpuEngine {
     workgroup: PersistentDiffusionWorkgroup<UniversalDiffusionRank>,
+    adapters: Vec<(crate::DiskSourceStamp, f32)>,
     host_weights: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>,
     family_kind: DiffusionFamilyKind,
     media_desc: FamilyMediaDescriptor,
@@ -349,6 +350,7 @@ impl UniversalMultiGpuEngine {
 
         Ok(Self {
             workgroup,
+            adapters: Vec::new(),
             host_weights,
             family_kind,
             media_desc,
@@ -360,7 +362,44 @@ impl UniversalMultiGpuEngine {
         })
     }
 
-    /// Expand an unmodified checkpoint without replacing its resident primary rank.
+    /// Consume the engine so a partially adapted group cannot escape a failed load.
+    pub fn with_static_loras(mut self, files: Vec<(PathBuf, f32)>) -> Result<Self> {
+        if files.is_empty() {
+            return Ok(self);
+        }
+        let adapters = files.into_iter().map(|(path, strength)| {
+            if !strength.is_finite() || strength == 0.0 {
+                bail!("Expected a finite nonzero adapter strength");
+            }
+            Ok((crate::DiskSourceStamp::capture(&path)?, strength))
+        }).collect::<Result<Vec<_>>>()?;
+        self.adapters = adapters.clone();
+        self.workgroup.broadcast_mut(move |_, rank| {
+            rank.model.backend().bind_thread();
+            Self::load_adapters(&mut *rank.model, &adapters)
+        })?;
+        Ok(self)
+    }
+
+    fn load_adapters(model: &mut dyn DiffusionModel, adapters: &[(crate::DiskSourceStamp, f32)]) -> Result<()> {
+        if adapters.is_empty() {
+            return Ok(());
+        }
+        let mut hooks = Vec::new();
+        for (file, strength) in adapters {
+            file.verify()?;
+            let mut hook = AdapterHookSpec::new_bypass(&file.canonical_path, *strength);
+            hook.force_bypass = false;
+            hooks.push(hook);
+        }
+        model.load_static_loras(hooks)?;
+        for (file, _) in adapters {
+            file.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Replicate the checkpoint and its file-backed adapters without replacing the primary.
     pub fn add_replica(&mut self, backend: Arc<CudaBackend>) -> Result<()> {
         let source = self.workgroup.with_ranks(|ranks| {
             let source = ranks[0].model.replica_source()
@@ -380,11 +419,13 @@ impl UniversalMultiGpuEngine {
             Ok(source.clone())
         })?;
         let owners = self.host_weights.clone();
+        let adapters = self.adapters.clone();
         self.workgroup.add_rank(move |_| {
             let start = Instant::now();
             backend.bind_thread();
             source.verify()?;
-            let model = load_any_diffusion_model(&backend, &source.canonical_path)?;
+            let mut model = load_any_diffusion_model(&backend, &source.canonical_path)?;
+            Self::load_adapters(&mut *model, &adapters)?;
             let replica = model.host_weight_owners();
             if owners.is_empty() || replica.len() != owners.len()
                 || !owners.iter().zip(&replica).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -398,6 +439,13 @@ impl UniversalMultiGpuEngine {
     /// Replicas share checkpoint backing. Rank zero describes it once.
     pub fn host_weight_owners(&self) -> &[Arc<dyn dinkster_hal::HostWeightOwner>] {
         &self.host_weights
+    }
+
+    /// Unlike checkpoint pages, each replica owns its own packed LoRA factors.
+    pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        self.workgroup.with_ranks(|ranks| {
+            Ok(ranks.get(rank).context("Unknown diffusion rank")?.model.factor_owner())
+        })
     }
 
     pub fn world_size(&self) -> usize {
@@ -615,6 +663,9 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
     ) -> Result<GuiderSampleResult> {
+        for (file, _) in &self.adapters {
+            file.verify()?;
+        }
         let available = self.workgroup.world_size();
         let active = if matches!(mode, MultiGpuDiffusionMode::Auto)
             && self.family_kind == DiffusionFamilyKind::MiniMaxH3
@@ -884,7 +935,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
         sigmas,
         &geo,
         0,
-        true,
+        None,
     )
 }
 

@@ -412,6 +412,12 @@ pub struct BlockStreamer {
 }
 
 impl BlockStreamer {
+    pub fn uses_weight_arena(backend: &Arc<CudaBackend>) -> bool {
+        !backend.computes_in_host_memory()
+            && backend.pool().maps_pages(backend)
+            && !backend.memory_telemetry().is_integrated
+    }
+
     /// Streams resident blocks `0..num_resident` directly from `.safetensors` mmap into `ping_pong` -> GPU VMM
     /// (0 heap `Vec<u8>` allocations for resident blocks) and packs offloaded blocks `num_resident..num_blocks`
     /// directly into a contiguous `PinnedHostBuffer` when host RAM permits!
@@ -751,8 +757,7 @@ impl BlockStreamer {
         };
         let pack_arc = Arc::new(pack_fn);
 
-        let slot = (host_in_place
-            || (backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated))
+        let slot = (host_in_place || Self::uses_weight_arena(backend))
             .then(|| checkpoint_slot(key));
         // Only a complete entry is published. A failed pack leaves the slot reusable.
         let loading = slot.as_ref().map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1104,6 +1109,11 @@ impl BlockStreamer {
             .filter_map(Self::shared_host_weights)
     }
 
+    pub fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let ResidentStorage::Paged(arena) = &self.resident_storage else { return None };
+        arena.0.lock().unwrap().static_lora.as_ref()?.factor_owner()
+    }
+
     /// Count each packed host allocation once, including stems shared by several ranks.
     pub fn held_checkpoint_bytes_for<'a>(streams: impl IntoIterator<Item = &'a Self>) -> usize {
         use dinkster_hal::HostRamReclaimer;
@@ -1293,7 +1303,7 @@ impl BlockStreamer {
     {
         // A device that maps pages has no other way to hold weights: from here on a failure
         // is an error, never a fall back to the staging-slot streamer.
-        if !backend.pool().maps_pages(backend) || backend.memory_telemetry().is_integrated {
+        if !Self::uses_weight_arena(backend) {
             return Ok(None);
         }
         let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
@@ -2478,37 +2488,27 @@ impl BlockStreamer {
             bail!("static LoRA arena merge requires WeightArena storage");
         };
         let arc_a = Arc::clone(a);
-        let clear_merged_host_if_dirty = |arc_a: &Arc<SharedArena>| -> Result<()> {
-            let (mut ctrl, prev_dirty) = {
+        let merge_host = |hooks: &[crate::adapter_hooks::AdapterHookSpec]| -> Result<usize> {
+            let (mut ctrl, source) = {
                 let mut guard = arc_a.0.lock().unwrap();
-                let Some(c) = guard.static_lora.as_mut() else {
-                    return Ok(());
-                };
-                if !c.has_merged_host_dirty() {
-                    return Ok(());
+                if hooks.is_empty() && !guard.static_lora.as_ref().is_some_and(|c| c.has_merged_host_dirty()) {
+                    return Ok(0);
                 }
-                let prev = c.take_merged_host_dirty();
-                let taken = guard.static_lora.take().unwrap();
-                (taken, prev)
+                let ckpt = ckpt_path.context("checkpoint path required for MergedHost LoRA merge")?;
+                let source = crate::static_lora::MergedHostSource::capture(ckpt, hooks)?;
+                let ctrl = guard.static_lora.take().context("static LoRA sites were not registered")?;
+                (ctrl, source)
             };
-            let ckpt = ckpt_path.ok_or_else(|| {
-                anyhow::anyhow!("checkpoint path required to restore MergedHost weights")
-            })?;
-            let res = ctrl.compute_merged_host_updates(ckpt, &[], &prev_dirty, None);
-            let (_, new_dirty, updates) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    ctrl.set_merged_host_dirty(prev_dirty);
-                    arc_a.0.lock().unwrap().static_lora = Some(ctrl);
-                    return Err(e);
-                }
-            };
-            ctrl.set_merged_host_dirty(new_dirty);
-            ctrl.set_merged_host_source(None);
+            // The GPU pool can reclaim resident weights while the merge allocates scratch.
+            let mut active = None;
+            let result = ctrl.write_merged_host(source, None, |updates, dirty| {
+                arc_a.0.lock().unwrap().apply_block_byte_updates(&mut active, updates, dirty)
+            });
             let mut guard = arc_a.0.lock().unwrap();
             guard.static_lora = Some(ctrl);
-            guard.shared_host().set_merges_can_be_made_again(false);
-            guard.apply_block_byte_updates(&updates)
+            let matched = result?;
+            guard.finish_host_merge();
+            Ok(matched)
         };
 
         let matched = match mode {
@@ -2523,11 +2523,11 @@ impl BlockStreamer {
                         guard.restore_on_arrival_resident(&old_plan)?;
                     }
                 }
-                clear_merged_host_if_dirty(&arc_a)?;
+                merge_host(&[])?;
                 0
             }
             Some(crate::static_lora::StaticLoraStorageMode::OnArrival) => {
-                clear_merged_host_if_dirty(&arc_a)?;
+                merge_host(&[])?;
                 let (plan_opt, matched) = {
                     let guard = arc_a.0.lock().unwrap();
                     let Some(ctrl) = guard.static_lora.as_ref() else {
@@ -2587,49 +2587,7 @@ impl BlockStreamer {
                         guard.restore_on_arrival_resident(&old_plan)?;
                     }
                 }
-                let (mut ctrl, prev_dirty) = {
-                    let mut guard = arc_a.0.lock().unwrap();
-                    let Some(c) = guard.static_lora.as_mut() else {
-                        bail!("static LoRA sites were not registered on this BlockStreamer");
-                    };
-                    if !c.has_merged_host_dirty() && hooks.is_empty() {
-                        return Ok(0);
-                    }
-                    let prev = c.take_merged_host_dirty();
-                    let taken = guard.static_lora.take().unwrap();
-                    (taken, prev)
-                };
-                let ckpt = ckpt_path.ok_or_else(|| {
-                    anyhow::anyhow!("checkpoint path required for MergedHost LoRA merge")
-                })?;
-                // The files are noted before they are read, so a file that changes while it
-                // is read is caught when a block is merged again.
-                let res = crate::static_lora::MergedHostSource::capture(ckpt, hooks).and_then(|source| {
-                    let updates = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty, None)?;
-                    Ok((source, updates))
-                });
-                let (source, (matched, new_dirty, updates)) = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ctrl.set_merged_host_dirty(prev_dirty);
-                        arc_a.0.lock().unwrap().static_lora = Some(ctrl);
-                        return Err(e);
-                    }
-                };
-                let comes_back = !new_dirty.is_empty();
-                ctrl.set_merged_host_dirty(new_dirty);
-                ctrl.set_merged_host_source(comes_back.then_some(source));
-                {
-                    let mut guard = arc_a.0.lock().unwrap();
-                    guard.static_lora = Some(ctrl);
-                    guard.apply_block_byte_updates(&updates)?;
-                    // Every site a merge had touched was written again, in blocks that had
-                    // been given back too.
-                    let all: Vec<usize> = (0..guard.shared_host().num_blocks()).collect();
-                    guard.shared_host().clear_merge_lost(&all);
-                    guard.shared_host().set_merges_can_be_made_again(comes_back);
-                }
-                matched
+                merge_host(hooks)?
             }
         };
         self.graph_buckets.clear();
@@ -4700,6 +4658,81 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_merge_restores_the_previous_adapter_and_leaves_the_shared_base_alone() -> Result<()> {
+        use crate::adapter_hooks::AdapterHookSpec;
+        use crate::static_lora::{StaticLoraLayerSite, StaticLoraStorageMode};
+        use dinkster_safetensors::write_f32_safetensors;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_merge_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let base = dir.join("base.safetensors");
+        let partial = dir.join("partial.safetensors");
+        let adapter = dir.join("adapter.safetensors");
+        let weights = [
+            ("a.weight", &[16, 16][..], &[1.0; 256][..]),
+            ("b.weight", &[16, 16][..], &[2.0; 256][..]),
+        ];
+        write_f32_safetensors(&base, &weights)?;
+        write_f32_safetensors(&partial, &weights[..1])?;
+        write_f32_safetensors(&adapter, &[
+            ("a.lora_A.weight", &[1, 16], &[1.0; 16]),
+            ("a.lora_B.weight", &[16, 1], &[3.0; 16]),
+            ("b.lora_A.weight", &[1, 16], &[1.0; 16]),
+            ("b.lora_B.weight", &[16, 1], &[5.0; 16]),
+        ])?;
+        let load = || BlockStreamer::build_streaming_from_checkpoint(
+            &be, &base, "adapter", &[4096; 2], 0, |st, i, out| {
+                let name = ["a", "b"][i];
+                Ok(StaticLoraLayerSite {
+                    block_idx: i,
+                    checkpoint_prefix: name.into(),
+                    spec: pack_linear(st, name, DType::BF16, None, out)?,
+                })
+            },
+        );
+        let (sites, mut model) = load()?;
+        let (_, mut peer) = load()?;
+        assert!(Arc::ptr_eq(
+            &model.shared_host_weights().unwrap(),
+            &peer.shared_host_weights().unwrap(),
+        ));
+        peer.park_to_pinned_host()?;
+        model.register_static_lora_sites(sites);
+        let check = |s: &mut BlockStreamer, values: [f32; 2]| {
+            s.run_all(None, |i, ptr, be| {
+                let mut bytes = [0; 512];
+                unsafe { be.d2h_copy_sync(&mut bytes, ptr)? };
+                let expected = half::bf16::from_f32(values[i]).to_le_bytes();
+                assert!(bytes.chunks_exact(2).all(|x| x == expected));
+                Ok(())
+            })
+        };
+        let mode = Some(StaticLoraStorageMode::MergedHost);
+        let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
+        assert_eq!(model.apply_static_lora_merge(mode, &[hook], Some(&base))?, 2);
+        check(&mut model, [4.0, 7.0])?;
+        assert!(model.try_resident_ptrs()?.is_some());
+        // Restoring a succeeds before reading b fails. No caller may see [1, 7].
+        assert!(model.apply_static_lora_merge(None, &[], Some(&partial)).is_err());
+        assert!(model.try_resident_ptrs()?.is_none());
+        check(&mut model, [4.0, 7.0])?;
+        check(&mut peer, [1.0, 2.0])?;
+        model.apply_static_lora_merge(None, &[], Some(&base))?;
+        check(&mut model, [1.0, 2.0])?;
+        drop((model, peer));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn each_window_writes_its_own_output_beyond_the_graph_cache_limit() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
@@ -5210,7 +5243,7 @@ mod tests {
         let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<Option<usize>>();
         // The load runs on its own thread so that one that never returns fails the test
         // instead of stopping the test run.
-        std::thread::spawn(move || {
+        let loader = std::thread::spawn(move || {
             let be = CudaBackend::new(8 << 30).unwrap();
             if be.kind() != dinkster_hal::BackendKind::Cuda {
                 let _ = loaded_tx.send(None);
@@ -5244,10 +5277,11 @@ mod tests {
             .unwrap();
             let _ = loaded_tx.send(Some(resident));
         });
-        match loaded_rx.recv_timeout(std::time::Duration::from_secs(120)) {
-            Ok(Some(resident)) => assert_eq!(resident, BLOCKS),
-            Ok(None) => {}
-            Err(e) => panic!("the load did not finish: {e}"),
+        let resident = loaded_rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the load did not finish");
+        // Finish dropping the streamer's CUDA resources before the test process exits.
+        loader.join().unwrap();
+        if let Some(resident) = resident {
+            assert_eq!(resident, BLOCKS);
         }
     }
 

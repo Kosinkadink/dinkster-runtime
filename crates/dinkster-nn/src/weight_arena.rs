@@ -543,7 +543,7 @@ impl WeightArena {
     /// How many blocks are on the device whole.
     #[inline]
     pub(crate) fn num_resident(&self) -> usize {
-        if self.parked || self.by_op.is_some() {
+        if self.parked || self.by_op.is_some() || self.restore_pending() {
             0
         } else {
             self.dev.len() - self.streamed.len()
@@ -562,7 +562,12 @@ impl WeightArena {
 
     #[inline]
     pub(crate) fn is_resident(&self, i: usize) -> bool {
-        !self.parked && self.by_op.is_none() && self.tail_pages[i] == 0
+        !self.parked && self.by_op.is_none() && self.tail_pages[i] == 0 && !self.restore_pending()
+    }
+
+    // Resident pointer users can bypass begin_pass, where interrupted writes are repaired.
+    fn restore_pending(&self) -> bool {
+        self.static_lora.as_ref().is_some_and(|c| c.restore_pending)
     }
 
     /// The address block `i` is read at; the tail of a streamed block is valid for work
@@ -3032,43 +3037,47 @@ impl WeightArena {
     /// the arena is placed and before a pass.
     fn remake_lost_merges(&mut self) -> Result<()> {
         let lost = self.host.merge_lost_blocks();
-        if lost.is_empty() {
+        let restore = self.restore_pending();
+        if lost.is_empty() && !restore {
             return Ok(());
         }
         let Some(mut ctrl) = self.static_lora.take() else {
             bail!("merged weight blocks were given back and nothing is left to merge them again from");
         };
+        let mut active = None;
         let res = match ctrl.merged_host_source().cloned() {
             Some(source) => source.verify().and_then(|()| {
-                let dirty = ctrl.merged_host_dirty().clone();
-                let only: std::collections::HashSet<usize> = lost.iter().copied().collect();
-                ctrl.compute_merged_host_updates(&source.ckpt, &source.loras.hooks, &dirty, Some(&only))
+                // A failed adapter change may also have overwritten resident blocks.
+                let only = (!restore).then(|| lost.iter().copied().collect());
+                ctrl.write_merged_host(source, only.as_ref(), |updates, dirty| {
+                    self.apply_block_byte_updates(&mut active, updates, dirty)
+                })
             }),
             None => Err(anyhow::anyhow!(
                 "merged weight blocks were given back and what they were merged from was not kept"
             )),
         };
         self.static_lora = Some(ctrl);
-        let (_, _, updates) = res?;
-        self.apply_block_byte_updates(&updates)?;
+        res?;
         self.host.clear_merge_lost(&lost);
+        if restore {
+            self.finish_host_merge();
+        }
         Ok(())
     }
 
-    /// Writes `updates` (`(block_idx, offset_in_block, bytes)`) into both `self.host` and any
-    /// mapped resident device pages for `MergedHost` static LoRA merging.
-    pub(crate) fn apply_block_byte_updates(
-        &mut self,
-        updates: &[(usize, usize, Vec<u8>)],
-    ) -> Result<()> {
-        if updates.is_empty() {
-            return Ok(());
+    pub(crate) fn finish_host_merge(&self) {
+        let dirty = self.static_lora.as_ref().is_some_and(|c| c.has_merged_host_dirty());
+        if dirty {
+            self.host.clear_merge_lost(&self.host.merge_lost_blocks());
+        } else {
+            self.host.clear_dirty_host_mutations();
         }
+        self.host.set_merges_can_be_made_again(dirty);
+    }
+
+    fn begin_host_merge(&mut self) -> Result<SharedHostActiveGuard> {
         self.backend.sync_all()?;
-        let has_dirty = self
-            .static_lora
-            .as_ref()
-            .is_some_and(|c| c.has_merged_host_dirty());
         if Arc::strong_count(&self.host) > 1 {
             let forked = self.host.fork_independent()?;
             self.host.note_arena_detach();
@@ -3082,10 +3091,21 @@ impl WeightArena {
             self.host = forked;
             self.publish_gpu_resident_prefixes();
         }
-        self.host.apply_host_byte_updates(updates, has_dirty)?;
-        if !has_dirty {
-            self.host.clear_dirty_host_mutations();
+        Ok(self.host.enter_active())
+    }
+
+    /// Keep the private host copy active across matrix writes. DMA must finish before
+    /// the caller reuses the transfer buffer for the next matrix.
+    pub(crate) fn apply_block_byte_updates(
+        &mut self,
+        active: &mut Option<SharedHostActiveGuard>,
+        updates: &[(usize, usize, &[u8])],
+        dirty: bool,
+    ) -> Result<()> {
+        if active.is_none() {
+            *active = Some(self.begin_host_merge()?);
         }
+        self.host.apply_host_byte_updates(updates, dirty)?;
         let dma = self.backend.dma_stream();
         let mut any_dev = false;
         for (i, off, data) in updates {

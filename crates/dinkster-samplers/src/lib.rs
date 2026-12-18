@@ -1038,6 +1038,57 @@ impl ModalityGuidanceConfig {
     }
 }
 
+/// Channel-major prefixes. The model sees the conditioned input at every evaluation,
+/// while the solver receives the clean prediction in its own latent scale.
+#[derive(Clone, Copy)]
+pub struct FixedPrefix<'a> {
+    pub primary_input: &'a [f32],
+    pub primary_clean: &'a [f32],
+    pub secondary_clean: &'a [f32],
+    pub primary_lanes: usize,
+    pub secondary_lanes: usize,
+}
+
+impl FixedPrefix<'_> {
+    fn apply(
+        &self,
+        primary: &mut [f32],
+        secondary: &mut [f32],
+        model_input: bool,
+        scale: f32,
+    ) -> Result<()> {
+        if self.primary_input.len() != self.primary_clean.len() {
+            bail!("Conditioned and clean prefix lengths differ");
+        }
+        let source = if model_input {
+            self.primary_input
+        } else {
+            self.primary_clean
+        };
+        for (dst, src, lanes, factor) in [
+            (primary, source, self.primary_lanes, 1.0),
+            (secondary, self.secondary_clean, self.secondary_lanes, scale),
+        ] {
+            if src.is_empty() {
+                continue;
+            }
+            if lanes == 0 || dst.len() % lanes != 0 || src.len() % lanes != 0 || src.len() > dst.len()
+            {
+                bail!("Invalid fixed prefix geometry");
+            }
+            for (row, prefix) in dst
+                .chunks_exact_mut(dst.len() / lanes)
+                .zip(src.chunks_exact(src.len() / lanes))
+            {
+                for (out, value) in row.iter_mut().zip(prefix) {
+                    *out = value * factor;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// ComfyUI / `dinkster-inference`-compatible `CFGGuider` driving any `DiffusionVelocityModel`.
 pub struct CFGGuider<'a> {
     pub cfg_scale: f32,
@@ -1058,6 +1109,7 @@ pub struct CFGGuider<'a> {
     pub cache_shift_hint: f64,
     pub denoise_mask: Option<&'a [f32]>,
     pub secondary_denoise_mask: Option<&'a [f32]>,
+    pub fixed_prefix: Option<FixedPrefix<'a>>,
     pub sde: Option<SdeOptions>,
     pub differential_diffusion: Option<DifferentialDiffusionConfig<'a>>,
     pub cancel_flag: Option<&'a AtomicBool>,
@@ -1082,6 +1134,7 @@ impl<'a> Default for CFGGuider<'a> {
             cache_shift_hint: 1.0,
             denoise_mask: None,
             secondary_denoise_mask: None,
+            fixed_prefix: None,
             sde: None,
             differential_diffusion: None,
             cancel_flag: None,
@@ -1164,6 +1217,7 @@ impl<'a> CFGGuider<'a> {
             cache_shift_hint: self.cache_shift_hint,
             denoise_mask: self.denoise_mask,
             secondary_denoise_mask: self.secondary_denoise_mask,
+            fixed_prefix: self.fixed_prefix,
             sde: self.sde,
             differential_diffusion: self.differential_diffusion,
             cancel_flag: self.cancel_flag,
@@ -1300,6 +1354,14 @@ impl<'a> CFGGuider<'a> {
         negative: Option<&M::Cond<'c>>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.check_cancel()?;
+        let mut inputs;
+        let (x_p, x_s_in) = if let Some(prefix) = self.fixed_prefix {
+            inputs = (x_p.to_vec(), x_s_in.to_vec());
+            prefix.apply(&mut inputs.0, &mut inputs.1, true, 1.0)?;
+            (inputs.0.as_slice(), inputs.1.as_slice())
+        } else {
+            (x_p, x_s_in)
+        };
         let (cond_p, cond_s) = model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
         let mut vp = cond_p.clone();
         let mut vs = cond_s.clone();
@@ -1488,7 +1550,18 @@ impl<'a> CFGGuider<'a> {
                 .map(|(&x, &v)| x - sigma_eval * v)
                 .collect()
         };
-        Ok((dv, da))
+        self.restore_prediction(dv, da)
+    }
+
+    fn restore_prediction(&self, mut video: Vec<f32>, mut audio: Vec<f32>) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let Some(prefix) = self.fixed_prefix {
+            let scale = match self.secondary_mapping {
+                SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } => latent_scale,
+                SecondaryStreamMapping::Identity => 1.0,
+            };
+            prefix.apply(&mut video, &mut audio, false, scale)?;
+        }
+        Ok((video, audio))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1507,7 +1580,7 @@ impl<'a> CFGGuider<'a> {
         }
         let init_v: Vec<f32> = noise_primary.iter().map(|&n| sigmas[0] * n).collect();
         let init_a: Vec<f32> = noise_secondary.iter().map(|&n| sigmas[0] * n).collect();
-        self.sample_from_state(model, positive, negative, init_v, init_a, sigmas, geo, 0, true)
+        self.sample_from_state(model, positive, negative, init_v, init_a, sigmas, geo, 0, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1521,7 +1594,7 @@ impl<'a> CFGGuider<'a> {
         sigmas: &[f32],
         geo: &LatentGeometry,
         step_idx_offset: usize,
-        apply_final_unscale: bool,
+        mut warmup_prediction: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<GuiderSampleResult> {
         if sigmas.len() < 2 {
             bail!("sigmas schedule must have at least 2 entries");
@@ -1789,7 +1862,7 @@ impl<'a> CFGGuider<'a> {
                         .map(|(&x, &v)| x - sigma * v)
                         .collect()
                 };
-                (dv, da)
+                self.restore_prediction(dv, da)?
             };
 
             if let (Some(ref mut crt), Some((pend, x_sub))) = (&mut step_cache_rt, lazy_pend) {
@@ -1801,6 +1874,14 @@ impl<'a> CFGGuider<'a> {
             if step_idx == 0 {
                 step0_v = den_v.clone();
                 step0_a = den_a.clone();
+            }
+            // The next window uses the last clean prediction. The solver state alone
+            // cannot recover it after several steps with different predictions.
+            if step_idx + 1 == steps {
+                if let Some(last) = warmup_prediction.as_deref_mut() {
+                    last.0.clone_from(&den_v);
+                    last.1.clone_from(&den_a);
+                }
             }
 
             // UniPC B(h) zero-extra-NFE trapezoidal corrector over previous interval `[t_{n-1}, t_n]`
@@ -2456,12 +2537,15 @@ impl<'a> CFGGuider<'a> {
         }
 
         let sample_wall_s = t_samp0.elapsed().as_secs_f64();
-        if apply_final_unscale {
+        if warmup_prediction.is_none() {
             if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } = self.secondary_mapping
             {
                 for a in &mut x_a {
                     *a /= latent_scale;
                 }
+            }
+            if let Some(prefix) = self.fixed_prefix {
+                prefix.apply(&mut x_v, &mut x_a, false, 1.0)?;
             }
         }
 
@@ -2620,7 +2704,24 @@ impl<'a> CFGGuider<'a> {
         let mut owned_p = 0usize;
         let mut owned_s = 0usize;
         let mut all_step_times = Vec::new();
+        let prefix_plan = if let Some(prefix) = self.fixed_prefix {
+            let mut compact = plan.clone();
+            let stride = sh.outer * sh.mid_c * sh.full_h * sh.full_w;
+            if prefix.primary_lanes != sh.outer || prefix.secondary_lanes != sec_outer
+                || prefix.primary_clean.len() % stride != 0
+                || prefix.primary_input.len() != prefix.primary_clean.len()
+                || prefix.secondary_clean.len() % sec_outer.max(1) != 0
+            {
+                bail!("Incompatible saved prefix and warmup geometry");
+            }
+            compact.primary_shape.full_t = prefix.primary_clean.len() / stride;
+            compact.secondary_t_extent = prefix.secondary_clean.len() / sec_outer.max(1);
+            Some((compact, prefix))
+        } else {
+            None
+        };
 
+        let mut prediction = (Vec::new(), Vec::new());
         for jw in &windows {
             self.check_cancel()?;
             let (mut p_mask, next_owned_p, (loc_p, cnt_p)) = compute_core761_sequential_window_mask(
@@ -2665,6 +2766,40 @@ impl<'a> CFGGuider<'a> {
                 s_mask = if any_held { Some(sm_vec) } else { None };
             }
 
+            // Saved frames stay fixed even outside the carry's lock interval. Gather them
+            // in window order and exclude them from the previous window's predictions.
+            let (input, video, audio);
+            let fixed_prefix = if let Some((compact, prefix)) = &prefix_plan {
+                let leading = |indices: &[usize], end: usize, mask: &mut Option<Vec<f32>>| -> Result<usize> {
+                    let n = indices.iter().take_while(|&&i| i < end).count();
+                    if indices[n..].iter().any(|&i| i < end) {
+                        bail!("Saved frames must precede generated frames in a warmup window");
+                    }
+                    if let Some(m) = mask {
+                        m[..n].fill(1.0);
+                    }
+                    Ok(n)
+                };
+                if jw.t_skip_front != 0 {
+                    bail!("Saved prefixes require warmup windows without causal padding");
+                }
+                let nv = leading(&jw.t_indices, compact.primary_shape.full_t, &mut p_mask)?;
+                let na = leading(&jw.secondary_t_indices, compact.secondary_t_extent, &mut s_mask)?;
+                let mut cut = jw.clone();
+                cut.eval_t_indices.truncate(nv);
+                cut.secondary_t_indices.truncate(na);
+                input = compact.gather_cpu_f32(prefix.primary_input, &cut)?;
+                video = compact.gather_cpu_f32(prefix.primary_clean, &cut)?;
+                audio = compact.gather_secondary_cpu_f32(prefix.secondary_clean, sec_outer, &cut)?;
+                (nv + na > 0).then_some(FixedPrefix {
+                    primary_input: &input,
+                    primary_clean: &video,
+                    secondary_clean: &audio,
+                    ..*prefix
+                })
+            } else {
+                None
+            };
             let sub_noise_p = plan.gather_cpu_f32(noise_primary, jw)?;
             let sub_clean_p = plan.gather_cpu_f32(&clean_p, jw)?;
             let sub_noise_s = plan.gather_secondary_cpu_f32(noise_secondary, sec_outer, jw)?;
@@ -2847,6 +2982,7 @@ impl<'a> CFGGuider<'a> {
                 cache_shift_hint: self.cache_shift_hint,
                 denoise_mask: None,
                 secondary_denoise_mask: None,
+                fixed_prefix,
                 sde: self.sde,
                 differential_diffusion: None,
                 cancel_flag: self.cancel_flag,
@@ -2879,12 +3015,10 @@ impl<'a> CFGGuider<'a> {
                 warm_sigmas,
                 &sub_geo,
                 0,
-                false,
+                Some(&mut prediction),
             )?;
             all_step_times.extend_from_slice(&w_res.step_times_s);
 
-            let s_end = *warm_sigmas.last().unwrap();
-            let one_m_s = (1.0 - s_end).max(1e-4);
             for o in 0..sh.outer {
                 for (ti, &ft) in jw.t_indices.iter().enumerate() {
                     // Never overwrite an already-established pristine `Keystone` clean anchor!
@@ -2901,14 +3035,7 @@ impl<'a> CFGGuider<'a> {
                                     * sh.full_w)
                                     + fw;
                                 if !preserve_keystone {
-                                    let est_x0 = if s_end == 0.0 {
-                                        w_res.final_video_latent[src_i]
-                                    } else {
-                                        (w_res.final_video_latent[src_i]
-                                            - s_end * sub_noise_p[src_i])
-                                            / one_m_s
-                                    };
-                                    clean_p[dst_i] = est_x0;
+                                    clean_p[dst_i] = prediction.0[src_i];
                                 }
                                 if !preserve_keystone && ti >= loc_p && ti < loc_p + cnt_p {
                                     state_p[dst_i] = w_res.final_video_latent[src_i];
@@ -2923,12 +3050,7 @@ impl<'a> CFGGuider<'a> {
                 for (ti, &ft) in jw.secondary_t_indices.iter().enumerate() {
                     let src_i = o * sub_sec_t + ti;
                     let dst_i = o * plan.secondary_t_extent + ft;
-                    let est_a0 = if s_end == 0.0 {
-                        w_res.final_audio_latent[src_i]
-                    } else {
-                        (w_res.final_audio_latent[src_i] - s_end * sub_noise_s[src_i]) / one_m_s
-                    };
-                    clean_s[dst_i] = est_a0;
+                    clean_s[dst_i] = prediction.1[src_i];
                     if ti >= loc_s && ti < loc_s + cnt_s {
                         state_s[dst_i] = w_res.final_audio_latent[src_i];
                         step0_s[dst_i] = w_res.step0_denoised_audio[src_i];
@@ -2947,6 +3069,9 @@ impl<'a> CFGGuider<'a> {
                 for a in &mut state_s {
                     *a /= latent_scale;
                 }
+            }
+            if let Some(prefix) = self.fixed_prefix {
+                prefix.apply(&mut state_p, &mut state_s, false, 1.0)?;
             }
             return Ok(GuiderSampleResult {
                 sigmas: sigmas.to_vec(),
@@ -2978,7 +3103,7 @@ impl<'a> CFGGuider<'a> {
             joint_sigmas,
             geo,
             warm_steps,
-            true,
+            None,
         )?;
         fin.sigmas = sigmas.to_vec();
         fin.step0_denoised_video = step0_p;
@@ -3022,6 +3147,52 @@ mod tests {
                     .collect(),
             ))
         }
+    }
+
+    #[test]
+    fn fixed_prefix_reaches_cfg_and_substeps_in_model_scale() {
+        struct Probe(usize);
+        impl DiffusionVelocityModel for Probe {
+            type Cond<'a> = ();
+            fn num_resident_blocks(&self) -> usize { 0 }
+            fn load_seconds(&self) -> f64 { 0.0 }
+            fn forward_step_velocity(
+                &mut self, v: &[f32], a: &[f32], _: f32, _: usize, _: &(),
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.0 += 1;
+                assert_eq!([v[0], v[3]], [1.25, 2.25]);
+                assert_eq!(&a[..2], &[3.0, -4.0]);
+                Ok((vec![0.0; v.len()], vec![0.0; a.len()]))
+            }
+        }
+        let guider = CFGGuider {
+            cfg_scale: 2.0,
+            sampler: SamplerKind::Heun,
+            secondary_mapping: SecondaryStreamMapping::ShiftedCarry {
+                primary_shift: 12.0,
+                secondary_shift: 3.0,
+                latent_scale: 4.0,
+            },
+            fixed_prefix: Some(FixedPrefix {
+                primary_input: &[1.25, 2.25],
+                primary_clean: &[1.0, 2.0],
+                secondary_clean: &[3.0, -4.0],
+                primary_lanes: 2,
+                secondary_lanes: 1,
+            }),
+            ..Default::default()
+        };
+        let geo = LatentGeometry {
+            primary_channels: 2, vid_f: 3, vid_h: 1, vid_w: 1,
+            secondary_channels: 1, secondary_spatial_per_t: 1, aud_t: 4,
+        };
+        let mut model = Probe(0);
+        let out = guider.sample(&mut model, &(), Some(&()), &[0.5; 6], &[0.0; 4],
+            &[1.0, 0.5, 0.0], &geo).unwrap();
+        assert_eq!(model.0, 6);
+        assert_eq!(out.final_video_latent, [1.0, 0.5, 0.5, 2.0, 0.5, 0.5]);
+        assert_eq!(out.step0_denoised_audio, [12.0, -16.0, 0.0, 0.0]);
+        assert_eq!(out.final_audio_latent, [3.0, -4.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -3289,6 +3460,8 @@ mod tests {
         #[derive(Default)]
         struct ToyWindowEval {
             calls: Vec<(usize, f32, bool, usize)>,
+            vary_prediction: bool,
+            carry: Option<(f32, f32)>,
         }
         impl WindowedVelocityEvaluator for ToyWindowEval {
             fn num_resident_blocks(&self) -> usize {
@@ -3308,11 +3481,17 @@ mod tests {
                 step_idx: usize,
                 is_negative: bool,
                 window: &JointWindow,
-                _warmup_carry: Option<&SequentialWindowCarry<'_>>,
+                warmup_carry: Option<&SequentialWindowCarry<'_>>,
             ) -> Result<(Vec<f32>, Vec<f32>)> {
                 self.calls
                     .push((step_idx, sigma, is_negative, window.joint_idx));
-                let target = if is_negative { 1.0f32 } else { 3.0f32 };
+                let mut target = if is_negative { 1.0f32 } else { 3.0f32 };
+                if self.vary_prediction {
+                    target += step_idx as f32;
+                    if let Some(c) = warmup_carry.filter(|_| window.joint_idx == 1) {
+                        self.carry = Some((c.clean_primary[0], c.clean_secondary[0]));
+                    }
+                }
                 let inv_s = 1.0 / sigma.max(1e-6);
                 Ok((
                     x_win_primary
@@ -3433,6 +3612,35 @@ mod tests {
         }
         for &a in &res_h3.final_audio_latent {
             assert!((a - 2.5).abs() < 1e-3, "sequential warmup audio expected 2.5, got {a}");
+        }
+        let mut varying = ToyWindowEval { vary_prediction: true, ..Default::default() };
+        guider.sample_windowed(
+            &mut varying, &h3_plan, &[-0.25; 2 * 17 * 4], &[0.75; 2 * 92], &sigmas, &geo_h3,
+        ).unwrap();
+        // The third guided prediction is 7, not the average of 5, 6 and 7.
+        let (v, a) = varying.carry.unwrap();
+        assert!((v - 7.).abs() < 1e-5 && (a - 3.5).abs() < 1e-5, "carry: {v}, {a}");
+        let mut saved = guider.clone_with_cfg_scale(2.0);
+        saved.fixed_prefix = Some(FixedPrefix {
+            primary_input: &[7.; 2 * 12 * 4],
+            primary_clean: &[6.; 2 * 12 * 4],
+            secondary_clean: &[8.; 2 * 65],
+            primary_lanes: 2,
+            secondary_lanes: 2,
+        });
+        for steps in [3, 6] {
+            let out = saved.sample_windowed(
+                &mut ev2, &h3_plan, &[-0.25; 2 * 17 * 4], &[0.75; 2 * 92],
+                &flow_simple_scheduler_sigmas(steps, 1.0), &geo_h3,
+            ).unwrap();
+            for row in out.final_video_latent.chunks_exact(17 * 4) {
+                assert_eq!(&row[..48], &[6.; 48]);
+                assert!(row[48..].iter().all(|x| (x - 5.).abs() < 1e-3));
+            }
+            for row in out.final_audio_latent.chunks_exact(92) {
+                assert_eq!(&row[..65], &[8.; 65]);
+                assert!(row[65..].iter().all(|x| (x - 2.5).abs() < 1e-3));
+            }
         }
     }
 }
