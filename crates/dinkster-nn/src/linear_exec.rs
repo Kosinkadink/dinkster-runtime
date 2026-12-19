@@ -4611,6 +4611,7 @@ mod tests {
 
     #[test]
     fn fp8_column_tiles_leave_the_next_activation_intact() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return Ok(());
         }
@@ -4686,6 +4687,7 @@ mod tests {
     /// and with a bias, and an int8 one.
     #[test]
     fn a_residual_below_the_bf16_step_survives_adding_before_rounding() {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }

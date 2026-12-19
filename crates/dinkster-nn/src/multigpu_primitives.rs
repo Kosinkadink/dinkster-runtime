@@ -186,6 +186,7 @@ pub unsafe fn allreduce_tp_add_f32(
 #[test]
 fn failed_peer_releases_short_reductions_and_ring_reuse() -> Result<()> {
     use dinkster_hal::{BackendKind, BackendRegistry, PoolUse, VmmAllocation};
+    let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() < 2
         || BackendRegistry::resolve_default_kind()? != BackendKind::Cuda
     {
@@ -223,6 +224,7 @@ fn failed_peer_releases_short_reductions_and_ring_reuse() -> Result<()> {
 #[test]
 fn fp32_reduction_keeps_small_partials_and_reuses_tiles() -> Result<()> {
     use dinkster_hal::{BackendKind, BackendRegistry, PoolUse, VmmAllocation};
+    let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() < 2
         || BackendRegistry::resolve_default_kind()? != BackendKind::Cuda
     {

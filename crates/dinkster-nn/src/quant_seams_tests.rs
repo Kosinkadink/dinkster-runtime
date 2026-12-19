@@ -125,6 +125,7 @@ fn run_spec_m(
 
 #[test]
 fn test_mxfp8_fp8svd_gguf_and_mixed_siblings_gpu_parity() {
+    let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {
         return;
     }
@@ -372,6 +373,7 @@ fn test_mxfp8_fp8svd_gguf_and_mixed_siblings_gpu_parity() {
 
 #[test]
 fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
+    let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {
         return;
     }
