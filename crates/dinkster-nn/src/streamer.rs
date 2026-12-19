@@ -5084,6 +5084,12 @@ mod tests {
     /// layer and for an int8 one.
     #[test]
     fn a_matrix_larger_than_the_memory_left_is_multiplied_in_row_tiles() {
+        check_row_tiles(8192, [4096, 8192]);
+        // Qwen3-VL's down projection exceeds the fused input quantizer's width.
+        check_row_tiles(25600, [1280, 2560]);
+    }
+
+    fn check_row_tiles(k: usize, rows: [usize; 2]) {
         use crate::{exec_linear, EpilogueMode, InputAct, LinearEncoding, LinearScratch, LinearSpec};
         use half::bf16;
         let _device = dinkster_hal::device_test_guard();
@@ -5095,9 +5101,7 @@ mod tests {
             return;
         }
         let mib = 1usize << 20;
-        let (m, k) = (16usize, 8192usize);
-        // A dense layer and an int8 layer, 64 MiB of weights each.
-        let rows = [4096usize, 8192];
+        let m = 16usize;
         let cap = 64 * mib + mib;
         let pack = |i: usize, w: &mut SliceBlobWriter<'_>| -> Result<LinearSpec> {
             let n = rows[i];

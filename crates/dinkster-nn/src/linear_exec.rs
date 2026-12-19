@@ -1014,6 +1014,45 @@ fn row_tile_scratch_bytes(m: usize, n: usize) -> usize {
     (64 << 20) + ROW_TILE_OUTPUT_BYTES.max(m * 16 * 2).min(m * n * 2) + 4096 + 2 * (n * 4 + 4096)
 }
 
+// Output row tiling does not change the input width or its quantization.
+#[allow(clippy::too_many_arguments)]
+unsafe fn quantize_convrot_input(
+    x: *const c_void,
+    m: usize,
+    k: usize,
+    group_size: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    scratch: &LinearScratch,
+    stream: *mut c_void,
+) -> Result<()> {
+    let quantize = match act_dtype {
+        DType::BF16 => dk_hadamard_quant_int8_bf16,
+        DType::F16 => dk_hadamard_quant_int8_f16,
+        other => bail!("Int8ConvRot unsupported activation dtype {other:?}"),
+    };
+    if group_size == 256 && k % 256 == 0 && k <= 16384 {
+        let ck_act = match input_act {
+            InputAct::None => 0,
+            InputAct::GeluTanh => 1,
+            InputAct::SwiGlu => 2,
+            InputAct::RmsNorm => 3,
+        };
+        launch_quantize_int8_rowwise_convrot64_kernel(
+            x, scratch.q_act_i8.cast(), scratch.row_scales.cast(), m as i64, k as i64,
+            256, act_dtype.gemm_code(), false, ck_act, 0, rms_w_ptr, rms_eps, stream,
+        );
+    } else {
+        quantize(
+            x, rms_w_ptr, scratch.q_act_i8, scratch.row_scales, m as i64, k as i64,
+            group_size as i32, input_act as i32, rms_eps, stream,
+        );
+    }
+    Ok(())
+}
+
 /// Runs a linear layer whose weight matrix is larger than the device memory it is streamed
 /// through, `at_once` bytes of the matrix at a time: each run of output rows is announced,
 /// multiplied into a tile of the output, and the tile copied into its columns. The tile and
@@ -1164,33 +1203,12 @@ unsafe fn exec_linear_row_tiles(
     }
 
     let x_eff = if is_int8 {
-        let ck_act = match input_act {
-            InputAct::None => 0,
-            InputAct::GeluTanh => 1,
-            InputAct::SwiGlu => 2,
-            InputAct::RmsNorm => 3,
-        };
         let LinearEncoding::Int8ConvRot { group_size, .. } = &spec.encoding else {
             unreachable!()
         };
-        if *group_size != 256 || k % 256 != 0 || k > 16384 {
-            bail!("an int8 layer of {k} inputs in groups of {group_size} cannot be run in row tiles");
-        }
-        launch_quantize_int8_rowwise_convrot64_kernel(
-            x,
-            scratch.q_act_i8 as *mut c_void,
-            scratch.row_scales as *mut c_void,
-            m as i64,
-            k as i64,
-            256,
-            out_code,
-            false,
-            ck_act,
-            0,
-            rms_w_ptr,
-            rms_eps,
-            stream,
-        );
+        quantize_convrot_input(
+            x, m, k, *group_size, act_dtype, input_act, rms_w_ptr, rms_eps, scratch, stream,
+        )?;
         dk_set_cutlass_workspace(ws as *mut c_void, kernel_bytes);
         (std::ptr::null(), 0)
     } else {
@@ -2028,65 +2046,9 @@ pub unsafe fn exec_linear(
             bias_f32_off,
             bias_out_off,
         } => {
-            if *group_size == 256
-                && k % 256 == 0
-                && k <= 16384
-                && (act_dtype == DType::BF16 || act_dtype == DType::F16)
-            {
-                let ck_act = match input_act {
-                    InputAct::None => 0,
-                    InputAct::GeluTanh => 1,
-                    InputAct::SwiGlu => 2,
-                    InputAct::RmsNorm => 3,
-                };
-                launch_quantize_int8_rowwise_convrot64_kernel(
-                    x,
-                    scratch.q_act_i8 as *mut c_void,
-                    scratch.row_scales as *mut c_void,
-                    m as i64,
-                    k as i64,
-                    256,
-                    act_dtype.gemm_code(),
-                    false,
-                    ck_act,
-                    0,
-                    rms_w_ptr,
-                    rms_eps,
-                    stream,
-                );
-            } else {
-                match act_dtype {
-                    DType::BF16 => {
-                        dk_hadamard_quant_int8_bf16(
-                            x,
-                            rms_w_ptr,
-                            scratch.q_act_i8,
-                            scratch.row_scales,
-                            m as i64,
-                            k as i64,
-                            *group_size as i32,
-                            input_act as i32,
-                            rms_eps,
-                            stream,
-                        );
-                    }
-                    DType::F16 => {
-                        dk_hadamard_quant_int8_f16(
-                            x,
-                            rms_w_ptr,
-                            scratch.q_act_i8,
-                            scratch.row_scales,
-                            m as i64,
-                            k as i64,
-                            *group_size as i32,
-                            input_act as i32,
-                            rms_eps,
-                            stream,
-                        );
-                    }
-                    other => bail!("Int8ConvRot unsupported activation dtype {other:?}"),
-                }
-            }
+            quantize_convrot_input(
+                x, m, k, *group_size, act_dtype, input_act, rms_w_ptr, rms_eps, scratch, stream,
+            )?;
 
             let w_i8_ptr = base_u8.add(*w_off) as *const c_void;
             let w_sc_ptr = base_u8.add(*scale_off) as *const f32;
