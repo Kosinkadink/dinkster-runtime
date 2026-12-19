@@ -1,10 +1,10 @@
 {
  "test": "opt-in static LoRA merge modes (on_arrival and merged_host) and per-LoRA node selection on MiniMax-H3",
- "date_utc": "2026-12-13T22:29:11Z",
- "command": "benches/comfy_server/lora_merge_modes_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_lora_merge.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8580 --out-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server",
- "dinkster_runtime_commit": "a6ff47570e71ba642a9af55422a69686d30d676a",
+ "date_utc": "2026-12-16T06:27:33Z",
+ "command": "benches/comfy_server/lora_merge_modes_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/bin/libdinkster_ffi.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8580 --out-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/fnd_final/lora",
+ "dinkster_runtime_commit": "68600b371a16814f8bfc3081a550105747ec5e42",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "ffi_lib_sha256": "5b920ab2c3cb88e542dd59ab47658522655bdecf43516097b95f7fe3f6b64f13",
+ "ffi_lib_sha256": "46b832c623312a7e6236233fecce99053790750917fdb845327641a2f3f06a49",
  "source_counts": {
   "crates/dinkster-nn/src/static_lora.rs: VmmAllocation::alloc": 0,
   "crates/dinkster-nn/src/static_lora.rs: free or budgeted device memory": 0,
@@ -28,22 +28,63 @@
   "on_arrival_clear_vs_base_max_abs_diff": 0.0,
   "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff": 0.0,
   "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff": 0.0,
+  "merged_host_given_back": {
+   "held_host_bytes_parked": 19511902208,
+   "given_back_bytes": 19511902208,
+   "held_host_bytes_after": 0
+  },
+  "merged_host_0.5_after_given_back_vs_before_max_abs_diff": 0.0,
+  "merged_host_changed_lora_file_refused": true,
+  "merged_host_0.5_set_anew_vs_before_max_abs_diff": 0.0,
+  "merged_host_file_pairs": {
+   "matched_sites": 200,
+   "vs_path_max_abs_diff": 0.0,
+   "given_back": {
+    "held_host_bytes_parked": 19511902208,
+    "held_host_bytes_after": 0
+   },
+   "after_given_back_vs_before_max_abs_diff": 0.0
+  },
+  "merged_host_pairs_held_in_tensors": {
+   "matched_sites": 200,
+   "written_to_one_file_of_its_own": true,
+   "vs_path_max_abs_diff": 0.0,
+   "given_back": {
+    "held_host_bytes_parked": 19511902208,
+    "held_host_bytes_after": 0
+   },
+   "after_given_back_vs_before_max_abs_diff": 0.0
+  },
+  "pair_without_file_refused": true,
+  "on_arrival_factors": {
+   "lora_file_bytes": 149164384,
+   "vs_first_on_arrival_max_abs_diff": 0.0,
+   "given_back": {
+    "held_host_bytes_parked": 19662897152,
+    "held_host_bytes_after": 0
+   },
+   "after_given_back_vs_before_max_abs_diff": 0.0,
+   "after_park_vs_before_max_abs_diff": 0.0,
+   "host_bytes_read_again_with_device_copy_gone": 19437424896,
+   "changed_lora_file_refused": true,
+   "set_anew_vs_before_max_abs_diff": 0.0
+  },
   "merged_host_clear_vs_base_max_abs_diff": 0.0,
   "end_pool": {
-   "weights_bytes": 6893338624,
+   "weights_bytes": 6526337024,
    "weight_ring_bytes": 536870912,
-   "workspace_bytes": 224395264,
-   "library_bytes": 67108864,
+   "workspace_bytes": 534773760,
+   "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
    "peak_bytes": 7860125696,
-   "driver_calls": 62918,
+   "driver_calls": 116010,
    "refused": 0,
-   "reclaimed_bytes": 8141144064,
+   "reclaimed_bytes": 10531897344,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 92995584,
-   "context_allocated_bytes": 7793016832
+   "free_bytes": 82509824,
+   "context_allocated_bytes": 7803502592
   }
  },
  "mixed_per_lora_server_fidelity": {
@@ -242,20 +283,68 @@
    ]
   }
  },
+ "merged_host_with_comfyui_lora_loader": {
+  "given_back": {
+   "held_host_bytes_parked": 19511902208,
+   "given_back_bytes": 19511902208,
+   "held_host_bytes_after": 0
+  },
+  "second_run_vs_first": [
+   {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   }
+  ],
+  "merged_as_weights_arrive_instead": false
+ },
+ "on_arrival_after_model_left_device": {
+  "device_memory_left_gib": 8.0,
+  "engine_gave_device_up": true,
+  "other_text_vs_first": [
+   {
+    "equal": false,
+    "max_abs_difference": 8.140625,
+    "relative_rms_error": 1.6136894758003644
+   },
+   {
+    "equal": false,
+    "max_abs_difference": 1.5625,
+    "relative_rms_error": 0.927535563940036
+   }
+  ],
+  "after_return_vs_placed_once": [
+   {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   }
+  ]
+ },
  "server_step_times_turbo_8step": {
   "whole_card": {
    "device_memory_left_gib": null,
-   "comfy_step_ms": 2400.49749345053,
-   "on_arrival_step_ms": 2338.912812410854,
-   "merged_host_step_ms": 2340.835122973658,
+   "comfy_step_ms": 2390.0157335447147,
+   "on_arrival_step_ms": 2327.0673473598436,
+   "merged_host_step_ms": 2326.4603045536205,
    "on_arrival_verdict_vs_comfy": "runtime faster",
    "merged_host_verdict_vs_comfy": "runtime faster"
   },
   "8gib": {
    "device_memory_left_gib": 8.0,
-   "comfy_step_ms": 2742.9580229800195,
-   "on_arrival_step_ms": 2757.47559661977,
-   "merged_host_step_ms": 2378.373747575097,
+   "comfy_step_ms": 2737.396840006113,
+   "on_arrival_step_ms": 2753.0497359111905,
+   "merged_host_step_ms": 2355.4184155073017,
    "on_arrival_verdict_vs_comfy": "equal",
    "merged_host_verdict_vs_comfy": "runtime faster"
   }

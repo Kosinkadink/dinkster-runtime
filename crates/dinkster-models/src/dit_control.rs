@@ -11,6 +11,7 @@
 //! 5. `WanUni3CControlEngine` (`WanUni3CControlnet`)
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::host_layout::{CheckpointHost, HostSpec};
 use crate::minimax_h3::{DitBlockSpec, MiniMaxH3ControlHook, MiniMaxH3Model, WorkspaceLayout};
 use crate::nextdit::{
     NextDiTBlockHookIds, NextDiTBlockSpec, NextDiTControlHook, NextDiTEngine, NextDiTStageKind,
@@ -19,7 +20,7 @@ use crate::qwen_image::{QwenBlockWiseControlHook, QwenImageBlockSpec, QwenImageE
 use crate::unet::UnetModulatedResidualOp;
 use crate::wan::WanEngine;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16,
     dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16,
@@ -29,11 +30,10 @@ use dinkster_kernels::{
 };
 use dinkster_nn::control_slots::{wan_process_latent_in_inplace, ControlScheduleDeviceTable};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{AttentionConfig, DenseAttentionKind, SequenceLayout};
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
-    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, WindowBlobSink,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -49,7 +49,9 @@ const UNI3C_QK_EPS: f32 = 1e-6;
 fn pack_bf16_vec(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
     let n = st.bf16_byte_len(key)?;
     let (off, dst) = sink.alloc_aligned_slice(n);
-    st.write_bf16_into(key, dst)?;
+    if !dst.is_empty() {
+        st.write_bf16_into(key, dst)?;
+    }
     Ok(off)
 }
 
@@ -74,6 +76,7 @@ fn build_wan_sinusoidal_bf16(timesteps: &[f32], freq_dim: usize) -> Vec<bf16> {
 // 1. `QwenImageDiffSynthBlockWiseEngine` (`qwen_image_*_diffsynth_controlnet`)
 // ============================================================================
 
+#[derive(Clone)]
 struct DiffSynthBlockWiseSpec {
     x_rms_off: usize,
     y_rms_off: usize,
@@ -81,9 +84,23 @@ struct DiffSynthBlockWiseSpec {
     output_proj: LinearSpec,
 }
 
+#[derive(Clone)]
+struct ControlLatent {
+    values: Arc<crate::unified::ConditioningBuffer>,
+    b: usize,
+    h: usize,
+    w: usize,
+}
+
+impl ControlLatent {
+    fn projected_bytes(&self, dim: usize) -> usize {
+        self.b * self.h.div_ceil(2) * self.w.div_ceil(2) * dim * 2
+    }
+}
+
 pub struct QwenImageDiffSynthBlockWiseEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
     dim: usize,
     lowrank_dim: usize,
     in_features: usize,
@@ -91,9 +108,7 @@ pub struct QwenImageDiffSynthBlockWiseEngine {
     img_in: LinearSpec,
     blocks: Vec<DiffSynthBlockWiseSpec>,
     y_vmm: Option<VmmAllocation>,
-    y_cap: usize,
-    y_b: usize,
-    y_s_img: usize,
+    hint: Option<ControlLatent>,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     strength: f32,
@@ -135,49 +150,58 @@ impl QwenImageDiffSynthBlockWiseEngine {
             bail!("Qwen DiffSynth BlockWise ControlNet has 0 blocks");
         }
 
-        let mut builder = BlobBuilder::with_capacity(192 << 20);
-        let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, &mut builder)?;
+        let cap = crate::stem_capacity(st, pfx, &["img_in.", "controlnet_blocks."])?;
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_diffsynth.weights",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, writer)?;
+                let dim = img_in.out_features;
+                if !matches!(img_in.in_features, 64 | 68) {
+                    bail!("DiffSynth ControlNet requires 16 or 17 latent channels");
+                }
+
+                let mut blocks = Vec::with_capacity(num_layers);
+                let mut lowrank_dim = 0usize;
+                for i in 0..num_layers {
+                    let bp = format!("{pfx}controlnet_blocks.{i}");
+                    let x_rms_off = pack_bf16_vec(st, &format!("{bp}.x_rms.weight"), writer)?;
+                    let y_rms_off = pack_bf16_vec(st, &format!("{bp}.y_rms.weight"), writer)?;
+                    let input_proj =
+                        pack_linear(st, &format!("{bp}.input_proj"), DType::BF16, None, writer)?;
+                    let output_proj =
+                        pack_linear(st, &format!("{bp}.output_proj"), DType::BF16, None, writer)?;
+                    if input_proj.in_features != dim
+                        || output_proj.in_features != input_proj.out_features
+                        || output_proj.out_features != dim
+                    {
+                        bail!("Incompatible DiffSynth projection dimensions in {bp}");
+                    }
+                    lowrank_dim = lowrank_dim.max(input_proj.out_features);
+                    blocks.push(DiffSynthBlockWiseSpec {
+                        x_rms_off,
+                        y_rms_off,
+                        input_proj,
+                        output_proj,
+                    });
+                }
+
+                Ok((img_in, blocks, lowrank_dim))
+            },
+        )?;
+        let (img_in, blocks, lowrank_dim) = specs
+            .pop()
+            .context("missing DiffSynth ControlNet weights")?;
         let dim = img_in.out_features;
         let in_features = img_in.in_features;
         let hint_channels = in_features / 4;
 
-        let mut blocks = Vec::with_capacity(num_layers);
-        let mut lowrank_dim = 0usize;
-        for i in 0..num_layers {
-            let bp = format!("{pfx}controlnet_blocks.{i}");
-            let x_rms_off = pack_bf16_vec(st, &format!("{bp}.x_rms.weight"), &mut builder)?;
-            let y_rms_off = pack_bf16_vec(st, &format!("{bp}.y_rms.weight"), &mut builder)?;
-            let input_proj = pack_linear(
-                st,
-                &format!("{bp}.input_proj"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let output_proj = pack_linear(
-                st,
-                &format!("{bp}.output_proj"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            lowrank_dim = lowrank_dim.max(input_proj.out_features);
-            blocks.push(DiffSynthBlockWiseSpec {
-                x_rms_off,
-                y_rms_off,
-                input_proj,
-                output_proj,
-            });
-        }
-
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            weights,
             dim,
             lowrank_dim,
             in_features,
@@ -185,9 +209,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
             img_in,
             blocks,
             y_vmm: None,
-            y_cap: 0,
-            y_b: 0,
-            y_s_img: 0,
+            hint: None,
             scratch_vmm: None,
             scratch_cap: 0,
             strength: 1.0,
@@ -201,6 +223,17 @@ impl QwenImageDiffSynthBlockWiseEngine {
 
     pub fn hint_channels(&self) -> usize {
         self.hint_channels
+    }
+
+    pub(crate) fn check_latent_size(&self, h: usize, w: usize) -> Result<()> {
+        let hint = self
+            .hint
+            .as_ref()
+            .context("DiffSynth control requires a prepared hint")?;
+        if (hint.h, hint.w) != (h, w) {
+            bail!("DiffSynth hint is {}x{}, expected {h}x{w}", hint.h, hint.w);
+        }
+        Ok(())
     }
 
     pub fn set_strength(&mut self, strength: f32) {
@@ -239,68 +272,70 @@ impl QwenImageDiffSynthBlockWiseEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        crate::controlnet::check_input(
+            "DiffSynth latent",
+            latent_nchw_f32.len(),
+            &[b, c_in, h_lat, w_lat],
+        )?;
         let hw = h_lat * w_lat;
-        if latent_nchw_f32.len() < b * c_in * hw || c_in < 16 {
-            bail!(
-                "DiffSynth latent_hint too small: got {}, expected >= {}",
-                latent_nchw_f32.len(),
-                b * 16 * hw
-            );
-        }
-        let mut lat16 = vec![0.0f32; b * 16 * hw];
-        for bi in 0..b {
-            lat16[bi * 16 * hw..(bi + 1) * 16 * hw]
-                .copy_from_slice(&latent_nchw_f32[bi * c_in * hw..bi * c_in * hw + 16 * hw]);
-        }
-        if apply_wan21_process_in {
-            wan_process_latent_in_inplace(&mut lat16, b, 16, hw)?;
-        }
-
         let full_c = self.hint_channels;
-        let mut cond_nchw = vec![0.0f32; b * full_c * hw];
-        for bi in 0..b {
-            cond_nchw[bi * full_c * hw..bi * full_c * hw + 16 * hw]
-                .copy_from_slice(&lat16[bi * 16 * hw..(bi + 1) * 16 * hw]);
-            if full_c >= 17 {
-                let dst_m = &mut cond_nchw[bi * full_c * hw + 16 * hw..bi * full_c * hw + 17 * hw];
-                if c_in >= 17 && mask_nchw_f32.is_none() {
-                    dst_m.copy_from_slice(
-                        &latent_nchw_f32[bi * c_in * hw + 16 * hw..bi * c_in * hw + 17 * hw],
-                    );
-                } else if let Some(m) = mask_nchw_f32 {
-                    let mb = (m.len() / hw).max(1);
-                    let src_m = &m[bi.min(mb - 1) * hw..(bi.min(mb - 1) + 1) * hw];
-                    for p in 0..hw {
-                        dst_m[p] = if inpaint_mask_is_regen {
-                            1.0 - src_m[p]
-                        } else {
-                            src_m[p]
-                        };
+        if c_in != 16 && c_in != full_c {
+            bail!("DiffSynth expects 16 latent channels or a packed {full_c}-channel hint");
+        }
+        if let Some(mask) = mask_nchw_f32 {
+            if full_c != 17 || c_in != 16 || (mask.len() != hw && mask.len() != b * hw) {
+                bail!("DiffSynth inpaint requires a 16-channel latent and one mask or one per batch item");
+            }
+        }
+        let mut cond_nchw = vec![0.0; b * full_c * hw];
+        for (bi, (src, dst)) in latent_nchw_f32
+            .chunks_exact(c_in * hw)
+            .zip(cond_nchw.chunks_exact_mut(full_c * hw))
+            .enumerate()
+        {
+            dst[..src.len()].copy_from_slice(src);
+            if apply_wan21_process_in {
+                wan_process_latent_in_inplace(&mut dst[..16 * hw], 1, 16, hw)?;
+            }
+            if c_in < full_c {
+                let keep = &mut dst[16 * hw..];
+                if let Some(mask) = mask_nchw_f32 {
+                    let start = if mask.len() == hw { 0 } else { bi * hw };
+                    keep.copy_from_slice(&mask[start..start + hw]);
+                    if inpaint_mask_is_regen {
+                        for value in keep {
+                            *value = 1.0 - *value;
+                        }
                     }
                 } else {
-                    dst_m.fill(1.0);
+                    keep.fill(1.0);
                 }
             }
         }
 
-        let h_tok = (h_lat + 1) / 2;
-        let w_tok = (w_lat + 1) / 2;
-        let s_img = h_tok * w_tok;
-        let y_bytes = (b * s_img * self.dim * 2).max(4096);
-        if self.y_cap < y_bytes || self.y_vmm.is_none() {
-            if self.y_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.y_vmm = None;
-            self.y_vmm = Some(VmmAllocation::alloc(&self.backend, y_bytes)?);
-            self.y_cap = y_bytes;
-        }
+        // The source latent is much smaller than its projected tokens and can rebuild them after parking.
+        let hint = ControlLatent {
+            values: crate::unified::ConditioningBuffer::shared(cond_nchw),
+            b,
+            h: h_lat,
+            w: w_lat,
+        };
+        let y = self.project_hint(&hint)?;
+        self.hint = Some(hint);
+        self.y_vmm = Some(y);
+        Ok(())
+    }
+
+    fn project_hint(&mut self, hint: &ControlLatent) -> Result<VmmAllocation> {
+        let weights = self.weights.hold_all()?;
+        let (b, h_lat, w_lat) = (hint.b, hint.h, hint.w);
+        let full_c = self.hint_channels;
+        let s_img = h_lat.div_ceil(2) * w_lat.div_ceil(2);
+        let y = VmmAllocation::alloc(&self.backend, hint.projected_bytes(self.dim))?;
         let align = |v: usize| (v + 255) & !255;
         let mut cur = 0usize;
         let off_in_f32 = cur;
-        cur += align(cond_nchw.len() * 4);
+        cur += align(hint.values.len() * 4);
         let off_patch_bf16 = cur;
         cur += align(b * s_img * self.in_features * 2);
         let max_stem_k = self.dim.max(self.lowrank_dim).max(self.in_features);
@@ -316,7 +351,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
         let stream = self.backend.compute_stream();
         self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
             off_in_f32,
-            bytemuck::cast_slice(&cond_nchw),
+            bytemuck::cast_slice(hint.values.as_slice()),
             stream,
         )?;
 
@@ -344,7 +379,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
             exec_linear(
                 &self.backend,
                 &self.img_in,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_patch_bf16) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -355,18 +390,16 @@ impl QwenImageDiffSynthBlockWiseEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                self.y_vmm.as_ref().unwrap().as_ptr() as *mut c_void,
+                y.as_ptr() as *mut c_void,
                 &lscratch,
             )?;
         }
         self.backend.sync_compute()?;
-        self.y_b = b;
-        self.y_s_img = s_img;
-        Ok(())
+        Ok(y)
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self.y_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
                 .scratch_vmm
@@ -378,8 +411,14 @@ impl QwenImageDiffSynthBlockWiseEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_diffsynth_blockwise_controlnet",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.scratch_cap + self.y_cap),
+            self.weights.block_caps_bytes()[0],
+            scratch_estimate_bytes.max(
+                self.scratch_cap
+                    + self
+                        .hint
+                        .as_ref()
+                        .map_or(0, |hint| hint.projected_bytes(self.dim)),
+            ),
             Vec::new(),
         )
     }
@@ -396,26 +435,32 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
         w_tok: usize,
         dim: usize,
     ) -> Result<()> {
-        if block_idx >= self.blocks.len() || self.y_vmm.is_none() || self.y_b == 0 {
+        if block_idx >= self.blocks.len() {
             return Ok(());
         }
-        let s_img = h_tok * w_tok;
-        if s_img != self.y_s_img || dim != self.dim {
-            bail!(
-                "DiffSynth ControlNet token mismatch: prepared S_img={} dim={}, got S_img={} dim={}",
-                self.y_s_img,
-                self.dim,
-                s_img,
-                dim
-            );
+        let hint = self
+            .hint
+            .as_ref()
+            .context("DiffSynth control requires a prepared hint")?;
+        let hint_b = hint.b;
+        if b_lanes == 0
+            || b_lanes % hint_b != 0
+            || (h_tok, w_tok) != (hint.h.div_ceil(2), hint.w.div_ceil(2))
+            || dim != self.dim
+        {
+            bail!("DiffSynth control expected batches of {hint_b} with {}x{} tokens of width {}, got {b_lanes}x{h_tok}x{w_tok}x{dim}", hint.h.div_ceil(2), hint.w.div_ceil(2), self.dim);
         }
+        if self.is_parked() {
+            self.resume_on_gpu(0)?;
+        }
+        let s_img = h_tok * w_tok;
         let align = |v: usize| (v + 255) & !255;
         let rows = b_lanes * s_img;
         let mut cur = 0usize;
         let off_x_norm = cur;
         cur += align(rows * dim * 2);
         let off_y_norm = cur;
-        cur += align(self.y_b * s_img * dim * 2);
+        cur += align(hint_b * s_img * dim * 2);
         let off_mid = cur;
         cur += align(rows * self.lowrank_dim * 2);
         let off_delta = cur;
@@ -430,12 +475,12 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
         let off_act = cur;
         cur += align(2 * rows * max_blk_k * 2);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = backend.compute_stream();
 
         let blk = &self.blocks[block_idx];
-        let w_base = weights.as_ptr();
+        let w_base = weights[0];
         let w_u8 = w_base as *const u8;
         let y_ptr = self.y_vmm.as_ref().unwrap().as_ptr() as *const c_void;
         let x_norm_ptr = s_base.add(off_x_norm) as *mut c_void;
@@ -457,14 +502,14 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
             y_ptr,
             w_u8.add(blk.y_rms_off) as *const c_void,
             y_norm_ptr,
-            (self.y_b * s_img) as i64,
+            (hint_b * s_img) as i64,
             dim as i64,
             QWEN_EPS,
             0,
             stream,
         );
         for bi in 0..b_lanes {
-            let yi = bi % self.y_b;
+            let yi = bi % hint_b;
             dk_add_inplace_bf16(
                 (x_norm_ptr as *mut u8).add(bi * s_img * dim * 2) as *mut c_void,
                 (y_norm_ptr as *const u8).add(yi * s_img * dim * 2) as *const c_void,
@@ -496,7 +541,12 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
             mid_ptr,
             &lscratch,
         )?;
-        dk_gelu_exact_bf16(mid_ptr, mid_ptr, (rows * self.lowrank_dim) as i64, stream);
+        dk_gelu_exact_bf16(
+            mid_ptr,
+            mid_ptr,
+            (rows * blk.input_proj.out_features) as i64,
+            stream,
+        );
         exec_linear(
             backend,
             &blk.output_proj,
@@ -550,7 +600,7 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked() || (self.hint.is_some() && self.y_vmm.is_none())
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -563,13 +613,20 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
         if let Some(v) = self.y_vmm.take() {
             freed += v.mapped_bytes();
         }
-        self.y_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.weights.resume_from_pinned_host(headroom_bytes)?;
+        if self.y_vmm.is_none() {
+            if let Some(hint) = self.hint.clone() {
+                let y = self.project_hint(&hint)?;
+                mapped += y.mapped_bytes();
+                self.y_vmm = Some(y);
+            }
+        }
+        Ok(mapped)
     }
 }
 
@@ -577,6 +634,7 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
 // 2. `QwenImageFunControlEngine` (`Qwen-Image-2512-Fun-Controlnet-Union*`)
 // ============================================================================
 
+#[derive(Clone)]
 struct QwenFunBlockEntry {
     base: QwenImageBlockSpec,
     before_proj: Option<LinearSpec>,
@@ -702,7 +760,7 @@ fn estimate_qwen_fun_block_cap(st: &SafetensorsFile, pfx: &str, idx: usize) -> R
 
 pub struct QwenImageFunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
     dim: usize,
@@ -750,25 +808,26 @@ impl QwenImageFunControlEngine {
                 )
             })?;
 
-        let mut stem_builder = BlobBuilder::with_capacity(8 << 20);
-        let control_img_in = pack_linear(
-            st,
-            &format!("{pfx}control_img_in"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
+        let name = format!("{pfx}control_img_in");
+        let cap = estimate_packed_linear_bytes(st, &name, DType::BF16)?;
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "qwen_fun.stem",
+            &[cap],
+            0,
+            move |st, _, writer| pack_linear(st, &name, DType::BF16, None, writer),
         )?;
+        let control_img_in = specs.pop().context("missing Qwen Fun input projection")?;
         let dim = control_img_in.out_features;
         let hint_channels = control_img_in.in_features / 4;
         let head_dim = st
             .meta(&format!("{pfx}control_blocks.0.attn.norm_q.weight"))?
             .shape[0];
+        if !matches!(control_img_in.in_features, 64 | 132) || head_dim == 0 || dim % head_dim != 0 {
+            bail!("Unsupported Qwen Fun projection or attention dimensions");
+        }
         let num_heads = dim / head_dim;
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
-        backend.sync_compute()?;
 
         let mut num_blocks = 0usize;
         while st.contains(&format!(
@@ -785,16 +844,13 @@ impl QwenImageFunControlEngine {
             block_caps.push(estimate_qwen_fun_block_cap(st, pfx, i)?);
         }
         let headroom = (512 << 20).min(backend.vram_budget_bytes() / 4);
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "qwen_fun.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| pack_qwen_fun_block(st, pfx, idx, writer),
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_qwen_fun_block(st, pfx, idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, idx, writer| pack_qwen_fun_block(st, pfx, idx, writer),
         )?;
         let mlp_hidden_dim = blocks
             .iter()
@@ -804,7 +860,7 @@ impl QwenImageFunControlEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
             dim,
@@ -911,7 +967,7 @@ impl QwenImageFunControlEngine {
     }
 
     /// Runs `QwenImageFunControlNetModel::forward` on GPU using `base_model`'s stem projections,
-    /// populating `residuals_vmm` for layers `(0, 12, 24, 36, 48)` (`ceil`-spread across `base_model.num_layers()`).
+    /// populating `residuals_vmm` for layers `(0, 12, 24, 36, 48)` (`floor`-spread across `base_model.num_layers()`).
     /// `hint_dev` can have either `16` channels (auto-zero-padded to `33` `[control(16), 0(1), 0(16)]`
     /// matching `_process_hint_tokens`) or `33` channels (`[control(16), mask(1), inpaint(16)]`).
     #[allow(clippy::too_many_arguments)]
@@ -934,11 +990,23 @@ impl QwenImageFunControlEngine {
         if self.parked {
             bail!("QwenImageFunControlEngine is parked");
         }
+        if base_model.dim() != self.dim
+            || base_model.in_channels() != 16
+            || base_model.patch_size() != 2
+        {
+            bail!("Qwen Fun requires a compatible 16-channel Qwen Image base model");
+        }
+        if hint_in_channels != 16 && hint_in_channels != self.hint_channels {
+            bail!(
+                "Qwen Fun expects 16 or {} hint channels, got {hint_in_channels}",
+                self.hint_channels
+            );
+        }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let stem = self.stem.hold_all()?;
         let (base_stem, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
             base_model.stem_specs()?;
-        let base_stem_ptr = base_stem.as_ptr();
+        let base_stem_ptr = base_stem[0];
         let h_len = (h_lat + 1) / 2;
         let w_len = (w_lat + 1) / 2;
         let s_img = h_len * w_len;
@@ -957,8 +1025,6 @@ impl QwenImageFunControlEngine {
         let mut cur = 0usize;
         let off_x_patch = cur;
         cur += align(b * s_img * base_img_in.in_features * 2);
-        let off_hint_full_bf16 = cur;
-        cur += align(b * self.hint_channels * h_lat * w_lat * 2);
         let off_hint_patch = cur;
         cur += align(b * s_img * self.control_img_in.in_features * 2);
         let off_base_img = cur;
@@ -1055,78 +1121,45 @@ impl QwenImageFunControlEngine {
             DType::F16 => 2,
             _ => 0,
         };
-        if hint_in_channels == self.hint_channels {
-            dk_patchify_3d_to_bf16(
-                hint_dev,
-                s_base.add(off_hint_patch) as *mut c_void,
+        // Pack before padding so the same kernel converts FP16, BF16 and FP32 hints.
+        let pad = hint_in_channels != self.hint_channels;
+        let packed = s_base.add(if pad { off_x_patch } else { off_hint_patch });
+        dk_patchify_3d_to_bf16(
+            hint_dev,
+            packed as *mut c_void,
+            b as i32,
+            hint_in_channels as i32,
+            1,
+            h_lat as i32,
+            w_lat as i32,
+            1,
+            2,
+            2,
+            hint_code,
+            stream,
+        );
+        if pad {
+            let cols = hint_in_channels * 4;
+            let width = self.control_img_in.in_features;
+            let dst = s_base.add(off_hint_patch) as *mut c_void;
+            dinkster_hal::memset_async(dst, 0, b * s_img * width * 2, stream)?;
+            dk_copy_2d_strided_bf16(
+                packed as *const c_void,
+                (s_img * cols) as i64,
+                cols as i64,
+                dst,
+                (s_img * width) as i64,
+                width as i64,
                 b as i32,
-                self.hint_channels as i32,
-                1,
-                h_lat as i32,
-                w_lat as i32,
-                1,
-                2,
-                2,
-                hint_code,
-                stream,
-            );
-        } else {
-            let hw = h_lat * w_lat;
-            let copy_ch = hint_in_channels.min(self.hint_channels);
-            dinkster_hal::memset_async(
-                s_base.add(off_hint_full_bf16) as *mut c_void,
-                0,
-                b * self.hint_channels * hw * 2,
-                stream,
-            )?;
-            if hint_dtype == DType::F32 {
-                // Cast `hint_dev` `[b * hint_in_channels * hw]` F32 -> BF16 into `off_x_patch` (reused) then copy per-batch!
-                dk_cast_f32_to_bf16(
-                    hint_dev as *const f32,
-                    s_base.add(off_x_patch) as *mut c_void,
-                    (b * hint_in_channels * hw) as i64,
-                    stream,
-                );
-                for bi in 0..b {
-                    dinkster_hal::d2d_copy_async(
-                        s_base.add(off_hint_full_bf16 + bi * self.hint_channels * hw * 2)
-                            as *mut c_void,
-                        s_base.add(off_x_patch + bi * hint_in_channels * hw * 2) as *const c_void,
-                        copy_ch * hw * 2,
-                        stream,
-                    )?;
-                }
-            } else {
-                for bi in 0..b {
-                    dinkster_hal::d2d_copy_async(
-                        s_base.add(off_hint_full_bf16 + bi * self.hint_channels * hw * 2)
-                            as *mut c_void,
-                        (hint_dev as *const u8).add(bi * hint_in_channels * hw * 2)
-                            as *const c_void,
-                        copy_ch * hw * 2,
-                        stream,
-                    )?;
-                }
-            }
-            dk_patchify_3d_to_bf16(
-                s_base.add(off_hint_full_bf16) as *const c_void,
-                s_base.add(off_hint_patch) as *mut c_void,
-                b as i32,
-                self.hint_channels as i32,
-                1,
-                h_lat as i32,
-                w_lat as i32,
-                1,
-                2,
-                2,
-                1,
+                s_img as i32,
+                cols as i32,
                 stream,
             );
         }
         exec_linear(
             &self.backend,
             &self.control_img_in,
-            stem.as_ptr(),
+            stem[0],
             s_base.add(off_hint_patch) as *const c_void,
             b * s_img,
             DType::BF16,
@@ -1865,7 +1898,7 @@ impl QwenImageFunControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -1883,7 +1916,7 @@ impl QwenImageFunControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "qwen_fun_controlnet",
-            self.stem_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -1918,7 +1951,7 @@ impl ParkableStage for QwenImageFunControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.stem_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1928,8 +1961,7 @@ impl ParkableStage for QwenImageFunControlEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped =
-            self.stem_vmm.resume()?;
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -1940,6 +1972,12 @@ impl ParkableStage for QwenImageFunControlEngine {
 // 3. `NextDiTFunControlEngine` (`Z-Image-Turbo-Fun-Controlnet-Union-2.1*` & `lite`)
 // ============================================================================
 
+struct NextDiTFunBlock {
+    spec: NextDiTFunBlockEntry,
+    weights: BlockStreamer,
+}
+
+#[derive(Clone)]
 struct NextDiTFunBlockEntry {
     inner: NextDiTBlockSpec,
     before_proj: Option<LinearSpec>,
@@ -2073,7 +2111,7 @@ fn pack_zimage_fun_block(
 
 pub struct NextDiTFunControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    stem: BlockStreamer,
     dim: usize,
     n_heads: usize,
     n_kv_heads: usize,
@@ -2084,13 +2122,11 @@ pub struct NextDiTFunControlEngine {
     refiner_control: bool,
     broken: bool,
     x_embedder: LinearSpec,
-    noise_refiners: Vec<NextDiTFunBlockEntry>,
-    control_layers: Vec<NextDiTFunBlockEntry>,
+    noise_refiners: Vec<NextDiTFunBlock>,
+    control_layers: Vec<NextDiTFunBlock>,
 
     cond_embed_vmm: Option<VmmAllocation>, // `[B_cond, S_img_raw, dim]` BF16 (`control_all_x_embedder(patchify(cond))`)
-    cond_embed_cap: usize,
-    cond_b: usize,
-    cond_s_img: usize,
+    hint: Option<ControlLatent>,
 
     state_vmm: Option<VmmAllocation>,
     state_cap: usize,
@@ -2123,14 +2159,20 @@ impl NextDiTFunControlEngine {
                 )
             })?;
 
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-        let x_embedder = pack_linear(
-            st,
-            &format!("{pfx}control_all_x_embedder.2-1"),
-            DType::BF16,
-            None,
-            &mut builder,
+        let name = format!("{pfx}control_all_x_embedder.2-1");
+        let cap = estimate_packed_linear_bytes(st, &name, DType::BF16)?;
+        let (mut specs, stem) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "zimage_fun.stem",
+            &[cap],
+            0,
+            move |st, _, writer| pack_linear(st, &name, DType::BF16, None, writer),
         )?;
+        let x_embedder = specs.pop().context("missing Z-Image input projection")?;
+        if !matches!(x_embedder.in_features, 64 | 132) {
+            bail!("Z-Image control expects 16 or 33 channels");
+        }
         let dim = x_embedder.out_features;
         let hint_channels = x_embedder.in_features / 4;
 
@@ -2168,46 +2210,56 @@ impl NextDiTFunControlEngine {
             }
         }
 
-        let mut noise_refiners = Vec::with_capacity(n_refiner);
-        for i in 0..n_refiner {
-            noise_refiners.push(pack_zimage_fun_block(
-                st,
-                &format!("{pfx}control_noise_refiner.{i}"),
-                NextDiTStageKind::NoiseRefiner,
-                &mut builder,
-            )?);
-        }
-        let mut control_layers = Vec::with_capacity(n_control_layers);
-        for i in 0..n_control_layers {
-            control_layers.push(pack_zimage_fun_block(
-                st,
-                &format!("{pfx}control_layers.{i}"),
-                NextDiTStageKind::JointLayer,
-                &mut builder,
-            )?);
-        }
+        // Refiner and joint hooks read individual layers between base-model blocks.
+        let load_blocks = |prefix: &str, count: usize, stage| -> Result<Vec<NextDiTFunBlock>> {
+            (0..count)
+                .map(|i| {
+                    let bp = format!("{pfx}{prefix}.{i}");
+                    let cap = crate::stem_capacity(st, &bp, &["."])?;
+                    let role = format!("zimage_fun.{prefix}.{i}");
+                    let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+                        backend,
+                        st.path(),
+                        &role,
+                        &[cap],
+                        0,
+                        move |st, _, writer| pack_zimage_fun_block(st, &bp, stage, writer),
+                    )?;
+                    Ok(NextDiTFunBlock {
+                        spec: specs.pop().context("missing Z-Image control block")?,
+                        weights,
+                    })
+                })
+                .collect()
+        };
+        let noise_refiners = load_blocks(
+            "control_noise_refiner",
+            n_refiner,
+            NextDiTStageKind::NoiseRefiner,
+        )?;
+        let control_layers = load_blocks(
+            "control_layers",
+            n_control_layers,
+            NextDiTStageKind::JointLayer,
+        )?;
 
-        let qkv_out = control_layers[0].inner.qkv.out_features;
-        let attn_in = control_layers[0].inner.attn_out.in_features;
+        let qkv_out = control_layers[0].spec.inner.qkv.out_features;
+        let attn_in = control_layers[0].spec.inner.attn_out.in_features;
         let n_heads = attn_in / head_dim;
         let kv_dim = (qkv_out - attn_in) / 2;
         let n_kv_heads = kv_dim / head_dim;
-        let ffn_dim = control_layers[0].inner.ffn_w2.in_features;
+        let ffn_dim = control_layers[0].spec.inner.ffn_w2.in_features;
         let adaln_dim = control_layers[0]
+            .spec
             .inner
             .adaln
             .as_ref()
             .map(|a| a.in_features)
             .unwrap_or(256);
 
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            stem,
             dim,
             n_heads,
             n_kv_heads,
@@ -2221,9 +2273,7 @@ impl NextDiTFunControlEngine {
             noise_refiners,
             control_layers,
             cond_embed_vmm: None,
-            cond_embed_cap: 0,
-            cond_b: 0,
-            cond_s_img: 0,
+            hint: None,
             state_vmm: None,
             state_cap: 0,
             temp_layer_idx: -1,
@@ -2281,106 +2331,94 @@ impl NextDiTFunControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
-        let hw = h_lat * w_lat;
         let full_c = self.hint_channels;
-        let mut cond = vec![0.0f32; b * full_c * hw];
-
-        let flux_norm = |v: f32| -> f32 {
+        if h_lat % 2 != 0 || w_lat % 2 != 0 {
+            bail!("Z-Image control requires even latent dimensions");
+        }
+        if control_latent_f32.is_none() && inpaint_latent_f32.is_none() {
+            bail!("Z-Image control requires a control or inpaint latent");
+        }
+        if let Some(control) = control_latent_f32 {
+            crate::controlnet::check_input(
+                "Z-Image control",
+                control.len(),
+                &[b, c_ctrl, h_lat, w_lat],
+            )?;
+            if c_ctrl != 16 && c_ctrl != full_c {
+                bail!("Incompatible Z-Image control channel count {c_ctrl}");
+            }
+        }
+        if (full_c == 16 || c_ctrl == 33)
+            && (mask_nchw_f32.is_some() || inpaint_latent_f32.is_some())
+        {
+            bail!(
+                "Separate mask and inpaint inputs require a 33-channel model without a packed hint"
+            );
+        }
+        if let Some(inp) = inpaint_latent_f32 {
+            crate::controlnet::check_input("Z-Image inpaint", inp.len(), &[b, 16, h_lat, w_lat])?;
+        }
+        let hw = h_lat * w_lat;
+        if let Some(mask) = mask_nchw_f32 {
+            if mask.len() != hw && mask.len() != b * hw {
+                bail!("Expected one Z-Image mask or one per batch item");
+            }
+        }
+        let normalize = |values: &mut [f32]| {
             if apply_flux_process_in {
-                (v - 0.1159) * 0.3611
-            } else {
-                v
+                for value in values {
+                    *value = (*value - 0.1159) * 0.3611;
+                }
             }
         };
-
-        if let Some(cl) = control_latent_f32 {
-            if c_ctrl == full_c && mask_nchw_f32.is_none() && inpaint_latent_f32.is_none() {
-                cond.copy_from_slice(&cl[..b * full_c * hw]);
-                if apply_flux_process_in {
-                    for bi in 0..b {
-                        for c in 0..16.min(full_c) {
-                            let sl = &mut cond[(bi * full_c + c) * hw..(bi * full_c + c + 1) * hw];
-                            for p in sl.iter_mut() {
-                                *p = (*p - 0.1159) * 0.3611;
-                            }
-                        }
-                    }
+        let mut cond = vec![0.; b * full_c * hw];
+        for (bi, item) in cond.chunks_exact_mut(full_c * hw).enumerate() {
+            if let Some(control) = control_latent_f32 {
+                let stride = c_ctrl * hw;
+                item[..stride].copy_from_slice(&control[bi * stride..(bi + 1) * stride]);
+                normalize(&mut item[..16 * hw]);
+                if c_ctrl == 33 {
+                    normalize(&mut item[17 * hw..]);
                 }
-            } else {
-                let copy_c = c_ctrl.min(16).min(full_c);
-                let cb = (cl.len() / (c_ctrl.max(1) * hw)).max(1);
-                for bi in 0..b {
-                    let sbi = bi.min(cb - 1);
-                    for c in 0..copy_c {
-                        let src = &cl[(sbi * c_ctrl + c) * hw..(sbi * c_ctrl + c + 1) * hw];
-                        let dst = &mut cond[(bi * full_c + c) * hw..(bi * full_c + c + 1) * hw];
-                        for p in 0..hw {
-                            dst[p] = flux_norm(src[p]);
-                        }
+            }
+            if let Some(mask) = mask_nchw_f32 {
+                let start = if mask.len() == hw { 0 } else { bi * hw };
+                let keep = &mut item[16 * hw..17 * hw];
+                keep.copy_from_slice(&mask[start..start + hw]);
+                if inpaint_mask_is_regen {
+                    for v in keep {
+                        *v = 1.0 - *v;
                     }
                 }
             }
-        }
-
-        if full_c >= 33 && (mask_nchw_f32.is_some() || inpaint_latent_f32.is_some() || c_ctrl < 33)
-        {
-            for bi in 0..b {
-                let dst_m = &mut cond[(bi * full_c + 16) * hw..(bi * full_c + 17) * hw];
-                if let Some(m) = mask_nchw_f32 {
-                    let mb = (m.len() / hw).max(1);
-                    let src_m = &m[bi.min(mb - 1) * hw..(bi.min(mb - 1) + 1) * hw];
-                    for p in 0..hw {
-                        dst_m[p] = if inpaint_mask_is_regen {
-                            1.0 - src_m[p]
-                        } else {
-                            src_m[p]
-                        };
-                    }
-                } else if c_ctrl < 33 {
-                    // Notice `ZImageControlPatch.encode_latent_cond` (`nodes_model_patch.py:67`):
-                    // when `mask is None` and `inpaint_image is None`, `mask = torch.zeros(...)` (NOT ones)
-                    // Wait: check `nodes_model_patch.py:63-67`: `mask = torch.ones(...)` ONLY when `inpaint_image is not None`, else `torch.zeros(...)`.
-                    let fill_v = if inpaint_latent_f32.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    dst_m.fill(fill_v);
-                }
-                if let Some(il) = inpaint_latent_f32 {
-                    let ib = (il.len() / (16 * hw)).max(1);
-                    let sbi = bi.min(ib - 1);
-                    for c in 0..16 {
-                        let src = &il[(sbi * 16 + c) * hw..(sbi * 16 + c + 1) * hw];
-                        let dst =
-                            &mut cond[(bi * full_c + 17 + c) * hw..(bi * full_c + 18 + c) * hw];
-                        for p in 0..hw {
-                            dst[p] = flux_norm(src[p]);
-                        }
-                    }
-                }
+            if let Some(inp) = inpaint_latent_f32 {
+                let dst = &mut item[17 * hw..];
+                dst.copy_from_slice(&inp[bi * 16 * hw..(bi + 1) * 16 * hw]);
+                normalize(dst);
             }
         }
+        let hint = ControlLatent {
+            values: crate::unified::ConditioningBuffer::shared(cond),
+            b,
+            h: h_lat,
+            w: w_lat,
+        };
+        let embedding = self.project_hint(&hint)?;
+        self.hint = Some(hint);
+        self.cond_embed_vmm = Some(embedding);
+        Ok(())
+    }
 
-        let h_tok = h_lat / 2;
-        let w_tok = w_lat / 2;
-        let s_img = h_tok * w_tok;
-        let embed_bytes = (b * s_img * self.dim * 2).max(4096);
-        if self.cond_embed_cap < embed_bytes || self.cond_embed_vmm.is_none() {
-            if self.cond_embed_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.cond_embed_vmm = None;
-            self.cond_embed_vmm = Some(VmmAllocation::alloc(&self.backend, embed_bytes)?);
-            self.cond_embed_cap = embed_bytes;
-        }
-
+    fn project_hint(&mut self, hint: &ControlLatent) -> Result<VmmAllocation> {
+        let weights = self.stem.hold_all()?;
+        let (b, h_lat, w_lat) = (hint.b, hint.h, hint.w);
+        let full_c = self.hint_channels;
+        let s_img = (h_lat / 2) * (w_lat / 2);
+        let embedding = VmmAllocation::alloc(&self.backend, hint.projected_bytes(self.dim))?;
         let align = |v: usize| (v + 255) & !255;
         let mut cur = 0usize;
         let off_in_f32 = cur;
-        cur += align(cond.len() * 4);
+        cur += align(hint.values.len() * 4);
         let off_patch = cur;
         cur += align(b * s_img * self.x_embedder.in_features * 2);
         let max_emb_k = self.dim.max(self.x_embedder.in_features);
@@ -2396,12 +2434,12 @@ impl NextDiTFunControlEngine {
         let stream = self.backend.compute_stream();
         self.state_vmm.as_ref().unwrap().copy_from_host_async(
             off_in_f32,
-            bytemuck::cast_slice(&cond),
+            bytemuck::cast_slice(hint.values.as_slice()),
             stream,
         )?;
 
         unsafe {
-            // `c_innermost = 1` (`(B, H/2, W/2, 2, 2, C)`) matching `ZImage_Control.forward` line 132!
+            // Z-Image packs channels inside each 2x2 patch position.
             dk_patchify_3d_ex_to_bf16(
                 s_base.add(off_in_f32) as *const c_void,
                 s_base.add(off_patch) as *mut c_void,
@@ -2426,7 +2464,7 @@ impl NextDiTFunControlEngine {
             exec_linear(
                 &self.backend,
                 &self.x_embedder,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_patch) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -2437,14 +2475,12 @@ impl NextDiTFunControlEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                self.cond_embed_vmm.as_ref().unwrap().as_ptr() as *mut c_void,
+                embedding.as_ptr() as *mut c_void,
                 &lscratch,
             )?;
         }
         self.backend.sync_compute()?;
-        self.cond_b = b;
-        self.cond_s_img = s_img;
-        Ok(())
+        Ok(embedding)
     }
 
     /// Layout of `state_vmm` during a step (`b_lanes * s_img_raw` tokens):
@@ -2544,8 +2580,6 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             _,
@@ -2570,7 +2604,7 @@ impl NextDiTFunControlEngine {
         let cond_ptr = self.cond_embed_vmm.as_ref().unwrap().as_ptr() as *const u8;
         let single_bytes = s_img_raw * self.dim * 2;
         for bi in 0..b_lanes {
-            let src_bi = bi % self.cond_b;
+            let src_bi = bi % self.hint.as_ref().unwrap().b;
             dinkster_hal::d2d_copy_async(
                 s_base.add(off_c + bi * single_bytes) as *mut c_void,
                 cond_ptr.add(src_bi * single_bytes) as *const c_void,
@@ -2579,7 +2613,6 @@ impl NextDiTFunControlEngine {
             )?;
         }
 
-        // `if not self.refiner_control: for layer in self.control_noise_refiner: control_context = layer(control_context, ...)`
         if !self.refiner_control && !self.noise_refiners.is_empty() {
             let dummy_hooks = NextDiTBlockHookIds {
                 adaln: None,
@@ -2594,14 +2627,15 @@ impl NextDiTFunControlEngine {
                 c_i32: s_base.add(off_ci32) as *mut i32,
                 act_buf: s_base.add(off_act) as *mut c_void,
             };
-            for ri in 0..self.noise_refiners.len() {
+            for refiner in &self.noise_refiners {
+                let weights = refiner.weights.hold_all()?;
                 NextDiTEngine::exec_block(
                     backend,
-                    &self.noise_refiners[ri].inner,
+                    &refiner.spec.inner,
                     &dummy_hooks,
                     None,
                     std::ptr::null_mut(),
-                    weights.as_ptr(),
+                    weights[0],
                     s_base.add(off_c) as *mut c_void,
                     s_img_raw,
                     b_lanes,
@@ -2648,7 +2682,6 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
-        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             off_x_pre,
@@ -2673,7 +2706,9 @@ impl NextDiTFunControlEngine {
         } else {
             &self.control_layers[idx]
         };
-        let w_base = weights.as_ptr();
+        let weights = entry.weights.hold_all()?;
+        let w_base = weights[0];
+        let entry = &entry.spec;
         let c_ptr = s_base.add(off_c) as *mut c_void;
         let x_pre_ptr = s_base.add(off_x_pre) as *mut c_void;
         let skip_ptr = s_base.add(off_skip) as *mut c_void;
@@ -2843,7 +2878,13 @@ impl NextDiTFunControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
+            + self
+                .noise_refiners
+                .iter()
+                .chain(&self.control_layers)
+                .map(|block| block.weights.mapped_vmm_bytes())
+                .sum::<usize>()
             + self
                 .cond_embed_vmm
                 .as_ref()
@@ -2859,14 +2900,56 @@ impl NextDiTFunControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "nextdit_fun_controlnet",
-            self.weights_vmm.len_bytes(),
-            scratch_estimate_bytes.max(self.state_cap + self.cond_embed_cap),
-            Vec::new(),
+            self.stem.block_caps_bytes()[0],
+            scratch_estimate_bytes.max(
+                self.state_cap
+                    + self
+                        .hint
+                        .as_ref()
+                        .map_or(0, |hint| hint.projected_bytes(self.dim)),
+            ),
+            self.noise_refiners
+                .iter()
+                .chain(&self.control_layers)
+                .map(|block| block.weights.block_caps_bytes()[0])
+                .collect(),
         )
     }
 }
 
 impl NextDiTControlHook for NextDiTFunControlEngine {
+    fn prepare_step(
+        &mut self,
+        batch: usize,
+        h_tok: usize,
+        w_tok: usize,
+        dim: usize,
+        head_dim: usize,
+    ) -> Result<usize> {
+        if dim != self.dim || head_dim != self.head_dim {
+            bail!("Z-Image control dimensions do not match the base model");
+        }
+        let hint = self
+            .hint
+            .as_ref()
+            .context("Z-Image control requires a prepared hint")?;
+        if batch == 0 || batch % hint.b != 0 || (h_tok, w_tok) != (hint.h / 2, hint.w / 2) {
+            bail!("Z-Image control hint does not match the latent batch or token grid");
+        }
+        if self.is_parked() {
+            self.resume_on_gpu(0)?;
+        }
+        let (.., total) = self.step_offsets(batch, h_tok * w_tok);
+        self.ensure_state(total)?;
+        Ok(self
+            .noise_refiners
+            .iter()
+            .chain(&self.control_layers)
+            .map(|block| block.weights.block_caps_bytes()[0])
+            .max()
+            .unwrap())
+    }
+
     unsafe fn on_pre_noise_refiner(
         &mut self,
         backend: &CudaBackend,
@@ -2880,9 +2963,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         _h_tok: usize,
         _w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         self.reset_c_and_run_model_forward(
             backend,
             noise_pe_f32,
@@ -2925,7 +3005,7 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         h_tok: usize,
         w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 || !self.refiner_control {
+        if !self.refiner_control {
             self.temp_layer_idx += 1;
             return Ok(());
         }
@@ -3005,9 +3085,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         s_img_raw: usize,
         s_img_pad: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         let (_, off_x_pre, .., total) = self.step_offsets(b_lanes, s_img_raw);
         let s_base = self.ensure_state(total)?;
         let stream = backend.compute_stream();
@@ -3025,12 +3102,8 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
             self.dim as i32,
             stream,
         );
-        // Notice `ZImageControlPatch` (`nodes_model_patch.py:597-602`):
-        // If `noise_refiner` ran (`2` blocks starting at `-3`), `self.temp_layer_idx` is `-1 <= 0` so `c` is NOT reset!
-        // If `n_noise_refiner == 0` (`temp_layer_idx` wasn't `-1`), we mark `-1` so `on_after_joint_layer(0)` starts at `control_layers[0]`.
-        if self.temp_layer_idx > 0 {
-            self.temp_layer_idx = -1;
-        }
+        // Joint control starts at layer zero with the state produced by the refiners.
+        self.temp_layer_idx = -1;
         Ok(())
     }
 
@@ -3050,9 +3123,6 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         h_tok: usize,
         w_tok: usize,
     ) -> Result<()> {
-        if self.cond_embed_vmm.is_none() || self.cond_b == 0 {
-            return Ok(());
-        }
         let cnet_blocks = self.control_layers.len();
         let div = ((total_joint_layers as f32) / (cnet_blocks as f32))
             .round()
@@ -3118,7 +3188,7 @@ impl ParkableStage for NextDiTFunControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.stem.is_parked() || (self.hint.is_some() && self.cond_embed_vmm.is_none())
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -3131,13 +3201,36 @@ impl ParkableStage for NextDiTFunControlEngine {
         if let Some(v) = self.cond_embed_vmm.take() {
             freed += v.mapped_bytes();
         }
-        self.cond_embed_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
+        for block in self
+            .noise_refiners
+            .iter_mut()
+            .chain(&mut self.control_layers)
+        {
+            freed += block.weights.park_to_pinned_host()?;
+        }
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
+        for block in self
+            .noise_refiners
+            .iter_mut()
+            .chain(&mut self.control_layers)
+        {
+            if !block.weights.in_weight_arena() {
+                mapped += block.weights.resume_from_pinned_host(0)?;
+            }
+        }
+        if self.cond_embed_vmm.is_none() {
+            if let Some(hint) = self.hint.clone() {
+                let embedding = self.project_hint(&hint)?;
+                mapped += embedding.mapped_bytes();
+                self.cond_embed_vmm = Some(embedding);
+            }
+        }
+        Ok(mapped)
     }
 }
 
@@ -3148,6 +3241,39 @@ impl ParkableStage for NextDiTFunControlEngine {
 const H3_HIDDEN: usize = 5376;
 const H3_PATCH_DIM: usize = 49 * 4; // 196
 
+struct H3ControlCurves(Vec<(Vec<f32>, Vec<f32>)>);
+
+impl H3ControlCurves {
+    fn layout(st: &SafetensorsFile) -> (usize, usize) {
+        let count = (0..)
+            .take_while(|i| st.contains(&format!("control_blocks.{i}.after_proj.weight")))
+            .count();
+        (count, count * 18 * H3_HIDDEN * 9 * size_of::<f32>())
+    }
+}
+
+impl HostSpec for H3ControlCurves {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let (count, bytes) = Self::layout(st);
+        let outputs = 18 * H3_HIDDEN;
+        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
+        let curves = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let prefix = format!("control_blocks.{i}.adaln_proj.linear");
+                let weight = format!("{prefix}.weight");
+                let bias = format!("{prefix}.bias");
+                if st.meta(&weight)?.shape != [outputs, 8] || st.meta(&bias)?.shape != [outputs] {
+                    bail!("Invalid MiniMax H3 control curve dimensions in {prefix}");
+                }
+                Ok((st.read_f32_vec(&weight)?, st.read_f32_vec(&bias)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Self(curves), bytes, 0))
+    }
+}
+
+#[derive(Clone)]
 struct H3FunBlockAuxSpec {
     before_proj: Option<LinearSpec>,
     after_proj: LinearSpec,
@@ -3202,7 +3328,7 @@ fn pack_h3_fun_block(
 
 pub struct MiniMaxH3FunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: ResidentWeights,
+    stem: BlockStreamer,
     streamer: BlockStreamer,
     parked: bool,
     control_proj_in: LinearSpec, // F32 `[5376, 196]`
@@ -3210,19 +3336,17 @@ pub struct MiniMaxH3FunControlEngine {
     aux_specs: Vec<H3FunBlockAuxSpec>,
     injection_layers: Vec<usize>,
     inpaint_post_norm: bool,
-    adaln_weights: Vec<(Vec<f32>, Vec<f32>)>, // `num_blocks` x `([96768, 8], [96768])`
+    adaln_weights: Arc<CheckpointHost<H3ControlCurves>>,
 
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: WorkspaceLayout,
 
     /// Pre-patchified `[target_video_rows, 196]` F32 control rows (`(T, H/2, W/2, 49, 1, 2, 2)`).
-    prepared_target_rows_f32: Vec<f32>,
+    prepared_target_rows_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     prepared_shape: (usize, usize, usize), // `(vid_t, h_tok, w_tok)`
 
     skips_vmm: Option<VmmAllocation>, // `[num_blocks, seq_len, 5376]` BF16
     skips_cap: usize,
-    c_stream_vmm: Option<VmmAllocation>,
-    c_stream_cap: usize,
 
     strength: f32,
     lane_idx: usize,
@@ -3232,6 +3356,20 @@ pub struct MiniMaxH3FunControlEngine {
 unsafe impl Send for MiniMaxH3FunControlEngine {}
 
 impl MiniMaxH3FunControlEngine {
+    pub fn host_capacity(path: &Path) -> Result<(usize, usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let (count, curves) = H3ControlCurves::layout(&st);
+        let caps = Self::block_capacities(&st, count)?;
+        let largest = caps.iter().max().context("Missing MiniMax control blocks")?;
+        let stem = estimate_packed_linear_bytes(&st, "control_proj_in", DType::F32)?;
+        let blocks = crate::host_layout::mapped_blocks(&caps);
+        let fixed = curves + crate::host_layout::mapped_blocks(&[stem]);
+        // Native AV uses video/audio timesteps and their two conditioning
+        // floors. Each parallel block also has one raw projection row.
+        let modulation = (count * 18 * H3_HIDDEN * (4 + 1) + 4 * 8) * size_of::<f32>();
+        Ok((fixed + blocks, blocks, crate::host_layout::mapped_blocks(&[*largest]), modulation))
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
             format!(
@@ -3251,17 +3389,13 @@ impl MiniMaxH3FunControlEngine {
                 st.path().display()
             );
         }
-        let mut num_blocks = 0usize;
-        while st.contains(&format!("control_blocks.{num_blocks}.after_proj.weight")) {
-            num_blocks += 1;
-        }
-        if num_blocks == 0 {
-            bail!("MiniMax H3 Fun ControlNet has 0 control_blocks");
-        }
+        static HOSTS: crate::HostRegistry<CheckpointHost<H3ControlCurves>> =
+            std::sync::OnceLock::new();
+        let adaln_weights = CheckpointHost::shared(&HOSTS, st.path())?;
+        let num_blocks = adaln_weights.acquire()?.spec.0.len();
 
-        let mut injection_layers: Vec<usize> = (0..num_blocks)
-            .map(|i| i * (50 / num_blocks.max(1)))
-            .collect();
+        let mut injection_layers: Vec<usize> =
+            (0..num_blocks).map(|i| i * (50 / num_blocks)).collect();
         if let Some(places_json) = st.metadata_str("control_blocks_places") {
             if let Ok(parsed) = serde_json::from_str::<Vec<usize>>(places_json) {
                 if parsed.len() == num_blocks {
@@ -3270,64 +3404,31 @@ impl MiniMaxH3FunControlEngine {
             }
         }
         let inpaint_post_norm = st.metadata_str("inpaint_masked_pixel_mode") == Some("post_norm");
-        let adaln_in_dim = st.meta("control_blocks.0.adaln_proj.linear.weight")?.shape[1];
-        let use_adaln_curves = st.metadata_str("minimax_h3_fun_controlnet") == Some("adaln_basis")
-            || adaln_in_dim == 8;
-        if !use_adaln_curves {
-            bail!(
-                "MiniMax H3 Fun ControlNet expects `adaln_basis` (8-dim curve weights), got in_features={}",
-                adaln_in_dim
-            );
-        }
-
-        let adaln_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..num_blocks)
-            .into_par_iter()
-            .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
-                let w =
-                    st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.weight"))?;
-                let b = st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.bias"))?;
-                Ok((w, b))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut stem_builder = BlobBuilder::with_capacity(8 << 20);
-        let control_proj_in =
-            pack_linear(st, "control_proj_in", DType::F32, None, &mut stem_builder)?;
-        let stem_blob = stem_builder.finish_vec();
-        let stem_vmm = ResidentWeights::alloc(backend, stem_blob.len().max(4096))?;
-        stem_vmm.copy_from_host_async(0, &stem_blob, backend.compute_stream())?;
-
-        let mut block_caps = Vec::with_capacity(num_blocks);
-        for bi in 0..num_blocks {
-            let pfx = format!("control_blocks.{bi}");
-            let mut est =
-                estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{pfx}.attn.out_proj"),
-                        DType::BF16,
-                    )?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.after_proj"), DType::BF16)?;
-            if st.contains(&format!("{pfx}.before_proj.weight")) {
-                est +=
-                    estimate_packed_linear_bytes(st, &format!("{pfx}.before_proj"), DType::BF16)?;
-            }
-            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
-        }
-
-        let headroom = (256 << 20).min(backend.vram_budget_bytes() / 4);
-        let (paired, streamer) = BlockStreamer::build_streaming_with_caps(
+        let cap = estimate_packed_linear_bytes(st, "control_proj_in", DType::F32)?;
+        let (mut projections, stem) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "minimax_h3_fun.stem",
+            &[cap],
+            0,
+            |st, _, writer| pack_linear(st, "control_proj_in", DType::F32, None, writer),
+        )?;
+        let control_proj_in = projections
+            .pop()
+            .context("missing MiniMax H3 control projection")?;
+        if control_proj_in.in_features != H3_PATCH_DIM || control_proj_in.out_features != H3_HIDDEN
+        {
+            bail!("MiniMax H3 Fun expects a 196 to 5376 input projection");
+        }
+
+        let block_caps = Self::block_capacities(st, num_blocks)?;
+        let (paired, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "minimax_h3_fun.blocks",
             &block_caps,
-            headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| pack_h3_fun_block(st, idx, writer),
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_h3_fun_block(st, idx, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            0,
+            |st, idx, writer| pack_h3_fun_block(st, idx, writer),
         )?;
         let mut specs = Vec::with_capacity(num_blocks);
         let mut aux_specs = Vec::with_capacity(num_blocks);
@@ -3340,13 +3441,22 @@ impl MiniMaxH3FunControlEngine {
             dense: DenseAttentionKind::FlashBf16,
             ..AttentionConfig::default()
         };
-        let wsl = WorkspaceLayout::plan(backend, 1024, 1024, 4, 64, 96, &default_attn, true);
-        let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
+        let wsl = WorkspaceLayout::plan(
+            backend,
+            1024,
+            1024,
+            4,
+            64,
+            H3_PATCH_DIM,
+            &default_attn,
+            true,
+        );
+        let ws = ManagedWorkspace::new(backend);
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_vmm,
+            stem,
             streamer,
             parked: false,
             control_proj_in,
@@ -3357,16 +3467,31 @@ impl MiniMaxH3FunControlEngine {
             adaln_weights,
             ws,
             wsl,
-            prepared_target_rows_f32: Vec::new(),
+            prepared_target_rows_f32: None,
             prepared_shape: (0, 0, 0),
             skips_vmm: None,
             skips_cap: 0,
-            c_stream_vmm: None,
-            c_stream_cap: 0,
             strength: 1.0,
             lane_idx: 0,
             schedule_table: std::ptr::null(),
         })
+    }
+
+    fn block_capacities(st: &SafetensorsFile, count: usize) -> Result<Vec<usize>> {
+        let mut caps = Vec::with_capacity(count);
+        for i in 0..count {
+            let prefix = format!("control_blocks.{i}");
+            let mut bytes = 0;
+            for name in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2", "after_proj", "before_proj"] {
+                let key = format!("{prefix}.{name}");
+                if name == "before_proj" && !st.contains(&format!("{key}.weight")) {
+                    continue;
+                }
+                bytes += estimate_packed_linear_bytes(st, &key, DType::BF16)?;
+            }
+            caps.push((bytes + (4 << 20)).next_multiple_of(2 << 20));
+        }
+        Ok(caps)
     }
 
     pub fn num_blocks(&self) -> usize {
@@ -3393,6 +3518,14 @@ impl MiniMaxH3FunControlEngine {
         self.schedule_table = table;
     }
 
+    pub(crate) fn check_hint(len: usize, shape: [usize; 4]) -> Result<()> {
+        crate::controlnet::check_input("MiniMax H3 Fun hint", len, &shape)?;
+        if shape[0] > 49 {
+            bail!("MiniMax H3 Fun accepts at most 49 channels");
+        }
+        Ok(())
+    }
+
     /// Patchifies `[C_in, T, H, W]` (`C_in <= 49`, e.g. `24` control-only or `49` `[control(24), visibility(1), masked(24)]`)
     /// into `[T * (H/2) * (W/2), 196]` F32 rows matching `MiniMaxH3FunControl.init_stream` (`patchify_video(1, 2, 2)`).
     pub fn prepare_control_latent_host_f32(
@@ -3403,20 +3536,13 @@ impl MiniMaxH3FunControlEngine {
         lat_h: usize,
         lat_w: usize,
     ) -> Result<()> {
-        let thw = vid_t * lat_h * lat_w;
-        if control_cthw_f32.len() < c_in * thw || c_in > 49 {
-            bail!(
-                "MiniMax H3 Fun control_latent invalid: len={}, expected >={} (c_in={} <= 49)",
-                control_cthw_f32.len(),
-                c_in * thw,
-                c_in
-            );
-        }
+        Self::check_hint(control_cthw_f32.len(), [c_in, vid_t, lat_h, lat_w])?;
         let h_pad = (lat_h + 1) & !1;
         let w_pad = (lat_w + 1) & !1;
         let h_tok = h_pad / 2;
         let w_tok = w_pad / 2;
         let target_rows = vid_t * h_tok * w_tok;
+        self.prepared_target_rows_f32 = None;
         let mut rows = vec![0.0f32; target_rows * H3_PATCH_DIM];
 
         for t in 0..vid_t {
@@ -3438,49 +3564,8 @@ impl MiniMaxH3FunControlEngine {
                 }
             }
         }
-        self.prepared_target_rows_f32 = rows;
+        self.prepared_target_rows_f32 = Some(crate::unified::ConditioningBuffer::shared(rows));
         self.prepared_shape = (vid_t, h_tok, w_tok);
-        Ok(())
-    }
-
-    fn ensure_ws(
-        &mut self,
-        s_len: usize,
-        embed_rows: usize,
-        t_slots: usize,
-        attn_cfg: &AttentionConfig,
-    ) -> Result<()> {
-        let fits = !self.ws.is_unmapped()
-            && s_len <= self.wsl.cap_s_len
-            && embed_rows <= self.wsl.max_embed_rows
-            && t_slots <= self.wsl.max_t_slots;
-        // While weights stream the workspace follows the shape in hand.
-        let streaming = self.streamer.streams_weights();
-        let (new_s, new_e, new_t) = if streaming {
-            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
-        } else {
-            (
-                s_len.max(self.wsl.cap_s_len).max(1024),
-                embed_rows.max(self.wsl.max_embed_rows).max(1024),
-                t_slots.max(self.wsl.max_t_slots).max(4),
-            )
-        };
-        if fits && !streaming {
-            return Ok(());
-        }
-        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg, true);
-        if fits
-            && !self
-                .streamer
-                .workspace_is_oversized(new_wsl.total_ws, self.wsl.total_ws)
-        {
-            return Ok(());
-        }
-        self.backend.sync_all()?;
-        self.streamer.invalidate_graphs();
-        self.streamer
-            .remap_workspace(&mut self.ws, new_wsl.total_ws)?;
-        self.wsl = new_wsl;
         Ok(())
     }
 
@@ -3490,7 +3575,14 @@ impl MiniMaxH3FunControlEngine {
         grid_n: usize,
         t_dim: usize,
         unique_t: &[f32],
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>> {
+        if grid_n < 2
+            || t_dim != 8
+            || grid_n.checked_mul(t_dim) != Some(table.len())
+            || unique_t.is_empty()
+        {
+            bail!("MiniMax H3 Fun requires an 8-column timestep table with at least two rows and a nonempty timestep list");
+        }
         let m = unique_t.len();
         let num_segs = 3 * m;
         let block_mod_stride = 6 * num_segs * H3_HIDDEN;
@@ -3506,12 +3598,12 @@ impl MiniMaxH3FunControlEngine {
                 t_emb[r * t_dim + d] = v0 + frac * (v1 - v0);
             }
         }
-        let adaln_w_ref = &self.adaln_weights;
+        let adaln = self.adaln_weights.acquire()?;
         block_mods
             .par_chunks_mut(block_mod_stride)
             .enumerate()
             .for_each(|(bi, dst_blk)| {
-                let (w, b) = &adaln_w_ref[bi];
+                let (w, b) = &adaln.spec.0[bi];
                 let out_dim = b.len();
                 let mut raw_row = vec![0.0f32; out_dim];
                 for t_slot in 0..m {
@@ -3535,20 +3627,15 @@ impl MiniMaxH3FunControlEngine {
                     }
                 }
             });
-        block_mods
+        Ok(block_mods)
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
             + self
                 .skips_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
-            + self
-                .c_stream_vmm
                 .as_ref()
                 .map(|v| v.mapped_bytes())
                 .unwrap_or(0)
@@ -3557,9 +3644,8 @@ impl MiniMaxH3FunControlEngine {
     pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
         ExactFootprint::new(
             "minimax_h3_fun_controlnet",
-            self.stem_vmm.len_bytes(),
-            scratch_override_bytes
-                .unwrap_or(self.wsl.total_ws + self.skips_cap + self.c_stream_cap),
+            self.stem.block_caps_bytes()[0],
+            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips_cap),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -3586,16 +3672,19 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         seq_layout: &SequenceLayout,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        if self.parked || self.prepared_target_rows_f32.is_empty() {
-            return Ok(());
+        if self.parked {
+            self.resume_on_gpu(0)?;
         }
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_vmm.pin()?;
+        let rows = self
+            .prepared_target_rows_f32
+            .clone()
+            .context("MiniMax H3 Fun requires a prepared hint")?;
+        let stem = self.stem.hold_all()?;
         let (curve_tbl, grid_n, t_dim) = adaln_curve.context(
             "MiniMaxH3FunControlEngine requires a curve-pruned MiniMax H3 base checkpoint (`adaln_t_table`)",
         )?;
         if self.prepared_shape != (vid_t, h_tok, w_tok)
-            || self.prepared_target_rows_f32.len() != target_video_rows * H3_PATCH_DIM
+            || rows.len() != target_video_rows * H3_PATCH_DIM
         {
             bail!(
                 "MiniMax H3 Fun prepared control shape {:?} does not match target ({}, {}, {})",
@@ -3608,17 +3697,21 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
 
         let cond_img_rows: usize = cond_img_spans.iter().map(|&(a, b)| b - a).sum();
         let total_img_rows = cond_img_rows + target_video_rows;
-        self.ensure_ws(seq_len, total_img_rows, unique_t.len(), attn_cfg)?;
+        let layout = WorkspaceLayout::plan(
+            backend,
+            seq_len,
+            total_img_rows,
+            unique_t.len(),
+            64,
+            H3_PATCH_DIM,
+            attn_cfg,
+            true,
+        );
+        self.ws.fit(layout.total_ws)?;
+        self.wsl = layout;
 
         let num_blocks = self.specs.len();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        if self.c_stream_cap < single_seq_bytes || self.c_stream_vmm.is_none() {
-            if self.c_stream_vmm.is_some() {
-                backend.sync_compute()?;
-            }
-            self.c_stream_vmm = Some(VmmAllocation::alloc(&self.backend, single_seq_bytes)?);
-            self.c_stream_cap = single_seq_bytes;
-        }
         let skips_needed = num_blocks * single_seq_bytes;
         if self.skips_cap < skips_needed || self.skips_vmm.is_none() {
             if self.skips_vmm.is_some() {
@@ -3629,15 +3722,18 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         }
 
         let stream = backend.compute_stream();
-        let c_ptr = self.c_stream_vmm.as_ref().unwrap().as_ptr() as *mut c_void;
+        let c_ptr = self.ws.ptr_offset(self.wsl.off_h);
 
         // 1. `c = h_init.clone()`, then `c[img_pos] = control_proj_in([zeros(cond_img_rows); target_rows])`.
         dinkster_hal::d2d_copy_async(c_ptr, h_init_bf16, single_seq_bytes, stream)?;
 
-        let mut all_img_in = vec![0.0f32; total_img_rows * H3_PATCH_DIM];
-        all_img_in[cond_img_rows * H3_PATCH_DIM..].copy_from_slice(&self.prepared_target_rows_f32);
         let off_patch_in = self.wsl.off_io_f32 + self.wsl.max_embed_rows * H3_HIDDEN * 4;
-        self.ws.upload_slice(off_patch_in, &all_img_in, stream)?;
+        let prefix_bytes = cond_img_rows * H3_PATCH_DIM * size_of::<f32>();
+        if prefix_bytes != 0 {
+            dinkster_hal::memset_async(self.ws.ptr_offset(off_patch_in), 0, prefix_bytes, stream)?;
+        }
+        self.ws
+            .upload_slice(off_patch_in + prefix_bytes, rows.as_slice(), stream)?;
 
         let lscratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3648,7 +3744,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         exec_linear(
             backend,
             &self.control_proj_in,
-            stem.as_ptr(),
+            stem[0],
             self.ws.ptr_offset(off_patch_in),
             total_img_rows,
             DType::F32,
@@ -3687,7 +3783,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         }
 
         // 2. Evaluate and upload 5-block AdaLN modulations into `self.ws[off_step_mods]`.
-        let step_mods = self.eval_control_step_mods(curve_tbl, grid_n, t_dim, unique_t);
+        let step_mods = self.eval_control_step_mods(curve_tbl, grid_n, t_dim, unique_t)?;
         self.ws
             .upload_slice(self.wsl.off_step_mods, &step_mods, stream)?;
 
@@ -3779,6 +3875,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
             )?;
             Ok(())
         })?;
+        self.ws.leave_idle();
         Ok(())
     }
 
@@ -3804,9 +3901,6 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         let Some(ref skips) = self.skips_vmm else {
             return Ok(());
         };
-        if self.prepared_target_rows_f32.is_empty() {
-            return Ok(());
-        }
 
         let stream = backend.compute_stream();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
@@ -3901,12 +3995,8 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
             freed += v.mapped_bytes();
         }
         self.skips_cap = 0;
-        if let Some(v) = self.c_stream_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.c_stream_cap = 0;
-        freed += self.ws.unmap();
-        freed += self.stem_vmm.park()?;
+        freed += self.ws.release()?;
+        freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3916,8 +4006,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped =
-            self.stem_vmm.resume()?;
+        let mut mapped = self.stem.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -3928,6 +4017,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
 // 5. `WanUni3CControlEngine` (`WanUni3CControlnet` in `comfy/ldm/wan/uni3c.py`)
 // ============================================================================
 
+#[derive(Clone)]
 struct Uni3CBlockSpec {
     norm1_linear: LinearSpec, // `[3 * dim, time_embed_dim]`
     norm1_w_off: usize,
@@ -3946,7 +4036,8 @@ struct Uni3CBlockSpec {
 
 pub struct WanUni3CControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    stem: BlockStreamer,
+    streamer: BlockStreamer,
     in_channels: usize, // typically 36 (`20` x-prefix + `16` render_latent)
     conv_out_dim: usize,
     dim: usize,
@@ -4016,146 +4107,74 @@ impl WanUni3CControlEngine {
             bail!("Wan Uni3C ControlNet has 0 layers");
         }
 
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-        let pe_w_off = pack_bf16_vec(
+        let mut layout = WindowBlobSink::measure();
+        Self::pack_stem(st, pfx, conv_out_dim, in_features, &mut layout)?;
+        let ((patch_embedding, proj_in), stem, _) = BlockStreamer::build_checkpoint_block(
+            backend,
             st,
-            &format!("{pfx}controlnet_patch_embedding.weight"),
-            &mut builder,
+            "wan_uni3c.stem",
+            layout,
+            move |st, writer| Self::pack_stem(st, pfx, conv_out_dim, in_features, writer),
         )?;
-        let pe_b_off = if st.contains(&format!("{pfx}controlnet_patch_embedding.bias")) {
-            Some(pack_bf16_vec(
-                st,
-                &format!("{pfx}controlnet_patch_embedding.bias"),
-                &mut builder,
-            )?)
-        } else {
-            None
-        };
-        let patch_embedding = LinearSpec {
-            out_features: conv_out_dim,
-            in_features,
-            encoding: LinearEncoding::Dense {
-                dtype: DType::BF16,
-                w_off: pe_w_off,
-                bias_off: pe_b_off,
-            },
-        };
-
-        let proj_in = if st.contains(&format!("{pfx}proj_in.weight")) {
-            Some(pack_linear(
-                st,
-                &format!("{pfx}proj_in"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?)
-        } else {
-            None
-        };
         let dim = proj_in
             .as_ref()
             .map(|p| p.out_features)
             .unwrap_or(conv_out_dim);
-
-        let norm_q_k0 = if st.contains(&format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight"))
-        {
-            format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight")
-        } else {
-            bail!("Missing Uni3C self_attn.norm_q.weight");
-        };
-        let norm_q_dim = st.meta(&norm_q_k0)?.shape[0];
-        // Note: `WanSelfAttention` uses `RMSNorm(dim)` across all heads (`norm_q.weight` has shape `[dim]`) with `num_heads = 16` (`uni3c.py:87`)
+        let norm_q_dim = st
+            .meta(&format!("{pfx}controlnet_blocks.0.self_attn.norm_q.weight"))?
+            .shape[0];
+        // WanSelfAttention normalizes across all 16 heads when the norm spans dim.
         let num_heads = if norm_q_dim == dim {
-            16usize
+            16
         } else {
             dim / norm_q_dim
         };
         let head_dim = dim / num_heads;
-
-        let mut blocks = Vec::with_capacity(num_layers);
-        let mut ffn_dim = 0usize;
-        let mut out_proj_dim = 0usize;
+        let mut caps = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let bp = format!("{pfx}controlnet_blocks.{i}");
-            let norm1_linear = pack_linear(
-                st,
-                &format!("{bp}.norm1.linear"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let norm1_w_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), &mut builder)?;
-            let norm1_b_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.bias"), &mut builder)?;
-
-            let (q_k, k_k, v_k, o_k) = if st.contains(&format!("{bp}.self_attn.to_q.weight")) {
-                (
-                    format!("{bp}.self_attn.to_q"),
-                    format!("{bp}.self_attn.to_k"),
-                    format!("{bp}.self_attn.to_v"),
-                    format!("{bp}.self_attn.to_out.0"),
-                )
-            } else {
-                (
-                    format!("{bp}.self_attn.q"),
-                    format!("{bp}.self_attn.k"),
-                    format!("{bp}.self_attn.v"),
-                    format!("{bp}.self_attn.o"),
-                )
-            };
-            let self_qkv =
-                pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, &mut builder)?;
-            let norm_q_off =
-                pack_bf16_vec(st, &format!("{bp}.self_attn.norm_q.weight"), &mut builder)?;
-            let norm_k_off =
-                pack_bf16_vec(st, &format!("{bp}.self_attn.norm_k.weight"), &mut builder)?;
-            let self_o = pack_linear(st, &o_k, DType::BF16, None, &mut builder)?;
-
-            let norm2_linear = pack_linear(
-                st,
-                &format!("{bp}.norm2.linear"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            let norm2_w_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), &mut builder)?;
-            let norm2_b_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.bias"), &mut builder)?;
-            let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, &mut builder)?;
-            let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, &mut builder)?;
-            let proj_out = pack_linear(
-                st,
-                &format!("{pfx}proj_out.{i}"),
-                DType::BF16,
-                None,
-                &mut builder,
-            )?;
-            ffn_dim = ffn_dim.max(ffn_0.out_features);
-            out_proj_dim = proj_out.out_features;
-
-            blocks.push(Uni3CBlockSpec {
-                norm1_linear,
-                norm1_w_off,
-                norm1_b_off,
-                self_qkv,
-                norm_q_off,
-                norm_k_off,
-                self_o,
-                norm2_linear,
-                norm2_w_off,
-                norm2_b_off,
-                ffn_0,
-                ffn_2,
-                proj_out,
-            });
+            let mut cap =
+                estimate_packed_linear_bytes(st, &format!("{pfx}proj_out.{i}"), DType::BF16)?;
+            for name in ["norm1.linear", "norm2.linear", "ffn.0", "ffn.2"] {
+                cap += estimate_packed_linear_bytes(st, &format!("{bp}.{name}"), DType::BF16)?;
+            }
+            for name in Self::attention_names(st, &bp) {
+                let (n, _) = st.linear_logical_shape(&name)?;
+                // Combined QKV fills missing biases when any sibling has one.
+                cap += estimate_packed_linear_bytes(st, &name, DType::BF16)? + n * 6 + 512;
+            }
+            for name in [
+                "norm1.norm.weight",
+                "norm1.norm.bias",
+                "norm2.norm.weight",
+                "norm2.norm.bias",
+                "self_attn.norm_q.weight",
+                "self_attn.norm_k.weight",
+            ] {
+                cap += (st.bf16_byte_len(&format!("{bp}.{name}"))? + 255) & !255;
+            }
+            caps.push(cap);
         }
-
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "wan_uni3c.blocks",
+            &caps,
+            0,
+            move |st, i, writer| Self::pack_block(st, pfx, i, writer),
+        )?;
+        let ffn_dim = blocks.iter().map(|b| b.ffn_0.out_features).max().unwrap();
+        let out_proj_dim = blocks[0].proj_out.out_features;
+        if blocks
+            .iter()
+            .any(|b| b.proj_out.out_features != out_proj_dim)
+        {
+            bail!("Wan Uni3C residuals require a common output width");
+        }
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            stem,
+            streamer,
             in_channels,
             conv_out_dim,
             dim,
@@ -4178,6 +4197,117 @@ impl WanUni3CControlEngine {
             last_w_tok: 0,
             scratch_vmm: None,
             scratch_cap: 0,
+        })
+    }
+
+    fn pack_stem(
+        st: &SafetensorsFile,
+        pfx: &str,
+        conv_out_dim: usize,
+        in_features: usize,
+        builder: &mut impl BlobSink,
+    ) -> Result<(LinearSpec, Option<LinearSpec>)> {
+        let pe_w_off = pack_bf16_vec(
+            st,
+            &format!("{pfx}controlnet_patch_embedding.weight"),
+            builder,
+        )?;
+        let pe_b_off = if st.contains(&format!("{pfx}controlnet_patch_embedding.bias")) {
+            Some(pack_bf16_vec(
+                st,
+                &format!("{pfx}controlnet_patch_embedding.bias"),
+                builder,
+            )?)
+        } else {
+            None
+        };
+        let patch_embedding = LinearSpec {
+            out_features: conv_out_dim,
+            in_features,
+            encoding: LinearEncoding::Dense {
+                dtype: DType::BF16,
+                w_off: pe_w_off,
+                bias_off: pe_b_off,
+            },
+        };
+
+        let proj_in = if st.contains(&format!("{pfx}proj_in.weight")) {
+            Some(pack_linear(
+                st,
+                &format!("{pfx}proj_in"),
+                DType::BF16,
+                None,
+                builder,
+            )?)
+        } else {
+            None
+        };
+        Ok((patch_embedding, proj_in))
+    }
+
+    fn attention_names(st: &SafetensorsFile, bp: &str) -> [String; 4] {
+        let names = if st.contains(&format!("{bp}.self_attn.to_q.weight")) {
+            ["to_q", "to_k", "to_v", "to_out.0"]
+        } else {
+            ["q", "k", "v", "o"]
+        };
+        names.map(|name| format!("{bp}.self_attn.{name}"))
+    }
+
+    fn pack_block(
+        st: &SafetensorsFile,
+        pfx: &str,
+        i: usize,
+        builder: &mut impl BlobSink,
+    ) -> Result<Uni3CBlockSpec> {
+        let bp = format!("{pfx}controlnet_blocks.{i}");
+        let norm1_linear = pack_linear(
+            st,
+            &format!("{bp}.norm1.linear"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        let norm1_w_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), builder)?;
+        let norm1_b_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.bias"), builder)?;
+        let [q_k, k_k, v_k, o_k] = Self::attention_names(st, &bp);
+        let self_qkv = pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, builder)?;
+        let norm_q_off = pack_bf16_vec(st, &format!("{bp}.self_attn.norm_q.weight"), builder)?;
+        let norm_k_off = pack_bf16_vec(st, &format!("{bp}.self_attn.norm_k.weight"), builder)?;
+        let self_o = pack_linear(st, &o_k, DType::BF16, None, builder)?;
+
+        let norm2_linear = pack_linear(
+            st,
+            &format!("{bp}.norm2.linear"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        let norm2_w_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), builder)?;
+        let norm2_b_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.bias"), builder)?;
+        let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, builder)?;
+        let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, builder)?;
+        let proj_out = pack_linear(
+            st,
+            &format!("{pfx}proj_out.{i}"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        Ok(Uni3CBlockSpec {
+            norm1_linear,
+            norm1_w_off,
+            norm1_b_off,
+            self_qkv,
+            norm_q_off,
+            norm_k_off,
+            self_o,
+            norm2_linear,
+            norm2_w_off,
+            norm2_b_off,
+            ffn_0,
+            ffn_2,
+            proj_out,
         })
     }
 
@@ -4265,10 +4395,8 @@ impl WanUni3CControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
         let (wan_stem, wan_time_0, wan_time_2) = base_wan.stem_time_specs()?;
-        let wan_stem_ptr = wan_stem.as_ptr();
+        let wan_stem_ptr = wan_stem[0];
         let h_tok = h_lat / 2;
         let w_tok = w_lat / 2;
         let s_tok = f_lat * h_tok * w_tok;
@@ -4350,8 +4478,8 @@ impl WanUni3CControlEngine {
             in_code,
             stream,
         );
-        let w_base = weights.as_ptr();
-        let w_u8 = w_base as *const u8;
+        let weights = self.stem.hold_all()?;
+        let w_base = weights[0];
         let pe_dst = if self.proj_in.is_some() {
             s_base.add(off_conv_out) as *mut c_void
         } else {
@@ -4467,7 +4595,9 @@ impl WanUni3CControlEngine {
         let rot_pairs = self.head_dim / 2;
         let mod3_b_stride = (3 * d) as i64;
 
-        for (bi, blk) in self.blocks.iter().enumerate() {
+        self.streamer.run_all(None, |bi, w_base, _| {
+            let blk = &self.blocks[bi];
+            let w_u8 = w_base as *const u8;
             // `norm1`: `shift, scale, gate = linear(silu(temb)).chunk(3)` -> `norm(x) * (1 + scale) + shift`
             exec_linear(
                 &self.backend,
@@ -4725,7 +4855,8 @@ impl WanUni3CControlEngine {
                 r_base.add(bi * single_res_bytes) as *mut c_void,
                 &lscratch,
             )?;
-        }
+            Ok(())
+        })?;
 
         self.last_b = b_ctrl;
         self.last_f = f_lat;
@@ -4764,7 +4895,8 @@ impl WanUni3CControlEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.stem.mapped_vmm_bytes()
+            + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
                 .residuals_vmm
@@ -4781,9 +4913,9 @@ impl WanUni3CControlEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "wan_uni3c_controlnet",
-            self.weights_vmm.len_bytes(),
+            self.stem.block_caps_bytes()[0],
             scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
-            Vec::new(),
+            self.streamer.block_caps_bytes(),
         )
     }
 }
@@ -4794,7 +4926,7 @@ impl ParkableStage for WanUni3CControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.stem.is_parked() || self.streamer.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -4813,11 +4945,13 @@ impl ParkableStage for WanUni3CControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += self.weights_vmm.park()?;
+        freed += self.stem.park_to_pinned_host()?;
+        freed += self.streamer.park_to_pinned_host()?;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        Ok(self.stem.resume_from_pinned_host(0)?
+            + self.streamer.resume_from_pinned_host(headroom_bytes)?)
     }
 }

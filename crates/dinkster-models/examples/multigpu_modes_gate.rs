@@ -1,5 +1,4 @@
-//! Pure-Rust zero-PyTorch verification gate for Foundation Item 3 (Universal Multi-GPU Modes
-//! across `gpu1 + gpu2` with zero bespoke per-model `*MultiGpuEngine` structs).
+//! Multi-GPU execution checks on two physical GPUs without PyTorch.
 //!
 //! Subcommands (`--mode <mode>`):
 //! - `mode-a`: Cross-card stage pinning (`Qwen3-VL 32B TE + Audio/Video VAE` on GPU 0, `DiT` on
@@ -13,8 +12,8 @@
 //!   `25..50`, `0.5x` `weights_bytes`/GPU, `cos >= 0.9999`) + full 4-piece stage turn-taking across
 //!   both GPUs under `2x 14.0 GiB` capped budgets.
 //! - `mode-c`: `1x`-Host-RAM `2D USP` (`Ulysses` `AllToAll` x Overlapped `LSE Ring Attention`)
-//!   across `(U=2, R=1)`, `(U=1, R=2)`, and 4-rank `(U=2, R=2)` in both lossless `BF16`
-//!   (`cos >= 0.9999`) and `FP8 E4M3` P2P (`cos >= 0.9990`) on an unaligned prompt length,
+//!   across `(U=2, R=1)`, `(U=1, R=2)`, and 4-rank `(U=2, R=2)` in both `BF16`
+//!   and `FP8 E4M3` P2P on an uneven packed sequence,
 //!   `1.0x` shared host RAM (`VmRSS <= 1.05x`), 2-GPU DiT step speedup on a high-token video
 //!   sequence, and 2-GPU `MiniMaxVideoVaeDecoder::decode_multigpu` temporal-chunk speedup
 //!   (`max_abs_diff == 0.0`).
@@ -24,9 +23,9 @@
 //!   `cos >= 0.9999` on both workflows).
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
-use dinkster_hal::{ComputeBackend, CudaBackend, HostRamPool, PoolUse};
-use dinkster_kernels::AttentionPrecisionPolicy;
+use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
+use dinkster_hal::{is_cancelled_error, ComputeBackend, CudaBackend, HostRamPool, PoolUse};
+use dinkster_kernels::{dk_mgpu_system_barrier, AttentionPrecisionPolicy};
 use dinkster_models::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use dinkster_models::minimax_h3::{
     parse_h3_pdd_sigmas, pdd_simple_scheduler_sigmas, pytorch_cpu_randn_f32,
@@ -43,7 +42,7 @@ use dinkster_samplers::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const VIDEO_CHANNELS: usize = 24;
 const AUDIO_CHANNELS: usize = 32;
@@ -940,6 +939,44 @@ fn run_mode_b(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
 // ============================================================================
 // Mode B2: Qwen3-VL 32B Text Encoder TP=2 & PP=2 + 4-Piece Stage Turn-Taking
 // ============================================================================
+fn check_encoder_recovery(
+    ranks: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
+    clique: &MultiGpuCommClique,
+    tokens: &[i64],
+    tags: &[i64],
+    expected: &[f32],
+) -> Result<()> {
+    let second = Arc::clone(ranks[1].1.backend());
+    let initial = clique.collective_progress();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            while clique.collective_progress() == initial {
+                if start.elapsed() > Duration::from_secs(10) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            second.trip_cancel();
+        });
+        Qwen3VlEncoder::encode_tp_workgroup(ranks, clique, tokens, tags)
+    });
+    second.clear_cancel();
+    match result {
+        Err(err) if is_cancelled_error(&err) => {}
+        Err(err) => return Err(err),
+        Ok(_) => bail!("encoder did not report cancellation during the pass"),
+    }
+    if clique.any_rank_failed() || clique.collective_progress() != (0, 0) {
+        bail!("cancelled encoder left stale collective state");
+    }
+    let retry = Qwen3VlEncoder::encode_tp_workgroup(ranks, clique, tokens, tags)?;
+    if retry.hidden_states != expected {
+        bail!("encoder output changed after cancelling a rank");
+    }
+    Ok(())
+}
+
 fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     if CudaBackend::device_count() < 2 {
         bail!("Mode B2 requires 2 visible GPUs");
@@ -967,22 +1004,25 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
     long_tok.truncate(1536);
     let long_tags = vec![1i64; long_tok.len()];
 
-    // 0. True BF16 ground-truth reference + BF16 TP=2 exact parity check (`cos >= 0.99999`)!
-    //    In `Int8ConvRot`, `RowShardAllReduce` (`o_proj`, `down_proj`) computes 2 finer dynamic
-    //    sub-row INT8 activation scales (`K/2` per GPU) instead of 1 whole-row scale (`K`), so
-    //    comparing BOTH 1-GPU INT8 and TP=2 INT8 against 1-GPU BF16 ground truth verifies TP=2
-    //    INT8 is at least as accurate as 1-GPU INT8, while BF16 TP=2 matches 1-GPU BF16 to 1.0!
+    // INT8 uses separate activation scales on each shard. Compare both configurations
+    // to the same unquantized encoder rather than assuming identical rounding.
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
     let check_tok = &long_tok[..256];
     let check_tags = &long_tags[..256];
-    let bf16_gt_hidden = {
+    // Compare each activation precision against the same precision on one GPU.
+    let (bf16_gt_hidden, bf16_acts_1gpu_hidden) = {
         let be = CudaBackend::new_on_device(0, usize::MAX)?;
-        let q_bf16 = Qwen3VlEncoder::load(&be, &ckpts.qwen_bf16)?;
+        let mut q_bf16 = Qwen3VlEncoder::load(&be, &ckpts.qwen_bf16)?;
         let mut ctx = ExecutionContext::new_lane(&be)?;
-        q_bf16
+        let gt = q_bf16
             .encode_with_context(&mut ctx, check_tok, check_tags)?
-            .hidden_states
+            .hidden_states;
+        q_bf16.round_activations_to_bf16();
+        let rounded = q_bf16
+            .encode_with_context(&mut ctx, check_tok, check_tags)?
+            .hidden_states;
+        (gt, rounded)
     };
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
@@ -992,11 +1032,12 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         tp2_bf16_non_bos_per_token_cos,
         tp2_bf16_refined_cond_cos,
         tp2_bf16_step0_video_vel_cos,
+        activation_comparison,
     ) = {
         let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
         let be1 = CudaBackend::new_on_device(1, usize::MAX)?;
-        let q0 = Qwen3VlEncoder::load_tp(&be0, &ckpts.qwen_bf16, TpShardConfig::new(0, 2)?)?;
-        let q1 = Qwen3VlEncoder::load_tp(&be1, &ckpts.qwen_bf16, TpShardConfig::new(1, 2)?)?;
+        let mut q0 = Qwen3VlEncoder::load_tp(&be0, &ckpts.qwen_bf16, TpShardConfig::new(0, 2)?)?;
+        let mut q1 = Qwen3VlEncoder::load_tp(&be1, &ckpts.qwen_bf16, TpShardConfig::new(1, 2)?)?;
         let d_full = MiniMaxH3Model::load(
             &be0,
             &ckpts.dit,
@@ -1017,59 +1058,90 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             64 << 20,
         )?;
         let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+        let precise = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
+        check_encoder_recovery(&mut wg, &clique, check_tok, check_tags, &precise.hidden_states)?;
+        q0.round_activations_to_bf16();
+        q1.round_activations_to_bf16();
+        let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
         let out = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?;
         let hd = q0.arch().hidden_size;
-        let flat_cos = cosine_and_max_diff(&out.hidden_states, &bf16_gt_hidden).0;
-        let per_tok_cos = per_token_mean_cosine(&out.hidden_states, &bf16_gt_hidden, hd);
-        let non_bos_cos = per_token_mean_cosine(&out.hidden_states[hd..], &bf16_gt_hidden[hd..], hd);
-        let ref_gt_bytes =
-            d_full.refine_text_embeds_with_context(&mut ctx0, &bf16_gt_hidden, check_tok.len())?;
-        let ref_tp_bytes = d_full.refine_text_embeds_with_context(
-            &mut ctx0,
-            &out.hidden_states,
-            check_tok.len(),
-        )?;
-        let ref_gt = bf16_bytes_to_f32(&ref_gt_bytes);
-        let ref_tp = bf16_bytes_to_f32(&ref_tp_bytes);
-        let cond_cos = cosine_and_max_diff(&ref_tp, &ref_gt).0;
+        let flat_cos = cosine_and_max_diff(&out.hidden_states, &bf16_acts_1gpu_hidden).0;
+        let per_tok_cos = per_token_mean_cosine(&out.hidden_states, &bf16_acts_1gpu_hidden, hd);
+        let non_bos_cos =
+            per_token_mean_cosine(&out.hidden_states[hd..], &bf16_acts_1gpu_hidden[hd..], hd);
         let chk_nv = pytorch_cpu_randn_f32(303, VIDEO_CHANNELS * 3 * 16 * 16);
         let chk_na = pytorch_cpu_randn_f32(30300, AUDIO_CHANNELS * 2 * 16);
-        let (vv_gt, _) = d_full.forward_raw_velocity_with_context(
-            &mut ctx0,
-            &ref_gt_bytes,
-            check_tags,
-            &chk_nv,
-            &chk_na,
-            3,
-            16,
-            16,
-            16,
-            sigmas[0],
-            &H3Conditioning::default(),
-            &AttentionConfig::default(),
-        )?;
-        let (vv_tp, _) = d_full.forward_raw_velocity_with_context(
-            &mut ctx0,
-            &ref_tp_bytes,
-            check_tags,
-            &chk_nv,
-            &chk_na,
-            3,
-            16,
-            16,
-            16,
-            sigmas[0],
-            &H3Conditioning::default(),
-            &AttentionConfig::default(),
-        )?;
-        let step0_v_cos = cosine_and_max_diff(&vv_tp, &vv_gt).0;
+        let mut predict = |hidden: &[f32]| -> Result<_> {
+            let embeds =
+                d_full.refine_text_embeds_with_context(&mut ctx0, hidden, check_tok.len())?;
+            let (video, audio) = d_full.forward_raw_velocity_with_context(
+                &mut ctx0,
+                &embeds,
+                check_tags,
+                &chk_nv,
+                &chk_na,
+                3,
+                16,
+                16,
+                16,
+                sigmas[0],
+                &H3Conditioning::default(),
+                &AttentionConfig::default(),
+            )?;
+            Ok((bf16_bytes_to_f32(&embeds), video, audio))
+        };
+        let (rounded, vv_rounded, av_rounded) = predict(&bf16_acts_1gpu_hidden)?;
+        let (tp, vv_tp, av_tp) = predict(&out.hidden_states)?;
+        let (fp, vv_fp, av_fp) = predict(&precise.hidden_states)?;
+        let (reference, vv_ref, av_ref) = predict(&bf16_gt_hidden)?;
+        let cond_cos = cosine_and_max_diff(&tp, &rounded).0;
+        let step0_v_cos = cosine_and_max_diff(&vv_tp, &vv_rounded).0;
+        let vs_reference = |hidden: &[f32], refined: &[f32], video: &[f32], audio: &[f32]| {
+            serde_json::json!({
+                "per_token_cos": per_token_mean_cosine(hidden, &bf16_gt_hidden, hd),
+                "refined_conditioning_cos": cosine_and_max_diff(refined, &reference).0,
+                "step0_video_cos": cosine_and_max_diff(video, &vv_ref).0,
+                "step0_audio_cos": cosine_and_max_diff(audio, &av_ref).0,
+            })
+        };
         (
             flat_cos,
             per_tok_cos,
             non_bos_cos,
             cond_cos,
             step0_v_cos,
+            serde_json::json!({
+                "tokens": check_tok.len(),
+                "sigma": sigmas[0],
+                "fp32_tp2_vs_fp32_1gpu": vs_reference(&precise.hidden_states, &fp, &vv_fp, &av_fp),
+                "bf16_1gpu_vs_fp32_1gpu": vs_reference(&bf16_acts_1gpu_hidden, &rounded, &vv_rounded, &av_rounded),
+                "bf16_tp2_vs_fp32_1gpu": vs_reference(&out.hidden_states, &tp, &vv_tp, &av_tp),
+                "bf16_tp2_vs_bf16_1gpu_step0_audio_cos": cosine_and_max_diff(&av_tp, &av_rounded).0,
+            }),
         )
+    };
+
+    // The BF16 checkpoint with layers 0..25 on GPU 0 and 25..50 on GPU 1. Its stages keep
+    // their activations in FP32 and hand the FP32 residual stream over, so the result is one
+    // GPU's.
+    dinkster_nn::clear_shared_checkpoint_registry();
+    HostRamPool::global().reset_stats();
+    let pp2_f32_per_token_cos = {
+        let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
+        let be1 = CudaBackend::new_on_device(1, usize::MAX)?;
+        let s0 = Qwen3VlEncoder::load_block_range(&be0, &ckpts.qwen_bf16, 0, 25)?;
+        let s1 = Qwen3VlEncoder::load_block_range(&be1, &ckpts.qwen_bf16, 25, 50)?;
+        let mut ctx0 = ExecutionContext::new_lane(&be0)?;
+        let mut ctx1 = ExecutionContext::new_lane(&be1)?;
+        let clique = MultiGpuCommClique::new(
+            vec![Arc::clone(ctx0.backend()), Arc::clone(ctx1.backend())],
+            16384,
+            64 << 20,
+        )?;
+        let mut stages = [(&s0, &mut ctx0), (&s1, &mut ctx1)];
+        let out =
+            Qwen3VlEncoder::encode_pp_stages(&mut stages, &clique, false, check_tok, check_tags)?;
+        per_token_mean_cosine(&out.hidden_states, &bf16_gt_hidden, s0.arch().hidden_size)
     };
 
     // 1. 1-GPU Qwen3-VL 32B INT8 baseline (resident whole_card + 16.0 GiB card budget!)
@@ -1131,10 +1203,39 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
             16384,
             64 << 20,
         )?;
+        ctx1.cancel();
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            match Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags) {
+                Err(err) if err.is::<dinkster_hal::RequestCancelledError>() => {}
+                Err(err) => return Err(err),
+                Ok(_) => bail!("encoder ignored a cancelled second rank"),
+            }
+        }
+        ctx1.clear_cancel();
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            let one = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, &short_tok[..1], &short_tags[..1])?;
+            check_encoder_recovery(&mut wg, &clique, &short_tok[..1], &short_tags[..1], &one.hidden_states)?;
+        }
         let tp_short = {
             let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
             Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags)?
         };
+        drop(clique);
+        ctx1 = ExecutionContext::new_lane(&be1)?;
+        let clique = MultiGpuCommClique::new(
+            vec![Arc::clone(ctx0.backend()), Arc::clone(ctx1.backend())],
+            16384,
+            64 << 20,
+        )?;
+        {
+            let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
+            let retry = Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, short_tok, short_tags)?;
+            if retry.hidden_states != tp_short.hidden_states {
+                bail!("replacing one encoder lane changed the prompt output");
+            }
+        }
         let tp_chk = {
             let mut wg = [(&q0, &mut ctx0), (&q1, &mut ctx1)];
             Qwen3VlEncoder::encode_tp_workgroup(&mut wg, &clique, check_tok, check_tags)?
@@ -1391,6 +1492,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
 
     Ok(serde_json::json!({
         "mode": "mode-b2",
+        "encoder_activation_precision": activation_comparison,
         "prompt_tokens": long_tok.len(),
         "solo_1gpu_te_weights_bytes": solo_te_weights_bytes,
         "solo_1gpu_whole_card_te_encode_s": solo_te_encode_s,
@@ -1416,6 +1518,7 @@ fn run_mode_b2(ckpts: &Checkpoints, steps: usize) -> Result<serde_json::Value> {
         "pp2": {
             "hidden_states_bf16_p2p_cos": pp2_cos,
             "hidden_states_per_token_cos": pp2_per_tok_cos,
+            "bf16_f32_activations_vs_1gpu_per_token_cos": pp2_f32_per_token_cos,
             "gpu0_weights_ratio_over_1gpu": pp2_weights_ratio_gpu0,
             "gpu1_weights_ratio_over_1gpu": pp2_weights_ratio_gpu1,
             "gpu0_pool": pp2_snap0,
@@ -1479,9 +1582,7 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
         (h1, h2, rss1, rss2)
     };
 
-    // 2. Mathematical 2D USP parity across (2,1), (1,2), and 4-rank (2,2) in BOTH BF16 & FP8 P2P,
-    //    using an UNALIGNED prompt length (23 tokens -> total seq_len not divisible by 4!) to test
-    //    exact `skv_valid` tail-padding exclusion!
+    // 22 text + 34 audio + 243 video tokens leave one padding row on both 2 and 4 ranks.
     dinkster_nn::clear_shared_checkpoint_registry();
     HostRamPool::global().reset_stats();
     let be0 = CudaBackend::new_on_device(0, usize::MAX)?;
@@ -1489,8 +1590,8 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
 
     let unaligned_tok = vec![
         151644i64, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 785, 6832, 315, 279,
-        9966, 3555, 389, 458, 14589, 14098, 304, 13,
-    ]; // 23 tokens (prime!)
+        9966, 3555, 389, 458, 14589, 14098, 304,
+    ];
     let unaligned_tags = vec![1i64; unaligned_tok.len()];
 
     let mut dit0 = MiniMaxH3Model::load(
@@ -1534,7 +1635,13 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
     let vid_t_p = 3usize;
     let lat_h_p = 18usize;
     let lat_w_p = 18usize;
-    let aud_t_p = 17usize; // odd audio length -> unaligned total token count!
+    let aud_t_p = 17usize;
+    let packed_tokens = unaligned_tok.len() + 2 * aud_t_p + vid_t_p * (lat_h_p / 2) * (lat_w_p / 2);
+    assert_eq!(
+        packed_tokens % 4,
+        3,
+        "expected one padding row on 2 and 4 ranks"
+    );
     let v_p = pytorch_cpu_randn_f32(303, VIDEO_CHANNELS * vid_t_p * lat_h_p * lat_w_p);
     let a_p = pytorch_cpu_randn_f32(30300, AUDIO_CHANNELS * 2 * aud_t_p);
     let attn = AttentionConfig::default();
@@ -1606,7 +1713,90 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
     eprintln!("[mode-c] (1,2) Ring BF16 cos=({u1r2_bf16_v:.6}, {u1r2_bf16_a:.6}); running (1,2) Ring FP8...");
     let (u1r2_fp8_v, u1r2_fp8_a) =
         eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(1, 2, true)?)?;
-    eprintln!("[mode-c] (1,2) Ring FP8 cos=({u1r2_fp8_v:.6}, {u1r2_fp8_a:.6}); running 4-rank (2,2)...");
+    eprintln!("[mode-c] (1,2) Ring FP8 cos=({u1r2_fp8_v:.6}, {u1r2_fp8_a:.6}); stopping a rank...");
+
+    // A rank that fails must end the pass on every rank and leave the clique usable.
+    // First the device side alone: rank 0 waits in the barrier kernel for a rank 1 that fails
+    // instead of arriving.
+    let barrier_released_s = {
+        let meet = RankRendezvous::new(2);
+        let rank0 = Arc::clone(ctx2_0.backend());
+        let t0 = Instant::now();
+        std::thread::scope(|s| -> Result<()> {
+            let waiting = s.spawn(|| -> Result<()> {
+                let be = &rank0;
+                be.bind_thread();
+                let (seq, ready) = clique_2.barrier_ptrs(0);
+                unsafe { dk_mgpu_system_barrier(seq, ready, 0, 2, be.compute_stream()) };
+                be.sync_compute()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            drop(RankPassGuard::new(&clique_2, &meet, 1));
+            waiting.join().map_err(|_| anyhow::anyhow!("the waiting rank panicked"))?
+        })?;
+        let waited = t0.elapsed().as_secs_f64();
+        clique_2.reset_sequences_sync()?;
+        waited
+    };
+    // Then through the model: rank 1 is cancelled before the pass and at three points early
+    // in it. Every pass must return, and one cancelled before it starts must return the
+    // cancellation.
+    let mut stopped_passes = Vec::new();
+    for trip_after_ms in [None, Some(2u64), Some(10), Some(40)] {
+        let rank1 = Arc::clone(ctx2_1.backend());
+        if trip_after_ms.is_none() {
+            rank1.trip_cancel();
+        }
+        let t0 = Instant::now();
+        let res = std::thread::scope(|s| {
+            if let Some(ms) = trip_after_ms {
+                let rank1 = Arc::clone(&rank1);
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    rank1.trip_cancel();
+                });
+            }
+            eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)
+        });
+        let wall_s = t0.elapsed().as_secs_f64();
+        rank1.clear_cancel();
+        let returned_cancellation = match &res {
+            Ok(_) => false,
+            Err(e) if is_cancelled_error(e) => true,
+            Err(e) => bail!("a pass with rank 1 cancelled returned another error: {e:#}"),
+        };
+        if trip_after_ms.is_none() && !returned_cancellation {
+            bail!("a pass with rank 1 cancelled before it started did not return the cancellation");
+        }
+        stopped_passes.push(serde_json::json!({
+            "rank_1_cancelled_after_ms": trip_after_ms,
+            "returned_cancellation": returned_cancellation,
+            "wall_s": wall_s,
+        }));
+    }
+    // Only child ranks can observe this cancellation. A caller-side poll cannot satisfy it.
+    thread_local! {
+        static CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    extern "C" fn cancel_rank() -> bool {
+        !CALLER.get()
+    }
+    CALLER.set(true);
+    let stopped = dinkster_hal::with_cancel_probe(Some(cancel_rank), || {
+        eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)
+    });
+    CALLER.set(false);
+    match stopped {
+        Err(e) if is_cancelled_error(&e) => {}
+        Err(e) => return Err(e),
+        Ok(_) => bail!("sequence ranks ignored the invocation cancellation probe"),
+    }
+    let (after_stop_v, after_stop_a) =
+        eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)?;
+    eprintln!(
+        "[mode-c] barrier released after {barrier_released_s:.3} s; (2,1) BF16 after stopped passes \
+         cos=({after_stop_v:.6}, {after_stop_a:.6}); running 4-rank (2,2)..."
+    );
 
     // 4-rank 2x2 mesh `(U=2, R=2)` across 2 lanes on GPU 0 + 2 lanes on GPU 1
     let (u2r2_bf16_v, u2r2_bf16_a, u2r2_fp8_v, u2r2_fp8_a) = {
@@ -1824,6 +2014,7 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
         },
         "usp2d_unaligned_parity": {
             "prompt_tokens": unaligned_tok.len(),
+            "packed_tokens": packed_tokens,
             "u2_r1_bf16_video_cos": u2r1_bf16_v,
             "u2_r1_bf16_audio_cos": u2r1_bf16_a,
             "u2_r1_fp8_video_cos": u2r1_fp8_v,
@@ -1836,6 +2027,12 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
             "u2_r2_4rank_bf16_audio_cos": u2r2_bf16_a,
             "u2_r2_4rank_fp8_video_cos": u2r2_fp8_v,
             "u2_r2_4rank_fp8_audio_cos": u2r2_fp8_a,
+        },
+        "rank_failure": {
+            "barrier_released_after_s": barrier_released_s,
+            "stopped_passes": stopped_passes,
+            "u2_r1_bf16_video_cos_after_stopped_passes": after_stop_v,
+            "u2_r1_bf16_audio_cos_after_stopped_passes": after_stop_a,
         },
         "dit_step_speed_benchmark": {
             "shape": [vid_t_bench, lat_h_bench, lat_w_bench, aud_t_bench],
@@ -2137,6 +2334,11 @@ fn main() -> Result<()> {
         }
     }
 
+    // Mode C puts two ranks on each GPU, which `MultiGpuCommClique` accepts only when CUDA loads
+    // every kernel with its module. CUDA reads the setting when it starts, below.
+    if mode == "mode-c" && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
     let ckpts = resolve_checkpoints(&models_dir)?;
     let report = match mode.as_str() {
         "mode-a" => run_mode_a(&ckpts, steps)?,

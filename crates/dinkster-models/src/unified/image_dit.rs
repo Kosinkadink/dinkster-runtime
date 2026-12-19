@@ -2,12 +2,55 @@
 
 use super::*;
 
+struct LatentControlHint {
+    data: VmmAllocation,
+    bhw: [usize; 3],
+}
+
+impl LatentControlHint {
+    fn upload(backend: &Arc<CudaBackend>, spec: &ControlSlotSpec, channels: usize) -> Result<Self> {
+        let hint = spec
+            .hint_f32
+            .as_ref()
+            .context("ControlNet requires a latent hint")?;
+        let &[b, c, h, w] = spec.hint_shape.as_slice() else {
+            bail!(
+                "ControlNet expects a latent [B, {channels}, H, W], got {:?}",
+                spec.hint_shape
+            );
+        };
+        crate::controlnet::check_input("hint", hint.len(), &[b, channels, h, w])?;
+        if c != channels {
+            bail!("ControlNet expects {channels} latent channels, got {c}");
+        }
+        Self::from_values(backend, hint, [b, h, w])
+    }
+
+    fn from_values(backend: &Arc<CudaBackend>, hint: &[f32], bhw: [usize; 3]) -> Result<Self> {
+        let bytes = bytemuck::cast_slice::<f32, u8>(hint);
+        let data = VmmAllocation::alloc(backend, bytes.len())?;
+        data.copy_from_host_async(0, bytes, backend.compute_stream())?;
+        backend.sync_compute()?;
+        Ok(Self { data, bhw })
+    }
+
+    fn for_step(&self, b: usize, h: usize, w: usize) -> Result<*const c_void> {
+        if self.bhw != [b, h, w] {
+            bail!(
+                "ControlNet hint batch and spatial dimensions {:?} do not match [{b}, {h}, {w}]",
+                self.bhw
+            );
+        }
+        Ok(self.data.as_ptr())
+    }
+}
+
 enum FluxLoadedSlot {
     FluxControlNet {
         engine: FluxControlNetEngine,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
-        hint_vmm: VmmAllocation,
+        hint: LatentControlHint,
         union_mode: Option<usize>,
     },
     FluxRedux {
@@ -142,12 +185,12 @@ impl DiffusionModel for UnifiedFluxModel {
             if let FluxLoadedSlot::FluxControlNet {
                 engine,
                 table,
-                hint_vmm,
+                hint,
                 ..
             } = slot
             {
                 tot +=
-                    engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                    engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint.data.mapped_bytes();
             }
         }
         tot
@@ -192,33 +235,15 @@ impl DiffusionModel for UnifiedFluxModel {
                         .ckpt_path
                         .as_ref()
                         .context("FluxControlNet slot requires 'ckpt_path'")?;
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("FluxControlNet slot requires 'hint' tensor")?;
                     let eng = FluxControlNetEngine::load(&self.backend, ckpt)?;
-                    let hint_nchw = if spec.hint_shape.len() == 4
-                        && spec.hint_shape[3] <= 4
-                        && spec.hint_shape[1] > 8
-                    {
-                        image_4d_to_nchw(hint, &spec.hint_shape)?.0
-                    } else {
-                        hint.as_ref().clone()
-                    };
-                    let hint_vmm =
-                        VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
-                    hint_vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(&hint_nchw),
-                        self.backend.compute_stream(),
-                    )?;
-                    self.backend.sync_compute()?;
+                    let hint =
+                        LatentControlHint::upload(&self.backend, &spec, eng.hint_channels())?;
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(FluxLoadedSlot::FluxControlNet {
                         engine: eng,
                         table,
                         envelope: spec.envelope,
-                        hint_vmm,
+                        hint,
                         union_mode: spec.union_control_type,
                     });
                 }
@@ -247,7 +272,7 @@ impl DiffusionModel for UnifiedFluxModel {
                                 other
                             ),
                         };
-                        (hint.as_ref().clone(), b_r, s_r)
+                        (hint.to_vec(), b_r, s_r)
                     };
                     let redux_tokens_f32 =
                         proj.project_siglip_f32(&siglip_f32, b_redux, s_redux, 1.0)?;
@@ -357,7 +382,7 @@ impl DiffusionModel for UnifiedFluxModel {
                     }
                     let (b_r, h_r, w_r) =
                         (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
-                    let mut ref_data = hint.as_ref().clone();
+                    let mut ref_data = hint.to_vec();
                     if spec.apply_process_in {
                         if self.kind == DiffusionFamilyKind::Flux1 {
                             for v in &mut ref_data {
@@ -478,7 +503,7 @@ impl DiffusionModel for UnifiedFluxModel {
                         let b_txt = base_c.b_ctx.max(b_lanes);
                         let bw0 = bw[0];
                         let mut expanded_ctx = if base_c.b_ctx == b_txt {
-                            base_c.context_f32.as_ref().clone()
+                            base_c.context_f32.to_vec()
                         } else {
                             let mut v = Vec::with_capacity(b_txt * base_c.s_txt * base_c.txt_dim);
                             for li in 0..b_txt {
@@ -510,7 +535,7 @@ impl DiffusionModel for UnifiedFluxModel {
                             *txt_dim,
                         )?;
                         let mut next_c = base_c.clone();
-                        next_c.context_f32 = Arc::new(cat_ctx);
+                        next_c.context_f32 = ConditioningBuffer::shared(cat_ctx);
                         next_c.b_ctx = b_txt;
                         next_c.s_txt = new_s;
                         eff_cond = Some(next_c);
@@ -600,7 +625,7 @@ impl DiffusionModel for UnifiedFluxModel {
                     engine: cn,
                     table,
                     envelope,
-                    hint_vmm,
+                    hint,
                     union_mode,
                 } => {
                     if upload_slot_schedule_for_step(
@@ -617,7 +642,7 @@ impl DiffusionModel for UnifiedFluxModel {
                         let _ = cn.forward_device(
                             eff_x_dev,
                             eff_x_dtype,
-                            hint_vmm.as_ptr(),
+                            hint.for_step(b_lanes, shape.h, shape.w)?,
                             DType::F32,
                             timesteps,
                             g_arr.as_ref().map(|a| a.as_slice()),
@@ -891,8 +916,7 @@ impl DiffusionModel for UnifiedNextDiTModel {
                 .ckpt_path
                 .as_ref()
                 .context("NextDiT control_slot requires 'ckpt_path'")?;
-            let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
-            let (b_c, c_c, h_lat, w_lat) = if !spec.hint_shape.is_empty() {
+            let (b_c, c_c, h_lat, w_lat) = if spec.hint_f32.is_some() {
                 if spec.hint_shape.len() != 4 {
                     bail!(
                         "NextDiT Fun control 'hint' expected 4D [B, C, H, W], got {:?}",
@@ -921,6 +945,11 @@ impl DiffusionModel for UnifiedNextDiTModel {
             } else {
                 bail!("NextDiT Fun control slot requires 'hint' or 'inpaint' latent tensor");
             };
+            if spec.inpaint_f32.is_some() && spec.inpaint_shape != [b_c, 16, h_lat, w_lat] {
+                bail!("Z-Image inpaint must match the hint batch and spatial dimensions with 16 channels");
+            }
+            check_control_mask_shape(&spec, h_lat, w_lat)?;
+            let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
             eng.prepare_latent_cond_host_f32(
                 spec.hint_f32.as_deref().map(|v| v.as_slice()),
                 spec.mask_f32.as_deref().map(|v| v.as_slice()),
@@ -1088,12 +1117,117 @@ impl DiffusionModel for UnifiedNextDiTModel {
     }
 }
 
+fn check_control_mask_shape(spec: &ControlSlotSpec, h: usize, w: usize) -> Result<()> {
+    if let Some(mask) = &spec.mask_f32 {
+        if !spec.mask_shape.is_empty() {
+            crate::controlnet::check_input("mask", mask.len(), &spec.mask_shape)?;
+            if !spec.mask_shape.ends_with(&[h, w]) {
+                bail!("ControlNet mask must match the latent height and width");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pack_qwen_fun_hint(spec: &ControlSlotSpec) -> Result<(Vec<f32>, usize, [usize; 3])> {
+    let norm_4d = |sh: &[usize]| -> Option<(usize, usize, usize, usize)> {
+        match sh {
+            &[b, c, h, w] => Some((b, c, h, w)),
+            &[b, c, 1, h, w] => Some((b, c, h, w)),
+            _ => None,
+        }
+    };
+    let (b_h, hint_c_raw, h_lat, w_lat) = if let Some(hint) = &spec.hint_f32 {
+        let dims =
+            norm_4d(&spec.hint_shape).context("Expected a 4D or single-frame Qwen Fun hint")?;
+        crate::controlnet::check_input("hint", hint.len(), &spec.hint_shape)?;
+        if !matches!(dims.1, 16 | 33)
+            || (dims.1 == 33 && (spec.inpaint_f32.is_some() || spec.mask_f32.is_some()))
+        {
+            bail!("Supply a 16-channel Qwen Fun hint with optional mask and inpaint, or a packed 33-channel hint alone");
+        }
+        dims
+    } else {
+        spec.inpaint_f32
+            .as_ref()
+            .context("Qwen Fun requires a hint or inpaint latent")?;
+        let (b, _, h, w) = norm_4d(&spec.inpaint_shape)
+            .context("Expected a 4D or single-frame Qwen Fun inpaint latent")?;
+        (b, 0, h, w)
+    };
+    if let Some(inp) = &spec.inpaint_f32 {
+        if norm_4d(&spec.inpaint_shape) != Some((b_h, 16, h_lat, w_lat)) {
+            bail!("Qwen Fun inpaint must match the hint batch and spatial dimensions with 16 channels");
+        }
+        crate::controlnet::check_input("inpaint", inp.len(), &spec.inpaint_shape)?;
+    }
+    let hw = h_lat * w_lat;
+    check_control_mask_shape(spec, h_lat, w_lat)?;
+    if let Some(mask) = &spec.mask_f32 {
+        if mask.len() != hw && mask.len() != b_h * hw {
+            bail!("Qwen Fun requires one mask or one per batch item at latent resolution");
+        }
+    }
+    let bhw = [b_h, h_lat, w_lat];
+    let normalize = |values: &mut [f32]| -> Result<()> {
+        if spec.apply_process_in {
+            wan_process_latent_in_inplace(values, 1, 16, hw)?;
+        }
+        Ok(())
+    };
+    if let Some(hint) = &spec.hint_f32 {
+        if spec.inpaint_f32.is_none() && spec.mask_f32.is_none() {
+            let mut packed = hint.to_vec();
+            for item in packed.chunks_exact_mut(hint_c_raw * hw) {
+                normalize(&mut item[..16 * hw])?;
+                if hint_c_raw == 33 {
+                    normalize(&mut item[17 * hw..])?;
+                }
+            }
+            return Ok((packed, hint_c_raw, bhw));
+        }
+    }
+    let mut packed = vec![0.; b_h * 33 * hw];
+    for (bi, item) in packed.chunks_exact_mut(33 * hw).enumerate() {
+        let (control, rest) = item.split_at_mut(16 * hw);
+        let (keep, inpaint) = rest.split_at_mut(hw);
+        let range = bi * 16 * hw..(bi + 1) * 16 * hw;
+        if let Some(hint) = &spec.hint_f32 {
+            control.copy_from_slice(&hint[range.clone()]);
+            normalize(control)?;
+        }
+        if let Some(mask) = &spec.mask_f32 {
+            let start = if mask.len() == hw { 0 } else { bi * hw };
+            keep.copy_from_slice(&mask[start..start + hw]);
+            if spec.inpaint_mask_is_regen {
+                for v in keep.iter_mut() {
+                    *v = 1. - *v;
+                }
+            }
+        } else {
+            keep.fill(1.);
+        }
+        if let Some(inp) = &spec.inpaint_f32 {
+            inpaint.copy_from_slice(&inp[range]);
+            normalize(inpaint)?;
+            for channel in inpaint.chunks_exact_mut(hw) {
+                for (value, &mask) in channel.iter_mut().zip(keep.iter()) {
+                    if mask <= 0.5 {
+                        *value = 0.;
+                    }
+                }
+            }
+        }
+    }
+    Ok((packed, 33, bhw))
+}
+
 enum QwenLoadedSlot {
     InstantXControlNet {
         engine: QwenImageControlNetEngine,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
-        hint_vmm: VmmAllocation,
+        hint: LatentControlHint,
     },
     DiffSynthBlockWise {
         engine: QwenImageDiffSynthBlockWiseEngine,
@@ -1104,7 +1238,7 @@ enum QwenLoadedSlot {
         engine: QwenImageFunControlEngine,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
-        hint_vmm: VmmAllocation,
+        hint: LatentControlHint,
         hint_c: usize,
     },
 }
@@ -1221,12 +1355,12 @@ impl DiffusionModel for UnifiedQwenImageModel {
                 QwenLoadedSlot::InstantXControlNet {
                     engine,
                     table,
-                    hint_vmm,
+                    hint,
                     ..
                 } => {
                     tot += engine.mapped_vmm_bytes()
                         + table.mapped_vmm_bytes()
-                        + hint_vmm.mapped_bytes();
+                        + hint.data.mapped_bytes();
                 }
                 QwenLoadedSlot::DiffSynthBlockWise { engine, table, .. } => {
                     tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
@@ -1234,12 +1368,12 @@ impl DiffusionModel for UnifiedQwenImageModel {
                 QwenLoadedSlot::FunControl {
                     engine,
                     table,
-                    hint_vmm,
+                    hint,
                     ..
                 } => {
                     tot += engine.mapped_vmm_bytes()
                         + table.mapped_vmm_bytes()
-                        + hint_vmm.mapped_bytes();
+                        + hint.data.mapped_bytes();
                 }
             }
         }
@@ -1283,24 +1417,15 @@ impl DiffusionModel for UnifiedQwenImageModel {
 
             match kind_str.as_str() {
                 "qwen_controlnet" | "controlnet" => {
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("QwenImageControlNet slot requires 'hint' tensor")?;
                     let eng = QwenImageControlNetEngine::from_archive(&self.backend, &st)?;
-                    let hint_vmm = VmmAllocation::alloc(&self.backend, (hint.len() * 4).max(256))?;
-                    hint_vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(hint),
-                        self.backend.compute_stream(),
-                    )?;
-                    self.backend.sync_compute()?;
+                    let hint =
+                        LatentControlHint::upload(&self.backend, &spec, eng.hint_channels())?;
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(QwenLoadedSlot::InstantXControlNet {
                         engine: eng,
                         table,
                         envelope: spec.envelope,
-                        hint_vmm,
+                        hint,
                     });
                 }
                 "qwen_diffsynth" | "diffsynth" => {
@@ -1316,6 +1441,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             other
                         ),
                     };
+                    check_control_mask_shape(&spec, h_lat, w_lat)?;
                     let mut eng =
                         QwenImageDiffSynthBlockWiseEngine::from_archive(&self.backend, &st)?;
                     eng.prepare_latent_hint_host_f32(
@@ -1336,119 +1462,15 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     });
                 }
                 "qwen_fun_control" | "fun_control" => {
+                    let (packed_hint, hint_c, bhw) = pack_qwen_fun_hint(&spec)?;
                     let eng = QwenImageFunControlEngine::from_archive(&self.backend, &st)?;
-                    let norm_4d = |sh: &[usize]| -> Option<(usize, usize, usize, usize)> {
-                        match sh {
-                            &[b, c, h, w] => Some((b, c, h, w)),
-                            &[b, c, 1, h, w] => Some((b, c, h, w)),
-                            _ => None,
-                        }
-                    };
-                    let (b_h, hint_c_raw, h_lat, w_lat) = if let Some(d4) =
-                        norm_4d(&spec.hint_shape)
-                    {
-                        d4
-                    } else if let Some((b, _c, h, w)) = norm_4d(&spec.inpaint_shape) {
-                        (b, 0, h, w)
-                    } else {
-                        bail!("QwenImageFunControl slot requires 4D or 5D(T=1) 'hint' or 'inpaint' latent tensor");
-                    };
-                    let hw = h_lat * w_lat;
-                    let (packed_hint, hint_c) = if spec.inpaint_f32.is_some()
-                        || spec.mask_f32.is_some()
-                        || hint_c_raw == 33
-                    {
-                        if hint_c_raw == 33 && spec.inpaint_f32.is_none() && spec.mask_f32.is_none()
-                        {
-                            let mut h33 = spec.hint_f32.as_ref().unwrap().as_ref().clone();
-                            if spec.apply_process_in {
-                                for bi in 0..b_h {
-                                    let mut c16 =
-                                        h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].to_vec();
-                                    wan_process_latent_in_inplace(&mut c16, 1, 16, hw)?;
-                                    h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].copy_from_slice(&c16);
-                                    let mut i16 =
-                                        h33[bi * 33 * hw + 17 * hw..(bi + 1) * 33 * hw].to_vec();
-                                    wan_process_latent_in_inplace(&mut i16, 1, 16, hw)?;
-                                    h33[bi * 33 * hw + 17 * hw..(bi + 1) * 33 * hw]
-                                        .copy_from_slice(&i16);
-                                }
-                            }
-                            (h33, 33usize)
-                        } else {
-                            let mut full33 = vec![0.0f32; b_h * 33 * hw];
-                            if let Some(ref ch) = spec.hint_f32 {
-                                let mut c_norm = ch[..b_h * 16 * hw].to_vec();
-                                if spec.apply_process_in {
-                                    wan_process_latent_in_inplace(&mut c_norm, b_h, 16, hw)?;
-                                }
-                                for bi in 0..b_h {
-                                    full33[bi * 33 * hw..bi * 33 * hw + 16 * hw]
-                                        .copy_from_slice(&c_norm[bi * 16 * hw..(bi + 1) * 16 * hw]);
-                                }
-                            }
-                            for bi in 0..b_h {
-                                let m_dst =
-                                    &mut full33[bi * 33 * hw + 16 * hw..bi * 33 * hw + 17 * hw];
-                                if let Some(ref mf) = spec.mask_f32 {
-                                    let m_bi = (bi * hw).min(mf.len().saturating_sub(hw));
-                                    for p in 0..hw {
-                                        let mv = mf[m_bi + p];
-                                        m_dst[p] = if spec.inpaint_mask_is_regen {
-                                            1.0 - mv
-                                        } else {
-                                            mv
-                                        };
-                                    }
-                                } else if spec.inpaint_f32.is_some() {
-                                    m_dst.fill(1.0);
-                                } else {
-                                    m_dst.fill(0.0);
-                                }
-                            }
-                            if let Some(ref inp) = spec.inpaint_f32 {
-                                let mut i_norm = inp[..b_h * 16 * hw].to_vec();
-                                if spec.apply_process_in {
-                                    wan_process_latent_in_inplace(&mut i_norm, b_h, 16, hw)?;
-                                }
-                                for bi in 0..b_h {
-                                    for c in 0..16 {
-                                        for p in 0..hw {
-                                            let keep = full33[bi * 33 * hw + 16 * hw + p];
-                                            let iv = i_norm[(bi * 16 + c) * hw + p];
-                                            full33[(bi * 33 + 17 + c) * hw + p] =
-                                                if keep > 0.5 { iv } else { 0.0 };
-                                        }
-                                    }
-                                }
-                            }
-                            (full33, 33usize)
-                        }
-                    } else {
-                        let mut c16 = spec
-                            .hint_f32
-                            .as_ref()
-                            .context("QwenImageFunControl requires 'hint'")?[..b_h * 16 * hw]
-                            .to_vec();
-                        if spec.apply_process_in {
-                            wan_process_latent_in_inplace(&mut c16, b_h, 16, hw)?;
-                        }
-                        (c16, 16usize)
-                    };
-                    let hint_vmm =
-                        VmmAllocation::alloc(&self.backend, (packed_hint.len() * 4).max(256))?;
-                    hint_vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(&packed_hint),
-                        self.backend.compute_stream(),
-                    )?;
-                    self.backend.sync_compute()?;
+                    let hint = LatentControlHint::from_values(&self.backend, &packed_hint, bhw)?;
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(QwenLoadedSlot::FunControl {
                         engine: eng,
                         table,
                         envelope: spec.envelope,
-                        hint_vmm,
+                        hint,
                         hint_c,
                     });
                 }
@@ -1533,7 +1555,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     engine: cn,
                     table,
                     envelope,
-                    hint_vmm,
+                    hint,
                 } => {
                     if upload_slot_schedule_for_step(
                         envelope,
@@ -1549,7 +1571,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                         let _ = cn.forward_device(
                             x_dev,
                             x_dtype,
-                            hint_vmm.as_ptr(),
+                            hint.for_step(b, shape.h, shape.w)?,
                             DType::F32,
                             timesteps,
                             ctx_ptr,
@@ -1571,9 +1593,6 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     table,
                     envelope,
                 } => {
-                    if ds.is_parked() {
-                        ds.resume_on_gpu(512 << 20)?;
-                    }
                     let nb = ds.num_layers().max(1);
                     if upload_slot_schedule_for_step(
                         envelope,
@@ -1586,6 +1605,10 @@ impl DiffusionModel for UnifiedQwenImageModel {
                         nb,
                         None,
                     )? {
+                        ds.check_latent_size(shape.h, shape.w)?;
+                        if ds.is_parked() {
+                            ds.resume_on_gpu(512 << 20)?;
+                        }
                         ds.set_schedule_table(table as *const ControlScheduleDeviceTable);
                         bw_hooks.push(ds as *mut dyn QwenBlockWiseControlHook);
                     }
@@ -1594,7 +1617,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                     engine: fc,
                     table,
                     envelope,
-                    hint_vmm,
+                    hint,
                     hint_c,
                 } => {
                     if fc.is_parked() {
@@ -1616,7 +1639,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             &self.engine,
                             x_dev,
                             x_dtype,
-                            hint_vmm.as_ptr(),
+                            hint.for_step(b, shape.h, shape.w)?,
                             DType::F32,
                             *hint_c,
                             timesteps,
@@ -1973,7 +1996,7 @@ impl DiffusionModel for UnifiedHiDreamModel {
                     }
                     let (b_r, h_r, w_r) =
                         (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
-                    let mut data = hint.as_ref().clone();
+                    let mut data = hint.to_vec();
                     if spec.apply_process_in {
                         for v in &mut data {
                             *v = (*v - 0.1159) * 0.3611;
@@ -2441,7 +2464,7 @@ impl DiffusionModel for UnifiedStableCascadeModel {
                 );
             }
             self.engine.set_stage_b_effnet(
-                hint.as_ref().clone(),
+                hint.to_vec(),
                 [
                     spec.hint_shape[0],
                     spec.hint_shape[1],

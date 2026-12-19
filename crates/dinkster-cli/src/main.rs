@@ -11,7 +11,7 @@ use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
-    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3LlmWorkgroup},
     ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
@@ -21,7 +21,8 @@ use dinkster_models::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
-    wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
+    unified::{DiffusionConditioning, DiffusionTensorShape, StepInput, UniversalMultiGpuEngine},
+    wan::WanEngine,
 };
 use dinkster_nn::window_plan::WindowPlanLayer;
 use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
@@ -1494,6 +1495,7 @@ fn run_bench_llm(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let _ = engine.generate(&prompt_ids, &warm_sp)?;
 
@@ -1507,6 +1509,7 @@ fn run_bench_llm(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let res = engine.generate(&prompt_ids, &sp)?;
         let stage_nvml = poller.read_stage_peak();
@@ -2287,7 +2290,7 @@ fn run_bench_multigpu(
 
         // 1b. Multi-GPU Tensor Parallel (`TP = num_gpus`)
         let (tp_tps, tp_gbps, tp_prefill_ms, tp_graph, tp_ids, tp_load_s) = {
-            let mut mtp = Qwen3MultiGpuEngine::load(
+            let mut mtp = Qwen3LlmWorkgroup::load(
                 num_gpus,
                 budget_bytes,
                 LlmParallelMode::TensorParallel,
@@ -2314,7 +2317,7 @@ fn run_bench_multigpu(
             6usize << 30 // 6 GiB/GPU fits 8.5 GB INT8 8B model 100% resident across 2 GPUs!
         };
         let (pp_tps, pp_prefill_ms, pp_graph, pp_ids, pp_res_layers) = {
-            let mut mpp = Qwen3MultiGpuEngine::load(
+            let mut mpp = Qwen3LlmWorkgroup::load(
                 num_gpus,
                 pp_tight_budget,
                 LlmParallelMode::PipelineParallel,
@@ -2610,74 +2613,59 @@ fn run_bench_multigpu(
         let x_g = det_f32(in_dim * f_lat * h_lat * w_lat, 404, 1.0);
         let p_ctx = det_f32(s_txt * text_dim, 505, 0.25);
         let n_ctx = det_f32(s_txt * text_dim, 606, 0.25);
-        let pos_cond = WanConditioning::from_f32(&p_ctx, 1, s_txt, None, 0);
-        let neg_cond = WanConditioning::from_f32(&n_ctx, 1, s_txt, None, 0);
-
-        let w_mgpu = WanMultiGpuEngine::load(num_gpus, budget_bytes, &wan_p)?;
-
-        // 2-GPU `Guidance` (Split-CFG)
-        let _ = w_mgpu.forward_step_f32(
-            MultiGpuDiffusionMode::Guidance,
-            &x_g,
-            750.0,
-            0,
-            &pos_cond,
-            Some(&neg_cond),
-            cfg_scale,
-            &[],
-            1,
-            f_lat,
-            h_lat,
-            w_lat,
-        )?;
+        let pos_cond = DiffusionConditioning::new(p_ctx, 1, s_txt, text_dim);
+        let neg_cond = DiffusionConditioning::new(n_ctx, 1, s_txt, text_dim);
+        let w_mgpu = UniversalMultiGpuEngine::spawn(num_gpus, budget_bytes, &wan_p)?;
+        let guidance = || {
+            w_mgpu.eval_step_f32(
+                MultiGpuDiffusionMode::Guidance,
+                &x_g,
+                DiffusionTensorShape {
+                    b: 1,
+                    c: in_dim,
+                    f: f_lat,
+                    h: h_lat,
+                    w: w_lat,
+                },
+                750.0,
+                StepInput::RawTimestep,
+                0,
+                &pos_cond,
+                Some(&neg_cond),
+                cfg_scale,
+                &[],
+            )
+        };
+        guidance()?;
         let tmg0 = Instant::now();
-        let mgpu_cfg_out = w_mgpu.forward_step_f32(
-            MultiGpuDiffusionMode::Guidance,
-            &x_g,
-            750.0,
-            0,
-            &pos_cond,
-            Some(&neg_cond),
-            cfg_scale,
-            &[],
-            1,
-            f_lat,
-            h_lat,
-            w_lat,
-        )?;
+        let mgpu_cfg_out = guidance()?;
         let mgpu_cfg_s = tmg0.elapsed().as_secs_f64();
         let cfg_metrics = compute_metrics(&s1_cfg_out, &mgpu_cfg_out);
 
         // 2-GPU `Window` (4 temporal windows scattered across 2 GPUs)
-        let _ = w_mgpu.forward_step_f32(
-            MultiGpuDiffusionMode::Window,
-            &x_win,
-            750.0,
-            0,
-            &pos_cond,
-            None,
-            1.0,
-            std::slice::from_ref(&win_layer),
-            1,
-            13,
-            48,
-            48,
-        )?;
+        let window = || {
+            w_mgpu.eval_step_f32(
+                MultiGpuDiffusionMode::Window,
+                &x_win,
+                DiffusionTensorShape {
+                    b: 1,
+                    c: in_dim,
+                    f: 13,
+                    h: 48,
+                    w: 48,
+                },
+                750.0,
+                StepInput::RawTimestep,
+                0,
+                &pos_cond,
+                None,
+                1.0,
+                std::slice::from_ref(&win_layer),
+            )
+        };
+        window()?;
         let tmw0 = Instant::now();
-        let mgpu_win_out = w_mgpu.forward_step_f32(
-            MultiGpuDiffusionMode::Window,
-            &x_win,
-            750.0,
-            0,
-            &pos_cond,
-            None,
-            1.0,
-            std::slice::from_ref(&win_layer),
-            1,
-            13,
-            48,
-            48,
-        )?;
+        let mgpu_win_out = window()?;
         let mgpu_win_s = tmw0.elapsed().as_secs_f64();
         let win_metrics = compute_metrics(&s1_win_out, &mgpu_win_out);
 
@@ -2695,7 +2683,7 @@ fn run_bench_multigpu(
             "wan".into(),
             json!({
                 "checkpoint": wan_p.display().to_string(),
-                "load_s": w_mgpu.load_seconds(),
+                "load_s": w_mgpu.max_load_seconds(),
                 "guidance_single_gpu_step_s": s1_cfg_s,
                 "guidance_mgpu_step_s": mgpu_cfg_s,
                 "guidance_speedup": s1_cfg_s / mgpu_cfg_s,

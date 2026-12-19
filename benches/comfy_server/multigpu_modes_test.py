@@ -198,6 +198,10 @@ def main() -> None:
     tp2 = mode_b2["tp2"]
     pp2 = mode_b2["pp2"]
     tt = mode_b2["four_piece_turn_taking_2x14gib"]
+    precise = mode_b2["encoder_activation_precision"]["fp32_tp2_vs_fp32_1gpu"]
+    for metric in ("per_token_cos", "refined_conditioning_cos"):
+        if not float(precise[metric]) >= 0.9999:
+            failures.append(f"Mode B2 FP32 TP2 {metric} = {precise[metric]:.6f}, expected >= 0.9999")
     check_pool_clean("Mode B2 TP2 gpu0", tp2["gpu0_pool"], failures)
     check_pool_clean("Mode B2 TP2 gpu1", tp2["gpu1_pool"], failures)
     check_pool_clean("Mode B2 PP2 gpu0", pp2["gpu0_pool"], failures)
@@ -243,6 +247,10 @@ def main() -> None:
     if float(pp2["hidden_states_per_token_cos"]) < 0.9999:
         failures.append(
             f"Mode B2 PP2 per-token cos = {pp2['hidden_states_per_token_cos']:.6f} < 0.9999"
+        )
+    if float(pp2["bf16_f32_activations_vs_1gpu_per_token_cos"]) < 0.99999:
+        failures.append(
+            f"Mode B2 PP2 with FP32 activations, per-token cos = {pp2['bf16_f32_activations_vs_1gpu_per_token_cos']:.6f} < 0.99999"
         )
     if float(tt["tp2_turn_taking_vs_resident_tp2_cos"]) < 0.99999:
         failures.append(
@@ -291,6 +299,14 @@ def main() -> None:
     ):
         if float(up[fp_key]) < 0.9990:
             failures.append(f"Mode C {fp_key} = {up[fp_key]:.6f} < 0.9990")
+    rf = mode_c["rank_failure"]
+    if float(rf["barrier_released_after_s"]) > 5.0:
+        failures.append(
+            f"Mode C barrier waited {rf['barrier_released_after_s']:.1f} s for a failed rank"
+        )
+    for k in ("u2_r1_bf16_video_cos_after_stopped_passes", "u2_r1_bf16_audio_cos_after_stopped_passes"):
+        if float(rf[k]) < 0.99999:
+            failures.append(f"Mode C {k} = {rf[k]:.6f} < 0.99999")
 
     dit_sp = mode_c["dit_step_speed_benchmark"]
     best_dit_speedup = max(

@@ -9,7 +9,7 @@ Verifies:
 3. `dinkster-cli serve` cold-boot readiness (`< 100 ms` target) and `DKSV` v1 `ping` roundtrip over
    a Unix domain socket.
 4. Persistent `Qwen3-VL-32B NVFP4-AWQ` prefix KV cache (`Qwen3VlPrefixCache`) across daemon requests
-   (`prefix_cache_hit: false -> true`, speedup `> 2x`, cosine parity `> 0.9999` vs full encode).
+   (miss, hit, trim, rebuild; cosine parity `> 0.9999` vs full encode). Report speedup against a 2x target.
 5. Automatic multi-stage `ParkableStage` VMM residency transitions across:
    - `Qwen3-VL-32B NVFP4-AWQ` (`encode_text`)
    - `MiniMax-H3 Pruned INT8` joint multi-stream `comfy.LATENT.video` + `comfy.LATENT.audio` (`forward_diffusion`)
@@ -56,8 +56,7 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     af = a.astype(np.float64).ravel()
     bf = b.astype(np.float64).ravel()
     denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
-    if denom <= 0.0:
-        return 1.0
+    assert denom > 0.0, "Expected nonzero encoder outputs"
     return float(np.dot(af, bf) / denom)
 
 
@@ -246,8 +245,20 @@ def main() -> None:
             pfx_cos = cosine_sim(full_b_hidden, hit_b_hidden)
             assert pfx_cos > 0.9999, f"Prefix KV cache parity too low: {pfx_cos}"
 
+            stage = next(s for s in client.status()["stages"] if s["kind"] == "qwen3_vl")
+            prefix_bytes = stage["meta"]["cached_prefix_bytes"]
+            assert prefix_bytes > 0
+            assert client.trim_host_cache()["discarded_result_bytes"] == prefix_bytes
+            assert client.trim_host_cache()["discarded_result_bytes"] == 0
+            rebuilt = client.encode_text(
+                "qwen3_vl", qwen_ckpt, prefix_prompt=SHARED_SYSTEM_PREFIX, prompt=PROMPT_SUFFIX_B
+            )
+            assert rebuilt.header["prefix_cache_hit"] is False
+            assert cosine_sim(full_b_hidden, rebuilt.tensors["hidden_states"].to_numpy()) > 0.9999
+
             report["qwen3vl_persistent_prefix_cache"] = {
                 "checkpoint": str(qwen_ckpt),
+                "discarded_result_bytes": prefix_bytes,
                 "prefix_cached_tokens": int(r_pfx_hit.header["prefix_cached_tokens"]),
                 "total_seq_len": int(r_pfx_hit.header["seq_len"]),
                 "full_encode_ms": round(full_b_ms, 3),

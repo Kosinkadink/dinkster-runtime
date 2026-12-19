@@ -8,7 +8,7 @@ enum WanLoadedSlot {
         concat_vmm: Option<VmmAllocation>,
     },
     WanVace {
-        vace_context_f32: Arc<Vec<f32>>,
+        vace_context_f32: Arc<ConditioningBuffer>,
         table: ControlScheduleDeviceTable,
         envelope: ControlSlotEnvelope,
     },
@@ -25,7 +25,7 @@ enum WanLoadedSlot {
         ctrl_in_vmm: Option<VmmAllocation>,
     },
     WanCamera {
-        rays_f32: Arc<Vec<f32>>,
+        rays_f32: Arc<ConditioningBuffer>,
         b_cam: usize,
         c_cam: usize,
         f_cam: usize,
@@ -34,12 +34,12 @@ enum WanLoadedSlot {
         envelope: ControlSlotEnvelope,
     },
     WanS2v {
-        audio_f32: Option<Arc<Vec<f32>>>,
+        audio_f32: Option<Arc<ConditioningBuffer>>,
         control_video_f32: Option<Arc<Vec<f32>>>,
         envelope: ControlSlotEnvelope,
     },
     WanAnimate {
-        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        pose_latents_f32: Option<(Arc<ConditioningBuffer>, usize)>,
         face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
         envelope: ControlSlotEnvelope,
     },
@@ -218,7 +218,7 @@ impl DiffusionModel for UnifiedWanModel {
                         spec.hint_shape[3],
                         spec.hint_shape[4],
                     );
-                    let mut render_lat = hint.as_ref().clone();
+                    let mut render_lat = hint.to_vec();
                     if spec.apply_process_in && c_r == 16 {
                         wan_process_latent_in_inplace(&mut render_lat, b_c, 16, f_l * h_l * w_l)?;
                     }
@@ -279,7 +279,7 @@ impl DiffusionModel for UnifiedWanModel {
                             h_l,
                             w_l,
                         )?;
-                        Arc::new(built)
+                        ConditioningBuffer::shared(built)
                     };
                     let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
                     self.control_slots.push(WanLoadedSlot::WanVace {
@@ -538,7 +538,7 @@ impl DiffusionModel for UnifiedWanModel {
                             spec.envelope.strength,
                         )
                     } else {
-                        concat_lat.as_ref().clone()
+                        concat_lat.to_vec()
                     };
                     let synth_mask = build_wan_start_end_subframe_mask_f32(
                         t_l,
@@ -874,7 +874,9 @@ impl DiffusionModel for UnifiedWanModel {
                         && envelope.strength.abs() > 1e-8
                     {
                         let aud = if cond.is_uncond_lane {
-                            audio_f32.as_ref().map(|a| Arc::new(vec![0.0f32; a.len()]))
+                            audio_f32
+                                .as_ref()
+                                .map(|a| ConditioningBuffer::shared(vec![0.0f32; a.len()]))
                         } else {
                             audio_f32.clone()
                         };
@@ -1362,7 +1364,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                     ve.encode_rgb_nhwc_f32(&u_nhwc, ub, uh_i, uw_i, uc_i, true)?
                                         .penultimate_hidden_states
                                 } else {
-                                    uh.as_ref().clone()
+                                    uh.to_vec()
                                 }
                             } else {
                                 // `IP-Adapter-Plus` uncond = black `[1, img_sz, img_sz, 3]` zero image through `CLIPVision`.
@@ -1378,7 +1380,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                 vout.seq_len,
                             )
                         } else {
-                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.to_vec());
                             (vout.image_embeds, uc, vout.batch_size, 1usize)
                         }
                     } else {
@@ -1390,8 +1392,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                     other
                                 ),
                             };
-                        let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
-                        (hint.as_ref().clone(), uc, bp, sin)
+                        let uc = spec.uncond_hint_f32.as_ref().map(|u| u.to_vec());
+                        (hint.to_vec(), uc, bp, sin)
                     };
                     eng.prepare_for_unet(
                         &self.engine,
@@ -1429,7 +1431,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                     )?;
                     self.control_slots.push(ConvUnetLoadedSlot::ReferenceOnly {
                         engine: eng,
-                        ref_latent_f32: hint.as_ref().clone(),
+                        ref_latent_f32: hint.to_vec(),
                         b_ref: spec.hint_shape[0],
                         h_ref: spec.hint_shape[2],
                         w_ref: spec.hint_shape[3],
@@ -1667,6 +1669,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         None,
                     )? {
                         if *cached_hw != (shape.h, shape.w) || cached_slots.is_none() {
+                            // A failed resize can already have freed the previous residual buffers.
+                            *cached_slots = None;
                             let s = t2i.forward_host_hint_f32(
                                 hint_nchw_f32,
                                 *n_hint,
@@ -1709,6 +1713,7 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         None,
                     )? {
                         if *prepared_hw != (shape.h, shape.w) {
+                            *prepared_hw = (0, 0);
                             lll.prepare_conditioning_f32(
                                 &self.engine,
                                 hint_nchw_f32,
@@ -1837,10 +1842,59 @@ struct H3FunLoadedSlot {
     engine: MiniMaxH3FunControlEngine,
     table: ControlScheduleDeviceTable,
     envelope: ControlSlotEnvelope,
-    hint_f32: Arc<Vec<f32>>,
-    c_in: usize,
-    prepared_dims: (usize, usize, usize),
-    step_active: bool,
+    hint: Arc<ConditioningBuffer>,
+    hint_shape: [usize; 4],
+    prepared_window: Option<(Vec<usize>, [f32; 4], [usize; 3])>,
+}
+
+impl H3FunLoadedSlot {
+    fn prepare_window(
+        &mut self,
+        step: &ActiveStepState,
+        dims: [usize; 3],
+        full_hw: Option<(usize, usize)>,
+    ) -> Result<()> {
+        let [c, t, h, w] = self.hint_shape;
+        let indices = step.active_t_indices.as_deref().unwrap_or_default();
+        let bounds = [step.y_norm.0, step.y_norm.1, step.x_norm.0, step.x_norm.1];
+        if step.total_frames.unwrap_or(t) != t
+            || full_hw.unwrap_or((h, w)) != (h, w)
+            || indices.iter().any(|&i| i >= t)
+        {
+            bail!("MiniMax-H3 Fun hint must match the video frame count, height and width");
+        }
+        if self
+            .prepared_window
+            .as_ref()
+            .is_some_and(|(ts, rect, size)| ts == indices && *rect == bounds && *size == dims)
+        {
+            return Ok(());
+        }
+        let crop;
+        let (values, size) = if indices.is_empty() && bounds == [0., 1., 0., 1.] {
+            (self.hint.as_slice(), [t, h, w])
+        } else {
+            crop = dinkster_nn::control_slots::slice_cond_volume_f32(
+                &self.hint,
+                1,
+                c,
+                t,
+                h,
+                w,
+                step.active_t_indices.as_deref(),
+                step.y_norm,
+                step.x_norm,
+            )?;
+            (crop.0.as_slice(), [crop.1, crop.2, crop.3])
+        };
+        if size != dims {
+            bail!("MiniMax-H3 Fun hint window {size:?} does not match video {dims:?}");
+        }
+        self.engine
+            .prepare_control_latent_host_f32(values, c, dims[0], dims[1], dims[2])?;
+        self.prepared_window = Some((indices.to_vec(), bounds, dims));
+        Ok(())
+    }
 }
 
 pub struct UnifiedMiniMaxH3Model {
@@ -1849,6 +1903,7 @@ pub struct UnifiedMiniMaxH3Model {
     step_state: ActiveStepState,
     window_layers: Vec<WindowPlanLayer>,
     fun_slots: Vec<Box<H3FunLoadedSlot>>,
+    refiner_hooks: Vec<AdapterHookSpec>,
     refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
     host_io: ReusableHostIo,
 }
@@ -1863,6 +1918,7 @@ impl UnifiedMiniMaxH3Model {
             step_state: ActiveStepState::new(),
             window_layers: Vec::new(),
             fun_slots: Vec::new(),
+            refiner_hooks: Vec::new(),
             refined_cache: Vec::new(),
             host_io: ReusableHostIo::default(),
         }
@@ -1900,7 +1956,7 @@ impl UnifiedMiniMaxH3Model {
             r
         } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
             // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
-            let fp = hash_f32_slice_fast(&cond.context_f32);
+            let fp = cond.context_f32.fingerprint();
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -1924,7 +1980,7 @@ impl UnifiedMiniMaxH3Model {
             if cond.s_txt == 0 || cond.context_f32.is_empty() {
                 bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
             }
-            let fp = hash_f32_slice_fast(&cond.context_f32);
+            let fp = cond.context_f32.fingerprint();
             if let Some((_, _, cached)) = self
                 .refined_cache
                 .iter()
@@ -1932,10 +1988,11 @@ impl UnifiedMiniMaxH3Model {
             {
                 Arc::clone(cached)
             } else {
-                let bytes = Arc::new(
-                    self.engine
-                        .refine_text_embeds(&cond.context_f32, cond.s_txt)?,
-                );
+                let bytes = Arc::new(if self.refiner_hooks.is_empty() {
+                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)?
+                } else {
+                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)?
+                });
                 if self.refined_cache.len() >= 16 {
                     self.refined_cache.remove(0);
                 }
@@ -1956,9 +2013,8 @@ impl UnifiedMiniMaxH3Model {
     fn sync_fun_hooks_for_lane_and_shape(
         &mut self,
         is_uncond_lane: bool,
-        vid_t: usize,
-        lat_h: usize,
-        lat_w: usize,
+        shape: DiffusionTensorShape,
+        full_hw: Option<(usize, usize)>,
     ) -> Result<()> {
         if self.fun_slots.is_empty() {
             return Ok(());
@@ -1972,23 +2028,13 @@ impl UnifiedMiniMaxH3Model {
                 pct,
                 1,
                 is_uncond_lane,
-                vid_t.max(1),
+                shape.f.max(1),
                 &self.step_state,
                 slot.engine.num_blocks().max(1),
                 None,
             )?;
-            slot.step_active = act;
             if act {
-                if slot.prepared_dims != (vid_t, lat_h, lat_w) {
-                    slot.engine.prepare_control_latent_host_f32(
-                        &slot.hint_f32,
-                        slot.c_in,
-                        vid_t,
-                        lat_h,
-                        lat_w,
-                    )?;
-                    slot.prepared_dims = (vid_t, lat_h, lat_w);
-                }
+                slot.prepare_window(&self.step_state, [shape.f, shape.h, shape.w], full_hw)?;
                 slot.engine.set_active_lane_idx(0);
                 unsafe {
                     slot.engine
@@ -2038,6 +2084,93 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
 }
 
 impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn load_static_loras(&mut self, mut hooks: Vec<AdapterHookSpec>) -> Result<()> {
+        self.engine.set_static_lora_merge(
+            Some(dinkster_nn::static_lora::StaticLoraStorageMode::OnArrival), hooks.clone(),
+        )?;
+        // The short-lived refiner uses the same bypass math as the standalone H3 loader.
+        for hook in &mut hooks {
+            hook.force_bypass = true;
+        }
+        self.refiner_hooks = hooks;
+        self.refined_cache.clear();
+        Ok(())
+    }
+
+    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.factor_owner()
+    }
+
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.fun_slots.is_empty() || !self.window_layers.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.host_weight_owners()
+    }
+
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        if shape.b != 1 || shape.c != 24 || (aud_t > 0 && self.engine.is_image_model()) {
+            bail!("Invalid MiniMax-H3 sequence input shape");
+        }
+        let mut group = SequenceRanks::new(self, peers, |ranks, cfg| {
+            for rank in ranks.iter() {
+                if rank.engine.is_image_model() != ranks[0].engine.is_image_model()
+                    || !rank.fun_slots.is_empty()
+                    || !rank.window_layers.is_empty()
+                {
+                    bail!("MiniMax-H3 sequence splitting requires matching models without controls or windows");
+                }
+            }
+            let mut capacity = 0;
+            for cond in conditions {
+                let (_, tags, h3, _) = ranks[0].resolve_refined_text_and_tags(cond)?;
+                capacity = capacity.max(ranks[0].engine.sequence_capacity(
+                    cfg,
+                    tags.len(),
+                    [shape.f, shape.h, shape.w, aud_t],
+                    &h3,
+                ));
+            }
+            Ok(capacity)
+        })?;
+        Ok(Box::new(move |video, audio, sigma, cond| {
+            group.models[0].backend.bind_thread();
+            let (text, tags, h3, attn) = group.models[0].resolve_refined_text_and_tags(cond)?;
+            let mut lanes: Vec<_> = group
+                .models
+                .iter()
+                .map(|r| &r.engine)
+                .zip(&mut group.contexts)
+                .collect();
+            MiniMaxH3Model::forward_usp2d_velocity(
+                &mut lanes,
+                &group.clique,
+                group.config,
+                &text,
+                &tags,
+                video,
+                audio,
+                shape.f,
+                shape.h,
+                shape.w,
+                aud_t,
+                sigma,
+                &h3,
+                &attn,
+            )
+        }))
+    }
+
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::MiniMaxH3
     }
@@ -2119,40 +2252,18 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         crate::minimax_h3::SHIFT_VIDEO as f64
     }
 
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], substeps: &[f32]) {
         self.engine.set_sample_sigmas(sigmas);
-        let mut t_vals = Vec::with_capacity(sigmas.len() * 2 + 4);
-        t_vals.push(0.0);
-        t_vals.push(1.0 - crate::minimax_h3::VISUAL_COND_TIMESTEP);
-        t_vals.push(1.0 - crate::minimax_h3::AUDIO_COND_TIMESTEP);
-        for &s in sigmas {
-            if s > 1e-6 {
-                t_vals.push(1.0 - s);
-                let sa = dinkster_samplers::time_shift_sigma(
-                    s,
-                    crate::minimax_h3::SHIFT_VIDEO,
-                    crate::minimax_h3::SHIFT_AUDIO,
-                );
-                t_vals.push(1.0 - sa);
-            }
-        }
+        let t_vals = MiniMaxH3Model::active_timesteps(sigmas, substeps);
         let _ = self.engine.prehoist_timesteps(&t_vals);
     }
 
+    fn leave_workspace_idle(&mut self) {
+        self.engine.leave_workspace_idle();
+    }
+
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
-        let temp_park = !self.engine.is_parked() && avail < (1024 << 20);
-        if temp_park {
-            self.engine.park_to_host()?;
-        }
-        let res = self.engine.attach_adapter_hooks(hooks);
-        if temp_park {
-            self.engine.resume_on_gpu(512 << 20)?;
-        }
-        res
+        self.engine.attach_adapter_hooks(hooks)
     }
 
     fn clear_adapter_hooks(&mut self) {
@@ -2180,54 +2291,38 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
 
     fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
         self.clear_control_slots();
-        if slots.is_empty() {
-            return Ok(0);
-        }
-        let needed_vmm = slots.len() * (2560 << 20);
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
-        let temp_park = !self.engine.is_parked() && avail < needed_vmm;
-        if temp_park {
-            self.engine.park_to_host()?;
-        }
-        let load_res = (|| -> Result<()> {
-            for spec in slots {
+        // A failed load must not leave a subset of the controls active on retry.
+        self.fun_slots = slots
+            .into_iter()
+            .map(|spec| {
                 let ckpt = spec
                     .ckpt_path
                     .as_ref()
                     .context("MiniMax-H3 Fun ControlNet slot requires 'ckpt_path'")?;
                 let hint = spec
                     .hint_f32
-                    .clone()
                     .context("MiniMax-H3 Fun ControlNet slot requires 'hint' latent tensor")?;
-                let c_in = match spec.hint_shape.as_slice() {
-                    &[c, _, _, _] => c,
-                    &[1, c, _, _, _] => c,
+                let (c_in, t, h, w) = match spec.hint_shape.as_slice() {
+                    &[c, t, h, w] | &[1, c, t, h, w] => (c, t, h, w),
                     other => bail!(
                         "MiniMax-H3 Fun ControlNet 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
                         other
                     ),
                 };
+                let hint_shape = [c_in, t, h, w];
+                MiniMaxH3FunControlEngine::check_hint(hint.len(), hint_shape)?;
                 let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
                 let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
-                self.fun_slots.push(Box::new(H3FunLoadedSlot {
+                Ok(Box::new(H3FunLoadedSlot {
                     engine: fc_eng,
                     table,
                     envelope: spec.envelope,
-                    hint_f32: hint,
-                    c_in,
-                    prepared_dims: (0, 0, 0),
-                    step_active: false,
-                }));
-            }
-            Ok(())
-        })();
-        if temp_park {
-            self.engine.resume_on_gpu(768 << 20)?;
-        }
-        load_res?;
+                    hint,
+                    hint_shape,
+                    prepared_window: None,
+                }))
+            })
+            .collect::<Result<_>>()?;
         Ok(self.fun_slots.len())
     }
 
@@ -2303,7 +2398,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 ));
             }
         }
-        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
         self.engine.forward_raw_velocity_device(
             &refined,
             &tags,
@@ -2396,7 +2491,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                     .eval_context_noise_aug(self.step_state.percent, h3_cond.audio_cond_noise_aug);
             }
         }
-        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
         self.engine.forward_raw_velocity(
             &refined,
             &tags,
@@ -2515,7 +2610,7 @@ impl UnifiedLtx2Model {
         if cond.s_txt == 0 || cond.context_f32.is_empty() {
             bail!("LTX-2.5 requires non-empty text context embeddings");
         }
-        let fp = hash_f32_slice_fast(&cond.context_f32);
+        let fp = cond.context_f32.fingerprint();
         if let Some((_, _, _, vc, ac, ct)) = self
             .ctx_cache
             .iter()
@@ -2642,7 +2737,7 @@ impl DiffusionModel for UnifiedLtx2Model {
         2.05
     }
 
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], _: &[f32]) {
         self.engine.prehoist_sigmas(sigmas);
     }
 
@@ -2829,7 +2924,7 @@ pub struct UnifiedHunyuanVideoModel {
     cond_cache: CondDeviceCache,
     host_io: ReusableHostIo,
     active_sigmas: Vec<f32>,
-    byt5_slot: Option<(Arc<Vec<f32>>, usize)>,
+    byt5_slot: Option<(Arc<ConditioningBuffer>, usize)>,
     framepack_slot: Option<HunyuanFramePackInput>,
 }
 
@@ -2900,7 +2995,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
     fn default_cache_shift_hint(&self) -> f64 {
         7.0
     }
-    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32], _: &[f32]) {
         self.active_sigmas = sigmas.to_vec();
     }
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
@@ -2952,7 +3047,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
                     let mut fp = self.framepack_slot.take().unwrap_or_default();
                     if let Some(ref c1) = spec.hint_f32 {
                         if spec.hint_shape.len() == 5 {
-                            fp.clean_1x_f32 = Some(c1.as_ref().clone());
+                            fp.clean_1x_f32 = Some(c1.to_vec());
                             fp.clean_1x_fhw =
                                 (spec.hint_shape[2], spec.hint_shape[3], spec.hint_shape[4]);
                         }
@@ -2969,7 +3064,7 @@ impl DiffusionModel for UnifiedHunyuanVideoModel {
                     }
                     if let Some(ref c4) = spec.uncond_hint_f32 {
                         if spec.uncond_hint_shape.len() == 5 {
-                            fp.clean_4x_f32 = Some(c4.as_ref().clone());
+                            fp.clean_4x_f32 = Some(c4.to_vec());
                             fp.clean_4x_fhw = (
                                 spec.uncond_hint_shape[2],
                                 spec.uncond_hint_shape[3],

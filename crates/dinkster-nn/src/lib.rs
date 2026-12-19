@@ -31,7 +31,8 @@ use dinkster_kernels::{
     dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
     dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16, dk_dequant_convrot_i8_to_f32,
     dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16, dk_fp8_quant_act,
-    dk_gated_residual_segmented_bf16, dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16,
+    dk_gated_residual_segmented_bf16, dk_gemv_fused_f32, dk_gguf_dequant_tile,
+    dk_gguf_gemv_fused_bf16, dk_gguf_gemv_fused_f32,
     dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16,
     dk_int8_dequant_epilogue_f16, dk_int8_gemv_convrot_fused, dk_mgpu_system_barrier,
     dk_mxfp8_dequant_tile, dk_mxfp8_gemv_fused_bf16, dk_nvfp4_dequant_tile, dk_nvfp4_gemm,
@@ -66,6 +67,10 @@ fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
+    // Bytes of a weight file's mapping that are not in memory yet come straight from the disk.
+    if dinkster_safetensors::read_mapped_bytes_direct(dst, src) {
+        return;
+    }
     if src.len() >= (2 << 20) {
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))
@@ -694,7 +699,7 @@ pub fn estimate_packed_linear_bytes(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, blk_bytes) = ggml_type_block_info(ggml_type)?;
-            if k % blk_elems == 0 {
+            if gguf_blocks_run_in_place(ggml_type) && k % blk_elems == 0 {
                 align(n * (k / blk_elems) * blk_bytes) + 256
             } else {
                 align(n * k * compute_dtype.byte_size())
@@ -1717,6 +1722,24 @@ pub fn pack_linear_to_vmm_at(
 }
 
 /// Packs a linear layer from `.safetensors` (+ optional LoRA merge) into any `BlobSink`.
+/// Whether a linear layer of `ggml_type` is multiplied from its GGUF blocks on the backend
+/// this thread is bound to. The CUDA and CPU backends decode every quantized type; the others
+/// lack the codebook types (IQ1, IQ2 and IQ3), and a layer in one of those is stored dense.
+fn gguf_blocks_run_in_place(ggml_type: u32) -> bool {
+    use dinkster_safetensors::gguf::{
+        GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS,
+    };
+    match ggml_type {
+        GGML_TYPE_IQ1_M | GGML_TYPE_IQ1_S | GGML_TYPE_IQ2_S | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_XXS
+        | GGML_TYPE_IQ3_S | GGML_TYPE_IQ3_XXS => matches!(
+            dinkster_hal::active_thread_backend_kind(),
+            dinkster_hal::BackendKind::Cuda | dinkster_hal::BackendKind::Cpu
+        ),
+        other => dinkster_safetensors::gguf::is_quantized_ggml_type(other),
+    }
+}
+
 pub fn pack_linear(
     st: &SafetensorsFile,
     prefix: &str,
@@ -1835,8 +1858,7 @@ fn pack_linear_pieces(
                 (off, msc)
             } else {
                 // Push directly from zero-copy mmap slice without allocating an intermediate Vec<u8>.
-                let (off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-                par_copy_bytes(dst_q, raw_q);
+                let off = builder.push_aligned(raw_q);
                 (off, raw_sc)
             };
             let full_scales: std::borrow::Cow<'_, [f32]> = if scales.len() == 1 {
@@ -1884,15 +1906,15 @@ fn pack_linear_pieces(
                     } else {
                         let len = st.bf16_byte_len(&w_key)?;
                         let (off, dst) = builder.alloc_aligned_slice(len);
-                        st.write_bf16_into(&w_key, dst)?;
+                        if !dst.is_empty() {
+                            st.write_bf16_into(&w_key, dst)?;
+                        }
                         off
                     }
                 }
                 DType::F16 => {
                     let base = st.read_f16_bytes(&format!("{prefix}.weight"))?;
-                    let (off, dst) = builder.alloc_aligned_slice(base.len());
-                    par_copy_bytes(dst, &base);
-                    off
+                    builder.push_aligned(&base)
                 }
                 DType::F32 => {
                     let mut fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
@@ -2038,9 +2060,8 @@ fn pack_linear_pieces(
                     )
                 } else {
                     let (woff, dst_w) = builder.alloc_aligned_slice(out_features * in_features);
-                    for r in 0..out_features {
-                        dst_w[r * in_features..(r + 1) * in_features]
-                            .copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
+                    for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
+                        row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
                     }
                     let mut cropped_unsw = vec![0u8; out_features * k_blks];
                     for r in 0..out_features {
@@ -2085,10 +2106,8 @@ fn pack_linear_pieces(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, _) = ggml_type_block_info(ggml_type)?;
-            let gpu_supported = matches!(
-                ggml_type,
-                2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23
-            ) && (in_features % blk_elems == 0)
+            let gpu_supported = gguf_blocks_run_in_place(ggml_type)
+                && (in_features % blk_elems == 0)
                 && lora_pair.is_none();
             if !gpu_supported {
                 // Static LoRA merge or exotic GGUF type fallback: dequantize on CPU into Dense
@@ -2102,7 +2121,9 @@ fn pack_linear_pieces(
                 } else {
                     let len = st.bf16_byte_len(&w_key)?;
                     let (off, dst) = builder.alloc_aligned_slice(len);
-                    st.write_bf16_into(&w_key, dst)?;
+                    if !dst.is_empty() {
+                        st.write_bf16_into(&w_key, dst)?;
+                    }
                     off
                 };
                 let bias_off = if has_bias {
@@ -2146,8 +2167,10 @@ fn pack_linear_pieces(
         QuantSpec::NvFp4 { full_precision_mm } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-            // Convert ComfyUI `hi_first` -> hardware `lo_first` once at load time!
-            swap_nibbles_into(raw_q, dst_q);
+            if !dst_q.is_empty() {
+                // ComfyUI stores the high nibble first; hardware reads the low nibble first.
+                swap_nibbles_into(raw_q, dst_q);
+            }
 
             let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
             let unsw_bs = unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16);
@@ -2740,7 +2763,7 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             })
         }
         QuantSpec::Gguf { ggml_type }
-            if matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23)
+            if gguf_blocks_run_in_place(ggml_type)
                 && prefixes.iter().all(|p| {
                     matches!(st.module_quant_spec(p), Ok(QuantSpec::Gguf { ggml_type: gt }) if gt == ggml_type)
                 }) =>

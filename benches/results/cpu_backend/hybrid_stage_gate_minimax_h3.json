@@ -1,0 +1,89 @@
+{
+  "cosines": [
+    {
+      "cpu_against_cuda": 0.9982166269823138,
+      "cpu_against_fp32_reference": 0.9986346334659641,
+      "cuda_against_fp32_reference": 0.9981275773692262,
+      "quantity": "text encoder hidden states, mean over tokens"
+    },
+    {
+      "cpu_against_cuda": 0.9976204853802036,
+      "cpu_against_fp32_reference": 0.9983317164600755,
+      "cuda_against_fp32_reference": 0.9980138127633303,
+      "quantity": "refined conditioning"
+    },
+    {
+      "cpu_against_cuda": 0.9866456964640157,
+      "cpu_against_fp32_reference": 0.9985813374496986,
+      "cuda_against_fp32_reference": 0.982633644974189,
+      "quantity": "first step video velocity"
+    },
+    {
+      "cpu_against_cuda": 0.999805872413715,
+      "cpu_against_fp32_reference": 0.9998401256863586,
+      "cuda_against_fp32_reference": 0.9997331207791638,
+      "quantity": "first step audio velocity"
+    }
+  ],
+  "cpu": "AMD Ryzen Threadripper PRO 5995WX 64-Cores",
+  "cpu_text_encoder_encode_s": 7.44952116,
+  "cpu_text_encoder_load_s": 1.733323869,
+  "cuda_text_encoder_encode_s": 0.054638092,
+  "cuda_text_encoder_load_s": 5.254247697,
+  "dit_ckpt": "/home/kosin/Dinkster/Models/diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
+  "dit_load_s": 5.453603807,
+  "failed_checks": [
+    "text encoder hidden states, mean over tokens: the CPU's cosine with the FP32 reference is 0.998635, below 0.9999 (CUDA's is 0.998128)",
+    "refined conditioning: the CPU's cosine with the FP32 reference is 0.998332, below 0.9999 (CUDA's is 0.998014)",
+    "first step video velocity: the CPU's cosine with the FP32 reference is 0.998581, below 0.9999 (CUDA's is 0.982634)",
+    "first step audio velocity: the CPU's cosine with the FP32 reference is 0.999840, below 0.9999 (CUDA's is 0.999733)"
+  ],
+  "gate": "hybrid_stage_gate",
+  "host_ram_pool_after_cpu_encode": {
+    "explicit_cap_bytes": 0,
+    "held_host_bytes": 48968499200,
+    "peak_held_host_bytes": 48968499200,
+    "tier2_evicted_bytes": 0,
+    "tier2_reloaded_bytes": 0
+  },
+  "host_ram_pool_end": {
+    "explicit_cap_bytes": 0,
+    "held_host_bytes": 19511902208,
+    "peak_held_host_bytes": 82074140672,
+    "tier2_evicted_bytes": 0,
+    "tier2_reloaded_bytes": 0
+  },
+  "host_ram_pool_with_cpu_encoder_and_cuda_dit": {
+    "explicit_cap_bytes": 0,
+    "held_host_bytes": 68480401408,
+    "peak_held_host_bytes": 82074140672,
+    "tier2_evicted_bytes": 0,
+    "tier2_reloaded_bytes": 0
+  },
+  "kernel_entries_called_by_cpu_encode": [
+    "dk_cast_bf16_to_f32",
+    "dk_fa2_fwd",
+    "dk_has_cudnn_sdpa",
+    "dk_prewarm_ck_int8",
+    "dk_prewarm_fa_tma_ws",
+    "dk_prewarm_sage3_nvfp4",
+    "dk_qk_rms_rope_split_half_bf16",
+    "dk_rms_norm_bf16",
+    "dk_set_attention_workspace",
+    "dk_swiglu_bf16"
+  ],
+  "kernel_entries_unsupported": [],
+  "min_cosine": 0.9999,
+  "reference_prefix": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ramcap_T01a2779a/step1/hybrid_stage_bf16_strict.ref",
+  "rss_after_cpu_encode_bytes": 49021255680,
+  "rss_anon_after_cpu_encode_bytes": 49006071808,
+  "rss_file_after_cpu_encode_bytes": 15183872,
+  "rss_peak_bytes": 82823073792,
+  "rss_start_bytes": 91017216,
+  "rss_with_cpu_encoder_and_cuda_dit_bytes": 69393412096,
+  "status": "fail",
+  "text_encoder_ckpt": "/home/kosin/Dinkster/Models/text_encoders/ComfyUIOld-relocated/qwen3vl_32b_minimax_h3_bf16.safetensors",
+  "text_encoder_ckpt_bytes": 51506295256,
+  "threads": 128,
+  "tokens": 256
+}

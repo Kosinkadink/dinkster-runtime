@@ -561,6 +561,7 @@ pub fn run_bench_quant4(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
                 seed: 42,
                 stop_tokens: Vec::new(),
                 truncate_at_eos: false,
+                ..Default::default()
             };
             let _ = llm.generate(&prompt, &samp)?;
             let full_res = llm.generate(&prompt, &samp)?;

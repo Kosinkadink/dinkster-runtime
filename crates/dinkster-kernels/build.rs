@@ -671,6 +671,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_rocm_kernels)");
     println!("cargo:rustc-check-cfg=cfg(dk_has_metal_kernels)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/sampling.cu");
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
     println!("cargo:rerun-if-changed=cuda/implicit_conv.cu");
@@ -738,6 +739,7 @@ fn main() {
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
+        ("sampling", "cuda/sampling.cu"),
         ("quant4", "cuda/quant4.cu"),
         ("vae3d_dit_te", "cuda/vae3d_dit_te.cu"),
         ("implicit_conv", "cuda/implicit_conv.cu"),
@@ -760,6 +762,7 @@ fn main() {
         ("fa2_splitkv_align_fp16_hdim128", "cuda/fa2/fa2_splitkv_align_fp16_hdim128.cu"),
         ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
         ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
+        ("ck_convrot_fast", "cuda/ck/ops/int8_linear.cu"),
         ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
         ("ck_quant_v_int8", "cuda/ck/sage_attention/quant_v_int8.cu"),
         ("ck_sage_launcher", "cuda/ck/sage_attention/sage_attn_launcher.cu"),
@@ -882,12 +885,19 @@ fn main() {
                     let obj_path = &obj_paths_ref[idx];
                     let obj_stamp_path = out_dir_ref.join(format!("{stem}.stamp"));
                     let scope = tu_fatbin_scope(stem);
-                    let need_blackwell_blockscaled =
-                        stem == "quant4" || stem == "sage3_nvfp4" || stem == "fa_tma_ws";
+                    let need_blackwell_blockscaled = matches!(
+                        stem, "quant4" | "sage3_nvfp4" | "fa_tma_ws" | "ck_convrot_fast"
+                    );
                     let uses_tma = need_blackwell_blockscaled
                         || stem == "ck_int8_linear"
                         || stem == "ck_cutlass_int8";
-                    let scope_sfx = if fatbin { scope.stamp_suffix() } else { "" };
+                    let scope_sfx = if stem == "ck_int8_linear" {
+                        ";convrot=fast"
+                    } else if fatbin {
+                        scope.stamp_suffix()
+                    } else {
+                        ""
+                    };
                     let desired_stamp = format!(
                         "{desired_stamp_base};blkscaled={need_blackwell_blockscaled};zccpp={};wintm64={}{scope_sfx}",
                         is_windows && uses_tma,
@@ -989,6 +999,11 @@ fn main() {
                     ]);
                     if caps.has_compress_size {
                         cmd.arg("--compress-mode=size");
+                    }
+                    if stem == "ck_int8_linear" {
+                        cmd.arg("-DCOMFY_HAVE_CONVROT_BF16");
+                    } else if stem == "ck_convrot_fast" {
+                        cmd.arg("-DCOMFY_BUILD_CONVROT_FAST");
                     }
                     if fatbin {
                         match scope {

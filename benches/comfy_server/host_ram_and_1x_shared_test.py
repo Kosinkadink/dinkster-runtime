@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifies Foundation Item 1 on real MiniMax-H3 checkpoints across 2 GPUs and a 12 GiB host-RAM cap:
+"""Verifies shared MiniMax-H3 checkpoint memory across 2 GPUs and a 12 GiB host-RAM cap:
 
 1. Zero-PyTorch 2-GPU 1.0x Host-RAM Deduplication:
    Loads the 19 GiB MiniMax-H3 DiT + 3.7 GiB 36-layer ViT Video VAE across TWO GPUs
@@ -58,6 +58,11 @@ def run_2gpu_worker(ffi_lib: str, models_dir: str) -> dict:
     rss_base = read_vmrss_bytes()
     be0 = DinksterBackend(budget_gib=8.0, device_ordinal=0)
     be1 = DinksterBackend(budget_gib=8.0, device_ordinal=1)
+    # The CUDA ledger includes context overhead even before loading weights.
+    before = [
+        be.pool_stats()["context_allocated_bytes"] - be.pool_residency()["device_bytes"]
+        for be in (be0, be1)
+    ]
     be0.set_host_ram_cap_bytes(None)
     be0.reset_host_ram_pool_stats()
 
@@ -171,12 +176,25 @@ def run_2gpu_worker(ffi_lib: str, models_dir: str) -> dict:
 
     pool0 = be0.pool_stats()
     pool1 = be1.pool_stats()
+    snap0, snap1 = be0.pool_residency(), be1.pool_residency()
+    assert snap0["revision"] < snap1["revision"]
+    assert snap0["device_uuid"] != snap1["device_uuid"]
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    for snap, device in zip((snap0, snap1), visible):
+        if device.startswith("GPU-"):
+            assert snap["device_uuid"].startswith(device)
+    assert snap0["host_pool"] == snap1["host_pool"]
+    assert len({snap0["host_pool"], snap0["device_pool"], snap1["device_pool"]}) == 3
+    assert snap0["host_bytes"] == snap1["host_bytes"] == be0.host_ram_pool_stats()["held_host_bytes"]
+    for snap, pool, overhead in zip((snap0, snap1), (pool0, pool1), before):
+        assert snap["device_bytes"] == pool["context_allocated_bytes"] - overhead, (snap, pool, overhead)
 
     lib.dk_minimax_video_vae_destroy(vae1)
     lib.dk_minimax_video_vae_destroy(vae0)
     lib.dk_h3_engine_destroy(dit1)
     lib.dk_h3_engine_destroy(dit0)
     stats_after_destroy = be0.host_ram_pool_stats()
+    assert be0.pool_residency()["host_bytes"] == be1.pool_residency()["host_bytes"] == 0
     be1.close()
     be0.close()
 

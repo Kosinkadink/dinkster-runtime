@@ -11,9 +11,31 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[repr(C)]
+pub struct TokenSampling {
+    pub logits: *const c_void,
+    pub scratch: *mut c_void,
+    pub scratch_bytes: usize,
+    pub current: *mut i32,
+    pub generated: *mut i32,
+    pub step: *mut i32,
+    pub position: *mut i32,
+    pub rng: *mut u64,
+    pub vocab: i32,
+    pub max_steps: i32,
+    pub fp32: i32,
+    pub top_k: i32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition: f32,
+    pub presence: f32,
+}
+
+#[repr(C)]
 #[allow(clippy::type_complexity)]
 pub struct KernelVtable {
     pub kind: BackendKind,
+    pub sample_sorted: Option<unsafe extern "C" fn(&TokenSampling, *mut c_void) -> i32>,
     pub supports_ck_int8_sdpa: bool,
     pub supports_sol_spark_sparse: bool,
     pub has_cutlass_int8: fn() -> bool,
@@ -107,6 +129,10 @@ pub struct KernelVtable {
     pub dk_qk_rms_rope_split_half_bf16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
     pub dk_qk_rms_rope_split_half_f16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
     pub dk_qk_rms_rope_split_half_f32: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
+    pub dk_qk_rms_rope_split_half_f32_w16: unsafe fn(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void),
+    pub dk_act_f32_split: unsafe fn(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void),
+    pub dk_act_f32_to_scaled_f16: unsafe fn(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f16: *mut c_void, row_scale: *mut f32, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void),
+    pub dk_scale_rows_add_f32: unsafe fn(src: *const f32, row_scale: *const f32, bias: *const f32, dst: *mut f32, dst_stride: i64, m: i64, n: i64, beta: f32, stream: *mut c_void),
     pub dk_flash_attn_bf16: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32,
     pub dk_flash_attn_f16: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32,
     pub dk_sdpa_f32: unsafe fn(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void),
@@ -116,11 +142,17 @@ pub struct KernelVtable {
     pub dk_fa2_splitkv_decode: unsafe fn(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, kv_stride_b: i64, kv_stride_s: i64, kv_stride_h: i64, k_new: *const c_void, v_new: *const c_void, knew_stride_b: i64, knew_stride_s: i64, knew_stride_h: i64, cache_pos_dev: *const i32, out: *mut c_void, splitkv_scratch: *mut c_void, b: i32, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, num_splits_override: i32, is_bf16: i32, stream: *mut c_void) -> bool,
     pub dk_int8_gemv_convrot_fused: unsafe fn(input: *const c_void, input_dtype_code: i32, act_code: i32, act_weight: *const c_void, act_eps: f32, weight: *const c_void, weight_scales: *const c_void, bias: *const c_void, has_bias: bool, output: *mut c_void, output_dtype_code: i32, n: i64, k: i64, weight_scale_size: i64, residual: *const c_void, stream: *mut c_void) -> bool,
     pub dk_bf16_gemv_fused: unsafe fn(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void),
+    pub dk_gemv_fused_f32: unsafe fn(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void),
     pub dk_llm_embed_gather_bf16: unsafe fn(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void),
+    pub dk_llm_embed_gather_bf16_table_f32: unsafe fn(weight_bf16: *const c_void, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void),
     pub dk_qk_rms_rope_decode_bf16: unsafe fn(q_ptr: *mut c_void, k_ptr: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void),
+    pub dk_qkv_rms_rope_decode_f32_to_f16: unsafe fn(qkv: *const f32, qkv_f16: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void),
     pub dk_kv_cache_write_prefill_bf16: unsafe fn(k_src: *const c_void, v_src: *const c_void, src_row_stride: i64, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: i32, seq_len: i32, kv_width: i32, stream: *mut c_void),
     pub dk_gqa_decode_fallback_bf16: unsafe fn(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void),
+    pub dk_gqa_decode_fallback_f16: unsafe fn(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void),
+    pub dk_llm_decode_attn_f32: unsafe fn(qkv: *const f32, k_cache: *mut c_void, v_cache: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, out: *mut f32, scratch: *mut c_void, scratch_bytes: i64, max_kv_len: i32, h_q: i32, h_k: i32, head_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) -> bool,
     pub dk_llm_sample_token_bf16: unsafe fn(logits_bf16: *const c_void, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void),
+    pub dk_llm_sample_token_f32: unsafe fn(logits: *const f32, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void),
     pub dk_hadamard_quant_int8_bf16: unsafe fn(x_bf16: *const c_void, rms_w_bf16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void),
     pub dk_hadamard_quant_int8_f16: unsafe fn(x_f16: *const c_void, rms_w_f16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void),
     pub dk_int8_dequant_epilogue_bf16: unsafe fn(c_i32: *const i32, row_scales: *const f32, w_scales: *const f32, w_scale_is_scalar: i32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, m: i64, n: i64, epilogue_mode: i32, stream: *mut c_void),
@@ -217,6 +249,8 @@ pub struct KernelVtable {
     pub dk_mxfp8_gemv_fused_bf16: unsafe fn(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, w_e4m3: *const u8, scale_e8m0: *const u8, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void),
     pub dk_gguf_dequant_tile: unsafe fn(raw_blocks: *const u8, ggml_type: u32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) -> bool,
     pub dk_gguf_gemv_fused_bf16: unsafe fn(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool,
+    pub dk_gguf_gemv_fused_f32: unsafe fn(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool,
+    pub dk_gguf_gemm_f32: unsafe fn(x: *const f32, raw_blocks: *const u8, ggml_type: u32, bias_f32: *const f32, out_f32: *mut f32, out_stride: i64, m: i64, n: i64, k: i64, beta: f32, stream: *mut c_void) -> bool,
     pub dk_relu_bf16: unsafe fn(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void),
     pub dk_accum_modulated_control_bf16: unsafe fn(src_bf16: *const c_void, src_b_stride: i64, dst_bf16: *mut c_void, dst_b_stride: i64, dst_tok_offset: i64, d_lane_frame_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, src_b: i32, f: i32, h_dst: i32, w_dst: i32, c: i32, mask_f: i32, h_mask: i32, w_mask: i32, accumulate: i32, stream: *mut c_void),
     pub dk_adain_spatial_blend_bf16: unsafe fn(x_bf16: *mut c_void, x_b_stride: i64, ref_bf16: *const c_void, ref_b_stride: i64, d_lane_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, ref_b: i32, h_dst: i32, w_dst: i32, s_ref: i32, c: i32, h_mask: i32, w_mask: i32, eps: f32, stream: *mut c_void),
@@ -252,6 +286,10 @@ pub struct KernelVtable {
     pub dk_ulysses_scatter_heads_to_seq_p2p_fp8: unsafe fn(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void),
     pub dk_mgpu_allreduce_1cta_f32_to_bf16: unsafe fn(local_src_f32: *const f32, residual_bf16: *const c_void, out_bf16: *mut c_void, ring_bases_host: *const *mut c_void, local_seq_dev: *mut u64, ready_flags_dev: *mut u64, ack_flags_dev: *mut u64, rank: i32, world_size: i32, slot_stride_f32_elems: i32, count: i32, stream: *mut c_void),
     pub dk_mgpu_reduce_peers_f32_to_bf16: unsafe fn(peer_srcs_f32_host: *const *mut c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, world_size: i32, count: i64, stream: *mut c_void),
+    /// Decodes row `token_ids_dev[t]` of a `[vocab_size, dim]` table of `ggml_type` blocks into
+    /// `out_bf16[t, :]`, a token id clamped into the table. `false` when not supported.
+    pub dk_llm_embed_gather_gguf_bf16: unsafe fn(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool,
+    pub dk_llm_embed_gather_gguf_f32: unsafe fn(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool,
 }
 
 pub(crate) mod cpu_stubs {
@@ -669,6 +707,34 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_qk_rms_rope_split_half_f32_w16(_q_base: *mut c_void, _q_stride_s: i64, _k_base: *mut c_void, _k_stride_s: i64, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _seq_len: i64, _h_q: i32, _h_k: i32, _head_dim: i32, _rot_dim: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_qk_rms_rope_split_half_f32_w16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_act_f32_to_scaled_f16(_x: *const f32, _rms_w_bf16: *const c_void, _col_scale_bf16: *const c_void, _out_f16: *mut c_void, _row_scale: *mut f32, _rows: i64, _k: i64, _act_mode: i32, _rms_eps: f32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_act_f32_to_scaled_f16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_scale_rows_add_f32(_src: *const f32, _row_scale: *const f32, _bias: *const f32, _dst: *mut f32, _dst_stride: i64, _m: i64, _n: i64, _beta: f32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_scale_rows_add_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_act_f32_split(_x: *const f32, _rms_w_bf16: *const c_void, _col_scale_bf16: *const c_void, _out_f32: *mut f32, _hi_bf16: *mut c_void, _lo_bf16: *mut c_void, _rows: i64, _k: i64, _act_mode: i32, _rms_eps: f32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_act_f32_split' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_flash_attn_bf16(_q: *const c_void, _q_stride_b: i64, _q_stride_s: i64, _k: *const c_void, _k_stride_b: i64, _k_stride_s: i64, _v: *const c_void, _v_stride_b: i64, _v_stride_s: i64, _out: *mut c_void, _b: i32, _sq: i32, _skv: i32, _hq: i32, _hkv: i32, _head_dim: i32, _is_causal: i32, _stream: *mut c_void) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_flash_attn_f16(_q: *const c_void, _q_stride_b: i64, _q_stride_s: i64, _k: *const c_void, _k_stride_b: i64, _k_stride_s: i64, _v: *const c_void, _v_stride_b: i64, _v_stride_s: i64, _out: *mut c_void, _b: i32, _sq: i32, _skv: i32, _hq: i32, _hkv: i32, _head_dim: i32, _is_causal: i32, _stream: *mut c_void) -> i32 { -1 }
@@ -703,6 +769,13 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemv_fused_f32(_x: *const c_void, _x_is_f16: i32, _rms_w_bf16: *const c_void, _rms_eps: f32, _weight_bf16: *const c_void, _bias_bf16: *const c_void, _residual_f32: *const f32, _out_f32: *mut f32, _n: i32, _k: i32, _act_mode: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_gemv_fused_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_llm_embed_gather_bf16(_weight: *const c_void, _w_scales: *const f32, _w_scale_is_scalar: i32, _is_int8: i32, _convrot_group_size: i32, _token_ids_dev: *const i32, _out_bf16: *mut c_void, _num_tokens: i32, _vocab_size: i32, _dim: i32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_llm_embed_gather_bf16' is not implemented on active backend '{}'",
@@ -710,9 +783,23 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_embed_gather_bf16_table_f32(_weight_bf16: *const c_void, _token_ids_dev: *const i32, _out_f32: *mut f32, _num_tokens: i32, _vocab_size: i32, _dim: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_llm_embed_gather_bf16_table_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_qk_rms_rope_decode_bf16(_q_ptr: *mut c_void, _k_ptr: *mut c_void, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _cache_pos_dev: *const i32, _h_q: i32, _h_k: i32, _head_dim: i32, _max_seq_len: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_qk_rms_rope_decode_bf16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_qkv_rms_rope_decode_f32_to_f16(_qkv: *const f32, _qkv_f16: *mut c_void, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _cache_pos_dev: *const i32, _h_q: i32, _h_k: i32, _head_dim: i32, _max_seq_len: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_qkv_rms_rope_decode_f32_to_f16' is not implemented on active backend '{}'",
             dinkster_hal::active_thread_backend_kind().as_str()
         );
     }
@@ -731,9 +818,28 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gqa_decode_fallback_f16(_q: *const c_void, _k_cache: *mut c_void, _v_cache: *mut c_void, _k_new: *const c_void, _v_new: *const c_void, _cache_pos_dev: *const i32, _out: *mut c_void, _max_kv_len: i32, _hq: i32, _hkv: i32, _head_dim: i32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_gqa_decode_fallback_f16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_decode_attn_f32(_qkv: *const f32, _k_cache: *mut c_void, _v_cache: *mut c_void, _q_norm_w: *const c_void, _k_norm_w: *const c_void, _cos_table: *const f32, _sin_table: *const f32, _cache_pos_dev: *const i32, _out: *mut f32, _scratch: *mut c_void, _scratch_bytes: i64, _max_kv_len: i32, _h_q: i32, _h_k: i32, _head_dim: i32, _eps: f32, _add_one: i32, _stream: *mut c_void) -> bool {
+        // The backend runs the steps of a decode step's attention one by one.
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_llm_sample_token_bf16(_logits_bf16: *const c_void, _sampler_scratch_dev: *mut c_void, _cur_tok_dev: *mut i32, _gen_ids_dev: *mut i32, _step_idx_dev: *mut i32, _cache_pos_dev: *mut i32, _rng_state_dev: *mut u64, _vocab_size: i32, _max_steps: i32, _do_sample: i32, _temperature: f32, _top_k: i32, _top_p: f32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_llm_sample_token_bf16' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_sample_token_f32(_logits: *const f32, _sampler_scratch_dev: *mut c_void, _cur_tok_dev: *mut i32, _gen_ids_dev: *mut i32, _step_idx_dev: *mut i32, _cache_pos_dev: *mut i32, _rng_state_dev: *mut u64, _vocab_size: i32, _max_steps: i32, _do_sample: i32, _temperature: f32, _top_k: i32, _top_p: f32, _stream: *mut c_void) {
+        panic!(
+            "Kernel 'dk_llm_sample_token_f32' is not implemented on active backend '{}'",
             dinkster_hal::active_thread_backend_kind().as_str()
         );
     }
@@ -1377,6 +1483,20 @@ pub(crate) mod cpu_stubs {
         );
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gguf_gemv_fused_f32(_x: *const c_void, _x_is_f16: i32, _rms_w_bf16: *const c_void, _rms_eps: f32, _raw_blocks: *const u8, _ggml_type: u32, _bias_bf16: *const c_void, _residual_f32: *const f32, _out_f32: *mut f32, _n: i32, _k: i32, _act_mode: i32, _stream: *mut c_void) -> bool {
+        panic!(
+            "Kernel 'dk_gguf_gemv_fused_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gguf_gemm_f32(_x: *const f32, _raw_blocks: *const u8, _ggml_type: u32, _bias_f32: *const f32, _out_f32: *mut f32, _out_stride: i64, _m: i64, _n: i64, _k: i64, _beta: f32, _stream: *mut c_void) -> bool {
+        panic!(
+            "Kernel 'dk_gguf_gemm_f32' is not implemented on active backend '{}'",
+            dinkster_hal::active_thread_backend_kind().as_str()
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_accum_modulated_control_bf16(_src_bf16: *const c_void, _src_b_stride: i64, _dst_bf16: *mut c_void, _dst_b_stride: i64, _dst_tok_offset: i64, _d_lane_frame_scales: *const f32, _d_block_weights: *const f32, _block_idx: i32, _scalar_block_weight: f32, _d_mask_f32: *const f32, _b_lanes: i32, _src_b: i32, _f: i32, _h_dst: i32, _w_dst: i32, _c: i32, _mask_f: i32, _h_mask: i32, _w_mask: i32, _accumulate: i32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_accum_modulated_control_bf16' is not implemented on active backend '{}'",
@@ -1481,10 +1601,15 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_mgpu_allreduce_1cta_f32_to_bf16(_ls: *const f32, _rb: *const c_void, _ob: *mut c_void, _rbh: *const *mut c_void, _lsd: *mut u64, _rfd: *mut u64, _afd: *mut u64, _r: i32, _ws: i32, _ss: i32, _c: i32, _st: *mut c_void) {}
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_mgpu_reduce_peers_f32_to_bf16(_ps: *const *mut c_void, _rb: *const c_void, _ob: *mut c_void, _ws: i32, _c: i64, _st: *mut c_void) {}
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_embed_gather_gguf_bf16(_raw_blocks: *const u8, _ggml_type: u32, _token_ids_dev: *const i32, _out_bf16: *mut c_void, _num_tokens: i32, _vocab_size: i32, _dim: i32, _stream: *mut c_void) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_llm_embed_gather_gguf_f32(_raw_blocks: *const u8, _ggml_type: u32, _token_ids_dev: *const i32, _out_f32: *mut f32, _num_tokens: i32, _vocab_size: i32, _dim: i32, _stream: *mut c_void) -> bool { false }
 }
 
 pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    sample_sorted: None,
     supports_ck_int8_sdpa: false,
     supports_sol_spark_sparse: false,
     has_cutlass_int8: cpu_stubs::has_cutlass_int8,
@@ -1546,6 +1671,10 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_qk_rms_rope_split_half_bf16: cpu_stubs::dk_qk_rms_rope_split_half_bf16,
     dk_qk_rms_rope_split_half_f16: cpu_stubs::dk_qk_rms_rope_split_half_f16,
     dk_qk_rms_rope_split_half_f32: cpu_stubs::dk_qk_rms_rope_split_half_f32,
+    dk_qk_rms_rope_split_half_f32_w16: cpu_stubs::dk_qk_rms_rope_split_half_f32_w16,
+    dk_act_f32_split: cpu_stubs::dk_act_f32_split,
+    dk_act_f32_to_scaled_f16: cpu_stubs::dk_act_f32_to_scaled_f16,
+    dk_scale_rows_add_f32: cpu_stubs::dk_scale_rows_add_f32,
     dk_flash_attn_bf16: cpu_stubs::dk_flash_attn_bf16,
     dk_flash_attn_f16: cpu_stubs::dk_flash_attn_f16,
     dk_sdpa_f32: cpu_stubs::dk_sdpa_f32,
@@ -1555,11 +1684,17 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_fa2_splitkv_decode: cpu_stubs::dk_fa2_splitkv_decode,
     dk_int8_gemv_convrot_fused: cpu_stubs::dk_int8_gemv_convrot_fused,
     dk_bf16_gemv_fused: cpu_stubs::dk_bf16_gemv_fused,
+    dk_gemv_fused_f32: cpu_stubs::dk_gemv_fused_f32,
     dk_llm_embed_gather_bf16: cpu_stubs::dk_llm_embed_gather_bf16,
+    dk_llm_embed_gather_bf16_table_f32: cpu_stubs::dk_llm_embed_gather_bf16_table_f32,
     dk_qk_rms_rope_decode_bf16: cpu_stubs::dk_qk_rms_rope_decode_bf16,
+    dk_qkv_rms_rope_decode_f32_to_f16: cpu_stubs::dk_qkv_rms_rope_decode_f32_to_f16,
     dk_kv_cache_write_prefill_bf16: cpu_stubs::dk_kv_cache_write_prefill_bf16,
     dk_gqa_decode_fallback_bf16: cpu_stubs::dk_gqa_decode_fallback_bf16,
+    dk_gqa_decode_fallback_f16: cpu_stubs::dk_gqa_decode_fallback_f16,
+    dk_llm_decode_attn_f32: cpu_stubs::dk_llm_decode_attn_f32,
     dk_llm_sample_token_bf16: cpu_stubs::dk_llm_sample_token_bf16,
+    dk_llm_sample_token_f32: cpu_stubs::dk_llm_sample_token_f32,
     dk_hadamard_quant_int8_bf16: cpu_stubs::dk_hadamard_quant_int8_bf16,
     dk_hadamard_quant_int8_f16: cpu_stubs::dk_hadamard_quant_int8_f16,
     dk_int8_dequant_epilogue_bf16: cpu_stubs::dk_int8_dequant_epilogue_bf16,
@@ -1656,6 +1791,8 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_mxfp8_gemv_fused_bf16: cpu_stubs::dk_mxfp8_gemv_fused_bf16,
     dk_gguf_dequant_tile: cpu_stubs::dk_gguf_dequant_tile,
     dk_gguf_gemv_fused_bf16: cpu_stubs::dk_gguf_gemv_fused_bf16,
+    dk_gguf_gemv_fused_f32: cpu_stubs::dk_gguf_gemv_fused_f32,
+    dk_gguf_gemm_f32: cpu_stubs::dk_gguf_gemm_f32,
     dk_relu_bf16: cpu_stubs::dk_relu_bf16,
     dk_accum_modulated_control_bf16: cpu_stubs::dk_accum_modulated_control_bf16,
     dk_adain_spatial_blend_bf16: cpu_stubs::dk_adain_spatial_blend_bf16,
@@ -1691,6 +1828,8 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_ulysses_scatter_heads_to_seq_p2p_fp8: cpu_stubs::dk_ulysses_scatter_heads_to_seq_p2p_fp8,
     dk_mgpu_allreduce_1cta_f32_to_bf16: cpu_stubs::dk_mgpu_allreduce_1cta_f32_to_bf16,
     dk_mgpu_reduce_peers_f32_to_bf16: cpu_stubs::dk_mgpu_reduce_peers_f32_to_bf16,
+    dk_llm_embed_gather_gguf_bf16: cpu_stubs::dk_llm_embed_gather_gguf_bf16,
+    dk_llm_embed_gather_gguf_f32: cpu_stubs::dk_llm_embed_gather_gguf_f32,
 };
 
 #[cfg(dk_has_cuda_kernels)]
@@ -1698,6 +1837,7 @@ mod cuda_ffi {
     use super::*;
     #[allow(improper_ctypes)]
     extern "C" {
+        fn dk_cuda_sample_sorted(params: &TokenSampling, stream: *mut c_void) -> i32;
         fn dk_cutlass_fallback_workspace_bytes() -> u64;
         fn dk_cutlass_workspace_probe_begin();
         fn dk_cutlass_workspace_probe_end() -> usize;
@@ -1715,6 +1855,8 @@ mod cuda_ffi {
         fn dk_ulysses_scatter_heads_to_seq_p2p_fp8(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
         fn dk_mgpu_allreduce_1cta_f32_to_bf16(local_src_f32: *const f32, residual_bf16: *const c_void, out_bf16: *mut c_void, ring_bases_host: *const *mut c_void, local_seq_dev: *mut u64, ready_flags_dev: *mut u64, ack_flags_dev: *mut u64, rank: i32, world_size: i32, slot_stride_f32_elems: i32, count: i32, stream: *mut c_void);
         fn dk_mgpu_reduce_peers_f32_to_bf16(peer_srcs_f32_host: *const *mut c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, world_size: i32, count: i64, stream: *mut c_void);
+        fn dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool;
+        fn dk_llm_embed_gather_gguf_f32(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool;
         fn cutlass_int8_selected_config(m: i64, n: i64, k: i64) -> i32;
         fn dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize);
         fn launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
@@ -1771,6 +1913,10 @@ mod cuda_ffi {
         fn dk_qk_rms_rope_split_half_bf16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
         fn dk_qk_rms_rope_split_half_f16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
         fn dk_qk_rms_rope_split_half_f32(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        fn dk_qk_rms_rope_split_half_f32_w16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        fn dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void);
+        fn dk_act_f32_to_scaled_f16(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f16: *mut c_void, row_scale: *mut f32, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void);
+        fn dk_scale_rows_add_f32(src: *const f32, row_scale: *const f32, bias: *const f32, dst: *mut f32, dst_stride: i64, m: i64, n: i64, beta: f32, stream: *mut c_void);
         fn dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         fn dk_flash_attn_f16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         fn dk_sdpa_f32(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void);
@@ -1780,11 +1926,17 @@ mod cuda_ffi {
         fn dk_fa2_splitkv_decode(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, kv_stride_b: i64, kv_stride_s: i64, kv_stride_h: i64, k_new: *const c_void, v_new: *const c_void, knew_stride_b: i64, knew_stride_s: i64, knew_stride_h: i64, cache_pos_dev: *const i32, out: *mut c_void, splitkv_scratch: *mut c_void, b: i32, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, num_splits_override: i32, is_bf16: i32, stream: *mut c_void) -> bool;
         fn dk_int8_gemv_convrot_fused(input: *const c_void, input_dtype_code: i32, act_code: i32, act_weight: *const c_void, act_eps: f32, weight: *const c_void, weight_scales: *const c_void, bias: *const c_void, has_bias: bool, output: *mut c_void, output_dtype_code: i32, n: i64, k: i64, weight_scale_size: i64, residual: *const c_void, stream: *mut c_void) -> bool;
         fn dk_bf16_gemv_fused(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
+        fn dk_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
         fn dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void);
+        fn dk_llm_embed_gather_bf16_table_f32(weight_bf16: *const c_void, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void);
         fn dk_qk_rms_rope_decode_bf16(q_ptr: *mut c_void, k_ptr: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        fn dk_qkv_rms_rope_decode_f32_to_f16(qkv: *const f32, qkv_f16: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void);
         fn dk_kv_cache_write_prefill_bf16(k_src: *const c_void, v_src: *const c_void, src_row_stride: i64, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: i32, seq_len: i32, kv_width: i32, stream: *mut c_void);
         fn dk_gqa_decode_fallback_bf16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void);
+        fn dk_gqa_decode_fallback_f16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void);
+        fn dk_llm_decode_attn_f32(qkv: *const f32, k_cache: *mut c_void, v_cache: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, out: *mut f32, scratch: *mut c_void, scratch_bytes: i64, max_kv_len: i32, h_q: i32, h_k: i32, head_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) -> bool;
         fn dk_llm_sample_token_bf16(logits_bf16: *const c_void, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void);
+        fn dk_llm_sample_token_f32(logits: *const f32, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void);
         fn dk_hadamard_quant_int8_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
         fn dk_hadamard_quant_int8_f16(x_f16: *const c_void, rms_w_f16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
         fn dk_int8_dequant_epilogue_bf16(c_i32: *const i32, row_scales: *const f32, w_scales: *const f32, w_scale_is_scalar: i32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, m: i64, n: i64, epilogue_mode: i32, stream: *mut c_void);
@@ -1881,6 +2033,7 @@ mod cuda_ffi {
         fn dk_mxfp8_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, w_e4m3: *const u8, scale_e8m0: *const u8, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
         fn dk_gguf_dequant_tile(raw_blocks: *const u8, ggml_type: u32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) -> bool;
         fn dk_gguf_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool;
+        fn dk_gguf_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool;
         fn dk_relu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void);
         fn dk_accum_modulated_control_bf16(src_bf16: *const c_void, src_b_stride: i64, dst_bf16: *mut c_void, dst_b_stride: i64, dst_tok_offset: i64, d_lane_frame_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, src_b: i32, f: i32, h_dst: i32, w_dst: i32, c: i32, mask_f: i32, h_mask: i32, w_mask: i32, accumulate: i32, stream: *mut c_void);
         fn dk_adain_spatial_blend_bf16(x_bf16: *mut c_void, x_b_stride: i64, ref_bf16: *const c_void, ref_b_stride: i64, d_lane_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, ref_b: i32, h_dst: i32, w_dst: i32, s_ref: i32, c: i32, h_mask: i32, w_mask: i32, eps: f32, stream: *mut c_void);
@@ -2069,6 +2222,18 @@ mod cuda_ffi {
     unsafe fn w_dk_qk_rms_rope_split_half_f32(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_split_half_f32(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_qk_rms_rope_split_half_f32_w16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_split_half_f32_w16(q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_act_f32_split(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f32: *mut f32, hi_bf16: *mut c_void, lo_bf16: *mut c_void, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void) { dk_act_f32_split(x, rms_w_bf16, col_scale_bf16, out_f32, hi_bf16, lo_bf16, rows, k, act_mode, rms_eps, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_act_f32_to_scaled_f16(x: *const f32, rms_w_bf16: *const c_void, col_scale_bf16: *const c_void, out_f16: *mut c_void, row_scale: *mut f32, rows: i64, k: i64, act_mode: i32, rms_eps: f32, stream: *mut c_void) { dk_act_f32_to_scaled_f16(x, rms_w_bf16, col_scale_bf16, out_f16, row_scale, rows, k, act_mode, rms_eps, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_scale_rows_add_f32(src: *const f32, row_scale: *const f32, bias: *const f32, dst: *mut f32, dst_stride: i64, m: i64, n: i64, beta: f32, stream: *mut c_void) { dk_scale_rows_add_f32(src, row_scale, bias, dst, dst_stride, m, n, beta, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32 { dk_flash_attn_bf16(q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out, b, sq, skv, hq, hkv, head_dim, is_causal, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -2096,10 +2261,19 @@ mod cuda_ffi {
     unsafe fn w_dk_bf16_gemv_fused(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) { dk_bf16_gemv_fused(x_bf16, rms_w_bf16, rms_eps, weight_bf16, bias_bf16, residual_bf16, out_bf16, n, k, act_mode, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) { dk_gemv_fused_f32(x, x_is_f16, rms_w_bf16, rms_eps, weight_bf16, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) { dk_llm_embed_gather_bf16(weight, w_scales, w_scale_is_scalar, is_int8, convrot_group_size, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_llm_embed_gather_bf16_table_f32(weight_bf16: *const c_void, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) { dk_llm_embed_gather_bf16_table_f32(weight_bf16, token_ids_dev, out_f32, num_tokens, vocab_size, dim, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_qk_rms_rope_decode_bf16(q_ptr: *mut c_void, k_ptr: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qk_rms_rope_decode_bf16(q_ptr, k_ptr, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, h_q, h_k, head_dim, max_seq_len, eps, add_one, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_qkv_rms_rope_decode_f32_to_f16(qkv: *const f32, qkv_f16: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void) { dk_qkv_rms_rope_decode_f32_to_f16(qkv, qkv_f16, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, h_q, h_k, head_dim, max_seq_len, eps, add_one, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_kv_cache_write_prefill_bf16(k_src: *const c_void, v_src: *const c_void, src_row_stride: i64, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: i32, seq_len: i32, kv_width: i32, stream: *mut c_void) { dk_kv_cache_write_prefill_bf16(k_src, v_src, src_row_stride, k_cache, v_cache, start_pos, seq_len, kv_width, stream) }
@@ -2108,7 +2282,16 @@ mod cuda_ffi {
     unsafe fn w_dk_gqa_decode_fallback_bf16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void) { dk_gqa_decode_fallback_bf16(q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out, max_kv_len, hq, hkv, head_dim, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_gqa_decode_fallback_f16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void) { dk_gqa_decode_fallback_f16(q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out, max_kv_len, hq, hkv, head_dim, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_llm_decode_attn_f32(qkv: *const f32, k_cache: *mut c_void, v_cache: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, out: *mut f32, scratch: *mut c_void, scratch_bytes: i64, max_kv_len: i32, h_q: i32, h_k: i32, head_dim: i32, eps: f32, add_one: i32, stream: *mut c_void) -> bool { dk_llm_decode_attn_f32(qkv, k_cache, v_cache, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev, out, scratch, scratch_bytes, max_kv_len, h_q, h_k, head_dim, eps, add_one, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_llm_sample_token_bf16(logits_bf16: *const c_void, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void) { dk_llm_sample_token_bf16(logits_bf16, sampler_scratch_dev, cur_tok_dev, gen_ids_dev, step_idx_dev, cache_pos_dev, rng_state_dev, vocab_size, max_steps, do_sample, temperature, top_k, top_p, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_llm_sample_token_f32(logits: *const f32, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void) { dk_llm_sample_token_f32(logits, sampler_scratch_dev, cur_tok_dev, gen_ids_dev, step_idx_dev, cache_pos_dev, rng_state_dev, vocab_size, max_steps, do_sample, temperature, top_k, top_p, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_hadamard_quant_int8_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void) { dk_hadamard_quant_int8_bf16(x_bf16, rms_w_bf16, q_out, row_scales, m, k, group_size, act_mode, rms_eps, stream) }
@@ -2399,6 +2582,14 @@ mod cuda_ffi {
     unsafe fn w_dk_gguf_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool { dk_gguf_gemv_fused_bf16(x_bf16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_bf16, out_bf16, n, k, act_mode, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_gguf_gemv_fused_f32(x: *const c_void, x_is_f16: i32, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_f32: *const f32, out_f32: *mut f32, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool { dk_gguf_gemv_fused_f32(x, x_is_f16, rms_w_bf16, rms_eps, raw_blocks, ggml_type, bias_bf16, residual_f32, out_f32, n, k, act_mode, stream) }
+    // A GPU decodes a tile of rows with `dk_gguf_dequant_tile` and multiplies it with the
+    // device's GEMM, so this declines.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_gguf_gemm_f32(_x: *const f32, _raw_blocks: *const u8, _ggml_type: u32, _bias_f32: *const f32, _out_f32: *mut f32, _out_stride: i64, _m: i64, _n: i64, _k: i64, _beta: f32, _stream: *mut c_void) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_relu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void) { dk_relu_bf16(x_bf16, out_bf16, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -2635,9 +2826,16 @@ mod cuda_ffi {
     unsafe fn w_dk_mgpu_reduce_peers_f32_to_bf16(ps: *const *mut c_void, rb: *const c_void, ob: *mut c_void, ws: i32, c: i64, st: *mut c_void) {
         dk_mgpu_reduce_peers_f32_to_bf16(ps, rb, ob, ws, c, st)
     }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_llm_embed_gather_gguf_bf16(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool { dk_llm_embed_gather_gguf_bf16(raw_blocks, ggml_type, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_llm_embed_gather_gguf_f32(raw_blocks: *const u8, ggml_type: u32, token_ids_dev: *const i32, out_f32: *mut f32, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) -> bool { dk_llm_embed_gather_gguf_f32(raw_blocks, ggml_type, token_ids_dev, out_f32, num_tokens, vocab_size, dim, stream) }
 
     pub static VTABLE: KernelVtable = KernelVtable {
         kind: BackendKind::Cuda,
+        sample_sorted: Some(dk_cuda_sample_sorted),
         supports_ck_int8_sdpa: true,
         supports_sol_spark_sparse: true,
         has_cutlass_int8: cuda_has_cutlass_int8,
@@ -2699,6 +2897,10 @@ mod cuda_ffi {
         dk_qk_rms_rope_split_half_bf16: w_dk_qk_rms_rope_split_half_bf16,
         dk_qk_rms_rope_split_half_f16: w_dk_qk_rms_rope_split_half_f16,
         dk_qk_rms_rope_split_half_f32: w_dk_qk_rms_rope_split_half_f32,
+        dk_qk_rms_rope_split_half_f32_w16: w_dk_qk_rms_rope_split_half_f32_w16,
+        dk_act_f32_split: w_dk_act_f32_split,
+        dk_act_f32_to_scaled_f16: w_dk_act_f32_to_scaled_f16,
+        dk_scale_rows_add_f32: w_dk_scale_rows_add_f32,
         dk_flash_attn_bf16: w_dk_flash_attn_bf16,
         dk_flash_attn_f16: w_dk_flash_attn_f16,
         dk_sdpa_f32: w_dk_sdpa_f32,
@@ -2708,11 +2910,17 @@ mod cuda_ffi {
         dk_fa2_splitkv_decode: w_dk_fa2_splitkv_decode,
         dk_int8_gemv_convrot_fused: w_dk_int8_gemv_convrot_fused,
         dk_bf16_gemv_fused: w_dk_bf16_gemv_fused,
+        dk_gemv_fused_f32: w_dk_gemv_fused_f32,
         dk_llm_embed_gather_bf16: w_dk_llm_embed_gather_bf16,
+        dk_llm_embed_gather_bf16_table_f32: w_dk_llm_embed_gather_bf16_table_f32,
         dk_qk_rms_rope_decode_bf16: w_dk_qk_rms_rope_decode_bf16,
+        dk_qkv_rms_rope_decode_f32_to_f16: w_dk_qkv_rms_rope_decode_f32_to_f16,
         dk_kv_cache_write_prefill_bf16: w_dk_kv_cache_write_prefill_bf16,
         dk_gqa_decode_fallback_bf16: w_dk_gqa_decode_fallback_bf16,
+        dk_gqa_decode_fallback_f16: w_dk_gqa_decode_fallback_f16,
+        dk_llm_decode_attn_f32: w_dk_llm_decode_attn_f32,
         dk_llm_sample_token_bf16: w_dk_llm_sample_token_bf16,
+        dk_llm_sample_token_f32: w_dk_llm_sample_token_f32,
         dk_hadamard_quant_int8_bf16: w_dk_hadamard_quant_int8_bf16,
         dk_hadamard_quant_int8_f16: w_dk_hadamard_quant_int8_f16,
         dk_int8_dequant_epilogue_bf16: w_dk_int8_dequant_epilogue_bf16,
@@ -2809,6 +3017,8 @@ mod cuda_ffi {
         dk_mxfp8_gemv_fused_bf16: w_dk_mxfp8_gemv_fused_bf16,
         dk_gguf_dequant_tile: w_dk_gguf_dequant_tile,
         dk_gguf_gemv_fused_bf16: w_dk_gguf_gemv_fused_bf16,
+        dk_gguf_gemv_fused_f32: w_dk_gguf_gemv_fused_f32,
+        dk_gguf_gemm_f32: w_dk_gguf_gemm_f32,
         dk_relu_bf16: w_dk_relu_bf16,
         dk_accum_modulated_control_bf16: w_dk_accum_modulated_control_bf16,
         dk_adain_spatial_blend_bf16: w_dk_adain_spatial_blend_bf16,
@@ -2844,6 +3054,8 @@ mod cuda_ffi {
         dk_ulysses_scatter_heads_to_seq_p2p_fp8: w_dk_ulysses_scatter_heads_to_seq_p2p_fp8,
         dk_mgpu_allreduce_1cta_f32_to_bf16: w_dk_mgpu_allreduce_1cta_f32_to_bf16,
         dk_mgpu_reduce_peers_f32_to_bf16: w_dk_mgpu_reduce_peers_f32_to_bf16,
+        dk_llm_embed_gather_gguf_bf16: w_dk_llm_embed_gather_gguf_bf16,
+        dk_llm_embed_gather_gguf_f32: w_dk_llm_embed_gather_gguf_f32,
     };
 }
 
@@ -4576,6 +4788,69 @@ mod vulkan_vtable {
     };
 }
 
+/// The CPU backend's kernels: the entries in `crate::cpu::IMPLEMENTED`, and the stub for
+/// every other entry.
+pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
+    kind: BackendKind::Cpu,
+    sample_sorted: Some(crate::cpu::sample_sorted),
+    dk_gguf_gemm_f32: crate::cpu::dk_gguf_gemm_f32,
+    dk_llm_embed_gather_gguf_f32: crate::cpu::dk_llm_embed_gather_gguf_f32,
+    dk_llm_embed_gather_bf16_table_f32: crate::cpu::dk_llm_embed_gather_bf16_table_f32,
+    dk_llm_sample_token_f32: crate::cpu::dk_llm_sample_token_f32,
+    dk_gqa_decode_fallback_f16: crate::cpu::dk_gqa_decode_fallback_f16,
+    dk_qkv_rms_rope_decode_f32_to_f16: crate::cpu::dk_qkv_rms_rope_decode_f32_to_f16,
+    dk_gguf_gemv_fused_f32: crate::cpu::dk_gguf_gemv_fused_f32,
+    dk_gemv_fused_f32: crate::cpu::dk_gemv_fused_f32,
+    dk_cast_f32_to_f16: crate::cpu::dk_cast_f32_to_f16,
+    dk_cast_f16_to_bf16: crate::cpu::dk_cast_f16_to_bf16,
+    dk_cast_f16_to_f32: crate::cpu::dk_cast_f16_to_f32,
+    dk_add_inplace_f32: crate::cpu::dk_add_inplace_f32,
+    dk_act_f32_split: crate::cpu::dk_act_f32_split,
+    dk_qk_rms_rope_split_half_f32_w16: crate::cpu::dk_qk_rms_rope_split_half_f32_w16,
+    dk_swiglu_bf16: crate::cpu::dk_swiglu_bf16,
+    dk_add_inplace_bf16: crate::cpu::dk_add_inplace_bf16,
+    dk_scaled_add_bf16: crate::cpu::dk_scaled_add_bf16,
+    dk_rms_norm_bf16: crate::cpu::dk_rms_norm_bf16,
+    dk_qk_rms_rope_split_half_bf16: crate::cpu::dk_qk_rms_rope_split_half_bf16,
+    dk_fa2_fwd: crate::cpu::dk_fa2_fwd,
+    dk_bf16_gemv_fused: crate::cpu::dk_bf16_gemv_fused,
+    dk_llm_embed_gather_bf16: crate::cpu::dk_llm_embed_gather_bf16,
+    dk_qk_rms_rope_decode_bf16: crate::cpu::dk_qk_rms_rope_decode_bf16,
+    dk_kv_cache_write_prefill_bf16: crate::cpu::dk_kv_cache_write_prefill_bf16,
+    dk_gqa_decode_fallback_bf16: crate::cpu::dk_gqa_decode_fallback_bf16,
+    dk_llm_sample_token_bf16: crate::cpu::dk_llm_sample_token_bf16,
+    dk_copy_2d_strided_bf16: crate::cpu::dk_copy_2d_strided_bf16,
+    dk_gguf_dequant_tile: crate::cpu::dk_gguf_dequant_tile,
+    dk_gguf_gemv_fused_bf16: crate::cpu::dk_gguf_gemv_fused_bf16,
+    dk_llm_embed_gather_gguf_bf16: crate::cpu::dk_llm_embed_gather_gguf_bf16,
+    dk_accum_modulated_control_bf16: crate::cpu::dk_accum_modulated_control_bf16,
+    dk_add_emb_nhwc_bf16: crate::cpu::dk_add_emb_nhwc_bf16,
+    dk_avgpool2x_nhwc_bf16: crate::cpu::dk_avgpool2x_nhwc_bf16,
+    dk_bias_add_residual_bf16: crate::cpu::dk_bias_add_residual_bf16,
+    dk_cast_bf16_to_f32: crate::cpu::dk_cast_bf16_to_f32,
+    dk_concat_last_dim_bf16: crate::cpu::dk_concat_last_dim_bf16,
+    dk_gated_residual_adaln_bf16: crate::cpu::dk_gated_residual_adaln_bf16,
+    dk_geglu_bf16: crate::cpu::dk_geglu_bf16,
+    dk_groupnorm_silu_nhwc_bf16: crate::cpu::dk_groupnorm_silu_nhwc_bf16,
+    dk_im2col_2d_slice_nhwc_bf16: crate::cpu::dk_im2col_2d_slice_nhwc_bf16,
+    dk_layer_norm_bf16: crate::cpu::dk_layer_norm_bf16,
+    dk_layernorm_adaln_bf16: crate::cpu::dk_layernorm_adaln_bf16,
+    dk_masked_biased_sdpa_bf16: crate::cpu::dk_masked_biased_sdpa_bf16,
+    dk_nchw_to_nhwc_bf16: crate::cpu::dk_nchw_to_nhwc_bf16,
+    dk_nhwc_bf16_to_nchw: crate::cpu::dk_nhwc_bf16_to_nchw,
+    dk_flux_mlp_act_strided_bf16: crate::cpu::dk_flux_mlp_act_strided_bf16,
+    dk_gelu_exact_bf16: crate::cpu::dk_gelu_exact_bf16,
+    dk_gelu_tanh_bf16: crate::cpu::dk_gelu_tanh_bf16,
+    dk_quick_gelu_bf16: crate::cpu::dk_quick_gelu_bf16,
+    dk_relu_bf16: crate::cpu::dk_relu_bf16,
+    dk_rms_rope_2x2_strided_bf16: crate::cpu::dk_rms_rope_2x2_strided_bf16,
+    dk_silu_bf16: crate::cpu::dk_silu_bf16,
+    dk_softmax_rows_bf16: crate::cpu::dk_softmax_rows_bf16,
+    dk_transpose_to_bf16: crate::cpu::dk_transpose_to_bf16,
+    dk_upsample2x_nearest_nhwc_bf16: crate::cpu::dk_upsample2x_nearest_nhwc_bf16,
+    ..CPU_STUB_KERNEL_VTABLE
+};
+
 static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
     // 0: Cuda
     {
@@ -4633,7 +4908,7 @@ static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
         }
     },
     // 5: Cpu
-    AtomicPtr::new((&CPU_STUB_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
+    AtomicPtr::new((&CPU_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
 ];
 
 pub unsafe fn install_external_kernel_vtable(kind: BackendKind, vtable: &'static KernelVtable) {

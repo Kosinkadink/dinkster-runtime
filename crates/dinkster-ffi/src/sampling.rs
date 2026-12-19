@@ -1,0 +1,459 @@
+use crate::{
+    assigned_backends, cstr_to_str, diffusion_handle, parse_window_spec, set_err, window_layers,
+    DkBackendHandle, DkDiffusionHandle,
+};
+use anyhow::{ensure, Context, Result};
+use dinkster_models::{
+    minimax_h3::{latent_pixel_starts, simple_scheduler_sigmas, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
+    unified::{
+        ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
+        DiffusionTensorShape, H3UnifiedCondExt,
+        UniversalMultiGpuEngine,
+    },
+};
+use dinkster_samplers::{
+    multigpu::MultiGpuDiffusionMode,
+    torch_cpu_rng::{apply_freenoise, prepare_multistream_seed_noise_f32},
+    CFGGuider, FixedPrefix, SamplerKind,
+};
+use std::ffi::c_char;
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_control_layout(path: *const c_char, layout: &mut [usize; 3]) -> usize {
+    use dinkster_models::dit_control::MiniMaxH3FunControlEngine;
+    match cstr_to_str(path).and_then(|p| MiniMaxH3FunControlEngine::host_capacity(p.as_ref())) {
+        Ok((size, blocks, scratch, modulation)) => {
+            *layout = [blocks, scratch, modulation];
+            size
+        }
+        Err(e) => {
+            set_err(&e);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_lora_host_capacity(path: *const c_char) -> usize {
+    match cstr_to_str(path).and_then(|p| dinkster_models::minimax_h3::lora_host_capacity(p.as_ref())) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            set_err(&e);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_with_adapters(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    checkpoint: *const c_char,
+    adapters: *const c_char,
+) -> *mut DkDiffusionHandle {
+    diffusion_handle(
+        assigned_backends(handles, count).and_then(|backends| {
+            let files = serde_json::from_str(cstr_to_str(adapters)?)?;
+            UniversalMultiGpuEngine::spawn_on_backends(backends, cstr_to_str(checkpoint)?)?
+                .with_static_loras(files)
+        }),
+        DiffusionFamilyKind::MiniMaxH3,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_add_replica(
+    handle: &mut DkDiffusionHandle,
+    backend: &DkBackendHandle,
+) -> i32 {
+    match handle.engine.add_replica(backend.backend.clone()) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[repr(C)]
+pub struct DkH3Image {
+    data: *const f32,
+    len: usize,
+    height: usize,
+    width: usize,
+}
+
+#[repr(C)]
+pub struct DkH3Audio {
+    data: *const f32,
+    len: usize,
+}
+
+#[repr(C)]
+pub struct DkH3Prompt {
+    data: *const f32,
+    len: usize,
+    tags: *const u8,
+    tag_count: usize,
+    images: *const DkH3Image,
+    image_count: usize,
+    audio: *const DkH3Audio,
+    audio_count: usize,
+}
+
+unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<DiffusionConditioning> {
+    let DkH3Prompt {
+        data: ptr,
+        len,
+        tags,
+        tag_count,
+        images,
+        image_count,
+        audio,
+        audio_count,
+    } = *prompt;
+    ensure!(
+        !ptr.is_null() && len > 0 && len % width == 0,
+        "Expected nonempty text rows of width {width}"
+    );
+    let mut cond = DiffusionConditioning::new(
+        std::slice::from_raw_parts(ptr, len).to_vec(),
+        1,
+        len / width,
+        width,
+    );
+    if tag_count != 0 {
+        ensure!(
+            !tags.is_null() && tag_count == len / width,
+            "Expected one tag per prompt row"
+        );
+        let tags = std::slice::from_raw_parts(tags, tag_count);
+        ensure!(
+            tags.iter().all(|&tag| tag <= 1),
+            "Expected vision or text tags"
+        );
+        cond = cond.with_h3_ext(H3UnifiedCondExt {
+            token_tags: Some(std::sync::Arc::new(
+                tags.iter().copied().map(i64::from).collect(),
+            )),
+            ..Default::default()
+        });
+    }
+    if image_count != 0 {
+        ensure!(!images.is_null() && image_count <= 9, "Expected up to nine MiniMax images");
+        let ext = cond.h3_ext.get_or_insert_with(Default::default);
+        let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+        h3.seed = seed;
+        for image in std::slice::from_raw_parts(images, image_count) {
+            ensure!(
+                !image.data.is_null() && image.len > 0
+                    && image.height.checked_mul(image.width).and_then(|n| n.checked_mul(24)) == Some(image.len),
+                "Invalid MiniMax reference image latent"
+            );
+            h3.refs.push(H3RefBlock {
+                video_latent: Some(std::slice::from_raw_parts(image.data, image.len).to_vec()),
+                latent_h: image.height,
+                latent_w: image.width,
+                ..Default::default()
+            });
+        }
+    }
+    if audio_count != 0 {
+        ensure!(!audio.is_null() && audio_count <= 3, "Expected up to three MiniMax audio references");
+        let ext = cond.h3_ext.get_or_insert_with(Default::default);
+        let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+        h3.seed = seed;
+        for clip in std::slice::from_raw_parts(audio, audio_count) {
+            ensure!(
+                !clip.data.is_null() && clip.len > 0 && clip.len % 64 == 0,
+                "Invalid MiniMax stereo reference latent"
+            );
+            h3.refs.push(H3RefBlock {
+                kind: H3RefKind::Audio,
+                audio_latent: Some(std::slice::from_raw_parts(clip.data, clip.len).to_vec()),
+                ref_audio_t: clip.len / 64,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(cond)
+}
+
+/// Native AV requests supply negative conditioning whenever CFG differs from one.
+#[no_mangle]
+pub extern "C" fn dk_h3_sampling_ranks(
+    available: usize,
+    steps: usize,
+    cfg: f32,
+    windows: *const c_char,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+) -> usize {
+    let result = crate::parse_ffi_window_plan(windows).and_then(|layers| {
+        ensure!(
+            available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
+            "Invalid device count, steps or CFG"
+        );
+        dinkster_models::unified::automatic_av_ranks(
+            DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
+            audio_frames,
+            steps,
+            cfg,
+            cfg != 1.0,
+            &layers,
+            available,
+        )
+    });
+    result.unwrap_or_else(|e| {
+        set_err(&e);
+        0
+    })
+}
+
+/// Each guide points to one normalized [24, height, width] frame at the target resolution.
+#[repr(C)]
+pub struct DkFrameGuide {
+    frame: usize,
+    data: *const f32,
+    len: usize,
+}
+
+#[repr(C)]
+pub struct DkH3Control {
+    checkpoint: *const c_char,
+    data: *const f32,
+    len: usize,
+    channels: usize,
+    strength: f32,
+    start: f32,
+    end: f32,
+}
+
+/// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
+/// The cancellation probe may run on any sampling rank until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
+    handle: *mut DkDiffusionHandle,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    windows: *const c_char,
+    positive: &DkH3Prompt,
+    negative: *const DkH3Prompt,
+    guides: *const DkFrameGuide,
+    guide_count: usize,
+    controls: *const DkH3Control,
+    control_count: usize,
+    video_prefix: *const f32,
+    video_prefix_len: usize,
+    audio_prefix: *const f32,
+    audio_prefix_len: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+    video: *mut f32,
+    video_len: usize,
+    audio: *mut f32,
+    audio_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+) -> i32 {
+    let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
+        let h = handle.as_mut().context("Null diffusion handle")?;
+        ensure!(
+            h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
+            "Expected MiniMax-H3"
+        );
+        ensure!(
+            (1..=1000).contains(&steps) && cfg.is_finite(),
+            "Invalid steps or CFG"
+        );
+        let spec = parse_window_spec(windows)?;
+        let name = cstr_to_str(sampler)?;
+        ensure!(
+            SamplerKind::default_sde_eta(name) == 0.0,
+            "Stochastic samplers require SDE settings"
+        );
+        let mut guider = CFGGuider {
+            cfg_scale: cfg,
+            sampler: SamplerKind::from_name(name)?,
+            ..Default::default()
+        };
+        let video_shape = [1, 24, frames, height, width];
+        let audio_shape = [1, 32, 2, audio_frames];
+        for (shape, ptr, len) in [
+            (video_shape.as_slice(), video, video_len),
+            (audio_shape.as_slice(), audio, audio_len),
+        ] {
+            ensure!(
+                !ptr.is_null()
+                    && len > 0
+                    && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(len),
+                "Invalid AV output buffer"
+            );
+        }
+        let mut slots = Vec::new();
+        if control_count != 0 {
+            ensure!(!controls.is_null(), "Missing MiniMax control slots");
+            for control in std::slice::from_raw_parts(controls, control_count) {
+                ensure!(
+                    control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
+                        && (0.0..=control.end).contains(&control.start),
+                    "Invalid MiniMax control schedule"
+                );
+                if control.strength == 0.0 {
+                    continue;
+                }
+                let shape = vec![control.channels, frames, height, width];
+                ensure!(
+                    matches!(control.channels, 24 | 49) && !control.data.is_null()
+                        && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
+                    "Invalid MiniMax control hint"
+                );
+                let mut slot = ControlSlotSpec {
+                    ckpt_path: Some(cstr_to_str(control.checkpoint)?.into()),
+                    hint_shape: shape,
+                    hint_f32: Some(ConditioningBuffer::shared(
+                        std::slice::from_raw_parts(control.data, control.len).to_vec(),
+                    )),
+                    ..Default::default()
+                };
+                slot.envelope.strength = control.strength;
+                slot.envelope.start_percent = control.start;
+                slot.envelope.end_percent = control.end;
+                slots.push(slot);
+            }
+        }
+        let dim = h.engine.context_dim();
+        let mut pos = conditioning(positive, dim, seed)?;
+        if guide_count != 0 {
+            ensure!(!guides.is_null(), "Missing frame guides");
+            let end = latent_pixel_starts(frames)[frames];
+            let mut keyframes = Vec::with_capacity(guide_count);
+            for guide in std::slice::from_raw_parts(guides, guide_count) {
+                ensure!(
+                    (guide.frame as f64) < end
+                        && !guide.data.is_null()
+                        && guide.len == video_len / frames,
+                    "Invalid MiniMax frame guide at frame {}",
+                    guide.frame
+                );
+                keyframes.push(H3Keyframe {
+                    resolved_frame_index: guide.frame as f64,
+                    video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
+                    vt: 1,
+                    lat_h: height,
+                    lat_w: width,
+                    audio_latent: None,
+                    rt: 0,
+                });
+            }
+            let ext = pos.h3_ext.get_or_insert_with(Default::default);
+            let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+            h3.keyframes = keyframes;
+            h3.seed = seed;
+        }
+        let mut neg = if negative.is_null() && cfg == 1.0 {
+            None
+        } else {
+            Some(conditioning(
+                negative.as_ref().context("Missing negative prompt")?,
+                dim,
+                seed,
+            )?)
+        };
+        let mut noise = prepare_multistream_seed_noise_f32(
+            &[&video_shape, &audio_shape],
+            seed,
+            guider.seed_mode,
+            None,
+        )?;
+        // Sequential windows continue from a carry instead of repeating initial noise.
+        if let Some(tm) = spec
+            .temporal
+            .as_ref()
+            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
+        {
+            for (stream, count, stride) in [(0, frames, height * width), (1, audio_frames, 1)] {
+                apply_freenoise(
+                    &mut noise[stream],
+                    count,
+                    stride,
+                    frames,
+                    tm.context_length,
+                    tm.context_overlap,
+                    seed,
+                )?;
+            }
+        }
+        let mut visual_input = Vec::new();
+        if video_prefix_len != 0 || audio_prefix_len != 0 {
+            let hw = height * width;
+            ensure!(
+                !video_prefix.is_null() && !audio_prefix.is_null()
+                    && (1..video_len).contains(&video_prefix_len) && video_prefix_len % (24 * hw) == 0
+                    && (1..audio_len).contains(&audio_prefix_len) && audio_prefix_len % 64 == 0,
+                "Invalid AV prefix lengths"
+            );
+            let primary = std::slice::from_raw_parts(video_prefix, video_prefix_len);
+            let secondary = std::slice::from_raw_parts(audio_prefix, audio_prefix_len);
+            let video_steps = video_prefix_len / (24 * hw);
+            let audio_steps = audio_prefix_len / 64;
+            for cond in std::iter::once(&mut pos).chain(neg.iter_mut()) {
+                let ext = cond.h3_ext.get_or_insert_with(Default::default);
+                let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+                h3.denoise_mask = Some((0..frames).map(|t| (t >= video_steps) as u8 as f32).collect());
+                h3.denoise_mask_h = 1;
+                h3.denoise_mask_w = 1;
+                h3.audio_denoise_mask = Some((0..audio_frames).map(|t| (t >= audio_steps) as u8 as f32).collect());
+            }
+            // H3 pins video at its visual conditioning timestep. The shared sampler
+            // injects audio after undoing the shifted carry, so it is already clean.
+            visual_input.reserve_exact(video_prefix_len);
+            for (clean, eps) in primary.chunks_exact(video_steps * hw).zip(noise[0].chunks_exact(frames * hw)) {
+                visual_input.extend(clean.iter().zip(eps).map(|(x, n)| {
+                    VISUAL_COND_TIMESTEP * x + (1.0 - VISUAL_COND_TIMESTEP) * n
+                }));
+            }
+            guider.fixed_prefix = Some(FixedPrefix {
+                primary_input: &visual_input,
+                primary_clean: primary,
+                secondary_clean: secondary,
+                primary_lanes: 24,
+                secondary_lanes: 64,
+            });
+        }
+        let layers = window_layers(spec)?;
+        let mut noise = noise.into_iter();
+        let out = h.engine.sample_f32(
+            MultiGpuDiffusionMode::Auto,
+            &guider,
+            noise.next().unwrap(),
+            noise.next().unwrap(),
+            DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
+            audio_frames,
+            &simple_scheduler_sigmas(steps),
+            &pos,
+            neg.as_ref(),
+            &layers,
+            &slots,
+        )?;
+        ensure!(
+            out.final_video_latent.len() == video_len && out.final_audio_latent.len() == audio_len,
+            "Unexpected sampled AV shape"
+        );
+        std::ptr::copy_nonoverlapping(out.final_video_latent.as_ptr(), video, video_len);
+        std::ptr::copy_nonoverlapping(out.final_audio_latent.as_ptr(), audio, audio_len);
+        Ok(())
+    });
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}

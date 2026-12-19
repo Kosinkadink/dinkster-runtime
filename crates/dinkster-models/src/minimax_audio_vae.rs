@@ -11,7 +11,7 @@ use dinkster_kernels::{
     dk_add_inplace_f32, dk_clamp_scale_f32, dk_conv1d_f32, dk_conv_transpose1d_f32, dk_snake_f32,
     dk_upsample1d_kaiser2x12_f32,
 };
-use dinkster_nn::{BlobSink, BlockStreamer, ExecutionContext};
+use dinkster_nn::{BlobSink, BlockStreamer, ExecutionContext, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use std::path::Path;
 use std::sync::Arc;
@@ -42,21 +42,27 @@ struct AmpBlockSpec {
     acts2: [SnakeActSpec; 3],
 }
 
-fn pack_snake_act(
-    st: &SafetensorsFile,
-    pfx: &str,
-    ch: usize,
-    b: &mut impl BlobSink,
-) -> Result<SnakeActSpec> {
-    let alpha_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.alpha"))?);
-    let beta_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.beta"))?);
-    let up_filter_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.upsample.filter"))?);
-    let down_12 = st.read_f32_vec(&format!("{pfx}.downsample.lowpass.filter"))?;
-    let mut down_exp = Vec::with_capacity(ch * 12);
-    for _ in 0..ch {
-        down_exp.extend_from_slice(&down_12);
+fn push_tensor(st: &SafetensorsFile, b: &mut impl BlobSink, name: &str) -> Result<usize> {
+    let (off, dst) = b.alloc_aligned_slice(st.meta(name)?.numel() * 4);
+    if !dst.is_empty() {
+        dst.copy_from_slice(bytemuck::cast_slice(&st.read_f32_vec(name)?));
     }
-    let down_filter_off = b.push_pod(&down_exp);
+    Ok(off)
+}
+
+fn pack_snake_act(st: &SafetensorsFile, pfx: &str, ch: usize, b: &mut impl BlobSink) -> Result<SnakeActSpec> {
+    let alpha_off = push_tensor(st, b, &format!("{pfx}.act.alpha"))?;
+    let beta_off = push_tensor(st, b, &format!("{pfx}.act.beta"))?;
+    let up_filter_off = push_tensor(st, b, &format!("{pfx}.upsample.filter"))?;
+    let name = format!("{pfx}.downsample.lowpass.filter");
+    anyhow::ensure!(st.meta(&name)?.numel() == 12, "Expected 12 filter taps in {name}");
+    let (down_filter_off, dst) = b.alloc_aligned_slice(ch * 12 * 4);
+    if !dst.is_empty() {
+        let taps = st.read_f32_vec(&name)?;
+        for channel in dst.chunks_exact_mut(12 * 4) {
+            channel.copy_from_slice(bytemuck::cast_slice(&taps));
+        }
+    }
     Ok(SnakeActSpec {
         alpha_off,
         beta_off,
@@ -143,96 +149,104 @@ pub struct MiniMaxAudioVaeDecoder {
     conv_post_w: usize,
 }
 
+#[derive(Clone)]
+struct AudioDecoderHeadSpec {
+    dec_in_w: usize,
+    dec_in_b: usize,
+    conv_pre_w: usize,
+    conv_pre_b: usize,
+    ups: Vec<(usize, usize)>,
+    resblocks: Vec<AmpBlockSpec>,
+    act_post: SnakeActSpec,
+    conv_post_w: usize,
+}
+fn pack_audio_decoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<AudioDecoderHeadSpec> {
+    let dec_in_w = push_tensor(st, b, "dec_in_proj.weight")?;
+    let dec_in_b = push_tensor(st, b, "dec_in_proj.bias")?;
+    let conv_pre_w = push_tensor(st, b, "decoder.conv_pre.weight")?;
+    let conv_pre_b = push_tensor(st, b, "decoder.conv_pre.bias")?;
+
+    let mut ups = Vec::with_capacity(7);
+    let mut resblocks = Vec::with_capacity(21);
+    for i in 0..7 {
+        let uw = push_tensor(st, b, &format!("decoder.ups.{i}.0.weight"))?;
+        let ub = push_tensor(st, b, &format!("decoder.ups.{i}.0.bias"))?;
+        ups.push((uw, ub));
+
+        let ch = INITIAL_CH >> (i + 1);
+        for (j, &rk) in RES_KERNELS.iter().enumerate() {
+            let r_idx = i * 3 + j;
+            let rpfx = format!("decoder.resblocks.{r_idx}");
+            let mut convs1 = [(0usize, 0usize); 3];
+            let mut convs2 = [(0usize, 0usize); 3];
+            for d_i in 0..3 {
+                convs1[d_i] = (
+                    push_tensor(st, b, &format!("{rpfx}.convs1.{d_i}.weight"))?,
+                    push_tensor(st, b, &format!("{rpfx}.convs1.{d_i}.bias"))?,
+                );
+                convs2[d_i] = (
+                    push_tensor(st, b, &format!("{rpfx}.convs2.{d_i}.weight"))?,
+                    push_tensor(st, b, &format!("{rpfx}.convs2.{d_i}.bias"))?,
+                );
+            }
+            let acts1 = [
+                pack_snake_act(st, &format!("{rpfx}.activations.0"), ch, b)?,
+                pack_snake_act(st, &format!("{rpfx}.activations.2"), ch, b)?,
+                pack_snake_act(st, &format!("{rpfx}.activations.4"), ch, b)?,
+            ];
+            let acts2 = [
+                pack_snake_act(st, &format!("{rpfx}.activations.1"), ch, b)?,
+                pack_snake_act(st, &format!("{rpfx}.activations.3"), ch, b)?,
+                pack_snake_act(st, &format!("{rpfx}.activations.5"), ch, b)?,
+            ];
+            resblocks.push(AmpBlockSpec {
+                k: rk,
+                convs1,
+                convs2,
+                acts1,
+                acts2,
+            });
+        }
+    }
+
+    let final_ch = INITIAL_CH >> 7; // 8
+    let act_post = pack_snake_act(st, "decoder.activation_post", final_ch, b)?;
+    let conv_post_w = push_tensor(st, b, "decoder.conv_post.weight")?;
+    Ok(AudioDecoderHeadSpec {
+        dec_in_w,
+        dec_in_b,
+        conv_pre_w,
+        conv_pre_b,
+        ups,
+        resblocks,
+        act_post,
+        conv_post_w,
+    })
+}
+
 impl MiniMaxAudioVaeDecoder {
+    fn packed_bytes(st: &SafetensorsFile) -> Result<usize> {
+        let mut layout = WindowBlobSink::measure();
+        pack_audio_decoder(st, &mut layout)?;
+        Ok(layout.next_offset())
+    }
+
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Ok(crate::host_layout::decoder_capacity(&[Self::packed_bytes(&SafetensorsFile::open(path)?)?]))
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights
+            .host_weight_owners()
+            .map(|host| host as Arc<_>)
+            .collect()
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, vae_ckpt: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
         let l_mean = st.read_f32_vec("latents_mean")?;
         let l_std = st.read_f32_vec("latents_std")?;
-
-
-        // Pack decoder-only weights (~115 MB)
-        #[derive(Clone)]
-        struct AudioDecoderHeadSpec {
-            dec_in_w: usize,
-            dec_in_b: usize,
-            conv_pre_w: usize,
-            conv_pre_b: usize,
-            ups: Vec<(usize, usize)>,
-            resblocks: Vec<AmpBlockSpec>,
-            act_post: SnakeActSpec,
-            conv_post_w: usize,
-        }
-        fn pack_audio_decoder(
-            st: &SafetensorsFile,
-            b: &mut impl BlobSink,
-        ) -> Result<AudioDecoderHeadSpec> {
-            let dec_in_w = b.push_pod(&st.read_f32_vec("dec_in_proj.weight")?);
-            let dec_in_b = b.push_pod(&st.read_f32_vec("dec_in_proj.bias")?);
-            let conv_pre_w = b.push_pod(&st.read_f32_vec("decoder.conv_pre.weight")?);
-            let conv_pre_b = b.push_pod(&st.read_f32_vec("decoder.conv_pre.bias")?);
-
-            let mut ups = Vec::with_capacity(7);
-            let mut resblocks = Vec::with_capacity(21);
-            for i in 0..7 {
-                let uw = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.weight"))?);
-                let ub = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.bias"))?);
-                ups.push((uw, ub));
-
-                let ch = INITIAL_CH >> (i + 1);
-                for (j, &rk) in RES_KERNELS.iter().enumerate() {
-                    let r_idx = i * 3 + j;
-                    let rpfx = format!("decoder.resblocks.{r_idx}");
-                    let mut convs1 = [(0usize, 0usize); 3];
-                    let mut convs2 = [(0usize, 0usize); 3];
-                    for d_i in 0..3 {
-                        convs1[d_i] = (
-                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.weight"))?),
-                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.bias"))?),
-                        );
-                        convs2[d_i] = (
-                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.weight"))?),
-                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.bias"))?),
-                        );
-                    }
-                    let acts1 = [
-                        pack_snake_act(st, &format!("{rpfx}.activations.0"), ch, b)?,
-                        pack_snake_act(st, &format!("{rpfx}.activations.2"), ch, b)?,
-                        pack_snake_act(st, &format!("{rpfx}.activations.4"), ch, b)?,
-                    ];
-                    let acts2 = [
-                        pack_snake_act(st, &format!("{rpfx}.activations.1"), ch, b)?,
-                        pack_snake_act(st, &format!("{rpfx}.activations.3"), ch, b)?,
-                        pack_snake_act(st, &format!("{rpfx}.activations.5"), ch, b)?,
-                    ];
-                    resblocks.push(AmpBlockSpec {
-                        k: rk,
-                        convs1,
-                        convs2,
-                        acts1,
-                        acts2,
-                    });
-                }
-            }
-
-            let final_ch = INITIAL_CH >> 7; // 8
-            let act_post = pack_snake_act(st, "decoder.activation_post", final_ch, b)?;
-            let conv_post_w = b.push_pod(&st.read_f32_vec("decoder.conv_post.weight")?);
-            Ok(AudioDecoderHeadSpec {
-                dec_in_w,
-                dec_in_b,
-                conv_pre_w,
-                conv_pre_b,
-                ups,
-                resblocks,
-                act_post,
-                conv_post_w,
-            })
-        }
-
-        let audio_cap = std::fs::metadata(vae_ckpt.as_ref())
-            .map(|m| (m.len() as usize / 2) + (32 << 20))
-            .unwrap_or(320 << 20)
-            .max(288 << 20);
+        let audio_cap = Self::packed_bytes(&st)?;
         let (specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             vae_ckpt.as_ref(),
@@ -596,7 +610,8 @@ impl MiniMaxAudioVaeDecoder {
         let total_ws = align(off_tmp2x + max_elems_2x * 4);
 
         self.ws.fit(total_ws)?;
-        let ws = &self.ws;
+        let submission = self.ws.submission();
+        let ws = &*submission.workspace;
         ws.upload_slice(off_x, &z_in, stream)?;
 
         let out_len = t_aud * 800;
@@ -820,9 +835,8 @@ impl MiniMaxAudioVaeDecoder {
         };
 
         // Queued work reads the weights until it has run.
-        self.backend.sync_all()?;
+        submission.finish()?;
         drop(held);
-        self.ws.leave_idle();
 
         // Interleave `[2, out_len]` -> `[1, out_len, 2]` (`movedim(1, -1)`)
         let mut waveform = vec![0.0f32; out_len * STEREO_CHANNELS];

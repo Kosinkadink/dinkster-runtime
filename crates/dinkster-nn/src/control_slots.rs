@@ -1358,6 +1358,7 @@ mod tests {
 
     #[test]
     fn test_gpu_modulated_control_accumulation_and_adain_blend() {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }

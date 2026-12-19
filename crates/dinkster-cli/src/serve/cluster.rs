@@ -527,11 +527,13 @@ impl DaemonCluster {
             }
             "trim_host_cache" => {
                 let trimmed = self.shared_archives.clear();
+                let discarded = HostRamPool::global().discard_cached_results();
                 return Ok((
                     json!({
                         "ok": true,
                         "op": "trim_host_cache",
                         "trimmed_archive_mmaps": trimmed,
+                        "discarded_result_bytes": discarded,
                     }),
                     resp_payload,
                     false,
@@ -956,7 +958,7 @@ impl DaemonCluster {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
         let guidance_ext = parse_request_guidance_ext(req)?;
-        let mgpu_mode = parse_mgpu_mode_str(
+        let mgpu_mode = MultiGpuDiffusionMode::parse(
             req.get("mgpu_mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("auto"),

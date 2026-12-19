@@ -46,7 +46,35 @@ pub struct ManagedWorkspace {
     idle: Arc<IdleWorkspace>,
 }
 
+/// Declare after the weight leases and host buffers used by queued transfers.
+/// An early return must drain the streams before those owners go away.
+pub struct WorkspaceSubmission<'a> {
+    pub workspace: &'a mut ManagedWorkspace,
+    finished: bool,
+}
+
+impl WorkspaceSubmission<'_> {
+    pub fn finish(mut self) -> Result<()> {
+        self.workspace.mem.backend().sync_all()?;
+        self.workspace.leave_idle();
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for WorkspaceSubmission<'_> {
+    fn drop(&mut self) {
+        if !self.finished && self.workspace.mem.backend().sync_all().is_ok() {
+            self.workspace.leave_idle();
+        }
+    }
+}
+
 impl ManagedWorkspace {
+    pub fn submission(&mut self) -> WorkspaceSubmission<'_> {
+        WorkspaceSubmission { workspace: self, finished: false }
+    }
+
     /// A workspace that holds no memory yet.
     pub fn new(backend: &Arc<CudaBackend>) -> Self {
         let idle = Arc::new(IdleWorkspace {

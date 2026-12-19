@@ -1,23 +1,9 @@
-//! Composable Model-Agnostic Execution Primitives (`dinkster-nn::runtime_ext`):
-//! 1. `SequenceLayout` & `DiTBlockRecipe` -- Declarative ~200-line model contract so every DiT
-//!    automatically inherits `BlockStreamer`, `ScheduleHoister`, `comfy_kitchen_int8` + `sol_attn`,
-//!    `EasyCache` / `LazyCache`, and multi-GPU sequence sharding.
-//! 2. `AttentionMode` -- Stackable `DenseFlash` -> `ComfyKitchenInt8` -> `SolAttnStacked`.
-//! 3. `StepCacheConfig` & `StepCache` -- Orthogonal `EasyCache` and `LazyCache` step caches matching
-//!    `dinkster-nodes` (`cache.py`) across both unquantized (`BF16`/`FP16`) and quantized (`INT8`/`FP8`) runs.
-//! 4. `TrainableBlock` & `AdapterGradSlot` -- Native Rust LoRA/DoRA training backward interface over
-//!    bidirectional `BlockStreamer` (`0 -> N` forward, `N -> 0` backward) + pinned activation rings.
+//! Sequence layout, attention, step caching, context windows and guidance for diffusion models.
 
 use anyhow::Result;
-use dinkster_hal::{CudaBackend, PinnedHostBuffer, VmmAllocation};
 use half::bf16;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::Arc;
-
-// ============================================================================
-// 1. Declarative Sequence Layout & Canonical DiT Recipe
-// ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentKind {
@@ -81,52 +67,8 @@ impl SequenceLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NormRecipe {
-    Rms { eps: u32, zero_centered: bool },
-    LayerNorm { eps: u32, elementwise_affine: bool },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModulationRecipe {
-    None,
-    AdaLnSingle {
-        num_params: usize,
-    },
-    AdaLnSegmented {
-        num_segments: usize,
-        hoisted_proj: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RopeRecipe {
-    AxialSplitHalf { head_dim: usize, rot_dim: usize },
-    InterleavedMRope { head_dim: usize, rot_dim: usize },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MlpRecipe {
-    SwiGlu { hidden_dim: usize },
-    GeluTanh { hidden_dim: usize },
-}
-
-/// Declarative recipe describing a homogeneous DiT block family (~50 lines per model).
-#[derive(Debug, Clone)]
-pub struct DiTBlockRecipe {
-    pub num_layers: usize,
-    pub hidden_size: usize,
-    pub num_q_heads: usize,
-    pub num_kv_heads: usize,
-    pub head_dim: usize,
-    pub norm: NormRecipe,
-    pub modulation: ModulationRecipe,
-    pub rope: RopeRecipe,
-    pub mlp: MlpRecipe,
-}
-
 // ============================================================================
-// 2. Stackable Attention Modes (`SDPA` / `comfy_kitchen_int8` / `sol_attn`)
+// Attention modes
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,7 +243,7 @@ pub fn percent_to_sigma_shifted(shift: f64, percent: f64) -> f32 {
 }
 
 // ============================================================================
-// 3. Orthogonal `EasyCache` & `LazyCache` Step Caches (Works on BF16 & INT8)
+// EasyCache and LazyCache
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,116 +624,7 @@ impl StepCacheRuntime {
 }
 
 // ============================================================================
-// 4. Native Rust Training Foundation (`TrainableBlock` & Pinned Activation Ring)
-// ============================================================================
-
-/// Trainable low-rank / adapter gradient slot attached to any `LinearSpec` in `BlockIR`
-/// (zero memory or runtime overhead during inference when `None`).
-pub struct AdapterGradSlot {
-    pub rank: usize,
-    pub in_features: usize,
-    pub out_features: usize,
-    pub scale: f32,
-    /// Resident VMM allocation holding `[lora_A_bf16 | lora_B_bf16 | grad_A_f32 | grad_B_f32 | adam_state]`.
-    pub state_vmm: VmmAllocation,
-}
-
-/// Asynchronous pinned-host activation checkpoint ring for `0 -> N` forward / `N -> 0` backward
-/// LoRA & DoRA training on 8 GB - 24 GB GPUs without PyTorch autograd overhead.
-pub struct ActivationCheckpointRing {
-    backend: Arc<CudaBackend>,
-    /// One pinned host buffer per block (`~66 MiB` BF16 or `~33 MiB` FP8 per block = `1.65 GiB` host RAM for 50L).
-    host_checkpoints: Vec<PinnedHostBuffer>,
-    /// Two device VMM staging slots to overlap `H2D` activation prefetch during `N -> 0` backward walk.
-    dev_slots: [VmmAllocation; 2],
-    bytes_per_block: usize,
-}
-
-impl ActivationCheckpointRing {
-    pub fn alloc(
-        backend: &Arc<CudaBackend>,
-        num_blocks: usize,
-        bytes_per_block: usize,
-    ) -> Result<Self> {
-        let aligned = (bytes_per_block + 255) & !255;
-        let mut host_checkpoints = Vec::with_capacity(num_blocks);
-        for _ in 0..num_blocks {
-            host_checkpoints.push(PinnedHostBuffer::alloc(aligned)?);
-        }
-        let dev_slots = [
-            VmmAllocation::alloc(backend, aligned)?,
-            VmmAllocation::alloc(backend, aligned)?,
-        ];
-        Ok(Self {
-            backend: Arc::clone(backend),
-            host_checkpoints,
-            dev_slots,
-            bytes_per_block: aligned,
-        })
-    }
-
-    /// Asynchronously offloads block `block_idx`'s input activation `[seq_len, hidden]` on `dma_stream` during forward.
-    pub unsafe fn save_forward_async(
-        &mut self,
-        block_idx: usize,
-        dev_act_ptr: *const c_void,
-    ) -> Result<()> {
-        let dma = self.backend.dma_stream();
-        dinkster_hal::d2d_copy_async(
-            self.dev_slots[block_idx % 2].as_mut_ptr(),
-            dev_act_ptr,
-            self.bytes_per_block,
-            self.backend.compute_stream(),
-        )?;
-        self.dev_slots[block_idx % 2].copy_to_host_async(
-            0,
-            &mut self.host_checkpoints[block_idx].as_mut_slice()[0..self.bytes_per_block],
-            dma,
-        )
-    }
-
-    /// Prefetches saved input activation for `block_idx` back into `dev_slots[block_idx % 2]` during `N -> 0` backward.
-    pub fn prefetch_backward_async(&self, block_idx: usize) -> Result<*const c_void> {
-        let slot = &self.dev_slots[block_idx % 2];
-        slot.copy_from_host_async(
-            0,
-            &self.host_checkpoints[block_idx].as_slice()[0..self.bytes_per_block],
-            self.backend.dma_stream(),
-        )?;
-        Ok(slot.as_ptr())
-    }
-}
-
-/// Canonical forward + backward block contract for `dinkster-runtime` models.
-/// Inference-only models implement `forward_block`; implementing `backward_block` unlocks
-/// `CUgraph`-accelerated low-VRAM Rust LoRA/DoRA training over the exact same `BlockStreamer`.
-pub trait TrainableBlock: Send + Sync {
-    fn forward_block(
-        &self,
-        backend: &CudaBackend,
-        block_idx: usize,
-        weight_blob_ptr: *const c_void,
-        hidden_in_out: *mut c_void,
-        seq_len: usize,
-    ) -> Result<()>;
-
-    #[allow(unused_variables)]
-    fn backward_block(
-        &self,
-        backend: &CudaBackend,
-        block_idx: usize,
-        weight_blob_ptr: *const c_void,
-        saved_hidden_in: *const c_void,
-        grad_hidden_in_out: *mut c_void,
-        seq_len: usize,
-        adapters: &mut [Option<AdapterGradSlot>],
-    ) -> Result<()> {
-        anyhow::bail!("backward_block not yet implemented for this block recipe")
-    }
-}
-
-// ============================================================================
-// 5. Multimodal Context Window Scheduler & Fusion (`dinkster_inference/context_windows.py`)
+// Multimodal context windows and fusion
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1360,7 +1193,7 @@ impl ContextWindowScheduler {
 }
 
 // ============================================================================
-// 6. Universal Guidance Perturbations (`SLG`, `PAG` / `STG`, `Modality Guidance`)
+// Guidance perturbations (SLG, PAG, STG and modality guidance)
 // ============================================================================
 
 /// Zero-allocation thread-local perturbation state consumed by `BlockStreamer` and SDPA wrappers

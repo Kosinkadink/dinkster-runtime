@@ -6,13 +6,14 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 mod block_graph;
+mod sampling;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
-    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
         refine_minimax_h3_text_embeds, refine_minimax_h3_text_embeds_with_hooks, H3Conditioning,
@@ -30,13 +31,17 @@ use dinkster_models::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
-    wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
+    unified::{
+        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, StepInput,
+        UniversalMultiGpuEngine,
+    },
+    wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
 use dinkster_nn::{
     adapter_hooks::{
-        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive,
-        InMemoryLoraPairEntry,
+        AdapterHookSpec, ConditioningScope, FileLoraPairEntry, FileLoraPairs, FileTensorSlice,
+        HookKeyframe, HookKeyframeGroup,
     },
     orchestrator::ParkableStage,
     runtime_ext::{
@@ -75,6 +80,19 @@ pub struct DkBackendHandle {
     pub backend: Arc<CudaBackend>,
 }
 
+unsafe fn assigned_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+) -> Result<Vec<Arc<CudaBackend>>> {
+    if handles.is_null() || count == 0 {
+        bail!("Expected at least one backend");
+    }
+    std::slice::from_raw_parts(handles, count)
+        .iter()
+        .map(|&handle| Ok(Arc::clone(&handle.as_ref().context("Null DkBackendHandle")?.backend)))
+        .collect()
+}
+
 pub struct DkH3EngineHandle {
     pub engine: MiniMaxH3Model,
 }
@@ -84,7 +102,7 @@ pub struct DkLtx2EngineHandle {
 }
 
 pub struct DkLlmEngineHandle {
-    pub engine: Qwen3LlmModel,
+    pub engine: Qwen3LlmWorkgroup,
 }
 
 pub struct DkUnetEngineHandle {
@@ -291,6 +309,8 @@ struct FfiWindowMeta {
     fuse_method: String,
     context_length: usize,
     context_overlap: usize,
+    #[serde(default)]
+    freenoise: bool,
     #[serde(default = "default_stride")]
     context_stride: usize,
     #[serde(default)]
@@ -346,18 +366,26 @@ fn parse_lora_dtype_name(s: &str) -> Result<DType> {
         "BF16" | "bfloat16" => Ok(DType::BF16),
         "F16" | "float16" => Ok(DType::F16),
         "F32" | "float32" => Ok(DType::F32),
-        other => bail!("Unsupported in-memory LoRA dtype '{other}'"),
+        other => bail!("Unsupported LoRA pair dtype '{other}'"),
     }
 }
 
+/// One low-rank pair the caller matched to `module`: its factors are the byte ranges
+/// `a_offset..+a_len` and `b_offset..+b_len` of `file`. The runtime reads them from the file,
+/// at the merge and again whenever weights it gave back are merged again, so a pair always
+/// names the file it comes from.
 #[derive(Deserialize)]
-struct FfiInMemoryLoraPairDesc {
+struct FfiLoraPairDesc {
     module: String,
-    a_ptr: usize,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    a_offset: Option<u64>,
+    #[serde(default)]
+    b_offset: Option<u64>,
     a_len: usize,
     a_dtype: String,
     a_shape: Vec<usize>,
-    b_ptr: usize,
     b_len: usize,
     b_dtype: String,
     b_shape: Vec<usize>,
@@ -365,12 +393,56 @@ struct FfiInMemoryLoraPairDesc {
     alpha: Option<f32>,
 }
 
+/// The pairs as byte ranges of files. Fails for a pair that does not name its file.
+fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<FileLoraPairs> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut entries = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let (Some(file), Some(a_offset), Some(b_offset)) = (&p.file, p.a_offset, p.b_offset) else {
+            bail!(
+                "LoRA pair '{}' does not name the file and byte offsets of its factors; \
+                 a LoRA is read from the file it comes from",
+                p.module
+            );
+        };
+        let path = PathBuf::from(file);
+        let file = match files.iter().position(|f| *f == path) {
+            Some(at) => at,
+            None => {
+                files.push(path);
+                files.len() - 1
+            }
+        };
+        entries.push((
+            p.module.clone(),
+            FileLoraPairEntry {
+                lora_a: FileTensorSlice {
+                    file,
+                    offset: a_offset,
+                    len: p.a_len,
+                    dtype: parse_lora_dtype_name(&p.a_dtype)?,
+                    shape: p.a_shape.clone(),
+                },
+                lora_b: FileTensorSlice {
+                    file,
+                    offset: b_offset,
+                    len: p.b_len,
+                    dtype: parse_lora_dtype_name(&p.b_dtype)?,
+                    shape: p.b_shape.clone(),
+                },
+                alpha: p.alpha,
+            },
+        ));
+    }
+    FileLoraPairs::new(files, entries)
+}
+
 #[derive(Deserialize)]
 struct FfiAdapterHookDesc {
     #[serde(default)]
     path: String,
     #[serde(default)]
-    pairs: Vec<FfiInMemoryLoraPairDesc>,
+    pairs: Vec<FfiLoraPairDesc>,
     #[serde(default = "default_one_f32")]
     strength_model: f32,
     #[serde(default)]
@@ -403,25 +475,7 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
             Some(mask) => ConditioningScope::LaneBitmask(mask),
         };
         let base_spec = if !d.pairs.is_empty() {
-            let mut entries = Vec::with_capacity(d.pairs.len());
-            for p in d.pairs {
-                entries.push((
-                    p.module,
-                    InMemoryLoraPairEntry {
-                        lora_a_ptr: p.a_ptr,
-                        lora_a_len: p.a_len,
-                        lora_a_dtype: parse_lora_dtype_name(&p.a_dtype)?,
-                        lora_a_shape: p.a_shape,
-                        lora_b_ptr: p.b_ptr,
-                        lora_b_len: p.b_len,
-                        lora_b_dtype: parse_lora_dtype_name(&p.b_dtype)?,
-                        lora_b_shape: p.b_shape,
-                        alpha: p.alpha,
-                    },
-                ));
-            }
-            let arch = std::sync::Arc::new(InMemoryLoraArchive::new(entries, 1.0));
-            AdapterHookSpec::new_in_memory(arch, d.strength_model)
+            AdapterHookSpec::new_file_pairs(std::sync::Arc::new(file_lora_pairs(&d.pairs)?), d.strength_model)
         } else {
             AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
         };
@@ -459,11 +513,18 @@ struct FfiWindowPlanSpec {
 }
 
 fn parse_ffi_window_plan(json_cstr: *const c_char) -> Result<Vec<WindowPlanLayer>> {
+    window_layers(parse_window_spec(json_cstr)?)
+}
+
+fn parse_window_spec(json_cstr: *const c_char) -> Result<FfiWindowPlanSpec> {
     let js = unsafe { cstr_to_str(json_cstr)? };
     if js.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(FfiWindowPlanSpec::default());
     }
-    let spec: FfiWindowPlanSpec = serde_json::from_str(js).context("Invalid window plan JSON")?;
+    serde_json::from_str(js).context("Invalid window plan JSON")
+}
+
+fn window_layers(spec: FfiWindowPlanSpec) -> Result<Vec<WindowPlanLayer>> {
     let mut layers = Vec::new();
     if let Some(ref tm) = spec.temporal {
         layers.push(WindowPlanLayer::Temporal {
@@ -537,6 +598,50 @@ pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
     }
 }
 
+/// The UUID identifies the CUDA device across workers; zero denotes CPU RAM.
+/// Pool IDs and revision are process-local. Held counts follow `PoolUse` order; spares are
+/// additional physical memory, not a subset of those counts.
+#[repr(C)]
+pub struct DkPoolResidency {
+    device_uuid: [u8; 16],
+    revision: u64,
+    host_pool: u64,
+    host_bytes: u64,
+    device_pool: u64,
+    held: [u64; 6],
+    spare_bytes: u64,
+    shared_context_bytes: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_pool_residency(
+    h: *const DkBackendHandle,
+    out: *mut DkPoolResidency,
+    size: usize,
+) -> i32 {
+    if h.is_null() || out.is_null() || size != std::mem::size_of::<DkPoolResidency>() {
+        return -1;
+    }
+    let be = &(*h).backend;
+    let device_uuid = match be.device_uuid() {
+        Some(uuid) => uuid,
+        None if be.computes_in_host_memory() => [0; 16],
+        None => return -2,
+    };
+    let snap = be.pool().residency();
+    out.write(DkPoolResidency {
+        device_uuid,
+        revision: snap.revision,
+        host_pool: snap.host_pool,
+        host_bytes: snap.host_bytes as u64,
+        device_pool: snap.device_pool,
+        held: snap.held.map(|n| n as u64),
+        spare_bytes: snap.spare_bytes as u64,
+        shared_context_bytes: be.shared_context_bytes() as u64,
+    });
+    0
+}
+
 /// Writes the state of the backend's device memory pool to `out`, up to `cap` values, and
 /// returns how many there are: bytes held for weights, the weight ring, workspaces, the
 /// library workspace, exportable memory, and unclassified allocations; spare bytes; peak
@@ -599,13 +704,15 @@ pub unsafe extern "C" fn dk_backend_memory_telemetry(
         tel.free_hardware_vram_bytes as u64,
         tel.pinned_host_bytes as u64,
         tel.pinned_quota_bytes as u64,
+        tel.process_vram_bytes.map_or(u64::MAX, |bytes| bytes as u64),
     ];
-    if !out.is_null() {
-        for (i, v) in values.iter().take(cap).enumerate() {
-            *out.add(i) = *v;
-        }
+    if out.is_null() || cap == 0 {
+        return values.len();
     }
-    values.len()
+    // Older bindings require the returned count to match their shorter buffer.
+    let written = values.len().min(cap);
+    std::ptr::copy_nonoverlapping(values.as_ptr(), out, written);
+    written
 }
 
 #[no_mangle]
@@ -632,16 +739,37 @@ pub unsafe extern "C" fn dk_backend_hardware_delta_bytes(h: *const DkBackendHand
     (*h).backend.hardware_used_delta_bytes()
 }
 
-/// Asks the models on the backend to give back `bytes` of device memory between them without
-/// parking: each keeps as much on the device as still fits. Call only while no model on the
-/// backend is running. Returns the bytes freed, which is less than `bytes` when they cannot
-/// spare that much and still run.
+/// Resize an idle backend, including its execution lanes. A failed shrink
+/// restores the previous limit; released pages remain available to the host.
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_resize_budget(h: *const DkBackendHandle, bytes: usize) -> usize {
+    if h.is_null() || bytes == 0 {
+        return 0;
+    }
+    let be = &(*h).backend;
+    let previous = be.vram_budget_bytes();
+    be.require_host_grants();
+    be.set_budget_bytes(bytes);
+    let limit = be.vram_budget_bytes();
+    let excess = be.allocated_vram_bytes().saturating_sub(limit);
+    if excess > 0 {
+        be.reclaim_physical_vram(excess);
+    }
+    if limit > bytes || be.allocated_vram_bytes() > limit {
+        be.set_budget_bytes(previous);
+        return 0;
+    }
+    limit
+}
+
+/// Call while idle. Returns net bytes returned to the driver by this call,
+/// excluding pages retained for reuse. Idle models may be parked.
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_reclaim_vram(h: *const DkBackendHandle, bytes: usize) -> usize {
     if h.is_null() {
         return 0;
     }
-    (*h).backend.reclaim_vram(bytes, true)
+    (*h).backend.reclaim_physical_vram(bytes)
 }
 
 /// Sets the function the backend calls when an allocation is refused while a model runs:
@@ -1669,6 +1797,190 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
     }
 }
 
+unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode> {
+    match (count, mode.is_null()) {
+        (0, _) => bail!("generation requires at least one backend"),
+        (1, true) => Ok(LlmParallelMode::PipelineParallel),
+        (1, false) => bail!("parallel generation requires at least two backends"),
+        (_, true) => bail!("multiple backends require a parallel mode (tp or pp)"),
+        (_, false) => LlmParallelMode::parse(cstr_to_str(mode)?),
+    }
+}
+
+// Capture weak references at construction so planning never borrows a running engine.
+pub struct DkWeightOwners(Vec<std::sync::Weak<dyn dinkster_hal::HostWeightOwner>>);
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(
+        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
+    match h.engine.factor_owner(rank) {
+        Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
+            owner.iter().map(Arc::downgrade).collect(),
+        ))),
+        Err(error) => {
+            set_err(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(
+        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_vision_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
+    let Some(tower) = &h.vision else { return std::ptr::null_mut() };
+    Box::into_raw(Box::new(DkWeightOwners(
+        tower.host_weight_owners().iter().map(Arc::downgrade).collect(),
+    )))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_vision_layout(checkpoint: *const c_char, layout: &mut [usize; 2]) -> usize {
+    let result = cstr_to_str(checkpoint).and_then(|path| {
+        let (size, blocks, scratch) = Qwen3VlVisionTower::host_weight_capacity(Path::new(path))?;
+        *layout = [blocks, scratch];
+        Ok(size)
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_weight_owners_destroy(h: *mut DkWeightOwners) {
+    drop(Box::from_raw(h));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_weights_hold(
+    owners: *const *const DkWeightOwners, count: usize, bytes: &mut usize,
+) -> *mut dinkster_hal::HostWeightHold {
+    let mut hold = Box::<dinkster_hal::HostWeightHold>::default();
+    *bytes = 0;
+    for &group in std::slice::from_raw_parts(owners, count) {
+        for owner in (*group).0.iter().filter_map(std::sync::Weak::upgrade) {
+            *bytes += hold.protect(&owner);
+        }
+    }
+    Box::into_raw(hold)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_weights_release(hold: *mut dinkster_hal::HostWeightHold) {
+    drop(Box::from_raw(hold));
+}
+
+/// Capacity of shared host weights before any backend is created.
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_host_layout(checkpoint: *const c_char, encoder: bool, layout: &mut [usize; 4]) -> usize {
+    let result = cstr_to_str(checkpoint).and_then(|path| {
+        let (base, projections, block, blocks, scratch) = if encoder {
+            let (base, blocks, scratch) = Qwen3VlEncoder::host_weight_capacity(Path::new(path))?;
+            (base, 0, 0, blocks, scratch)
+        } else {
+            MiniMaxH3Model::host_weight_capacity(Path::new(path))?
+        };
+        *layout = [projections, block, blocks, scratch];
+        Ok(base)
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_set_host_staging(h: &DkBackendHandle, bytes: usize, cache: usize) {
+    h.backend.set_host_staging_bytes(bytes, cache);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_missing_row_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
+    hold.missing_row_bytes
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_projection_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
+    hold.projection_bytes
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_hold_schedule(
+    owners: *const DkWeightOwners, steps: usize, sampler: *const c_char,
+    base: usize, projections: usize, request: &mut usize,
+) -> *mut dinkster_models::minimax_h3::H3ScheduleHold {
+    let live = owners.as_ref().into_iter().flat_map(|group| group.0.iter()).filter_map(std::sync::Weak::upgrade);
+    match cstr_to_str(sampler).and_then(dinkster_samplers::SamplerKind::from_name)
+        .and_then(|kind| dinkster_models::minimax_h3::H3ScheduleHold::reserve(live, steps, kind, base, projections)) {
+        Ok((hold, bytes)) => {
+            *request = bytes;
+            Box::into_raw(Box::new(hold))
+        }
+        Err(err) => {
+            set_err(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_release_schedule(hold: *mut dinkster_models::minimax_h3::H3ScheduleHold) {
+    drop(Box::from_raw(hold));
+}
+
+/// Writes a JSON capacity estimate without opening a backend. The input and output
+/// ranks follow the caller's device order. A CPU rank's scratch is included in host_bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_estimate_generation(
+    checkpoint: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    mode: *const c_char,
+    cpu: bool,
+    granularities: *const usize,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let result = (|| -> Result<()> {
+        let mode = llm_mode(count, mode)?;
+        if granularities.is_null() || count > dinkster_hal::multigpu::MAX_WORKGROUP_RANKS || output.is_null() {
+            bail!("invalid generation estimate buffers or device count");
+        }
+        if max_seq_len == 0 || max_prefill_len == 0 || max_seq_len > i32::MAX as usize {
+            bail!("invalid generation limits");
+        }
+        let estimate = dinkster_models::llm::estimate_generation(
+            Path::new(cstr_to_str(checkpoint)?),
+            &LlmLoadOptions { max_seq_len, max_prefill_len, ..Default::default() },
+            mode,
+            std::slice::from_raw_parts(granularities, count),
+            cpu,
+        )?;
+        let bytes = serde_json::to_vec(&estimate)?;
+        if bytes.len() >= capacity { bail!("generation estimate output buffer too small"); }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        *output.add(bytes.len()) = 0;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => { set_err(&e); -1 }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_create(
     backend_h: *const DkBackendHandle,
@@ -1677,10 +1989,30 @@ pub unsafe extern "C" fn dk_llm_engine_create(
     max_prefill_len: usize,
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
+    dk_llm_engine_create_on_backends(
+        &backend_h,
+        1,
+        std::ptr::null(),
+        ckpt_path,
+        max_seq_len,
+        max_prefill_len,
+        rope_theta_override,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    mode: *const c_char,
+    ckpt_path: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    rope_theta_override: f32,
+) -> *mut DkLlmEngineHandle {
     let res = (|| -> Result<DkLlmEngineHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
-        }
+        let backends = assigned_backends(handles, count)?;
+        let mode = llm_mode(count, mode)?;
         let ckpt = cstr_to_str(ckpt_path)?;
         let opts = LlmLoadOptions {
             max_seq_len: max_seq_len.max(256),
@@ -1692,7 +2024,7 @@ pub unsafe extern "C" fn dk_llm_engine_create(
             },
             rms_norm_eps_override: None,
         };
-        let engine = Qwen3LlmModel::load(&(*backend_h).backend, ckpt, &opts)?;
+        let engine = Qwen3LlmWorkgroup::load_on_backends(backends, mode, Path::new(ckpt), &opts)?;
         Ok(DkLlmEngineHandle { engine })
     })();
     match res {
@@ -1702,6 +2034,11 @@ pub unsafe extern "C" fn dk_llm_engine_create(
             std::ptr::null_mut()
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_resident_ram_bytes(h: *const DkLlmEngineHandle) -> usize {
+    h.as_ref().map_or(0, |handle| handle.engine.resident_ram_bytes())
 }
 
 #[no_mangle]
@@ -1726,6 +2063,30 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
+    dk_llm_generate_with_penalties(
+        h, prompt_ids_ptr, prompt_len, max_new_tokens, do_sample, temperature, top_k, top_p,
+        seed, out_gen_ids_ptr, out_metrics_f64_8, 0.0, 1.0, 0.0,
+    )
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_llm_generate_with_penalties(
+    h: *mut DkLlmEngineHandle,
+    prompt_ids_ptr: *const i32,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    do_sample: i32,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    out_gen_ids_ptr: *mut i32,
+    out_metrics_f64_8: *mut f64,
+    min_p: f32,
+    repetition_penalty: f32,
+    presence_penalty: f32,
+) -> i32 {
     let res = (|| -> Result<()> {
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
             bail!("Null pointer passed to dk_llm_generate");
@@ -1737,6 +2098,9 @@ pub unsafe extern "C" fn dk_llm_generate(
             temperature,
             top_k,
             top_p,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
@@ -2645,7 +3009,7 @@ impl_window_plan_ffi!(
 // ============================================================================
 
 pub struct DkMgpuLlmHandle {
-    pub engine: Qwen3MultiGpuEngine,
+    pub engine: Qwen3LlmWorkgroup,
 }
 
 pub struct DkMgpuFluxHandle {
@@ -2653,14 +3017,26 @@ pub struct DkMgpuFluxHandle {
     pub window_layers: Vec<WindowPlanLayer>,
 }
 
-pub struct DkMgpuWanHandle {
-    pub engine: WanMultiGpuEngine,
+pub struct DkDiffusionHandle {
+    pub engine: UniversalMultiGpuEngine,
     pub window_layers: Vec<WindowPlanLayer>,
 }
+
+pub type DkMgpuWanHandle = DkDiffusionHandle;
 
 #[no_mangle]
 pub extern "C" fn dk_cuda_visible_device_count() -> usize {
     CudaBackend::device_count()
+}
+
+#[no_mangle]
+pub extern "C" fn dk_idle_context_bytes(ordinal: i32) -> usize {
+    CudaBackend::idle_context_bytes(ordinal)
+}
+
+#[no_mangle]
+pub extern "C" fn dk_last_process_vram_bytes(ordinal: i32) -> usize {
+    CudaBackend::last_process_vram_bytes(ordinal).unwrap_or(usize::MAX)
 }
 
 #[no_mangle]
@@ -2698,10 +3074,10 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
             max_prefill_len: max_prefill_len.max(64),
             ..Default::default()
         };
-        let engine = Qwen3MultiGpuEngine::load(
+        let engine = Qwen3LlmWorkgroup::load(
             num_gpus,
             per_gpu_budget_bytes,
-            LlmParallelMode::parse(mode_s),
+            LlmParallelMode::parse(mode_s)?,
             path_s,
             &opts,
         )?;
@@ -2752,6 +3128,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_generate(
             seed,
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
+            ..Default::default()
         };
         let r = (*h).engine.generate(prompt, &samp)?;
         let copy_n = r.generated_ids.len().min(max_new_tokens);
@@ -2785,16 +3162,28 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    let res = (|| -> Result<DkMgpuFluxHandle> {
-        let path_s = cstr_to_str(ckpt_path)?;
-        let engine = FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
-        Ok(DkMgpuFluxHandle {
+    flux_handle(cstr_to_str(ckpt_path).and_then(|path| {
+        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path)
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuFluxHandle {
+    flux_handle(assigned_backends(handles, count).and_then(|backends| {
+        FluxMultiGpuEngine::load_on_backends(backends, cstr_to_str(ckpt_path)?)
+    }))
+}
+
+fn flux_handle(result: Result<FluxMultiGpuEngine>) -> *mut DkMgpuFluxHandle {
+    match result {
+        Ok(engine) => Box::into_raw(Box::new(DkMgpuFluxHandle {
             engine,
             window_layers: Vec::new(),
-        })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        })),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -2818,9 +3207,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_set_window_plan(
         if h.is_null() {
             bail!("Null Flux multi-GPU handle");
         }
-        let layers = parse_ffi_window_plan(plan_json)?;
-        (*h).window_layers = layers.clone();
-        (*h).engine.set_window_plan_layers(layers)?;
+        (*h).window_layers = parse_ffi_window_plan(plan_json)?;
         Ok(())
     })();
     match res {
@@ -2894,7 +3281,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
         };
 
         let out = (*h).engine.forward_step_f32(
-            MultiGpuDiffusionMode::parse(mode_s),
+            MultiGpuDiffusionMode::parse(mode_s)?,
             x,
             timestep,
             step_idx,
@@ -2930,14 +3317,39 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    let res = (|| -> Result<DkMgpuWanHandle> {
-        let path_s = cstr_to_str(ckpt_path)?;
-        let engine = WanMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
-        Ok(DkMgpuWanHandle {
+    wan_handle(cstr_to_str(ckpt_path).and_then(|path| {
+        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path)
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_engine_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuWanHandle {
+    wan_handle(assigned_backends(handles, count).and_then(|backends| {
+        UniversalMultiGpuEngine::spawn_on_backends(backends, cstr_to_str(ckpt_path)?)
+    }))
+}
+
+fn wan_handle(result: Result<UniversalMultiGpuEngine>) -> *mut DkMgpuWanHandle {
+    diffusion_handle(result, DiffusionFamilyKind::Wan)
+}
+
+fn diffusion_handle(
+    result: Result<UniversalMultiGpuEngine>,
+    family: DiffusionFamilyKind,
+) -> *mut DkDiffusionHandle {
+    let res = result.and_then(|engine| {
+        if engine.family_kind() != family {
+            bail!("Expected a {family:?} checkpoint");
+        }
+        Ok(DkDiffusionHandle {
             engine,
             window_layers: Vec::new(),
         })
-    })();
+    });
     match res {
         Ok(h) => Box::into_raw(Box::new(h)),
         Err(e) => {
@@ -2949,6 +3361,11 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_wan_engine_destroy(h: *mut DkMgpuWanHandle) {
+    dk_mgpu_diffusion_engine_destroy(h);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_diffusion_engine_destroy(h: *mut DkDiffusionHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -3008,34 +3425,66 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let pos_cond = WanConditioning::from_f32(p_ctx, 1, pos_s_txt, None, 0);
+        let engine = &(*h).engine;
+        let mode = MultiGpuDiffusionMode::parse(mode_s)?;
+        // Keep each prompt's BF16 projection shapes stable. Combining rows changes
+        // rounding through the transformer, even with identical text in both lanes.
+        let shape = DiffusionTensorShape {
+            b: 1,
+            c: engine.in_channels(),
+            f: f_orig,
+            h: h_orig,
+            w: w_orig,
+        };
+        let expected = [b, shape.c, shape.f, shape.h, shape.w]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul);
+        if x_len == 0
+            || expected != Some(x_len)
+            || out_len != x_len
+            || shape.c != engine.out_channels()
+        {
+            bail!("Wan multi-GPU forward requires a latent matching the input and output channels");
+        }
+        let conditioning = |ctx: &[f32], tokens: usize| -> Result<Vec<DiffusionConditioning>> {
+            let width = engine.context_dim();
+            let rows = tokens
+                .checked_mul(width)
+                .context("Wan context size overflow")?;
+            let batch = ctx.len().checked_div(rows).context("Empty Wan context")?;
+            if (batch != 1 && batch != b) || ctx.len() != batch * rows {
+                bail!("Expected one Wan context or one per batch item, each [{tokens}, {width}]");
+            }
+            Ok(ctx
+                .chunks_exact(rows)
+                .map(|item| DiffusionConditioning::new(item.to_vec(), 1, tokens, width))
+                .collect())
+        };
+        let pos_cond = conditioning(p_ctx, pos_s_txt)?;
         let neg_cond = if !neg_ctx_ptr.is_null() && neg_ctx_len > 0 {
             let n_ctx = std::slice::from_raw_parts(neg_ctx_ptr, neg_ctx_len);
-            Some(WanConditioning::from_f32(n_ctx, 1, neg_s_txt, None, 0))
+            Some(conditioning(n_ctx, neg_s_txt)?)
         } else {
             None
         };
-        let out = (*h).engine.forward_step_f32(
-            MultiGpuDiffusionMode::parse(mode_s),
-            x,
-            timestep,
-            step_idx,
-            &pos_cond,
-            neg_cond.as_ref(),
-            cfg_scale,
-            &(*h).window_layers,
-            b,
-            f_orig,
-            h_orig,
-            w_orig,
-        )?;
-        if out.len() != out_len {
-            bail!(
-                "dk_mgpu_wan_forward_f32 output len {} != expected {out_len}",
-                out.len()
-            );
+        for (i, item) in x.chunks_exact(shape.numel()).enumerate() {
+            let out = engine.eval_step_f32(
+                mode,
+                item,
+                shape,
+                timestep,
+                StepInput::RawTimestep,
+                step_idx,
+                &pos_cond[i % pos_cond.len()],
+                neg_cond.as_ref().map(|neg| &neg[i % neg.len()]),
+                cfg_scale,
+                &(*h).window_layers,
+            )?;
+            if out.len() != item.len() {
+                bail!("Wan output length does not match the input latent");
+            }
+            std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr.add(i * item.len()), item.len());
         }
-        std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
         Ok(())
     })();
     match res {
@@ -3499,6 +3948,33 @@ pub struct DkMiniMaxAudioVaeHandle {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_h3_decode_host_layout(
+    path: *const c_char, video: bool, steps: usize, height: usize, width: usize, layout: &mut [usize; 3],
+) -> usize {
+    let result = cstr_to_str(path).and_then(|path| {
+        let (total, blocks, scratch, staging) = if video {
+            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps, height, width)?
+        } else {
+            let (total, blocks, scratch) = MiniMaxAudioVaeDecoder::host_weight_capacity(Path::new(path))?;
+            // Input copy, permuted latent, planar download, interleaved result and caller output.
+            (total, blocks, scratch, steps * 2 * (2 * 32 + 3 * 800) * 4)
+        };
+        *layout = [blocks, scratch, staging];
+        Ok(total)
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_audio_weight_owners(h: &DkMiniMaxAudioVaeHandle) -> *mut DkWeightOwners {
+    let owners = h.decoder.host_weight_owners();
+    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_minimax_audio_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
@@ -3609,11 +4085,39 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
 // ============================================================================
 
 pub struct DkMiniMaxVideoVaeHandle {
-    pub decoder: MiniMaxVideoVaeDecoder,
+    decoder: Option<MiniMaxVideoVaeDecoder>,
     backend: Arc<CudaBackend>,
     ckpt: String,
-    /// Loaded by the first frame encoded.
     encoder: Option<MiniMaxVideoVaeFrameEncoder>,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_host_layout(path: *const c_char, block: &mut usize) -> usize {
+    match cstr_to_str(path).and_then(|p| MiniMaxVideoVaeFrameEncoder::host_weight_capacity(Path::new(p))) {
+        Ok((total, bytes)) => {
+            *block = bytes;
+            total
+        }
+        Err(e) => {
+            set_err(&e);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_weight_owners(h: &DkMiniMaxVideoVaeHandle) -> *mut DkWeightOwners {
+    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners())
+        .chain(h.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()));
+    Box::into_raw(Box::new(DkWeightOwners(owners.map(|owner| Arc::downgrade(&owner)).collect())))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_frame_encoder_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkMiniMaxVideoVaeHandle {
+    video_vae_handle(backend_h, ckpt_path, true)
 }
 
 #[no_mangle]
@@ -3621,17 +4125,25 @@ pub unsafe extern "C" fn dk_minimax_video_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    video_vae_handle(backend_h, ckpt_path, false)
+}
+
+unsafe fn video_vae_handle(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+    encode_only: bool,
+) -> *mut DkMiniMaxVideoVaeHandle {
     let res = (|| -> Result<DkMiniMaxVideoVaeHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
         let ckpt = cstr_to_str(ckpt_path)?;
-        let decoder = MiniMaxVideoVaeDecoder::load(&(*backend_h).backend, ckpt)?;
+        let backend = &(*backend_h).backend;
         Ok(DkMiniMaxVideoVaeHandle {
-            decoder,
-            backend: Arc::clone(&(*backend_h).backend),
+            decoder: (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?,
+            backend: Arc::clone(backend),
             ckpt: ckpt.to_string(),
-            encoder: None,
+            encoder: encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?,
         })
     })();
     match res {
@@ -3663,7 +4175,8 @@ pub unsafe extern "C" fn dk_minimax_video_vae_output_shape(
     if h.is_null() || out_shape5.is_null() {
         return -1;
     }
-    let shape = (*h).decoder.output_shape(t_lat, h_lat, w_lat);
+    let Some(decoder) = (*h).decoder.as_ref() else { return -1 };
+    let shape = decoder.output_shape(t_lat, h_lat, w_lat);
     std::ptr::copy_nonoverlapping(shape.as_ptr(), out_shape5, 5);
     0
 }
@@ -3685,7 +4198,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        (*h).decoder
+        (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();
@@ -3703,7 +4216,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.mapped_vmm_bytes()
+    (*h).decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
         + (*h)
             .encoder
             .as_ref()
@@ -3756,7 +4269,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideo
         return 0;
     }
     i32::from(
-        (*h).decoder.is_parked()
+        (*h).decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
             && (*h)
                 .encoder
                 .as_ref()
@@ -3773,7 +4286,10 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
         }
-        let mut freed = (*h).decoder.park_to_host()?;
+        let mut freed = 0;
+        if let Some(decoder) = (*h).decoder.as_mut() {
+            freed += decoder.park_to_host()?;
+        }
         if let Some(encoder) = (*h).encoder.as_mut() {
             freed += encoder.park_to_host()?;
         }
@@ -4748,6 +5264,30 @@ pub unsafe extern "C" fn dk_host_ram_pool_set_cap_bytes(cap_bytes: usize) {
     pool.set_explicit_cap_bytes((cap_bytes > 0).then_some(cap_bytes));
 }
 
+/// Sets how much host memory the pool leaves available to the rest of the system; `0` returns
+/// to the platform's own floor. An application that drops its caches when available memory
+/// falls under a threshold passes that threshold.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_set_headroom_bytes(headroom_bytes: usize) {
+    dinkster_hal::HostRamPool::global()
+        .set_headroom_bytes((headroom_bytes > 0).then_some(headroom_bytes));
+}
+
+/// Says that a model of about `bytes` is about to load, before the application makes room
+/// for it. Weights parked until that load starts are kept on the host only while they fit
+/// beside it. The next load takes the announcement over; `0` withdraws it.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_announce_load_bytes(bytes: usize) {
+    dinkster_hal::HostRamPool::global().announce_load_bytes(bytes);
+}
+
+/// Gives `bytes` of host memory back to the system from weights that are not in use and can
+/// be read from their checkpoint again. Returns the bytes freed.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_release(bytes: usize) -> usize {
+    dinkster_hal::HostRamPool::global().release(bytes)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_set_high_ram(enabled: i32) {
     dinkster_hal::HostRamPool::global().set_high_ram(enabled != 0);
@@ -4775,11 +5315,11 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes 11 `usize` fields of `HostRamPoolStats`:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them or 12 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -4798,6 +5338,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[8] = st.tier2_reloaded_bytes;
     dst[9] = st.tier2_eviction_events;
     dst[10] = st.tier2_reload_events;
+    if len >= 12 {
+        *out_stats.add(11) = st.headroom_bytes;
+    }
     0
 }
 
@@ -5137,7 +5680,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).decoder
+        (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();

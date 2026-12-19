@@ -9,7 +9,6 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <cudaTypedefs.h>
 #else
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
@@ -22,9 +21,12 @@
 #include <cfloat>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #ifdef COMFY_HAVE_CONVROT_BF16
 namespace comfy {
@@ -376,7 +378,9 @@ __device__ __forceinline__ unsigned convrot_numerator(float2 a) {
 // the converter supplies rounding and upper saturation without scalar CVTs.
 template <bool BFloat>
 __device__ __forceinline__ unsigned convrot_encode_int8x4(unsigned n0, unsigned n1, float inv) {
-#if __CUDA_ARCH__ >= 1000
+// Generic PTX and older assemblers need the scalar conversion below.
+#if CUDA_VERSION >= 13020 && __CUDA_ARCH__ >= 1000 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
     if constexpr (BFloat) {
         unsigned r;
         asm("{ .reg .b32 q01,q23,lo; .reg .b16 out01,out23,sf; .reg .f32 "
@@ -579,37 +583,13 @@ __device__ __forceinline__ void convrot_rotate_quantize_row(float (&v)[64], floa
     }
 }
 
+// Use direct async copies even on TMA devices. Launching the tensor-map variant
+// can grow the CUDA context's per-thread stack by several GiB across the GPU.
 __global__ __launch_bounds__(64) void quantize_int8_rowwise_convrot_bf16_kernel(
-    const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q, float *__restrict__ scales,
+    int8_t *__restrict__ q, float *__restrict__ scales,
     const nv_bfloat16 *__restrict__ raw_input) {
     __shared__ __align__(1024) float shared[4096];
-#if __CUDA_ARCH__ >= 900
-    __shared__ __align__(8) uint64_t barrier;
-#endif
     __shared__ float peaks[2];
-#if __CUDA_ARCH__ >= 900
-    unsigned sm = unsigned(__cvta_generic_to_shared(shared)),
-             bar = unsigned(__cvta_generic_to_shared(&barrier));
-    int t = threadIdx.x, row = blockIdx.x;
-    if (t == 0) {
-        asm volatile("mbarrier.init.shared.b64 [%0],1; fence.mbarrier_init.release.cluster; "
-                     "fence.proxy.async.shared::cta;" ::"r"(bar)
-                     : "memory");
-        asm volatile("mbarrier.arrive.expect_tx.shared.b64 _,[%0],8192;" ::"r"(bar) : "memory");
-    }
-    __syncthreads();
-    if (t == 0)
-        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::"
-                     "complete_tx::bytes "
-                     "[%0],[%1,{0,0,%2}],[%3];" ::"r"(sm),
-                     "l"(&input), "r"(row), "r"(bar)
-                     : "memory");
-    asm volatile("{ .reg .pred p; wait_loop: mbarrier.try_wait.parity.shared.b64 "
-                 "p,[%0],0; @!p bra "
-                 "wait_loop; }" ::"r"(bar)
-                 : "memory");
-    __syncthreads();
-#else
     int t = threadIdx.x, row = blockIdx.x;
     unsigned sm = unsigned(__cvta_generic_to_shared(shared));
 #pragma unroll
@@ -622,7 +602,6 @@ __global__ __launch_bounds__(64) void quantize_int8_rowwise_convrot_bf16_kernel(
     }
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-#endif
     float v[64];
     convrot_read_row<true>(shared, v, t);
     __syncthreads();
@@ -631,29 +610,13 @@ __global__ __launch_bounds__(64) void quantize_int8_rowwise_convrot_bf16_kernel(
 
 template <bool BFloat>
 __global__ __launch_bounds__(256) void quantize_convrot_runtime(
-    const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q,
+    int8_t *__restrict__ q,
     float *__restrict__ scales, const uint16_t *__restrict__ raw_input,
     int columns) {
     extern __shared__ __align__(1024) float shared[];
     __shared__ float peaks[8];
     int t = threadIdx.x, row = blockIdx.x;
     unsigned sm = unsigned(__cvta_generic_to_shared(shared));
-#if __CUDA_ARCH__ >= 900
-    __shared__ __align__(8) uint64_t barrier;
-    unsigned bar = unsigned(__cvta_generic_to_shared(&barrier));
-    int bytes = blockDim.x * 64 * 2;
-    if (t == 0) {
-        asm volatile("mbarrier.init.shared.b64 [%0],1; fence.mbarrier_init.release.cluster; "
-                     "fence.proxy.async.shared::cta;" ::"r"(bar) : "memory");
-        asm volatile("mbarrier.arrive.expect_tx.shared.b64 _,[%0],%1;" ::"r"(bar), "r"(bytes) : "memory");
-    }
-    __syncthreads();
-    if (t == 0)
-        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                     "[%0],[%1,{0,0,%2}],[%3];" ::"r"(sm), "l"(&input), "r"(row), "r"(bar) : "memory");
-    asm volatile("{ .reg .pred p; wait_loop: mbarrier.try_wait.parity.shared.b64 p,[%0],0; @!p bra wait_loop; }" ::"r"(bar) : "memory");
-    __syncthreads();
-#else
 #pragma unroll
     for (int chunk = 0; chunk < 8; chunk++) {
         int logical = t * 8 + chunk * blockDim.x * 8;
@@ -664,7 +627,6 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
     }
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-#endif
     float v[64];
     convrot_read_row<BFloat>(shared, v, t);
     __syncthreads();
@@ -2057,8 +2019,9 @@ quantize_int8_convrot_cluster_kernel(
 
 #ifdef COMFY_BUILD_CONVROT_FAST
 static bool convrot_has_image(int cc) {
-    constexpr int images[] = {COMFY_CONVROT_CCS};
-    for (int image : images) {
+    constexpr int images[] = {__CUDA_ARCH_LIST__};
+    for (int arch : images) {
+        const int image = arch / 10;
         // Generic SM8x images permit minor-version compatibility; 'a' images do not.
         if (cc == image || (cc >= 86 && cc < 90 && image <= 86))
             return true;
@@ -2083,53 +2046,22 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
     if (cc < 86 || !convrot_has_image(cc) || (cc < 90 && columns > 8192))
         return false;
     const int threads = ((columns / 64 + 31) / 32) * 32;
-    CUtensorMap map{};
-    if (cc >= 90) {
-        // Resolve once, without adding a libcuda dependency. Encoding is host-only
-        // and uses the current call's pointer and dimensions, including in capture.
-        static const auto encode = []() -> PFN_cuTensorMapEncodeTiled_v12000 {
-            void *address = nullptr;
-            cudaDriverEntryPointQueryResult status;
-            if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &address, 12000,
-                                                 cudaEnableDefault, &status) != cudaSuccess ||
-                status != cudaDriverEntryPointSuccess) {
-                return nullptr;
-            }
-            return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(address);
-        }();
-        if (!encode) {
-            return false;
-        }
-
-        uint64_t dimensions[] = {64, uint64_t(columns / 64), static_cast<uint64_t>(rows)};
-        uint64_t strides[] = {128, uint64_t(columns) * 2};
-        uint32_t box[] = {64, uint32_t(threads), 1}, element_strides[] = {1, 1, 1};
-        CUresult result = encode(&map, dtype == 2 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 :
-                                 CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<void *>(input),
-                                 dimensions, strides, box, element_strides,
-                                 CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                                 CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-        if (result != CUDA_SUCCESS) {
-            throw std::runtime_error("ConvRot: tensor-map encoding failed (" +
-                                     std::to_string(static_cast<int>(result)) + ")");
-        }
-    }
 
     if (dtype == 2 && columns == 4096) {
         quantize_int8_rowwise_convrot_bf16_kernel<<<static_cast<unsigned int>(rows), 64, 0, stream>>>(
-            map, static_cast<int8_t *>(output), scales, static_cast<const nv_bfloat16 *>(input));
+            static_cast<int8_t *>(output), scales, static_cast<const nv_bfloat16 *>(input));
     } else if (dtype == 2) {
         if (columns > 8192 && cudaFuncSetAttribute(quantize_convrot_runtime<true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess)
             throw std::runtime_error("ConvRot: cannot opt in to shared memory for wide rows");
         quantize_convrot_runtime<true><<<rows, threads, threads * 64 * sizeof(float), stream>>>(
-            map, static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input), columns);
+            static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input), columns);
     } else {
         if (columns > 8192 && cudaFuncSetAttribute(quantize_convrot_runtime<false>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess)
             throw std::runtime_error("ConvRot: cannot opt in to shared memory for wide rows");
         quantize_convrot_runtime<false><<<rows, threads, threads * 64 * sizeof(float), stream>>>(
-            map, static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input), columns);
+            static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input), columns);
     }
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
@@ -2143,6 +2075,26 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
 } // namespace comfy
 
 #ifndef COMFY_BUILD_CONVROT_FAST
+// Raises the dynamic shared memory limit of `kernel` on the current device to at least `bytes`.
+// CUDA keeps one limit per kernel and device, not per launch, so a launch that set its own size
+// would lower the limit under a wider launch of the same kernel from another stream.
+template <typename Kernel>
+static cudaError_t raise_dynamic_smem_limit(Kernel kernel, size_t bytes) {
+    static std::mutex lock;
+    static std::map<std::pair<const void*, int>, size_t> limits;
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) return err;
+    const void* entry = reinterpret_cast<const void*>(kernel);
+    std::lock_guard<std::mutex> guard(lock);
+    size_t& limit = limits[{entry, device}];
+    if (bytes <= limit) return cudaSuccess;
+    err = cudaFuncSetAttribute(entry, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(bytes));
+    if (err == cudaSuccess) limit = bytes;
+    return err;
+}
+
 extern "C" {
 
 void launch_quantize_int8_rowwise_kernel(
@@ -2267,9 +2219,7 @@ void launch_quantize_int8_rowwise_convrot_kernel(
 
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
         auto launch = [&](auto kernel) {
-            cudaError_t attr_err = cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem_bytes));
+            cudaError_t attr_err = raise_dynamic_smem_limit(kernel, smem_bytes);
             if (attr_err != cudaSuccess) {
                 throw std::runtime_error(
                     std::string("convrot fused kernel shared memory request (") +
@@ -3225,9 +3175,7 @@ void launch_dequantize_int8_convrot_kernel(
         (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
 
     auto launch = [&](auto kernel, auto* output_typed) {
-        cudaError_t attr_err = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(smem_bytes));
+        cudaError_t attr_err = raise_dynamic_smem_limit(kernel, smem_bytes);
         if (attr_err != cudaSuccess) {
             throw std::runtime_error(
                 std::string("convrot dequant kernel shared memory request (") +

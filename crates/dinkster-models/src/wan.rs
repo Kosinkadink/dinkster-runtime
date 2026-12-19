@@ -17,7 +17,7 @@ use crate::wan_ext::{
     WanS2vSpec,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
     dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
@@ -27,15 +27,13 @@ use dinkster_kernels::{
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
-    BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
-    SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -331,7 +329,7 @@ struct WanBlockHookIds {
 
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: ResidentWeights,
+    stem_head: BlockStreamer,
     parked: bool,
     in_dim: usize,
     out_dim: usize,
@@ -399,12 +397,12 @@ pub struct WanEngine {
 
     /// Optional `WanCamera`, `Wan2.2-S2V`, and `WanAnimate` native stem/injector modules.
     camera_adapter: Option<WanCameraAdapterSpec>,
-    s2v_spec: Option<WanS2vSpec>,
-    animate_spec: Option<WanAnimateSpec>,
+    s2v_spec: Option<Arc<WanS2vSpec>>,
+    animate_spec: Option<Arc<WanAnimateSpec>>,
     active_camera_nhwc_bf16: Option<Vec<bf16>>,
-    active_s2v_audio_f32: Option<Arc<Vec<f32>>>,
+    active_s2v_audio_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     active_s2v_control_video_f32: Option<Arc<Vec<f32>>>,
-    active_animate_pose_f32: Option<(Arc<Vec<f32>>, usize)>,
+    active_animate_pose_f32: Option<(Arc<crate::unified::ConditioningBuffer>, usize)>,
     active_animate_face_f32: Option<(Arc<Vec<f32>>, usize, usize)>, // (data, t_px, feat_dim)
 }
 
@@ -419,152 +417,170 @@ impl WanEngine {
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_wan_prefix(st)?;
-        let mut stem_builder = BlobBuilder::with_capacity(128 << 20);
+        let cap = crate::stem_capacity(
+            st,
+            pfx,
+            &[
+                "patch_embedding.",
+                "text_embedding.",
+                "time_embedding.",
+                "time_projection.",
+                "img_emb.",
+                "head.",
+                "vace_patch_embedding.",
+                "control_adapter.",
+                "trainable_cond_mask.",
+                "cond_encoder.",
+                "frame_packer.",
+                "casual_audio_encoder.encoder.final_linear.",
+                "audio_injector.",
+                "pose_patch_embedding.",
+                "face_encoder.out_proj.",
+                "face_adapter.fuser_blocks.",
+            ],
+        )?;
+        let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "wan.stem_head",
+            &[cap],
+            0,
+            move |st, _, writer| {
+                let (patch_embedding, in_dim, patch_size) =
+                    pack_wan_patch_embedding(st, &format!("{pfx}patch_embedding"), writer)?;
 
-        let (patch_embedding, in_dim, patch_size) =
-            pack_wan_patch_embedding(st, &format!("{pfx}patch_embedding"), &mut stem_builder)?;
+                let text_emb_0 = pack_linear(
+                    st,
+                    &format!("{pfx}text_embedding.0"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                let text_emb_2 = pack_linear(
+                    st,
+                    &format!("{pfx}text_embedding.2"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+
+                let time_emb_0 = pack_linear(
+                    st,
+                    &format!("{pfx}time_embedding.0"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                let time_emb_2 = pack_linear(
+                    st,
+                    &format!("{pfx}time_embedding.2"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+                let time_proj_1 = pack_linear(
+                    st,
+                    &format!("{pfx}time_projection.1"),
+                    DType::BF16,
+                    None,
+                    writer,
+                )?;
+
+                let is_i2v = st.contains(&format!("{pfx}img_emb.proj.1.weight"));
+                let img_emb = if is_i2v {
+                    let norm_in_w_off =
+                        pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.0.weight"), writer)?;
+                    let norm_in_b_off =
+                        pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.0.bias"), writer)?;
+                    let fc1 = pack_linear(
+                        st,
+                        &format!("{pfx}img_emb.proj.1"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let fc2 = pack_linear(
+                        st,
+                        &format!("{pfx}img_emb.proj.3"),
+                        DType::BF16,
+                        None,
+                        writer,
+                    )?;
+                    let norm_out_w_off =
+                        pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.4.weight"), writer)?;
+                    let norm_out_b_off =
+                        pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.4.bias"), writer)?;
+                    let emb_pos_off = if st.contains(&format!("{pfx}img_emb.emb_pos")) {
+                        let m = st.meta(&format!("{pfx}img_emb.emb_pos"))?;
+                        let off = pack_bf16_tensor(st, &format!("{pfx}img_emb.emb_pos"), writer)?;
+                        Some((off, m.shape[1]))
+                    } else {
+                        None
+                    };
+                    Some(WanI2vImgEmbSpec {
+                        norm_in_w_off,
+                        norm_in_b_off,
+                        fc1,
+                        fc2,
+                        norm_out_w_off,
+                        norm_out_b_off,
+                        emb_pos_off,
+                    })
+                } else {
+                    None
+                };
+
+                let head_modulation_off =
+                    pack_bf16_tensor(st, &format!("{pfx}head.modulation"), writer)?;
+                let head_linear =
+                    pack_linear(st, &format!("{pfx}head.head"), DType::BF16, None, writer)?;
+
+                let (vace_patch_embedding, vace_in_dim) =
+                    if st.contains(&format!("{pfx}vace_patch_embedding.weight")) {
+                        let (vpe, vin, vps) = pack_wan_patch_embedding(
+                            st,
+                            &format!("{pfx}vace_patch_embedding"),
+                            writer,
+                        )?;
+                        if vps != patch_size {
+                            bail!("Wan VACE patch_size {vps:?} != base patch_size {patch_size:?}");
+                        }
+                        (Some(vpe), vin)
+                    } else {
+                        (None, 0)
+                    };
+
+                Ok((
+                    (patch_embedding, in_dim, patch_size),
+                    (text_emb_0, text_emb_2),
+                    (time_emb_0, time_emb_2, time_proj_1),
+                    img_emb,
+                    (head_modulation_off, head_linear),
+                    (vace_patch_embedding, vace_in_dim),
+                    pack_wan_camera_adapter(st, pfx, writer)?,
+                    pack_wan_s2v(st, pfx, writer)?.map(Arc::new),
+                    pack_wan_animate(st, pfx, writer)?.map(Arc::new),
+                ))
+            },
+        )?;
+        let (
+            (patch_embedding, in_dim, patch_size),
+            (text_emb_0, text_emb_2),
+            (time_emb_0, time_emb_2, time_proj_1),
+            img_emb,
+            (head_modulation_off, head_linear),
+            (vace_patch_embedding, vace_in_dim),
+            camera_adapter,
+            s2v_spec,
+            animate_spec,
+        ) = specs.pop().context("missing Wan stem")?;
         let dim = patch_embedding.out_features;
         let head_dim = 128usize;
         let num_heads = dim / head_dim;
-
-        let text_emb_0 = pack_linear(
-            st,
-            &format!("{pfx}text_embedding.0"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
         let text_dim = text_emb_0.in_features;
-        let text_emb_2 = pack_linear(
-            st,
-            &format!("{pfx}text_embedding.2"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-
-        let time_emb_0 = pack_linear(
-            st,
-            &format!("{pfx}time_embedding.0"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let time_emb_2 = pack_linear(
-            st,
-            &format!("{pfx}time_embedding.2"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-        let time_proj_1 = pack_linear(
-            st,
-            &format!("{pfx}time_projection.1"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
-
-        let is_i2v = st.contains(&format!("{pfx}img_emb.proj.1.weight"));
-        let img_emb = if is_i2v {
-            let norm_in_w_off = pack_bf16_tensor(
-                st,
-                &format!("{pfx}img_emb.proj.0.weight"),
-                &mut stem_builder,
-            )?;
-            let norm_in_b_off =
-                pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.0.bias"), &mut stem_builder)?;
-            let fc1 = pack_linear(
-                st,
-                &format!("{pfx}img_emb.proj.1"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let fc2 = pack_linear(
-                st,
-                &format!("{pfx}img_emb.proj.3"),
-                DType::BF16,
-                None,
-                &mut stem_builder,
-            )?;
-            let norm_out_w_off = pack_bf16_tensor(
-                st,
-                &format!("{pfx}img_emb.proj.4.weight"),
-                &mut stem_builder,
-            )?;
-            let norm_out_b_off =
-                pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.4.bias"), &mut stem_builder)?;
-            let emb_pos_off = if st.contains(&format!("{pfx}img_emb.emb_pos")) {
-                let m = st.meta(&format!("{pfx}img_emb.emb_pos"))?;
-                let off =
-                    pack_bf16_tensor(st, &format!("{pfx}img_emb.emb_pos"), &mut stem_builder)?;
-                Some((off, m.shape[1]))
-            } else {
-                None
-            };
-            Some(WanI2vImgEmbSpec {
-                norm_in_w_off,
-                norm_in_b_off,
-                fc1,
-                fc2,
-                norm_out_w_off,
-                norm_out_b_off,
-                emb_pos_off,
-            })
-        } else {
-            None
-        };
-
-        let head_modulation_off =
-            pack_bf16_tensor(st, &format!("{pfx}head.modulation"), &mut stem_builder)?;
-        let head_linear = pack_linear(
-            st,
-            &format!("{pfx}head.head"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
+        let is_i2v = img_emb.is_some();
         let patch_vol = patch_size.0 * patch_size.1 * patch_size.2;
         let out_dim = head_linear.out_features / patch_vol;
-
-        let (vace_patch_embedding, vace_in_dim) =
-            if st.contains(&format!("{pfx}vace_patch_embedding.weight")) {
-                let (vpe, vin, vps) = pack_wan_patch_embedding(
-                    st,
-                    &format!("{pfx}vace_patch_embedding"),
-                    &mut stem_builder,
-                )?;
-                if vps != patch_size {
-                    bail!("Wan VACE patch_size {vps:?} != base patch_size {patch_size:?}");
-                }
-                (Some(vpe), vin)
-            } else {
-                (None, 0)
-            };
-
-        let camera_adapter = pack_wan_camera_adapter(st, pfx, &mut stem_builder)?;
-        let s2v_spec = pack_wan_s2v(st, pfx, &mut stem_builder)?;
-        let animate_spec = pack_wan_animate(st, pfx, &mut stem_builder)?;
-
-        let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
-        {
-            let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
-            let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-            let stream = backend.compute_stream();
-            let mut off = 0usize;
-            while off < stem_vec.len() {
-                let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(
-                    &mut pinned.as_mut_slice()[..take],
-                    &stem_vec[off..off + take],
-                );
-                stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-                backend.sync_compute()?;
-                off += take;
-            }
-        }
 
         let mut num_layers = 0usize;
         while st.contains(&format!("{pfx}blocks.{num_layers}.self_attn.o.weight")) {
@@ -586,7 +602,7 @@ impl WanEngine {
         } else {
             usize::MAX
         };
-        let vace_idx_for_layer = |idx: usize| -> Option<usize> {
+        let vace_idx_for_layer = move |idx: usize| -> Option<usize> {
             if vace_layers > 0 && idx % vace_step == 0 && (idx / vace_step) < vace_layers {
                 Some(idx / vace_step)
             } else {
@@ -594,7 +610,6 @@ impl WanEngine {
             }
         };
 
-        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, SVDQuant, and VACE!
         let mut block_caps = Vec::with_capacity(num_layers);
         for idx in 0..num_layers {
             let bp = format!("{pfx}blocks.{idx}");
@@ -645,18 +660,13 @@ impl WanEngine {
         }
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            st.path(),
+            "wan.blocks",
             &block_caps,
             headroom,
-            |idx, writer: &mut SliceBlobWriter<'_>| {
-                pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), writer)
-            },
-            |idx| {
-                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
-                let sp = pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st, idx, writer| pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), writer),
         )?;
 
         let mut has_int8 = patch_embedding.needs_quant_scratch()
@@ -864,7 +874,7 @@ impl WanEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
-            stem_head_vmm,
+            stem_head,
             parked: false,
             in_dim,
             out_dim,
@@ -1000,9 +1010,9 @@ impl WanEngine {
         self.vace_in_dim
     }
 
-    pub(crate) fn stem_time_specs(&self) -> Result<(PinnedWeights, &LinearSpec, &LinearSpec)> {
+    pub(crate) fn stem_time_specs(&self) -> Result<(ResidentPtrs, &LinearSpec, &LinearSpec)> {
         Ok((
-            self.stem_head_vmm.pin()?,
+            self.stem_head.hold_all()?,
             &self.time_emb_0,
             &self.time_emb_2,
         ))
@@ -1070,7 +1080,7 @@ impl WanEngine {
 
     pub fn set_s2v_conditioning(
         &mut self,
-        audio_f32: Option<Arc<Vec<f32>>>,
+        audio_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
         control_video_f32: Option<Arc<Vec<f32>>>,
     ) {
         self.active_s2v_audio_f32 = audio_f32;
@@ -1079,7 +1089,7 @@ impl WanEngine {
 
     pub fn set_animate_conditioning(
         &mut self,
-        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        pose_latents_f32: Option<(Arc<crate::unified::ConditioningBuffer>, usize)>,
         face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
     ) {
         self.active_animate_pose_f32 = pose_latents_f32;
@@ -1087,7 +1097,7 @@ impl WanEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.stem_head_vmm.mapped_bytes()
+        self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
             + self
@@ -1305,7 +1315,7 @@ impl WanEngine {
         lscratch: &LinearScratch,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         let active_cross_hooks = self.has_active_cross_kv_hooks();
         let active_text_emb_hooks = self
             .hook_rt
@@ -1375,7 +1385,7 @@ impl WanEngine {
         }
 
         let c_base = self.ctx_cache_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
         // 1. `ctx_emb = text_embedding.2(gelu_tanh(text_embedding.0(context)))` -> `c_base[0..txt_bytes]`
@@ -2725,7 +2735,7 @@ impl WanEngine {
         x_patch_off: f32,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let stem = self.stem_head_vmm.pin()?;
+        let stem = self.stem_head.hold_all()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -2913,7 +2923,7 @@ impl WanEngine {
             &lscratch,
         )?;
 
-        let stem_base = stem.as_ptr();
+        let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
         // 2. Patchify 3D `x_dev` `[B, C_in, F, H, W]` -> `patch_embedding` -> `x_buf` `[B, S_vid, dim]`
@@ -3725,12 +3735,7 @@ impl WanEngine {
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
 
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let fp = crate::conditioning_key(&ctx_bf16);
         let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
         ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
 
@@ -3795,12 +3800,7 @@ impl WanEngine {
         x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
 
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
+        let fp = crate::conditioning_key(&ctx_bf16);
         let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
         ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
 
@@ -3842,7 +3842,7 @@ impl WanEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "wan_engine",
-            self.stem_head_vmm.len_bytes(),
+            self.stem_head.block_caps_bytes()[0],
             scratch_estimate_bytes,
             self.streamer.block_caps_bytes(),
         )
@@ -3887,7 +3887,7 @@ impl ParkableStage for WanEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += self.stem_head_vmm.park()?;
+        freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3898,340 +3898,9 @@ impl ParkableStage for WanEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.stem_head_vmm.resume()?;
+        mapped += self.stem_head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
-    }
-}
-
-// ============================================================================
-// Multi-GPU Wan Engine (`Guidance` Split-CFG & `Window` Scatter-Gather)
-// ============================================================================
-
-#[derive(Clone)]
-pub struct WanConditioning {
-    pub context_bf16: Arc<Vec<bf16>>,
-    pub b_ctx: usize,
-    pub s_txt: usize,
-    pub ctx_fp: u64,
-    pub clip_fea_bf16: Option<Arc<Vec<bf16>>>,
-    pub s_clip: usize,
-}
-
-impl WanConditioning {
-    pub fn from_f32(
-        context_f32: &[f32],
-        b_ctx: usize,
-        s_txt: usize,
-        clip_f32: Option<&[f32]>,
-        s_clip: usize,
-    ) -> Self {
-        let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let mut fp = 0xcbf29ce484222325u64 ^ (ctx_bf16.len() as u64);
-        let step = (ctx_bf16.len() / 64).max(1);
-        for item in ctx_bf16.iter().step_by(step) {
-            fp ^= item.to_bits() as u64;
-            fp = fp.wrapping_mul(0x100000001b3);
-        }
-        Self {
-            context_bf16: Arc::new(ctx_bf16),
-            b_ctx,
-            s_txt,
-            ctx_fp: fp,
-            clip_fea_bf16: clip_f32
-                .map(|cf| Arc::new(cf.iter().map(|&v| bf16::from_f32(v)).collect())),
-            s_clip,
-        }
-    }
-}
-
-struct WanRankWorker {
-    backend: Arc<CudaBackend>,
-    engine: WanEngine,
-    io_vmm: Option<VmmAllocation>,
-    io_cap: usize,
-    load_s: f64,
-}
-
-impl dinkster_samplers::multigpu::MultiGpuRankEvaluator for WanRankWorker {
-    type Cond = WanConditioning;
-
-    fn num_resident_blocks(&self) -> usize {
-        self.engine.num_resident_blocks()
-    }
-
-    fn load_seconds(&self) -> f64 {
-        self.load_s
-    }
-
-    fn eval_rank_velocity(
-        &mut self,
-        primary_x: &[f32],
-        _secondary_x: &[f32],
-        sigma: f32,
-        _step_idx: usize,
-        cond: &WanConditioning,
-        geo: dinkster_samplers::LatentGeometry,
-        window: Option<&dinkster_nn::window_plan::JointWindow>,
-        out_primary: &mut [f32],
-        _out_secondary: &mut [f32],
-    ) -> Result<()> {
-        self.backend.bind_thread();
-        let b = primary_x
-            .len()
-            .checked_div(self.engine.in_dim * geo.vid_f * geo.vid_h * geo.vid_w)
-            .unwrap_or(1)
-            .max(1);
-        let (_, ph, pw) = self.engine.patch_size;
-        let (y_off, x_off) = if let Some(jw) = window {
-            (
-                (jw.h_indices.first().copied().unwrap_or(0) / ph) as f32,
-                (jw.w_indices.first().copied().unwrap_or(0) / pw) as f32,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-        let align = |v: usize| (v + 255) & !255;
-        let off_x = 0usize;
-        let off_ctx = align(primary_x.len() * 4);
-        let off_clip = align(off_ctx + cond.context_bf16.len() * 2);
-        let clip_bytes = cond
-            .clip_fea_bf16
-            .as_ref()
-            .map(|c| c.len() * 2)
-            .unwrap_or(0);
-        let off_out = align(off_clip + clip_bytes + 256);
-        let total = off_out + align(out_primary.len() * 4);
-        let aligned_cap = (total + 4095) & !4095;
-        if self.io_cap < aligned_cap || self.io_vmm.is_none() {
-            if self.io_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
-            self.io_vmm = None;
-            self.io_vmm = Some(VmmAllocation::alloc(&self.backend, aligned_cap)?);
-            self.io_cap = aligned_cap;
-        }
-
-        let stream = self.backend.compute_stream();
-        let vref = self.io_vmm.as_ref().unwrap();
-        let base = vref.as_ptr() as *mut u8;
-        vref.copy_from_host_async(off_x, bytemuck::cast_slice(primary_x), stream)?;
-        vref.copy_from_host_async(off_ctx, bytemuck::cast_slice(&cond.context_bf16), stream)?;
-        let clip_ptr = if let Some(ref cf) = cond.clip_fea_bf16 {
-            vref.copy_from_host_async(off_clip, bytemuck::cast_slice(cf), stream)?;
-            unsafe { base.add(off_clip) as *const c_void }
-        } else {
-            std::ptr::null()
-        };
-
-        // Upstream Wan `ModelSamplingDiscreteFlow` passes `timestep = sigma * 1000.0` or raw `sigma` (`[0, 1] -> * 1000.0` if <= 1.0? Note: Wan `time_embedding` sinusoidal in `WanEngine` takes ComfyUI `timestep` directly; callers pass `timestep` via `sigma`).
-        unsafe {
-            self.engine.forward_single_window_device(
-                base.add(off_x) as *const c_void,
-                DType::F32,
-                &[sigma],
-                base.add(off_ctx) as *const c_void,
-                cond.b_ctx,
-                cond.s_txt,
-                cond.ctx_fp,
-                clip_ptr,
-                cond.s_clip,
-                base.add(off_out) as *mut c_void,
-                DType::F32,
-                b,
-                geo.vid_f,
-                geo.vid_h,
-                geo.vid_w,
-                y_off,
-                x_off,
-            )?;
-        }
-        vref.copy_to_host_async(off_out, bytemuck::cast_slice_mut(out_primary), stream)?;
-        self.backend.sync_compute()
-    }
-}
-
-pub struct WanMultiGpuEngine {
-    workgroup: dinkster_samplers::multigpu::PersistentDiffusionWorkgroup<WanRankWorker>,
-    in_dim: usize,
-    out_dim: usize,
-    text_dim: usize,
-}
-
-impl WanMultiGpuEngine {
-    pub fn load(
-        num_gpus: usize,
-        per_gpu_budget_bytes: usize,
-        ckpt_path: impl AsRef<Path>,
-    ) -> Result<Self> {
-        let avail = CudaBackend::device_count();
-        if avail < num_gpus {
-            bail!("WanMultiGpuEngine requested {num_gpus} GPUs, only {avail} visible");
-        }
-        let ckpt_buf = ckpt_path.as_ref().to_path_buf();
-        let st_probe = SafetensorsFile::open(&ckpt_buf)?;
-        let pfx = detect_wan_prefix(&st_probe)?;
-        let pe_meta = st_probe.meta(&format!("{pfx}patch_embedding.weight"))?;
-        let in_dim = pe_meta.shape[1];
-        let pt = pe_meta.shape[2];
-        let ph = pe_meta.shape[3];
-        let pw = pe_meta.shape[4];
-        let head_meta = st_probe.meta(&format!("{pfx}head.head.weight"))?;
-        let out_dim = head_meta.shape[0] / (pt * ph * pw);
-        let text_dim = st_probe
-            .meta(&format!("{pfx}text_embedding.0.weight"))?
-            .shape[1];
-        drop(st_probe);
-
-        let workgroup = dinkster_samplers::multigpu::PersistentDiffusionWorkgroup::spawn(
-            num_gpus,
-            move |rank| {
-                let t0 = std::time::Instant::now();
-                let be = CudaBackend::new_on_device(rank, per_gpu_budget_bytes)?;
-                be.bind_thread();
-                let eng = WanEngine::load(&be, &ckpt_buf)?;
-                Ok(WanRankWorker {
-                    backend: be,
-                    engine: eng,
-                    io_vmm: None,
-                    io_cap: 0,
-                    load_s: t0.elapsed().as_secs_f64(),
-                })
-            },
-        )?;
-
-        Ok(Self {
-            workgroup,
-            in_dim,
-            out_dim,
-            text_dim,
-        })
-    }
-
-    #[inline]
-    pub fn world_size(&self) -> usize {
-        self.workgroup.world_size()
-    }
-
-    #[inline]
-    pub fn in_dim(&self) -> usize {
-        self.in_dim
-    }
-
-    #[inline]
-    pub fn out_dim(&self) -> usize {
-        self.out_dim
-    }
-
-    #[inline]
-    pub fn text_dim(&self) -> usize {
-        self.text_dim
-    }
-
-    #[inline]
-    pub fn load_seconds(&self) -> f64 {
-        self.workgroup.max_load_seconds()
-    }
-
-    #[inline]
-    pub fn num_resident_blocks_min(&self) -> usize {
-        self.workgroup.num_resident_blocks_min()
-    }
-
-    /// Evaluates one full denoising step across `P` GPUs in `Guidance` (split-CFG), `Window`
-    /// (context-window scatter + slot-0 failure-checked packed gather), or `Auto`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_step_f32(
-        &self,
-        mode: dinkster_samplers::multigpu::MultiGpuDiffusionMode,
-        x_bcfhw: &[f32],
-        timestep: f32,
-        step_idx: usize,
-        pos_cond: &WanConditioning,
-        neg_cond: Option<&WanConditioning>,
-        cfg_scale: f32,
-        window_layers: &[WindowPlanLayer],
-        b: usize,
-        f_orig: usize,
-        h_orig: usize,
-        w_orig: usize,
-    ) -> Result<Vec<f32>> {
-        use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
-        let out_shape = Canonical5DShape::bcthw(b, self.out_dim, f_orig, h_orig, w_orig);
-        let geo = dinkster_samplers::LatentGeometry {
-            primary_channels: self.out_dim,
-            vid_f: f_orig,
-            vid_h: h_orig,
-            vid_w: w_orig,
-            secondary_channels: 0,
-            secondary_spatial_per_t: 0,
-            aud_t: 0,
-        };
-        let plan_opt = if !window_layers.is_empty() {
-            let pl = CompositeWindowPlan::compile(
-                FamilyMediaDescriptor::wan_video_dit(),
-                out_shape,
-                0,
-                window_layers.to_vec(),
-            )?;
-            if pl.is_active() {
-                Some(Arc::new(pl))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let eff_mode = match mode {
-            MultiGpuDiffusionMode::Auto => {
-                if plan_opt.is_some() {
-                    MultiGpuDiffusionMode::Window
-                } else {
-                    MultiGpuDiffusionMode::Guidance
-                }
-            }
-            m => m,
-        };
-
-        match eff_mode {
-            MultiGpuDiffusionMode::Window => {
-                let plan = plan_opt.ok_or_else(|| {
-                    anyhow::anyhow!("WanMultiGpuEngine Window mode requires active window_layers")
-                })?;
-                let (vp, _) = self.workgroup.eval_step_window_parallel(
-                    &plan,
-                    cfg_scale,
-                    pos_cond,
-                    neg_cond,
-                    x_bcfhw,
-                    &[],
-                    timestep,
-                    step_idx,
-                    geo,
-                )?;
-                Ok(vp)
-            }
-            _ => {
-                if let Some(nc) = neg_cond {
-                    if (cfg_scale - 1.0).abs() > 1e-6 && self.world_size() >= 2 {
-                        let (vp, _) = self.workgroup.eval_step_guidance(
-                            cfg_scale,
-                            pos_cond,
-                            nc,
-                            x_bcfhw,
-                            &[],
-                            timestep,
-                            step_idx,
-                            geo,
-                        )?;
-                        return Ok(vp);
-                    }
-                }
-                bail!("WanMultiGpuEngine Guidance mode requires >= 2 GPUs and neg_cond with cfg_scale != 1.0")
-            }
-        }
     }
 }

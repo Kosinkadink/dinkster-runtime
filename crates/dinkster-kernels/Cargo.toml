@@ -14,4 +14,7 @@ vulkan = ["dinkster-hal/vulkan"]
 
 [dependencies]
 anyhow.workspace = true
+gemm.workspace = true
+half.workspace = true
 dinkster-hal = { path = "../dinkster-hal", default-features = false }
+dinkster-safetensors = { path = "../dinkster-safetensors" }

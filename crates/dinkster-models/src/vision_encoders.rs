@@ -30,8 +30,10 @@ use dinkster_nn::control_slots::{
     ControlMaskVolume, ControlScheduleDeviceTable, ControlSlotEnvelope,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
-use dinkster_nn::ResidentWeights;
-use dinkster_nn::{exec_linear, pack_linear, BlobBuilder, BlobSink, LinearScratch, LinearSpec};
+use dinkster_nn::shared_host::{DiskBlockRepacker, DiskSourceStamp, SharedHostWeights};
+use dinkster_nn::{
+    exec_linear, pack_linear, BlobSink, BlockStreamer, LinearScratch, LinearSpec, WindowBlobSink,
+};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -42,8 +44,11 @@ use std::sync::Arc;
 const VISION_LN_EPS: f32 = 1e-5;
 
 fn pack_f32_vec(st: &SafetensorsFile, key: &str, sink: &mut impl BlobSink) -> Result<usize> {
-    let v = st.read_f32_vec(key)?;
-    Ok(sink.push_aligned(bytemuck::cast_slice(&v)))
+    let (off, dst) = sink.alloc_aligned_slice(st.meta(key)?.numel() * 4);
+    if !dst.is_empty() {
+        dst.copy_from_slice(bytemuck::cast_slice(&st.read_f32_vec(key)?));
+    }
+    Ok(off)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,23 +59,31 @@ struct DenseF32Linear {
     bias_off: Option<usize>,
 }
 
-fn pack_dense_f32_linear_raw(
-    rows_f32: &[f32],
-    out_features: usize,
-    in_features: usize,
-    bias_f32: Option<&[f32]>,
+fn pack_positions(
+    st: &SafetensorsFile,
+    pos: &str,
+    class: Option<&str>,
+    dim: usize,
     sink: &mut impl BlobSink,
-) -> DenseF32Linear {
-    let w_off = sink.push_aligned(bytemuck::cast_slice(
-        &rows_f32[..out_features * in_features],
-    ));
-    let bias_off = bias_f32.map(|b| sink.push_aligned(bytemuck::cast_slice(&b[..out_features])));
-    DenseF32Linear {
-        out_features,
-        in_features,
-        w_off,
-        bias_off,
+) -> Result<(usize, usize)> {
+    let n = st.meta(pos)?.numel();
+    anyhow::ensure!(
+        dim > 0 && n >= dim && n % dim == 0,
+        "invalid position table {pos}"
+    );
+    let (off, dst) = sink.alloc_aligned_slice(n * 4);
+    if !dst.is_empty() {
+        let mut values = st.read_f32_vec(pos)?;
+        if let Some(key) = class {
+            let cls = st.read_f32_vec(key)?;
+            anyhow::ensure!(cls.len() == dim, "invalid class embedding {key}");
+            for (x, c) in values.iter_mut().zip(cls) {
+                *x += c;
+            }
+        }
+        dst.copy_from_slice(bytemuck::cast_slice(&values));
     }
+    Ok((off, n / dim))
 }
 
 fn pack_dense_f32_linear(
@@ -83,19 +96,21 @@ fn pack_dense_f32_linear(
     let shape = &st.meta(&w_key)?.shape;
     let out_features = shape[0];
     let in_features = shape[1..].iter().product();
-    let w = st.read_f32_vec(&w_key)?;
-    let b = if st.contains(&b_key) {
-        Some(st.read_f32_vec(&b_key)?)
-    } else {
-        None
-    };
-    Ok(pack_dense_f32_linear_raw(
-        &w,
+    if st.contains(&b_key) {
+        anyhow::ensure!(
+            st.meta(&b_key)?.numel() == out_features,
+            "invalid bias {b_key}"
+        );
+    }
+    Ok(DenseF32Linear {
         out_features,
         in_features,
-        b.as_deref(),
-        sink,
-    ))
+        w_off: pack_f32_vec(st, &w_key, sink)?,
+        bias_off: st
+            .contains(&b_key)
+            .then(|| pack_f32_vec(st, &b_key, sink))
+            .transpose()?,
+    })
 }
 
 fn pack_combined_f32_linears(
@@ -103,8 +118,6 @@ fn pack_combined_f32_linears(
     prefixes: &[&str],
     sink: &mut impl BlobSink,
 ) -> Result<DenseF32Linear> {
-    let mut w_all = Vec::new();
-    let mut b_all = Vec::new();
     let mut has_any_bias = false;
     let mut in_features = 0usize;
     let mut total_out = 0usize;
@@ -117,22 +130,39 @@ fn pack_combined_f32_linears(
         if in_features == 0 {
             in_features = in_f;
         }
-        w_all.extend_from_slice(&st.read_f32_vec(&w_key)?);
-        if st.contains(&b_key) {
-            has_any_bias = true;
-            b_all.extend_from_slice(&st.read_f32_vec(&b_key)?);
-        } else {
-            b_all.resize(b_all.len() + out_f, 0.0);
-        }
+        anyhow::ensure!(
+            in_features == in_f,
+            "inconsistent projection width for {pfx}"
+        );
+        has_any_bias |= st.contains(&b_key);
         total_out += out_f;
     }
-    Ok(pack_dense_f32_linear_raw(
-        &w_all,
-        total_out,
+    let mut pack = |field: &str, width: usize| -> Result<usize> {
+        let (off, dst) = sink.alloc_aligned_slice(total_out * width * 4);
+        if !dst.is_empty() {
+            let mut cursor = 0;
+            for pfx in prefixes {
+                let key = format!("{pfx}.{field}");
+                let len = st.meta(&format!("{pfx}.weight"))?.shape[0] * width * 4;
+                let part = &mut dst[cursor..cursor + len];
+                if st.contains(&key) {
+                    let values = st.read_f32_vec(&key)?;
+                    anyhow::ensure!(values.len() * 4 == len, "invalid projection {key}");
+                    part.copy_from_slice(bytemuck::cast_slice(&values));
+                } else {
+                    part.fill(0);
+                }
+                cursor += len;
+            }
+        }
+        Ok(off)
+    };
+    Ok(DenseF32Linear {
+        out_features: total_out,
         in_features,
-        if has_any_bias { Some(&b_all) } else { None },
-        sink,
-    ))
+        w_off: pack("weight", in_features)?,
+        bias_off: has_any_bias.then(|| pack("bias", 1)).transpose()?,
+    })
 }
 
 #[inline]
@@ -200,6 +230,7 @@ impl VisionArchKind {
     }
 }
 
+#[derive(Clone)]
 struct VisionLayerSpec {
     ln1_w_off: usize,
     ln1_b_off: usize,
@@ -381,8 +412,15 @@ pub fn clip_preprocess_nhwc_to_nchw_f32(
 
 pub struct VisionEncoderEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    weight_bytes: usize,
+    spec: VisionSpec,
+    scratch_vmm: Option<VmmAllocation>,
+    scratch_cap: usize,
+}
 
+#[derive(Clone)]
+struct VisionSpec {
     arch: VisionArchKind,
     is_siglip: bool,
     act: VisionActKind,
@@ -400,15 +438,11 @@ pub struct VisionEncoderEngine {
     proj_dim: usize,
 
     patch_linear: DenseF32Linear, // `[hidden_size, 3 * patch_size * patch_size]`
-    class_embed_f32: Option<Vec<f32>>,
-    pos_embed_f32: Vec<f32>, // `[seq_len, hidden_size]`
+    pos_offset: usize,
     pre_ln_off: Option<(usize, usize)>,
     layers: Vec<VisionLayerSpec>,
     post_ln_off: (usize, usize),
     visual_proj: Option<DenseF32Linear>, // `[proj_dim, hidden_size]`
-
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
 }
 
 impl VisionEncoderEngine {
@@ -423,6 +457,26 @@ impl VisionEncoderEngine {
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let mut layout = WindowBlobSink::measure();
+        Self::pack(st, &mut layout)?;
+        let (spec, weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            st,
+            "vision_encoder.weights",
+            layout,
+            |st, writer| Self::pack(st, writer),
+        )?;
+        Ok(Self {
+            backend: backend.clone(),
+            weights,
+            weight_bytes,
+            spec,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    fn pack(st: &SafetensorsFile, builder: &mut impl BlobSink) -> Result<VisionSpec> {
         let is_openclip = st.contains("visual.transformer.resblocks.0.attn.in_proj_weight")
             || st.contains("transformer.resblocks.0.attn.in_proj_weight");
         let oc_pfx = if st.contains("visual.transformer.resblocks.0.attn.in_proj_weight") {
@@ -431,34 +485,38 @@ impl VisionEncoderEngine {
             ""
         };
 
-        let mut builder = BlobBuilder::with_capacity(256 << 20);
-
         if is_openclip {
             let conv_key = format!("{oc_pfx}conv1.weight");
             let conv_shape = &st.meta(&conv_key)?.shape;
+            anyhow::ensure!(
+                conv_shape.len() == 4 && conv_shape[1] == 3 && conv_shape[2] == conv_shape[3],
+                "invalid OpenCLIP patch shape"
+            );
             let hidden_size = conv_shape[0];
             let patch_size = conv_shape[2];
-            let patch_w = st.read_f32_vec(&conv_key)?;
-            let patch_linear = pack_dense_f32_linear_raw(
-                &patch_w,
+            let patch_linear = DenseF32Linear {
+                out_features: hidden_size,
+                in_features: 3 * patch_size * patch_size,
+                w_off: pack_f32_vec(st, &conv_key, builder)?,
+                bias_off: None,
+            };
+            let (pos_offset, seq_len) = pack_positions(
+                st,
+                &format!("{oc_pfx}positional_embedding"),
+                Some(&format!("{oc_pfx}class_embedding")),
                 hidden_size,
-                3 * patch_size * patch_size,
-                None,
-                &mut builder,
-            );
-            let class_embed_f32 = Some(st.read_f32_vec(&format!("{oc_pfx}class_embedding"))?);
-            let pos_embed_f32 = st.read_f32_vec(&format!("{oc_pfx}positional_embedding"))?;
-            let seq_len = pos_embed_f32.len() / hidden_size;
+                builder,
+            )?;
             let num_patches = seq_len - 1;
             let image_size = ((num_patches as f64).sqrt().round() as usize) * patch_size;
 
             let pre_ln_off = Some((
-                pack_f32_vec(st, &format!("{oc_pfx}ln_pre.weight"), &mut builder)?,
-                pack_f32_vec(st, &format!("{oc_pfx}ln_pre.bias"), &mut builder)?,
+                pack_f32_vec(st, &format!("{oc_pfx}ln_pre.weight"), builder)?,
+                pack_f32_vec(st, &format!("{oc_pfx}ln_pre.bias"), builder)?,
             ));
             let post_ln_off = (
-                pack_f32_vec(st, &format!("{oc_pfx}ln_post.weight"), &mut builder)?,
-                pack_f32_vec(st, &format!("{oc_pfx}ln_post.bias"), &mut builder)?,
+                pack_f32_vec(st, &format!("{oc_pfx}ln_post.weight"), builder)?,
+                pack_f32_vec(st, &format!("{oc_pfx}ln_post.bias"), builder)?,
             );
 
             let mut num_layers = 0usize;
@@ -481,23 +539,26 @@ impl VisionEncoderEngine {
             let mut mlp_dim = 0usize;
             for i in 0..num_layers {
                 let rp = format!("{oc_pfx}transformer.resblocks.{i}");
-                let ln1_w_off = pack_f32_vec(st, &format!("{rp}.ln_1.weight"), &mut builder)?;
-                let ln1_b_off = pack_f32_vec(st, &format!("{rp}.ln_1.bias"), &mut builder)?;
-                let in_w = st.read_f32_vec(&format!("{rp}.attn.in_proj_weight"))?;
-                let in_b = st.read_f32_vec(&format!("{rp}.attn.in_proj_bias"))?;
-                let qkv = pack_dense_f32_linear_raw(
-                    &in_w,
-                    3 * hidden_size,
-                    hidden_size,
-                    Some(&in_b),
-                    &mut builder,
+                let ln1_w_off = pack_f32_vec(st, &format!("{rp}.ln_1.weight"), builder)?;
+                let ln1_b_off = pack_f32_vec(st, &format!("{rp}.ln_1.bias"), builder)?;
+                let w_key = format!("{rp}.attn.in_proj_weight");
+                let b_key = format!("{rp}.attn.in_proj_bias");
+                anyhow::ensure!(
+                    st.meta(&w_key)?.shape == [3 * hidden_size, hidden_size]
+                        && st.meta(&b_key)?.numel() == 3 * hidden_size,
+                    "invalid OpenCLIP QKV projection {rp}"
                 );
-                let out_proj =
-                    pack_dense_f32_linear(st, &format!("{rp}.attn.out_proj"), &mut builder)?;
-                let ln2_w_off = pack_f32_vec(st, &format!("{rp}.ln_2.weight"), &mut builder)?;
-                let ln2_b_off = pack_f32_vec(st, &format!("{rp}.ln_2.bias"), &mut builder)?;
-                let fc1 = pack_dense_f32_linear(st, &format!("{rp}.mlp.c_fc"), &mut builder)?;
-                let fc2 = pack_dense_f32_linear(st, &format!("{rp}.mlp.c_proj"), &mut builder)?;
+                let qkv = DenseF32Linear {
+                    out_features: 3 * hidden_size,
+                    in_features: hidden_size,
+                    w_off: pack_f32_vec(st, &w_key, builder)?,
+                    bias_off: Some(pack_f32_vec(st, &b_key, builder)?),
+                };
+                let out_proj = pack_dense_f32_linear(st, &format!("{rp}.attn.out_proj"), builder)?;
+                let ln2_w_off = pack_f32_vec(st, &format!("{rp}.ln_2.weight"), builder)?;
+                let ln2_b_off = pack_f32_vec(st, &format!("{rp}.ln_2.bias"), builder)?;
+                let fc1 = pack_dense_f32_linear(st, &format!("{rp}.mlp.c_fc"), builder)?;
+                let fc2 = pack_dense_f32_linear(st, &format!("{rp}.mlp.c_proj"), builder)?;
                 mlp_dim = mlp_dim.max(fc1.out_features);
                 layers.push(VisionLayerSpec {
                     ln1_w_off,
@@ -517,29 +578,30 @@ impl VisionEncoderEngine {
                 let p_shape = &st.meta(&proj_key)?.shape;
                 let h_d = p_shape[0];
                 let p_d = p_shape[1];
-                let raw = st.read_f32_vec(&proj_key)?;
-                let mut tr = vec![0.0f32; p_d * h_d];
-                for r in 0..h_d {
-                    for c in 0..p_d {
-                        tr[c * h_d + r] = raw[r * p_d + c];
+                let (w_off, dst) = builder.alloc_aligned_slice(p_d * h_d * 4);
+                if !dst.is_empty() {
+                    let raw = st.read_f32_vec(&proj_key)?;
+                    let tr = bytemuck::cast_slice_mut::<u8, f32>(dst);
+                    for r in 0..h_d {
+                        for c in 0..p_d {
+                            tr[c * h_d + r] = raw[r * p_d + c];
+                        }
                     }
                 }
                 (
-                    Some(pack_dense_f32_linear_raw(&tr, p_d, h_d, None, &mut builder)),
+                    Some(DenseF32Linear {
+                        out_features: p_d,
+                        in_features: h_d,
+                        w_off,
+                        bias_off: None,
+                    }),
                     p_d,
                 )
             } else {
                 (None, hidden_size)
             };
 
-            let blob = builder.finish_vec();
-            let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-            weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-            backend.sync_compute()?;
-
-            return Ok(Self {
-                backend: Arc::clone(backend),
-                weights_vmm,
+            return Ok(VisionSpec {
                 arch,
                 is_siglip: false,
                 act,
@@ -556,14 +618,11 @@ impl VisionEncoderEngine {
                 seq_len,
                 proj_dim,
                 patch_linear,
-                class_embed_f32,
-                pos_embed_f32,
+                pos_offset,
                 pre_ln_off,
                 layers,
                 post_ln_off,
                 visual_proj,
-                scratch_vmm: None,
-                scratch_cap: 0,
             });
         }
 
@@ -580,7 +639,6 @@ impl VisionEncoderEngine {
         };
 
         let pe_w_key = format!("{pfx}embeddings.patch_embedding.weight");
-        let pe_b_key = format!("{pfx}embeddings.patch_embedding.bias");
         let pe_shape = &st.meta(&pe_w_key)?.shape;
         let hidden_size = pe_shape[0];
         let patch_size = if pe_shape.len() == 4 {
@@ -588,30 +646,22 @@ impl VisionEncoderEngine {
         } else {
             ((pe_shape[1] / 3) as f64).sqrt().round() as usize
         };
-        let pe_w = st.read_f32_vec(&pe_w_key)?;
-        let pe_b = if st.contains(&pe_b_key) {
-            Some(st.read_f32_vec(&pe_b_key)?)
-        } else {
-            None
-        };
-        let patch_linear = pack_dense_f32_linear_raw(
-            &pe_w,
-            hidden_size,
-            3 * patch_size * patch_size,
-            pe_b.as_deref(),
-            &mut builder,
+        let patch_linear =
+            pack_dense_f32_linear(st, &format!("{pfx}embeddings.patch_embedding"), builder)?;
+        anyhow::ensure!(
+            patch_linear.in_features == 3 * patch_size * patch_size,
+            "invalid vision patch shape"
         );
 
         let cls_key = format!("{pfx}embeddings.class_embedding");
         let is_siglip = !st.contains(&cls_key);
-        let class_embed_f32 = if is_siglip {
-            None
-        } else {
-            Some(st.read_f32_vec(&cls_key)?)
-        };
-        let pos_embed_f32 =
-            st.read_f32_vec(&format!("{pfx}embeddings.position_embedding.weight"))?;
-        let seq_len = pos_embed_f32.len() / hidden_size;
+        let (pos_offset, seq_len) = pack_positions(
+            st,
+            &format!("{pfx}embeddings.position_embedding.weight"),
+            (!is_siglip).then_some(cls_key.as_str()),
+            hidden_size,
+            builder,
+        )?;
         let num_patches = if is_siglip { seq_len } else { seq_len - 1 };
         let grid = (num_patches as f64).sqrt().round() as usize;
         // Google `SigLIP-So400M-patch14-384` has `image_size = 384` (`384 // 14 = 27`, `729` patches, right/bottom 6px unpatched by Conv2d stride=14)
@@ -623,15 +673,15 @@ impl VisionEncoderEngine {
 
         let pre_ln_off = if !is_siglip && st.contains(&format!("{pfx}pre_layrnorm.weight")) {
             Some((
-                pack_f32_vec(st, &format!("{pfx}pre_layrnorm.weight"), &mut builder)?,
-                pack_f32_vec(st, &format!("{pfx}pre_layrnorm.bias"), &mut builder)?,
+                pack_f32_vec(st, &format!("{pfx}pre_layrnorm.weight"), builder)?,
+                pack_f32_vec(st, &format!("{pfx}pre_layrnorm.bias"), builder)?,
             ))
         } else {
             None
         };
         let post_ln_off = (
-            pack_f32_vec(st, &format!("{pfx}post_layernorm.weight"), &mut builder)?,
-            pack_f32_vec(st, &format!("{pfx}post_layernorm.bias"), &mut builder)?,
+            pack_f32_vec(st, &format!("{pfx}post_layernorm.weight"), builder)?,
+            pack_f32_vec(st, &format!("{pfx}post_layernorm.bias"), builder)?,
         );
 
         let mut num_layers = 0usize;
@@ -684,8 +734,8 @@ impl VisionEncoderEngine {
         let mut mlp_dim = 0usize;
         for i in 0..num_layers {
             let lp = format!("{pfx}encoder.layers.{i}");
-            let ln1_w_off = pack_f32_vec(st, &format!("{lp}.layer_norm1.weight"), &mut builder)?;
-            let ln1_b_off = pack_f32_vec(st, &format!("{lp}.layer_norm1.bias"), &mut builder)?;
+            let ln1_w_off = pack_f32_vec(st, &format!("{lp}.layer_norm1.weight"), builder)?;
+            let ln1_b_off = pack_f32_vec(st, &format!("{lp}.layer_norm1.bias"), builder)?;
             let qkv = pack_combined_f32_linears(
                 st,
                 &[
@@ -693,14 +743,13 @@ impl VisionEncoderEngine {
                     &format!("{lp}.self_attn.k_proj"),
                     &format!("{lp}.self_attn.v_proj"),
                 ],
-                &mut builder,
+                builder,
             )?;
-            let out_proj =
-                pack_dense_f32_linear(st, &format!("{lp}.self_attn.out_proj"), &mut builder)?;
-            let ln2_w_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.weight"), &mut builder)?;
-            let ln2_b_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.bias"), &mut builder)?;
-            let fc1 = pack_dense_f32_linear(st, &format!("{lp}.mlp.fc1"), &mut builder)?;
-            let fc2 = pack_dense_f32_linear(st, &format!("{lp}.mlp.fc2"), &mut builder)?;
+            let out_proj = pack_dense_f32_linear(st, &format!("{lp}.self_attn.out_proj"), builder)?;
+            let ln2_w_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.weight"), builder)?;
+            let ln2_b_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.bias"), builder)?;
+            let fc1 = pack_dense_f32_linear(st, &format!("{lp}.mlp.fc1"), builder)?;
+            let fc2 = pack_dense_f32_linear(st, &format!("{lp}.mlp.fc2"), builder)?;
             mlp_dim = mlp_dim.max(fc1.out_features);
             layers.push(VisionLayerSpec {
                 ln1_w_off,
@@ -715,21 +764,14 @@ impl VisionEncoderEngine {
         }
 
         let (visual_proj, proj_dim) = if st.contains("visual_projection.weight") {
-            let vp = pack_dense_f32_linear(st, "visual_projection", &mut builder)?;
+            let vp = pack_dense_f32_linear(st, "visual_projection", builder)?;
             let pd = vp.out_features;
             (Some(vp), pd)
         } else {
             (None, hidden_size)
         };
 
-        let blob = builder.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
+        Ok(VisionSpec {
             arch,
             is_siglip,
             act,
@@ -746,47 +788,44 @@ impl VisionEncoderEngine {
             seq_len,
             proj_dim,
             patch_linear,
-            class_embed_f32,
-            pos_embed_f32,
+            pos_offset,
             pre_ln_off,
             layers,
             post_ln_off,
             visual_proj,
-            scratch_vmm: None,
-            scratch_cap: 0,
         })
     }
 
     pub fn arch(&self) -> VisionArchKind {
-        self.arch
+        self.spec.arch
     }
 
     pub fn is_siglip(&self) -> bool {
-        self.is_siglip
+        self.spec.is_siglip
     }
 
     pub fn image_size(&self) -> usize {
-        self.image_size
+        self.spec.image_size
     }
 
     pub fn patch_size(&self) -> usize {
-        self.patch_size
+        self.spec.patch_size
     }
 
     pub fn seq_len(&self) -> usize {
-        self.seq_len
+        self.spec.seq_len
     }
 
     pub fn hidden_size(&self) -> usize {
-        self.hidden_size
+        self.spec.hidden_size
     }
 
     pub fn proj_dim(&self) -> usize {
-        self.proj_dim
+        self.spec.proj_dim
     }
 
     pub fn num_layers(&self) -> usize {
-        self.layers.len()
+        self.spec.layers.len()
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
@@ -818,9 +857,9 @@ impl VisionEncoderEngine {
             h_in,
             w_in,
             c_in,
-            self.image_size,
-            self.image_mean,
-            self.image_std,
+            self.spec.image_size,
+            self.spec.image_mean,
+            self.spec.image_std,
             crop_center,
         )?;
         self.encode_preprocessed_nchw_f32(&pixel_values, b)
@@ -832,7 +871,7 @@ impl VisionEncoderEngine {
         pixel_values_nchw_f32: &[f32],
         b: usize,
     ) -> Result<VisionEncodeOutput> {
-        let img_sz = self.image_size;
+        let img_sz = self.spec.image_size;
         if pixel_values_nchw_f32.len() != b * 3 * img_sz * img_sz {
             bail!(
                 "encode_preprocessed_nchw_f32: expected len {}, got {}",
@@ -841,10 +880,10 @@ impl VisionEncoderEngine {
             );
         }
 
-        let p = self.patch_size;
-        let d = self.hidden_size;
-        let s = self.seq_len;
-        let np = self.num_patches;
+        let p = self.spec.patch_size;
+        let d = self.spec.hidden_size;
+        let s = self.spec.seq_len;
+        let np = self.spec.num_patches;
         let rows = b * s;
         let patch_feat = 3 * p * p;
         let align = |v: usize| (v + 255) & !255;
@@ -856,20 +895,18 @@ impl VisionEncoderEngine {
         cur += align(b * np * patch_feat * 4);
         let off_patch_out_f32 = cur;
         cur += align(b * np * d * 4);
-        let off_pos_f32 = cur;
-        cur += align(rows * d * 4);
         let off_x = cur;
         cur += align(rows * d * 4);
         let off_penult = cur;
         cur += align(rows * d * 4);
         let off_uso_low = cur;
-        cur += if self.is_siglip {
+        cur += if self.spec.is_siglip {
             align(rows * d * 4)
         } else {
             0
         };
         let off_uso_mid = cur;
-        cur += if self.is_siglip {
+        cur += if self.spec.is_siglip {
             align(rows * d * 4)
         } else {
             0
@@ -881,54 +918,36 @@ impl VisionEncoderEngine {
         let off_attn = cur;
         cur += align(rows * d * 4);
         let off_mlp = cur;
-        cur += align(rows * self.mlp_dim * 4);
+        cur += align(rows * self.spec.mlp_dim * 4);
         let off_cls_f32 = cur;
         cur += align(b * d * 4);
         let off_proj_f32 = cur;
-        cur += align(b * self.proj_dim * 4);
+        cur += align(b * self.spec.proj_dim * 4);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = self.backend.compute_stream();
 
-        // Build `[B, S, D]` FP32 position (+ class_embedding at token 0 when CLIP) table on host (`~1.3 MB`, <0.05 ms)
-        let mut init_pos_f32 = vec![0.0f32; rows * d];
-        for bi in 0..b {
-            for ti in 0..s {
-                let pos_row = &self.pos_embed_f32[ti * d..(ti + 1) * d];
-                let dst = &mut init_pos_f32[(bi * s + ti) * d..(bi * s + ti + 1) * d];
-                if ti == 0 {
-                    if let Some(ref cls) = self.class_embed_f32 {
-                        for k in 0..d {
-                            dst[k] = cls[k] + pos_row[k];
-                        }
-                        continue;
-                    }
-                }
-                dst.copy_from_slice(pos_row);
-            }
-        }
         let vmm_ref = self.scratch_vmm.as_ref().unwrap();
         vmm_ref.copy_from_host_async(
             off_pix_f32,
             bytemuck::cast_slice(pixel_values_nchw_f32),
             stream,
         )?;
-        vmm_ref.copy_from_host_async(off_pos_f32, bytemuck::cast_slice(&init_pos_f32), stream)?;
 
-        let n_layers = self.layers.len();
+        let n_layers = self.spec.layers.len();
         let penult_idx = n_layers.saturating_sub(2);
         let uso_low_idx = n_layers.saturating_sub(20);
         let uso_mid_idx = n_layers.saturating_sub(11);
-        let sm_scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let act_mode = match self.act {
+        let sm_scale = 1.0f32 / (self.spec.head_dim as f32).sqrt();
+        let act_mode = match self.spec.act {
             VisionActKind::GeluExact => 0,
             VisionActKind::QuickGelu => 1,
             VisionActKind::GeluTanh => 2,
         };
 
         unsafe {
-            let w_u8 = weights.as_ptr() as *const u8;
+            let w_u8 = weights[0] as *const u8;
 
             // 1. Patchify `[B, 3, H, W]` -> `[B * np, 3 * p * p]` matching `Conv2d` weight `[D, 3, p, p]`
             dk_patchify_2d_nchw_f32(
@@ -945,19 +964,21 @@ impl VisionEncoderEngine {
             let x_ptr = s_base.add(off_x) as *mut f32;
             exec_f32_linear(
                 &self.backend,
-                &self.patch_linear,
+                &self.spec.patch_linear,
                 w_u8,
                 s_base.add(off_patches_f32) as *const f32,
                 b * np,
                 s_base.add(off_patch_out_f32) as *mut f32,
             )?;
-            dinkster_hal::d2d_copy_async(
-                x_ptr as *mut c_void,
-                s_base.add(off_pos_f32) as *const c_void,
-                rows * d * 4,
-                stream,
-            )?;
-            if self.is_siglip {
+            for bi in 0..b {
+                dinkster_hal::d2d_copy_async(
+                    x_ptr.add(bi * s * d).cast(),
+                    w_u8.add(self.spec.pos_offset).cast(),
+                    s * d * 4,
+                    stream,
+                )?;
+            }
+            if self.spec.is_siglip {
                 dk_add_inplace_f32(
                     x_ptr,
                     s_base.add(off_patch_out_f32) as *const f32,
@@ -972,7 +993,7 @@ impl VisionEncoderEngine {
                 }
             }
 
-            if let Some((pre_w, pre_b)) = self.pre_ln_off {
+            if let Some((pre_w, pre_b)) = self.spec.pre_ln_off {
                 dk_layer_norm_f32(
                     x_ptr,
                     w_u8.add(pre_w) as *const f32,
@@ -980,7 +1001,7 @@ impl VisionEncoderEngine {
                     x_ptr,
                     rows as i64,
                     d as i64,
-                    self.ln_eps,
+                    self.spec.ln_eps,
                     stream,
                 );
             }
@@ -991,7 +1012,7 @@ impl VisionEncoderEngine {
             let attn_ptr = s_base.add(off_attn) as *mut f32;
             let mlp_ptr = s_base.add(off_mlp) as *mut f32;
 
-            for (li, layer) in self.layers.iter().enumerate() {
+            for (li, layer) in self.spec.layers.iter().enumerate() {
                 dk_layer_norm_f32(
                     x_ptr,
                     w_u8.add(layer.ln1_w_off) as *const f32,
@@ -999,7 +1020,7 @@ impl VisionEncoderEngine {
                     norm_ptr,
                     rows as i64,
                     d as i64,
-                    self.ln_eps,
+                    self.spec.ln_eps,
                     stream,
                 );
                 exec_f32_linear(&self.backend, &layer.qkv, w_u8, norm_ptr, rows, qkv_ptr)?;
@@ -1013,8 +1034,8 @@ impl VisionEncoderEngine {
                     attn_ptr,
                     b as i32,
                     s as i32,
-                    self.num_heads as i32,
-                    self.head_dim as i32,
+                    self.spec.num_heads as i32,
+                    self.spec.head_dim as i32,
                     sm_scale,
                     0,
                     stream,
@@ -1036,14 +1057,14 @@ impl VisionEncoderEngine {
                     norm_ptr,
                     rows as i64,
                     d as i64,
-                    self.ln_eps,
+                    self.spec.ln_eps,
                     stream,
                 );
                 exec_f32_linear(&self.backend, &layer.fc1, w_u8, norm_ptr, rows, mlp_ptr)?;
                 dk_vision_act_f32(
                     mlp_ptr,
                     mlp_ptr,
-                    (rows * self.mlp_dim) as i64,
+                    (rows * self.spec.mlp_dim) as i64,
                     act_mode,
                     stream,
                 );
@@ -1058,7 +1079,7 @@ impl VisionEncoderEngine {
                         stream,
                     )?;
                 }
-                if self.is_siglip && li == uso_low_idx {
+                if self.spec.is_siglip && li == uso_low_idx {
                     dinkster_hal::d2d_copy_async(
                         s_base.add(off_uso_low) as *mut c_void,
                         x_ptr as *const c_void,
@@ -1066,7 +1087,7 @@ impl VisionEncoderEngine {
                         stream,
                     )?;
                 }
-                if self.is_siglip && li == uso_mid_idx {
+                if self.spec.is_siglip && li == uso_mid_idx {
                     dinkster_hal::d2d_copy_async(
                         s_base.add(off_uso_mid) as *mut c_void,
                         x_ptr as *const c_void,
@@ -1077,16 +1098,16 @@ impl VisionEncoderEngine {
             }
 
             // 3. `post_layernorm` & `visual_projection`
-            if self.is_siglip {
+            if self.spec.is_siglip {
                 // `output_layernorm = True` (`clip_model.py:295-296`): `x = post_layernorm(x); pooled_output = x`
                 dk_layer_norm_f32(
                     x_ptr,
-                    w_u8.add(self.post_ln_off.0) as *const f32,
-                    w_u8.add(self.post_ln_off.1) as *const f32,
+                    w_u8.add(self.spec.post_ln_off.0) as *const f32,
+                    w_u8.add(self.spec.post_ln_off.1) as *const f32,
                     x_ptr,
                     rows as i64,
                     d as i64,
-                    self.ln_eps,
+                    self.spec.ln_eps,
                     stream,
                 );
             } else {
@@ -1101,15 +1122,15 @@ impl VisionEncoderEngine {
                 }
                 dk_layer_norm_f32(
                     s_base.add(off_cls_f32) as *const f32,
-                    w_u8.add(self.post_ln_off.0) as *const f32,
-                    w_u8.add(self.post_ln_off.1) as *const f32,
+                    w_u8.add(self.spec.post_ln_off.0) as *const f32,
+                    w_u8.add(self.spec.post_ln_off.1) as *const f32,
                     s_base.add(off_cls_f32) as *mut f32,
                     b as i64,
                     d as i64,
-                    self.ln_eps,
+                    self.spec.ln_eps,
                     stream,
                 );
-                if let Some(ref vp) = self.visual_proj {
+                if let Some(ref vp) = self.spec.visual_proj {
                     exec_f32_linear(
                         &self.backend,
                         vp,
@@ -1131,12 +1152,12 @@ impl VisionEncoderEngine {
             let vmm = self.scratch_vmm.as_ref().unwrap();
             let last_hidden_state = vmm.download_vec::<f32>(off_x, rows * d)?;
             let penultimate_hidden_states = vmm.download_vec::<f32>(off_penult, rows * d)?;
-            let image_embeds = if self.is_siglip {
+            let image_embeds = if self.spec.is_siglip {
                 last_hidden_state.clone()
             } else {
-                vmm.download_vec::<f32>(off_proj_f32, b * self.proj_dim)?
+                vmm.download_vec::<f32>(off_proj_f32, b * self.spec.proj_dim)?
             };
-            let uso_hidden_states = if self.is_siglip {
+            let uso_hidden_states = if self.spec.is_siglip {
                 let low = vmm.download_vec::<f32>(off_uso_low, rows * d)?;
                 let mid = vmm.download_vec::<f32>(off_uso_mid, rows * d)?;
                 Some([low, mid, penultimate_hidden_states.clone()])
@@ -1148,7 +1169,7 @@ impl VisionEncoderEngine {
                 batch_size: b,
                 seq_len: s,
                 hidden_size: d,
-                proj_dim: self.proj_dim,
+                proj_dim: self.spec.proj_dim,
                 last_hidden_state,
                 penultimate_hidden_states,
                 image_embeds,
@@ -1158,7 +1179,7 @@ impl VisionEncoderEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .scratch_vmm
                 .as_ref()
@@ -1169,7 +1190,7 @@ impl VisionEncoderEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "vision_encoder",
-            self.weights_vmm.len_bytes(),
+            self.weight_bytes,
             scratch_estimate_bytes.max(self.scratch_cap),
             Vec::new(),
         )
@@ -1181,7 +1202,7 @@ impl ParkableStage for VisionEncoderEngine {
         "vision_encoder"
     }
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
     fn park_to_host(&mut self) -> Result<usize> {
         self.backend.sync_compute()?;
@@ -1190,11 +1211,11 @@ impl ParkableStage for VisionEncoderEngine {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 
@@ -1204,7 +1225,7 @@ impl ParkableStage for VisionEncoderEngine {
 
 pub struct FluxReduxProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
     in_dim: usize,  // 1152
     mid_dim: usize, // 12288
     out_dim: usize, // 4096
@@ -1212,6 +1233,24 @@ pub struct FluxReduxProjector {
     redux_down: LinearSpec,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
+}
+
+impl ParkableStage for FluxReduxProjector {
+    fn stage_name(&self) -> &str {
+        "flux_redux"
+    }
+    fn is_parked(&self) -> bool {
+        self.weights.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.backend.sync_compute()?;
+        let scratch = self.scratch_vmm.take().map_or(0, |v| v.mapped_bytes());
+        self.scratch_cap = 0;
+        Ok(scratch + self.weights.park_to_pinned_host()?)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
+    }
 }
 
 impl FluxReduxProjector {
@@ -1229,16 +1268,24 @@ impl FluxReduxProjector {
                 st.path().display()
             );
         }
-        let mut b = BlobBuilder::with_capacity(128 << 20);
-        let redux_up = pack_linear(st, "redux_up", DType::BF16, None, &mut b)?;
-        let redux_down = pack_linear(st, "redux_down", DType::BF16, None, &mut b)?;
-        let blob = b.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
+        let cap = crate::stem_capacity(st, "", &["redux_up.", "redux_down."])?;
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "flux_redux.weights",
+            &[cap],
+            0,
+            |st, _, b| {
+                Ok((
+                    pack_linear(st, "redux_up", DType::BF16, None, b)?,
+                    pack_linear(st, "redux_down", DType::BF16, None, b)?,
+                ))
+            },
+        )?;
+        let (redux_up, redux_down) = specs.pop().context("missing Redux projections")?;
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            weights,
             in_dim: redux_up.in_features,
             mid_dim: redux_up.out_features,
             out_dim: redux_down.out_features,
@@ -1292,7 +1339,7 @@ impl FluxReduxProjector {
         cur += align(rows * 4);
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.scratch_cap < cur || self.scratch_vmm.is_none() {
             if self.scratch_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1325,7 +1372,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_up,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_in_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1348,7 +1395,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_down,
-                weights.as_ptr(),
+                weights[0],
                 s_base.add(off_mid_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1409,9 +1456,8 @@ impl FluxReduxProjector {
     }
 }
 
-struct UsoBranchHostWeights {
-    embed_w: Vec<f32>, // `[style_tokens (64), siglip_tokens (729)]`
-    embed_b: Vec<f32>, // `[64]`
+#[derive(Clone)]
+struct UsoBranch {
     ln_w_off: usize,
     ln_b_off: usize,
     proj: LinearSpec, // `[hidden_size (3072), siglip_dim (1152)]`
@@ -1420,20 +1466,43 @@ struct UsoBranchHostWeights {
 /// `USO` `SigLIPMultiFeatProjModel` (`uso-flux1-projector-v1.safetensors`).
 pub struct UsoStyleProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
+    token_mix: Arc<SharedHostWeights>,
     siglip_tokens: usize, // 729
     style_tokens: usize,  // 64 (3 branches -> 192 total tokens!)
     siglip_dim: usize,    // 1152
     hidden_size: usize,   // 3072
-    high: UsoBranchHostWeights,
-    mid: UsoBranchHostWeights,
-    low: UsoBranchHostWeights,
+    high: UsoBranch,
+    mid: UsoBranch,
+    low: UsoBranch,
     out_vmm: Option<VmmAllocation>, // `[B_lanes, 192, 3072]` BF16 for zero-copy `FluxEngine::set_uso_post_txt_prefix`!
     out_cap: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     cached_branch_fp: Option<u64>,
     cached_lane_scales: Vec<f32>,
+}
+
+impl ParkableStage for UsoStyleProjector {
+    fn stage_name(&self) -> &str {
+        "uso_style"
+    }
+    fn is_parked(&self) -> bool {
+        self.weights.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.backend.sync_compute()?;
+        self.cached_branch_fp = None;
+        self.cached_lane_scales.clear();
+        self.out_cap = 0;
+        self.scratch_cap = 0;
+        let output = self.out_vmm.take().map_or(0, |v| v.mapped_bytes());
+        let scratch = self.scratch_vmm.take().map_or(0, |v| v.mapped_bytes());
+        Ok(output + scratch + self.weights.park_to_pinned_host()?)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
+    }
 }
 
 impl UsoStyleProjector {
@@ -1458,45 +1527,95 @@ impl UsoStyleProjector {
         let emb_shape = &st
             .meta(&format!("{pfx}high_embedding_linear.0.weight"))?
             .shape;
+        anyhow::ensure!(
+            emb_shape.len() == 2 && !emb_shape.contains(&0),
+            "invalid USO token mixer dimensions"
+        );
         let style_tokens = emb_shape[0];
         let siglip_tokens = emb_shape[1];
         let proj_shape = &st.meta(&format!("{pfx}high_projection.weight"))?.shape;
         let hidden_size = proj_shape[0];
         let siglip_dim = proj_shape[1];
 
-        let mut b = BlobBuilder::with_capacity(64 << 20);
-        let load_branch = |name: &str, sink: &mut BlobBuilder| -> Result<UsoBranchHostWeights> {
-            let embed_w = st.read_f32_vec(&format!("{pfx}{name}_embedding_linear.0.weight"))?;
-            let embed_b = st.read_f32_vec(&format!("{pfx}{name}_embedding_linear.0.bias"))?;
-            let ln_w_off = pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.weight"), sink)?;
-            let ln_b_off = pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.bias"), sink)?;
-            let proj = pack_linear(
+        let source = DiskSourceStamp::capture(st.path())?;
+        let names = ["high", "mid", "low"];
+        let mut cap = 0;
+        for name in names {
+            let key = format!("{pfx}{name}_embedding_linear.0");
+            anyhow::ensure!(
+                st.meta(&format!("{key}.weight"))?.shape == [style_tokens, siglip_tokens]
+                    && st.meta(&format!("{key}.bias"))?.numel() == style_tokens,
+                "invalid USO token mixer {key}"
+            );
+            cap += crate::stem_capacity(
                 st,
-                &format!("{pfx}{name}_projection"),
-                DType::BF16,
-                None,
-                sink,
+                pfx,
+                &[
+                    &format!("{name}_projection."),
+                    &format!("{name}_layer_norm."),
+                ],
             )?;
-            Ok(UsoBranchHostWeights {
-                embed_w,
-                embed_b,
-                ln_w_off,
-                ln_b_off,
-                proj,
-            })
-        };
-        let high = load_branch("high", &mut b)?;
-        let mid = load_branch("mid", &mut b)?;
-        let low = load_branch("low", &mut b)?;
-
-        let blob = b.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
+        }
+        // Token mixing runs on the CPU. Keep its three matrices and biases in
+        // one reloadable block, separate from the device projections.
+        static MIXERS: crate::HostRegistry<SharedHostWeights> = std::sync::OnceLock::new();
+        let mix_bytes = 3 * style_tokens * (siglip_tokens + 1) * 2;
+        let token_mix = crate::shared_checkpoint_owner(&MIXERS, source.clone(), |stamp| {
+            let host = SharedHostWeights::new(&[mix_bytes]);
+            host.set_disk_repacker(Arc::new(DiskBlockRepacker {
+                stamp,
+                repack_fn: Box::new(move |st, _, writer| {
+                    let (_, dst) = writer.alloc_aligned_slice(mix_bytes);
+                    for (name, part) in names.iter().zip(dst.chunks_exact_mut(mix_bytes / 3)) {
+                        let key = format!("{pfx}{name}_embedding_linear.0");
+                        let (w, b) = part.split_at_mut(style_tokens * siglip_tokens * 2);
+                        st.write_bf16_into(&format!("{key}.weight"), w)?;
+                        st.write_bf16_into(&format!("{key}.bias"), b)?;
+                    }
+                    Ok(())
+                }),
+            }));
+            host
+        });
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &source.canonical_path,
+            "uso_style.weights",
+            &[cap],
+            0,
+            move |st, _, sink| {
+                let mut load_branch = |name: &str| -> Result<UsoBranch> {
+                    let ln_w_off =
+                        pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.weight"), sink)?;
+                    let ln_b_off =
+                        pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.bias"), sink)?;
+                    let proj = pack_linear(
+                        st,
+                        &format!("{pfx}{name}_projection"),
+                        DType::BF16,
+                        None,
+                        sink,
+                    )?;
+                    Ok(UsoBranch {
+                        ln_w_off,
+                        ln_b_off,
+                        proj,
+                    })
+                };
+                Ok((
+                    load_branch("high")?,
+                    load_branch("mid")?,
+                    load_branch("low")?,
+                ))
+            },
+        )?;
+        source.verify()?;
+        let (high, mid, low) = specs.pop().context("missing USO projections")?;
 
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
+            weights,
+            token_mix,
             siglip_tokens,
             style_tokens,
             siglip_dim,
@@ -1571,7 +1690,7 @@ impl UsoStyleProjector {
 
         let out_bytes = (b_lanes * tot_tok * h_dim * 2).max(4096);
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.out_cap < out_bytes || self.out_vmm.is_none() {
             if self.out_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1605,26 +1724,38 @@ impl UsoStyleProjector {
         let svmm = self.scratch_vmm.as_ref().unwrap();
         let s_base = svmm.as_ptr() as *mut u8;
         let out_base = self.out_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_void = weights.as_ptr();
+        let w_void = weights[0];
         let w_u8 = w_void as *const u8;
         let stream = self.backend.compute_stream();
 
         let need_branches = self.cached_branch_fp != Some(input_fp);
         if need_branches {
+            let branch_len = st * (sl_tok + 1);
+            let slices = {
+                let _lock = self.token_mix.lock_save();
+                let _active = self.token_mix.enter_active();
+                self.token_mix.host_slices(0, 0, 3 * branch_len * 2)?
+            };
+            let [slice] = slices.as_slice() else {
+                bail!("expected one USO token mixer block")
+            };
+            let mix = bytemuck::cast_slice::<u8, bf16>(slice.as_slice());
             // `[high (layer -2), mid (layer -11), low (layer -20)]` (`nodes_model_patch.py:144-171`)
-            let eval_token_mix_silu_bf16 = |feat: &[f32], br: &UsoBranchHostWeights| -> Vec<bf16> {
+            let eval_token_mix_silu_bf16 = |feat: &[f32], index: usize| -> Vec<bf16> {
+                let (embed_w, embed_b) =
+                    mix[index * branch_len..(index + 1) * branch_len].split_at(st * sl_tok);
                 let mut out = vec![bf16::ZERO; b_img * st * sl_dim];
                 for bi in 0..b_img {
                     let img_s = &feat[bi * sl_tok * sl_dim..(bi + 1) * sl_tok * sl_dim];
                     for k in 0..st {
-                        let w_row = &br.embed_w[k * sl_tok..(k + 1) * sl_tok];
-                        let bk = bf16::from_f32(br.embed_b[k]).to_f32();
+                        let w_row = &embed_w[k * sl_tok..(k + 1) * sl_tok];
+                        let bk = embed_b[k].to_f32();
                         let dst_row = &mut out[(bi * st + k) * sl_dim..(bi * st + k + 1) * sl_dim];
                         for d in 0..sl_dim {
                             let mut acc = bk;
                             for t in 0..sl_tok {
                                 let x_bf = bf16::from_f32(img_s[t * sl_dim + d]).to_f32();
-                                let w_bf = bf16::from_f32(w_row[t]).to_f32();
+                                let w_bf = w_row[t].to_f32();
                                 acc += x_bf * w_bf;
                             }
                             let a_bf = bf16::from_f32(acc).to_f32();
@@ -1636,9 +1767,9 @@ impl UsoStyleProjector {
                 out
             };
 
-            let high_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[2], &self.high);
-            let mid_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[1], &self.mid);
-            let low_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[0], &self.low);
+            let high_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[2], 0);
+            let mid_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[1], 1);
+            let low_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[0], 2);
 
             unsafe {
                 let lscratch = LinearScratch {
@@ -1763,6 +1894,7 @@ impl UsoStyleProjector {
 // 3. `IpAdapterEngine` (`ImageProjModel`, `PerceiverResampler` Plus, & `MLPProjModel` Full)
 // ============================================================================
 
+#[derive(Clone)]
 struct PerceiverLayerSpec {
     norm1_w_off: usize,
     norm1_b_off: usize,
@@ -1777,6 +1909,7 @@ struct PerceiverLayerSpec {
     ff_2: LinearSpec,
 }
 
+#[derive(Clone)]
 enum IpProjKind {
     /// Standard `IP-Adapter` (`image_proj.proj` `[N_tok * D_cross, D_clip]` + `image_proj.norm` `LayerNorm(D_cross)`).
     Standard {
@@ -1807,6 +1940,7 @@ enum IpProjKind {
     },
 }
 
+#[derive(Clone)]
 struct IpKvLayerSpec {
     ip_odd_key: usize, // `1, 3, 5, ..., 31` (or `1..139` on SDXL)
     inner_dim: usize,
@@ -1816,7 +1950,7 @@ struct IpKvLayerSpec {
 
 pub struct IpAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: ResidentWeights,
+    weights: BlockStreamer,
 
     is_plus: bool,
     is_sdxl: bool,
@@ -1860,19 +1994,59 @@ impl IpAdapterEngine {
             );
         }
         let output_cross_dim = st.meta("ip_adapter.1.to_k_ip.weight")?.shape[1];
-        let is_sdxl = output_cross_dim == 2048;
-        let mut b = BlobBuilder::with_capacity(256 << 20);
+        let mut cap = crate::stem_capacity(st, "", &["image_proj.", "ip_adapter."])?;
+        if st.contains("image_proj.latents") {
+            cap += st
+                .bf16_byte_len("image_proj.latents")?
+                .next_multiple_of(256);
+        }
+        let (mut specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            st.path(),
+            "ip_adapter.weights",
+            &[cap],
+            0,
+            move |st, _, writer| Self::pack(st, writer, output_cross_dim),
+        )?;
+        let (proj, clip_in_dim, kv_layers) =
+            specs.pop().context("missing IP-Adapter projections")?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights,
+            is_plus: !matches!(proj, IpProjKind::Standard { .. }),
+            is_sdxl: output_cross_dim == 2048,
+            clip_in_dim,
+            output_cross_dim,
+            proj,
+            kv_layers,
+            slot_to_kv: HashMap::new(),
+            kv_bank_vmm: None,
+            kv_bank_cap: 0,
+            bank_b_lanes: 0,
+            bank_s_ip: 0,
+            scratch_vmm: None,
+            scratch_cap: 0,
+            strength: 1.0,
+            schedule_table: std::ptr::null(),
+            single_lane_is_uncond: false,
+        })
+    }
 
-        let (proj, is_plus, clip_in_dim) = if st.contains("image_proj.latents") {
+    fn pack(
+        st: &SafetensorsFile,
+        b: &mut impl BlobSink,
+        output_cross_dim: usize,
+    ) -> Result<(IpProjKind, usize, Vec<IpKvLayerSpec>)> {
+        let (proj, clip_in_dim) = if st.contains("image_proj.latents") {
             let lat_shape = &st.meta("image_proj.latents")?.shape;
             let num_queries = lat_shape[1];
             let resampler_dim = lat_shape[2];
-            let latents_bf16_off = pack_bf16_vec(st, "image_proj.latents", &mut b)?;
-            let proj_in = pack_linear(st, "image_proj.proj_in", DType::BF16, None, &mut b)?;
+            let latents_bf16_off = pack_bf16_vec(st, "image_proj.latents", b)?;
+            let proj_in = pack_linear(st, "image_proj.proj_in", DType::BF16, None, b)?;
             let clip_in_dim = proj_in.in_features;
-            let proj_out = pack_linear(st, "image_proj.proj_out", DType::BF16, None, &mut b)?;
-            let norm_out_w_off = pack_bf16_vec(st, "image_proj.norm_out.weight", &mut b)?;
-            let norm_out_b_off = pack_bf16_vec(st, "image_proj.norm_out.bias", &mut b)?;
+            let proj_out = pack_linear(st, "image_proj.proj_out", DType::BF16, None, b)?;
+            let norm_out_w_off = pack_bf16_vec(st, "image_proj.norm_out.weight", b)?;
+            let norm_out_b_off = pack_bf16_vec(st, "image_proj.norm_out.bias", b)?;
 
             let mut depth = 0usize;
             while st.contains(&format!("image_proj.layers.{depth}.0.to_q.weight")) {
@@ -1882,22 +2056,20 @@ impl IpAdapterEngine {
             let inner_q = st.meta("image_proj.layers.0.0.to_q.weight")?.shape[0];
             let heads = inner_q / head_dim;
             let mut layers = Vec::with_capacity(depth);
-            let mut ff_dim = 0usize;
             for li in 0..depth {
                 let p0 = format!("image_proj.layers.{li}.0");
                 let p1 = format!("image_proj.layers.{li}.1");
-                let norm1_w_off = pack_bf16_vec(st, &format!("{p0}.norm1.weight"), &mut b)?;
-                let norm1_b_off = pack_bf16_vec(st, &format!("{p0}.norm1.bias"), &mut b)?;
-                let norm2_w_off = pack_bf16_vec(st, &format!("{p0}.norm2.weight"), &mut b)?;
-                let norm2_b_off = pack_bf16_vec(st, &format!("{p0}.norm2.bias"), &mut b)?;
-                let to_q = pack_linear(st, &format!("{p0}.to_q"), DType::BF16, None, &mut b)?;
-                let to_kv = pack_linear(st, &format!("{p0}.to_kv"), DType::BF16, None, &mut b)?;
-                let to_out = pack_linear(st, &format!("{p0}.to_out"), DType::BF16, None, &mut b)?;
-                let ff_ln_w_off = pack_bf16_vec(st, &format!("{p1}.0.weight"), &mut b)?;
-                let ff_ln_b_off = pack_bf16_vec(st, &format!("{p1}.0.bias"), &mut b)?;
-                let ff_1 = pack_linear(st, &format!("{p1}.1"), DType::BF16, None, &mut b)?;
-                let ff_2 = pack_linear(st, &format!("{p1}.3"), DType::BF16, None, &mut b)?;
-                ff_dim = ff_dim.max(ff_1.out_features);
+                let norm1_w_off = pack_bf16_vec(st, &format!("{p0}.norm1.weight"), b)?;
+                let norm1_b_off = pack_bf16_vec(st, &format!("{p0}.norm1.bias"), b)?;
+                let norm2_w_off = pack_bf16_vec(st, &format!("{p0}.norm2.weight"), b)?;
+                let norm2_b_off = pack_bf16_vec(st, &format!("{p0}.norm2.bias"), b)?;
+                let to_q = pack_linear(st, &format!("{p0}.to_q"), DType::BF16, None, b)?;
+                let to_kv = pack_linear(st, &format!("{p0}.to_kv"), DType::BF16, None, b)?;
+                let to_out = pack_linear(st, &format!("{p0}.to_out"), DType::BF16, None, b)?;
+                let ff_ln_w_off = pack_bf16_vec(st, &format!("{p1}.0.weight"), b)?;
+                let ff_ln_b_off = pack_bf16_vec(st, &format!("{p1}.0.bias"), b)?;
+                let ff_1 = pack_linear(st, &format!("{p1}.1"), DType::BF16, None, b)?;
+                let ff_2 = pack_linear(st, &format!("{p1}.3"), DType::BF16, None, b)?;
                 layers.push(PerceiverLayerSpec {
                     norm1_w_off,
                     norm1_b_off,
@@ -1925,15 +2097,14 @@ impl IpAdapterEngine {
                     norm_out_w_off,
                     norm_out_b_off,
                 },
-                true,
                 clip_in_dim,
             )
         } else if st.contains("image_proj.proj.3.weight") {
-            let proj_0 = pack_linear(st, "image_proj.proj.0", DType::BF16, None, &mut b)?;
+            let proj_0 = pack_linear(st, "image_proj.proj.0", DType::BF16, None, b)?;
             let clip_in_dim = proj_0.in_features;
-            let proj_2 = pack_linear(st, "image_proj.proj.2", DType::BF16, None, &mut b)?;
-            let norm_w_off = pack_bf16_vec(st, "image_proj.proj.3.weight", &mut b)?;
-            let norm_b_off = pack_bf16_vec(st, "image_proj.proj.3.bias", &mut b)?;
+            let proj_2 = pack_linear(st, "image_proj.proj.2", DType::BF16, None, b)?;
+            let norm_w_off = pack_bf16_vec(st, "image_proj.proj.3.weight", b)?;
+            let norm_b_off = pack_bf16_vec(st, "image_proj.proj.3.bias", b)?;
             (
                 IpProjKind::FullMlp {
                     proj_0,
@@ -1941,15 +2112,14 @@ impl IpAdapterEngine {
                     norm_w_off,
                     norm_b_off,
                 },
-                true,
                 clip_in_dim,
             )
         } else {
-            let proj = pack_linear(st, "image_proj.proj", DType::BF16, None, &mut b)?;
+            let proj = pack_linear(st, "image_proj.proj", DType::BF16, None, b)?;
             let clip_in_dim = proj.in_features;
             let num_tokens = proj.out_features / output_cross_dim;
-            let norm_w_off = pack_bf16_vec(st, "image_proj.norm.weight", &mut b)?;
-            let norm_b_off = pack_bf16_vec(st, "image_proj.norm.bias", &mut b)?;
+            let norm_w_off = pack_bf16_vec(st, "image_proj.norm.weight", b)?;
+            let norm_b_off = pack_bf16_vec(st, "image_proj.norm.bias", b)?;
             (
                 IpProjKind::Standard {
                     proj,
@@ -1957,7 +2127,6 @@ impl IpAdapterEngine {
                     norm_b_off,
                     num_tokens,
                 },
-                false,
                 clip_in_dim,
             )
         };
@@ -1983,14 +2152,14 @@ impl IpAdapterEngine {
                 &format!("ip_adapter.{ok}.to_k_ip"),
                 DType::BF16,
                 None,
-                &mut b,
+                b,
             )?;
             let to_v_ip = pack_linear(
                 st,
                 &format!("ip_adapter.{ok}.to_v_ip"),
                 DType::BF16,
                 None,
-                &mut b,
+                b,
             )?;
             kv_layers.push(IpKvLayerSpec {
                 ip_odd_key: ok,
@@ -2000,31 +2169,7 @@ impl IpAdapterEngine {
             });
         }
 
-        let blob = b.finish_vec();
-        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
-        weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
-        backend.sync_compute()?;
-
-        Ok(Self {
-            backend: Arc::clone(backend),
-            weights_vmm,
-            is_plus,
-            is_sdxl,
-            clip_in_dim,
-            output_cross_dim,
-            proj,
-            kv_layers,
-            slot_to_kv: HashMap::new(),
-            kv_bank_vmm: None,
-            kv_bank_cap: 0,
-            bank_b_lanes: 0,
-            bank_s_ip: 0,
-            scratch_vmm: None,
-            scratch_cap: 0,
-            strength: 1.0,
-            schedule_table: std::ptr::null(),
-            single_lane_is_uncond: false,
-        })
+        Ok((proj, clip_in_dim, kv_layers))
     }
 
     pub fn is_plus(&self) -> bool {
@@ -2163,7 +2308,7 @@ impl IpAdapterEngine {
             bail!("IpAdapterEngine matched 0 UNet cross-attention blocks");
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights_vmm.pin()?;
+        let weights = self.weights.hold_all()?;
         if self.kv_bank_cap < bank_cur || self.kv_bank_vmm.is_none() {
             if self.kv_bank_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -2210,7 +2355,7 @@ impl IpAdapterEngine {
         )?;
 
         unsafe {
-            let w_void = weights.as_ptr();
+            let w_void = weights[0];
             let w_u8 = w_void as *const u8;
             let lscratch = LinearScratch {
                 q_act_i8: s_base.add(off_qi8) as *mut i8,
@@ -2670,7 +2815,7 @@ impl IpAdapterEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.weights.mapped_vmm_bytes()
             + self
                 .kv_bank_vmm
                 .as_ref()
@@ -2838,7 +2983,7 @@ impl ParkableStage for IpAdapterEngine {
         "ip_adapter"
     }
     fn is_parked(&self) -> bool {
-        self.weights_vmm.is_unmapped()
+        self.weights.is_parked()
     }
     fn park_to_host(&mut self) -> Result<usize> {
         self.backend.sync_compute()?;
@@ -2851,11 +2996,11 @@ impl ParkableStage for IpAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.kv_bank_cap = 0;
-        freed += self.weights_vmm.park()?;
+        freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        self.weights_vmm.resume()
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.weights.resume_from_pinned_host(headroom_bytes)
     }
 }
 

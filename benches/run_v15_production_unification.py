@@ -31,8 +31,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-LANE = Path("/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206")
-REPO = LANE / "dinkster-runtime"
+REPO = Path(__file__).resolve().parents[1]
 MODELS = Path("/home/kosin/Dinkster/Models")
 CLI_BIN = REPO / "target/release/dinkster-cli"
 OUT_DIR = REPO / "benches/results/v15_production_unification"
@@ -90,14 +89,23 @@ def run_suite_1_unified_h3_and_ltx2(client: DinksterDaemonClient) -> dict[str, A
     ctrl49 = torch.randn(49, 1, 16, 16, dtype=torch.float32)
     sigma_test = 0.5
 
-    r_legacy = client.forward_diffusion(
-        "minimax_h3",
-        H3_IMG_INT8,
-        {"video": vid_1f, "qwen_hidden": qwen_ctx, "modality_tags": tags_txt},
-        sigma=sigma_test,
-        control_slots=[{"ckpt_path": str(H3_FUN_INT8), "hint": ctrl49, "strength": 0.85}],
-    )
-    ref_v = r_legacy.tensors["velocity_video"].to_torch()
+    def controlled(*slots: dict[str, Any]) -> torch.Tensor:
+        result = client.forward_diffusion(
+            "minimax_h3",
+            H3_IMG_INT8,
+            {"video": vid_1f, "qwen_hidden": qwen_ctx, "modality_tags": tags_txt},
+            sigma=sigma_test,
+            control_slots=list(slots),
+        )
+        return result.tensors["velocity_video"].to_torch()
+
+    control = {"ckpt_path": str(H3_FUN_INT8), "hint": ctrl49, "strength": 0.85}
+    other = dict(control, hint=-ctrl49, strength=0.4)
+    ref_v = controlled(control)
+    pair = controlled(other, control)
+    assert not torch.equal(pair, controlled(dict(other, hint=ctrl49), control))
+    assert torch.equal(ref_v, controlled(dict(other, start_percent=0.8), control))
+    assert torch.equal(ref_v, controlled(control, dict(other, strength=0.0)))
     client.unload_models()
 
     # Warmup + timed unified `diffusion_step` through `load_any_diffusion_model`!

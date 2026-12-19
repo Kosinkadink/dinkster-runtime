@@ -35,6 +35,30 @@ impl std::fmt::Display for RequestCancelledError {
 
 impl std::error::Error for RequestCancelledError {}
 
+thread_local! {
+    // A node can share a backend with other invocations. Its host cancellation
+    // callback belongs to this call and its scoped ranks, never to the device.
+    static CANCEL_PROBE: std::cell::Cell<Option<extern "C" fn() -> bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn with_cancel_probe<T>(probe: Option<extern "C" fn() -> bool>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<extern "C" fn() -> bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL_PROBE.set(self.0);
+        }
+    }
+    let _restore = Restore(CANCEL_PROBE.replace(probe));
+    run()
+}
+
+/// Pass the calling invocation's cancellation check to a scoped rank thread.
+pub fn inherit_cancel_probe<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let probe = CANCEL_PROBE.get();
+    move || with_cancel_probe(probe, run)
+}
+
 #[inline]
 pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RequestCancelledError>().is_some()
@@ -62,11 +86,13 @@ use pool::PoolSpan;
 pub mod host_ram_pool;
 pub use host_ram_pool::{
     query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
-    OsHostMemorySnapshot,
+    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot,
 };
 
 mod workspace;
 pub use workspace::ManagedWorkspace;
+
+pub mod cpu;
 
 pub mod vtable;
 pub use vtable::{
@@ -193,6 +219,8 @@ pub struct CudaMemoryTelemetry {
     pub nonlocal_budget_bytes: usize,
     pub nonlocal_spill_bytes: usize,
     pub free_hardware_vram_bytes: usize,
+    /// Process-wide device usage, including other allocators. None if the probe failed.
+    pub process_vram_bytes: Option<usize>,
     pub pinned_host_bytes: usize,
     pub pinned_quota_bytes: usize,
 }
@@ -492,6 +520,9 @@ pub type GpuContext = CudaBackend;
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
+    host_grants: Arc<AtomicBool>,
+    host_staging_bytes: Arc<AtomicUsize>,
+    host_cache_bytes: Arc<AtomicUsize>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -509,6 +540,8 @@ pub struct CudaBackend {
     kernel_workspace_mapped: AtomicUsize,
     /// See `note_row_tile_scratch`.
     row_tile_scratch: std::sync::atomic::AtomicUsize,
+    /// See `supports_command_graph`.
+    command_graphs: std::sync::OnceLock<bool>,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -657,7 +690,9 @@ pub fn query_host_ram_info() -> HostRamInfo {
 }
 
 impl CudaBackend {
-    /// Returns the visible device count for `kind` (`0` when `kind` is not compiled in or no driver is present).
+    /// Returns the visible hardware device count for `kind` (`0` when `kind` is not compiled
+    /// in or no driver is present). The CPU backend counts as none: it is always there and
+    /// is opened by name with `open_kind(BackendKind::Cpu, 0, ..)`.
     #[inline]
     pub fn device_count_for(kind: BackendKind) -> usize {
         if kind == BackendKind::Cpu {
@@ -670,6 +705,18 @@ impl CudaBackend {
     pub fn device_count() -> usize {
         let kind = BackendRegistry::resolve_default_kind().unwrap_or(BackendKind::Cpu);
         Self::device_count_for(kind)
+    }
+
+    /// Driver storage left after the last budget closed, until the next open.
+    pub fn idle_context_bytes(ordinal: i32) -> usize {
+        hal_vtable_for(BackendKind::Cuda).idle_context_bytes.map_or(0, |read| unsafe { read(ordinal) })
+    }
+
+    /// Last CUDA accounting sample, including the final release. Never opens a context.
+    pub fn last_process_vram_bytes(ordinal: i32) -> Option<usize> {
+        let read = hal_vtable_for(BackendKind::Cuda).process_vram_bytes?;
+        let bytes = unsafe { read(ordinal) };
+        (bytes != usize::MAX).then_some(bytes)
     }
 
     pub fn new(vram_budget_bytes: usize) -> Result<Arc<Self>> {
@@ -688,7 +735,7 @@ impl CudaBackend {
         device_ordinal: usize,
         vram_budget_bytes: usize,
     ) -> Result<Arc<Self>> {
-        if kind == BackendKind::Cpu || !has_compiled_hal_driver(kind) {
+        if !has_compiled_hal_driver(kind) {
             bail!(
                 "No hardware HAL driver compiled or available for backend '{}' (device={device_ordinal})",
                 kind.as_str()
@@ -707,6 +754,9 @@ impl CudaBackend {
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
+            host_grants: Arc::new(AtomicBool::new(false)),
+            host_staging_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
+            host_cache_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -718,6 +768,7 @@ impl CudaBackend {
             kernel_workspace: Mutex::new(KernelWorkspace::default()),
             kernel_workspace_mapped: AtomicUsize::new(0),
             row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
+            command_graphs: std::sync::OnceLock::new(),
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
         if ws_ptr.is_null() && ws_bytes > 0 {
@@ -756,6 +807,9 @@ impl CudaBackend {
             let be = Arc::new(Self {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
+                host_grants: self.host_grants.clone(),
+                host_staging_bytes: self.host_staging_bytes.clone(),
+                host_cache_bytes: self.host_cache_bytes.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -767,6 +821,7 @@ impl CudaBackend {
                 kernel_workspace: Mutex::new(KernelWorkspace::default()),
                 kernel_workspace_mapped: AtomicUsize::new(0),
                 row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
+                command_graphs: std::sync::OnceLock::new(),
             });
             let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
             if ws_ptr.is_null() && ws_bytes > 0 {
@@ -797,17 +852,33 @@ impl CudaBackend {
         self.cancel_tripped.store(false, Ordering::Release);
     }
 
+    /// Whether this backend computes on the host, so that weights in host memory are where
+    /// its kernels read them and a device copy would be a second one.
+    #[inline]
+    pub fn computes_in_host_memory(&self) -> bool {
+        self.kind == BackendKind::Cpu
+    }
+
+    /// Whether work on this backend can be captured into a graph and replayed. Where it
+    /// cannot, each call runs as it is made and callers skip their graphs.
+    #[inline]
+    pub fn supports_command_graph(&self) -> bool {
+        *self.command_graphs.get_or_init(|| unsafe {
+            (self.hal.capabilities)(self.raw.as_ptr()).supports_command_graph
+        })
+    }
+
     #[inline(always)]
     pub fn is_capturing_graph(&self) -> bool {
         self.capturing_graph.load(Ordering::Relaxed)
     }
 
-    /// Zero-GPU-overhead (`~0.3 ns` host L1 load), `CUgraph`-safe cancellation check.
-    /// Never aborts while CUDA stream graph capture is active; drains async DMA & compute streams on trip.
+    /// Defer cancellation during graph capture and drain queued work before returning.
     #[inline(always)]
     pub fn check_cancelled(&self) -> Result<()> {
         if !self.capturing_graph.load(Ordering::Relaxed)
-            && self.cancel_tripped.load(Ordering::Relaxed)
+            && (self.cancel_tripped.load(Ordering::Relaxed)
+                || CANCEL_PROBE.get().is_some_and(|cancelled| cancelled()))
         {
             let _ = self.sync_all();
             return Err(RequestCancelledError.into());
@@ -824,6 +895,14 @@ impl CudaBackend {
     #[inline]
     pub fn device_ordinal(&self) -> usize {
         unsafe { (self.hal.device_ordinal)(self.raw.as_ptr()).max(0) as usize }
+    }
+
+    /// Ordinals are process-local and may be reordered by CUDA_VISIBLE_DEVICES.
+    pub fn device_uuid(&self) -> Option<[u8; 16]> {
+        let read = self.hal.device_uuid?;
+        let mut uuid = [0; 16];
+        let rc = unsafe { read(self.raw.as_ptr(), uuid.as_mut_ptr()) };
+        (rc == 0 && uuid != [0; 16]).then_some(uuid)
     }
 
     /// Enables peer-to-peer (`cuCtxEnablePeerAccess` + automatic VMM `cuMemSetAccess`) across a workgroup of GPUs.
@@ -845,6 +924,14 @@ impl CudaBackend {
                 &mut all_p2p,
             )
         };
+        if rc == -2 {
+            bail!(
+                "this workgroup puts two ranks on one GPU, and this process started CUDA loading \
+                 each kernel on first use: a rank waiting in a kernel for the other rank on its \
+                 GPU could then wait forever. Set CUDA_MODULE_LOADING=EAGER in the environment \
+                 before the process first uses CUDA"
+            );
+        }
         if rc != 0 {
             bail!("enable_p2p_clique failed: {rc}");
         }
@@ -946,6 +1033,16 @@ impl CudaBackend {
         unsafe { (self.hal.free_hw_bytes)(self.raw.as_ptr()) }
     }
 
+    /// Driver growth since primary context creation at the last hardware probe.
+    pub fn context_growth_bytes(&self) -> usize {
+        self.hal.context_bytes.map_or(0, |read| unsafe { read(self.raw.as_ptr(), 1) })
+    }
+
+    /// Primary context and module charges shared by all budgets on this device.
+    pub fn shared_context_bytes(&self) -> usize {
+        self.hal.context_bytes.map_or(0, |read| unsafe { read(self.raw.as_ptr(), 0) })
+    }
+
     #[inline]
     pub fn query_wddm_pressure(&self) -> WddmMemoryPressure {
         let (mut lb, mut lu, mut nlu) = (0usize, 0usize, 0usize);
@@ -988,9 +1085,57 @@ impl CudaBackend {
             nonlocal_budget_bytes: nlb,
             nonlocal_spill_bytes: nls,
             free_hardware_vram_bytes: fh,
+            process_vram_bytes: if self.kind == BackendKind::Cuda {
+                Self::last_process_vram_bytes(self.device_ordinal() as i32)
+            } else {
+                None
+            },
             pinned_host_bytes: ph,
             pinned_quota_bytes: pq,
         }
+    }
+
+    /// A worker grants RAM separately from device memory, across all its lanes.
+    pub fn require_host_grants(&self) {
+        #[cfg(dk_has_cuda_hal)]
+        if self.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_cuda_require_host_grants(ctx: *mut RawCudaCtx);
+            }
+            unsafe { dk_cuda_require_host_grants(self.raw.as_ptr()) };
+        }
+        self.host_grants.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn requires_host_grants(&self) -> bool {
+        self.host_grants.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Temporary checkpoint backing left after persistent weights and outputs.
+    pub fn set_host_staging_bytes(&self, bytes: usize, cache: usize) {
+        // A bounded load must also park without copying evicted weights back
+        // into RAM, even when the caller did not resize the device budget.
+        if cache != usize::MAX && !self.requires_host_grants() {
+            self.require_host_grants();
+        }
+        self.host_staging_bytes.store(bytes, Ordering::Release);
+        self.host_cache_bytes.store(cache, Ordering::Release);
+    }
+
+    pub fn host_cache_bytes(&self) -> usize {
+        self.host_cache_bytes.load(Ordering::Acquire)
+    }
+
+    /// Streamers opened in one invocation share the remaining retention grant.
+    /// The caller budgets the largest transient block separately on each rank.
+    pub fn retain_host_block(&self, bytes: usize) -> bool {
+        self.host_cache_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| room.checked_sub(bytes))
+            .is_ok()
+    }
+
+    pub fn host_staging_bytes(&self) -> usize {
+        self.host_staging_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1038,6 +1183,12 @@ impl CudaBackend {
         self.pool.reclaim_for(self, bytes, idle)
     }
 
+    /// Returns only the net bytes this idle reclaim returned to the driver.
+    /// Internal allocation retries can also use recycled pages via `reclaim_vram`.
+    pub fn reclaim_physical_vram(&self, bytes: usize) -> usize {
+        self.pool.reclaim_physical(self, bytes)
+    }
+
     /// `reclaim_vram` for a model that is about to run and holds no addresses yet: the host
     /// application is asked too, before the registered holders.
     pub fn reclaim_vram_to_run(&self, bytes: usize) -> usize {
@@ -1058,6 +1209,7 @@ impl CudaBackend {
     }
 
     pub fn vram_pressure_deficit(&self, min_free_headroom: usize) -> usize {
+        let tel = self.memory_telemetry();
         let used = self.allocated_vram_bytes();
         let budget = self.vram_budget_bytes();
         let mut deficit = used.saturating_sub(budget);
@@ -1066,14 +1218,12 @@ impl CudaBackend {
             let wddm_def =
                 unsafe { (self.hal.wddm_deficit_bytes)(self.raw.as_ptr(), min_free_headroom) };
             deficit = deficit.max(wddm_def);
-            let tel = self.memory_telemetry();
             if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
                 deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
             }
             return deficit;
         }
 
-        let tel = self.memory_telemetry();
         if tel.wddm_mode.is_wddm() {
             if tel.nonlocal_spill_bytes > 0 {
                 deficit = deficit.max(tel.nonlocal_spill_bytes.saturating_add(min_free_headroom));
@@ -1193,6 +1343,32 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        self.gemm_float_plan_raw(a, b, bias, c, m, n, k, dtype.gemm_code(), alpha, beta)
+    }
+
+    pub fn column_tile_gemm_code(&self, dtype: DType) -> i32 {
+        if dtype == DType::BF16 && self.kind() == BackendKind::Cuda {
+            9 // CUDA BF16 without split-K
+        } else {
+            dtype.gemm_code()
+        }
+    }
+
+    /// Use the same floating-point plan code as `prewarm_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_float_plan_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
         let rc = (self.hal.gemm_float)(
             self.raw.as_ptr(),
             a,
@@ -1202,12 +1378,12 @@ impl CudaBackend {
             m as i64,
             n as i64,
             k as i64,
-            dtype.gemm_code(),
+            dtype_code,
             alpha,
             beta,
         );
         if rc != 0 {
-            bail!("dk_gemm_float failed ({rc}): m={m} n={n} k={k} dtype={dtype:?}");
+            bail!("dk_gemm_float failed ({rc}): m={m} n={n} k={k} dtype_code={dtype_code}");
         }
         Ok(())
     }
@@ -1244,6 +1420,86 @@ impl CudaBackend {
             bail!("gemm_bf16_f32_raw failed ({rc}): m={m} n={n} k={k}");
         }
         Ok(())
+    }
+
+    /// `gemm_bf16_f32_raw` with `A` and `B` FP16, on a backend whose `multiplies_f16_into_f32`
+    /// is true.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16_f32_raw(
+        &self,
+        a_f16: *const c_void,
+        b_f16: *const c_void,
+        bias_f32: *const f32,
+        c_f32: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = (self.hal.gemm_float)(
+            self.raw.as_ptr(),
+            a_f16,
+            b_f16,
+            bias_f32 as *const c_void,
+            c_f32 as *mut c_void,
+            m as i64,
+            n as i64,
+            k as i64,
+            8,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("gemm_f16_f32_raw failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Whether `gemm_f16_f32_raw` runs here.
+    pub fn multiplies_f16_into_f32(&self) -> bool {
+        self.kind == BackendKind::Cuda
+    }
+
+    /// `C_f32[M, N] = alpha * (A_f32[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N] (+ bias_f32[N])`
+    /// with nothing rounded, on a backend whose `multiplies_f32_by_bf16` is true. The others
+    /// take `A` as two BF16 halves through `gemm_bf16_f32_raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32_bf16w_raw(
+        &self,
+        a_f32: *const f32,
+        b_bf16: *const c_void,
+        bias_f32: *const f32,
+        c_f32: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = (self.hal.gemm_float)(
+            self.raw.as_ptr(),
+            a_f32 as *const c_void,
+            b_bf16,
+            bias_f32 as *const c_void,
+            c_f32 as *mut c_void,
+            m as i64,
+            n as i64,
+            k as i64,
+            7,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("gemm_f32_bf16w_raw failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Whether `gemm_f32_bf16w_raw` runs here: a backend that widens every operand to FP32
+    /// anyway reads an FP32 matrix as it is.
+    pub fn multiplies_f32_by_bf16(&self) -> bool {
+        self.kind == BackendKind::Cpu
     }
 
     /// Row-major `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T`.
@@ -1402,8 +1658,8 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn sync_all(&self) -> Result<()> {
-        self.sync_dma()?;
-        self.sync_compute()
+        // A DMA failure does not cancel pending compute-stream transfers.
+        self.sync_dma().and(self.sync_compute())
     }
 
     fn max_single_alloc_bytes(&self) -> usize {
@@ -1449,6 +1705,11 @@ impl Drop for CudaBackend {
         }
         self.pool.release_spares(self);
         unsafe { (self.hal.destroy)(self.raw.as_ptr()) };
+        // A full release must not advertise an empty pool while the OS still
+        // holds queued weight pages. Keep ordinary model swaps asynchronous.
+        if HostRamPool::global().held_bytes() == 0 {
+            unsafe { (self.hal.host_decommit_flush)() };
+        }
     }
 }
 
@@ -2145,6 +2406,15 @@ unsafe impl Send for PinnedHostBuffer {}
 unsafe impl Sync for PinnedHostBuffer {}
 
 impl PinnedHostBuffer {
+    /// Large CUDA registrations cover the entire huge-page mapping.
+    pub fn allocation_bytes(bytes: usize) -> usize {
+        if bytes >= Self::TOUCH_THEN_REGISTER_BYTES {
+            bytes.next_multiple_of(2 << 20)
+        } else {
+            bytes.max(64)
+        }
+    }
+
     pub fn alloc(bytes: usize) -> Result<Self> {
         // The driver's page-locked allocator takes about a third of a second for 650 MiB.
         // Pages touched on several cores and then registered are ready in a tenth of that.
@@ -2218,6 +2488,35 @@ impl PinnedHostBuffer {
                 registered: AtomicBool::new(false),
             },
         })
+    }
+
+    /// Gives the pages past the first `used` bytes back to the system, for a buffer sized
+    /// for the most its content could come to. The bytes given back read as zero. A huge
+    /// page counts whole once any of it is written, so without this a buffer holds up to
+    /// one huge page more than its content. Linux only, and only for memory this buffer
+    /// mapped itself and has not page-locked.
+    pub fn give_back_unused(&mut self, used: usize) {
+        #[cfg(target_os = "linux")]
+        if let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            registered,
+        } = &self.backing
+        {
+            const PAGE: usize = 4096;
+            let from = (self.ptr as usize + used).div_ceil(PAGE) * PAGE;
+            let to = (self.ptr as usize + *mapped_bytes) / PAGE * PAGE;
+            if !registered.load(Ordering::Acquire) && from < to {
+                extern "C" {
+                    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+                }
+                const MADV_DONTNEED: i32 = 4;
+                unsafe {
+                    madvise(from as *mut c_void, to - from, MADV_DONTNEED);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = used;
     }
 
     /// Has an `alloc_huge_unpinned` buffer that is not yet touched backed by ordinary pages.
@@ -2321,8 +2620,7 @@ impl PinnedHostBuffer {
     }
 
     /// Transfers `self[src_offset .. src_offset + len]` into `dst[dst_offset .. dst_offset + len]`
-    /// via zero-copy async DMA when registered, or via `dst.backend`'s double-buffered `2 x 32 MiB`
-    /// pinned staging ring when unregistered under WDDM aperture caps.
+    /// using the destination backend's transfer policy.
     pub fn copy_to_vmm(
         &self,
         src_offset: usize,
@@ -2356,8 +2654,7 @@ impl PinnedHostBuffer {
     }
 
     /// Transfers `src[src_offset .. src_offset + len]` into `self[dst_offset .. dst_offset + len]`
-    /// via zero-copy async DMA when registered, or via `src.backend`'s double-buffered `2 x 32 MiB`
-    /// pinned staging ring when unregistered under WDDM aperture caps.
+    /// using the source backend's transfer policy.
     pub fn copy_from_vmm(
         &mut self,
         dst_offset: usize,
@@ -2887,16 +3184,18 @@ impl CudaIpcExportAllocation {
 impl Drop for CudaIpcExportAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.aligned_bytes > 0 {
-            let _ = unsafe {
+            let rc = unsafe {
                 (self.backend.hal.ipc_free_exportable)(
                     self.backend.raw.as_ptr(),
                     self.ptr,
                     self.aligned_bytes,
                 )
             };
-            self.backend
-                .pool
-                .release_external(self.aligned_bytes, PoolUse::Exportable);
+            if rc == 0 {
+                self.backend
+                    .pool
+                    .release_external(self.aligned_bytes, PoolUse::Exportable);
+            }
         }
     }
 }
@@ -2914,6 +3213,55 @@ fn _check_pod() {
 pub fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
     static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod gemm_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_projection_rounds_after_the_full_dot_product() -> Result<()> {
+        let _device = device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != BackendKind::Cuda {
+            return Ok(());
+        }
+        // MiniMax's last column tile can split the dot product three ways.
+        // Rounding either large partial sum to BF16 loses its unit contribution.
+        let (m, n, k) = (3072, 576, 14336);
+        let mut row = vec![bf16::ZERO; k];
+        row[0] = bf16::from_f32(4096.0);
+        row[1] = bf16::ONE;
+        row[k / 2] = bf16::ONE;
+        row[k - 2] = bf16::from_f32(-4096.0);
+        row[k - 1] = bf16::ONE;
+        let weights = m * k * 2;
+        let out = weights + n * k * 2;
+        let ws = ManagedWorkspace::with_bytes(&be, out + m * n * 2)?;
+        ws.upload_slice(0, &row.repeat(m), be.compute_stream())?;
+        ws.upload_slice(weights, &vec![bf16::ONE; n * k], be.compute_stream())?;
+        unsafe {
+            be.gemm_float_plan_raw(
+                ws.ptr_offset(0),
+                ws.ptr_offset(weights),
+                std::ptr::null(),
+                ws.ptr_offset(out),
+                m,
+                n,
+                k,
+                be.column_tile_gemm_code(DType::BF16),
+                1.0,
+                0.0,
+            )?;
+        }
+        for value in ws.download_vec::<bf16>(out, m * n)? {
+            assert_eq!(value.to_f32(), 3.0);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3103,8 +3451,7 @@ mod ipc_tests {
             assert!(tel.local_budget_bytes > 0);
         }
 
-        // Verify 72 MiB unregistered VirtualAlloc/mmap buffer round-trips across 3 x 32 MiB chunks
-        // of the double-buffered pinned DMA staging ring with bit-exact fidelity.
+        // Cross multiple transfer slots, including a short final chunk.
         let byte_len = 72 << 20;
         let mut unpinned_src = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
         assert!(!unpinned_src.is_registered());
@@ -3115,18 +3462,27 @@ mod ipc_tests {
         }
 
         let vmm = VmmAllocation::alloc(&be, byte_len).unwrap();
-        unpinned_src
-            .copy_to_vmm(0, byte_len, &vmm, 0, be.dma_stream())
-            .unwrap();
-
         let mut unpinned_dst = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
         assert!(!unpinned_dst.is_registered());
-        unpinned_dst
-            .copy_from_vmm(0, byte_len, &vmm, 0, be.dma_stream())
-            .unwrap();
-        be.sync_dma().unwrap();
-
-        assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
+        let pool = HostRamPool::global();
+        let baseline = pool.held_bytes();
+        for tag in [71, 119] {
+            unpinned_src.as_mut_slice()[byte_len - 1] = tag;
+            unpinned_src.copy_to_vmm(0, byte_len, &vmm, 0, be.dma_stream()).unwrap();
+            unpinned_dst.copy_from_vmm(0, byte_len, &vmm, 0, be.dma_stream()).unwrap();
+            be.sync_dma().unwrap();
+            assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
+            let after = be.memory_telemetry();
+            assert!(after.pinned_host_bytes <= after.pinned_quota_bytes, "{after:?}");
+            if be.kind() == BackendKind::Cuda {
+                let staging = after.pinned_host_bytes - tel.pinned_host_bytes;
+                assert!(staging > 0);
+                assert_eq!(pool.held_bytes(), baseline + staging);
+                assert_eq!(pool.release(staging), staging);
+                assert_eq!(pool.held_bytes(), baseline);
+                assert_eq!(be.memory_telemetry().pinned_host_bytes, tel.pinned_host_bytes);
+            }
+        }
     }
 }
 

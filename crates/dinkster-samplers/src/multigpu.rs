@@ -11,10 +11,10 @@
 //! - **`MultiGpuDiffusionMode::Sequence` (2/4-Rank Ulysses Sequence Parallelism)**:
 //!   Shards sequence tokens `S / P` across `P` GPUs and performs P2P `AllToAll` `(S/P, H, D) <-> (S, H/P, D)`
 //!   around FlashAttention-2 inside `dinkster-models`.
-//! - **`MultiGpuDiffusionMode::Auto`**: Selects `Window` when `CompositeWindowPlan::is_active()` has
-//!   `>= P` joint windows, else `Guidance` when `cfg_scale != 1.0` and `neg_cond.is_some()`, else `Sequence` or single-rank.
+//! - **`MultiGpuDiffusionMode::Auto`**: Prioritizes active windows, then split guidance,
+//!   then single-rank evaluation. Sequence splitting requires explicit selection.
 
-use crate::{CFGGuider, DiffusionVelocityModel, GuiderSampleResult, LatentGeometry};
+use crate::LatentGeometry;
 use anyhow::{bail, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, JointWindow};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -30,13 +30,24 @@ pub enum MultiGpuDiffusionMode {
 }
 
 impl MultiGpuDiffusionMode {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "guidance" | "cfg" | "split_cfg" => Self::Guidance,
-            "window" | "windows" | "tile" | "multidiffusion" => Self::Window,
-            "sequence" | "ulysses" => Self::Sequence,
-            _ => Self::Auto,
+    /// Windows change the prediction. Evaluate both guidance lanes per window;
+    /// global sequence splitting cannot represent per-window positions.
+    pub fn with_windows(self, active: bool) -> Result<Self> {
+        match (self, active) {
+            (Self::Sequence, true) => bail!("Sequence splitting cannot run with active windows"),
+            (_, true) => Ok(Self::Window),
+            (_, false) => Ok(self),
         }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "guidance" | "cfg" | "split_cfg" => Self::Guidance,
+            "window" | "windows" | "tile" | "multidiffusion" | "context_windows" => Self::Window,
+            "sequence" | "ulysses" => Self::Sequence,
+            _ => bail!("Unsupported mgpu_mode '{s}'"),
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -57,7 +68,11 @@ pub trait MultiGpuRankEvaluator: Send + 'static {
     fn load_seconds(&self) -> f64;
 
     /// Slices conditioning metadata for a specific `JointWindow` (default: clones window-invariant conditioning).
-    fn slice_cond_for_window(&self, cond: &Self::Cond, _window: &JointWindow) -> Result<Self::Cond> {
+    fn slice_cond_for_window(
+        &self,
+        cond: &Self::Cond,
+        _window: &JointWindow,
+    ) -> Result<Self::Cond> {
         Ok(cond.clone())
     }
 
@@ -118,6 +133,10 @@ enum WorkerTask<E, C> {
         op: Box<dyn FnOnce(&mut E) -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     },
+    Lend {
+        reply: Sender<E>,
+        reclaim: Receiver<E>,
+    },
     Shutdown,
 }
 
@@ -136,9 +155,28 @@ impl<E> PersistentDiffusionWorkgroup<E>
 where
     E: MultiGpuRankEvaluator,
 {
-    /// Spawns `num_ranks` persistent OS worker threads, constructing each rank's model via `build_rank(rank)`
-    /// concurrently across all GPUs so multi-GPU initialization scales in parallel!
+    /// Construct each rank on its own persistent thread.
     pub fn spawn<F>(num_ranks: usize, build_rank: F) -> Result<Self>
+    where
+        F: Fn(usize) -> Result<E> + Send + Sync + 'static,
+    {
+        Self::spawn_at(0, num_ranks, build_rank)
+    }
+
+    /// Publish the additional rank only after its model is ready.
+    pub fn add_rank<F>(&mut self, build_rank: F) -> Result<()>
+    where
+        F: Fn(usize) -> Result<E> + Send + Sync + 'static,
+    {
+        let mut next = Self::spawn_at(self.world_size(), 1, build_rank)?;
+        self.senders.append(&mut next.senders);
+        self.handles.append(&mut next.handles);
+        self.num_resident_min = self.num_resident_min.min(next.num_resident_min);
+        self.max_load_s = self.max_load_s.max(next.max_load_s);
+        Ok(())
+    }
+
+    fn spawn_at<F>(first: usize, num_ranks: usize, build_rank: F) -> Result<Self>
     where
         F: Fn(usize) -> Result<E> + Send + Sync + 'static,
     {
@@ -150,7 +188,7 @@ where
         let mut handles = Vec::with_capacity(num_ranks);
         let (ready_tx, ready_rx) = mpsc::channel::<(usize, Result<(usize, f64)>)>();
 
-        for rank in 0..num_ranks {
+        for rank in first..first + num_ranks {
             let (tx, rx): (
                 Sender<WorkerTask<E, E::Cond>>,
                 Receiver<WorkerTask<E, E::Cond>>,
@@ -233,7 +271,8 @@ where
                                         sub_geo.vid_w = jw.w_indices.len();
                                         sub_geo.aud_t = jw.secondary_t_indices.len();
 
-                                        let sub_pos = engine.slice_cond_for_window(&pos_cond, jw)?;
+                                        let sub_pos =
+                                            engine.slice_cond_for_window(&pos_cond, jw)?;
                                         let mut vp = vec![0.0f32; sub_p.len()];
                                         let mut sp = vec![0.0f32; sub_s.len()];
                                         engine.eval_rank_velocity(
@@ -250,7 +289,8 @@ where
 
                                         if let Some(ref nc) = neg_cond {
                                             if (cfg_scale - 1.0).abs() > 1e-6 {
-                                                let sub_neg = engine.slice_cond_for_window(nc, jw)?;
+                                                let sub_neg =
+                                                    engine.slice_cond_for_window(nc, jw)?;
                                                 let mut vn = vec![0.0f32; sub_p.len()];
                                                 let mut sn = vec![0.0f32; sub_s.len()];
                                                 engine.eval_rank_velocity(
@@ -296,6 +336,13 @@ where
                             WorkerTask::Mutate { op, reply } => {
                                 let res = op(&mut engine);
                                 let _ = reply.send(res);
+                            }
+                            WorkerTask::Lend { reply, reclaim } => {
+                                if reply.send(engine).is_err() {
+                                    return;
+                                }
+                                let Ok(returned) = reclaim.recv() else { return };
+                                engine = returned;
                             }
                             WorkerTask::Shutdown => break,
                         }
@@ -352,6 +399,44 @@ where
     #[inline]
     pub fn world_size(&self) -> usize {
         self.senders.len()
+    }
+
+    /// Lend resident models in device order for an entire sample. Exclusive access
+    /// prevents another dispatch from waiting on workers while they are lent out.
+    pub fn with_ranks<T>(&mut self, run: impl FnOnce(&mut [&mut E]) -> Result<T>) -> Result<T> {
+        self.with_active_ranks(self.world_size(), run)
+    }
+
+    pub fn with_active_ranks<T>(
+        &mut self,
+        active: usize,
+        run: impl FnOnce(&mut [&mut E]) -> Result<T>,
+    ) -> Result<T> {
+        if !(1..=self.world_size()).contains(&active) {
+            bail!("Invalid active rank count {active}");
+        }
+        struct Loans<E>(Vec<(E, Sender<E>)>);
+        impl<E> Drop for Loans<E> {
+            fn drop(&mut self) {
+                for (engine, tx) in self.0.drain(..) {
+                    let _ = tx.send(engine);
+                }
+            }
+        }
+
+        let mut loans = Loans(Vec::with_capacity(active));
+        for (rank, tx) in self.senders[..active].iter().enumerate() {
+            let (reply, model) = mpsc::channel();
+            let (give_back, reclaim) = mpsc::channel();
+            tx.send(WorkerTask::Lend { reply, reclaim })
+                .map_err(|_| anyhow::anyhow!("Rank {rank} stopped before sampling"))?;
+            let engine = model
+                .recv()
+                .with_context(|| format!("Rank {rank} stopped during loan"))?;
+            loans.0.push((engine, give_back));
+        }
+        let mut ranks: Vec<_> = loans.0.iter_mut().map(|(engine, _)| engine).collect();
+        run(&mut ranks)
     }
 
     /// Executes `f(rank, &mut engine)` concurrently across all GPU worker threads and joins results!
@@ -546,172 +631,6 @@ where
         let s_comb = plan.fuse_secondary_cpu_f32(sec_outer, &windows, &s_refs)?;
         Ok((v_comb, s_comb))
     }
-
-    /// Runs Multi-GPU Split-CFG (`Guidance` mode) across Rank 0 (`pos_cond`) and Rank 1 (`neg_cond`) simultaneously,
-    /// delegating outer ODE/SDE integration (`Euler`, `Heun`, `Res2s`, `Res2m`, `Res3s`, `Deis2m`, `UniPc`, etc.),
-    /// `StepCacheRuntime`, `DifferentialDiffusion`, `cancel_flag`, and `progress_cb` directly to `CFGGuider`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_guidance(
-        &self,
-        guider: &CFGGuider,
-        pos_cond: &E::Cond,
-        neg_cond: &E::Cond,
-        init_primary: Vec<f32>,
-        init_secondary: Vec<f32>,
-        sigmas: &[f32],
-        geo: LatentGeometry,
-    ) -> Result<GuiderSampleResult> {
-        if self.world_size() < 2 {
-            bail!("MultiGpuDiffusionMode::Guidance requires >= 2 GPU ranks");
-        }
-        if sigmas.len() < 2 {
-            bail!("sigmas must contain at least 2 entries");
-        }
-
-        struct GuidanceWorkgroupModel<'w, E: MultiGpuRankEvaluator> {
-            wg: &'w PersistentDiffusionWorkgroup<E>,
-            cfg_scale: f32,
-            pos_cond: &'w E::Cond,
-            neg_cond: &'w E::Cond,
-            geo: LatentGeometry,
-        }
-
-        impl<'w, E: MultiGpuRankEvaluator> DiffusionVelocityModel for GuidanceWorkgroupModel<'w, E> {
-            type Cond<'a> = ();
-
-            fn num_resident_blocks(&self) -> usize {
-                self.wg.num_resident_min
-            }
-
-            fn load_seconds(&self) -> f64 {
-                self.wg.max_load_s
-            }
-
-            fn forward_step_velocity(
-                &mut self,
-                x_primary: &[f32],
-                x_secondary: &[f32],
-                sigma: f32,
-                step_idx: usize,
-                _cond: &Self::Cond<'_>,
-            ) -> Result<(Vec<f32>, Vec<f32>)> {
-                self.wg.eval_step_guidance(
-                    self.cfg_scale,
-                    self.pos_cond,
-                    self.neg_cond,
-                    x_primary,
-                    x_secondary,
-                    sigma,
-                    step_idx,
-                    self.geo,
-                )
-            }
-        }
-
-        let mut precombined = guider.clone_with_cfg_scale(1.0);
-        let mut model = GuidanceWorkgroupModel {
-            wg: self,
-            cfg_scale: guider.cfg_scale,
-            pos_cond,
-            neg_cond,
-            geo,
-        };
-        let _ = &mut precombined;
-        precombined.sample_from_state(
-            &mut model,
-            &(),
-            None,
-            init_primary,
-            init_secondary,
-            sigmas,
-            &geo,
-            0,
-            true,
-        )
-    }
-
-    /// Runs Multi-GPU Joint-Window Scatter + Single Failure-Aware Packed Gather (`Window` mode, `58b51618` contract)
-    /// across all `P` GPUs, merging in canonical `0..W` `FP32` order via `CFGGuider`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_window_parallel(
-        &self,
-        guider: &CFGGuider,
-        plan: &CompositeWindowPlan,
-        pos_cond: &E::Cond,
-        neg_cond: Option<&E::Cond>,
-        init_primary: Vec<f32>,
-        init_secondary: Vec<f32>,
-        sigmas: &[f32],
-        geo: LatentGeometry,
-    ) -> Result<GuiderSampleResult> {
-        if sigmas.len() < 2 {
-            bail!("sigmas must contain at least 2 entries");
-        }
-        let plan_arc = Arc::new(plan.clone());
-
-        struct WindowWorkgroupModel<'w, E: MultiGpuRankEvaluator> {
-            wg: &'w PersistentDiffusionWorkgroup<E>,
-            plan: Arc<CompositeWindowPlan>,
-            cfg_scale: f32,
-            pos_cond: &'w E::Cond,
-            neg_cond: Option<&'w E::Cond>,
-            geo: LatentGeometry,
-        }
-
-        impl<'w, E: MultiGpuRankEvaluator> DiffusionVelocityModel for WindowWorkgroupModel<'w, E> {
-            type Cond<'a> = ();
-
-            fn num_resident_blocks(&self) -> usize {
-                self.wg.num_resident_min
-            }
-
-            fn load_seconds(&self) -> f64 {
-                self.wg.max_load_s
-            }
-
-            fn forward_step_velocity(
-                &mut self,
-                x_primary: &[f32],
-                x_secondary: &[f32],
-                sigma: f32,
-                step_idx: usize,
-                _cond: &Self::Cond<'_>,
-            ) -> Result<(Vec<f32>, Vec<f32>)> {
-                self.wg.eval_step_window_parallel(
-                    &self.plan,
-                    self.cfg_scale,
-                    self.pos_cond,
-                    self.neg_cond,
-                    x_primary,
-                    x_secondary,
-                    sigma,
-                    step_idx,
-                    self.geo,
-                )
-            }
-        }
-
-        let precombined = guider.clone_with_cfg_scale(1.0);
-        let mut model = WindowWorkgroupModel {
-            wg: self,
-            plan: plan_arc,
-            cfg_scale: guider.cfg_scale,
-            pos_cond,
-            neg_cond,
-            geo,
-        };
-        precombined.sample_from_state(
-            &mut model,
-            &(),
-            None,
-            init_primary,
-            init_secondary,
-            sigmas,
-            &geo,
-            0,
-            true,
-        )
-    }
 }
 
 impl<E> Drop for PersistentDiffusionWorkgroup<E>
@@ -731,7 +650,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SamplerKind;
     use dinkster_nn::runtime_ext::ContextFuseKind;
     use dinkster_nn::window_plan::{Canonical5DShape, FamilyMediaDescriptor, WindowPlanLayer};
 
@@ -776,20 +694,32 @@ mod tests {
     }
 
     #[test]
+    fn global_sequence_splitting_requires_an_untiled_input() -> Result<()> {
+        use MultiGpuDiffusionMode::{Auto, Guidance, Sequence, Window};
+        assert!(Sequence.with_windows(true).is_err());
+        assert_eq!(Sequence.with_windows(false)?, Sequence);
+        assert_eq!(Auto.with_windows(true)?, Window);
+        assert_eq!(Guidance.with_windows(true)?, Window);
+        Ok(())
+    }
+
+    #[test]
     fn test_multigpu_guidance_and_window_scatter_gather_and_failure_slot() {
-        let wg = PersistentDiffusionWorkgroup::spawn(2, |_r| {
+        let mut wg = PersistentDiffusionWorkgroup::spawn(1, |_r| {
             Ok(ToyRankEval {
                 fail_on_window: None,
             })
         })
         .unwrap();
+        assert!(wg.add_rank(|_| bail!("load failed")).is_err());
+        assert_eq!(wg.world_size(), 1);
+        wg.add_rank(|rank| {
+            assert_eq!(rank, 1);
+            Ok(ToyRankEval { fail_on_window: None })
+        })
+        .unwrap();
 
-        let guider = CFGGuider {
-            cfg_scale: 2.0,
-            sampler: SamplerKind::Euler,
-            ..Default::default()
-        };
-        let sigmas = crate::flow_simple_scheduler_sigmas(4, 1.0);
+        let x = [0.5; 2 * 8 * 8];
         let geo = LatentGeometry {
             primary_channels: 2,
             vid_f: 1,
@@ -800,23 +730,12 @@ mod tests {
             aud_t: 0,
         };
 
-        // 1. Guidance (pos target = 3.0, neg target = 1.0, cfg = 2.0 -> 1 + 2*(3 - 1) = 5.0)
-        let res_g = wg
-            .sample_guidance(
-                &guider,
-                &3.0f32,
-                &1.0f32,
-                vec![0.5f32; 2 * 8 * 8],
-                Vec::new(),
-                &sigmas,
-                geo,
-            )
+        // Guidance targets 1 + 2 * (3 - 1) = 5, so velocity at sigma 1 is 0.5 - 5.
+        let (velocity, _) = wg
+            .eval_step_guidance(2., &3., &1., &x, &[], 1., 0, geo)
             .unwrap();
-        for &v in &res_g.final_video_latent {
-            assert!((v - 5.0).abs() < 1e-4, "guidance expected 5.0, got {v}");
-        }
+        assert_eq!(velocity, [-4.5; 128]);
 
-        // 2. Window Parallel (4 spatial MultiDiffusion tiles scattered across 2 ranks)
         let plan = CompositeWindowPlan::compile(
             FamilyMediaDescriptor::flux_mmdit(),
             Canonical5DShape::bchw(1, 2, 8, 8),
@@ -830,42 +749,23 @@ mod tests {
             )],
         )
         .unwrap();
-        let res_w = wg
-            .sample_window_parallel(
-                &guider,
-                &plan,
-                &3.0f32,
-                Some(&1.0f32),
-                vec![0.5f32; 2 * 8 * 8],
-                Vec::new(),
-                &sigmas,
-                geo,
-            )
-            .unwrap();
-        for &v in &res_w.final_video_latent {
-            assert!((v - 5.0).abs() < 1e-4, "window parallel expected 5.0, got {v}");
+        let plan = Arc::new(plan);
+        let windows = |pool: &PersistentDiffusionWorkgroup<ToyRankEval>| {
+            pool.eval_step_window_parallel(&plan, 2., &3., Some(&1.), &x, &[], 1., 0, geo)
+        };
+        let (tiled, _) = windows(&wg).unwrap();
+        assert_eq!(tiled.len(), velocity.len());
+        for (v, expected) in tiled.iter().zip(velocity) {
+            assert!((v - expected).abs() < 1e-4);
         }
 
-        // 3. Failure-flag slot propagation when rank 1 fails on joint_idx == 3
         let wg_fail = PersistentDiffusionWorkgroup::spawn(2, |_r| {
             Ok(ToyRankEval {
                 fail_on_window: Some(3),
             })
         })
         .unwrap();
-        let err = wg_fail
-            .sample_window_parallel(
-                &guider,
-                &plan,
-                &3.0f32,
-                Some(&1.0f32),
-                vec![0.5f32; 2 * 8 * 8],
-                Vec::new(),
-                &sigmas,
-                geo,
-            )
-            .err()
-            .expect("expected rank failure propagation");
+        let err = windows(&wg_fail).unwrap_err();
         assert!(format!("{err:#}").contains("Rank 1 failed during window evaluation"));
     }
 }

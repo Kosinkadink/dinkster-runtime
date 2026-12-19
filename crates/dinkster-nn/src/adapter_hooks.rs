@@ -16,10 +16,8 @@ use crate::{BlockPass, BlockStreamer, ResidentPtrs};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
-pub use dinkster_safetensors::{InMemoryLoraArchive, InMemoryLoraPairEntry};
-use dinkster_safetensors::{
-    release_file_backed_ranges, release_open_file_pages, LoraArchive, LoraPair,
-};
+pub use dinkster_safetensors::{FileLoraPairEntry, FileLoraPairs, FileTensorSlice};
+use dinkster_safetensors::{release_open_file_pages, LoraArchive, LoraPair};
 use half::bf16;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -271,10 +269,45 @@ impl ConditioningScope {
     }
 }
 
+/// The LoRA of one `AdapterHookSpec`, open for reading.
+pub(crate) enum OpenedLoraSource {
+    File(LoraArchive),
+    FilePairs(dinkster_safetensors::OpenedFileLoraPairs),
+}
+
+impl OpenedLoraSource {
+    pub(crate) fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        match self {
+            Self::File(arch) => arch.get_pair(module_prefix),
+            Self::FilePairs(pairs) => pairs.get_pair(module_prefix),
+        }
+    }
+}
+
+/// Opens the LoRA of each hook. Also returns whether a LoRA file was opened by path, for
+/// releasing its file pages afterwards.
+pub(crate) fn open_lora_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<OpenedLoraSource>, bool)> {
+    let mut opened_files = false;
+    let mut out = Vec::with_capacity(hooks.len());
+    for h in hooks {
+        out.push(match &h.file_pairs {
+            Some(pairs) => OpenedLoraSource::FilePairs(pairs.open()?),
+            None => {
+                opened_files = true;
+                OpenedLoraSource::File(LoraArchive::open(&h.path, 1.0)?)
+            }
+        });
+    }
+    Ok((out, opened_files))
+}
+
+/// One LoRA and how it applies. The LoRA is the file at `path`, unless `file_pairs` gives
+/// pairs as byte ranges of files. Either way the runtime reads it from files, so it can read
+/// it again at any later time.
 #[derive(Debug, Clone)]
 pub struct AdapterHookSpec {
     pub path: PathBuf,
-    pub in_memory: Option<Arc<InMemoryLoraArchive>>,
+    pub file_pairs: Option<Arc<FileLoraPairs>>,
     pub strength_model: f32,
     pub keyframes: HookKeyframeGroup,
     pub scope: ConditioningScope,
@@ -285,7 +318,7 @@ impl AdapterHookSpec {
     pub fn new_bypass(path: impl Into<PathBuf>, strength_model: f32) -> Self {
         Self {
             path: path.into(),
-            in_memory: None,
+            file_pairs: None,
             strength_model,
             keyframes: HookKeyframeGroup::new(),
             scope: ConditioningScope::AllConditioning,
@@ -293,14 +326,10 @@ impl AdapterHookSpec {
         }
     }
 
-    pub fn new_in_memory(archive: Arc<InMemoryLoraArchive>, strength_model: f32) -> Self {
+    pub fn new_file_pairs(pairs: Arc<FileLoraPairs>, strength_model: f32) -> Self {
         Self {
-            path: PathBuf::new(),
-            in_memory: Some(archive),
-            strength_model,
-            keyframes: HookKeyframeGroup::new(),
-            scope: ConditioningScope::AllConditioning,
-            force_bypass: true,
+            file_pairs: Some(pairs),
+            ..Self::new_bypass(PathBuf::new(), strength_model)
         }
     }
 
@@ -445,7 +474,7 @@ impl AdapterHookRuntime {
 
     fn compile_as(
         backend: &Arc<CudaBackend>,
-        mut hooks: Vec<AdapterHookSpec>,
+        hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
         paged: bool,
     ) -> Result<Option<Self>> {
@@ -459,42 +488,17 @@ impl AdapterHookRuntime {
             );
         }
 
-        enum HookLoraSource {
-            File(LoraArchive),
-            InMemory(Arc<InMemoryLoraArchive>),
-        }
-        impl HookLoraSource {
-            fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
-                match self {
-                    Self::File(arch) => arch.get_pair(module_prefix),
-                    Self::InMemory(mem) => unsafe { mem.get_pair(module_prefix) },
-                }
-            }
-        }
+        let source = crate::static_lora::LoraSource::capture(&hooks)?;
+        let (sources, opened_files) = open_lora_sources(&source.hooks)?;
 
-        let mut opened_files = false;
-        let mut in_mem_ranges: Vec<(usize, usize)> = Vec::new();
-        let sources: Vec<HookLoraSource> = hooks
-            .iter()
-            .map(|h| match &h.in_memory {
-                Some(mem) => {
-                    in_mem_ranges.extend(mem.source_byte_ranges());
-                    Ok(HookLoraSource::InMemory(Arc::clone(mem)))
-                }
-                None => {
-                    opened_files = true;
-                    Ok(HookLoraSource::File(LoraArchive::open(&h.path, 1.0)?))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        struct SitePiece<'a> {
+        struct SitePiece {
             adapter_k: usize,
             sub_off: usize,
             sub_out: usize,
-            pair: LoraPair<'a>,
+            module: String,
+            rank: usize,
         }
-        struct SitePackPlan<'a> {
+        struct SitePackPlan {
             in_f: usize,
             total_out: usize,
             rank_sum: usize,
@@ -506,20 +510,20 @@ impl AdapterHookRuntime {
             ids_rel_off: usize,
             op_start: usize,
             op_end: usize,
-            pieces: Vec<SitePiece<'a>>,
+            pieces: Vec<SitePiece>,
         }
 
         let mut sites = HashMap::with_capacity(targets.len());
         let mut indexed_sites = Vec::with_capacity(targets.len());
         let mut max_rank_sum = 0usize;
-        let mut plans: Vec<SitePackPlan<'_>> = Vec::with_capacity(targets.len());
+        let mut plans: Vec<SitePackPlan> = Vec::with_capacity(targets.len());
         let mut cursor = 0usize;
 
         for tgt in targets {
             let total_out = tgt.total_out_features();
             let in_f = tgt.in_features;
 
-            let mut pieces: Vec<SitePiece<'_>> = Vec::new();
+            let mut pieces: Vec<SitePiece> = Vec::new();
             let mut rank_sum = 0usize;
             let mut adapter_mask = 0u64;
 
@@ -537,7 +541,8 @@ impl AdapterHookRuntime {
                                 adapter_k: k,
                                 sub_off,
                                 sub_out: *sub_out,
-                                pair,
+                                module: mod_pfx.clone(),
+                                rank: pair.rank,
                             });
                         }
                     }
@@ -590,18 +595,18 @@ impl AdapterHookRuntime {
         }
 
         if sites.is_empty() {
-            for h in &mut hooks {
-                h.in_memory = None;
-            }
             return Ok(None);
         }
 
         let total_blob_bytes = cursor;
-        let pack_into_slice = |dst_blob: &mut [u8]| -> Result<()> {
-            let mut site_chunks: Vec<(&SitePackPlan<'_>, &mut [u8])> =
-                Vec::with_capacity(plans.len());
+        fn pack_into_slice(
+            plans: &[SitePackPlan],
+            sources: &[OpenedLoraSource],
+            dst_blob: &mut [u8],
+        ) -> Result<()> {
+            let mut site_chunks: Vec<(&SitePackPlan, &mut [u8])> = Vec::with_capacity(plans.len());
             let mut rest = dst_blob;
-            for plan in &plans {
+            for plan in plans {
                 let len = plan.slice_end - plan.slice_start;
                 let (mine, tail) = rest.split_at_mut(len);
                 site_chunks.push((plan, mine));
@@ -634,31 +639,36 @@ impl AdapterHookRuntime {
 
                     let mut cur_r = 0usize;
                     for piece in &plan.pieces {
-                        let r_p = piece.pair.rank;
+                        let pair = sources[piece.adapter_k]
+                            .get_pair(&piece.module)?
+                            .filter(|p| {
+                                p.in_features == plan.in_f
+                                    && p.out_features == piece.sub_out
+                                    && p.rank == piece.rank
+                            })
+                            .with_context(|| format!("LoRA layout changed for {}", piece.module))?;
+                        let r_p = pair.rank;
                         {
                             let a_slice: &mut [bf16] = bytemuck::cast_slice_mut(
                                 &mut chunk[plan.a_rel_off + cur_r * plan.in_f * 2
                                     ..plan.a_rel_off + (cur_r + r_p) * plan.in_f * 2],
                             );
-                            piece.pair.write_bf16_a_alpha_folded_into(
+                            pair.write_bf16_a_alpha_folded_into(
                                 plan.is_nhwc_spatial_conv,
                                 a_slice,
                             )?;
                         }
                         {
-                            let b_sub_start =
-                                plan.b_rel_off + piece.sub_off * plan.rank_sum * 2;
+                            let b_sub_start = plan.b_rel_off + piece.sub_off * plan.rank_sum * 2;
                             let b_sub_end = b_sub_start + piece.sub_out * plan.rank_sum * 2;
                             let b_slice: &mut [bf16] =
                                 bytemuck::cast_slice_mut(&mut chunk[b_sub_start..b_sub_end]);
-                            piece
-                                .pair
-                                .write_bf16_b_strided_into(b_slice, plan.rank_sum, cur_r)?;
+                            pair.write_bf16_b_strided_into(b_slice, plan.rank_sum, cur_r)?;
                         }
                         {
                             let ids_slice: &mut [i32] = bytemuck::cast_slice_mut(
-                                &mut chunk
-                                    [plan.ids_rel_off + cur_r * 4..plan.ids_rel_off + (cur_r + r_p) * 4],
+                                &mut chunk[plan.ids_rel_off + cur_r * 4
+                                    ..plan.ids_rel_off + (cur_r + r_p) * 4],
                             );
                             ids_slice.fill(piece.adapter_k as i32);
                         }
@@ -666,12 +676,12 @@ impl AdapterHookRuntime {
                     }
                     Ok(())
                 })
-        };
+        }
 
         let pack = |_: usize, sw: &mut crate::SliceBlobWriter<'_>| -> Result<()> {
             use crate::BlobSink;
             let (at, dst_blob) = sw.alloc_aligned_slice(total_blob_bytes);
-            pack_into_slice(dst_blob)?;
+            pack_into_slice(&plans, &sources, dst_blob)?;
             for plan in &plans {
                 sw.note_op(at + plan.op_start, at + plan.op_end);
             }
@@ -694,7 +704,7 @@ impl AdapterHookRuntime {
                     &pack,
                     |_| {
                         let mut fallback_vec = vec![0u8; total_blob_bytes];
-                        pack_into_slice(&mut fallback_vec)?;
+                        pack_into_slice(&plans, &sources, &mut fallback_vec)?;
                         Ok(((), fallback_vec))
                     },
                 )
@@ -716,18 +726,18 @@ impl AdapterHookRuntime {
             crate::linear_exec::ensure_f32_beta_scratch(backend, max_site_out)?;
         }
 
-        // Drop `sources` before advising OS file mappings, and never retain raw host pointers
-        // past `compile_as`.
-        drop(plans);
         drop(sources);
-        for h in &mut hooks {
-            h.in_memory = None;
-        }
         if opened_files {
             release_open_file_pages();
         }
-        if !in_mem_ranges.is_empty() {
-            release_file_backed_ranges(&in_mem_ranges);
+        if let Some(host) = weights.shared_host_weights() {
+            host.set_adapter_repacker(Box::new(move |_, sw| {
+                use crate::BlobSink;
+                source.verify()?;
+                let (sources, _) = open_lora_sources(&source.hooks)?;
+                let (_, dst) = sw.alloc_aligned_slice(total_blob_bytes);
+                pack_into_slice(&plans, &sources, dst)
+            }));
         }
 
         let scale_elems = MAX_HOOK_LANES * hooks.len();
@@ -1285,6 +1295,70 @@ impl AdapterHookRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_adapter_reloads_both_files_and_rejects_changed_factors() -> Result<()> {
+        use dinkster_hal::{BackendKind, ComputeBackend, HostRamReclaimer};
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30)?;
+        if be.kind() != BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_adapter_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::write(&a, bytemuck::cast_slice::<_, u8>(&[1f32, -2.]))?;
+        std::fs::write(&b, bytemuck::cast_slice::<_, u8>(&[3f32, 4., 5.]))?;
+        let entry = FileLoraPairEntry {
+            lora_a: FileTensorSlice {
+                file: 0,
+                offset: 0,
+                len: 8,
+                dtype: DType::F32,
+                shape: vec![1, 2],
+            },
+            lora_b: FileTensorSlice {
+                file: 1,
+                offset: 0,
+                len: 12,
+                dtype: DType::F32,
+                shape: vec![3, 1],
+            },
+            alpha: None,
+        };
+        let pairs = FileLoraPairs::new(vec![a.clone(), b.clone()], vec![("q".into(), entry)])?;
+        let runtime = AdapterHookRuntime::compile_paged(
+            &be,
+            vec![AdapterHookSpec::new_file_pairs(Arc::new(pairs), 1.)],
+            &[LayerTargetDesc::single("q", "q", 2, 3, false)],
+        )?
+        .unwrap();
+        let host = runtime.weights.shared_host_weights().unwrap();
+        let len = host.packed_len(0);
+        let read = || -> Result<Vec<u8>> {
+            Ok(host
+                .host_slices(0, 0, len)?
+                .iter()
+                .flat_map(|s| s.as_slice())
+                .copied()
+                .collect())
+        };
+        let original = read()?;
+        assert!(original.iter().any(|&x| x != 0));
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        assert_eq!(read()?, original);
+        assert!(host.evict_host_to_disk(usize::MAX) > 0);
+        std::fs::write(&b, [0; 16])?;
+        assert!(read().unwrap_err().to_string().contains("changed on disk"));
+        std::fs::remove_file(a)?;
+        std::fs::remove_file(b)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn test_hook_keyframe_group_comfy_parity_and_idempotence() {

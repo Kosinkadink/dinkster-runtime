@@ -7,12 +7,39 @@
 //!
 //! The address is reachable only through `pin`, so a model cannot run on weights that have
 //! left the device.
+//!
+//! On a backend that computes in host memory there is no device to leave: the weights are
+//! one allocation the backend computes on in place, and they give nothing back.
 
 use super::*;
 use dinkster_hal::{VmmSpanRange, VramReclaimer};
 
+/// Where the weights are computed on.
+enum Place {
+    /// A device address range whose memory is mapped while the weights are on the device.
+    Device(VmmSpanRange),
+    /// Memory of a backend that computes in host memory.
+    InPlace(VmmAllocation),
+}
+
+impl Place {
+    fn mapped_bytes(&self) -> usize {
+        match self {
+            Place::Device(range) => range.mapped_bytes(),
+            Place::InPlace(mem) => mem.mapped_bytes(),
+        }
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        match self {
+            Place::Device(range) => range.ptr_offset(0) as *const c_void,
+            Place::InPlace(mem) => mem.as_ptr(),
+        }
+    }
+}
+
 struct State {
-    range: VmmSpanRange,
+    place: Place,
     /// The weights as loaded, kept from the first time they leave the device.
     host: Option<PinnedHostBuffer>,
     /// Passes using the weights now.
@@ -32,7 +59,10 @@ impl Shared {
     /// Copies the weights to the host unless a copy exists, then unmaps them. Returns the
     /// bytes freed. Waits for all queued device work, which may still read them.
     fn unload(&self, st: &mut State) -> Result<usize> {
-        if st.range.mapped_bytes() == 0 {
+        let Place::Device(range) = &mut st.place else {
+            return Ok(0);
+        };
+        if range.mapped_bytes() == 0 {
             return Ok(0);
         }
         self.backend.sync_all()?;
@@ -40,7 +70,7 @@ impl Shared {
             let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len.max(4096))?;
             buf.try_register_cuda();
             let pinned = buf.is_registered();
-            st.range.copy_to_host(
+            range.copy_to_host(
                 0,
                 &mut buf.as_mut_slice()[..self.len],
                 self.backend.dma_stream(),
@@ -49,20 +79,23 @@ impl Shared {
             self.backend.sync_dma()?;
             st.host = Some(buf);
         }
-        Ok(st.range.unmap_all())
+        Ok(range.unmap_all())
     }
 
     fn load(&self, st: &mut State) -> Result<()> {
-        if st.range.mapped_bytes() != 0 {
+        let Place::Device(range) = &mut st.place else {
+            return Ok(());
+        };
+        if range.mapped_bytes() != 0 {
             return Ok(());
         }
-        let span = st.range.len_bytes();
-        if st.range.map(0, span).is_err() {
+        let span = range.len_bytes();
+        if range.map(0, span).is_err() {
             self.backend.reclaim_vram(span, false);
-            st.range.map(0, span)?;
+            range.map(0, span)?;
         }
         if let Some(host) = st.host.as_ref() {
-            st.range.copy_from_host(
+            range.copy_from_host(
                 0,
                 &host.as_slice()[..self.len],
                 self.backend.dma_stream(),
@@ -96,17 +129,22 @@ impl ResidentWeights {
     /// Maps device memory for `bytes` of weights, which the caller then fills with
     /// `copy_from_host_async`.
     pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
-        let mut range = VmmSpanRange::reserve(backend, bytes)?;
-        let span = range.len_bytes();
-        if range.map(0, span).is_err() {
-            backend.reclaim_vram(span, false);
-            range.map(0, span)?;
-        }
+        let place = if backend.computes_in_host_memory() {
+            Place::InPlace(VmmAllocation::alloc_for(backend, bytes.max(1), dinkster_hal::PoolUse::Weights)?)
+        } else {
+            let mut range = VmmSpanRange::reserve(backend, bytes)?;
+            let span = range.len_bytes();
+            if range.map(0, span).is_err() {
+                backend.reclaim_vram(span, false);
+                range.map(0, span)?;
+            }
+            Place::Device(range)
+        };
         let shared = Arc::new(Shared {
             backend: Arc::clone(backend),
             len: bytes,
             state: Mutex::new(State {
-                range,
+                place,
                 host: None,
                 pins: 0,
                 filled: false,
@@ -126,7 +164,10 @@ impl ResidentWeights {
         stream: *mut c_void,
     ) -> Result<()> {
         let st = self.0.state.lock().unwrap();
-        st.range.copy_from_host(dst_offset, src, stream, false)
+        match &st.place {
+            Place::Device(range) => range.copy_from_host(dst_offset, src, stream, false),
+            Place::InPlace(mem) => mem.copy_from_host_async(dst_offset, src, stream),
+        }
     }
 
     /// Puts the weights on the device if they have left it and keeps them there until the
@@ -138,7 +179,7 @@ impl ResidentWeights {
         st.pins += 1;
         Ok(PinnedWeights(
             Arc::clone(&self.0),
-            st.range.ptr_offset(0) as *const c_void,
+            st.place.as_ptr(),
         ))
     }
 
@@ -147,9 +188,9 @@ impl ResidentWeights {
         self.0.len
     }
 
-    /// Device memory the weights hold now.
+    /// Memory of the backend the weights hold now.
     pub fn mapped_bytes(&self) -> usize {
-        self.0.state.lock().unwrap().range.mapped_bytes()
+        self.0.state.lock().unwrap().place.mapped_bytes()
     }
 
     pub fn is_unmapped(&self) -> bool {
@@ -171,7 +212,7 @@ impl ResidentWeights {
     pub fn resume(&self) -> Result<usize> {
         let mut st = self.0.state.lock().unwrap();
         self.0.load(&mut st)?;
-        Ok(st.range.mapped_bytes())
+        Ok(st.place.mapped_bytes())
     }
 }
 
@@ -200,9 +241,12 @@ mod tests {
         let pin = w.pin().unwrap();
         let st = pin.0.state.lock().unwrap();
         let mut out = vec![0u8; pin.0.len];
-        st.range
-            .copy_to_host(0, &mut out, pin.0.backend.dma_stream(), false)
-            .unwrap();
+        match &st.place {
+            Place::Device(range) => range
+                .copy_to_host(0, &mut out, pin.0.backend.dma_stream(), false)
+                .unwrap(),
+            Place::InPlace(mem) => mem.copy_to_host_sync(0, &mut out).unwrap(),
+        }
         pin.0.backend.sync_dma().unwrap();
         out
     }
@@ -247,5 +291,25 @@ mod tests {
         drop(held);
         assert!(a.park().unwrap() > 0);
         assert_eq!(read_back(&a), pattern(1, len));
+    }
+
+    /// On a backend that computes in host memory the weights are filled and read where they
+    /// are, and parking them frees nothing and moves nothing.
+    #[test]
+    fn weights_of_a_backend_that_computes_in_host_memory_stay_in_place() {
+        let Ok(be) = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0) else {
+            return;
+        };
+        let len = (3 << 20) + 123;
+        let w = ResidentWeights::alloc(&be, len).unwrap();
+        w.copy_from_host_async(0, &pattern(5, len), be.compute_stream())
+            .unwrap();
+        be.sync_compute().unwrap();
+        let addr = w.pin().unwrap().as_ptr();
+        assert_eq!(read_back(&w), pattern(5, len));
+        assert_eq!(w.park().unwrap(), 0);
+        assert!(!w.is_unmapped());
+        assert_eq!(w.pin().unwrap().as_ptr(), addr);
+        assert_eq!(read_back(&w), pattern(5, len));
     }
 }

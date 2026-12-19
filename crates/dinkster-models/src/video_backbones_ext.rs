@@ -478,7 +478,7 @@ pub struct HunyuanVideoEngine {
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 
-    active_byt5_f32: Option<Arc<Vec<f32>>>,
+    active_byt5_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     active_byt5_tokens: usize,
     active_framepack: Option<HunyuanFramePackInput>,
     active_time_r_sigma: Option<f32>,
@@ -1052,7 +1052,7 @@ impl HunyuanVideoEngine {
         self.window_layers.clear();
     }
 
-    pub fn set_byt5_embeds(&mut self, embeds: Option<(Arc<Vec<f32>>, usize)>) {
+    pub fn set_byt5_embeds(&mut self, embeds: Option<(Arc<crate::unified::ConditioningBuffer>, usize)>) {
         if let Some((e, s)) = embeds {
             self.active_byt5_f32 = Some(e);
             self.active_byt5_tokens = s;

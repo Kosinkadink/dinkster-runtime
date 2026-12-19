@@ -576,13 +576,10 @@ fn layout<'a>(
         match &spec.encoding {
             LinearEncoding::Dense { dtype: DType::BF16 | DType::F16, .. } => act = act.max(m * k * 2),
             LinearEncoding::Fp8E4M3 { svd: None, .. } => {
-                // FP8 activations: the quantized input and its BF16 copy. Otherwise, and as the
-                // fallback, weight tiles of 24 MiB are widened and multiplied one at a time.
-                let tile_n = ((24usize << 20) / (k * 2)).max(64).min(n);
+                // The shared dequantization tile fits the base scratch allocation.
                 q = q.max(m * k);
                 scales = scales.max(m * 4);
                 act = act.max(m * k * 2);
-                i32s = i32s.max(align(tile_n * k * 2) + m * tile_n * 2);
             }
             _ => {
                 q = q.max(m * k);
