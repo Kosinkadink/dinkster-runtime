@@ -833,15 +833,16 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_h3_control_layout.restype = ctypes.c_size_t
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
-    lib.dk_h3_sampling_ranks.argtypes = [
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p,
+    lib.dk_h3_sampling_ranks_v2.argtypes = [
+        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float,
+        ctypes.c_char_p, ctypes.c_bool, ctypes.c_char_p,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
     ]
-    lib.dk_h3_sampling_ranks.restype = ctypes.c_size_t
+    lib.dk_h3_sampling_ranks_v2.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_cancel_v7.argtypes = [
+    lib.dk_sample_conditioned_av_f32_with_cancel_v8.argtypes = [
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
         ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
         ctypes.POINTER(_H3Control), ctypes.c_size_t,
@@ -849,7 +850,7 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
     ]
-    lib.dk_sample_conditioned_av_f32_with_cancel_v7.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_cancel_v8.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5402,17 +5403,19 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
     def sampling_ranks(
         devices: int, steps: int, cfg: float, windows: dict[str, Any] | None,
         video: Sequence[int], audio: Sequence[int],
+        *, strategy: str = "auto", controlled: bool = False,
     ) -> int:
         """Plan from latent shapes before opening a backend or reading sample data."""
         if (len(video) != 5 or tuple(video[:2]) != (1, 24) or len(audio) != 4
                 or tuple(audio[:3]) != (1, 32, 2) or min(*video[2:], audio[3]) < 1):
             raise ValueError("Expected MiniMax H3 AV shapes")
         lib = _get_ffi()
-        count = lib.dk_h3_sampling_ranks(
-            devices, steps, cfg, json.dumps(windows or {}).encode(), *video[2:], audio[3],
+        count = lib.dk_h3_sampling_ranks_v2(
+            devices, steps, cfg, strategy.encode(), controlled,
+            json.dumps(windows or {}).encode(), *video[2:], audio[3],
         )
         if not count:
-            _raise_last_err(lib, "dk_h3_sampling_ranks")
+            _raise_last_err(lib, "dk_h3_sampling_ranks_v2")
         return count
 
     @staticmethod
@@ -5508,6 +5511,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         seed: int, steps: int, cfg: float, sampler: str,
         granted_devices: int | None = None,
         attention: str | None = None,
+        strategy: str = "auto",
         windows: dict[str, Any] | None = None,
         keyframes: tuple[tuple[int, memoryview], ...] = (),
         controls: Sequence[tuple[str | Path, memoryview, float, float, float]] = (),
@@ -5586,10 +5590,10 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 return True
 
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v7(
+            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v8(
                 self._handle, self.num_gpus if granted_devices is None else granted_devices,
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
-                json.dumps(windows or {}).encode(),
+                strategy.encode(), json.dumps(windows or {}).encode(),
                 pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
@@ -5598,7 +5602,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v7")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v8")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),

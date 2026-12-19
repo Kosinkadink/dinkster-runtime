@@ -181,10 +181,12 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
 
 /// Native AV requests supply negative conditioning whenever CFG differs from one.
 #[no_mangle]
-pub extern "C" fn dk_h3_sampling_ranks(
+pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     available: usize,
     steps: usize,
     cfg: f32,
+    strategy: *const c_char,
+    controlled: bool,
     windows: *const c_char,
     frames: usize,
     height: usize,
@@ -196,6 +198,15 @@ pub extern "C" fn dk_h3_sampling_ranks(
             available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
             "Invalid device count, steps or CFG"
         );
+        let (mode, available) = dinkster_models::unified::preferred_av_split(
+            MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
+            available,
+            !layers.is_empty(),
+            controlled,
+        );
+        if mode == MultiGpuDiffusionMode::Sequence {
+            return Ok(available);
+        }
         dinkster_models::unified::automatic_av_ranks(
             DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             audio_frames,
@@ -234,7 +245,7 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v7(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v8(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,
@@ -242,6 +253,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v7(
     cfg: f32,
     sampler: *const c_char,
     attention: *const c_char,
+    strategy: *const c_char,
     windows: *const c_char,
     positive: &DkH3Prompt,
     negative: *const DkH3Prompt,
@@ -431,10 +443,16 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v7(
             });
         }
         let layers = window_layers(spec)?;
+        let (mode, granted) = dinkster_models::unified::preferred_av_split(
+            MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
+            granted,
+            !layers.is_empty(),
+            control_count != 0,
+        );
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
             granted,
-            MultiGpuDiffusionMode::Auto,
+            mode,
             &guider,
             noise.next().unwrap(),
             noise.next().unwrap(),

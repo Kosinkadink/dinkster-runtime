@@ -62,6 +62,26 @@ fn split_guidance<T>(
     }
 }
 
+/// Auto already prioritizes windows over guidance. Only a compatible sequence
+/// request overrides it; a hint cannot discard controls or window positions.
+pub fn preferred_av_split(
+    requested: MultiGpuDiffusionMode,
+    available: usize,
+    windowed: bool,
+    controlled: bool,
+) -> (MultiGpuDiffusionMode, usize) {
+    if requested == MultiGpuDiffusionMode::Sequence && !windowed && !controlled {
+        let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
+        if let Some(count) = (2..=limit)
+            .rev()
+            .find(|&n| crate::minimax_h3::NUM_HEADS.is_multiple_of(n))
+        {
+            return (requested, count);
+        }
+    }
+    (MultiGpuDiffusionMode::Auto, available)
+}
+
 /// Auto selects window dispatch even when the configured window covers the clip.
 /// Only joint steps can distribute windows; sequential carry stays on rank zero.
 pub fn automatic_av_ranks(

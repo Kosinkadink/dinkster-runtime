@@ -1,6 +1,26 @@
 use super::*;
 use dinkster_nn::runtime_ext::ContextFuseKind;
 
+#[test]
+fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
+    use MultiGpuDiffusionMode::{Auto, Sequence};
+
+    for (available, expected) in [
+        (1, (Auto, 1)),
+        (2, (Sequence, 2)),
+        (3, (Sequence, 2)),
+        (16, (Sequence, 8)),
+    ] {
+        assert_eq!(
+            preferred_av_split(Sequence, available, false, false),
+            expected
+        );
+    }
+    assert_eq!(preferred_av_split(Sequence, 2, true, false), (Auto, 2));
+    assert_eq!(preferred_av_split(Sequence, 2, false, true), (Auto, 2));
+    assert_eq!(preferred_av_split(Auto, 2, false, false), (Auto, 2));
+}
+
 struct Rank {
     index: usize,
     controlled: bool,
