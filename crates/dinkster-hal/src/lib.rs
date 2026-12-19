@@ -1645,8 +1645,8 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn sync_all(&self) -> Result<()> {
-        self.sync_dma()?;
-        self.sync_compute()
+        // A DMA failure does not cancel pending compute-stream transfers.
+        self.sync_dma().and(self.sync_compute())
     }
 
     fn max_single_alloc_bytes(&self) -> usize {
@@ -2393,6 +2393,15 @@ unsafe impl Send for PinnedHostBuffer {}
 unsafe impl Sync for PinnedHostBuffer {}
 
 impl PinnedHostBuffer {
+    /// Large CUDA registrations cover the entire huge-page mapping.
+    pub fn allocation_bytes(bytes: usize) -> usize {
+        if bytes >= Self::TOUCH_THEN_REGISTER_BYTES {
+            bytes.next_multiple_of(2 << 20)
+        } else {
+            bytes.max(64)
+        }
+    }
+
     pub fn alloc(bytes: usize) -> Result<Self> {
         // The driver's page-locked allocator takes about a third of a second for 650 MiB.
         // Pages touched on several cores and then registered are ready in a tenth of that.

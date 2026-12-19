@@ -1498,6 +1498,11 @@ impl WeightArena {
             } else {
                 0
             };
+            // Adapter refreshes also queue copies on the compute stream.
+            if let Err(err) = self.backend.sync_all() {
+                self.parked = true;
+                return Err(err);
+            }
             if !self.parked {
                 // Part way through, the tails have no ring behind them. Everything goes to the
                 // host so the arena is whole again, parked.
@@ -1980,11 +1985,23 @@ impl WeightArena {
         if !self.parked {
             return Ok(());
         }
-        if let Err(e) = self.refit(avail_bytes) {
-            self.release_all();
-            return Err(e);
+        if self.held_bytes() != 0 {
+            self.discard_failed_placement()?;
         }
-        self.backend.sync_dma()
+        let result = self.refit(avail_bytes).and_then(|_| self.backend.sync_dma());
+        if result.is_err() && !self.parked {
+            self.discard_failed_placement()?;
+        }
+        result
+    }
+
+    fn discard_failed_placement(&mut self) -> Result<()> {
+        // Hide partial weights immediately. If draining fails, keep the mappings
+        // until a later resume can safely discard them and reload from scratch.
+        self.parked = true;
+        self.backend.sync_all()?;
+        self.release_all();
+        Ok(())
     }
 
     /// The least device memory the model runs in: a ring for the longest tail, with no
@@ -2571,8 +2588,7 @@ impl WeightArena {
             // A missing checkpoint can interrupt restoration between sites.
             // Never run a mixture of base and adapted weights on retry.
             self.static_lora.as_mut().unwrap().install_on_arrival(Some(plan));
-            self.backend.sync_all()?;
-            self.release_all();
+            self.discard_failed_placement()?;
         }
         result
     }
@@ -2638,8 +2654,7 @@ impl WeightArena {
         let result = self.sync_on_arrival_resident(force_refresh);
         self.staged.get_mut().unwrap().take();
         if result.is_err() {
-            self.backend.sync_all()?;
-            self.release_all();
+            self.discard_failed_placement()?;
         }
         result
     }
