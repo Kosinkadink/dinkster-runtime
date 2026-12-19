@@ -20,6 +20,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from math import prod
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -5735,23 +5736,20 @@ class DinksterMiniMaxAudioVaeDecoder:
         """Decodes a latent `[1, 32, 2, T]` to a waveform `[1, 800 * T, 2]`, float32 on the host."""
         import torch
 
-        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2):
-            raise ValueError(f"MiniMax-H3 audio latent has shape {tuple(lat.shape)}, expected [1, 32, 2, T]")
-        t_aud = int(lat.shape[3])
-        out = torch.empty((1, 800 * t_aud, 2), dtype=torch.float32)
-        rc = self._lib.dk_minimax_audio_vae_decode_f32(
-            self._handle,
-            ctypes.cast(lat.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            lat.numel(),
-            t_aud,
-            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            out.numel(),
-        )
-        if rc != 0:
+        out = self.decode_buffer(memoryview(lat.numpy()))
+        return torch.frombuffer(out, dtype=torch.float32).reshape(out.shape)
+
+    def decode_buffer(self, lat: memoryview) -> memoryview:
+        if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2) or not lat.shape[3]:
+            raise ValueError(f"MiniMax-H3 audio latent has shape {lat.shape}, expected [1, 32, 2, T]")
+        src = _f32_input(lat)
+        self._ensure_loaded()
+        shape = (1, 800 * lat.shape[3], 2)
+        out = (ctypes.c_float * prod(shape))()
+        if self._lib.dk_minimax_audio_vae_decode_f32(self._handle, src, len(src), lat.shape[3], out, len(out)):
             _raise_last_err(self._lib, "dk_minimax_audio_vae_decode_f32")
-        return out
+        return memoryview(out).cast("B").cast("f", shape)
 
     @property
     def mapped_vmm_bytes(self) -> int:
@@ -5868,28 +5866,22 @@ class DinksterMiniMaxVideoVaeDecoder:
         float32 on the host."""
         import torch
 
-        self._ensure_loaded()
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        if lat.ndim != 5 or lat.shape[:2] != (1, 24):
-            raise ValueError(f"MiniMax-H3 video latent has shape {tuple(lat.shape)}, expected [1, 24, T, H, W]")
-        t_lat, h_lat, w_lat = (int(n) for n in lat.shape[2:])
+        out = self.decode_buffer(memoryview(lat.numpy()))
+        return torch.frombuffer(out, dtype=torch.float32).reshape(out.shape)
+
+    def decode_buffer(self, lat: memoryview) -> memoryview:
+        if lat.ndim != 5 or lat.shape[:2] != (1, 24) or not all(lat.shape[2:]):
+            raise ValueError(f"MiniMax-H3 video latent has shape {lat.shape}, expected [1, 24, T, H, W]")
+        src = _f32_input(lat)
+        self._ensure_loaded()
         shape = (ctypes.c_size_t * 5)()
-        if self._lib.dk_minimax_video_vae_output_shape(self._handle, t_lat, h_lat, w_lat, shape) != 0:
+        if self._lib.dk_minimax_video_vae_output_shape(self._handle, *lat.shape[2:], shape) != 0:
             raise RuntimeError("dk_minimax_video_vae_output_shape failed")
-        out = torch.empty(tuple(int(n) for n in shape), dtype=torch.float32)
-        rc = self._lib.dk_minimax_video_vae_decode_f32(
-            self._handle,
-            ctypes.cast(lat.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            lat.numel(),
-            t_lat,
-            h_lat,
-            w_lat,
-            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-            out.numel(),
-        )
-        if rc != 0:
+        out = (ctypes.c_float * prod(shape))()
+        if self._lib.dk_minimax_video_vae_decode_f32(self._handle, src, len(src), *lat.shape[2:], out, len(out)):
             _raise_last_err(self._lib, "dk_minimax_video_vae_decode_f32")
-        return out
+        return memoryview(out).cast("B").cast("f", tuple(shape))
 
     @property
     def mapped_vmm_bytes(self) -> int:
