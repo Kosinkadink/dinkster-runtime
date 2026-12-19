@@ -32,6 +32,7 @@
 
 use super::*;
 use crate::shared_host::{HostSliceHandle, SharedHostActiveGuard, SharedHostWeights};
+use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
 
 const DEFAULT_PAGE_MIB: usize = 32;
@@ -115,13 +116,6 @@ struct OpPaging {
 }
 
 static NEXT_ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-struct StageCeiling {
-    held: usize,
-    external: usize,
-    beside: usize,
-    budget: usize,
-}
 
 pub(crate) struct WeightArena {
     arena_id: usize,
@@ -675,37 +669,11 @@ impl WeightArena {
 
     pub(crate) fn latch_stage_ceiling(&mut self) {
         let held = self.held_bytes();
-        let external = self.backend.pool().external_phys_used_bytes(&self.backend);
-        let beside = self.backend.pool().held_beside(&self.backend, held);
-        let budget = self.backend.vram_budget_bytes();
-        if let Some(prev) = &mut self.stage_ceiling {
-            if held >= prev.held && budget == prev.budget {
-                prev.external = prev.external.max(external);
-                prev.beside = prev.beside.max(beside);
-                return;
-            }
-        }
-        self.stage_ceiling = Some(StageCeiling { held, external, beside, budget });
+        StageCeiling::latch(&mut self.stage_ceiling, &self.backend, held);
     }
 
     pub(crate) fn active_stage_ceiling(&self) -> Option<usize> {
-        let ceiling = self.stage_ceiling.as_ref()?;
-        // An explicit larger grant can arrive without switching models on this GPU.
-        if self.backend.requires_host_grants() && self.backend.vram_budget_bytes() > ceiling.budget {
-            return None;
-        }
-        let cur_ext = self.backend.pool().external_phys_used_bytes(&self.backend);
-        let cur_beside = self
-            .backend
-            .pool()
-            .held_beside(&self.backend, self.held_bytes());
-        if ceiling.external.saturating_sub(cur_ext) >= (512 << 20)
-            || ceiling.beside.saturating_sub(cur_beside) >= (64 << 20)
-        {
-            None
-        } else {
-            Some(ceiling.held)
-        }
+        self.stage_ceiling.as_ref()?.active_limit(&self.backend, self.held_bytes())
     }
 
     /// Pages of the mapping granularity `small` in block `i` that hold bytes outside every
@@ -1233,7 +1201,7 @@ impl WeightArena {
         // Before packing there is no data to copy back. Retry the placement
         // using only the bytes actually mapped before a refused page.
         while let Ok(plan) = self.plan_blocks(avail) {
-            let beside = self.backend.allocated_vram_bytes();
+            let beside = self.backend.pool().held_beside(&self.backend, 0);
             let result = dinkster_hal::pool::with_elastic_refit(|| {
                 for i in 0..self.dev.len() {
                     self.map_prefix(i, self.prefix_for(i, plan.tail_pages[i]))?;
@@ -1374,7 +1342,7 @@ impl WeightArena {
     pub(crate) fn note_pass_footprint(&mut self, beside: usize) {
         // A workspace asks us to shrink before its own pages are charged.
         if let Some(ceiling) = &mut self.stage_ceiling {
-            ceiling.beside = ceiling.beside.max(beside);
+            ceiling.note_beside(beside);
         }
         let shape = (beside >> 26) as u64;
         if shape == self.timing.shape {

@@ -3378,6 +3378,11 @@ impl BlockStreamer {
         Ok(demoted)
     }
 
+    pub fn govern_for_pass(&mut self) -> Result<()> {
+        self.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
+        Ok(())
+    }
+
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
         let _stem_held = self.hold_stem()?;
         if matches!(self.resident_storage, ResidentStorage::Host(_)) {
@@ -4106,7 +4111,7 @@ impl BlockStreamer {
         self.backend.check_cancelled()?;
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
-            let _ = self.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
+            self.govern_for_pass()?;
         }
         let ResidentStorage::Paged(arena) = &self.resident_storage else {
             bail!("this model's weights do not all fit on the device and are not in the weight arena, which a pass that asks for its blocks needs");
@@ -4146,7 +4151,7 @@ impl BlockStreamer {
             if self.skip_next_entry_govern {
                 self.skip_next_entry_govern = false;
             } else {
-                let _ = self.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
+                self.govern_for_pass()?;
             }
         }
         let _pass = self.begin_arena_pass()?;
@@ -4424,7 +4429,7 @@ impl BlockStreamer {
             if self.skip_next_entry_govern {
                 self.skip_next_entry_govern = false;
             } else {
-                let _ = self.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
+                self.govern_for_pass()?;
             }
         }
         let _pass = self.begin_arena_pass()?;

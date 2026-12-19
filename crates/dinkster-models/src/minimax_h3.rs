@@ -3824,7 +3824,7 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
-        let _ = self.streamer.govern_wddm_spillover(self.backend.pool().driver_headroom(&self.backend))?;
+        self.streamer.govern_for_pass()?;
         let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             unsafe {

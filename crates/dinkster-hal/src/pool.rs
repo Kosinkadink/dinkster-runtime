@@ -79,6 +79,50 @@ impl PoolStats {
     }
 }
 
+/// Placement reached under pressure. A larger grant or released memory lets
+/// the same stage grow again without waiting for a model switch.
+pub struct StageCeiling {
+    held: usize,
+    external: usize,
+    beside: usize,
+    budget: usize,
+}
+
+impl StageCeiling {
+    pub fn latch(previous: &mut Option<Self>, be: &CudaBackend, held: usize) {
+        let external = be.pool().external_phys_used_bytes(be);
+        let beside = be.pool().held_beside(be, held);
+        let budget = be.vram_budget_bytes();
+        if let Some(prev) = previous {
+            if held >= prev.held && budget == prev.budget {
+                prev.external = prev.external.max(external);
+                prev.note_beside(beside);
+                return;
+            }
+        }
+        *previous = Some(Self { held, external, beside, budget });
+    }
+
+    pub fn note_beside(&mut self, bytes: usize) {
+        self.beside = self.beside.max(bytes);
+    }
+
+    pub fn active_limit(&self, be: &CudaBackend, held: usize) -> Option<usize> {
+        if be.requires_host_grants() && be.vram_budget_bytes() > self.budget {
+            return None;
+        }
+        let external = be.pool().external_phys_used_bytes(be);
+        let beside = be.pool().held_beside(be, held);
+        if self.external.saturating_sub(external) >= (512 << 20)
+            || self.beside.saturating_sub(beside) >= (64 << 20)
+        {
+            None
+        } else {
+            Some(self.held)
+        }
+    }
+}
+
 struct Spare {
     ctx: usize,
     bytes: usize,
