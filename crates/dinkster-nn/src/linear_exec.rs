@@ -1730,7 +1730,12 @@ unsafe fn exec_linear_f32_acts(
         LinearEncoding::NvFp4 {
             pre_quant_scale_off: Some(o),
             ..
-        } => base_u8.add(*o) as *const c_void,
+        } => {
+            // The activation kernel reads these BF16 scales before the product pages in its weights.
+            let scale = base_u8.add(*o) as *const c_void;
+            crate::weight_bytes_in_use(scale, k * 2, stream)?;
+            scale
+        }
         LinearEncoding::MixedSiblings { parts }
             if parts.iter().any(|p| {
                 matches!(

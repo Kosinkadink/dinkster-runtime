@@ -20,7 +20,12 @@ def main() -> None:
         encoder = dr.DinksterQwen3VlEncoder(
             backend, models / "text_encoders/research-data3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
         )
-        hidden = encoder.encode_buffer([1, 7, 90, 234, 13, 42, 99])
+        tokens = [1, 7, 90, 234, 13, 42, 99]
+        hidden = encoder.encode_buffer(tokens)
+        # Force operation paging so AWQ input scales cannot rely on a resident block.
+        backend.resize_budget(backend.pool_residency()["shared_context_bytes"] + (400 << 20))
+        assert encoder.encode_buffer(tokens) == hidden
+        backend.resize_budget(36 << 30)
         encoder.close()
         h3 = dr.DinksterH3Engine(backend, diffusion / "research-data3/minimax_h3_fl2va_pruned_int8_convrot.safetensors")
         ltx = dr.DinksterLtx2Engine(backend, diffusion / "ltx-2.5-22b-dev-transformer-comfy-int8-convrot.safetensors")
