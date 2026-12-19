@@ -111,6 +111,17 @@ pub fn simple_scheduler_sigmas(steps: usize) -> Vec<f32> {
     sigs
 }
 
+pub fn simple_sample_schedule(steps: usize, sampler: SamplerKind) -> Result<Vec<f32>> {
+    if !(1..=1000).contains(&steps) {
+        bail!("Invalid MiniMax step count");
+    }
+    let sigmas = sampler.schedule(steps, simple_scheduler_sigmas);
+    if sigmas[0] == sigmas[1] {
+        bail!("MiniMax UniPC needs an extra scheduler interval; use at most 999 steps");
+    }
+    Ok(sigmas)
+}
+
 /// Exact `samplers.simple_scheduler(MiniMaxH3ImageModelSampling(pdd_sigmas), steps)`.
 pub fn pdd_simple_scheduler_sigmas(pdd_sigmas_desc: &[f32], steps: usize) -> Vec<f32> {
     if pdd_sigmas_desc.len() < 2 || steps == 0 {
@@ -3003,10 +3014,7 @@ impl MiniMaxH3Model {
     }
 
     fn schedule_keys(steps: usize, sampler: SamplerKind) -> Result<Vec<u32>> {
-        if !(1..=1000).contains(&steps) {
-            bail!("Invalid MiniMax step count");
-        }
-        let sigmas = simple_scheduler_sigmas(steps);
+        let sigmas = simple_sample_schedule(steps, sampler)?;
         let guider = CFGGuider { sampler, ..Default::default() };
         let mut keys: Vec<_> = Self::active_timesteps(&sigmas, &guider.substep_sigmas(&sigmas))
             .into_iter().map(adaln_t_key).collect();
@@ -8346,6 +8354,11 @@ mod tests {
         let bytes = |steps, sampler| {
             H3ScheduleHold::reserve(std::iter::empty(), steps, sampler, 0, 0).map(|(_, size)| size)
         };
+        assert!(bytes(1000, SamplerKind::Euler).is_ok());
+        for sampler in [SamplerKind::UniPc, SamplerKind::UniPcBh2] {
+            assert!(bytes(999, sampler).is_ok());
+            assert!(bytes(1000, sampler).is_err());
+        }
         // Both streams start at zero. Held video and audio use distinct conditioning floors.
         assert_eq!(MiniMaxH3Model::schedule_keys(1, SamplerKind::Res3s).unwrap(),
             [0, 999_000, 1_000_000]);

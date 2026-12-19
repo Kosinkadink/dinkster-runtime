@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_models::{
-    minimax_h3::{latent_pixel_starts, simple_scheduler_sigmas, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
+    minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
         DiffusionTensorShape, H3UnifiedCondExt,
@@ -267,10 +267,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
         );
-        ensure!(
-            (1..=1000).contains(&steps) && cfg.is_finite(),
-            "Invalid steps or CFG"
-        );
+        ensure!(cfg.is_finite(), "Invalid CFG");
         let spec = parse_window_spec(windows)?;
         let name = cstr_to_str(sampler)?;
         ensure!(
@@ -282,6 +279,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
             sampler: SamplerKind::from_name(name)?,
             ..Default::default()
         };
+        let sigmas = simple_sample_schedule(steps, guider.sampler)?;
         let video_shape = [1, 24, frames, height, width];
         let audio_shape = [1, 32, 2, audio_frames];
         for (shape, ptr, len) in [
@@ -435,7 +433,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
             noise.next().unwrap(),
             DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             audio_frames,
-            &simple_scheduler_sigmas(steps),
+            &sigmas,
             &pos,
             neg.as_ref(),
             &layers,

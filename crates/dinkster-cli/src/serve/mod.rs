@@ -2788,7 +2788,9 @@ impl DaemonState {
             "neg_pooled",
         )?;
 
-        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope)?;
+        let sampler_str = req.get("sampler").and_then(|v| v.as_str()).unwrap_or("euler");
+        let sampler = parse_sampler_kind_str(sampler_str)?;
+        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope, sampler)?;
         let seed_mode = parse_request_seed_mode(req)?;
         let req_seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
         let batch_inds = parse_request_batch_inds(req);
@@ -2840,11 +2842,6 @@ impl DaemonState {
         };
         let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
 
-        let sampler_str = req
-            .get("sampler")
-            .and_then(|v| v.as_str())
-            .unwrap_or("euler");
-        let sampler = parse_sampler_kind_str(sampler_str)?;
         let attn_opts = parse_request_attention_options(req)?;
         let (step_cache_opt, cache_shift_override) = parse_request_step_cache(req)?;
         let cfg_scale = req
@@ -5063,6 +5060,7 @@ fn resolve_request_sigmas(
     pview: &PayloadView<'_>,
     be: &Arc<CudaBackend>,
     ipc_scope: &mut CudaIpcScope,
+    sampler: SamplerKind,
 ) -> Result<Vec<f32>> {
     if let Some((_, s_vec)) = pview.optional_f32_or_ipc("sigmas", Some((be, ipc_scope)))? {
         return Ok(s_vec);
@@ -5097,9 +5095,9 @@ fn resolve_request_sigmas(
             req.get("sigma_min").and_then(|v| v.as_f64()),
             req.get("sigma_max").and_then(|v| v.as_f64()),
         ) {
-            return Ok(sched.build_edm_sigmas(steps, smin, smax));
+            return Ok(sampler.schedule(steps, |n| sched.build_edm_sigmas(n, smin, smax)));
         }
-        return Ok(sched.build_flow_sigmas(steps, shift));
+        return Ok(sampler.schedule(steps, |n| sched.build_flow_sigmas(n, shift)));
     }
     bail!("diffusion_sample requires 'sigmas' array or ('scheduler' / 'steps') in header or payload")
 }

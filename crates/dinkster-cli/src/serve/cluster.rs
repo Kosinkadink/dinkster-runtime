@@ -893,7 +893,9 @@ impl DaemonCluster {
             "neg_pooled",
         )?;
 
-        let sigmas = resolve_request_sigmas(req, pview, &be0, &mut ipc_scope)?;
+        let sampler_str = req.get("sampler").and_then(|v| v.as_str()).unwrap_or("euler");
+        let sampler = parse_sampler_kind_str(sampler_str)?;
+        let sigmas = resolve_request_sigmas(req, pview, &be0, &mut ipc_scope, sampler)?;
         let seed_mode = parse_request_seed_mode(req)?;
         let req_seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
         let batch_inds = parse_request_batch_inds(req);
@@ -945,11 +947,6 @@ impl DaemonCluster {
         };
         let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
 
-        let sampler_str = req
-            .get("sampler")
-            .and_then(|v| v.as_str())
-            .unwrap_or("euler");
-        let sampler = parse_sampler_kind_str(sampler_str)?;
         let attn_opts = parse_request_attention_options(req)?;
         let (step_cache_opt, cache_shift_override) = parse_request_step_cache(req)?;
         let cfg_scale = req
