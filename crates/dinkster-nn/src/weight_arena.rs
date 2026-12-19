@@ -995,9 +995,10 @@ impl WeightArena {
         } else {
             self.host.clamp_gpu_resident_prefixes(&keep);
         }
+        // On-arrival merges change device pages only. The checkpoint remains
+        // the source of missing base weights, even before the first merge.
         if self.backend.requires_host_grants()
-            && !matches!(reason, SaveReason::PreserveBeforeMerge)
-            && !self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival() || c.has_merged_host_dirty())
+            && !self.static_lora.as_ref().is_some_and(|c| c.has_merged_host_dirty())
             && self.host.can_park_without_copy()
         {
             return Ok(());
@@ -1933,6 +1934,7 @@ impl WeightArena {
     }
 
     fn release_all(&mut self) {
+        self.staged.get_mut().unwrap().take();
         self.host.clear_gpu_resident_prefixes();
         self.clear_ring();
         self.range.unmap_all();
@@ -2552,18 +2554,31 @@ impl WeightArena {
         Some((oa.max_scratch_bytes, oa.factors_bytes_len))
     }
 
-    /// Saves full unmerged block copies onto `self.host` (`0..dev[i].1`) before any in-place
-    /// `OnArrival` merge touches resident device pages, so `self.host` remains the authoritative
-    /// unmerged host copy and LoRA changes never read from disk.
+    /// Preserve the unmerged base before changing resident device pages.
     pub(crate) fn ensure_full_host_backing(&mut self) -> Result<()> {
         self.host.clear_gpu_resident_prefixes();
         self.save_to_host(|_| 0, SaveReason::PreserveBeforeMerge)?;
         self.backend.sync_dma()
     }
 
-    /// Restores any currently resident device spans modified by a previous `OnArrivalPlan`
-    /// directly from `self.host` (zero disk reads).
-    pub(crate) fn restore_on_arrival_resident(
+    pub(crate) fn remove_on_arrival(&mut self) -> Result<()> {
+        let Some(plan) = self.static_lora.as_mut().and_then(|c| c.clear_on_arrival()) else {
+            return Ok(());
+        };
+        let result = self.restore_on_arrival_resident(&plan);
+        self.staged.get_mut().unwrap().take();
+        if result.is_err() {
+            // A missing checkpoint can interrupt restoration between sites.
+            // Never run a mixture of base and adapted weights on retry.
+            self.static_lora.as_mut().unwrap().install_on_arrival(Some(plan));
+            self.backend.sync_all()?;
+            self.release_all();
+        }
+        result
+    }
+
+    /// Restore resident spans from their unmerged backing.
+    fn restore_on_arrival_resident(
         &mut self,
         old_plan: &crate::static_lora::OnArrivalPlan,
     ) -> Result<()> {
@@ -2619,9 +2634,19 @@ impl WeightArena {
         Ok(())
     }
 
+    pub(crate) fn refresh_on_arrival(&mut self, force_refresh: bool) -> Result<()> {
+        let result = self.sync_on_arrival_resident(force_refresh);
+        self.staged.get_mut().unwrap().take();
+        if result.is_err() {
+            self.backend.sync_all()?;
+            self.release_all();
+        }
+        result
+    }
+
     /// Syncs resident layers on the device with the active `OnArrivalPlan` after initial
     /// installation (`force_refresh = true`) or after a `WeightArena::apply` residency change.
-    pub(crate) fn sync_on_arrival_resident(&mut self, force_refresh: bool) -> Result<()> {
+    fn sync_on_arrival_resident(&mut self, force_refresh: bool) -> Result<()> {
         if self.parked {
             return Ok(());
         }

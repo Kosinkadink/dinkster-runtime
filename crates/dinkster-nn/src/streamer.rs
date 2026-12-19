@@ -2459,7 +2459,7 @@ impl BlockStreamer {
                 }
             }
             if need_sync {
-                up = guard.sync_on_arrival_resident(false);
+                up = guard.refresh_on_arrival(false);
             }
             up
         };
@@ -2513,16 +2513,7 @@ impl BlockStreamer {
 
         let matched = match mode {
             None => {
-                {
-                    let mut guard = arc_a.0.lock().unwrap();
-                    let old = guard
-                        .static_lora
-                        .as_mut()
-                        .and_then(|c| c.clear_on_arrival());
-                    if let Some(old_plan) = old {
-                        guard.restore_on_arrival_resident(&old_plan)?;
-                    }
-                }
+                arc_a.0.lock().unwrap().remove_on_arrival()?;
                 merge_host(&[])?;
                 0
             }
@@ -2545,13 +2536,7 @@ impl BlockStreamer {
                         if !had_oa {
                             guard.ensure_full_host_backing()?;
                         }
-                        let old = guard
-                            .static_lora
-                            .as_mut()
-                            .and_then(|c| c.clear_on_arrival());
-                        if let Some(old_plan) = old {
-                            guard.restore_on_arrival_resident(&old_plan)?;
-                        }
+                        guard.remove_on_arrival()?;
                         guard
                             .static_lora
                             .as_mut()
@@ -2559,34 +2544,16 @@ impl BlockStreamer {
                             .install_on_arrival(Some(plan));
                     }
                     self.ensure_on_arrival_scratch_unlocked()?;
-                    if self.is_parked() {
-                        // Resident sync will run when `resume_from_pinned_host` places blocks.
-                    } else {
-                        arc_a.0.lock().unwrap().sync_on_arrival_resident(true)?;
+                    if !self.is_parked() {
+                        arc_a.0.lock().unwrap().refresh_on_arrival(true)?;
                     }
                 } else {
-                    let mut guard = arc_a.0.lock().unwrap();
-                    let old = guard
-                        .static_lora
-                        .as_mut()
-                        .and_then(|c| c.clear_on_arrival());
-                    if let Some(old_plan) = old {
-                        guard.restore_on_arrival_resident(&old_plan)?;
-                    }
+                    arc_a.0.lock().unwrap().remove_on_arrival()?;
                 }
                 matched
             }
             Some(crate::static_lora::StaticLoraStorageMode::MergedHost) => {
-                {
-                    let mut guard = arc_a.0.lock().unwrap();
-                    let old = guard
-                        .static_lora
-                        .as_mut()
-                        .and_then(|c| c.clear_on_arrival());
-                    if let Some(old_plan) = old {
-                        guard.restore_on_arrival_resident(&old_plan)?;
-                    }
-                }
+                arc_a.0.lock().unwrap().remove_on_arrival()?;
                 merge_host(hooks)?
             }
         };
@@ -4710,7 +4677,7 @@ mod tests {
             &peer.shared_host_weights().unwrap(),
         ));
         peer.park_to_pinned_host()?;
-        model.register_static_lora_sites(sites);
+        model.register_static_lora_sites(sites.clone());
         let check = |s: &mut BlockStreamer, values: [f32; 2]| {
             s.run_all(None, |i, ptr, be| {
                 let mut bytes = [0; 512];
@@ -4732,7 +4699,31 @@ mod tests {
         check(&mut peer, [1.0, 2.0])?;
         model.apply_static_lora_merge(None, &[], Some(&base))?;
         check(&mut model, [1.0, 2.0])?;
-        drop((model, peer));
+        drop(model);
+
+        // Changing device placement must not publish adapted pages as the base.
+        use dinkster_hal::HostRamReclaimer;
+        be.require_host_grants();
+        be.set_host_staging_bytes(0, 2 << 20);
+        let host = peer.shared_host_weights().unwrap();
+        host.evict_host_to_disk(usize::MAX);
+        assert_eq!(host.held_host_bytes(), 0);
+        peer.register_static_lora_sites(sites);
+        let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
+        peer.apply_static_lora_merge(Some(StaticLoraStorageMode::OnArrival), &[hook], Some(&base))?;
+        check(&mut peer, [4.0, 7.0])?;
+        peer.park_to_pinned_host()?;
+        assert_eq!(host.held_host_bytes(), 0);
+        check(&mut peer, [4.0, 7.0])?;
+        let missing = dir.join("missing.safetensors");
+        std::fs::rename(&base, &missing)?;
+        assert!(peer.apply_static_lora_merge(None, &[], Some(&base)).is_err());
+        assert!(peer.try_resident_ptrs()?.is_none());
+        std::fs::rename(&missing, &base)?;
+        check(&mut peer, [4.0, 7.0])?;
+        peer.apply_static_lora_merge(None, &[], Some(&base))?;
+        check(&mut peer, [1.0, 2.0])?;
+        drop(peer);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
