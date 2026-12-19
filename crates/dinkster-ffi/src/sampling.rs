@@ -6,7 +6,8 @@ use anyhow::{ensure, Context, Result};
 use dinkster_models::{
     minimax_h3::{latent_pixel_starts, simple_scheduler_sigmas, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
-        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, H3UnifiedCondExt,
+        ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
+        DiffusionTensorShape, H3UnifiedCondExt,
         UniversalMultiGpuEngine,
     },
 };
@@ -16,6 +17,21 @@ use dinkster_samplers::{
     CFGGuider, FixedPrefix, SamplerKind,
 };
 use std::ffi::c_char;
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_control_layout(path: *const c_char, layout: &mut [usize; 3]) -> usize {
+    use dinkster_models::dit_control::MiniMaxH3FunControlEngine;
+    match cstr_to_str(path).and_then(|p| MiniMaxH3FunControlEngine::host_capacity(p.as_ref())) {
+        Ok((size, blocks, scratch, modulation)) => {
+            *layout = [blocks, scratch, modulation];
+            size
+        }
+        Err(e) => {
+            set_err(&e);
+            0
+        }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_lora_host_capacity(path: *const c_char) -> usize {
@@ -204,10 +220,21 @@ pub struct DkFrameGuide {
     len: usize,
 }
 
+#[repr(C)]
+pub struct DkH3Control {
+    checkpoint: *const c_char,
+    data: *const f32,
+    len: usize,
+    channels: usize,
+    strength: f32,
+    start: f32,
+    end: f32,
+}
+
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v4(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
     handle: *mut DkDiffusionHandle,
     seed: u64,
     steps: usize,
@@ -218,6 +245,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v4(
     negative: *const DkH3Prompt,
     guides: *const DkFrameGuide,
     guide_count: usize,
+    controls: *const DkH3Control,
+    control_count: usize,
     video_prefix: *const f32,
     video_prefix_len: usize,
     audio_prefix: *const f32,
@@ -265,6 +294,38 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v4(
                     && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(len),
                 "Invalid AV output buffer"
             );
+        }
+        let mut slots = Vec::new();
+        if control_count != 0 {
+            ensure!(!controls.is_null(), "Missing MiniMax control slots");
+            for control in std::slice::from_raw_parts(controls, control_count) {
+                ensure!(
+                    control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
+                        && (0.0..=control.end).contains(&control.start),
+                    "Invalid MiniMax control schedule"
+                );
+                if control.strength == 0.0 {
+                    continue;
+                }
+                let shape = vec![control.channels, frames, height, width];
+                ensure!(
+                    matches!(control.channels, 24 | 49) && !control.data.is_null()
+                        && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
+                    "Invalid MiniMax control hint"
+                );
+                let mut slot = ControlSlotSpec {
+                    ckpt_path: Some(cstr_to_str(control.checkpoint)?.into()),
+                    hint_shape: shape,
+                    hint_f32: Some(ConditioningBuffer::shared(
+                        std::slice::from_raw_parts(control.data, control.len).to_vec(),
+                    )),
+                    ..Default::default()
+                };
+                slot.envelope.strength = control.strength;
+                slot.envelope.start_percent = control.start;
+                slot.envelope.end_percent = control.end;
+                slots.push(slot);
+            }
         }
         let dim = h.engine.context_dim();
         let mut pos = conditioning(positive, dim, seed)?;
@@ -378,6 +439,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v4(
             &pos,
             neg.as_ref(),
             &layers,
+            &slots,
         )?;
         ensure!(
             out.final_video_latent.len() == video_len && out.final_audio_latent.len() == audio_len,

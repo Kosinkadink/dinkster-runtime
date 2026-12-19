@@ -1510,6 +1510,36 @@ mod tests {
     }
 
     #[test]
+    fn cold_checkpoints_spend_one_retention_grant() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let block = 2 << 20;
+        let ckpt = make_temp_ckpt("retention", 3, block, 0x37);
+        be.set_host_staging_bytes(0, 2 * block);
+        let load = |key| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, &ckpt, key, &[block; 3], 0, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        let base = load("test.base");
+        let control = load("test.control");
+        assert_eq!(base.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
+        assert_eq!(control.shared_host_weights().unwrap().held_host_bytes(), 0);
+        drop((base, control));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {

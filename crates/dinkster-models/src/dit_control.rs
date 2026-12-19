@@ -3243,13 +3243,19 @@ const H3_PATCH_DIM: usize = 49 * 4; // 196
 
 struct H3ControlCurves(Vec<(Vec<f32>, Vec<f32>)>);
 
-impl HostSpec for H3ControlCurves {
-    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+impl H3ControlCurves {
+    fn layout(st: &SafetensorsFile) -> (usize, usize) {
         let count = (0..)
             .take_while(|i| st.contains(&format!("control_blocks.{i}.after_proj.weight")))
             .count();
+        (count, count * 18 * H3_HIDDEN * 9 * size_of::<f32>())
+    }
+}
+
+impl HostSpec for H3ControlCurves {
+    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+        let (count, bytes) = Self::layout(st);
         let outputs = 18 * H3_HIDDEN;
-        let bytes = count * outputs * 9 * size_of::<f32>();
         dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
         let curves = (0..count)
             .into_par_iter()
@@ -3350,6 +3356,20 @@ pub struct MiniMaxH3FunControlEngine {
 unsafe impl Send for MiniMaxH3FunControlEngine {}
 
 impl MiniMaxH3FunControlEngine {
+    pub fn host_capacity(path: &Path) -> Result<(usize, usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let (count, curves) = H3ControlCurves::layout(&st);
+        let caps = Self::block_capacities(&st, count)?;
+        let largest = caps.iter().max().context("Missing MiniMax control blocks")?;
+        let stem = estimate_packed_linear_bytes(&st, "control_proj_in", DType::F32)?;
+        let blocks = crate::host_layout::mapped_blocks(&caps);
+        let fixed = curves + crate::host_layout::mapped_blocks(&[stem]);
+        // Native AV uses video/audio timesteps and their two conditioning
+        // floors. Each parallel block also has one raw projection row.
+        let modulation = (count * 18 * H3_HIDDEN * (4 + 1) + 4 * 8) * size_of::<f32>();
+        Ok((fixed + blocks, blocks, crate::host_layout::mapped_blocks(&[*largest]), modulation))
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
             format!(
@@ -3401,26 +3421,7 @@ impl MiniMaxH3FunControlEngine {
             bail!("MiniMax H3 Fun expects a 196 to 5376 input projection");
         }
 
-        let mut block_caps = Vec::with_capacity(num_blocks);
-        for bi in 0..num_blocks {
-            let pfx = format!("control_blocks.{bi}");
-            let mut est =
-                estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{pfx}.attn.out_proj"),
-                        DType::BF16,
-                    )?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.after_proj"), DType::BF16)?;
-            if st.contains(&format!("{pfx}.before_proj.weight")) {
-                est +=
-                    estimate_packed_linear_bytes(st, &format!("{pfx}.before_proj"), DType::BF16)?;
-            }
-            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
-        }
-
+        let block_caps = Self::block_capacities(st, num_blocks)?;
         let (paired, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
@@ -3476,6 +3477,23 @@ impl MiniMaxH3FunControlEngine {
         })
     }
 
+    fn block_capacities(st: &SafetensorsFile, count: usize) -> Result<Vec<usize>> {
+        let mut caps = Vec::with_capacity(count);
+        for i in 0..count {
+            let prefix = format!("control_blocks.{i}");
+            let mut bytes = 0;
+            for name in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2", "after_proj", "before_proj"] {
+                let key = format!("{prefix}.{name}");
+                if name == "before_proj" && !st.contains(&format!("{key}.weight")) {
+                    continue;
+                }
+                bytes += estimate_packed_linear_bytes(st, &key, DType::BF16)?;
+            }
+            caps.push((bytes + (4 << 20)).next_multiple_of(2 << 20));
+        }
+        Ok(caps)
+    }
+
     pub fn num_blocks(&self) -> usize {
         self.specs.len()
     }
@@ -3524,6 +3542,7 @@ impl MiniMaxH3FunControlEngine {
         let h_tok = h_pad / 2;
         let w_tok = w_pad / 2;
         let target_rows = vid_t * h_tok * w_tok;
+        self.prepared_target_rows_f32 = None;
         let mut rows = vec![0.0f32; target_rows * H3_PATCH_DIM];
 
         for t in 0..vid_t {

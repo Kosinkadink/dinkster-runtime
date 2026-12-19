@@ -1113,12 +1113,25 @@ impl CudaBackend {
 
     /// Temporary checkpoint backing left after persistent weights and outputs.
     pub fn set_host_staging_bytes(&self, bytes: usize, cache: usize) {
+        // A bounded load must also park without copying evicted weights back
+        // into RAM, even when the caller did not resize the device budget.
+        if cache != usize::MAX && !self.requires_host_grants() {
+            self.require_host_grants();
+        }
         self.host_staging_bytes.store(bytes, Ordering::Release);
         self.host_cache_bytes.store(cache, Ordering::Release);
     }
 
     pub fn host_cache_bytes(&self) -> usize {
         self.host_cache_bytes.load(Ordering::Acquire)
+    }
+
+    /// Streamers opened in one invocation share the remaining retention grant.
+    /// The caller budgets the largest transient block separately on each rank.
+    pub fn retain_host_block(&self, bytes: usize) -> bool {
+        self.host_cache_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| room.checked_sub(bytes))
+            .is_ok()
     }
 
     pub fn host_staging_bytes(&self) -> usize {

@@ -1432,10 +1432,6 @@ impl BlockStreamer {
         type HostPart = Option<(PinnedHostBuffer, Option<usize>)>;
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
-                // Keep room for the largest missing block on every pass. The
-                // remaining grant can retain whole blocks, including their tails.
-                let largest = block_caps_bytes.iter().copied().max().unwrap().next_multiple_of(2 << 20);
-                let mut room = cache.checked_sub(largest).context("host grant cannot stage a weight block")?;
                 let mut packed = Vec::with_capacity(num_blocks);
                 for (i, &cap) in block_caps_bytes.iter().enumerate() {
                     backend.check_cancelled()?;
@@ -1450,8 +1446,7 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
-                    if buf.accounted_bytes() <= room {
-                        room -= buf.accounted_bytes();
+                    if backend.retain_host_block(buf.accounted_bytes()) {
                         arena.shared_host().try_register_with_tier1(buf.inner());
                         arena.shared_host().set_accounted_block(i, len, buf);
                     }

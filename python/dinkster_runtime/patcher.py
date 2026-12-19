@@ -125,6 +125,18 @@ class _FrameGuide(ctypes.Structure):
     ]
 
 
+class _H3Control(ctypes.Structure):
+    _fields_ = [
+        ("checkpoint", ctypes.c_char_p),
+        ("data", ctypes.POINTER(ctypes.c_float)),
+        ("length", ctypes.c_size_t),
+        ("channels", ctypes.c_size_t),
+        ("strength", ctypes.c_float),
+        ("start", ctypes.c_float),
+        ("end", ctypes.c_float),
+    ]
+
+
 # Rust shares the callback across a device pool. A sibling backend or an
 # in-flight allocation can outlive the Python handle that installed it.
 _RECLAIM_CALLBACKS: dict[int, Any] = {}
@@ -817,6 +829,8 @@ def _get_ffi() -> ctypes.CDLL:
         windows.restype = ctypes.c_int32
     lib.dk_h3_lora_host_capacity.argtypes = [ctypes.c_char_p]
     lib.dk_h3_lora_host_capacity.restype = ctypes.c_size_t
+    lib.dk_h3_control_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_h3_control_layout.restype = ctypes.c_size_t
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
     lib.dk_h3_sampling_ranks.argtypes = [
@@ -825,15 +839,16 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_sampling_ranks.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_cancel_v4.argtypes = [
+    lib.dk_sample_conditioned_av_f32_with_cancel_v5.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
         ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
+        ctypes.POINTER(_H3Control), ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
     ]
-    lib.dk_sample_conditioned_av_f32_with_cancel_v4.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_cancel_v5.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5394,6 +5409,15 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             lib.dk_h3_release_schedule(hold)
 
     @staticmethod
+    def control_host_layout(path: str | Path) -> tuple[int, int, int, int]:
+        lib = _get_ffi()
+        layout = (ctypes.c_size_t * 3)()
+        size = lib.dk_h3_control_layout(str(path).encode(), layout)
+        if not size:
+            _raise_last_err(lib, "dk_h3_control_layout")
+        return int(size), layout[0], layout[1], layout[2]
+
+    @staticmethod
     def lora_host_capacity(path: str | Path) -> int:
         lib = _get_ffi()
         size = lib.dk_h3_lora_host_capacity(str(path).encode())
@@ -5448,6 +5472,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         seed: int, steps: int, cfg: float, sampler: str,
         windows: dict[str, Any] | None = None,
         keyframes: tuple[tuple[int, memoryview], ...] = (),
+        controls: Sequence[tuple[str | Path, memoryview, float, float, float]] = (),
         positive_tags: bytes = b"", negative_tags: bytes = b"",
         positive_images: tuple[memoryview, ...] = (), negative_images: tuple[memoryview, ...] = (),
         positive_audio: tuple[memoryview, ...] = (), negative_audio: tuple[memoryview, ...] = (),
@@ -5490,6 +5515,15 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 raise ValueError("Expected a nonnegative frame and a float32 [1, 24, 1, H, W] guide")
             data = (ctypes.c_float * (view.nbytes // 4)).from_buffer_copy(view)
             guides[i] = _FrameGuide(frame, data, len(data))
+        slots = (_H3Control * len(controls))()
+        for i, (checkpoint, hint, strength, start, end) in enumerate(controls):
+            if (hint.format != "f" or not hint.c_contiguous or hint.ndim != 5
+                    or hint.shape[0] != 1 or hint.shape[1] not in (24, 49)
+                    or hint.shape[2:] != (frames, height, width)):
+                raise ValueError("Expected a float32 [1, 24 or 49, T, H, W] MiniMax control hint")
+            buf = ctypes.c_float * (hint.nbytes // 4)
+            data = buf.from_buffer_copy(hint) if hint.readonly else buf.from_buffer(hint)
+            slots[i] = _H3Control(str(checkpoint).encode(), data, len(data), hint.shape[1], strength, start, end)
         video = (ctypes.c_float * (24 * frames * height * width))()
         audio = (ctypes.c_float * (64 * audio_frames))()
         vp = ap = None
@@ -5514,9 +5548,9 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 return True
 
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v4(
+            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v5(
                 self._handle, seed, steps, cfg, sampler.encode(), json.dumps(windows or {}).encode(),
-                pos, neg, guides, len(guides), vp, len(vp) if vp is not None else 0,
+                pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
                 _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
@@ -5524,7 +5558,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v4")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v5")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),

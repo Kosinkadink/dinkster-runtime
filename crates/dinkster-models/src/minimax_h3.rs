@@ -2901,6 +2901,7 @@ const BLOCK_LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "
 pub fn lora_host_capacity(path: &Path) -> Result<usize> {
     let archive = LoraArchive::open(path, 1.0)?;
     let mut bytes = 0;
+    let mut denoiser = 0;
     for (prefix, count) in [("blocks", NUM_LAYERS), ("token_refiner.blocks", REFINER_LAYERS)] {
         for i in 0..count {
             for (name, (input, output)) in BLOCK_LINEARS.into_iter().zip([
@@ -2916,14 +2917,17 @@ pub fn lora_host_capacity(path: &Path) -> Result<usize> {
                 }
             }
         }
+        if prefix == "blocks" {
+            denoiser = std::mem::take(&mut bytes);
+        }
     }
     if let Some(pair) = archive.get_pair("condition_proj")? {
         anyhow::ensure!((pair.in_features, pair.out_features) == (TEXT_DIM, HIDDEN_SIZE),
             "Incompatible LoRA dimensions for condition_proj");
         bytes += (TEXT_DIM + HIDDEN_SIZE) * pair.rank * 2;
     }
-    anyhow::ensure!(bytes > 0, "No supported MiniMax H3 LoRA pairs");
-    Ok(crate::host_layout::mapped_blocks(&[bytes]))
+    anyhow::ensure!(denoiser + bytes > 0, "No supported MiniMax H3 LoRA pairs");
+    Ok(crate::host_layout::mapped_blocks(&[denoiser, bytes]))
 }
 
 fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
@@ -8326,6 +8330,15 @@ pub fn refine_minimax_h3_text_embeds_with_hooks(
 mod tests {
     use super::*;
     use dinkster_nn::runtime_ext::{ContextFuseKind, ContextScheduleKind};
+
+    #[test]
+    fn control_progress_undoes_the_video_schedule_shift() {
+        use crate::unified::{family_sigma_to_percent, DiffusionFamilyKind};
+        for (sigma, expected) in simple_scheduler_sigmas(4).into_iter().zip([0., 0.25, 0.5, 0.75, 1.]) {
+            let progress = family_sigma_to_percent(DiffusionFamilyKind::MiniMaxH3, sigma, 1.0);
+            assert!((progress - expected).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn schedule_capacity_counts_each_stream_and_substep_once() {

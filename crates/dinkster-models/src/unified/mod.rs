@@ -682,6 +682,10 @@ pub fn family_sigma_to_percent(
     max_sigma: f32,
 ) -> f32 {
     match family {
+        DiffusionFamilyKind::MiniMaxH3 => {
+            use crate::minimax_h3::{time_shift_sigma, SHIFT_VIDEO};
+            1.0 - time_shift_sigma(curr_sigma.clamp(0.0, 1.0), SHIFT_VIDEO, 1.0)
+        }
         DiffusionFamilyKind::ConvUNet | DiffusionFamilyKind::CogVideoX => {
             (1.0 - discrete_eps_sigma_to_timestep(curr_sigma) / 999.0).clamp(0.0, 1.0)
         }
@@ -736,6 +740,7 @@ impl ActiveStepState {
                         (1.0 - t0).clamp(0.0, 1.0)
                     }
                 }
+                DiffusionFamilyKind::MiniMaxH3 => family_sigma_to_percent(family, t0, self.max_sigma),
                 _ => (1.0 - t0 / self.max_sigma.max(1.0)).clamp(0.0, 1.0),
             }
         } else {

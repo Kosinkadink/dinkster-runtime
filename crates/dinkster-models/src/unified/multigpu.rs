@@ -662,6 +662,7 @@ impl UniversalMultiGpuEngine {
         pos_cond: &DiffusionConditioning,
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
+        controls: &[ControlSlotSpec],
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -684,7 +685,16 @@ impl UniversalMultiGpuEngine {
         };
         let mut result = self.workgroup.with_active_ranks(active, |ranks| {
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
-            sample_diffusion_gang_borrowed_f32(
+            // Idle replicas have no grant for this job. Scope hints and control
+            // weights to the same loan as the sampler, including failed loads.
+            let loaded = models.iter_mut().try_for_each(|model| -> Result<()> {
+                if !controls.is_empty() {
+                    model.backend().bind_thread();
+                    model.attach_control_slots(controls.to_vec())?;
+                }
+                Ok(())
+            });
+            let output = loaded.and_then(|()| sample_diffusion_gang_borrowed_f32(
                 &mut models,
                 mode,
                 guider,
@@ -696,7 +706,14 @@ impl UniversalMultiGpuEngine {
                 pos_cond,
                 neg_cond,
                 window_layers,
-            )
+            ));
+            if !controls.is_empty() {
+                for model in models {
+                    model.backend().bind_thread();
+                    model.clear_control_slots();
+                }
+            }
+            output
         })?;
         result.load_s = self.max_load_seconds();
         Ok(result)

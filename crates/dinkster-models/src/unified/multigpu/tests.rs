@@ -123,8 +123,8 @@ impl DiffusionModel for Rank {
     }
     fn clear_adapter_hooks(&mut self) {}
     fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
-        if self.index == 0 {
-            bail!("control does not fit on rank zero");
+        if self.index == 1 {
+            bail!("control does not fit on the second rank");
         }
         self.controlled = true;
         Ok(slots.len())
@@ -408,6 +408,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
             &cond,
             Some(&cond),
             &[],
+            &[],
         )
     };
     let mut guider = CFGGuider {
@@ -431,6 +432,37 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     let result = sample(&guider)?;
     assert_eq!(result.final_video_latent.len(), 24);
     assert_eq!(result.final_audio_latent.len(), 32);
+    Ok(())
+}
+
+#[test]
+fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Result<()> {
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    let mut sample = |cfg, controls: &[ControlSlotSpec]| {
+        group.sample_f32(
+            MultiGpuDiffusionMode::Auto,
+            &CFGGuider { cfg_scale: cfg, sampler: SamplerKind::Euler, ..Default::default() },
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.],
+            &cond,
+            Some(&cond),
+            &[],
+            controls,
+        ).map(|out| out.final_video_latent)
+    };
+    let base = sample(1., &[])?;
+    let slots = [ControlSlotSpec::default()];
+    assert_ne!(sample(1., &slots)?, base);
+    assert_eq!(sample(1., &[])?, base);
+    assert!(sample(2., &slots).is_err());
+    assert_eq!(sample(1., &[])?, base);
     Ok(())
 }
 
@@ -469,6 +501,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
             &cond,
             Some(&cond),
             layers.as_slice(),
+            &[],
         )?;
         group.workgroup.with_ranks(|ranks| {
             for (index, rank) in ranks.iter_mut().enumerate() {
@@ -554,6 +587,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
             &cond,
             Some(&cond),
             &layers,
+            &[],
         )?;
         assert_eq!(sampled.final_video_latent, reference.final_video_latent);
         assert_eq!(sampled.final_audio_latent, reference.final_audio_latent);
