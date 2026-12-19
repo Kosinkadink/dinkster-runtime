@@ -1774,6 +1774,23 @@ fn run_mode_c(ckpts: &Checkpoints) -> Result<serde_json::Value> {
             "wall_s": wall_s,
         }));
     }
+    // Only child ranks can observe this cancellation. A caller-side poll cannot satisfy it.
+    thread_local! {
+        static CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    extern "C" fn cancel_rank() -> bool {
+        !CALLER.get()
+    }
+    CALLER.set(true);
+    let stopped = dinkster_hal::with_cancel_probe(Some(cancel_rank), || {
+        eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)
+    });
+    CALLER.set(false);
+    match stopped {
+        Err(e) if is_cancelled_error(&e) => {}
+        Err(e) => return Err(e),
+        Ok(_) => bail!("sequence ranks ignored the invocation cancellation probe"),
+    }
     let (after_stop_v, after_stop_a) =
         eval_2rank(&mut ctx2_0, &mut ctx2_1, Usp2dConfig::new(2, 1, false)?)?;
     eprintln!(

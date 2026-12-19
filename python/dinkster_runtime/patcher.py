@@ -3453,6 +3453,28 @@ def _path_of_open_file(file_ref: Any) -> str | None:
     return path if path and os.path.isfile(path) else None
 
 
+def _matches_lora_bytes(t: Any, path: str, offset: int) -> bool:
+    # Inference tensors have no version counter. Even a normal tensor can be
+    # changed through an alias without changing its storage or version.
+    size = t.numel() * t.element_size()
+    buf = bytearray(min(size, 1 << 20))
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            pos = 0
+            while pos < size:
+                if size - pos < len(buf):
+                    del buf[size - pos:]
+                if f.readinto(buf) != len(buf):
+                    return False
+                if buf != (ctypes.c_ubyte * len(buf)).from_address(t.data_ptr() + pos):
+                    return False
+                pos += len(buf)
+    except OSError:
+        return False
+    return True
+
+
 def _tensor_file_source(t: Any) -> tuple[str, int, int, str, list[int]] | None:
     """`(path, offset, length, dtype, shape)` when `t` is exactly one tensor of a file.
 
@@ -3467,7 +3489,7 @@ def _tensor_file_source(t: Any) -> tuple[str, int, int, str, list[int]] | None:
     if info is None or int(info.size) != size or size == 0:
         return None
     path = _path_of_open_file(info.file_ref)
-    if path is None:
+    if path is None or t.is_neg() or not _matches_lora_bytes(t, path, int(info.offset)):
         return None
     return path, int(info.offset), size, dt_name, [int(d) for d in t.shape]
 
@@ -3486,15 +3508,32 @@ def _write_lora_pairs_to_file(
 
     The runtime reads a LoRA from files only, so that it can read it again after giving
     memory back. A LoRA ComfyUI holds in tensors with no file behind them, such as one a
-    node computed, is therefore written out once. The file is reused while the same tensor
-    objects are passed again, and the directory is removed when the process exits."""
+    node computed, is written to an immutable snapshot. Reuse it only while the factors
+    still match. Older hooks can keep reading their own snapshot until process exit."""
     import torch
+
+    def factor(t: Any) -> tuple[Any, str]:
+        dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
+        c = t.detach().to(device="cpu").resolve_neg()
+        if dt_name is None:
+            c, dt_name = c.to(dtype=torch.float32), "F32"
+        return c.contiguous(), dt_name
 
     global _SPILLED_LORA_DIR
     tensors = [t for _, up_t, down_t, _ in raw_pairs for t in (down_t, up_t)]
     key = tuple(id(t) for t in tensors)
     held = _SPILLED_LORAS.get(key)
-    if held is None or not all(ref() is t for ref, t in zip(held[0], tensors)):
+    if held is not None:
+        refs, path, slices = held
+        for t, ref, (offset, _, dtype, shape) in zip(tensors, refs, slices):
+            if ref() is not t or list(t.shape) != shape:
+                held = None
+                break
+            c, dt_name = factor(t)
+            if dt_name != dtype or not _matches_lora_bytes(c, path, offset):
+                held = None
+                break
+    if held is None:
         for dead in [k for k, v in _SPILLED_LORAS.items() if any(ref() is None for ref in v[0])]:
             del _SPILLED_LORAS[dead]
         if _SPILLED_LORA_DIR is None:
@@ -3505,11 +3544,7 @@ def _write_lora_pairs_to_file(
         offset = 0
         with os.fdopen(fd, "wb") as f:
             for t in tensors:
-                dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
-                c = t.detach().to(device="cpu")
-                if dt_name is None:
-                    c, dt_name = c.to(dtype=torch.float32), "F32"
-                c = c.contiguous()
+                c, dt_name = factor(t)
                 size = int(c.numel() * c.element_size())
                 if size:
                     f.write((ctypes.c_ubyte * size).from_address(c.data_ptr()))
@@ -3562,7 +3597,7 @@ def _build_lora_source(
         if alpha_f is not None:
             entry["alpha"] = alpha_f
         pair_descs.append(entry)
-        ident.append((base_k, a_src[0], a_src[1], b_src[1], alpha_f))
+        ident.append((base_k, *a_src[:4], tuple(a_src[4]), *b_src[1:4], tuple(b_src[4]), alpha_f))
     sig_key = ("file_pairs", sig_prefix, len(pair_descs), hash(tuple(ident)))
     return _LoraHookSource(sig_key, {"pairs": pair_descs})
 

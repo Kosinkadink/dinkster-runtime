@@ -6662,7 +6662,7 @@ impl MiniMaxH3Model {
             for (rank, (m_ref, ctx_ref)) in ranks_and_ctxs.iter_mut().enumerate() {
                 let m_cur = *m_ref;
                 let ctx_cur: &mut ExecutionContext = *ctx_ref;
-                handles.push(s.spawn(move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                let run_rank = move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
                     let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
                     let _attention = attention_step.install();
                     ctx_cur.backend().bind_thread();
@@ -7066,7 +7066,8 @@ impl MiniMaxH3Model {
                         pass_guard.finish();
                         Ok(None)
                     }
-                }));
+                };
+                handles.push(s.spawn(dinkster_hal::inherit_cancel_probe(run_rank)));
             }
 
             handles
