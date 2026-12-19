@@ -190,7 +190,7 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_h3_frame_weight_owners.restype = ctypes.c_void_p
     if hasattr(lib, "dk_h3_decode_host_layout"):
         lib.dk_h3_decode_host_layout.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_size_t,
-                                                ctypes.POINTER(ctypes.c_size_t)]
+                                                ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
         lib.dk_h3_decode_host_layout.restype = ctypes.c_size_t
         lib.dk_h3_audio_weight_owners.argtypes = [ctypes.c_void_p]
         lib.dk_h3_audio_weight_owners.restype = ctypes.c_void_p
@@ -5712,12 +5712,14 @@ def decode_minimax_image_vae(
     return out_rgb
 
 
-def minimax_decode_layout(checkpoint: str | Path, *, video: bool, steps: int) -> tuple[int, int, int, int]:
-    if steps <= 0:
-        raise ValueError("Expected a positive latent length")
+def minimax_decode_layout(checkpoint: str | Path, *, video: bool, shape: Sequence[int]) -> tuple[int, int, int, int]:
+    if (len(shape) != (5 if video else 4) or any(type(n) is not int or n <= 0 for n in shape)
+            or (tuple(shape[:2]) != (1, 24) if video else tuple(shape[:3]) != (1, 32, 2))):
+        raise ValueError("Invalid MiniMax H3 decoder latent shape")
+    steps, height, width = shape[2:] if video else (shape[3], 1, 1)
     lib = _get_ffi()
     layout = (ctypes.c_size_t * 3)()
-    total = lib.dk_h3_decode_host_layout(str(checkpoint).encode(), video, steps, layout)
+    total = lib.dk_h3_decode_host_layout(str(checkpoint).encode(), video, steps, height, width, layout)
     if not total:
         _raise_last_err(lib, "dk_h3_decode_host_layout")
     return total, layout[0], layout[1], layout[2]

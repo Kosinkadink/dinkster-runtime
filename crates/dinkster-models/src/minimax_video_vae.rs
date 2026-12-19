@@ -245,6 +245,19 @@ fn split_tiles(input_len: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     (starts, vec![TILE_SIZE; n], overlaps)
 }
 
+fn clip_tokens(image: bool, t: usize) -> usize {
+    let chunk = CLIP_LENGTH.div_ceil(VIDEO_VAE_RATIO_T);
+    if image { 1 } else if t == 1 { chunk } else { chunk + (chunk - TOKEN_DROP % chunk) % chunk }
+}
+
+fn tile_batch(image: bool, quantized: bool, tiles: usize) -> usize {
+    tiles.min(if image { 16 } else if quantized { 2 } else { 7 })
+}
+
+fn task_capacity(clip: usize, ratio: usize) -> usize {
+    (clip * ratio * std::mem::size_of::<VitVaeFrameTask>()).next_multiple_of(256)
+}
+
 fn decode_temporal_chunks(z_len: usize) -> (usize, usize) {
     let tokens_chunk_size = (CLIP_LENGTH + VIDEO_VAE_RATIO_T - 1) / VIDEO_VAE_RATIO_T; // 5
     let mut pseudo = z_len + TOKEN_DROP;
@@ -539,12 +552,49 @@ impl MiniMaxVideoVaeDecoder {
         Ok(caps)
     }
 
-    pub fn host_weight_capacity(path: &Path, t: usize) -> Result<(usize, usize, usize, usize)> {
+    pub fn host_weight_capacity(path: &Path, t: usize, h: usize, w: usize) -> Result<(usize, usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let arch = VitVaeArch::detect(&st)?;
-        anyhow::ensure!(t > 0 && (arch.patch_size_t != 1 || t == 1), "Invalid VAE time dimension");
+        anyhow::ensure!(t > 0 && h > 0 && w > 0 && (arch.patch_size_t != 1 || t == 1), "Invalid VAE dimensions");
         let (total, blocks, scratch) = crate::host_layout::decoder_capacity(&Self::packed_bytes(&st, &arch)?);
-        Ok((total, blocks, scratch, decode_output_frames(t)))
+        let y = split_tiles(h * VAE_RATIO).0.len();
+        let x = split_tiles(w * VAE_RATIO).0.len();
+        let tiles = x * y;
+        let chunks = if t == 1 { 1 } else { decode_temporal_chunks(t).1 };
+        let clip = clip_tokens(arch.patch_size_t == 1, t);
+        let tokens = clip * h.min(TILE_SIZE / VAE_RATIO) * w.min(TILE_SIZE / VAE_RATIO) + NUM_SUFFIX_TOKENS;
+        let batch = tile_batch(arch.patch_size_t == 1, Self::needs_quant_scratch(&st, &arch)?, tiles);
+        let rope = 2 * (batch * tokens * arch.rot_pairs * 4).next_multiple_of(256);
+        let tasks = chunks * task_capacity(clip, arch.patch_size_t);
+        let latent = Z_CHANNELS * t * h * w * 4;
+        let output = decode_output_frames(t) * h * w * VAE_RATIO * VAE_RATIO * OUT_CHANNELS * 4;
+        let params = (3 + Z_CHANNELS) * Z_CHANNELS * 4;
+        let registers = st.meta("decoder.register_tokens")?.shape.iter().product::<usize>() * 2;
+        let coords = tiles * 4 * 4;
+        let upload = [latent, params, coords, registers.max(256), tasks, rope]
+            .into_iter().map(|n| n.next_multiple_of(256)).sum::<usize>();
+        // The caller owns a contiguous input copy and the destination. The pinned
+        // upload and download coexist with the host tile and frame plans.
+        let plans = tiles * std::mem::size_of::<TileDecodeMeta>() + coords
+            + 3 * (x + y) * std::mem::size_of::<usize>()
+            + chunks * std::mem::size_of::<ChunkDecodePlan>() + tasks + rope + params;
+        let staging = latent + output + plans
+            + PinnedHostBuffer::allocation_bytes(output.max(4096))
+            + PinnedHostBuffer::allocation_bytes(upload.max(4096));
+        Ok((total, blocks, scratch, staging))
+    }
+
+    fn needs_quant_scratch(st: &SafetensorsFile, arch: &VitVaeArch) -> Result<bool> {
+        for i in 0..arch.num_layers {
+            let pfx = format!("decoder.transformer_blocks.{i}");
+            for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+                match st.module_quant_spec(&format!("{pfx}.{sub}"))? {
+                    QuantSpec::Unquantized(dt) if dt != DType::F32 || !st.has_mixed_non_f32_weights() => {}
+                    _ => return Ok(true),
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -596,20 +646,7 @@ impl MiniMaxVideoVaeDecoder {
         let (x_embed_spec, norm_out_w_off, norm_out_b_off, proj_out_spec) =
             head_specs.into_iter().next().unwrap();
 
-        let mut needs_q_scratch = false;
-        for i in 0..arch.num_layers {
-            let pfx = format!("decoder.transformer_blocks.{i}");
-            for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
-                match st.module_quant_spec(&format!("{pfx}.{sub}"))? {
-                    QuantSpec::Unquantized(dt) => {
-                        if dt == DType::F32 && st.has_mixed_non_f32_weights() {
-                            needs_q_scratch = true;
-                        }
-                    }
-                    _ => needs_q_scratch = true,
-                }
-            }
-        }
+        let needs_q_scratch = Self::needs_quant_scratch(&st, &arch)?;
 
         fn pack_vit_block(
             st: &SafetensorsFile,
@@ -861,26 +898,12 @@ impl MiniMaxVideoVaeDecoder {
             cur_out_y += keep_h;
         }
 
-        let max_clip_t = if is_image_vae {
-            1
-        } else if video_still_mode {
-            tokens_chunk_size
-        } else {
-            tokens_chunk_size + token_overlap
-        };
+        let max_clip_t = clip_tokens(is_image_vae, t_lat);
         let tile_h_lat = TILE_SIZE.min(out_h) / VAE_RATIO;
         let tile_w_lat = TILE_SIZE.min(out_w) / VAE_RATIO;
         let max_patches = max_clip_t * tile_h_lat * tile_w_lat;
         let max_s_tok = max_patches + NUM_SUFFIX_TOKENS;
-        let max_tile_batch = (if is_image_vae {
-            16
-        } else if needs_q_scratch {
-            2
-        } else {
-            7
-        })
-        .min(total_tiles)
-        .max(1);
+        let max_tile_batch = tile_batch(is_image_vae, needs_q_scratch, total_tiles);
 
         let align = |x: usize| (x + 255) & !255;
 
@@ -888,8 +911,10 @@ impl MiniMaxVideoVaeDecoder {
         // entire multi-chunk decode runs as one asynchronous GPU submission with one final sync.
         let pt_ratio = arch.patch_size_t;
         let mut chunk_plans = Vec::with_capacity(num_chunks);
-        let mut all_tasks_bytes: Vec<u8> = Vec::new();
-        let mut all_rope_bytes: Vec<u8> = Vec::new();
+        let mut all_tasks_bytes = Vec::with_capacity(num_chunks * task_capacity(max_clip_t, pt_ratio));
+        // Temporal padding gives every chunk the same local positions.
+        let rope_bytes = max_tile_batch * max_s_tok * arch.rot_pairs * 4;
+        let sin_off = align(rope_bytes);
         let mut write_pos = 0usize;
         let mut dec_overlap_frames = 0usize;
         let mut max_active_frames = 1usize;
@@ -897,16 +922,9 @@ impl MiniMaxVideoVaeDecoder {
         let mut max_ov_frames = 0usize;
 
         for chunk_i in 0..num_chunks {
-            let (ts, te) = if is_image_vae {
-                (0usize, 1usize)
-            } else if video_still_mode {
-                (0usize, z_t_padded)
-            } else {
-                let s = chunk_i * tokens_chunk_size;
-                let e = (s + tokens_chunk_size + token_overlap).min(z_t_padded);
-                (s, e)
-            };
-            let clip_t = te - ts;
+            let ts = chunk_i * tokens_chunk_size;
+            let clip_t = max_clip_t;
+            debug_assert!(ts + clip_t <= z_t_padded);
             let patches_per_tile = clip_t * tile_h_lat * tile_w_lat;
             let s_tok = patches_per_tile + NUM_SUFFIX_TOKENS;
             let clip_f = clip_t * pt_ratio;
@@ -1048,22 +1066,6 @@ impl MiniMaxVideoVaeDecoder {
             let pad_t = align(all_tasks_bytes.len()) - all_tasks_bytes.len();
             all_tasks_bytes.resize(all_tasks_bytes.len() + pad_t, 0);
 
-            let (base_cos, base_sin) = build_vit_rope(arch, clip_t, tile_h_lat, tile_w_lat);
-            let rope_floats = max_tile_batch * s_tok * arch.rot_pairs;
-            let rope_bytes = rope_floats * 4;
-            let cos_off = all_rope_bytes.len();
-            for _ in 0..max_tile_batch {
-                all_rope_bytes.extend_from_slice(bytemuck::cast_slice(&base_cos));
-            }
-            let pad_c = align(all_rope_bytes.len()) - all_rope_bytes.len();
-            all_rope_bytes.resize(all_rope_bytes.len() + pad_c, 0);
-            let sin_off = all_rope_bytes.len();
-            for _ in 0..max_tile_batch {
-                all_rope_bytes.extend_from_slice(bytemuck::cast_slice(&base_sin));
-            }
-            let pad_s = align(all_rope_bytes.len()) - all_rope_bytes.len();
-            all_rope_bytes.resize(all_rope_bytes.len() + pad_s, 0);
-
             chunk_plans.push(ChunkDecodePlan {
                 ts,
                 clip_t,
@@ -1074,7 +1076,7 @@ impl MiniMaxVideoVaeDecoder {
                 next_ov_count,
                 tasks_off,
                 num_tasks: tasks.len(),
-                cos_off,
+                cos_off: 0,
                 sin_off,
                 rope_bytes,
             });
@@ -1134,7 +1136,7 @@ impl MiniMaxVideoVaeDecoder {
         let off_reg_gpu = align(off_tile_coords + tile_coords_bytes);
         let off_tasks_gpu = align(off_reg_gpu + reg_bytes.max(256));
         let off_rope_gpu = align(off_tasks_gpu + all_tasks_bytes.len().max(256));
-        let upload_blob_bytes = align(off_rope_gpu + all_rope_bytes.len().max(256)) - off_z_latent;
+        let upload_blob_bytes = off_rope_gpu + 2 * sin_off - off_z_latent;
 
         // GPU post-quant, tile-gather, spatial blend strips, temporal overlap, and chunk output.
         let off_z_pq_f16 = off_z_latent + upload_blob_bytes;
@@ -1161,14 +1163,17 @@ impl MiniMaxVideoVaeDecoder {
             streamer.invalidate_graphs();
             self.last_ws_ptr = cur_ws_ptr;
         }
-        let head_held = streamer
+        // The submission must drain before the head lease or staging drops.
+        let head_held;
+        let mut temporary = (None, None);
+        let submission = self.ws.submission();
+        let ws = &*submission.workspace;
+        head_held = streamer
             .hold_stem()?
             .context("the ViT VAE decoder's first and last layers are not on the device")?;
         let head_gpu = HeadAddr(head_held[0]);
-        let ws = &self.ws;
 
         // A worker's staging grant ends with this call, even on a failed decode.
-        let mut temporary = (None, None);
         let (upload, output) = if backend.requires_host_grants() {
             (&mut temporary.0, &mut temporary.1)
         } else {
@@ -1206,8 +1211,11 @@ impl MiniMaxVideoVaeDecoder {
             if !all_tasks_bytes.is_empty() {
                 put(up, off_tasks_gpu, &all_tasks_bytes);
             }
-            if !all_rope_bytes.is_empty() {
-                put(up, off_rope_gpu, &all_rope_bytes);
+            let (cos, sin) = build_vit_rope(arch, max_clip_t, tile_h_lat, tile_w_lat);
+            for i in 0..max_tile_batch {
+                let offset = off_rope_gpu + i * cos.len() * 4;
+                put(up, offset, bytemuck::cast_slice(&cos));
+                put(up, offset + sin_off, bytemuck::cast_slice(&sin));
             }
         }
 
@@ -1579,7 +1587,7 @@ impl MiniMaxVideoVaeDecoder {
         }
 
         // Wait once for the entire multi-chunk GPU submission before unparking or leaving idle.
-        backend.sync_all()?;
+        submission.finish()?;
         let num_resident_blocks = streamer.num_resident();
 
         let total_out_bytes = total_out_elems * 4;
@@ -1590,7 +1598,6 @@ impl MiniMaxVideoVaeDecoder {
             );
         }
         drop(head_held);
-        self.ws.leave_idle();
 
         Ok(num_resident_blocks)
     }

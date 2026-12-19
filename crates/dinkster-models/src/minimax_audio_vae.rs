@@ -610,7 +610,8 @@ impl MiniMaxAudioVaeDecoder {
         let total_ws = align(off_tmp2x + max_elems_2x * 4);
 
         self.ws.fit(total_ws)?;
-        let ws = &self.ws;
+        let submission = self.ws.submission();
+        let ws = &*submission.workspace;
         ws.upload_slice(off_x, &z_in, stream)?;
 
         let out_len = t_aud * 800;
@@ -834,9 +835,8 @@ impl MiniMaxAudioVaeDecoder {
         };
 
         // Queued work reads the weights until it has run.
-        self.backend.sync_all()?;
+        submission.finish()?;
         drop(held);
-        self.ws.leave_idle();
 
         // Interleave `[2, out_len]` -> `[1, out_len, 2]` (`movedim(1, -1)`)
         let mut waveform = vec![0.0f32; out_len * STEREO_CHANNELS];

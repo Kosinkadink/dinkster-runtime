@@ -3949,16 +3949,17 @@ pub struct DkMiniMaxAudioVaeHandle {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_decode_host_layout(
-    path: *const c_char, video: bool, steps: usize, layout: &mut [usize; 3],
+    path: *const c_char, video: bool, steps: usize, height: usize, width: usize, layout: &mut [usize; 3],
 ) -> usize {
     let result = cstr_to_str(path).and_then(|path| {
-        let (total, blocks, scratch, frames) = if video {
-            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps)?
+        let (total, blocks, scratch, staging) = if video {
+            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps, height, width)?
         } else {
             let (total, blocks, scratch) = MiniMaxAudioVaeDecoder::host_weight_capacity(Path::new(path))?;
-            (total, blocks, scratch, steps * 800)
+            // Input copy, permuted latent, planar download, interleaved result and caller output.
+            (total, blocks, scratch, steps * 2 * (2 * 32 + 3 * 800) * 4)
         };
-        *layout = [blocks, scratch, frames];
+        *layout = [blocks, scratch, staging];
         Ok(total)
     });
     result.unwrap_or_else(|err| {
