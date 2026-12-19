@@ -19,7 +19,9 @@ from .patcher import (
     DinksterH3Engine,
     DinksterLlmEngine,
     DinksterLtx2Engine,
+    DinksterMiniMaxAudioVaeDecoder,
     DinksterMiniMaxFrameEncoder,
+    DinksterMiniMaxVideoVaeDecoder,
     DinksterMultiGpuFluxEngine,
     DinksterMultiGpuLlmEngine,
     DinksterMultiGpuWanEngine,
@@ -38,6 +40,7 @@ from .patcher import (
     decode_minimax_image_vae,
     hold_host_weights,
     load_dinkster_model,
+    minimax_decode_layout,
     patch_dinkster_model,
 )
 
@@ -58,7 +61,9 @@ __all__ = [
     "DinksterH3Engine",
     "DinksterLlmEngine",
     "DinksterLtx2Engine",
+    "DinksterMiniMaxAudioVaeDecoder",
     "DinksterMiniMaxFrameEncoder",
+    "DinksterMiniMaxVideoVaeDecoder",
     "DinksterMultiGpuFluxEngine",
     "DinksterMultiGpuLlmEngine",
     "DinksterMultiGpuWanEngine",
@@ -81,6 +86,7 @@ __all__ = [
     "hold_host_weights",
     "find_dinkster_cli_binary",
     "load_dinkster_model",
+    "minimax_decode_layout",
     "patch_dinkster_model",
     "spawn_dinkster_daemon",
 ]

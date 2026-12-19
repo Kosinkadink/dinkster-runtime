@@ -3948,6 +3948,32 @@ pub struct DkMiniMaxAudioVaeHandle {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_h3_decode_host_layout(
+    path: *const c_char, video: bool, steps: usize, layout: &mut [usize; 3],
+) -> usize {
+    let result = cstr_to_str(path).and_then(|path| {
+        let (total, blocks, scratch, frames) = if video {
+            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps)?
+        } else {
+            let (total, blocks, scratch) = MiniMaxAudioVaeDecoder::host_weight_capacity(Path::new(path))?;
+            (total, blocks, scratch, steps * 800)
+        };
+        *layout = [blocks, scratch, frames];
+        Ok(total)
+    });
+    result.unwrap_or_else(|err| {
+        set_err(&err);
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_audio_weight_owners(h: &DkMiniMaxAudioVaeHandle) -> *mut DkWeightOwners {
+    let owners = h.decoder.host_weight_owners();
+    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_minimax_audio_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
@@ -4080,7 +4106,8 @@ pub unsafe extern "C" fn dk_h3_frame_host_layout(path: *const c_char, block: &mu
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_frame_weight_owners(h: &DkMiniMaxVideoVaeHandle) -> *mut DkWeightOwners {
-    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners());
+    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners())
+        .chain(h.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()));
     Box::into_raw(Box::new(DkWeightOwners(owners.map(|owner| Arc::downgrade(&owner)).collect())))
 }
 

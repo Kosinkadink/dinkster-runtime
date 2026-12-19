@@ -12,6 +12,12 @@ pub(crate) fn mapped_blocks(caps: &[usize]) -> usize {
     caps.iter().map(|n| n.next_multiple_of(2 << 20)).sum()
 }
 
+pub(crate) fn decoder_capacity(caps: &[usize]) -> (usize, usize, usize) {
+    let blocks = mapped_blocks(caps);
+    let scratch = mapped_blocks(std::slice::from_ref(caps.iter().max().unwrap()));
+    (blocks + dinkster_safetensors::OpenFileReadAhead::host_capacity(), blocks, scratch)
+}
+
 /// Consecutive checkpoint blocks that can share a temporary host grant.
 pub(crate) fn staging_ranges(caps: &[usize], limit: usize) -> Result<Vec<std::ops::Range<usize>>> {
     let mut ranges = Vec::new();

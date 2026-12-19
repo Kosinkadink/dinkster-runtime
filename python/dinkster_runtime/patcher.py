@@ -188,6 +188,12 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_h3_frame_encoder_create.restype = ctypes.c_void_p
         lib.dk_h3_frame_weight_owners.argtypes = [ctypes.c_void_p]
         lib.dk_h3_frame_weight_owners.restype = ctypes.c_void_p
+    if hasattr(lib, "dk_h3_decode_host_layout"):
+        lib.dk_h3_decode_host_layout.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_size_t,
+                                                ctypes.POINTER(ctypes.c_size_t)]
+        lib.dk_h3_decode_host_layout.restype = ctypes.c_size_t
+        lib.dk_h3_audio_weight_owners.argtypes = [ctypes.c_void_p]
+        lib.dk_h3_audio_weight_owners.restype = ctypes.c_void_p
     if hasattr(lib, "dk_h3_host_layout"):
         lib.dk_qwen3vl_vision_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
         lib.dk_qwen3vl_vision_layout.restype = ctypes.c_size_t
@@ -5311,11 +5317,12 @@ class _MultiGpuDiffusionEngine(_AssignedDiffusionEngine):
 
 @contextmanager
 def hold_host_weights(
-    models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder | DinksterMiniMaxFrameEncoder],
+    models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder | DinksterMiniMaxFrameEncoder
+                     | DinksterMiniMaxAudioVaeDecoder | DinksterMiniMaxVideoVaeDecoder],
     *, vision: bool = False,
 ) -> Iterator[int]:
     """Protect existing backing across admission, counting shared owners once."""
-    groups = [model._weight_owners for model in models]
+    groups = [model._weight_owners for model in models if model._weight_owners]
     if vision:
         groups.extend(model._vision_owners for model in models
                       if isinstance(model, DinksterQwen3VlEncoder) and model._vision_owners)
@@ -5705,6 +5712,17 @@ def decode_minimax_image_vae(
     return out_rgb
 
 
+def minimax_decode_layout(checkpoint: str | Path, *, video: bool, steps: int) -> tuple[int, int, int, int]:
+    if steps <= 0:
+        raise ValueError("Expected a positive latent length")
+    lib = _get_ffi()
+    layout = (ctypes.c_size_t * 3)()
+    total = lib.dk_h3_decode_host_layout(str(checkpoint).encode(), video, steps, layout)
+    if not total:
+        _raise_last_err(lib, "dk_h3_decode_host_layout")
+    return total, layout[0], layout[1], layout[2]
+
+
 class DinksterMiniMaxAudioVaeDecoder:
     """The MiniMax-H3 audio VAE decoder, loaded at its first use and kept: its weights give
     way to other users of the device between uses. Loading it when the workflow names it would
@@ -5723,9 +5741,14 @@ class DinksterMiniMaxAudioVaeDecoder:
         self._handle = self._lib.dk_minimax_audio_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_audio_vae_create")
+        self._weight_owners = self._lib.dk_h3_audio_weight_owners(self._handle)
+
+    _weight_owners: int | None = None
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
+            self._lib.dk_weight_owners_destroy(self._weight_owners)
+            self._weight_owners = None
             self._lib.dk_minimax_audio_vae_destroy(self._handle)
             self._handle = None
 
@@ -5829,9 +5852,14 @@ class DinksterMiniMaxVideoVaeDecoder:
         self._handle = self._lib.dk_minimax_video_vae_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_minimax_video_vae_create")
+        self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
+
+    _weight_owners: int | None = None
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
+            self._lib.dk_weight_owners_destroy(self._weight_owners)
+            self._weight_owners = None
             self._lib.dk_minimax_video_vae_destroy(self._handle)
             self._handle = None
 

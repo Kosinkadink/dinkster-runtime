@@ -523,6 +523,34 @@ pub(crate) const DEFAULT_H3_LATENTS_STD: [f32; 24] = [
 ];
 
 impl MiniMaxVideoVaeDecoder {
+    fn packed_bytes(st: &SafetensorsFile, arch: &VitVaeArch) -> Result<Vec<usize>> {
+        let mut caps = Vec::with_capacity(arch.num_layers + 1);
+        caps.push(estimate_packed_linear_bytes(st, "decoder.x_embedder", DType::F16)?
+            + estimate_packed_linear_bytes(st, "decoder.proj_out", DType::F16)?
+            + (2 << 20));
+        for i in 0..arch.num_layers {
+            let pfx = format!("decoder.transformer_blocks.{i}");
+            let mut bytes = 2 << 20;
+            for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+                bytes += estimate_packed_linear_bytes(st, &format!("{pfx}.{sub}"), DType::F16)?;
+            }
+            caps.push(bytes);
+        }
+        Ok(caps)
+    }
+
+    pub fn host_weight_capacity(path: &Path, t: usize) -> Result<(usize, usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let arch = VitVaeArch::detect(&st)?;
+        anyhow::ensure!(t > 0 && (arch.patch_size_t != 1 || t == 1), "Invalid VAE time dimension");
+        let (total, blocks, scratch) = crate::host_layout::decoder_capacity(&Self::packed_bytes(&st, &arch)?);
+        Ok((total, blocks, scratch, decode_output_frames(t)))
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, vae_ckpt: impl AsRef<Path>) -> Result<Self> {
         backend.bind_thread();
         let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
@@ -555,14 +583,12 @@ impl MiniMaxVideoVaeDecoder {
             Ok((x_embed, norm_w, norm_b, proj_out))
         }
         let reg_tokens_f16 = st.read_f16_bytes("decoder.register_tokens")?;
-        let head_cap = estimate_packed_linear_bytes(&st, "decoder.x_embedder", DType::F16)?
-            + estimate_packed_linear_bytes(&st, "decoder.proj_out", DType::F16)?
-            + (2 << 20);
+        let caps = Self::packed_bytes(&st, &arch)?;
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             vae_ckpt.as_ref(),
             "minimax_video_vae.decoder_head",
-            &[head_cap],
+            &caps[..1],
             0,
             |st_file, _, sw| pack_vit_head(st_file, sw),
         )
@@ -614,22 +640,12 @@ impl MiniMaxVideoVaeDecoder {
             })
         }
 
-        let mut block_caps = Vec::with_capacity(arch.num_layers);
-        for i in 0..arch.num_layers {
-            let pfx = format!("decoder.transformer_blocks.{i}");
-            let lb = estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_qkv"), DType::F16)?
-                + estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_out"), DType::F16)?
-                + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w1"), DType::F16)?
-                + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w2"), DType::F16)?;
-            block_caps.push(lb + (2 << 20));
-        }
-
         let arch_for_pack = arch.clone();
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             vae_ckpt.as_ref(),
             "minimax_video_vae.decoder_blocks",
-            &block_caps,
+            &caps[1..],
             0,
             move |st_file, i, sw| pack_vit_block(st_file, &arch_for_pack, i, sw),
         )
@@ -1151,24 +1167,21 @@ impl MiniMaxVideoVaeDecoder {
         let head_gpu = HeadAddr(head_held[0]);
         let ws = &self.ws;
 
-        let need_upload = upload_blob_bytes.max(4096);
-        if self
-            .pinned_upload
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need_upload)
-        {
-            self.pinned_upload = Some(PinnedHostBuffer::alloc(need_upload)?);
+        // A worker's staging grant ends with this call, even on a failed decode.
+        let mut temporary = (None, None);
+        let (upload, output) = if backend.requires_host_grants() {
+            (&mut temporary.0, &mut temporary.1)
+        } else {
+            (&mut self.pinned_upload, &mut self.pinned_out)
+        };
+        fn staging(slot: &mut Option<PinnedHostBuffer>, bytes: usize) -> Result<&mut PinnedHostBuffer> {
+            if slot.as_ref().is_none_or(|b| b.as_slice().len() < bytes) {
+                *slot = Some(PinnedHostBuffer::alloc(bytes.max(4096))?);
+            }
+            Ok(slot.as_mut().unwrap())
         }
-        let need_out = (total_out_elems * 4).max(4096);
-        if self
-            .pinned_out
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need_out)
-        {
-            self.pinned_out = Some(PinnedHostBuffer::alloc(need_out)?);
-        }
-        let pinned_upload = self.pinned_upload.as_mut().unwrap();
-        let pinned_out = self.pinned_out.as_mut().unwrap();
+        let pinned_upload = staging(upload, upload_blob_bytes)?;
+        let pinned_out = staging(output, total_out_elems * 4)?;
         {
             let up = pinned_upload.as_mut_slice();
             let put = |up: &mut [u8], abs_off: usize, src: &[u8]| {
