@@ -234,13 +234,14 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v6(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v7(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
+    attention: *const c_char,
     windows: *const c_char,
     positive: &DkH3Prompt,
     negative: *const DkH3Prompt,
@@ -280,6 +281,10 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v6(
             sampler: SamplerKind::from_name(name)?,
             ..Default::default()
         };
+        if !attention.is_null() {
+            guider.attention_policy =
+                dinkster_nn::AttentionPrecisionPolicy::from_name(cstr_to_str(attention)?)?;
+        }
         let sigmas = simple_sample_schedule(steps, guider.sampler)?;
         let video_shape = [1, 24, frames, height, width];
         let audio_shape = [1, 32, 2, audio_frames];
