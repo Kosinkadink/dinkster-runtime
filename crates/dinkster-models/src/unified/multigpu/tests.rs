@@ -398,6 +398,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     let cond = DiffusionConditioning::default();
     let mut sample = |guider: &CFGGuider<'_>| {
         pool.sample_f32(
+            2,
             MultiGpuDiffusionMode::Guidance,
             guider,
             vec![0.4; 24],
@@ -444,6 +445,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     let cond = DiffusionConditioning::default();
     let mut sample = |cfg, controls: &[ControlSlotSpec]| {
         group.sample_f32(
+            2,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider { cfg_scale: cfg, sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -473,20 +475,23 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     group.secondary_per_t = (2, 1);
     let cond = DiffusionConditioning::default();
-    for (length, warmup, cfg, peer) in [
-        (39, 1, 1.0, true),
-        (39, 3, 2.0, false),
-        (39, 4, 2.0, false),
-        (56, 0, 2.0, false),
-        (73, 0, 2.0, false),
-        (0, 0, 1.000002, true),
-        (0, 0, 1.0000005, false),
-        (39, 2, 1.0, true),
+    for (granted, length, warmup, cfg, peer) in [
+        (2, 39, 1, 1.0, true),
+        (1, 39, 1, 1.0, false),
+        (2, 39, 3, 2.0, false),
+        (2, 39, 4, 2.0, false),
+        (2, 56, 0, 2.0, false),
+        (2, 73, 0, 2.0, false),
+        (2, 0, 0, 1.000002, true),
+        (1, 0, 0, 1.000002, false),
+        (2, 0, 0, 1.0000005, false),
+        (2, 39, 2, 1.0, true),
     ] {
         let layers = (length > 0).then(|| {
             WindowPlanLayer::minimax_h3_real_frames(length, 22, ContextFuseKind::Pyramid, warmup, 5)
         });
         group.sample_f32(
+            granted,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider {
                 cfg_scale: cfg,
@@ -577,6 +582,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         let reference = run(&mut [&mut single])?;
         assert_eq!(single.calls.iter().any(|call| call.3), warmup > 0);
         let sampled = resident.sample_f32(
+            2,
             mode,
             &guider,
             vec![0.4; 136],

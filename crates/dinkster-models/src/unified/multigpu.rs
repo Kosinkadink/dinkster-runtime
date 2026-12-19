@@ -652,6 +652,7 @@ impl UniversalMultiGpuEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn sample_f32(
         &mut self,
+        granted: usize,
         mode: MultiGpuDiffusionMode,
         guider: &CFGGuider<'_>,
         init_latent_f32: Vec<f32>,
@@ -667,7 +668,9 @@ impl UniversalMultiGpuEngine {
         for (file, _) in &self.adapters {
             file.verify()?;
         }
-        let available = self.workgroup.world_size();
+        if !(1..=self.world_size()).contains(&granted) {
+            bail!("Sampling grant must select a nonempty subset of the resident ranks");
+        }
         let active = if matches!(mode, MultiGpuDiffusionMode::Auto)
             && self.family_kind == DiffusionFamilyKind::MiniMaxH3
         {
@@ -678,10 +681,10 @@ impl UniversalMultiGpuEngine {
                 guider.cfg_scale,
                 neg_cond.is_some(),
                 window_layers,
-                available,
+                granted,
             )?
         } else {
-            available
+            granted
         };
         let mut result = self.workgroup.with_active_ranks(active, |ranks| {
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();

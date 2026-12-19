@@ -234,8 +234,9 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v6(
     handle: *mut DkDiffusionHandle,
+    granted: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -427,6 +428,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
         let layers = window_layers(spec)?;
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
+            granted,
             MultiGpuDiffusionMode::Auto,
             &guider,
             noise.next().unwrap(),
