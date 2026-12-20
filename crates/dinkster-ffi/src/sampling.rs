@@ -199,8 +199,16 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
             available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
             "Invalid device count, steps or CFG"
         );
+        let requested = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+        let available = if requested.is_sequence() && layers.is_empty() && !controlled {
+            dinkster_models::unified::direct_sequence_ranks(
+                available, dinkster_hal::CudaBackend::can_access_peer,
+            )
+        } else {
+            available
+        };
         let (mode, available) = dinkster_models::unified::preferred_sequence_split(
-            MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
+            requested,
             available,
             dinkster_models::minimax_h3::NUM_HEADS,
             !layers.is_empty(),

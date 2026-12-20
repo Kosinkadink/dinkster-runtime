@@ -62,6 +62,18 @@ fn split_guidance<T>(
     }
 }
 
+/// Managed workers assign a prefix of visible devices. The communication buffers
+/// fall back to host memory if even one directed peer link is missing.
+pub fn direct_sequence_ranks(available: usize, access: impl Fn(usize, usize) -> bool) -> usize {
+    let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
+    for next in 1..limit {
+        if (0..next).any(|peer| !access(next, peer) || !access(peer, next)) {
+            return next;
+        }
+    }
+    limit
+}
+
 /// Auto already prioritizes windows over guidance. Only a compatible sequence
 /// request overrides it; a hint cannot discard controls or window positions.
 pub fn preferred_sequence_split(
@@ -726,6 +738,18 @@ impl UniversalMultiGpuEngine {
             granted
         };
         let mut result = self.workgroup.with_active_ranks(active, |ranks| {
+            // Direct callers may supply non-contiguous ordinals. Even when the
+            // driver advertises access, enabling it on these contexts can fail.
+            let (mode, ranks) = if mode.is_sequence() {
+                let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
+                if CudaBackend::enable_p2p_clique(&backends)? {
+                    (mode, ranks)
+                } else {
+                    (MultiGpuDiffusionMode::Auto, &mut ranks[..1])
+                }
+            } else {
+                (mode, ranks)
+            };
             let split = if ranks.len() == 1 {
                 "single"
             } else if !window_layers.is_empty() {

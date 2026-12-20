@@ -20,8 +20,13 @@ fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
     assert_eq!(split(Sequence, 2, true, false), (Auto, 2));
     assert_eq!(split(Sequence, 2, false, true), (Auto, 2));
     assert_eq!(split(Auto, 2, false, false), (Auto, 2));
+    let connected = direct_sequence_ranks(4, |a, b| (a, b) != (0, 3));
+    assert_eq!(split(Sequence, connected, false, false), (Sequence, 2));
     for name in ["ring", "ring_fp8"] {
         let mode = MultiGpuDiffusionMode::parse(name).unwrap();
+        assert_eq!(split(mode, connected, false, false), (mode, 3));
+        let isolated = direct_sequence_ranks(4, |a, b| (a, b) != (1, 0));
+        assert_eq!(split(mode, isolated, false, false), (Auto, 1));
         assert_eq!(split(mode, 3, false, false), (mode, 3));
         assert_eq!(split(mode, 1, false, false), (Auto, 1));
         assert_eq!(split(mode, 2, true, false), (Auto, 2));

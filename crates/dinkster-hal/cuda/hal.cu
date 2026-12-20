@@ -998,6 +998,14 @@ int dk_cuda_device_count() {
     return count;
 }
 
+int dk_cuda_can_access_peer(int source, int target) {
+    CUdevice src, dst;
+    int access = 0;
+    return cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&src, source) == CUDA_SUCCESS &&
+           cuDeviceGet(&dst, target) == CUDA_SUCCESS &&
+           cuDeviceCanAccessPeer(&access, src, dst) == CUDA_SUCCESS && access;
+}
+
 void dk_cuda_bind_thread(DkCudaContext* ctx) {
     bind_ctx(ctx);
 }
