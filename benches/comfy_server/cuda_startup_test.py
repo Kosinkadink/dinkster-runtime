@@ -39,24 +39,43 @@ def measure(budget, count):
     return charges[:]
 
 
-def check_torch_reservation():
+def check_torch_reservation(dynamic):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
     from dinkster_runtime.patcher import DinksterBackend
+
+    if dynamic:
+        from comfy_aimdo import control
+
+        assert control.init()
 
     import torch
 
     torch.cuda.init()
+    pages = None
+    if dynamic:
+        assert control.init_device(0)
+        from comfy_aimdo.model_vbar import ModelVBAR
+
+        pages = ModelVBAR(1 << 30, 0)
+        pages.prioritize()
     backend = DinksterBackend(4)
     try:
         backend.resize_budget(4 << 30)
         before = backend.pool_residency()["shared_context_bytes"]
         weights = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
+        if pages is not None:
+            _, address, size = pages.alloc(256 << 20)
+            assert pages.fault(address, size) is not None
+            pages.unpin(address, size)
+            assert pages.loaded_size() >= size
         backend.resize_budget(4 << 30)
         after = backend.pool_residency()["shared_context_bytes"]
-        print(f"Native context before and after Torch weights: {before}, {after}")
+        print(f"Native context before and after weights ({dynamic=}): {before}, {after}")
         assert abs(after - before) <= 32 << 20
         del weights
     finally:
+        if pages is not None:
+            pages.close()
         backend.close()
 
 
@@ -65,4 +84,8 @@ if __name__ == "__main__":
         solo, = measure(budget, 1)
         pair = measure(budget, 2)
         assert solo > 0 and all(abs(charge - solo) <= 32 << 20 for charge in pair)
-    check_torch_reservation()
+    for dynamic in (False, True):
+        child = mp.get_context("spawn").Process(target=check_torch_reservation, args=(dynamic,))
+        child.start()
+        child.join()
+        assert child.exitcode == 0

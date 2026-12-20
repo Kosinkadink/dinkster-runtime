@@ -1260,7 +1260,14 @@ class DinksterBackend:
             reserved = int(torch_mod.cuda.memory_reserved(self.device_ordinal))
         except Exception:
             return 0
-        self._lib.dk_report_inproc_external_vram_bytes(int(self.device_ordinal), max(reserved, 0))
+        # Aimdo tracks Torch's allocator and dynamic weight pages together.
+        # Its Python total spans all GPUs; only exclude this device's share.
+        aimdo = sys.modules.get("comfy_aimdo.control")
+        if aimdo is not None and getattr(aimdo, "devctxs", None):
+            context = aimdo.lib.get_devctx(self.device_ordinal)
+            if context:
+                reserved = max(reserved, aimdo.lib.get_total_vram_usage(context))
+        self.report_inproc_external_vram_bytes(reserved)
         return reserved
 
     def close(self) -> None:
