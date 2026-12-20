@@ -6408,6 +6408,7 @@ __global__ void scale_bypass_lora_lanes_bf16_kernel(
     float sc = d_hook_scales[lane * num_adapters + k];
     if (spatial_mask != nullptr) {
         int64_t m_idx = mask_has_lane_dim ? ((int64_t)lane * s_tokens + s) : (int64_t)s;
+        if (mask_has_lane_dim == 2) m_idx = ls * num_adapters + k;
         sc *= spatial_mask[m_idx];
     }
     float v = __bfloat162float(mid_bf16[idx]) * sc;

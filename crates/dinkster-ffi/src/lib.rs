@@ -6,6 +6,7 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 mod block_graph;
+mod q261;
 mod sampling;
 
 use anyhow::{bail, Context, Result};
@@ -451,6 +452,8 @@ struct FfiAdapterHookDesc {
     keyframes: Vec<FfiHookKeyframeDesc>,
     #[serde(default = "default_true")]
     force_bypass: bool,
+    #[serde(default)]
+    row_mask: Option<dinkster_nn::adapter_hooks::RowMask>,
 }
 
 fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSpec>> {
@@ -481,6 +484,7 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
         };
         let mut spec = base_spec.with_keyframes(kfg).with_scope(scope);
         spec.force_bypass = d.force_bypass;
+        spec.row_mask = d.row_mask;
         out.push(spec);
     }
     Ok(out)

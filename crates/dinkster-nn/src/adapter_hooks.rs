@@ -16,8 +16,8 @@ use crate::{BlockPass, BlockStreamer, ResidentPtrs};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
-pub use dinkster_safetensors::{FileLoraPairEntry, FileLoraPairs, FileTensorSlice};
 use dinkster_safetensors::{release_open_file_pages, LoraArchive, LoraPair};
+pub use dinkster_safetensors::{FileLoraPairEntry, FileLoraPairs, FileTensorSlice};
 use half::bf16;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -286,7 +286,9 @@ impl OpenedLoraSource {
 
 /// Opens the LoRA of each hook. Also returns whether a LoRA file was opened by path, for
 /// releasing its file pages afterwards.
-pub(crate) fn open_lora_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<OpenedLoraSource>, bool)> {
+pub(crate) fn open_lora_sources(
+    hooks: &[AdapterHookSpec],
+) -> Result<(Vec<OpenedLoraSource>, bool)> {
     let mut opened_files = false;
     let mut out = Vec::with_capacity(hooks.len());
     for h in hooks {
@@ -301,6 +303,48 @@ pub(crate) fn open_lora_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<Opened
     Ok((out, opened_files))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RowMask {
+    pub spatial: Vec<f32>,
+    pub temporal: Vec<f32>,
+    pub window: Vec<usize>,
+}
+
+fn map_rows(masks: &[&RowMask], window: &[usize], rows: &[(usize, usize)]) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(rows.len() * masks.len());
+    for &(local_frame, pixel) in rows {
+        let frame = *window.get(local_frame).context("unmapped frame")?;
+        for mask in masks {
+            let spatial = *mask.spatial.get(pixel).context("unmapped pixel")?;
+            let temporal = *mask.temporal.get(frame).context("missing window index")?;
+            if !(0.0..=1.0).contains(&spatial) || !(0.0..=1.0).contains(&temporal) {
+                bail!("invalid mask strength");
+            }
+            out.push(spatial * temporal);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn reordered_window_and_image_rows() {
+    let a = RowMask {
+        spatial: vec![1., 0.25],
+        temporal: vec![0., 0.5, 1.],
+        window: vec![2, 0, 1, 2],
+    };
+    let b = RowMask {
+        spatial: vec![0.5, 1.],
+        temporal: vec![1., 0., 0.25],
+        window: a.window.clone(),
+    };
+    let rows = [(0, 1), (1, 0), (2, 1), (3, 0)];
+    let m = map_rows(&[&a, &b], &a.window, &rows).unwrap();
+    assert_eq!(m, [0.25, 0.25, 0., 0.5, 0.125, 0., 1., 0.125]);
+    assert!(map_rows(&[&a], &[3], &[(0, 0)]).is_err());
+    assert!(map_rows(&[&a], &[0], &[(0, 2)]).is_err());
+}
+
 /// One LoRA and how it applies. The LoRA is the file at `path`, unless `file_pairs` gives
 /// pairs as byte ranges of files. Either way the runtime reads it from files, so it can read
 /// it again at any later time.
@@ -312,6 +356,7 @@ pub struct AdapterHookSpec {
     pub keyframes: HookKeyframeGroup,
     pub scope: ConditioningScope,
     pub force_bypass: bool,
+    pub row_mask: Option<RowMask>,
 }
 
 impl AdapterHookSpec {
@@ -323,6 +368,7 @@ impl AdapterHookSpec {
             keyframes: HookKeyframeGroup::new(),
             scope: ConditioningScope::AllConditioning,
             force_bypass: true,
+            row_mask: None,
         }
     }
 
@@ -439,6 +485,7 @@ pub struct AdapterHookRuntime {
     /// f32 `[MAX_HOOK_LANES, num_adapters]`, written every step. Its address is in captured
     /// graphs, so it is sized once and never refitted.
     scales_vmm: ManagedWorkspace,
+    image_masks: HashMap<(usize, usize), ManagedWorkspace>,
     scales_pinned: PinnedHostBuffer, // 256-slot host ring buffer so async step updates never race DMA!
     scales_slot_bytes: usize,
     scales_ring_idx: usize,
@@ -553,6 +600,20 @@ impl AdapterHookRuntime {
             if pieces.is_empty() || rank_sum == 0 {
                 indexed_sites.push(None);
                 continue;
+            }
+            if hooks.iter().any(|h| h.row_mask.is_some())
+                && ![
+                    ".attn1.qkv",
+                    ".attn1.out",
+                    ".attn2.q",
+                    ".attn2.out",
+                    ".ff.proj",
+                    ".ff.out",
+                ]
+                .iter()
+                .any(|suffix| tgt.site_id.ends_with(suffix))
+            {
+                bail!("no image row map for {}", tgt.site_id);
             }
             max_rank_sum = max_rank_sum.max(rank_sum);
 
@@ -746,8 +807,43 @@ impl AdapterHookRuntime {
         let scales_vmm = ManagedWorkspace::with_bytes(backend, scales_slot_bytes)?;
         let scales_pinned = PinnedHostBuffer::alloc(scales_slot_bytes * SCALES_RING_SLOTS)?;
 
+        let mut image_masks = HashMap::new();
+        if hooks.iter().any(|h| h.row_mask.is_some()) {
+            let masks = hooks
+                .iter()
+                .map(|h| h.row_mask.as_ref().context("missing mask"))
+                .collect::<Result<Vec<_>>>()?;
+            let window = &masks[0].window;
+            if window.is_empty()
+                || window.len() > MAX_HOOK_LANES
+                || masks
+                    .iter()
+                    .any(|m| m.spatial.len() != 4096 || m.window != *window)
+            {
+                bail!("expected 64x64 masks and a shared frame map");
+            }
+            // SD1.5 probe: one image per lane, repeated frame indices for CFG.
+            for side in [64, 32, 16, 8] {
+                let rows = (0..window.len())
+                    .flat_map(|lane| {
+                        (0..side * side).map(move |p| {
+                            let x = (2 * (p % side) + 1) * 64 / (2 * side);
+                            let y = (2 * (p / side) + 1) * 64 / (2 * side);
+                            (lane, y * 64 + x)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let values = map_rows(&masks, window, &rows)?;
+                let bytes = bytemuck::cast_slice(&values);
+                let device = ManagedWorkspace::with_bytes(backend, bytes.len())?;
+                device.copy_from_host_async(0, bytes, backend.compute_stream())?;
+                backend.sync_compute()?;
+                image_masks.insert((side, side), device);
+            }
+        }
         let mut rt = Self {
             backend: Arc::clone(backend),
+            image_masks,
             hooks,
             weights,
             weights_held,
@@ -813,7 +909,8 @@ impl AdapterHookRuntime {
         if model_streams || !self.weights.fits_in_free_memory() {
             self.weights.place_for_op_ring(STREAM_RING_SITES)?;
         }
-        if self.weights.is_all_resident() || (!model_streams && self.weights.fits_in_free_memory()) {
+        if self.weights.is_all_resident() || (!model_streams && self.weights.fits_in_free_memory())
+        {
             self.weights_held = Some(self.weights.hold_resident()?);
             return Ok(None);
         }
@@ -838,6 +935,47 @@ impl AdapterHookRuntime {
 
     pub fn num_adapters(&self) -> usize {
         self.hooks.len()
+    }
+
+    pub fn set_patch_grid(&mut self, masks: Vec<RowMask>, h: usize, w: usize) -> Result<()> {
+        if masks.len() != self.hooks.len()
+            || masks.iter().any(|m| {
+                m.spatial.len() != h * w || m.window.len() != 1 || m.window != masks[0].window
+            })
+        {
+            bail!("expected one image and a patch grid per adapter");
+        }
+        let rows = (0..h * w).map(|p| (0, p)).collect::<Vec<_>>();
+        let values = map_rows(&masks.iter().collect::<Vec<_>>(), &masks[0].window, &rows)?;
+        let bytes = bytemuck::cast_slice(&values);
+        self.backend.sync_compute()?;
+        let grid = ManagedWorkspace::with_bytes(&self.backend, bytes.len())?;
+        grid.copy_from_host_async(0, bytes, self.backend.compute_stream())?;
+        self.backend.sync_compute()?;
+        self.image_masks.clear();
+        self.image_masks.insert((h, w), grid);
+        for (hook, mask) in self.hooks.iter_mut().zip(masks) {
+            hook.row_mask = Some(mask);
+        }
+        Ok(())
+    }
+
+    pub fn image_mask(&self, h: usize, w: usize, n: usize, lanes: usize) -> Result<*const f32> {
+        if self.image_masks.is_empty() {
+            return Ok(std::ptr::null());
+        }
+        if n != lanes
+            || n != self.hooks[0].row_mask.as_ref().unwrap().window.len()
+            || self.active_b_lanes != lanes
+        {
+            bail!("expected one mapped frame per active lane");
+        }
+        Ok(self
+            .image_masks
+            .get(&(h, w))
+            .context("no mapped image grid")?
+            .as_ptr()
+            .cast())
     }
 
     pub fn max_rank_sum(&self) -> usize {
@@ -1004,6 +1142,9 @@ impl AdapterHookRuntime {
         if (site.adapter_mask & self.active_bitmask) == 0 {
             return Ok(());
         }
+        if !self.image_masks.is_empty() && spatial_mask_f32.is_null() {
+            bail!("refusing unmasked site");
+        }
         crate::linear_exec::ensure_f32_beta_scratch(backend, site.out_features)?;
         let base_u8 = match (&self.weights_held, self.stream_base) {
             (Some(held), _) => held[0] as *const u8,
@@ -1047,7 +1188,10 @@ impl AdapterHookRuntime {
         mask_has_lane_dim: bool,
         accumulate: bool,
     ) -> Result<()> {
-        if b_lanes == 1 && spatial_mask_f32.is_null() && s_tokens > HOOK_ROW_CHUNK {
+        if b_lanes == 1
+            && (spatial_mask_f32.is_null() || !self.image_masks.is_empty())
+            && s_tokens > HOOK_ROW_CHUNK
+        {
             let (in_row, out_row) = (site.in_features * 2, site.out_features * 2);
             let mut row = 0usize;
             while row < s_tokens {
@@ -1062,7 +1206,11 @@ impl AdapterHookRuntime {
                     1,
                     lane_offset,
                     rows,
-                    std::ptr::null(),
+                    if spatial_mask_f32.is_null() {
+                        spatial_mask_f32
+                    } else {
+                        spatial_mask_f32.add(row * self.hooks.len())
+                    },
                     mask_has_lane_dim,
                     accumulate,
                 )?;
@@ -1099,7 +1247,11 @@ impl AdapterHookRuntime {
             s_tokens as i32,
             site.rank_sum as i32,
             self.hooks.len() as i32,
-            i32::from(mask_has_lane_dim),
+            if self.image_masks.is_empty() {
+                i32::from(mask_has_lane_dim)
+            } else {
+                2
+            },
             backend.compute_stream(),
         );
 

@@ -2629,7 +2629,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
@@ -2724,7 +2724,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
@@ -2763,7 +2763,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
@@ -2921,7 +2921,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
@@ -2946,7 +2946,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
@@ -2975,7 +2975,7 @@ impl ConvUNetEngine {
                     hook_mid,
                     bl,
                     tok_per_lane,
-                    std::ptr::null(),
+                    rt.image_mask(h, w, n, bl)?,
                     false,
                 )?;
             }
