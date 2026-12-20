@@ -22,7 +22,7 @@ from typing import Any
 
 PKG_NAME = "dinkster_runtime"
 DIST_NAME = "dinkster_runtime"
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
