@@ -1234,21 +1234,21 @@ class DinksterBackend:
         self.budget_gib = float(budget_gib)
         self.device_ordinal = int(device_ordinal)
         budget_bytes = int(self.budget_gib * (1024**3))
+        # Exclude Torch from both the opening baseline and later driver samples.
+        self.sync_torch_inproc_vram()
         if self.device_ordinal == 0:
             self._handle = self._lib.dk_backend_create(budget_bytes)
         else:
             self._handle = self._lib.dk_backend_create_on_device(self.device_ordinal, budget_bytes)
         if not self._handle:
             _raise_last_err(self._lib, "dk_backend_create_on_device")
-        self.sync_torch_inproc_vram()
 
     def report_inproc_external_vram_bytes(self, nbytes: int) -> None:
         if hasattr(self._lib, "dk_report_inproc_external_vram_bytes"):
             self._lib.dk_report_inproc_external_vram_bytes(int(self.device_ordinal), max(int(nbytes), 0))
 
     def sync_torch_inproc_vram(self) -> int:
-        """Reports PyTorch's current in-process CUDA caching-allocator reservation on this
-        backend's device ordinal so WDDM D3DKMT own-usage tracking stays exact."""
+        """Keep Torch reservations out of the native CUDA context charge."""
         if not hasattr(self._lib, "dk_report_inproc_external_vram_bytes"):
             return 0
         torch_mod = sys.modules.get("torch")
@@ -1265,6 +1265,7 @@ class DinksterBackend:
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
+            self.sync_torch_inproc_vram()
             self._lib.dk_backend_destroy(self._handle)
             self._handle = None
 
@@ -1327,6 +1328,7 @@ class DinksterBackend:
 
     def pool_stats(self) -> dict[str, int]:
         """The state of the device memory pool this backend takes its memory from."""
+        self.sync_torch_inproc_vram()
         names = (
             *_POOL_USES, "spare_bytes", "peak_bytes", "driver_calls", "refused", "reclaimed_bytes",
             "kernel_fallback_bytes", "free_bytes", "context_allocated_bytes",
@@ -1345,6 +1347,7 @@ class DinksterBackend:
         """Process VRAM includes other allocators and is None without a driver measurement."""
         if not hasattr(self._lib, "dk_backend_memory_telemetry"):
             return {}
+        self.sync_torch_inproc_vram()
         names = (
             "wddm_mode_code",
             "is_integrated",
@@ -1431,6 +1434,7 @@ class DinksterBackend:
         """Apply a new total byte limit while idle, parking weights if needed."""
         if not 0 < nbytes <= ctypes.c_size_t(-1).value:
             raise ValueError("Expected a positive device budget in bytes")
+        self.sync_torch_inproc_vram()
         limit = int(self._lib.dk_backend_resize_budget(self._handle, nbytes))
         if not limit:
             raise MemoryError(f"Cannot fit live device allocations in {nbytes} bytes")
@@ -1442,6 +1446,7 @@ class DinksterBackend:
 
         Returns net bytes returned to the driver by this call, excluding reusable pages.
         """
+        self.sync_torch_inproc_vram()
         return int(self._lib.dk_backend_reclaim_vram(self._handle, max(0, int(nbytes))))
 
 
