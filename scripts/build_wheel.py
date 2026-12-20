@@ -22,7 +22,7 @@ from typing import Any
 
 PKG_NAME = "dinkster_runtime"
 DIST_NAME = "dinkster_runtime"
-VERSION = "0.1.0"
+VERSION = "0.1.6"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -157,7 +157,7 @@ def create_wheel(
     )
     wheel_meta_text = (
         "Wheel-Version: 1.0\n"
-        "Generator: dinkster-build-wheel 0.1.0\n"
+        f"Generator: dinkster-build-wheel {VERSION}\n"
         "Root-Is-Purelib: false\n"
         f"Tag: {wheel_tag}\n"
     )

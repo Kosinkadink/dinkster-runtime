@@ -707,6 +707,12 @@ impl CudaBackend {
         Self::device_count_for(kind)
     }
 
+    /// Query visible ordinals before reserving weights or opening a CUDA context.
+    pub fn can_access_peer(source: usize, target: usize) -> bool {
+        hal_vtable_for(BackendKind::Cuda).can_access_peer
+            .is_some_and(|read| unsafe { read(source as i32, target as i32) != 0 })
+    }
+
     /// Driver storage left after the last budget closed, until the next open.
     pub fn idle_context_bytes(ordinal: i32) -> usize {
         hal_vtable_for(BackendKind::Cuda).idle_context_bytes.map_or(0, |read| unsafe { read(ordinal) })

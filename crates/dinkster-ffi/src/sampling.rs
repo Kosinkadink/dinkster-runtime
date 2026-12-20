@@ -3,8 +3,9 @@ use crate::{
     DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
+use dinkster_nn::window_plan::{CompositeWindowPlan, FamilyMediaDescriptor};
 use dinkster_models::{
-    minimax_h3::{latent_pixel_starts, simple_scheduler_sigmas, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
+    minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
         DiffusionTensorShape, H3UnifiedCondExt,
@@ -181,10 +182,12 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
 
 /// Native AV requests supply negative conditioning whenever CFG differs from one.
 #[no_mangle]
-pub extern "C" fn dk_h3_sampling_ranks(
+pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     available: usize,
     steps: usize,
     cfg: f32,
+    strategy: *const c_char,
+    controlled: bool,
     windows: *const c_char,
     frames: usize,
     height: usize,
@@ -196,15 +199,32 @@ pub extern "C" fn dk_h3_sampling_ranks(
             available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
             "Invalid device count, steps or CFG"
         );
-        dinkster_models::unified::automatic_av_ranks(
-            DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
-            audio_frames,
-            steps,
-            cfg,
-            cfg != 1.0,
-            &layers,
+        let requested = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+        let available = if requested.is_sequence() && layers.is_empty() && !controlled {
+            dinkster_models::unified::direct_sequence_ranks(
+                available, dinkster_hal::CudaBackend::can_access_peer,
+            )
+        } else {
+            available
+        };
+        let (mode, available) = dinkster_models::unified::preferred_sequence_split(
+            requested,
             available,
-        )
+            dinkster_models::minimax_h3::NUM_HEADS,
+            !layers.is_empty(),
+            controlled,
+        );
+        if mode.is_sequence() {
+            return Ok(available);
+        }
+        let plan = (!layers.is_empty()).then(|| CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::minimax_h3_av(),
+            DiffusionTensorShape::bcfhw(1, 24, frames, height, width)
+                .to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
+            audio_frames,
+            layers,
+        )).transpose()?;
+        dinkster_models::unified::automatic_ranks(plan.as_ref(), steps, cfg, cfg != 1.0, available)
     });
     result.unwrap_or_else(|e| {
         set_err(&e);
@@ -234,12 +254,15 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v9(
     handle: *mut DkDiffusionHandle,
+    granted: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
+    attention: *const c_char,
+    strategy: *const c_char,
     windows: *const c_char,
     positive: &DkH3Prompt,
     negative: *const DkH3Prompt,
@@ -260,6 +283,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
     audio: *mut f32,
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
@@ -267,21 +292,30 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
         );
-        ensure!(
-            (1..=1000).contains(&steps) && cfg.is_finite(),
-            "Invalid steps or CFG"
-        );
+        ensure!(cfg.is_finite(), "Invalid CFG");
         let spec = parse_window_spec(windows)?;
         let name = cstr_to_str(sampler)?;
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,
             "Stochastic samplers require SDE settings"
         );
+        let report = |event: dinkster_samplers::SamplerProgressEvent| {
+            if let Some(callback) = progress {
+                ensure!(callback(event.step_idx, event.total_steps), "Sampling progress callback failed");
+            }
+            Ok(())
+        };
         let mut guider = CFGGuider {
+            progress_cb: Some(&report),
             cfg_scale: cfg,
             sampler: SamplerKind::from_name(name)?,
             ..Default::default()
         };
+        if !attention.is_null() {
+            guider.attention_policy =
+                dinkster_nn::AttentionPrecisionPolicy::from_name(cstr_to_str(attention)?)?;
+        }
+        let sigmas = simple_sample_schedule(steps, guider.sampler)?;
         let video_shape = [1, 24, frames, height, width];
         let audio_shape = [1, 32, 2, audio_frames];
         for (shape, ptr, len) in [
@@ -427,19 +461,34 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_cancel_v5(
             });
         }
         let layers = window_layers(spec)?;
+        let (mode, granted) = dinkster_models::unified::preferred_sequence_split(
+            MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
+            granted,
+            dinkster_models::minimax_h3::NUM_HEADS,
+            !layers.is_empty(),
+            control_count != 0,
+        );
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
-            MultiGpuDiffusionMode::Auto,
+            granted,
+            mode,
             &guider,
             noise.next().unwrap(),
             noise.next().unwrap(),
             DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             audio_frames,
-            &simple_scheduler_sigmas(steps),
+            &sigmas,
             &pos,
             neg.as_ref(),
             &layers,
             &slots,
+            |count, split| {
+                if let Some(callback) = dispatch {
+                    let name = std::ffi::CString::new(split)?;
+                    ensure!(callback(count, name.as_ptr()), "Sampling dispatch callback failed");
+                }
+                Ok(())
+            },
         )?;
         ensure!(
             out.final_video_latent.len() == video_len && out.final_audio_latent.len() == audio_len,

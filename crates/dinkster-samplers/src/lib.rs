@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub mod torch_cpu_rng;
+mod unipc;
 pub use torch_cpu_rng::*;
 
 /// Optional per-window carry payload passed during sequential window warmup (`sequential_steps > 0`).
@@ -861,9 +862,22 @@ pub enum SamplerKind {
     Dpmpp2mSde,
     Dpmpp3mSde,
     UniPc,
+    UniPcBh2,
 }
 
 impl SamplerKind {
+    /// KSampler requests one extra interval for UniPC and drops the last
+    /// nonzero sigma. Explicit schedules passed to the guider are already final.
+    pub fn schedule(self, steps: usize, build: impl FnOnce(usize) -> Vec<f32>) -> Vec<f32> {
+        if matches!(self, Self::UniPc | Self::UniPcBh2) {
+            let mut sigmas = build(steps + 1);
+            sigmas.remove(sigmas.len() - 2);
+            sigmas
+        } else {
+            build(steps)
+        }
+    }
+
     pub fn from_name(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "euler" | "euler_ancestral" | "euler_a" => Ok(Self::Euler),
@@ -878,9 +892,10 @@ impl SamplerKind {
             "dpmpp_2m" | "dpm++_2m" => Ok(Self::Dpmpp2m),
             "dpmpp_2m_sde" | "dpmpp_2m_sde_gpu" => Ok(Self::Dpmpp2mSde),
             "dpmpp_3m_sde" | "dpmpp_3m_sde_gpu" => Ok(Self::Dpmpp3mSde),
-            "uni_pc" | "uni_pc_bh2" | "unipc" => Ok(Self::UniPc),
+            "uni_pc" | "unipc" => Ok(Self::UniPc),
+            "uni_pc_bh2" => Ok(Self::UniPcBh2),
             other => bail!(
-                "Unknown sampler `{other}` (expected euler|euler_ancestral|heun|res_multistep|res_2m|res_2s|res_3s|res_3m|deis_2m|deis_3m|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde|uni_pc)"
+                "Unknown sampler `{other}` (expected euler|euler_ancestral|heun|res_multistep|res_2m|res_2s|res_3s|res_3m|deis_2m|deis_3m|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde|uni_pc|uni_pc_bh2)"
             ),
         }
     }
@@ -1583,6 +1598,27 @@ impl<'a> CFGGuider<'a> {
         self.sample_from_state(model, positive, negative, init_v, init_a, sigmas, geo, 0, None)
     }
 
+    fn finish_latents(&self, video: &mut [f32], audio: &mut [f32], sigmas: &[f32]) -> Result<()> {
+        // ComfyUI's UniPC replaces zero in the schedule before the flow model
+        // applies inverse_noise_scaling. Keep the caller's schedule intact.
+        if matches!(self.sampler, SamplerKind::UniPc | SamplerKind::UniPcBh2)
+            && sigmas[0] <= 1.0001 && sigmas.last() == Some(&0.0)
+        {
+            for x in video.iter_mut().chain(audio.iter_mut()) {
+                *x /= 1.0 - unipc::TERMINAL_SIGMA;
+            }
+        }
+        if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } = self.secondary_mapping {
+            for a in audio.iter_mut() {
+                *a /= latent_scale;
+            }
+        }
+        if let Some(prefix) = self.fixed_prefix {
+            prefix.apply(video, audio, false, 1.0)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sample_from_state<'c, M: DiffusionVelocityModel>(
         &self,
@@ -1718,10 +1754,8 @@ impl<'a> CFGGuider<'a> {
         let mut hist1_vel_a: Option<Vec<f32>> = None;
         let mut hist2_vel_v: Option<Vec<f32>> = None;
         let mut hist2_vel_a: Option<Vec<f32>> = None;
-        // UniPC previous pre-step state `(x_{n-1}, h_{n-1})` for 0-extra-NFE trapezoidal correction:
-        let mut unipc_prev_xv: Option<Vec<f32>> = None;
-        let mut unipc_prev_xa: Option<Vec<f32>> = None;
-        let mut unipc_prev_h: f64 = 0.0;
+        let mut unipc_v = unipc::Stream::default();
+        let mut unipc_a = unipc::Stream::default();
 
         let mut step_times_s = Vec::with_capacity(steps);
         let t_samp0 = Instant::now();
@@ -1881,29 +1915,6 @@ impl<'a> CFGGuider<'a> {
                 if let Some(last) = warmup_prediction.as_deref_mut() {
                     last.0.clone_from(&den_v);
                     last.1.clone_from(&den_a);
-                }
-            }
-
-            // UniPC B(h) zero-extra-NFE trapezoidal corrector over previous interval `[t_{n-1}, t_n]`
-            // using `den_n = den(x_pred_n, sigma_n)` before predicting `t_n -> t_{n+1}`.
-            if self.sampler == SamplerKind::UniPc {
-                if let (Some(ref pxv), Some(ref pxa), Some(ref pdv), Some(ref pda)) =
-                    (&unipc_prev_xv, &unipc_prev_xa, &hist1_den_v, &hist1_den_a)
-                {
-                    if unipc_prev_h > 1e-8 {
-                        let hp = unipc_prev_h;
-                        let e_nh = (-hp).exp() as f32;
-                        let p1 = exp_phi1(-hp);
-                        let p2 = exp_phi2(-hp);
-                        let w_prev = (hp * (p1 - p2)) as f32;
-                        let w_curr = (hp * p2) as f32;
-                        for i in 0..x_v.len() {
-                            x_v[i] = e_nh * pxv[i] + w_prev * pdv[i] + w_curr * den_v[i];
-                        }
-                        for i in 0..x_a.len() {
-                            x_a[i] = e_nh * pxa[i] + w_prev * pda[i] + w_curr * den_a[i];
-                        }
-                    }
                 }
             }
 
@@ -2432,7 +2443,20 @@ impl<'a> CFGGuider<'a> {
                     hist1_vel_a = Some(cur_va);
                     hist1_sigma = sigma;
                 }
-                SamplerKind::Dpmpp2m | SamplerKind::Dpmpp2mSde | SamplerKind::UniPc => {
+                SamplerKind::UniPc | SamplerKind::UniPcBh2 => {
+                    let step = unipc::Step::new(
+                        sigmas, step_idx, self.sampler == SamplerKind::UniPcBh2,
+                    )?;
+                    unipc_v.advance(
+                        &step, &mut x_v, &den_v, hist1_den_v.as_deref(), hist2_den_v.as_deref(),
+                    );
+                    unipc_a.advance(
+                        &step, &mut x_a, &den_a, hist1_den_a.as_deref(), hist2_den_a.as_deref(),
+                    );
+                    hist2_den_v = hist1_den_v.replace(den_v);
+                    hist2_den_a = hist1_den_a.replace(den_a);
+                }
+                SamplerKind::Dpmpp2m | SamplerKind::Dpmpp2mSde => {
                     let (sigma_down, alpha_st, s_up) = compute_sde_step_params(
                         sigma,
                         sigma_next,
@@ -2440,20 +2464,12 @@ impl<'a> CFGGuider<'a> {
                         is_rectified_flow,
                     );
                     if sigma_down == 0.0 {
-                        unipc_prev_xv = None;
-                        unipc_prev_xa = None;
-                        unipc_prev_h = 0.0;
                         x_v = den_v;
                         x_a = den_a;
                     } else {
                         let t = -(sigma as f64).ln();
                         let t_next = -(sigma_down as f64).ln();
                         let h = t_next - t;
-                        if self.sampler == SamplerKind::UniPc {
-                            unipc_prev_xv = Some(x_v.clone());
-                            unipc_prev_xa = Some(x_a.clone());
-                            unipc_prev_h = h;
-                        }
                         let exp_neg_h = (-h).exp() as f32;
                         let expm1_neg_h = (-h).exp_m1() as f32;
                         if let (Some(ref odv), Some(ref oda)) = (&hist1_den_v, &hist1_den_a) {
@@ -2538,15 +2554,7 @@ impl<'a> CFGGuider<'a> {
 
         let sample_wall_s = t_samp0.elapsed().as_secs_f64();
         if warmup_prediction.is_none() {
-            if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } = self.secondary_mapping
-            {
-                for a in &mut x_a {
-                    *a /= latent_scale;
-                }
-            }
-            if let Some(prefix) = self.fixed_prefix {
-                prefix.apply(&mut x_v, &mut x_a, false, 1.0)?;
-            }
+            self.finish_latents(&mut x_v, &mut x_a, sigmas)?;
         }
 
         Ok(GuiderSampleResult {
@@ -3063,16 +3071,7 @@ impl<'a> CFGGuider<'a> {
         }
 
         if warm_steps >= total_steps {
-            if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } =
-                self.secondary_mapping
-            {
-                for a in &mut state_s {
-                    *a /= latent_scale;
-                }
-            }
-            if let Some(prefix) = self.fixed_prefix {
-                prefix.apply(&mut state_p, &mut state_s, false, 1.0)?;
-            }
+            self.finish_latents(&mut state_p, &mut state_s, sigmas)?;
             return Ok(GuiderSampleResult {
                 sigmas: sigmas.to_vec(),
                 step0_denoised_video: step0_p,
@@ -3225,6 +3224,55 @@ mod tests {
     }
 
     #[test]
+    fn unipc_matches_comfy_model_inputs_and_final_latents() {
+        struct Probe(Vec<[f32; 2]>);
+        impl DiffusionVelocityModel for Probe {
+            type Cond<'a> = ();
+            fn num_resident_blocks(&self) -> usize { 0 }
+            fn load_seconds(&self) -> f64 { 0.0 }
+            fn forward_step_velocity(
+                &mut self, v: &[f32], a: &[f32], sigma: f32, _: usize, _: &(),
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.0.push([v[0], a[0]]);
+                let velocity = |x: f32| x * x * 0.2 + sigma * 0.3 - 0.05;
+                Ok((vec![velocity(v[0])], vec![velocity(a[0])]))
+            }
+        }
+        let geo = LatentGeometry {
+            primary_channels: 1, vid_f: 1, vid_h: 1, vid_w: 1,
+            secondary_channels: 1, secondary_spatial_per_t: 1, aud_t: 1,
+        };
+        // ComfyUI 05a9c9af, sample_unipc with x - sigma * velocity and flow inverse scaling.
+        for (name, expected) in [
+            ("uni_pc", [[0.85, -0.55], [0.8223851, -0.57173514], [0.76410556, -0.62183774],
+                [0.706805, -0.67096657], [0.6475758, -0.7195644], [0.6438977, -0.7302739],
+                [0.6363162, -0.7420688]]),
+            ("uni_pc_bh2", [[0.85, -0.55], [0.8223851, -0.57173514], [0.7630039, -0.6224254],
+                [0.70595235, -0.6716568], [0.6479398, -0.7195675], [0.64160264, -0.73291844],
+                [0.63410354, -0.7447934]]),
+        ] {
+            let sampler = SamplerKind::from_name(name).unwrap();
+            let sigmas = sampler.schedule(6, |n| {
+                assert_eq!(n, 7);
+                vec![1.0, 0.93, 0.74, 0.52, 0.28, 0.12, 0.04, 0.0]
+            });
+            let guider = CFGGuider { sampler, ..Default::default() };
+            let mut model = Probe(Vec::new());
+            let out = guider.sample(&mut model, &(), None, &[0.85], &[-0.55], &sigmas, &geo).unwrap();
+            model.0.push([out.final_video_latent[0], out.final_audio_latent[0]]);
+            assert_eq!(model.0.len(), expected.len());
+            for (actual, reference) in model.0.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((actual - reference).abs() < 1e-6, "{name}: {actual} vs {reference}");
+            }
+            let mut model = Probe(Vec::new());
+            let one = guider.sample(&mut model, &(), None, &[0.85], &[-0.55], &[1.0, 0.0], &geo).unwrap();
+            assert_eq!(model.0.len(), 1);
+            assert!((one.final_video_latent[0] - 0.6016427).abs() < 1e-6);
+            assert!((one.final_audio_latent[0] + 0.38929823).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn test_res4lyf_and_unipc_solvers_and_schedulers_converge_across_dual_stream() {
         let schedulers = [
             SchedulerKind::Simple,
@@ -3320,16 +3368,20 @@ mod tests {
             let res = guider
                 .sample(&mut m, &3.0, Some(&1.0), &[0.8; 4], &[-0.6; 2], &sigmas, &geo)
                 .unwrap();
+            // UniPC stops at sigma 0.001, retaining a fraction of the input noise.
+            let residual = if solver == SamplerKind::UniPc { 0.001 } else { 0.0 };
+            let video = 5.0 + residual * 0.8 / (1.0 - residual);
+            let audio = 2.5 + residual * (-0.6 / 6.0) / (1.0 - residual);
             for &v in &res.final_video_latent {
                 assert!(
-                    (v - 5.0).abs() < 1e-3,
-                    "solver {solver:?} video expected 5.0, got {v}"
+                    (v - video).abs() < 1e-3,
+                    "solver {solver:?} video expected {video}, got {v}"
                 );
             }
             for &a in &res.final_audio_latent {
                 assert!(
-                    (a - 2.5).abs() < 1e-3,
-                    "solver {solver:?} audio expected 2.5, got {a}"
+                    (a - audio).abs() < 1e-3,
+                    "solver {solver:?} audio expected {audio}, got {a}"
                 );
             }
         }

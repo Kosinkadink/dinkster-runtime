@@ -1097,6 +1097,7 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
     fn sequence_velocity<'a>(
         &'a mut self,
         _peers: &'a mut [&mut dyn DiffusionModel],
+        _config: dinkster_nn::Usp2dConfig,
         _shape: DiffusionTensorShape,
         _aud_t: usize,
         _conditions: &[&DiffusionConditioning],
@@ -2135,7 +2136,7 @@ fn sample_with_ranks(
     }
 
     let mut resident = model.num_resident_blocks();
-    let forward: Box<SequenceVelocity<'_>> = if mode == MultiGpuDiffusionMode::Sequence {
+    let forward: Box<SequenceVelocity<'_>> = if mode.is_sequence() {
         if peers.is_empty() {
             bail!("Sequence splitting requires at least two ranks");
         }
@@ -2152,7 +2153,12 @@ fn sample_with_ranks(
         let conditions: Vec<_> = std::iter::once(pos_cond)
             .chain(tagged_neg.as_ref())
             .collect();
-        model.sequence_velocity(peers, shape, eff_aud_t, &conditions)?
+        let ranks = peers.len() + 1;
+        let config = match mode {
+            MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8)?,
+            _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false)?,
+        };
+        model.sequence_velocity(peers, config, shape, eff_aud_t, &conditions)?
     } else {
         Box::new(|primary, secondary, sigma, cond| {
             if shape.b == 1 && cond.is_uncond_lane {

@@ -1,6 +1,39 @@
 use super::*;
 use dinkster_nn::runtime_ext::ContextFuseKind;
 
+#[test]
+fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
+    use MultiGpuDiffusionMode::{Auto, Sequence};
+
+    let split = |mode, count, windows, controls| {
+        preferred_sequence_split(mode, count, crate::minimax_h3::NUM_HEADS, windows, controls)
+    };
+    for (available, expected) in [
+        (1, (Auto, 1)),
+        (2, (Sequence, 2)),
+        (3, (Sequence, 2)),
+        (16, (Sequence, 8)),
+    ] {
+        assert_eq!(split(Sequence, available, false, false), expected);
+    }
+    assert_eq!(preferred_sequence_split(Sequence, 3, 24, false, false), (Sequence, 3));
+    assert_eq!(split(Sequence, 2, true, false), (Auto, 2));
+    assert_eq!(split(Sequence, 2, false, true), (Auto, 2));
+    assert_eq!(split(Auto, 2, false, false), (Auto, 2));
+    let connected = direct_sequence_ranks(4, |a, b| (a, b) != (0, 3));
+    assert_eq!(split(Sequence, connected, false, false), (Sequence, 2));
+    for name in ["ring", "ring_fp8"] {
+        let mode = MultiGpuDiffusionMode::parse(name).unwrap();
+        assert_eq!(split(mode, connected, false, false), (mode, 3));
+        let isolated = direct_sequence_ranks(4, |a, b| (a, b) != (1, 0));
+        assert_eq!(split(mode, isolated, false, false), (Auto, 1));
+        assert_eq!(split(mode, 3, false, false), (mode, 3));
+        assert_eq!(split(mode, 1, false, false), (Auto, 1));
+        assert_eq!(split(mode, 2, true, false), (Auto, 2));
+        assert_eq!(split(mode, 2, false, true), (Auto, 2));
+    }
+}
+
 struct Rank {
     index: usize,
     controlled: bool,
@@ -9,6 +42,7 @@ struct Rank {
     preparations: usize,
     start: usize,
     active: bool,
+    mesh: Option<(usize, usize, bool)>,
 }
 
 impl ParkableStage for Rank {
@@ -40,10 +74,12 @@ impl DiffusionModel for Rank {
     fn sequence_velocity<'a>(
         &'a mut self,
         peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
         shape: DiffusionTensorShape,
         aud_t: usize,
         _: &[&DiffusionConditioning],
     ) -> Result<Box<SequenceVelocity<'a>>> {
+        self.mesh = Some((config.ulysses_degree, config.ring_degree, config.p2p_fp8));
         let [peer] = peers else {
             bail!("expected two ranks")
         };
@@ -215,6 +251,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
             preparations: 0,
             start: 0,
             active: false,
+            mesh: None,
         };
         Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
     })?;
@@ -348,6 +385,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         preparations: 0,
         start: 0,
         active: false,
+        mesh: None,
     };
     let (mut reference, mut first, mut second) = (rank(), rank(), rank());
     let guider = CFGGuider {
@@ -381,6 +419,11 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
     assert!(!reference.active && !first.active && !second.active);
     assert_eq!(first.calls, reference.calls);
     assert_eq!(second.calls, reference.calls);
+    assert_eq!(first.mesh, Some((2, 1, false)));
+    for (name, fp8) in [("ring", false), ("ring_fp8", true)] {
+        run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::parse(name)?)?;
+        assert_eq!(first.mesh, Some((1, 2, fp8)));
+    }
     assert_eq!(result.final_video_latent, expected.final_video_latent);
     assert_eq!(result.final_audio_latent, expected.final_audio_latent);
     Ok(())
@@ -398,6 +441,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     let cond = DiffusionConditioning::default();
     let mut sample = |guider: &CFGGuider<'_>| {
         pool.sample_f32(
+            2,
             MultiGpuDiffusionMode::Guidance,
             guider,
             vec![0.4; 24],
@@ -409,6 +453,10 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
             Some(&cond),
             &[],
             &[],
+            |count, split| {
+                assert_eq!((count, split), (2, "guidance"));
+                Ok(())
+            },
         )
     };
     let mut guider = CFGGuider {
@@ -444,6 +492,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     let cond = DiffusionConditioning::default();
     let mut sample = |cfg, controls: &[ControlSlotSpec]| {
         group.sample_f32(
+            2,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider { cfg_scale: cfg, sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -455,6 +504,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
             Some(&cond),
             &[],
             controls,
+            |_, _| Ok(()),
         ).map(|out| out.final_video_latent)
     };
     let base = sample(1., &[])?;
@@ -468,25 +518,30 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
 
 #[test]
 fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<()> {
-    let mut group = engine(2)?;
+    let mut group = engine(4)?;
     group.family_kind = DiffusionFamilyKind::MiniMaxH3;
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     group.secondary_per_t = (2, 1);
     let cond = DiffusionConditioning::default();
-    for (length, warmup, cfg, peer) in [
-        (39, 1, 1.0, true),
-        (39, 3, 2.0, false),
-        (39, 4, 2.0, false),
-        (56, 0, 2.0, false),
-        (73, 0, 2.0, false),
-        (0, 0, 1.000002, true),
-        (0, 0, 1.0000005, false),
-        (39, 2, 1.0, true),
+    for (granted, length, warmup, cfg, peer) in [
+        (4, 39, 1, 1.0, true),
+        (4, 0, 0, 2.0, true),
+        (2, 39, 1, 1.0, true),
+        (1, 39, 1, 1.0, false),
+        (2, 39, 3, 2.0, false),
+        (2, 39, 4, 2.0, false),
+        (2, 56, 0, 2.0, false),
+        (2, 73, 0, 2.0, false),
+        (2, 0, 0, 1.000002, true),
+        (1, 0, 0, 1.000002, false),
+        (2, 0, 0, 1.0000005, false),
+        (2, 39, 2, 1.0, true),
     ] {
         let layers = (length > 0).then(|| {
             WindowPlanLayer::minimax_h3_real_frames(length, 22, ContextFuseKind::Pyramid, warmup, 5)
         });
         group.sample_f32(
+            granted,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider {
                 cfg_scale: cfg,
@@ -502,13 +557,18 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
             Some(&cond),
             layers.as_slice(),
             &[],
+            |count, split| {
+                assert_eq!(count, if peer { 2 } else { 1 });
+                assert_eq!(split, if !peer { "single" } else if length > 0 { "window" } else { "guidance" });
+                Ok(())
+            },
         )?;
         group.workgroup.with_ranks(|ranks| {
             for (index, rank) in ranks.iter_mut().enumerate() {
                 let probe = (rank.model.as_mut() as &mut dyn std::any::Any)
                     .downcast_mut::<Rank>()
                     .unwrap();
-                let expected = index == 0 || peer;
+                let expected = index == 0 || (index == 1 && peer);
                 assert_eq!(probe.preparations, usize::from(expected));
                 assert_eq!(!probe.calls.is_empty(), expected);
                 probe.preparations = 0;
@@ -523,6 +583,9 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
 #[test]
 fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
     let mut resident = engine(2)?;
+    resident.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    resident.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    resident.secondary_per_t = (2, 1);
     let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;
     let rank = || Rank {
         index: 0,
@@ -532,6 +595,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         preparations: 0,
         start: 0,
         active: false,
+        mesh: None,
     };
     let shape = DiffusionTensorShape {
         b: 1,
@@ -577,6 +641,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         let reference = run(&mut [&mut single])?;
         assert_eq!(single.calls.iter().any(|call| call.3), warmup > 0);
         let sampled = resident.sample_f32(
+            2,
             mode,
             &guider,
             vec![0.4; 136],
@@ -588,6 +653,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
             Some(&cond),
             &layers,
             &[],
+            |_, _| Ok(()),
         )?;
         assert_eq!(sampled.final_video_latent, reference.final_video_latent);
         assert_eq!(sampled.final_audio_latent, reference.final_audio_latent);

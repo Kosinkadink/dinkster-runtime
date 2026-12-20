@@ -5,7 +5,7 @@ backend-path = ["scripts"]
 
 [project]
 name = "dinkster-runtime"
-version = "0.1.0"
+version = "0.1.6"
 description = "Native Rust and CUDA unified inference engine for Diffusion (DiT/UNet), 2D/3D VAEs, and 4-bit Multimodal VLMs/LLMs"
 readme = "README.md"
 license = { text = "Apache-2.0" }

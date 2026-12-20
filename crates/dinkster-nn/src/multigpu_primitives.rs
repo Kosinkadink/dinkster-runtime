@@ -1016,8 +1016,26 @@ impl Usp2dConfig {
         let hkv_local = hkv.div_ceil(u);
         let slot_bf16 = b * s_ring * hq_local.max(hkv_local) * head_dim * 2;
         let slot_u_out = b * s_local * hq * head_dim * 2;
-        let slot_need = align256(slot_bf16.max(slot_u_out) + 4096);
+        // Each FP8 ring slot holds both K and V, including one scale per vector.
+        // The receiver rounds the midpoint down to a 256-byte boundary.
+        let ring_pair = if self.p2p_fp8 && self.ring_degree > 1 {
+            2 * align256(p2p_fp8_packed_bytes(b * s_ring * hkv_local, head_dim))
+        } else {
+            0
+        };
+        let slot_need = align256(slot_bf16.max(slot_u_out) + 4096).max(ring_pair);
         (self.peer_slots() * slot_need).max(16 << 20)
+    }
+}
+
+#[test]
+fn fp8_ring_fits_both_scaled_payloads_after_partition_padding() {
+    for (u, r, batch, seq) in [(1, 2, 1, 499), (2, 2, 3, 1013)] {
+        let cfg = Usp2dConfig::new(u, r, true).unwrap();
+        let cap = cfg.required_large_cap_bytes(batch, seq, 56, 56, 128);
+        let half = (cap / cfg.peer_slots() / 2) & !255;
+        let vectors = batch * seq.div_ceil(u * r) * 56;
+        assert!(half >= vectors * (128 + 4));
     }
 }
 
