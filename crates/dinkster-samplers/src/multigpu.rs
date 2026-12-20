@@ -1,18 +1,6 @@
-//! Native Rust Multi-GPU Diffusion Workgroup (`dinkster-samplers::multigpu`).
-//.
-//! Persistent Multi-GPU Diffusion Execution Modes:
-//! - **`MultiGpuDiffusionMode::Guidance` (Split-CFG / Conditioning-Lane Parallelism, `2..=K` GPUs)**:
-//!   Evaluates positive, negative, and regional conditioning lanes simultaneously on independent
-//!   persistent GPU worker threads (`0` inter-process pickle IPC, `0` per-job model eviction).
-//! - **`MultiGpuDiffusionMode::Window` (Joint-Window Scatter + Single Failure-Aware Packed Gather)**:
-//!   Partitions `CompositeWindowPlan::windows_for_step(step_idx)` across `P` persistent GPU ranks,
-//!   propagates rank failure flags in slot 0 (`PackedRankWindowResponse::status_ok`),
-//!   and performs deterministic canonical `0..W` `FP32` accumulate-then-normalize fusion!
-//! - **`MultiGpuDiffusionMode::Sequence` (2/4-Rank Ulysses Sequence Parallelism)**:
-//!   Shards sequence tokens `S / P` across `P` GPUs and performs P2P `AllToAll` `(S/P, H, D) <-> (S, H/P, D)`
-//!   around FlashAttention-2 inside `dinkster-models`.
-//! - **`MultiGpuDiffusionMode::Auto`**: Prioritizes active windows, then split guidance,
-//!   then single-rank evaluation. Sequence splitting requires explicit selection.
+//! Persistent diffusion workers. Automatic dispatch prefers windows, then split
+//! guidance, then one rank. Sequence splitting requires an explicit request:
+//! Ulysses exchanges heads, while Ring circulates key/value shards.
 
 use crate::LatentGeometry;
 use anyhow::{bail, Context, Result};
@@ -27,14 +15,19 @@ pub enum MultiGpuDiffusionMode {
     Guidance,
     Window,
     Sequence,
+    Ring { fp8: bool },
 }
 
 impl MultiGpuDiffusionMode {
+    pub fn is_sequence(self) -> bool {
+        matches!(self, Self::Sequence | Self::Ring { .. })
+    }
+
     /// Windows change the prediction. Evaluate both guidance lanes per window;
     /// global sequence splitting cannot represent per-window positions.
     pub fn with_windows(self, active: bool) -> Result<Self> {
         match (self, active) {
-            (Self::Sequence, true) => bail!("Sequence splitting cannot run with active windows"),
+            (mode, true) if mode.is_sequence() => bail!("Sequence splitting cannot run with active windows"),
             (_, true) => Ok(Self::Window),
             (_, false) => Ok(self),
         }
@@ -46,6 +39,8 @@ impl MultiGpuDiffusionMode {
             "guidance" | "cfg" | "split_cfg" => Self::Guidance,
             "window" | "windows" | "tile" | "multidiffusion" | "context_windows" => Self::Window,
             "sequence" | "ulysses" => Self::Sequence,
+            "ring" => Self::Ring { fp8: false },
+            "ring_fp8" => Self::Ring { fp8: true },
             _ => bail!("Unsupported mgpu_mode '{s}'"),
         })
     }
@@ -56,6 +51,8 @@ impl MultiGpuDiffusionMode {
             Self::Guidance => "guidance",
             Self::Window => "window",
             Self::Sequence => "sequence",
+            Self::Ring { fp8: false } => "ring",
+            Self::Ring { fp8: true } => "ring_fp8",
         }
     }
 }

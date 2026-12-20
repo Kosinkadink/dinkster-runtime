@@ -59,7 +59,7 @@ use std::time::Instant;
 const HIDDEN_SIZE: usize = 5376;
 const NUM_LAYERS: usize = 50;
 const REFINER_LAYERS: usize = 2;
-pub(crate) const NUM_HEADS: usize = 56;
+pub const NUM_HEADS: usize = 56;
 const HEAD_DIM: usize = 128;
 const ATTN_INNER: usize = NUM_HEADS * HEAD_DIM; // 7168
 const QKV_DIM: usize = ATTN_INNER * 3; // 21504

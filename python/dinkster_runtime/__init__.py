@@ -39,12 +39,13 @@ from .patcher import (
     cuda_visible_device_count,
     decode_minimax_image_vae,
     hold_host_weights,
+    host_weight_bytes_by_model,
     load_dinkster_model,
     minimax_decode_layout,
     patch_dinkster_model,
 )
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 __all__ = [
     "BlockGraphBuilder",
@@ -84,6 +85,7 @@ __all__ = [
     "cuda_visible_device_count",
     "decode_minimax_image_vae",
     "hold_host_weights",
+    "host_weight_bytes_by_model",
     "find_dinkster_cli_binary",
     "load_dinkster_model",
     "minimax_decode_layout",

@@ -5172,6 +5172,7 @@ impl FluxMultiGpuEngine {
                 }
                 Ok(vp)
             }
+            MultiGpuDiffusionMode::Ring { .. } => bail!("Flux does not support ring attention"),
             MultiGpuDiffusionMode::Auto => unreachable!(),
         }
     }

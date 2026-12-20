@@ -89,6 +89,8 @@ def _find_ffi_library() -> Path:
 
 _HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
 _CANCEL_PROBE = ctypes.CFUNCTYPE(ctypes.c_bool)
+_STEP_PROGRESS = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_size_t)
+_DISPATCH = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_char_p)
 
 
 class _H3Image(ctypes.Structure):
@@ -211,6 +213,12 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_qwen3vl_vision_layout.restype = ctypes.c_size_t
         lib.dk_diffusion_factor_owners.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.dk_diffusion_factor_owners.restype = ctypes.c_void_p
+        lib.dk_diffusion_mapped_bytes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
+        lib.dk_diffusion_mapped_bytes.restype = ctypes.c_int32
+        lib.dk_diffusion_park_rank.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.dk_diffusion_park_rank.restype = ctypes.c_size_t
+        lib.dk_qwen3vl_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
+        lib.dk_qwen3vl_mapped_vmm_bytes.restype = ctypes.c_size_t
         for fn in (lib.dk_diffusion_weight_owners, lib.dk_qwen3vl_weight_owners, lib.dk_qwen3vl_vision_owners):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = ctypes.c_void_p
@@ -221,6 +229,8 @@ def _get_ffi() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
         ]
         lib.dk_host_weights_hold.restype = ctypes.c_void_p
+        lib.dk_host_weight_bytes_by_group.argtypes = lib.dk_host_weights_hold.argtypes
+        lib.dk_host_weight_bytes_by_group.restype = None
         lib.dk_h3_host_layout.argtypes = [
             ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t),
         ]
@@ -840,7 +850,7 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_sampling_ranks_v2.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_cancel_v8.argtypes = [
+    lib.dk_sample_conditioned_av_f32_with_events_v9.argtypes = [
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
@@ -848,9 +858,9 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.POINTER(_H3Control), ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t,
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
-        floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE,
+        floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH,
     ]
-    lib.dk_sample_conditioned_av_f32_with_cancel_v8.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_events_v9.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5379,6 +5389,25 @@ class _MultiGpuDiffusionEngine(_AssignedDiffusionEngine):
             _raise_last_err(self._lib, name)
 
 
+def host_weight_bytes_by_model(models: Sequence[object]) -> list[int]:
+    """Count shared checkpoint pages once and private adapter factors per model."""
+    groups = []
+    indices = []
+    for index, model in enumerate(models):
+        for group in (getattr(model, "_weight_owners", None), getattr(model, "_vision_owners", None),
+                      *getattr(model, "_factor_owners", ())):
+            if group:
+                groups.append(group)
+                indices.append(index)
+    owners = (ctypes.c_void_p * len(groups))(*groups)
+    sizes = (ctypes.c_size_t * len(groups))()
+    _get_ffi().dk_host_weight_bytes_by_group(owners, len(groups), sizes)
+    totals = [0] * len(models)
+    for index, size in zip(indices, sizes, strict=True):
+        totals[index] += size
+    return totals
+
+
 @contextmanager
 def hold_host_weights(
     models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder | DinksterMiniMaxFrameEncoder
@@ -5487,6 +5516,24 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         if adapters:
             self._track_factors()
 
+    def mapped_bytes_by_rank(self) -> tuple[int, ...]:
+        with self._lock:
+            if not self._handle:
+                return ()
+            sizes = (ctypes.c_size_t * self.num_gpus)()
+            if self._lib.dk_diffusion_mapped_bytes(self._handle, sizes, self.num_gpus):
+                _raise_last_err(self._lib, "dk_diffusion_mapped_bytes")
+            return tuple(sizes)
+
+    def park_rank(self, rank: int) -> int:
+        with self._lock:
+            if not self._handle:
+                return 0
+            freed = self._lib.dk_diffusion_park_rank(self._handle, rank)
+            if freed == ctypes.c_size_t(-1).value:
+                _raise_last_err(self._lib, "dk_diffusion_park_rank")
+            return freed
+
     def _track_factors(self) -> None:
         for rank in range(len(self._factor_owners), self.num_gpus):
             group = self._lib.dk_diffusion_factor_owners(self._handle, rank)
@@ -5532,6 +5579,8 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         positive_audio: tuple[memoryview, ...] = (), negative_audio: tuple[memoryview, ...] = (),
         prefix: tuple[memoryview, memoryview] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        dispatch: Callable[[int, str], None] | None = None,
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule."""
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
@@ -5601,8 +5650,21 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 probe_error = exc
                 return True
 
+        def report(index: int, value: int | bytes) -> bool:
+            nonlocal probe_error
+            try:
+                if isinstance(value, bytes):
+                    if dispatch is not None:
+                        dispatch(index, value.decode())
+                elif progress is not None:
+                    progress(index, value)
+                return True
+            except BaseException as exc:
+                probe_error = exc
+                return False
+
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_cancel_v8(
+            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v9(
                 self._handle, self.num_gpus if granted_devices is None else granted_devices,
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
@@ -5610,11 +5672,13 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
                 _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
+                _STEP_PROGRESS(report) if progress is not None else _STEP_PROGRESS(),
+                _DISPATCH(report) if dispatch is not None else _DISPATCH(),
             )
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_cancel_v8")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v9")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
@@ -5890,6 +5954,18 @@ class DinksterMiniMaxAudioVaeDecoder:
 
 class DinksterMiniMaxFrameEncoder:
     """Encode guide images without loading the video decoder."""
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        return self._lib.dk_minimax_video_vae_mapped_vmm_bytes(self._handle) if self.close.alive else 0
+
+    def park_to_host(self) -> int:
+        if not self.close.alive:
+            return 0
+        freed = ctypes.c_size_t()
+        if self._lib.dk_minimax_video_vae_park_to_host(self._handle, ctypes.byref(freed)):
+            _raise_last_err(self._lib, "dk_minimax_video_vae_park_to_host")
+        return freed.value
 
     @staticmethod
     def host_capacities(checkpoint: str | Path) -> tuple[int, int]:
@@ -6216,6 +6292,10 @@ class DinksterQwen3VlEncoder:
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode_with_prefix")
         return out
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        return self._lib.dk_qwen3vl_mapped_vmm_bytes(self._handle) if self._handle else 0
 
     def park_to_host(self) -> int:
         freed = ctypes.c_size_t(0)

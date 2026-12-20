@@ -1818,6 +1818,37 @@ pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *m
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
+    h: &mut DkDiffusionHandle,
+    bytes: *mut usize,
+    count: usize,
+) -> i32 {
+    if bytes.is_null() || count != h.engine.world_size() {
+        return -1;
+    }
+    match h.engine.mapped_bytes_by_rank(std::slice::from_raw_parts_mut(bytes, count)) {
+        Ok(()) => 0,
+        Err(error) => {
+            set_err(&error);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank: usize) -> usize {
+    h.engine.park_rank(rank).unwrap_or_else(|error| {
+        set_err(&error);
+        usize::MAX
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_mapped_vmm_bytes(h: &DkQwen3VlEncoderHandle) -> usize {
+    h.engine.mapped_vmm_bytes() + h.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
     match h.engine.factor_owner(rank) {
         Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
@@ -1861,6 +1892,44 @@ pub unsafe extern "C" fn dk_qwen3vl_vision_layout(checkpoint: *const c_char, lay
 #[no_mangle]
 pub unsafe extern "C" fn dk_weight_owners_destroy(h: *mut DkWeightOwners) {
     drop(Box::from_raw(h));
+}
+
+/// Attribute shared backing to its first live group without pinning it for admission.
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_weight_bytes_by_group(
+    owners: *const *const DkWeightOwners, count: usize, bytes: *mut usize,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for (index, &group) in std::slice::from_raw_parts(owners, count).iter().enumerate() {
+        *bytes.add(index) = (*group).0.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|owner| seen.insert(Arc::as_ptr(owner).cast::<()>()))
+            .map(|owner| owner.held_host_bytes())
+            .sum();
+    }
+}
+
+#[test]
+fn host_snapshot_counts_shared_checkpoint_once_and_drops_expired_factors() {
+    fn weights(bytes: usize) -> Arc<dyn dinkster_hal::HostWeightOwner> {
+        let host = dinkster_nn::shared_host::SharedHostWeights::new(&[bytes]);
+        let buffer = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap();
+        host.set_host_block(0, bytes, buffer);
+        host
+    }
+    let base = weights(4 << 20);
+    let factors = weights(2 << 20);
+    let first = DkWeightOwners(vec![Arc::downgrade(&base)]);
+    let second = DkWeightOwners(vec![Arc::downgrade(&base), Arc::downgrade(&factors)]);
+    let groups = [&first as *const _, &second as *const _];
+    let snapshot = || {
+        let mut sizes = [0; 2];
+        unsafe { dk_host_weight_bytes_by_group(groups.as_ptr(), groups.len(), sizes.as_mut_ptr()) };
+        sizes
+    };
+    assert_eq!(snapshot(), [4 << 20, 2 << 20]);
+    drop(factors);
+    assert_eq!(snapshot(), [4 << 20, 0]);
 }
 
 #[no_mangle]

@@ -2115,6 +2115,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
     fn sequence_velocity<'a>(
         &'a mut self,
         peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
         shape: DiffusionTensorShape,
         aud_t: usize,
         conditions: &[&DiffusionConditioning],
@@ -2122,7 +2123,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         if shape.b != 1 || shape.c != 24 || (aud_t > 0 && self.engine.is_image_model()) {
             bail!("Invalid MiniMax-H3 sequence input shape");
         }
-        let mut group = SequenceRanks::new(self, peers, |ranks, cfg| {
+        let mut group = SequenceRanks::new(self, peers, config, |ranks, cfg| {
             for rank in ranks.iter() {
                 if rank.engine.is_image_model() != ranks[0].engine.is_image_model()
                     || !rank.fun_slots.is_empty()

@@ -16,9 +16,9 @@ impl<'a, M: DiffusionModel> SequenceRanks<'a, M> {
     pub fn new(
         first: &'a mut M,
         peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
         capacity: impl FnOnce(&mut [&mut M], dinkster_nn::Usp2dConfig) -> Result<usize>,
     ) -> Result<Self> {
-        let config = dinkster_nn::Usp2dConfig::new(peers.len() + 1, 1, false)?;
         let mut models = vec![first];
         for peer in peers {
             models.push(
@@ -55,7 +55,7 @@ fn split_guidance<T>(
     has_windows: bool,
 ) -> Result<Option<&T>> {
     match mode.with_windows(has_windows)? {
-        MultiGpuDiffusionMode::Sequence | MultiGpuDiffusionMode::Window => Ok(None),
+        MultiGpuDiffusionMode::Sequence | MultiGpuDiffusionMode::Ring { .. } | MultiGpuDiffusionMode::Window => Ok(None),
         MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
             Ok(negative.filter(|_| workers >= 2 && (cfg_scale - 1.0).abs() > 1e-6))
         }
@@ -64,18 +64,20 @@ fn split_guidance<T>(
 
 /// Auto already prioritizes windows over guidance. Only a compatible sequence
 /// request overrides it; a hint cannot discard controls or window positions.
-pub fn preferred_av_split(
+pub fn preferred_sequence_split(
     requested: MultiGpuDiffusionMode,
     available: usize,
+    heads: usize,
     windowed: bool,
     controlled: bool,
 ) -> (MultiGpuDiffusionMode, usize) {
-    if requested == MultiGpuDiffusionMode::Sequence && !windowed && !controlled {
+    if requested.is_sequence() && !windowed && !controlled {
         let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
-        if let Some(count) = (2..=limit)
-            .rev()
-            .find(|&n| crate::minimax_h3::NUM_HEADS.is_multiple_of(n))
-        {
+        // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
+        if matches!(requested, MultiGpuDiffusionMode::Ring { .. }) && limit >= 2 {
+            return (requested, limit);
+        }
+        if let Some(count) = (2..=limit).rev().find(|&n| heads.is_multiple_of(n)) {
             return (requested, count);
         }
     }
@@ -84,16 +86,14 @@ pub fn preferred_av_split(
 
 /// Auto selects window dispatch even when the configured window covers the clip.
 /// Only joint steps can distribute windows; sequential carry stays on rank zero.
-pub fn automatic_av_ranks(
-    shape: DiffusionTensorShape,
-    aud_t: usize,
+pub fn automatic_ranks(
+    window_plan: Option<&CompositeWindowPlan>,
     steps: usize,
     cfg: f32,
     has_negative: bool,
-    layers: &[WindowPlanLayer],
     available: usize,
 ) -> Result<usize> {
-    if layers.is_empty() {
+    let Some(plan) = window_plan else {
         let split = split_guidance(
             MultiGpuDiffusionMode::Auto,
             available,
@@ -102,20 +102,19 @@ pub fn automatic_av_ranks(
             false,
         )?;
         return Ok(1 + usize::from(split.is_some()));
+    };
+    let mut ranks = 1;
+    if plan.is_active() && available > 1 {
+        // Window counts can change when the context schedule shifts between steps.
+        let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
+        for step in plan.warmup_config().sequential_steps..steps {
+            ranks = ranks.max(plan.windows_for_step(step)?.len());
+            if ranks >= limit {
+                return Ok(limit);
+            }
+        }
     }
-    let plan = CompositeWindowPlan::compile(
-        FamilyMediaDescriptor::minimax_h3_av(),
-        shape.to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
-        aud_t,
-        layers.to_vec(),
-    )?;
-    Ok(
-        if plan.is_active() && plan.warmup_config().sequential_steps < steps {
-            available
-        } else {
-            1
-        },
-    )
+    Ok(ranks)
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -461,6 +460,26 @@ impl UniversalMultiGpuEngine {
         &self.host_weights
     }
 
+    pub fn mapped_bytes_by_rank(&mut self, bytes: &mut [usize]) -> Result<()> {
+        if bytes.len() != self.world_size() {
+            bail!("Expected one device counter per diffusion rank");
+        }
+        self.workgroup.with_ranks(|ranks| {
+            for (counter, rank) in bytes.iter_mut().zip(ranks) {
+                *counter = rank.model.mapped_vmm_bytes();
+            }
+            Ok(())
+        })
+    }
+
+    pub fn park_rank(&mut self, index: usize) -> Result<usize> {
+        self.workgroup.with_ranks(|ranks| {
+            let rank = ranks.get_mut(index).context("Unknown diffusion rank")?;
+            rank.model.backend().bind_thread();
+            rank.model.park_to_host()
+        })
+    }
+
     /// Unlike checkpoint pages, each replica owns its own packed LoRA factors.
     pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         self.workgroup.with_ranks(|ranks| {
@@ -618,7 +637,7 @@ impl UniversalMultiGpuEngine {
         if secondary_len != Some(secondary.len()) {
             bail!("Secondary input length does not match the model and audio duration");
         }
-        if mode == MultiGpuDiffusionMode::Sequence {
+        if mode.is_sequence() {
             bail!("Sequence splitting requires an exclusive sample_f32 call");
         }
         let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
@@ -684,6 +703,7 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
         controls: &[ControlSlotSpec],
+        on_dispatch: impl FnOnce(usize, &str) -> Result<()>,
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -691,26 +711,39 @@ impl UniversalMultiGpuEngine {
         if !(1..=self.world_size()).contains(&granted) {
             bail!("Sampling grant must select a nonempty subset of the resident ranks");
         }
-        let active = if matches!(mode, MultiGpuDiffusionMode::Auto)
-            && self.family_kind == DiffusionFamilyKind::MiniMaxH3
-        {
-            automatic_av_ranks(
-                shape,
-                aud_t,
+        let active = if matches!(mode, MultiGpuDiffusionMode::Auto) {
+            let plan = (!window_layers.is_empty())
+                .then(|| self.window_plan(shape, aud_t, window_layers))
+                .transpose()?;
+            automatic_ranks(
+                plan.as_ref(),
                 sigmas.len().saturating_sub(1),
                 guider.cfg_scale,
                 neg_cond.is_some(),
-                window_layers,
                 granted,
             )?
         } else {
             granted
         };
         let mut result = self.workgroup.with_active_ranks(active, |ranks| {
+            let split = if ranks.len() == 1 {
+                "single"
+            } else if !window_layers.is_empty() {
+                "window"
+            } else if mode.is_sequence() {
+                mode.as_str()
+            } else {
+                "guidance"
+            };
+            on_dispatch(ranks.len(), split)?;
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
             // Idle replicas have no grant for this job. Scope hints and control
             // weights to the same loan as the sampler, including failed loads.
             let loaded = models.iter_mut().try_for_each(|model| -> Result<()> {
+                if model.is_parked() {
+                    model.backend().bind_thread();
+                    model.resume_on_gpu(0)?;
+                }
                 if !controls.is_empty() {
                     model.backend().bind_thread();
                     model.attach_control_slots(controls.to_vec())?;
