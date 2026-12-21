@@ -2551,6 +2551,7 @@ impl WindowsReader {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 
         fn fill(file: &File, mut dst: &mut [u8], mut offset: usize) -> bool {
+            let _read = dinkster_hal::HostInterval::new("seek", dst.len());
             while !dst.is_empty() {
                 match file.seek_read(dst, offset as u64) {
                     Ok(0) | Err(_) => return false,
@@ -2742,7 +2743,14 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
             let offset = addr.checked_sub(m.addr)?;
             (offset.checked_add(src.len())? <= m.used.len).then(|| (m.file.clone(), offset))
         });
-        range.is_some_and(|(file, offset)| file.read(dst, offset))
+        range.is_some_and(|(file, offset)| {
+            let _read = dinkster_hal::HostInterval::new("range", dst.len());
+            let ok = file.read(dst, offset);
+            if !ok {
+                eprintln!("dkfallback {}", dst.len());
+            }
+            ok
+        })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

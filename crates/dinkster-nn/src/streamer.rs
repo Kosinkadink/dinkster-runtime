@@ -1436,9 +1436,12 @@ impl BlockStreamer {
                 let mut packed = Vec::with_capacity(num_blocks);
                 for (i, &cap) in block_caps_bytes.iter().enumerate() {
                     backend.check_cancelled()?;
+                    let _load = dinkster_hal::HostInterval::new("cold", cap);
                     let mut buf = AccountedHostBuffer::for_repack(cap)?;
                     let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap]);
+                    let packing = dinkster_hal::HostInterval::new("pack", cap);
                     let spec = pack_into_pinned(i, &mut sw)?;
+                    drop(packing);
                     block_ops.lock().unwrap()[i] = sw.take_ops();
                     merge_linear_shapes(sw.take_linear_shapes());
                     let len = sw.len();

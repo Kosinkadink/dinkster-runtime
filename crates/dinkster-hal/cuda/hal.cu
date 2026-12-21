@@ -2442,6 +2442,8 @@ static bool can_stage(cudaStream_t stream) {
 }
 
 int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpinned, size_t bytes, void* stream) {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration waiting{}, copying{}, submitting{};
     if (bytes == 0) return 0;
     if (!ctx || !dst_dev || !src_unpinned) return -1;
     std::lock_guard<std::mutex> lk(ctx->stage_ring_mu);
@@ -2449,6 +2451,7 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
     if (!can_stage(st)) return -5;
     if (!ensure_stage_slot(ctx, 0)) {
         // The caller can reuse pageable storage as soon as we return.
+        fprintf(stderr, "dkstagefallback %zu\n", bytes);
         if (dk_memcpy_h2d_async(dst_dev, src_unpinned, bytes, st) != 0) return -3;
         return cudaStreamSynchronize(st) == cudaSuccess ? 0 : -4;
     }
@@ -2463,10 +2466,15 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
             }
         }
         if (ctx->stage_ring_slot_used[slot]) {
+            auto start = Clock::now();
             if (cudaEventSynchronize(ctx->stage_ring_ev[slot]) != cudaSuccess) return -2;
+            waiting += Clock::now() - start;
             ctx->stage_ring_slot_used[slot] = false;
         }
+        auto start = Clock::now();
         memcpy(ctx->stage_ring_buf[slot], static_cast<const uint8_t*>(src_unpinned) + off, n);
+        auto ready = Clock::now();
+        copying += ready - start;
         if (cudaMemcpyAsync(
                 static_cast<uint8_t*>(dst_dev) + off,
                 ctx->stage_ring_buf[slot],
@@ -2479,9 +2487,18 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
             cudaStreamSynchronize(st);
             return -4;
         }
+        submitting += Clock::now() - ready;
         ctx->stage_ring_slot_used[slot] = true;
         ctx->stage_ring_cursor = (slot + 1) % DkCudaContext::STAGE_RING_SLOTS;
         off += n;
+    }
+    if (bytes >= (1 << 20)) {
+        using namespace std::chrono;
+        fprintf(stderr, "dkstage %zu %lld %lld %lld %lld\n", bytes,
+            (long long)duration_cast<microseconds>(waiting).count(),
+            (long long)duration_cast<microseconds>(copying).count(),
+            (long long)duration_cast<microseconds>(submitting).count(),
+            (long long)duration_cast<microseconds>(system_clock::now().time_since_epoch()).count());
     }
     return 0;
 }
