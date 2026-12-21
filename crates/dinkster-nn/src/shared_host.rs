@@ -1522,16 +1522,30 @@ mod tests {
         let block = 2 << 20;
         let ckpt = make_temp_ckpt("retention", 3, block, 0x37);
         be.set_host_staging_bytes(0, 2 * block);
-        let load = |key| {
+        let load = |key, headroom| {
             BlockStreamer::build_streaming_from_checkpoint(
-                &be, &ckpt, key, &[block; 3], 0, |st, i, sw| {
+                &be, &ckpt, key, &[block; 3], headroom, |st, i, sw| {
                     sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
                     Ok(())
                 },
             ).unwrap().1
         };
-        let base = load("test.base");
-        let control = load("test.control");
+        let resident = load("test.resident", 0);
+        assert_eq!(resident.num_resident(), 3);
+        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 0);
+        assert_eq!(be.host_cache_bytes(), 2 * block);
+        drop(resident);
+
+        // A grant is a ceiling, not proof that the RAM is still available.
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(Some(pool.stats().held_host_bytes + block));
+        let pressured = load("test.pressure", usize::MAX);
+        pool.set_explicit_cap_bytes(None);
+        assert_eq!(pressured.shared_host_weights().unwrap().held_host_bytes(), 0);
+        drop(pressured);
+
+        let base = load("test.base", usize::MAX);
+        let control = load("test.control", usize::MAX);
         assert_eq!(base.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
         assert_eq!(control.shared_host_weights().unwrap().held_host_bytes(), 0);
         drop((base, control));

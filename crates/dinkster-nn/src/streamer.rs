@@ -944,7 +944,7 @@ impl BlockStreamer {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
-        let placed = arena.begin_load(avail)?;
+        let placed = arena.begin_load(avail, backend.host_cache_bytes() != usize::MAX)?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
 
@@ -1335,7 +1335,9 @@ impl BlockStreamer {
         }
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
-        let placed = arena.begin_load(if host_only { 0 } else { avail })?;
+        // The checkpoint repacker is installed only after this load succeeds.
+        let bounded = num_blocks > 1 && cache != usize::MAX;
+        let placed = arena.begin_load(if host_only { 0 } else { avail }, bounded)?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
         let whole_on_host = |i: usize| placed[i] == (0, true);
@@ -1380,7 +1382,6 @@ impl BlockStreamer {
 
         // Blocks with nothing resident are packed into their host buffers on the thread pool
         // while this thread packs the others through two pinned buffers onto the device.
-        let bounded = num_blocks > 1 && cache != usize::MAX;
         let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| !bounded && whole_on_host(i)).collect();
         // What each block's operations and linear shapes cover, as its pack call reports it.
         let block_ops: Mutex<Vec<Vec<(usize, usize, bool)>>> =
@@ -1433,6 +1434,8 @@ impl BlockStreamer {
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
                 let mut packed = Vec::with_capacity(num_blocks);
+                let pool = dinkster_hal::HostRamPool::global();
+                let scratch = block_caps_bytes.iter().max().unwrap().next_multiple_of(2 << 20);
                 for (i, &cap) in block_caps_bytes.iter().enumerate() {
                     backend.check_cancelled()?;
                     let mut buf = AccountedHostBuffer::for_repack(cap)?;
@@ -1446,7 +1449,12 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
-                    if backend.retain_host_block(buf.accounted_bytes()) {
+                    // Keep room for the next pack even if other processes or mapped
+                    // checkpoint pages consumed RAM since the grant was issued.
+                    if placed[i].0 < len
+                        && pool.compute_tier2_shortfall(scratch) == 0
+                        && backend.retain_host_block(buf.accounted_bytes())
+                    {
                         arena.shared_host().try_register_with_tier1(buf.inner());
                         arena.shared_host().set_accounted_block(i, len, buf);
                     }

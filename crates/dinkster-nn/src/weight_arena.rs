@@ -617,7 +617,7 @@ impl WeightArena {
     }
 
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
-        match self.plan_blocks_with_lookahead(avail_bytes, whole_lookahead) {
+        match self.plan_blocks(avail_bytes, whole_lookahead, self.stages_blocks()) {
             // With no block resident every byte streams either way. By operation a copy
             // waits for the operation that last read its pages and not for a whole block,
             // so a ring too short for two tails does not hold the copies up.
@@ -765,14 +765,11 @@ impl WeightArena {
     /// What stays resident in `avail_bytes` with whole tails streamed: the lowest tail limit
     /// that fits, then the pages left over handed to blocks at the limit, spread through
     /// the model.
-    fn plan_blocks(&self, avail_bytes: usize) -> Result<Plan> {
-        self.plan_blocks_with_lookahead(avail_bytes, self.whole_lookahead)
-    }
-
-    fn plan_blocks_with_lookahead(
+    fn plan_blocks(
         &self,
         avail_bytes: usize,
         whole_lookahead: bool,
+        stage_blocks: bool,
     ) -> Result<Plan> {
         let n = self.dev.len();
         if self.total_bytes() <= avail_bytes {
@@ -785,14 +782,16 @@ impl WeightArena {
         let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
         // A checkpoint repack produces the entire block even for a short tail.
         // Keep missing blocks whole on the device before duplicating RAM copies.
-        if self.stages_blocks() && self.dev.iter().all(|&(_, len)| len > 0) {
+        if stage_blocks && self.dev.iter().all(|&(_, len)| len > 0) {
             // The short lookahead must not displace a block when even the
             // largest transfer is smaller than the link's lookahead distance.
             let ahead = self.lookahead_pages_for(top, whole_lookahead);
             let ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
             if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
-                let (missing, cached): (Vec<_>, Vec<_>) =
-                    (0..n).partition(|&i| self.host_start(i) == self.dev[i].1);
+                // On first placement the packed lengths are still unknown.
+                let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
+                    self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
+                });
                 if missing.iter().any(|&i| self.caps[i] <= room) {
                     let mut tail_pages = vec![0; n];
                     for i in missing.into_iter().chain(cached) {
@@ -1198,10 +1197,14 @@ impl WeightArena {
     /// has a tail: the caller gives a block with a resident part to `copy_block_in` and the
     /// rest of it, when it has a tail, to `set_host_tail`; a block with nothing resident goes
     /// to `set_host_block`. Then it calls `finish_load`.
-    pub(crate) fn begin_load(&mut self, mut avail: usize) -> Result<Vec<(usize, bool)>> {
+    pub(crate) fn begin_load(
+        &mut self,
+        mut avail: usize,
+        stage_blocks: bool,
+    ) -> Result<Vec<(usize, bool)>> {
         // Before packing there is no data to copy back. Retry the placement
         // using only the bytes actually mapped before a refused page.
-        while let Ok(plan) = self.plan_blocks(avail) {
+        while let Ok(plan) = self.plan_blocks(avail, self.whole_lookahead, stage_blocks) {
             let beside = self.backend.pool().held_beside(&self.backend, 0);
             let result = dinkster_hal::pool::with_elastic_refit(|| {
                 for i in 0..self.dev.len() {
