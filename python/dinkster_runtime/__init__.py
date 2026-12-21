@@ -45,7 +45,7 @@ from .patcher import (
     patch_dinkster_model,
 )
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 __all__ = [
     "BlockGraphBuilder",

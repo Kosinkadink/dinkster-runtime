@@ -82,6 +82,8 @@ pub struct DkH3Image {
     len: usize,
     height: usize,
     width: usize,
+    ticks: usize,
+    prune_ratio: f32,
 }
 
 #[repr(C)]
@@ -141,17 +143,26 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
         });
     }
     if image_count != 0 {
-        ensure!(!images.is_null() && image_count <= 9, "Expected up to nine MiniMax images");
+        ensure!(!images.is_null() && image_count <= 12, "Too many MiniMax visual references");
         let ext = cond.h3_ext.get_or_insert_with(Default::default);
         let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
         h3.seed = seed;
-        for image in std::slice::from_raw_parts(images, image_count) {
+        let images = std::slice::from_raw_parts(images, image_count);
+        let videos = images.iter().filter(|image| image.ticks > 1).count();
+        ensure!(videos <= 3 && image_count - videos <= 9, "Expected up to nine pictures and three videos");
+        for image in images {
             ensure!(
                 !image.data.is_null() && image.len > 0
-                    && image.height.checked_mul(image.width).and_then(|n| n.checked_mul(24)) == Some(image.len),
-                "Invalid MiniMax reference image latent"
+                    && image.height.checked_mul(image.width).and_then(|n| n.checked_mul(image.ticks))
+                        .and_then(|n| n.checked_mul(24)) == Some(image.len),
+                "Invalid MiniMax visual reference latent"
             );
+            ensure!((0.0..=0.95).contains(&image.prune_ratio) && (image.ticks > 1 || image.prune_ratio == 0.0),
+                "Expected a video reference prune ratio between 0 and 0.95");
             h3.refs.push(H3RefBlock {
+                kind: if image.ticks == 1 { H3RefKind::Image } else { H3RefKind::Video },
+                latent_t: image.ticks,
+                sparse_prune_ratio: (image.prune_ratio > 0.0).then_some(image.prune_ratio),
                 video_latent: Some(std::slice::from_raw_parts(image.data, image.len).to_vec()),
                 latent_h: image.height,
                 latent_w: image.width,
@@ -254,7 +265,7 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v9(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,

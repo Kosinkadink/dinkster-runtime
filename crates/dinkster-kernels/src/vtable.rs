@@ -4833,6 +4833,7 @@ pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_geglu_bf16: crate::cpu::dk_geglu_bf16,
     dk_groupnorm_silu_nhwc_bf16: crate::cpu::dk_groupnorm_silu_nhwc_bf16,
     dk_im2col_2d_slice_nhwc_bf16: crate::cpu::dk_im2col_2d_slice_nhwc_bf16,
+    dk_wan_causal_im2col_3d_slice_bf16: crate::cpu::dk_wan_causal_im2col_3d_slice_bf16,
     dk_layer_norm_bf16: crate::cpu::dk_layer_norm_bf16,
     dk_layernorm_adaln_bf16: crate::cpu::dk_layernorm_adaln_bf16,
     dk_masked_biased_sdpa_bf16: crate::cpu::dk_masked_biased_sdpa_bf16,

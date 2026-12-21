@@ -99,6 +99,8 @@ class _H3Image(ctypes.Structure):
         ("length", ctypes.c_size_t),
         ("height", ctypes.c_size_t),
         ("width", ctypes.c_size_t),
+        ("ticks", ctypes.c_size_t),
+        ("prune_ratio", ctypes.c_float),
     ]
 
 
@@ -850,7 +852,7 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_sampling_ranks_v2.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_events_v9.argtypes = [
+    lib.dk_sample_conditioned_av_f32_with_events_v10.argtypes = [
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
@@ -860,7 +862,7 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH,
     ]
-    lib.dk_sample_conditioned_av_f32_with_events_v9.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_events_v10.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -993,6 +995,11 @@ def _get_ffi() -> ctypes.CDLL:
             ctypes.c_size_t,
         ]
         lib.dk_minimax_video_vae_encode_frame_f32.restype = ctypes.c_int32
+        lib.dk_minimax_video_vae_encode_f32.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t,
+        ]
+        lib.dk_minimax_video_vae_encode_f32.restype = ctypes.c_int32
         lib.dk_minimax_video_vae_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
         lib.dk_minimax_video_vae_mapped_vmm_bytes.restype = ctypes.c_size_t
         lib.dk_minimax_video_vae_is_parked.argtypes = [ctypes.c_void_p]
@@ -5576,6 +5583,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         controls: Sequence[tuple[str | Path, memoryview, float, float, float]] = (),
         positive_tags: bytes = b"", negative_tags: bytes = b"",
         positive_images: tuple[memoryview, ...] = (), negative_images: tuple[memoryview, ...] = (),
+        positive_prune_ratio: float = 0.0, negative_prune_ratio: float = 0.0,
         positive_audio: tuple[memoryview, ...] = (), negative_audio: tuple[memoryview, ...] = (),
         prefix: tuple[memoryview, memoryview] | None = None,
         cancelled: Callable[[], bool] | None = None,
@@ -5587,7 +5595,9 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
 
         def prompt(view: memoryview, tags: bytes, images: tuple[memoryview, ...],
-                   clips: tuple[memoryview, ...]) -> _H3Prompt:
+                   clips: tuple[memoryview, ...], prune_ratio: float) -> _H3Prompt:
+            if not 0 <= prune_ratio <= 0.95:
+                raise ValueError("Expected a video reference prune ratio between 0 and 0.95")
             if view.format != "f" or view.ndim != 2 or view.shape[1] != 5120 or not view.c_contiguous:
                 raise ValueError("Expected contiguous float32 [tokens, 5120] text")
             if tags and (len(tags) != view.shape[0] or max(tags) > 1):
@@ -5596,10 +5606,11 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             refs = (_H3Image * len(images))()
             for i, image in enumerate(images):
                 if (image.format != "f" or not image.c_contiguous or image.ndim != 5
-                        or image.shape[:3] != (1, 24, 1)):
-                    raise ValueError("Expected a float32 [1, 24, 1, H, W] reference image latent")
+                        or image.shape[:2] != (1, 24) or min(image.shape[2:]) < 1):
+                    raise ValueError("Expected a float32 [1, 24, T, H, W] visual reference latent")
                 pixels = (ctypes.c_float * (image.nbytes // 4)).from_buffer_copy(image)
-                refs[i] = _H3Image(pixels, len(pixels), *image.shape[-2:])
+                ticks = image.shape[2]
+                refs[i] = _H3Image(pixels, len(pixels), *image.shape[-2:], ticks, prune_ratio if ticks > 1 else 0.0)
             audio_refs = (_H3Audio * len(clips))()
             for i, clip in enumerate(clips):
                 if (clip.format != "f" or not clip.c_contiguous or clip.ndim != 4
@@ -5609,8 +5620,8 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 audio_refs[i] = _H3Audio(samples, len(samples))
             return _H3Prompt(data, len(data), tags, len(tags), refs, len(refs), audio_refs, len(audio_refs))
 
-        pos = prompt(positive, positive_tags, positive_images, positive_audio)
-        neg = prompt(negative, negative_tags, negative_images, negative_audio) if negative is not None else None
+        pos = prompt(positive, positive_tags, positive_images, positive_audio, positive_prune_ratio)
+        neg = prompt(negative, negative_tags, negative_images, negative_audio, negative_prune_ratio) if negative is not None else None
         guides = (_FrameGuide * len(keyframes))()
         for i, (frame, view) in enumerate(keyframes):
             if (not 0 <= frame < 2**64 or view.format != "f" or not view.c_contiguous
@@ -5664,7 +5675,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 return False
 
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v9(
+            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v10(
                 self._handle, self.num_gpus if granted_devices is None else granted_devices,
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
@@ -5678,7 +5689,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             if probe_error is not None:
                 raise probe_error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v9")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v10")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
@@ -5989,16 +6000,18 @@ class DinksterMiniMaxFrameEncoder:
     def encode_buffer(self, pixels: memoryview) -> memoryview:
         if not self.close.alive:
             raise RuntimeError("Frame encoder is closed")
-        if (pixels.ndim != 3 or pixels.shape[0] != 3 or pixels.format != "f"
+        if (pixels.ndim not in (3, 4) or pixels.shape[-3] != 3 or pixels.format != "f"
                 or not pixels.c_contiguous or pixels.readonly
-                or any(n <= 0 or n % 16 for n in pixels.shape[1:])):
-            raise ValueError("Expected writable contiguous float32 RGB [3,H,W] with sides divisible by 16")
-        _, height, width = pixels.shape
-        shape = (1, 24, 1, height // 16, width // 16)
-        out = (ctypes.c_float * (24 * shape[3] * shape[4]))()
-        src = (ctypes.c_float * (3 * height * width)).from_buffer(pixels)
-        if self._lib.dk_minimax_video_vae_encode_frame_f32(self._handle, src, height, width, out, len(out)):
-            _raise_last_err(self._lib, "dk_minimax_video_vae_encode_frame_f32")
+                or pixels.shape[0] == 0 or any(n <= 0 or n % 16 for n in pixels.shape[-2:])):
+            raise ValueError("Expected writable contiguous float32 RGB [3,H,W] or [T,3,H,W] with sides divisible by 16")
+        height, width = pixels.shape[-2:]
+        frames = pixels.shape[0] if pixels.ndim == 4 else 1
+        ticks = 1 if frames == 1 else (frames + 16) // 17 * 5 - 3
+        shape = (1, 24, ticks, height // 16, width // 16)
+        out = (ctypes.c_float * (24 * ticks * shape[3] * shape[4]))()
+        src = (ctypes.c_float * (frames * 3 * height * width)).from_buffer(pixels)
+        if self._lib.dk_minimax_video_vae_encode_f32(self._handle, src, frames, height, width, out, len(out)):
+            _raise_last_err(self._lib, "dk_minimax_video_vae_encode_f32")
         return memoryview(out).cast("B").cast("f", shape)
 
 

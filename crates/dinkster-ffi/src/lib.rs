@@ -4303,20 +4303,37 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_frame_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    dk_minimax_video_vae_encode_f32(h, pixels_ptr, 1, height, width, out_ptr, out_len)
+}
+
+/// Encodes contiguous `[frames,3,height,width]` pixels in `[-1,1]`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
+    h: *mut DkMiniMaxVideoVaeHandle,
+    pixels_ptr: *const f32,
+    frames: usize,
+    height: usize,
+    width: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
     let res = (|| -> Result<()> {
         if h.is_null() || pixels_ptr.is_null() || out_ptr.is_null() {
-            bail!("Null pointer in dk_minimax_video_vae_encode_frame_f32");
+            bail!("Null pointer in dk_minimax_video_vae_encode_f32");
         }
         let handle = &mut *h;
         if handle.encoder.is_none() {
             handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
         }
         let encoder = handle.encoder.as_mut().unwrap();
-        let pixels = std::slice::from_raw_parts(pixels_ptr, 3 * height * width);
-        let latent = encoder.encode_frame(pixels, height, width)?;
+        let len = frames.checked_mul(3).and_then(|n| n.checked_mul(height))
+            .and_then(|n| n.checked_mul(width)).filter(|&n| n <= isize::MAX as usize / 4)
+            .context("Invalid MiniMax video dimensions")?;
+        let pixels = std::slice::from_raw_parts(pixels_ptr, len);
+        let latent = encoder.encode_video(pixels, frames, height, width)?;
         if latent.len() != out_len {
             bail!(
-                "dk_minimax_video_vae_encode_frame_f32 output len {} != expected {out_len}",
+                "dk_minimax_video_vae_encode_f32 output len {} != expected {out_len}",
                 latent.len()
             );
         }

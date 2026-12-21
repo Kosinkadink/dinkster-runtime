@@ -87,6 +87,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "dk_swiglu_bf16",
     "dk_transpose_to_bf16",
     "dk_upsample2x_nearest_nhwc_bf16",
+    "dk_wan_causal_im2col_3d_slice_bf16",
 ];
 
 /// Entries that are called on the CPU and rightly do nothing or answer "no": warm-ups,
@@ -99,6 +100,7 @@ pub const NOTHING_TO_DO: &[&str] = &[
     "dk_has_cudnn_sdpa",
     "dk_has_sage3_nvfp4",
     "dk_implicit_gemm_conv2d_nhwc_bf16",
+    "dk_implicit_gemm_conv3d_causal_bf16",
     "dk_llm_decode_attn_f32",
     "dk_prewarm_ck_int8",
     "dk_prewarm_cudnn_sdpa",
