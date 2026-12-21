@@ -186,7 +186,10 @@ impl SafetensorsFile {
                 addr: self.mmap.as_ptr() as usize,
                 used: std::sync::Arc::clone(&mapping_use),
                 #[cfg(windows)]
-                file: std::sync::Arc::new(_file),
+                file: std::sync::Arc::new(WindowsReader {
+                    mapped: _file,
+                    readers: std::sync::OnceLock::new(),
+                }),
             });
             drop(open);
             self.mapping_use = Some(mapping_use);
@@ -2248,12 +2251,12 @@ mod tests {
     #[cfg(windows)]
     fn concurrent_checkpoint_reads_use_the_mapped_file_and_exact_offsets() {
         let path = std::env::temp_dir().join(format!("dk_range_{}.safetensors", std::process::id()));
-        let data: Vec<u8> = (0..(5 << 20) + 19).map(|i| ((i * 17 + i / 4093) % 251) as u8).collect();
+        let data: Vec<u8> = (0..(19 << 20) + 19).map(|i| ((i * 17 + i / 4093) % 251) as u8).collect();
         let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
         write_raw_safetensors(&path, &[], &[entry]).unwrap();
         let archive = SafetensorsFile::open(&path).unwrap();
         let source = archive.bytes("w").unwrap();
-        [3..(2 << 20), (2 << 20) + 7..data.len()].into_par_iter().for_each(|range| {
+        [3..(10 << 20), (9 << 20) + 7..data.len(), 11..100_003].into_par_iter().for_each(|range| {
             let mut dst = vec![0; range.len()];
             assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
             assert_eq!(dst, &data[range]);
@@ -2532,7 +2535,66 @@ struct OpenMapping {
     used: std::sync::Arc<MappingUse>,
     // A path can be replaced while the original mapping is still live.
     #[cfg(windows)]
-    file: std::sync::Arc<File>,
+    file: std::sync::Arc<WindowsReader>,
+}
+
+#[cfg(windows)]
+struct WindowsReader {
+    mapped: File,
+    readers: std::sync::OnceLock<Vec<File>>,
+}
+
+#[cfg(windows)]
+impl WindowsReader {
+    fn read(&self, dst: &mut [u8], offset: usize) -> bool {
+        use std::os::windows::fs::FileExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+
+        fn fill(file: &File, mut dst: &mut [u8], mut offset: usize) -> bool {
+            while !dst.is_empty() {
+                match file.seek_read(dst, offset as u64) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => {
+                        dst = &mut dst[n..];
+                        offset += n;
+                    }
+                }
+            }
+            true
+        }
+
+        if dst.len() < 8 << 20 {
+            return fill(&self.mapped, dst, offset);
+        }
+        // Duplicated handles share a synchronous file object's I/O queue. Reopen the
+        // mapped object, never its path, so disjoint ranges can be in flight together.
+        let readers = self.readers.get_or_init(|| {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+            }
+            const GENERIC_READ: u32 = 0x80000000;
+            const SHARE_READ_WRITE_DELETE: u32 = 1 | 2 | 4;
+            let mut files = Vec::new();
+            for _ in 0..3 {
+                // The mapping owns the input handle. Each successful reopen returns
+                // a new owned handle, closed by File when this mapping goes away.
+                let handle = unsafe {
+                    ReOpenFile(self.mapped.as_raw_handle(), GENERIC_READ, SHARE_READ_WRITE_DELETE, 0)
+                };
+                if handle == -1isize as RawHandle {
+                    break;
+                }
+                files.push(unsafe { File::from_raw_handle(handle) });
+            }
+            files
+        });
+        let chunk = dst.len().div_ceil(readers.len() + 1);
+        dst.par_chunks_mut(chunk).enumerate().all(|(i, part)| {
+            let file = if i == 0 { &self.mapped } else { &readers[i - 1] };
+            fill(file, part, offset + i * chunk)
+        })
+    }
 }
 
 /// The device and inode numbers of the file at `path`: what tells whether two mappings are
@@ -2672,7 +2734,6 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt;
         if dst.len() != src.len() || src.len() < 64 << 10 {
             return false;
         }
@@ -2681,15 +2742,7 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
             let offset = addr.checked_sub(m.addr)?;
             (offset.checked_add(src.len())? <= m.used.len).then(|| (m.file.clone(), offset))
         });
-        let Some((file, offset)) = range else { return false };
-        let mut done = 0;
-        while done < dst.len() {
-            match file.seek_read(&mut dst[done..], (offset + done) as u64) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => done += n,
-            }
-        }
-        true
+        range.is_some_and(|(file, offset)| file.read(dst, offset))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
