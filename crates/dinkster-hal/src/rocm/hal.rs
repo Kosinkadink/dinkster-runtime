@@ -1565,8 +1565,10 @@ pub unsafe fn dk_gemm_s8_s32(ctx: *mut RawCudaCtx, a: *const i8, b: *const i8, c
 }
 
 /// Declines direct hipBLASLt FP8 GEMM (`-1`) so callers use exact `dk_fp8_dequant_tile` +
-/// `hipBLASLt` BF16 WMMA/MFMA instead of passing 4-byte scalar device scale pointers to a
-/// hipBLASLt descriptor whose default scale mode expects `[M]` / `[N]` vectors.
+/// `hipBLASLt` BF16 WMMA/MFMA. hipBLASLt (ROCm 10.2, gfx1201) reads the FP8 A / B scale
+/// pointers as `[N]` / `[M]` vectors even with `HIPBLASLT_MATMUL_DESC_{A,B}_SCALE_MODE` set to
+/// `SCALAR_32F`, so it would read this contract's single device scales past their end; and
+/// its FP8 kernels there run no faster than BF16, so dequantizing loses little.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn dk_gemm_fp8_bf16(
     _ctx: *mut RawCudaCtx,

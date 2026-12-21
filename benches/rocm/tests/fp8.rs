@@ -77,10 +77,12 @@ fn fp8_weight_dequant_then_bf16_gemm_matches_host() {
     let Some(gpu) = Gpu::open() else { return };
     let mut rng = Rng::new(11);
     // M = 4352, K = N = 3072 is a Flux.1-dev double-block projection at 512 x 512 (4096 image and
-    // 256 text tokens); the per-row case dequantizes a tile that starts past row 0.
+    // 256 text tokens); the per-row cases dequantize a tile that starts past row 0, the last with
+    // K not a multiple of 8 so rows start unaligned.
     for &(m, k, n, per_row, row_offset) in &[
         (4352usize, 3072usize, 3072usize, false, 0usize),
         (77, 520, 96, true, 40),
+        (9, 36, 20, true, 3),
     ] {
         let rows = n + row_offset;
         let w_q: Vec<u8> = rng
