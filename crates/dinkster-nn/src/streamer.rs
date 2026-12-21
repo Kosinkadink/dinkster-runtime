@@ -850,6 +850,7 @@ impl BlockStreamer {
                 let mut sw = SliceBlobWriter::new(&mut tmp);
                 let sp = p_vec(st_vec, idx, &mut sw)?;
                 let len = sw.len();
+                drop(sw);
                 b.push_aligned(&tmp[..len]);
                 Ok((sp, b.finish_vec()))
             },
@@ -1178,6 +1179,7 @@ impl BlockStreamer {
                 let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
                 let sp = pack_into_pinned(idx, &mut sw)?;
                 let len = sw.len();
+                drop(sw);
                 buf.give_back_unused(len);
                 if packed_since_release.fetch_add(len, Relaxed) + len >= release_every {
                     packed_since_release.store(0, Relaxed);
@@ -1442,6 +1444,7 @@ impl BlockStreamer {
                     block_ops.lock().unwrap()[i] = sw.take_ops();
                     merge_linear_shapes(sw.take_linear_shapes());
                     let len = sw.len();
+                    drop(sw);
                     if parked {
                         arena.set_known_packed_len(i, len);
                     } else {
@@ -1542,6 +1545,7 @@ impl BlockStreamer {
                                 let ops = sw.take_ops();
                                 let shapes = sw.take_linear_shapes();
                                 let wlen = sw.len();
+                                drop(sw);
                                 Ok((slot_id, buf, idx, sp, wlen, ops, shapes))
                             })();
                             if ready_tx.send(item).is_err() {

@@ -780,6 +780,7 @@ impl SharedHostWeights {
                 let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap_i]);
                 pack(i, &mut sw)?;
                 let written_len = sw.len();
+                drop(sw);
                 if need_from == 0 {
                     self.try_register_with_tier1(tmp.inner());
                     Ok((i, 0, written_len, tmp))
