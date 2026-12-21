@@ -211,19 +211,13 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
             "Invalid device count, steps or CFG"
         );
         let requested = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
-        let available = if requested.is_sequence() && layers.is_empty() && !controlled {
-            dinkster_models::unified::direct_sequence_ranks(
-                available, dinkster_hal::CudaBackend::can_access_peer,
-            )
-        } else {
-            available
-        };
         let (mode, available) = dinkster_models::unified::preferred_sequence_split(
             requested,
             available,
             dinkster_models::minimax_h3::NUM_HEADS,
             !layers.is_empty(),
             controlled,
+            dinkster_hal::CudaBackend::can_access_peer,
         );
         if mode.is_sequence() {
             return Ok(available);
@@ -478,6 +472,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             dinkster_models::minimax_h3::NUM_HEADS,
             !layers.is_empty(),
             control_count != 0,
+            dinkster_hal::CudaBackend::can_access_peer,
         );
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(

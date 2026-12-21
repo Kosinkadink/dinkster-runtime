@@ -6,7 +6,7 @@ fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
     use MultiGpuDiffusionMode::{Auto, Sequence};
 
     let split = |mode, count, windows, controls| {
-        preferred_sequence_split(mode, count, crate::minimax_h3::NUM_HEADS, windows, controls)
+        preferred_sequence_split(mode, count, crate::minimax_h3::NUM_HEADS, windows, controls, |_, _| true)
     };
     for (available, expected) in [
         (1, (Auto, 1)),
@@ -16,7 +16,7 @@ fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
     ] {
         assert_eq!(split(Sequence, available, false, false), expected);
     }
-    assert_eq!(preferred_sequence_split(Sequence, 3, 24, false, false), (Sequence, 3));
+    assert_eq!(preferred_sequence_split(Sequence, 3, 24, false, false, |_, _| true), (Sequence, 3));
     assert_eq!(split(Sequence, 2, true, false), (Auto, 2));
     assert_eq!(split(Sequence, 2, false, true), (Auto, 2));
     assert_eq!(split(Auto, 2, false, false), (Auto, 2));
@@ -25,8 +25,10 @@ fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
     for name in ["ring", "ring_fp8"] {
         let mode = MultiGpuDiffusionMode::parse(name).unwrap();
         assert_eq!(split(mode, connected, false, false), (mode, 3));
-        let isolated = direct_sequence_ranks(4, |a, b| (a, b) != (1, 0));
-        assert_eq!(split(mode, isolated, false, false), (Auto, 1));
+        let (fallback, available) = preferred_sequence_split(mode, 4, 24, false, false, |a, b| (a, b) != (1, 0));
+        assert_eq!((fallback, available), (Auto, 4));
+        assert_eq!(automatic_ranks(None, 4, 2.0, true, available).unwrap(), 2);
+        assert_eq!(automatic_ranks(None, 4, 1.0, false, available).unwrap(), 1);
         assert_eq!(split(mode, 3, false, false), (mode, 3));
         assert_eq!(split(mode, 1, false, false), (Auto, 1));
         assert_eq!(split(mode, 2, true, false), (Auto, 2));

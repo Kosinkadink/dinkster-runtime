@@ -62,9 +62,9 @@ fn split_guidance<T>(
     }
 }
 
-/// Managed workers assign a prefix of visible devices. The communication buffers
-/// fall back to host memory if even one directed peer link is missing.
-pub fn direct_sequence_ranks(available: usize, access: impl Fn(usize, usize) -> bool) -> usize {
+/// Managed workers assign a prefix of visible devices. Only sequence splitting
+/// needs a direct link in both directions between every pair.
+fn direct_sequence_ranks(available: usize, access: impl Fn(usize, usize) -> bool) -> usize {
     let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
     for next in 1..limit {
         if (0..next).any(|peer| !access(next, peer) || !access(peer, next)) {
@@ -82,9 +82,10 @@ pub fn preferred_sequence_split(
     heads: usize,
     windowed: bool,
     controlled: bool,
+    access: impl Fn(usize, usize) -> bool,
 ) -> (MultiGpuDiffusionMode, usize) {
     if requested.is_sequence() && !windowed && !controlled {
-        let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
+        let limit = direct_sequence_ranks(available, access);
         // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
         if matches!(requested, MultiGpuDiffusionMode::Ring { .. }) && limit >= 2 {
             return (requested, limit);
@@ -93,6 +94,7 @@ pub fn preferred_sequence_split(
             return (requested, count);
         }
     }
+    // A rejected sequence hint must not take the second GPU away from CFG.
     (MultiGpuDiffusionMode::Auto, available)
 }
 
