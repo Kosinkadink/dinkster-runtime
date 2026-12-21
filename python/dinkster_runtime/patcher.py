@@ -5602,7 +5602,17 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 raise ValueError("Expected contiguous float32 [tokens, 5120] text")
             if tags and (len(tags) != view.shape[0] or max(tags) > 1):
                 raise ValueError("Expected one vision or text tag per prompt row")
-            data = (ctypes.c_float * (view.nbytes // 4)).from_buffer_copy(view)
+            # A readonly view can still have writable aliases or start at an offset.
+            # The cast keeps the full bytes owner alive in _H3Prompt through callbacks.
+            owner = view.obj
+            count = view.nbytes // 4
+            data = None
+            if type(owner) is bytes and len(owner) == view.nbytes and count:
+                ptr = ctypes.cast(ctypes.c_char_p(owner), ctypes.POINTER(ctypes.c_float))
+                if ctypes.addressof(ptr.contents) % ctypes.alignment(ctypes.c_float) == 0:
+                    data = ptr
+            if data is None:
+                data = (ctypes.c_float * count).from_buffer_copy(view)
             refs = (_H3Image * len(images))()
             for i, image in enumerate(images):
                 if (image.format != "f" or not image.c_contiguous or image.ndim != 5
@@ -5618,7 +5628,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                     raise ValueError("Expected a float32 [1, 32, 2, T] reference audio latent")
                 samples = (ctypes.c_float * (clip.nbytes // 4)).from_buffer_copy(clip)
                 audio_refs[i] = _H3Audio(samples, len(samples))
-            return _H3Prompt(data, len(data), tags, len(tags), refs, len(refs), audio_refs, len(audio_refs))
+            return _H3Prompt(data, count, tags, len(tags), refs, len(refs), audio_refs, len(audio_refs))
 
         pos = prompt(positive, positive_tags, positive_images, positive_audio, positive_prune_ratio)
         neg = prompt(negative, negative_tags, negative_images, negative_audio, negative_prune_ratio) if negative is not None else None
