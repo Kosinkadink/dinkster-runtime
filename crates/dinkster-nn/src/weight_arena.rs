@@ -965,8 +965,9 @@ impl WeightArena {
     /// page-locked for the device.
     fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
         if self.stages_blocks() {
-            let owner = (!self.yielding).then_some(self.backend.as_ref());
-            return self.host.staged_slices(i, from, to, &self.staged, owner, &self.prefix);
+            let owner = (!self.yielding && self.prefix[i] < self.dev[i].1)
+                .then_some(self.backend.as_ref());
+            return self.host.staged_slices(i, from, to, &self.staged, owner);
         }
         self.host.host_slices(i, from, to)
     }

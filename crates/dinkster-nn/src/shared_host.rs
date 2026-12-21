@@ -295,6 +295,7 @@ pub struct SharedHostWeights {
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
     save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
+    repack_bytes: usize,
     repacker: RwLock<Option<Arc<HostRepacker>>>,
     merges_can_be_made_again: std::sync::atomic::AtomicBool,
     /// Set when a block is given back with a merge in it, so a pass that lost none does not
@@ -329,6 +330,7 @@ impl SharedHostWeights {
             attached_backends: Mutex::new(Vec::new()),
             save_mu: Mutex::new(()),
             blocks,
+            repack_bytes: block_caps_bytes.iter().copied().max().unwrap_or(0).next_multiple_of(2 << 20),
             repacker: RwLock::new(None),
             merges_can_be_made_again: std::sync::atomic::AtomicBool::new(false),
             any_merge_lost: std::sync::atomic::AtomicBool::new(false),
@@ -858,13 +860,17 @@ impl SharedHostWeights {
         Ok(extract_slices(&slot, from, req_to))
     }
 
+    pub(crate) fn try_charge_retention(&self, backend: &CudaBackend, buf: &AccountedHostBuffer) -> bool {
+        HostRamPool::global().compute_tier2_shortfall(self.repack_bytes) == 0
+            && backend.retain_host_block(buf.accounted_bytes())
+    }
+
     /// A pageable staging block can be replaced as soon as the HAL has
     /// copied its bytes. Never expose it as a pinned asynchronous DMA source.
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &Mutex<Option<(usize, Arc<AccountedHostBuffer>)>>,
         owner: Option<&CudaBackend>,
-        prefix: &[usize],
     ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
         let to = to.min(slot.packed_len);
@@ -882,10 +888,15 @@ impl SharedHostWeights {
         drop(slot);
         let mut cache = staging.lock().unwrap();
         if cache.as_ref().map(|(idx, _)| *idx) != Some(i) {
-            *cache = None;
+            // Reuse the previous mapping only after all readers let it go.
+            let previous = cache.take().and_then(|(_, buf)| Arc::into_inner(buf))
+                .filter(|buf| buf.as_slice().len() == cap.max(4096));
             let repacker = self.repacker.read().unwrap().clone().context("missing checkpoint backing")?;
             let pack = repacker.open()?;
-            let mut tmp = AccountedHostBuffer::for_repack(cap)?;
+            let mut tmp = match previous {
+                Some(buf) => buf,
+                None => AccountedHostBuffer::for_repack(cap)?,
+            };
             let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap]);
             pack(i, &mut sw)?;
             if sw.len() != len {
@@ -895,16 +906,6 @@ impl SharedHostWeights {
             // Transfer the staging allocation itself. A competing rank may
             // already have populated this slot while the checkpoint was open.
             if let Some(be) = owner.filter(|be| be.host_cache_bytes() >= tmp.accounted_bytes()) {
-                let mut scratch = 0;
-                let mut reserve = 0;
-                for (block, &resident) in self.blocks.iter().zip(prefix) {
-                    let block = block.lock().unwrap();
-                    let bytes = block.cap_bytes.next_multiple_of(2 << 20);
-                    scratch = scratch.max(bytes);
-                    if prefix[i] >= len && resident < block.host_start() {
-                        reserve += bytes;
-                    }
-                }
                 let mut slot = self.blocks[i].lock().unwrap();
                 if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
                     bail!("weight block {i} changed while staging");
@@ -912,9 +913,7 @@ impl SharedHostWeights {
                 if slot.covers(from, to) {
                     return Ok(extract_slices(&slot, from, to));
                 }
-                if slot.pieces.is_empty()
-                    && be.retain_host_block(tmp.accounted_bytes(), reserve, scratch)
-                {
+                if slot.pieces.is_empty() && self.try_charge_retention(be, &tmp) {
                     slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
                     slot.evicted_to_disk = false;
                     return Ok(extract_slices(&slot, from, to));
@@ -1562,14 +1561,11 @@ mod tests {
         };
         let resident = load("test.resident", 0);
         assert_eq!(resident.num_resident(), 3);
-        let host = resident.shared_host_weights().unwrap();
-        assert_eq!(host.held_host_bytes(), 2 * block);
-        assert_eq!(be.host_cache_bytes(), 0);
-        assert_eq!(host.trim_gpu_redundant_host_bytes(usize::MAX), 2 * block);
+        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 0);
+        assert_eq!(be.host_cache_bytes(), 2 * block);
         drop(resident);
 
         // A grant is a ceiling, not proof that the RAM is still available.
-        be.set_host_staging_bytes(0, 2 * block);
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(Some(pool.stats().held_host_bytes + block));
         let pressured = load("test.pressure", usize::MAX);
@@ -1678,11 +1674,11 @@ mod tests {
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, streamed - 1);
-        be.set_host_staging_bytes(0, (num_blocks - 1) * staging);
-        assert!(s.park_to_pinned_host().unwrap() > 0);
+        assert!(sh.evict_host_to_disk(usize::MAX) > 0);
+        be.set_host_staging_bytes(0, num_blocks * staging);
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
-        assert_eq!(sh.held_host_bytes(), num_blocks * staging);
-        assert!(s.park_to_pinned_host().unwrap() > 0);
+        assert_eq!(sh.held_host_bytes(), streamed * staging);
+        assert_eq!(be.host_cache_bytes(), (num_blocks - streamed) * staging);
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, 0);

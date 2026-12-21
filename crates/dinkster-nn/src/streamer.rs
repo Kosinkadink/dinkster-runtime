@@ -1434,12 +1434,6 @@ impl BlockStreamer {
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
                 let mut packed = Vec::with_capacity(num_blocks);
-                let scratch = block_caps_bytes.iter().max().unwrap().next_multiple_of(2 << 20);
-                let mut unread = block_caps_bytes.iter().sum::<usize>();
-                let mut streamed: usize = block_caps_bytes.iter().enumerate()
-                    .filter(|(i, _)| placed[*i].1)
-                    .map(|(_, cap)| cap.next_multiple_of(2 << 20))
-                    .sum();
                 for (i, &cap) in block_caps_bytes.iter().enumerate() {
                     backend.check_cancelled()?;
                     let mut buf = AccountedHostBuffer::for_repack(cap)?;
@@ -1453,20 +1447,10 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
-                    unread -= cap;
-                    if placed[i].1 {
-                        streamed -= cap.next_multiple_of(2 << 20);
-                    }
-                    // Windows keeps the checkpoint mapped until the load finishes.
-                    // A redundant copy must leave room for the unread pages and
-                    // the blocks needed on every pass, even if the grant is larger.
-                    let tail = placed[i].0 < len;
-                    let reserve = if tail { 0 } else { streamed };
-                    let mapping = if cfg!(windows) && !tail { unread } else { 0 };
-                    if backend.retain_host_block(buf.accounted_bytes(), reserve, scratch + mapping) {
-                        if tail {
-                            arena.shared_host().try_register_with_tier1(buf.inner());
-                        }
+                    // Keep room for the next pack even if other processes or mapped
+                    // checkpoint pages consumed RAM since the grant was issued.
+                    if placed[i].0 < len && arena.shared_host().try_charge_retention(backend, &buf) {
+                        arena.shared_host().try_register_with_tier1(buf.inner());
                         arena.shared_host().set_accounted_block(i, len, buf);
                     }
                     packed.push((i, spec, None));
@@ -4718,7 +4702,7 @@ mod tests {
         // Changing device placement must not publish adapted pages as the base.
         use dinkster_hal::HostRamReclaimer;
         be.require_host_grants();
-        be.set_host_staging_bytes(0, 0);
+        be.set_host_staging_bytes(0, 2 << 20);
         let host = peer.shared_host_weights().unwrap();
         host.evict_host_to_disk(usize::MAX);
         assert_eq!(host.held_host_bytes(), 0);
