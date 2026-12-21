@@ -967,9 +967,38 @@ impl WeightArena {
         if self.stages_blocks() {
             let owner = (!self.yielding && self.prefix[i] < self.dev[i].1)
                 .then_some(self.backend.as_ref());
-            return self.host.staged_slices(i, from, to, &self.staged, owner);
+            return self.host.staged_slices(i, from, to, &self.staged, owner, None);
         }
         self.host.host_slices(i, from, to)
+    }
+
+    fn upload_slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        mut copy: impl FnMut(&[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        // Never block a Rayon worker that the checkpoint reader needs.
+        let pieces = if cfg!(windows)
+            && self.single_pass
+            && from == 0
+            && to == self.dev[i].1
+            && to >= 64 << 20
+            && self.backend.host_cache_bytes() == 0
+            && self.stages_blocks()
+            && rayon::current_thread_index().is_none()
+        {
+            self.host.staged_slices(
+                i, from, to, &self.staged, None, Some(&mut |src| copy(src, false)),
+            )?
+        } else {
+            self.host_slices(i, from, to)?
+        };
+        for piece in pieces {
+            copy(piece.as_slice(), piece.is_registered())?;
+        }
+        Ok(())
     }
 
     fn stages_blocks(&self) -> bool {
@@ -1132,13 +1161,12 @@ impl WeightArena {
     ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
-        for piece in self.host_slices(i, from, to)? {
-            let src = piece.as_slice();
+        self.upload_slices(i, from, to, |src, pinned| {
             self.range
-                .copy_from_host(self.dev[i].0 + at, src, stream, piece.is_registered())?;
+                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Sets up the ring for `plan` and maps its pages at every tail. The resident parts are
@@ -2105,9 +2133,7 @@ impl WeightArena {
         let mut p = start;
         let mut j = self.wait_cursor;
         let dst_base = self.dev[i].0 + self.prefix[i];
-        for piece in self.host_slices(i, self.prefix[i], self.dev[i].1)? {
-            let src = piece.as_slice();
-            let pinned = piece.is_registered();
+        self.upload_slices(i, self.prefix[i], self.dev[i].1, |src, pinned| {
             let end = p + src.len();
             let piece_start = p;
             while p < end {
@@ -2136,7 +2162,8 @@ impl WeightArena {
                     j += 1;
                 }
             }
-        }
+            Ok(())
+        })?;
         self.wait_cursor = j;
         self.dma_done[i].record(dma_stream)?;
         if k < count {

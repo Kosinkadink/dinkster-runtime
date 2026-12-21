@@ -199,6 +199,8 @@ impl BlobSink for WindowBlobSink<'_> {
 pub struct SliceBlobWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
+    sent: usize,
+    ready: Option<std::sync::mpsc::Sender<&'a [u8]>>,
     /// Start, end, and whether the executor reads the weight in row tiles.
     ops: Vec<(usize, usize, bool)>,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this block.
@@ -210,8 +212,19 @@ impl<'a> SliceBlobWriter<'a> {
         Self {
             buf,
             pos: 0,
+            sent: 0,
+            ready: None,
             ops: Vec::new(),
             linear_shapes: Vec::new(),
+        }
+    }
+
+    fn publish(&mut self) {
+        if let Some(ready) = &self.ready {
+            let (done, rest) = std::mem::take(&mut self.buf).split_at_mut(self.pos - self.sent);
+            self.buf = rest;
+            self.sent = self.pos;
+            let _ = ready.send(done);
         }
     }
 
@@ -260,19 +273,85 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
         let pad = (256 - (self.pos % 256)) % 256;
         if pad > 0 {
-            self.buf[self.pos..self.pos + pad].fill(0);
+            self.buf[self.pos - self.sent..self.pos - self.sent + pad].fill(0);
             self.pos += pad;
+        }
+        // The previous tensor's mutable borrow ends at the next allocation.
+        if self.ready.is_some() && self.pos - self.sent >= 32 << 20 {
+            self.publish();
         }
         let off = self.pos;
         assert!(
-            off + len <= self.buf.len(),
+            off + len <= self.sent + self.buf.len(),
             "SliceBlobWriter overflow: {} > {}",
             off + len,
-            self.buf.len()
+            self.sent + self.buf.len()
         );
         self.pos += len;
-        (off, &mut self.buf[off..off + len])
+        (off, &mut self.buf[off - self.sent..self.pos - self.sent])
     }
+}
+
+/// The device thread drains immutable prefixes while the packer fills the rest of
+/// the same granted block.
+fn pack_and_upload(
+    buf: &mut [u8],
+    pack: impl FnOnce(&mut SliceBlobWriter<'_>) -> Result<()> + Send,
+    mut upload: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = scope.spawn(move || {
+            let mut writer = SliceBlobWriter::new(buf);
+            writer.ready = Some(tx);
+            pack(&mut writer)?;
+            let len = writer.len();
+            writer.pos = len;
+            if len > writer.sent {
+                writer.publish();
+            }
+            Ok(len)
+        });
+        for bytes in rx {
+            upload(bytes)?;
+        }
+        producer.join().map_err(|_| anyhow::anyhow!("weight packer panicked"))?
+    })
+}
+
+#[test]
+fn upload_can_start_before_the_next_tensor_is_filled() -> Result<()> {
+    let boundary = 32 << 20;
+    let mut buf = vec![0; boundary + 512];
+    let base = buf.as_ptr() as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut at = 0;
+    let len = pack_and_upload(
+        &mut buf,
+        move |writer| {
+            writer.alloc_aligned_slice(boundary - 1).1.fill(7);
+            let (off, tail) = writer.alloc_aligned_slice(3);
+            assert_eq!(off, boundary);
+            rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            tail.copy_from_slice(&[1, 2, 3]);
+            Ok(())
+        },
+        |bytes| {
+            assert_eq!(bytes.as_ptr() as usize, base + at);
+            if at == 0 {
+                assert_eq!(bytes.len(), boundary);
+                assert_eq!(&bytes[boundary - 2..], &[7, 0]);
+                tx.send(())?;
+            } else {
+                assert_eq!(&bytes[..3], &[1, 2, 3]);
+            }
+            at += bytes.len();
+            Ok(())
+        },
+    )?;
+    assert_eq!(len, boundary + 256);
+    assert_eq!(at, len);
+    Ok(())
 }
 
 /// Builds a 256-byte aligned contiguous host blob for a transformer block or stage.

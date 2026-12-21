@@ -867,10 +867,12 @@ impl SharedHostWeights {
 
     /// A pageable staging block can be replaced as soon as the HAL has
     /// copied its bytes. Never expose it as a pinned asynchronous DMA source.
+    /// When a whole block is uploaded during packing, no slices remain to copy.
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &Mutex<Option<(usize, Arc<AccountedHostBuffer>)>>,
         owner: Option<&CudaBackend>,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
         let to = to.min(slot.packed_len);
@@ -897,12 +899,34 @@ impl SharedHostWeights {
                 Some(buf) => buf,
                 None => AccountedHostBuffer::for_repack(cap)?,
             };
-            let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap]);
-            pack(i, &mut sw)?;
-            if sw.len() != len {
+            let buf = &mut tmp.buf.as_mut_slice()[..cap];
+            let mut upload = upload.filter(|_| from == 0 && to == len && owner.is_none());
+            let written = if let Some(upload) = &mut upload {
+                let mut remaining = len;
+                crate::pack_and_upload(
+                    buf,
+                    |sw| pack(i, sw),
+                    |bytes| {
+                        if bytes.len() > remaining {
+                            bail!("repacked block {i} exceeded its mapped size");
+                        }
+                        remaining -= bytes.len();
+                        upload(bytes)
+                    },
+                )?
+            } else {
+                let mut sw = SliceBlobWriter::new(buf);
+                pack(i, &mut sw)?;
+                sw.len()
+            };
+            if written != len {
                 bail!("repacked block {i} changed size");
             }
             HostRamPool::global().note_reload(len);
+            if upload.is_some() {
+                *cache = Some((i, Arc::new(tmp)));
+                return Ok(Vec::new());
+            }
             // Transfer the staging allocation itself. A competing rank may
             // already have populated this slot while the checkpoint was open.
             if let Some(be) = owner.filter(|be| be.host_cache_bytes() >= tmp.accounted_bytes()) {
