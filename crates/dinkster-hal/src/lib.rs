@@ -1266,6 +1266,7 @@ impl CudaBackend {
     }
 
     pub fn sync_compute(&self) -> Result<()> {
+        let _timer = CheckpointTimer::new("compute_wait", 0);
         self.bind_thread();
         let rc = unsafe { (self.hal.stream_sync)(self.compute_stream()) };
         if rc != 0 {
@@ -1275,6 +1276,7 @@ impl CudaBackend {
     }
 
     pub fn sync_dma(&self) -> Result<()> {
+        let _timer = CheckpointTimer::new("dma_wait", 0);
         self.bind_thread();
         let rc = unsafe { (self.hal.stream_sync)(self.dma_stream()) };
         if rc != 0 {
@@ -1805,12 +1807,31 @@ impl GpuEvent {
     }
 
     pub fn synchronize(&self) -> Result<()> {
+        let _timer = CheckpointTimer::new("event_wait", 0);
         self.bind_ctx();
         let rc = unsafe { (self.hal.event_sync)(self.ev) };
         if rc != 0 {
             bail!("dk_event_sync failed");
         }
         Ok(())
+    }
+}
+
+pub struct CheckpointTimer(&'static str, usize, std::time::Instant);
+
+impl CheckpointTimer {
+    pub fn new(phase: &'static str, bytes: usize) -> Self {
+        Self(phase, bytes, std::time::Instant::now())
+    }
+}
+
+impl Drop for CheckpointTimer {
+    fn drop(&mut self) {
+        let us = self.2.elapsed().as_micros();
+        if us >= 1000 || self.1 >= 8 << 20 {
+            let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+            eprintln!("dkphase {} {} {us} {end} {:?}", self.0, self.1, std::thread::current().id());
+        }
     }
 }
 
@@ -2312,6 +2333,7 @@ impl VmmSpanRange {
             return Ok(());
         }
         self.assert_mapped(dst_offset, src.len());
+        let _timer = CheckpointTimer::new(if pinned { "pinned" } else { "pageable" }, src.len());
         self.backend.bind_thread();
         let rc = unsafe {
             if pinned {

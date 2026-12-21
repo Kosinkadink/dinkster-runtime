@@ -65,6 +65,7 @@ fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
 }
 
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
+    let _timer = dinkster_hal::CheckpointTimer::new("bulk", src.len());
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
     // Bytes of a weight file's mapping that are not in memory yet come straight from the disk.

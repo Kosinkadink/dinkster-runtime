@@ -888,17 +888,27 @@ impl SharedHostWeights {
         drop(slot);
         let mut cache = staging.lock().unwrap();
         if cache.as_ref().map(|(idx, _)| *idx) != Some(i) {
+            let _total = dinkster_hal::CheckpointTimer::new("reload", len);
             // Reuse the previous mapping only after all readers let it go.
             let previous = cache.take().and_then(|(_, buf)| Arc::into_inner(buf))
                 .filter(|buf| buf.as_slice().len() == cap.max(4096));
             let repacker = self.repacker.read().unwrap().clone().context("missing checkpoint backing")?;
+            let opening = dinkster_hal::CheckpointTimer::new("open", len);
             let pack = repacker.open()?;
+            drop(opening);
+            let allocating = dinkster_hal::CheckpointTimer::new("alloc", cap);
             let mut tmp = match previous {
                 Some(buf) => buf,
                 None => AccountedHostBuffer::for_repack(cap)?,
             };
+            drop(allocating);
+            let packing = dinkster_hal::CheckpointTimer::new("repack", len);
             let mut sw = SliceBlobWriter::new(&mut tmp.buf.as_mut_slice()[..cap]);
             pack(i, &mut sw)?;
+            drop(packing);
+            let closing = dinkster_hal::CheckpointTimer::new("unmap", len);
+            drop(pack);
+            drop(closing);
             if sw.len() != len {
                 bail!("repacked block {i} changed size");
             }
