@@ -1134,9 +1134,14 @@ impl CudaBackend {
 
     /// Streamers opened in one invocation share the remaining retention grant.
     /// The caller budgets the largest transient block separately on each rank.
-    pub fn retain_host_block(&self, bytes: usize) -> bool {
+    pub fn retain_host_block(&self, bytes: usize, streamed: usize, transient: usize) -> bool {
+        if HostRamPool::global().compute_tier2_shortfall(transient.saturating_add(streamed)) > 0 {
+            return false;
+        }
         self.host_cache_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| room.checked_sub(bytes))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| {
+                room.checked_sub(bytes).filter(|&left| left >= streamed)
+            })
             .is_ok()
     }
 

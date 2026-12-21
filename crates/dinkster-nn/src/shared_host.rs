@@ -863,6 +863,8 @@ impl SharedHostWeights {
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &Mutex<Option<(usize, Arc<AccountedHostBuffer>)>>,
+        owner: Option<&CudaBackend>,
+        prefix: &[usize],
     ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
         let to = to.min(slot.packed_len);
@@ -890,6 +892,34 @@ impl SharedHostWeights {
                 bail!("repacked block {i} changed size");
             }
             HostRamPool::global().note_reload(len);
+            // Transfer the staging allocation itself. A competing rank may
+            // already have populated this slot while the checkpoint was open.
+            if let Some(be) = owner.filter(|be| be.host_cache_bytes() >= tmp.accounted_bytes()) {
+                let mut scratch = 0;
+                let mut reserve = 0;
+                for (block, &resident) in self.blocks.iter().zip(prefix) {
+                    let block = block.lock().unwrap();
+                    let bytes = block.cap_bytes.next_multiple_of(2 << 20);
+                    scratch = scratch.max(bytes);
+                    if prefix[i] >= len && resident < block.host_start() {
+                        reserve += bytes;
+                    }
+                }
+                let mut slot = self.blocks[i].lock().unwrap();
+                if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
+                    bail!("weight block {i} changed while staging");
+                }
+                if slot.covers(from, to) {
+                    return Ok(extract_slices(&slot, from, to));
+                }
+                if slot.pieces.is_empty()
+                    && be.retain_host_block(tmp.accounted_bytes(), reserve, scratch)
+                {
+                    slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
+                    slot.evicted_to_disk = false;
+                    return Ok(extract_slices(&slot, from, to));
+                }
+            }
             *cache = Some((i, Arc::new(tmp)));
         }
         Ok(vec![HostSliceHandle { buf: cache.as_ref().unwrap().1.clone(), range: from..to }])
@@ -1532,11 +1562,14 @@ mod tests {
         };
         let resident = load("test.resident", 0);
         assert_eq!(resident.num_resident(), 3);
-        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 0);
-        assert_eq!(be.host_cache_bytes(), 2 * block);
+        let host = resident.shared_host_weights().unwrap();
+        assert_eq!(host.held_host_bytes(), 2 * block);
+        assert_eq!(be.host_cache_bytes(), 0);
+        assert_eq!(host.trim_gpu_redundant_host_bytes(usize::MAX), 2 * block);
         drop(resident);
 
         // A grant is a ceiling, not proof that the RAM is still available.
+        be.set_host_staging_bytes(0, 2 * block);
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(Some(pool.stats().held_host_bytes + block));
         let pressured = load("test.pressure", usize::MAX);
@@ -1614,9 +1647,9 @@ mod tests {
         assert_eq!(sh.held_host_bytes(), 0);
         assert!(be.reclaim_physical_vram(1 << 30) > 0);
         assert_eq!(sh.held_host_bytes(), 0);
-        // The reload grant covers one rounded mapping, not the entire checkpoint.
+        // Scratch is funded separately from the retention grant.
         let staging = caps[0].next_multiple_of(2 << 20);
-        be.set_host_staging_bytes(0, staging);
+        be.set_host_staging_bytes(0, 0);
         be.set_budget_bytes(be.allocated_vram_bytes() + (244 << 20));
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
@@ -1638,7 +1671,6 @@ mod tests {
         // The first block now has a RAM copy. Keeping it on the device instead
         // of a missing block would force one extra repack on every pass.
         assert!(be.reclaim_physical_vram(1 << 30) > 0);
-        be.set_host_staging_bytes(0, 2 * staging);
         sh.ensure_ranges_in_ram(&[(0, 0, block_bytes)]).unwrap();
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
@@ -1646,6 +1678,14 @@ mod tests {
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, streamed - 1);
+        be.set_host_staging_bytes(0, (num_blocks - 1) * staging);
+        assert!(s.park_to_pinned_host().unwrap() > 0);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(sh.held_host_bytes(), num_blocks * staging);
+        assert!(s.park_to_pinned_host().unwrap() > 0);
+        HostRamPool::global().reset_stats();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, 0);
         drop(s);
         let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
     }
