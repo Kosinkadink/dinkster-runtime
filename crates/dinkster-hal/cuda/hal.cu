@@ -2451,9 +2451,18 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
     if (!can_stage(st)) return -5;
     if (!ensure_stage_slot(ctx, 0)) {
         // The caller can reuse pageable storage as soon as we return.
-        fprintf(stderr, "dkstagefallback %zu\n", bytes);
+        using namespace std::chrono;
+        auto start = Clock::now();
         if (dk_memcpy_h2d_async(dst_dev, src_unpinned, bytes, st) != 0) return -3;
-        return cudaStreamSynchronize(st) == cudaSuccess ? 0 : -4;
+        auto submitted = Clock::now();
+        auto result = cudaStreamSynchronize(st);
+        auto finished = Clock::now();
+        fprintf(stderr, "dkstagefallback %zu %lld %lld %lld %d\n", bytes,
+            (long long)duration_cast<microseconds>(submitted - start).count(),
+            (long long)duration_cast<microseconds>(finished - submitted).count(),
+            (long long)duration_cast<microseconds>(system_clock::now().time_since_epoch()).count(),
+            (int)ctx->ledger->host_grants.load(std::memory_order_acquire));
+        return result == cudaSuccess ? 0 : -4;
     }
     const size_t chunk_cap = ctx->stage_ring_chunk_bytes;
     size_t off = 0;
