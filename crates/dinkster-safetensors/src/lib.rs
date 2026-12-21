@@ -149,7 +149,7 @@ impl SafetensorsFile {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = Self::configured_dkst_cache_dir();
-        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st.listed())
+        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st)
     }
 
     /// Opens a weight archive using an explicit `.dkst` fast-mmap sidecar cache directory.
@@ -158,12 +158,12 @@ impl SafetensorsFile {
         path: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(Self, bool)> {
-        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref())).map(|(st, hit)| (st.listed(), hit))
+        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref()))
     }
 
     /// Lists the file's mapping for `release_open_file_pages` and the read-ahead. A file
     /// that is already open shares its record of what readers took with this mapping.
-    fn listed(mut self) -> Self {
+    fn listed(mut self, _file: File) -> Self {
         if !self.mmap.is_empty() {
             let identity = file_identity(&self.path);
             let mut open = OPEN_MAPPINGS.lock().unwrap();
@@ -185,6 +185,8 @@ impl SafetensorsFile {
             open.push(OpenMapping {
                 addr: self.mmap.as_ptr() as usize,
                 used: std::sync::Arc::clone(&mapping_use),
+                #[cfg(windows)]
+                file: std::sync::Arc::new(_file),
             });
             drop(open);
             self.mapping_use = Some(mapping_use);
@@ -204,6 +206,11 @@ impl SafetensorsFile {
         let path = path.to_path_buf();
         let file = File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let (archive, hit) = Self::parse_mapping(path, mmap, dkst_cache_dir)?;
+        Ok((archive.listed(file), hit))
+    }
+
+    fn parse_mapping(path: PathBuf, mmap: Mmap, dkst_cache_dir: Option<&Path>) -> Result<(Self, bool)> {
         if mmap.len() < 8 {
             bail!("Weight archive file too small: {}", path.display());
         }
@@ -2237,6 +2244,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn concurrent_checkpoint_reads_use_the_mapped_file_and_exact_offsets() {
+        let path = std::env::temp_dir().join(format!("dk_range_{}.safetensors", std::process::id()));
+        let data: Vec<u8> = (0..(5 << 20) + 19).map(|i| ((i * 17 + i / 4093) % 251) as u8).collect();
+        let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+        write_raw_safetensors(&path, &[], &[entry]).unwrap();
+        let archive = SafetensorsFile::open(&path).unwrap();
+        let source = archive.bytes("w").unwrap();
+        [3..(2 << 20), (2 << 20) + 7..data.len()].into_par_iter().for_each(|range| {
+            let mut dst = vec![0; range.len()];
+            assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
+            assert_eq!(dst, &data[range]);
+        });
+        assert!(!read_mapped_bytes_direct(&mut vec![0; data.len()], &data));
+        drop(archive);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
     /// come from the disk directly or from the file cache, at offsets and lengths that are
     /// not multiples of a disk block, up to the last byte of the file.
@@ -2504,6 +2530,9 @@ impl Drop for SafetensorsFile {
 struct OpenMapping {
     addr: usize,
     used: std::sync::Arc<MappingUse>,
+    // A path can be replaced while the original mapping is still live.
+    #[cfg(windows)]
+    file: std::sync::Arc<File>,
 }
 
 /// The device and inode numbers of the file at `path`: what tells whether two mappings are
@@ -2633,22 +2662,36 @@ impl MappingUse {
     }
 }
 
-/// Copies `src` into `dst` by reading the weight file `src` is mapped from, without going
-/// through the system's file cache, on several threads. Returns false, with `dst` unchanged
-/// in meaning, when `src` is not part of an open weight file's mapping or the file cannot be
-/// read that way; the caller then copies from the mapping.
-///
-/// A copy out of a mapping reads the disk one page fault at a time and fills the file cache
-/// with pages the loader has no further use for. Under a memory limit the kernel has to give
-/// up other pages for each of them, and the load reads at about half of what the disk gives.
-/// Bytes already in the file cache are read from there, also without mapping their pages
-/// into this process. Linux only.
+/// Reads a weight range into the destination without faulting each source page into
+/// the process. Windows uses the file cache; Linux can also bypass it for cold pages.
+/// On false the caller must overwrite the whole destination from the mapping.
 pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
         direct_read::read(dst, src)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        if dst.len() != src.len() || src.len() < 64 << 10 {
+            return false;
+        }
+        let addr = src.as_ptr() as usize;
+        let range = OPEN_MAPPINGS.lock().unwrap().iter().find_map(|m| {
+            let offset = addr.checked_sub(m.addr)?;
+            (offset.checked_add(src.len())? <= m.used.len).then(|| (m.file.clone(), offset))
+        });
+        let Some((file, offset)) = range else { return false };
+        let mut done = 0;
+        while done < dst.len() {
+            match file.seek_read(&mut dst[done..], (offset + done) as u64) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => done += n,
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (dst, src);
         false
