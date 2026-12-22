@@ -1651,6 +1651,67 @@ mod tests {
     }
 
     #[test]
+    fn two_devices_load_at_once_from_one_pool_and_copies_leave_required_work_its_room() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let first = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if first.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        // A second device when there is one: no device has host memory set aside for it.
+        let second = CudaBackend::new_on_device(CudaBackend::device_count().min(2) - 1, 8 << 30).unwrap();
+        first.require_host_grants();
+        second.require_host_grants();
+        let block = 2 << 20;
+        let ckpt = make_temp_ckpt("competing", 3, block, 0x5b);
+        let pool = HostRamPool::global();
+        // Room for `copies` kept blocks and the buffer one block is packed in.
+        let room_for = |copies: usize| {
+            pool.set_explicit_cap_bytes(Some(pool.held_bytes() + (copies + 1) * block));
+        };
+        let load = |be: &Arc<CudaBackend>, key: &str, headroom| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                be, &ckpt, key, &[block; 3], headroom, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        let kept = |streamer: &BlockStreamer| streamer.shared_host_weights().unwrap().held_host_bytes();
+
+        // Room another call was admitted to allocate is not taken by copies, and is
+        // again free for them once that call holds what it was admitted for.
+        room_for(4);
+        let required = pool.admit_required(2 * block);
+        let beside = load(&second, "competing.beside", usize::MAX);
+        assert_eq!(kept(&beside), 2 * block, "copies took room admitted to required work");
+        drop(beside);
+        required.note_allocated(2 * block);
+        let after = load(&second, "competing.after", usize::MAX);
+        assert_eq!(kept(&after), 3 * block);
+        drop((after, required));
+
+        // Two devices that load at once both get their weights, whichever of them keeps
+        // the one copy there is room for.
+        room_for(1);
+        let cap = pool.explicit_cap_bytes().unwrap();
+        let (mut one, mut other) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| load(&second, "competing.other", 0));
+            (load(&first, "competing.one", 0), other.join().unwrap())
+        });
+        assert!(pool.held_bytes() <= cap, "two loads kept more than the pool has room for");
+        pool.set_explicit_cap_bytes(None);
+        let read = read_back_all_blocks(&first, &mut one, block).unwrap();
+        assert_eq!(read, read_back_all_blocks(&second, &mut other, block).unwrap());
+        assert_eq!((read.len(), read[2][251]), (3, 74 ^ 0x5b));
+        drop((one, other));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
