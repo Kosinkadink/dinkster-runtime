@@ -96,10 +96,10 @@ fn bf16_bytes(elems: usize) -> usize {
     (elems * 2 + 255) & !255
 }
 
-/// Bytes of device scratch a full-frame decode needs. Each is the largest over the
-/// decoder's layers, taken at the resolution and width the layer runs at.
+/// Bytes of device scratch a full-frame decode or encode needs. Each is the largest over
+/// the layers, taken at the resolution and width the layer runs at.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct DecodeScratchNeeds {
+struct ScratchNeeds {
     /// One full activation: the largest input or output of any layer.
     act_bytes: usize,
     /// The largest activation a residual block keeps beside its input or writes from a
@@ -115,7 +115,7 @@ struct DecodeScratchNeeds {
     shortcut_takes_tile: bool,
 }
 
-impl DecodeScratchNeeds {
+impl ScratchNeeds {
     fn activation(&mut self, elems: usize) {
         self.act_bytes = self.act_bytes.max(bf16_bytes(elems));
     }
@@ -150,8 +150,8 @@ impl DecodeScratchNeeds {
 impl VaeDecoderSpec {
     /// What decoding `n` latents of `h_lat x w_lat` needs, following the layers in the
     /// order and at the resolutions `AutoencoderKlEngine::decode_device` runs them.
-    fn scratch_needs(&self, n: usize, h_lat: usize, w_lat: usize) -> DecodeScratchNeeds {
-        let mut need = DecodeScratchNeeds::default();
+    fn scratch_needs(&self, n: usize, h_lat: usize, w_lat: usize) -> ScratchNeeds {
+        let mut need = ScratchNeeds::default();
         let mut hw = h_lat * w_lat;
         need.activation(n * hw * self.z_channels);
         if let Some(pqc) = &self.post_quant_conv {
@@ -191,6 +191,40 @@ struct VaeEncoderSpec {
     norm_out: GroupNormSpec,
     conv_out: Conv2dNhwcSpec,
     quant_conv: Option<Conv2dNhwcSpec>,
+}
+
+impl VaeEncoderSpec {
+    /// What encoding `n` images of `h_img x w_img` needs, following the layers in the
+    /// order and at the resolutions `AutoencoderKlEngine::encode_nchw_f32` runs them.
+    /// Each downsample halves a side and drops its odd row or column.
+    fn scratch_needs(&self, n: usize, h_img: usize, w_img: usize) -> ScratchNeeds {
+        let mut need = ScratchNeeds::default();
+        let (mut h, mut w) = (h_img, w_img);
+        need.activation(n * h * w * self.in_channels.max(self.conv_in.c_out));
+        for stage in &self.down_stages {
+            for (bi, blk) in stage.blocks.iter().enumerate() {
+                need.block(blk, n * h * w);
+                if let Some(attn) = stage.attns.get(bi) {
+                    need.attention(attn, n, h * w);
+                }
+            }
+            if let Some(down_conv) = &stage.downsample {
+                need.activation(n * h * w * down_conv.c_in);
+                h /= 2;
+                w /= 2;
+                need.activation(n * h * w * down_conv.c_out);
+            }
+        }
+        need.block(&self.mid_block1, n * h * w);
+        need.attention(&self.mid_attn1, n, h * w);
+        need.block(&self.mid_block2, n * h * w);
+        let mut out_channels = self.norm_out.channels.max(self.conv_out.c_out);
+        if let Some(qc) = &self.quant_conv {
+            out_channels = out_channels.max(qc.c_out);
+        }
+        need.activation(n * h * w * out_channels.max(self.double_z_channels));
+        need
+    }
 }
 
 /// Packs a PyTorch Conv2d `[C_out, C_in, kH, kW]` (or Linear/1x1 `[C_out, C_in]`) into NHWC filter order
@@ -2103,17 +2137,20 @@ impl AutoencoderKlEngine {
         let lat_hw = h_lat * w_lat;
         let align = |x: usize| (x + 255) & !255;
 
-        let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(lat_hw) * 512);
-        let act_bytes = align(max_act_elems * 2);
-        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096).max(align(n * lat_hw * 512 * 2));
-        let vt_bytes = align(lat_hw * 512 * 2);
-        let attn_scores_bytes = align(n * lat_hw * 512 * 2) + align(1024 * lat_hw.max(1) * 2);
+        // Four full activations: a layer's input and output, and the two a residual
+        // block keeps beside them. Attention puts its queries in the first of those two,
+        // its transposed values and scores in the second, and its keys where the im2col
+        // tile goes, so those regions also hold the widest attention of any stage.
+        let need = enc.scratch_needs(n, h_img, w_img);
+        let act_bytes = need.act_bytes;
+        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096).max(need.qk_bytes);
+        let vt_bytes = need.vt_bytes;
 
         let off_cur = 0usize;
         let off_nxt = off_cur + act_bytes;
         let off_tmp1 = off_nxt + act_bytes;
         let off_tmp2 = off_tmp1 + act_bytes;
-        let off_im2col = off_tmp2 + act_bytes.max(vt_bytes + attn_scores_bytes);
+        let off_im2col = off_tmp2 + act_bytes.max(vt_bytes + need.scores_bytes);
         let off_input = off_im2col + im2col_bytes;
         let off_output = off_input + align(std::mem::size_of_val(img_nchw));
         let out_elems = n * enc.double_z_channels * lat_hw;
@@ -2447,5 +2484,55 @@ mod tests {
         assert_eq!(need.scores_bytes, 64 * 32 * 2 + 1024 * 64 * 2);
         assert!(!need.shortcut_takes_tile);
         assert!(decoder(3).scratch_needs(1, 4, 4).shortcut_takes_tile);
+    }
+
+    /// An encoder that downsamples twice and has attention in its second stage, where it
+    /// widens 32 to 64 channels.
+    fn encoder() -> VaeEncoderSpec {
+        VaeEncoderSpec {
+            in_channels: 3,
+            z_channels: 4,
+            double_z_channels: 8,
+            conv_in: conv(3, 32, 3),
+            down_stages: vec![
+                VaeDownStage {
+                    blocks: vec![block(32, 32, None)],
+                    attns: vec![],
+                    downsample: Some(conv(32, 32, 3)),
+                },
+                VaeDownStage {
+                    blocks: vec![block(32, 64, Some(1))],
+                    attns: vec![attn(64)],
+                    downsample: Some(conv(64, 64, 3)),
+                },
+                VaeDownStage {
+                    blocks: vec![block(64, 64, None)],
+                    attns: vec![],
+                    downsample: None,
+                },
+            ],
+            mid_block1: block(64, 64, None),
+            mid_attn1: attn(64),
+            mid_block2: block(64, 64, None),
+            norm_out: norm(64),
+            conv_out: conv(64, 8, 3),
+            quant_conv: None,
+        }
+    }
+
+    #[test]
+    fn encode_scratch_is_sized_where_each_layer_runs() {
+        // One 6x9 image: 54 positions, then 3x4 = 12 once the first downsample drops the
+        // odd column, then 1x2 = 2 at the latent.
+        let need = encoder().scratch_needs(1, 6, 9);
+        // The first stage's 32 channels at 54 positions are the largest activation, and
+        // the widest a block keeps. 3456 bytes round up to the regions' 256.
+        assert_eq!(need.act_bytes, 3584);
+        assert_eq!(need.block_bytes, 3584);
+        // The second stage's attention runs at 12 positions: not at the latent's 2, and
+        // not at the 13 a quarter of the image's area would give.
+        assert_eq!(need.vt_bytes, 12 * 64 * 2);
+        assert_eq!(need.qk_bytes, 12 * 64 * 2);
+        assert_eq!(need.scores_bytes, 12 * 64 * 2 + 1024 * 12 * 2);
     }
 }
