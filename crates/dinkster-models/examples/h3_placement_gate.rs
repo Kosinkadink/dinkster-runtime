@@ -19,9 +19,12 @@
 //! schedule, and fails unless it returns the bits of the `denoiser` stage at the same budget:
 //! host memory decides whether timestep rows are computed for a schedule or step by step.
 //!
-//! Equal bits prove nothing where a budget placed a stage as the reference did. The report
-//! lists those under `same_placement_as_reference`; choose budgets until it is empty for
-//! the stages under test.
+//! Equal bits prove nothing where a budget placed a stage as the reference did. The report's
+//! `coverage` says of each output whether a budget placed it differently
+//! (`changed_placement`), every comparison ran with the reference's placement
+//! (`equal_output_only`), or no other budget produced it (`not_compared`). The gate fails
+//! when no output was compared across different placements; choose budgets until the
+//! stages under test are `changed_placement`.
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, HostRamPool, PoolUse};
@@ -453,6 +456,10 @@ fn main() -> Result<()> {
     let mut failures = Vec::new();
     let mut same_placement = Vec::new();
     let mut changed_placement = Vec::new();
+    // What the budgets after the reference showed for each output: `changed_placement` when
+    // one of them placed it differently, `equal_output_only` when every comparison ran with
+    // the reference's placement, `not_compared` when no other budget produced it.
+    let mut coverage: BTreeMap<String, &str> = BTreeMap::new();
     for &budget in &a.budgets {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
@@ -474,6 +481,7 @@ fn main() -> Result<()> {
                 "seconds": run.seconds[key],
                 "placement": run.placement[key],
             });
+            let covered = coverage.entry(key.clone()).or_insert("not_compared");
             if let Some(r) = reference.as_ref().filter(|r| r.outputs.contains_key(key)) {
                 let diff = difference(&r.outputs[key], out);
                 if diff["equal"] != json!(true) {
@@ -485,8 +493,12 @@ fn main() -> Result<()> {
                 entry["placement_differs_from_reference"] = json!(moved);
                 if moved {
                     changed_placement.push(format!("{key} at {name}"));
+                    *covered = "changed_placement";
                 } else {
                     same_placement.push(format!("{key} at {name}"));
+                    if *covered == "not_compared" {
+                        *covered = "equal_output_only";
+                    }
                 }
             }
             if let Some(dir) = &a.dump {
@@ -510,6 +522,7 @@ fn main() -> Result<()> {
         "failures": failures,
         "same_placement_as_reference": same_placement,
         "changed_placement_from_reference": changed_placement,
+        "coverage": coverage,
         "passed": failures.is_empty(),
     });
     let text = serde_json::to_string_pretty(&report)?;
@@ -523,8 +536,8 @@ fn main() -> Result<()> {
     if !failures.is_empty() {
         bail!("{} placement checks failed", failures.len());
     }
-    for s in &same_placement {
-        eprintln!("NOT A PLACEMENT TEST: {s} ran with the reference's placement");
+    for (key, covered) in coverage.iter().filter(|(_, c)| **c != "changed_placement") {
+        eprintln!("NOT A PLACEMENT TEST: {key} is {covered}");
     }
     eprintln!("every output matched the reference budget");
     Ok(())
