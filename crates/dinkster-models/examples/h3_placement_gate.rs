@@ -394,8 +394,17 @@ fn main() -> Result<()> {
     for &budget in &a.budgets {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
-        let run = run_budget(&a, budget, reference.as_ref())
-            .with_context(|| format!("at a budget of {name}"))?;
+        // A level that does not finish is a failure of its own; the levels that did finish
+        // are still reported.
+        let run = match run_budget(&a, budget, reference.as_ref()) {
+            Ok(run) => run,
+            Err(e) if reference.is_some() => {
+                failures.push(format!("did not finish at {name}: {e:#}"));
+                levels.push(json!({ "budget": name, "error": format!("{e:#}") }));
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("at the reference budget of {name}")),
+        };
         let mut stages = serde_json::Map::new();
         for (key, out) in &run.outputs {
             let bytes: &[u8] = bytemuck::cast_slice(out);
