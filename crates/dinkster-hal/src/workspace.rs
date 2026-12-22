@@ -174,13 +174,41 @@ impl HostWorkspace {
     }
 }
 
+impl HostWorkspace {
+    /// Ends the work the workspace was for: waits for the device work queued against it and
+    /// returns that work's failure, if it had one. The memory is returned either way.
+    /// Work that succeeded ends here; dropping the workspace instead is for work that has
+    /// failed already, and tells nothing about what was queued.
+    pub fn finish(mut self) -> Result<()> {
+        let finished = queued_work_finished(&self.backend);
+        self.release();
+        finished
+    }
+
+    fn release(&mut self) {
+        if self.buf.take().is_some() {
+            HostRamPool::global().note_free(self.counted);
+        }
+    }
+}
+
 impl Drop for HostWorkspace {
     fn drop(&mut self) {
-        // A copy still queued would read or write memory that is about to be unlocked.
-        let _ = self.backend.sync_all();
-        self.buf = None;
-        HostRamPool::global().note_free(self.counted);
+        if self.buf.is_some() {
+            // A copy still queued would read or write memory that is about to be unlocked.
+            let _ = queued_work_finished(&self.backend);
+            self.release();
+        }
     }
+}
+
+/// Waits for everything queued on `backend`'s streams. A failure of any of it is returned.
+fn queued_work_finished(backend: &CudaBackend) -> Result<()> {
+    #[cfg(test)]
+    if tests::QUEUED_WORK_FAILS.with(|fails| fails.replace(false)) {
+        bail!("device work queued before this point failed");
+    }
+    backend.sync_all()
 }
 
 /// Declare after the weight leases and host buffers used by queued transfers.
@@ -303,6 +331,40 @@ impl ManagedWorkspace {
     /// the device after a larger piece of work is over. Device work queued against the old
     /// workspace is waited for first.
     pub fn fit(&mut self, bytes: usize) -> Result<bool> {
+        if !self.gives_up_for(bytes)? {
+            return Ok(false);
+        }
+        let backend = Arc::clone(self.mem.backend());
+        self.mem = VmmAllocation::alloc_for(&backend, bytes, PoolUse::Workspace)?;
+        Self::trace_fit(&backend, bytes);
+        Ok(true)
+    }
+
+    /// `fit` for a caller that has another way to run when the device has no room for
+    /// `bytes`: that outcome is `None`, the workspace then holds nothing, and it is not
+    /// counted as a refused request. Every other failure is returned as `fit` returns it:
+    /// of device work queued against the old workspace, and of the device or its driver
+    /// while the new one is mapped.
+    fn fit_if_room(&mut self, bytes: usize) -> Result<Option<bool>> {
+        if !self.gives_up_for(bytes)? {
+            return Ok(Some(false));
+        }
+        let backend = Arc::clone(self.mem.backend());
+        match VmmAllocation::alloc_if_room(&backend, bytes, PoolUse::Workspace) {
+            Ok(mem) => {
+                self.mem = mem;
+                Self::trace_fit(&backend, bytes);
+                Ok(Some(true))
+            }
+            Err(refused) if refused.is::<DeviceMemoryRefused>() => Ok(None),
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// What a fit does before it asks for memory. Returns false when the workspace stays
+    /// as it is for `bytes`. Otherwise waits for the device work queued against it, whose
+    /// failure is returned with the workspace left as it was, and then gives it up.
+    fn gives_up_for(&mut self, bytes: usize) -> Result<bool> {
         self.take_active();
         let backend = Arc::clone(self.mem.backend());
         if !self.mem.is_unmapped() && bytes <= self.mem.mapped_bytes() {
@@ -312,9 +374,12 @@ impl ManagedWorkspace {
                 return Ok(false);
             }
         }
-        backend.sync_all()?;
+        queued_work_finished(&backend)?;
         self.mem.unmap();
-        self.mem = VmmAllocation::alloc_for(&backend, bytes, PoolUse::Workspace)?;
+        Ok(true)
+    }
+
+    fn trace_fit(backend: &CudaBackend, bytes: usize) {
         if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
             eprintln!(
                 "workspace: {} MiB, pool has {} MiB free",
@@ -322,7 +387,6 @@ impl ManagedWorkspace {
                 backend.free_device_bytes() >> 20
             );
         }
-        Ok(true)
     }
 
     /// Whether the device could hold a workspace of `bytes`: they are no more than what
@@ -349,32 +413,33 @@ impl ManagedWorkspace {
     /// The last layout is fitted as `fit` fits it, and its refusal is the call's error. An
     /// earlier layout is passed over without being attempted when the workspace does not
     /// hold its bytes already and `could_fit` rules it out, and otherwise attempted for
-    /// real; when it is refused, the refusal is not counted as one, because the work has a
-    /// later layout to run in.
+    /// real. Only the device having no room for it sends the call on to the next layout,
+    /// and that is not counted as a refused request, because the work has a layout left to
+    /// run in. Any other failure is the call's error whichever layout it met: a smaller
+    /// layout is no answer to device work that failed or to a driver call that did.
     pub fn place(&mut self, layouts: &[WorkspaceLayout]) -> Result<WorkspacePlacement> {
         let Some(last) = layouts.len().checked_sub(1) else {
             bail!("a workspace needs at least one layout");
         };
-        // An attempt that is refused has given the old workspace up before it asked.
+        // An attempt that found no room has given the old workspace up before it asked.
         let mut moved = false;
         for (at, layout) in layouts.iter().enumerate() {
-            let fitted = if at == last {
-                self.fit(layout.device_bytes)
+            let changed = if at == last {
+                self.fit(layout.device_bytes)?
             } else if layout.device_bytes > self.mapped_bytes()
                 && !self.could_fit(layout.device_bytes)
             {
                 continue;
             } else {
-                pool::with_uncounted_refusal(|| self.fit(layout.device_bytes))
-            };
-            match fitted {
-                Ok(changed) => moved |= changed,
-                Err(refused) if at == last => return Err(refused),
-                Err(_) => {
-                    moved = true;
-                    continue;
+                match self.fit_if_room(layout.device_bytes)? {
+                    Some(changed) => changed,
+                    None => {
+                        moved = true;
+                        continue;
+                    }
                 }
-            }
+            };
+            moved |= changed;
             let backend = Arc::clone(self.mem.backend());
             let host = match layout.host_bytes {
                 0 => None,
@@ -412,6 +477,12 @@ impl std::ops::Deref for ManagedWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Set to make the next wait for queued device work on this thread report a failure.
+        pub(super) static QUEUED_WORK_FAILS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
 
     /// `place` passes over a layout the device cannot hold without attempting it, attempts
     /// one it might hold and does not count its refusal, and takes the first that fits. The
@@ -486,5 +557,77 @@ mod tests {
         assert!(ws.place(&[device(1536 * MIB)]).is_err());
         assert_eq!(be.pool().stats().refused, refused + 1);
         drop((in_use, running));
+    }
+
+    /// Device work that failed is the error of the placement that waits for it, whichever
+    /// layout the placement was at, and of the host workspace that ends with it. No later
+    /// layout is taken in its place, nothing is counted as refused, the workspace is as it
+    /// was and the host memory is returned. The same calls succeed when the work did not
+    /// fail.
+    #[test]
+    fn a_failure_of_queued_work_is_not_answered_with_a_smaller_layout() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2048 * MIB).unwrap();
+        if be.kind() != BackendKind::Cuda {
+            return;
+        }
+        let mut ws = ManagedWorkspace::with_bytes(&be, 64 * MIB).unwrap();
+        let layouts = [
+            WorkspaceLayout {
+                device_bytes: 256 * MIB,
+                host_bytes: 0,
+            },
+            WorkspaceLayout {
+                device_bytes: 32 * MIB,
+                host_bytes: 16 * MIB,
+            },
+        ];
+        let refused = be.pool().stats().refused;
+        let held = HostRamPool::global().held_bytes();
+
+        QUEUED_WORK_FAILS.set(true);
+        let Err(failed) = ws.place(&layouts) else {
+            panic!("a placement that waited for failed work returned a layout");
+        };
+        assert!(
+            !QUEUED_WORK_FAILS.get(),
+            "the placement did not wait for queued work"
+        );
+        assert!(!failed.is::<DeviceMemoryRefused>(), "{failed:#}");
+        assert_eq!(ws.mapped_bytes(), 64 * MIB);
+        assert_eq!(be.pool().stats().refused, refused);
+        assert_eq!(HostRamPool::global().held_bytes(), held);
+
+        let placement = ws.place(&layouts).unwrap();
+        assert_eq!(placement.layout, 0);
+        assert!(placement.moved && placement.host.is_none());
+
+        // The only layout, which `fit` fits.
+        let larger = WorkspaceLayout {
+            device_bytes: 512 * MIB,
+            host_bytes: 0,
+        };
+        QUEUED_WORK_FAILS.set(true);
+        assert!(ws.place(&[larger]).is_err());
+        assert_eq!(ws.mapped_bytes(), 256 * MIB);
+        assert_eq!(be.pool().stats().refused, refused);
+
+        // A host workspace that ends its work reports what was queued against it, and
+        // returns its memory whether that failed or not.
+        let with_host = [WorkspaceLayout {
+            device_bytes: 256 * MIB,
+            host_bytes: 16 * MIB,
+        }];
+        for fails in [true, false] {
+            let host = ws.place(&with_host).unwrap().host.unwrap();
+            assert_eq!(HostRamPool::global().held_bytes(), held + 16 * MIB);
+            QUEUED_WORK_FAILS.set(fails);
+            assert_eq!(host.finish().is_err(), fails);
+            assert_eq!(HostRamPool::global().held_bytes(), held);
+        }
     }
 }

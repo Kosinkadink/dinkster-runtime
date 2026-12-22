@@ -189,27 +189,29 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    static UNCOUNTED_REFUSAL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
+/// The error of a request for device memory that the device or the budget has no room for
+/// after every holder was asked to give some back. Any other error of a request is a failure
+/// of the device or its driver and says nothing about room.
+#[derive(Debug)]
+pub struct DeviceMemoryRefused(String);
 
-/// Runs `f`, which asks for memory its caller has another way to do without. The request
-/// goes through every check and asks every holder as any request does; when it is refused
-/// all the same, `PoolStats::refused` does not count it, because the work it was for goes on.
-pub(crate) fn with_uncounted_refusal<T>(f: impl FnOnce() -> T) -> T {
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            UNCOUNTED_REFUSAL_DEPTH.with(|d| d.set(d.get() - 1));
-        }
+impl std::fmt::Display for DeviceMemoryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    UNCOUNTED_REFUSAL_DEPTH.with(|d| d.set(d.get() + 1));
-    let _g = Guard;
-    f()
 }
 
-fn refusal_is_counted() -> bool {
-    UNCOUNTED_REFUSAL_DEPTH.with(|d| d.get() == 0)
+impl std::error::Error for DeviceMemoryRefused {}
+
+/// The error of a request that returned `rc`: `DeviceMemoryRefused` when `rc` says the
+/// budget (-100), the device (-102) or the display driver's share of it (-105) has no room,
+/// and a plain error for a reservation, mapping or access call that failed.
+fn request_error(rc: i32, message: String) -> anyhow::Error {
+    if matches!(rc, -100 | -102 | -105) {
+        DeviceMemoryRefused(message).into()
+    } else {
+        anyhow::anyhow!(message)
+    }
 }
 
 /// Record where a recoverable mapping attempt ran out of physical pages.
@@ -887,7 +889,7 @@ impl PhysicalVmmPool {
         usage: PoolUse,
     ) -> Result<u64> {
         let mut asked = 0u32;
-        let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked);
+        let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked, true);
         if asked > 0 {
             self.release_spares(be);
         }
@@ -895,7 +897,8 @@ impl PhysicalVmmPool {
     }
 
     /// `map_new` for a caller that holds a `PoolRequest`, which returns unused spares.
-    /// `asked` counts the times holders were asked for memory.
+    /// `asked` counts the times holders were asked for memory. Without `counted`, a
+    /// `DeviceMemoryRefused` is left out of `PoolStats::refused`.
     fn map_new_in_request(
         &self,
         be: &CudaBackend,
@@ -903,6 +906,7 @@ impl PhysicalVmmPool {
         bytes: usize,
         usage: PoolUse,
         asked: &mut u32,
+        counted: bool,
     ) -> Result<u64> {
         loop {
             if let Some(spare) = self.take_spare(be, bytes) {
@@ -984,16 +988,18 @@ impl PhysicalVmmPool {
                 if in_elastic {
                     let used_now = be.allocated_vram_bytes();
                     ELASTIC_FAIL_USED_BYTES.with(|u| u.set(Some(used_now)));
-                } else if refusal_is_counted() {
-                    self.refused.fetch_add(1, Ordering::Relaxed);
                 }
-                bail!(
+                let error = request_error(rc, format!(
                     "{:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB, device reports {:.2} MiB free)",
                     bytes as f64 / (1024.0 * 1024.0),
                     be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                     be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
                     be.free_hardware_vram_bytes() as f64 / (1024.0 * 1024.0),
-                );
+                ));
+                if !in_elastic && (counted || !error.is::<DeviceMemoryRefused>()) {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(error);
             }
         }
     }
@@ -1069,6 +1075,7 @@ impl PhysicalVmmPool {
         be: &CudaBackend,
         bytes: usize,
         usage: PoolUse,
+        counted: bool,
     ) -> Result<(*mut c_void, usize, u64)> {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
@@ -1087,15 +1094,16 @@ impl PhysicalVmmPool {
             }
         }
         if rc != 0 || ptr.is_null() {
-            if refusal_is_counted() {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-            }
-            bail!(
+            let error = request_error(rc, format!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
                 bytes as f64 / (1024.0 * 1024.0),
                 be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                 be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
-            );
+            ));
+            if counted || !error.is::<DeviceMemoryRefused>() {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(error);
         }
         self.count_calls(3);
         self.add_held(usage, mapped);
@@ -1104,8 +1112,32 @@ impl PhysicalVmmPool {
 
     /// Allocates `bytes` for `usage` at one address. See `PoolSpan`.
     pub(crate) fn alloc(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<PoolSpan> {
+        self.alloc_counting(be, bytes, usage, true)
+    }
+
+    /// `alloc` for a caller that has another way to run when there is no room. The request
+    /// goes through every check and asks every holder as any request does; when it is
+    /// refused all the same (`DeviceMemoryRefused`), `PoolStats::refused` does not count it,
+    /// because the work it was for goes on. Requests that holders make while they give way
+    /// are counted as their own.
+    pub(crate) fn alloc_if_room(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<PoolSpan> {
+        self.alloc_counting(be, bytes, usage, false)
+    }
+
+    fn alloc_counting(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+        counted: bool,
+    ) -> Result<PoolSpan> {
         if !self.maps_pages(be) {
-            let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage)?;
+            let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage, counted)?;
             return Ok(PoolSpan {
                 ptr,
                 mapped_bytes: mapped,
@@ -1124,7 +1156,7 @@ impl PhysicalVmmPool {
             let span = span_len(len, page, at);
             let ptr = unsafe { (base as *mut u8).add(at) as *mut c_void };
             let mut asked = 0u32;
-            match self.map_new_in_request(be, ptr, span, usage, &mut asked) {
+            match self.map_new_in_request(be, ptr, span, usage, &mut asked, counted) {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
                     let mut span = PoolSpan {
@@ -1298,6 +1330,25 @@ impl PoolSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a request the budget or the device had no room for is a refusal that a caller
+    /// with another layout may pass over; a reservation, mapping or access call that failed
+    /// is an error of its own.
+    #[test]
+    fn only_a_lack_of_room_is_a_refusal() {
+        for rc in [-100, -102, -105] {
+            assert!(
+                request_error(rc, String::new()).is::<DeviceMemoryRefused>(),
+                "{rc}"
+            );
+        }
+        for rc in [-1, -101, -103, -104] {
+            assert!(
+                !request_error(rc, String::new()).is::<DeviceMemoryRefused>(),
+                "{rc}"
+            );
+        }
+    }
 
     fn cuda_backend(budget: usize) -> Option<Arc<CudaBackend>> {
         if CudaBackend::device_count() == 0 {

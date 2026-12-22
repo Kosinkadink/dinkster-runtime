@@ -80,7 +80,9 @@ pub mod traits;
 pub use traits::*;
 
 pub mod pool;
-pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES};
+pub use pool::{
+    DeviceMemoryRefused, PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES,
+};
 use pool::PoolSpan;
 
 pub mod host_ram_pool;
@@ -1900,16 +1902,31 @@ impl VmmAllocation {
     /// Allocates `bytes` that the pool counts under `usage`.
     pub fn alloc_for(backend: &Arc<CudaBackend>, bytes: usize, usage: PoolUse) -> Result<Self> {
         let span = backend.pool.alloc(backend, bytes, usage)?;
+        Ok(Self::of_span(backend, bytes, span))
+    }
+
+    /// `alloc_for` for a caller that has another way to run when the device has no room:
+    /// see `PhysicalVmmPool::alloc_if_room`.
+    pub(crate) fn alloc_if_room(
+        backend: &Arc<CudaBackend>,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<Self> {
+        let span = backend.pool.alloc_if_room(backend, bytes, usage)?;
+        Ok(Self::of_span(backend, bytes, span))
+    }
+
+    fn of_span(backend: &Arc<CudaBackend>, bytes: usize, span: PoolSpan) -> Self {
         let mapped = span.mapped_bytes;
         let live = backend.vmm_live.fetch_add(mapped, Ordering::Relaxed) + mapped;
         backend.vmm_high.fetch_max(live, Ordering::Relaxed);
-        Ok(Self {
+        Self {
             backend: Arc::clone(backend),
             ptr: span.ptr,
             req_bytes: bytes,
             mapped_bytes: mapped,
             span,
-        })
+        }
     }
 
     #[inline]
