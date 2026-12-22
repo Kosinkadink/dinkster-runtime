@@ -1900,6 +1900,9 @@ pub unsafe extern "C" fn dk_host_weight_bytes_by_group(
 
 #[test]
 fn host_snapshot_counts_shared_checkpoint_once_and_drops_expired_factors() {
+    // An admission beside this test has the pool look at every holder, which keeps the
+    // holder alive for that moment.
+    let _device = dinkster_hal::device_test_guard();
     fn weights(bytes: usize) -> Arc<dyn dinkster_hal::HostWeightOwner> {
         let host = dinkster_nn::shared_host::SharedHostWeights::new(&[bytes]);
         let buffer = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap();
@@ -5278,11 +5281,12 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or 12 or 13 when `len` allows:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or up to 14 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events, [11]=headroom_bytes, [12]=required_host_bytes`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes, [12]=required_host_bytes,`
+/// `[13]=paged_out_host_bytes`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -5306,6 +5310,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     }
     if len >= 13 {
         *out_stats.add(12) = st.required_host_bytes;
+    }
+    if len >= 14 {
+        *out_stats.add(13) = st.paged_out_host_bytes;
     }
     0
 }

@@ -19,6 +19,13 @@
 //! is given up when memory runs short. What running work must allocate is required: its
 //! admission (`admit_required`) makes idle copies give way and keeps optional copies from
 //! taking that room before the work has allocated it.
+//!
+//! Available memory is an honest measure of room only while the copies the pool holds are
+//! in memory. A system short of memory pages idle copies out, and the memory it gets back
+//! that way reads as available: copies admitted against it are paid for with more paging.
+//! A copy the system has paged out also takes longer to read back than the checkpoint read
+//! it was kept to save. So the pool gives such copies up (`give_up_paged_out`) when a call
+//! is admitted, before the call counts on them, and before it evicts or admits anything.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -27,6 +34,12 @@ pub const REGISTERABLE_PIN_HYSTERESIS_BYTES: usize = 2 << 30;
 pub const HOST_RAM_EVICTION_HYSTERESIS_BYTES: usize = 256 << 20;
 pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
 pub const WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES: usize = 1 << 30;
+/// One page in every this many bytes of a host copy is asked about when the pool looks for
+/// copies the system has paged out.
+pub const PAGED_OUT_SAMPLE_STRIDE_BYTES: usize = 2 << 20;
+/// Admissions that follow one another look for paged-out copies this often. The system
+/// pages idle copies out over minutes, far slower than this.
+const PAGED_OUT_PROBE_INTERVAL_MS: u64 = 1000;
 #[deprecated(note = "Host admission uses available memory rather than estimated swap growth")]
 pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500;
 
@@ -82,6 +95,11 @@ pub trait HostRamReclaimer: Send + Sync {
     }
     /// Tier 2b: drops up to `target_bytes` of idle disk-repackable host blocks.
     fn evict_host_to_disk(&self, target_bytes: usize) -> usize;
+    /// Drops the idle disk-repackable host blocks the system has paged out
+    /// (`any_page_out_of_memory`), whatever their age, and returns their bytes.
+    fn drop_paged_out_host_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Owners must check this counter under the same locks used to count and
@@ -128,6 +146,9 @@ pub struct HostRamPoolStats {
     pub tier2_reloaded_bytes: usize,
     pub tier2_eviction_events: usize,
     pub tier2_reload_events: usize,
+    /// Bytes of host copies given up because the system had paged them out. These are not
+    /// counted in `tier2_evicted_bytes`.
+    pub paged_out_host_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -153,6 +174,11 @@ pub struct HostRamPool {
     tier2_reloaded_bytes: AtomicUsize,
     tier2_eviction_events: AtomicUsize,
     tier2_reload_events: AtomicUsize,
+    paged_out_bytes: AtomicUsize,
+    /// When the pool last looked for paged-out copies, in milliseconds since it was made,
+    /// plus one; `0` before the first look.
+    paged_out_probe_ms: AtomicU64,
+    made: std::time::Instant,
     holders: Mutex<Vec<Weak<dyn HostRamReclaimer>>>,
 }
 
@@ -236,6 +262,9 @@ impl HostRamPool {
                 tier2_reloaded_bytes: AtomicUsize::new(0),
                 tier2_eviction_events: AtomicUsize::new(0),
                 tier2_reload_events: AtomicUsize::new(0),
+                paged_out_bytes: AtomicUsize::new(0),
+                paged_out_probe_ms: AtomicU64::new(0),
+                made: std::time::Instant::now(),
                 holders: Mutex::new(Vec::new()),
             }
         })
@@ -316,6 +345,7 @@ impl HostRamPool {
     pub fn admit_required(&self, bytes: usize) -> RequiredHostBytes {
         let admitted = self.required_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
         if bytes > 0 {
+            self.give_up_paged_out_if_due();
             self.ensure_host_ram_budget(admitted, usize::MAX);
         }
         RequiredHostBytes {
@@ -335,6 +365,7 @@ impl HostRamPool {
     /// for one of them. A copy kept this way is given up again through `release` and the
     /// pool's own eviction.
     pub fn admit_optional(&self, bytes: usize, holder_id: usize) -> bool {
+        self.give_up_paged_out_if_due();
         let beside = bytes.saturating_add(self.required_bytes());
         match self.shortfall_beside(beside) {
             0 => true,
@@ -352,8 +383,9 @@ impl HostRamPool {
     }
 
     /// Negative means idle weights must give way even before another allocation.
-    /// The OS already accounts for resident buffers. Only an explicit process cap
-    /// needs the pool's own count, which includes mappings that may not be resident.
+    /// The OS already accounts for resident buffers, and the pool gives up the copies
+    /// that have stopped being resident (`give_up_paged_out`). Only an explicit process
+    /// cap needs the pool's own count, which includes mappings that may not be resident.
     fn host_balance(&self) -> i128 {
         let cap_room = self.explicit_cap_bytes().map_or(usize::MAX as i128, |cap| {
             cap as i128 - self.held_bytes() as i128
@@ -433,6 +465,7 @@ impl HostRamPool {
         self.tier2_reloaded_bytes.store(0, Ordering::Relaxed);
         self.tier2_eviction_events.store(0, Ordering::Relaxed);
         self.tier2_reload_events.store(0, Ordering::Relaxed);
+        self.paged_out_bytes.store(0, Ordering::Relaxed);
     }
 
     pub fn held_bytes(&self) -> usize {
@@ -455,7 +488,38 @@ impl HostRamPool {
             tier2_reloaded_bytes: self.tier2_reloaded_bytes.load(Ordering::Relaxed),
             tier2_eviction_events: self.tier2_eviction_events.load(Ordering::Relaxed),
             tier2_reload_events: self.tier2_reload_events.load(Ordering::Relaxed),
+            paged_out_host_bytes: self.paged_out_bytes.load(Ordering::Relaxed),
         }
+    }
+
+    /// Gives up the idle host copies the system has paged out, and returns their bytes.
+    /// Reading such a copy back from the page file is slower than packing it again from
+    /// its checkpoint, and the memory the system took back for it reads as available, so
+    /// another copy admitted there is paged out in turn.
+    pub fn give_up_paged_out(&self) -> usize {
+        let now_ms = self.made.elapsed().as_millis() as u64 + 1;
+        self.paged_out_probe_ms.store(now_ms, Ordering::Release);
+        let freed: usize = self
+            .snapshot_holders_lru()
+            .iter()
+            .map(|holder| holder.drop_paged_out_host_bytes())
+            .sum();
+        if freed > 0 {
+            self.paged_out_bytes.fetch_add(freed, Ordering::Relaxed);
+            // The memory given back must show in the next reading of what is available.
+            crate::flush_async_host_decommits();
+        }
+        freed
+    }
+
+    /// `give_up_paged_out`, unless the pool looked within `PAGED_OUT_PROBE_INTERVAL_MS`.
+    fn give_up_paged_out_if_due(&self) -> usize {
+        let now_ms = self.made.elapsed().as_millis() as u64 + 1;
+        let last = self.paged_out_probe_ms.load(Ordering::Acquire);
+        if last != 0 && now_ms < last.saturating_add(PAGED_OUT_PROBE_INTERVAL_MS) {
+            return 0;
+        }
+        self.give_up_paged_out()
     }
 
     fn snapshot_holders_lru(&self) -> Vec<Arc<dyn HostRamReclaimer>> {
@@ -521,11 +585,23 @@ impl HostRamPool {
     /// Tier 2: ensures host-RAM headroom for `need_bytes` by evicting LRU idle disk-backed
     /// weight blocks to `EvictedToDisk`. Returns total bytes evicted.
     pub fn ensure_host_ram_budget(&self, need_bytes: usize, exclude_id: usize) -> usize {
-        let shortfall = self.compute_tier2_shortfall(need_bytes);
-        if shortfall == 0 {
+        if need_bytes == 0 {
             return 0;
         }
-        self.evict_idle_host_bytes(shortfall, exclude_id, true)
+        match self.shortfall_to_evict(need_bytes) {
+            0 => 0,
+            shortfall => self.evict_idle_host_bytes(shortfall, exclude_id, true),
+        }
+    }
+
+    /// `shortfall_beside`, after the copies the system has paged out have been given up:
+    /// they go before any copy that is still in memory.
+    fn shortfall_to_evict(&self, need_bytes: usize) -> usize {
+        match self.shortfall_beside(need_bytes) {
+            0 => 0,
+            _ if self.give_up_paged_out_if_due() > 0 => self.shortfall_beside(need_bytes),
+            shortfall => shortfall,
+        }
     }
 
     /// Brings what idle holders keep on the host back within the budget, beside the models
@@ -533,7 +609,7 @@ impl HostRamPool {
     /// does not, over the budget if it must; this is for when it stops. Returns the bytes
     /// freed.
     pub fn settle_idle(&self) -> usize {
-        match self.over_budget_bytes() {
+        match self.shortfall_to_evict(self.expected_load_bytes()) {
             0 => 0,
             over => self.evict_idle_host_bytes(over, usize::MAX, true),
         }
@@ -559,6 +635,7 @@ impl HostRamPool {
         if bytes == 0 {
             return 0;
         }
+        self.give_up_paged_out_if_due();
         let freed = self.evict_idle_host_bytes(bytes, usize::MAX, true);
         crate::flush_async_host_decommits();
         freed
@@ -654,6 +731,108 @@ impl HostRamPool {
                 .fetch_add(disk_evicted, Ordering::Relaxed);
         }
         trimmed_ram + disk_evicted
+    }
+}
+
+/// Whether the system has taken any of `written` out of this process's memory, judged by
+/// the first page of every `PAGED_OUT_SAMPLE_STRIDE_BYTES`. Pages that were never written
+/// are not in memory either, so this is asked only of bytes that were. Memory the system
+/// cannot be asked about counts as in memory.
+pub fn any_page_out_of_memory(written: &[u8]) -> bool {
+    let first = written.as_ptr() as usize;
+    let pages = (0..written.len())
+        .step_by(PAGED_OUT_SAMPLE_STRIDE_BYTES)
+        .map(|at| first + at);
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+            fn sysconf(name: i32) -> isize;
+        }
+        const SC_PAGESIZE: i32 = 30;
+        let page = unsafe { sysconf(SC_PAGESIZE) }.max(4096) as usize;
+        for at in pages {
+            let mut in_memory = 1u8;
+            let rc = unsafe { mincore((at / page * page) as *mut _, 1, &mut in_memory) };
+            if rc == 0 && in_memory & 1 == 0 {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct WorkingSetExInformation {
+            virtual_address: usize,
+            /// Bit 0 is set for a page in the working set.
+            virtual_attributes: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32QueryWorkingSetEx(
+                process: *mut std::ffi::c_void,
+                info: *mut WorkingSetExInformation,
+                bytes: u32,
+            ) -> i32;
+        }
+        let in_memory = WorkingSetExInformation { virtual_address: 0, virtual_attributes: 1 };
+        let mut asked = [in_memory; 512];
+        let mut pages = pages.peekable();
+        while pages.peek().is_some() {
+            let mut count = 0;
+            for (slot, at) in asked.iter_mut().zip(&mut pages) {
+                *slot = WorkingSetExInformation { virtual_address: at, ..in_memory };
+                count += 1;
+            }
+            let bytes = (count * std::mem::size_of::<WorkingSetExInformation>()) as u32;
+            let answered =
+                unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr(), bytes) };
+            if answered != 0 && asked[..count].iter().any(|page| page.virtual_attributes & 1 == 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pages;
+        false
+    }
+}
+
+/// Has the system take the whole pages within `len` bytes at `first` out of this process's
+/// memory, as it does to pages left unused while memory is short. For tests. On Linux
+/// the pages are discarded and read as zero afterwards; elsewhere than Linux and Windows
+/// nothing happens.
+///
+/// # Safety
+/// The bytes must be mapped, and on Linux nothing may read what they held afterwards.
+#[doc(hidden)]
+pub unsafe fn page_out_for_test(first: *mut u8, len: usize) {
+    const PAGE: usize = 64 << 10;
+    let from = (first as usize).div_ceil(PAGE) * PAGE;
+    let to = (first as usize + len) / PAGE * PAGE;
+    if from >= to {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        madvise(from as *mut _, to - from, MADV_DONTNEED);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn VirtualUnlock(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        // Unlocking pages that are not locked removes them from the working set.
+        VirtualUnlock(from as *mut _, to - from);
     }
 }
 
@@ -914,6 +1093,20 @@ mod tests {
             HostRamPool::global().note_free(freed);
             freed
         }
+    }
+
+    /// What the system has paged out is found wherever it lies in a copy, and bytes still
+    /// in memory are not mistaken for it.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_paged_out_page_is_found_anywhere_in_a_copy_and_not_among_pages_in_memory() {
+        let mut copy = vec![1u8; 6 * MIB];
+        assert!(!any_page_out_of_memory(&copy));
+        // Neither the first page nor the last: the copy's second and third MiB.
+        unsafe { page_out_for_test(copy[MIB..].as_mut_ptr(), 2 * MIB) };
+        assert!(any_page_out_of_memory(&copy));
+        assert!(!any_page_out_of_memory(&copy[..MIB]));
+        assert!(!any_page_out_of_memory(&copy[3 * MIB..]));
     }
 
     /// The pool is the process's: these tests take it in turn and measure against a cap

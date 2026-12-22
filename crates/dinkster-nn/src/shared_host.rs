@@ -1354,6 +1354,35 @@ impl HostRamReclaimer for SharedHostWeights {
     }
 
     fn evict_host_to_disk(&self, target_bytes: usize) -> usize {
+        self.give_up_blocks(target_bytes, |_| true)
+    }
+
+    fn drop_paged_out_host_bytes(&self) -> usize {
+        // A page-locked piece is in memory; only what was written of a piece is asked about.
+        let paged_out = |slot: &SharedBlockSlot| {
+            slot.pieces.iter().any(|p| {
+                !p.buf.inner().is_page_locked()
+                    && dinkster_hal::any_page_out_of_memory(&p.buf.as_slice()[..p.len])
+            })
+        };
+        // Giving a block up waits for the transfers that read from this host. Most looks
+        // find nothing paged out, and wait for nothing.
+        if !self.blocks.iter().any(|blk| paged_out(&blk.lock().unwrap())) {
+            return 0;
+        }
+        self.give_up_blocks(usize::MAX, paged_out)
+    }
+}
+
+impl SharedHostWeights {
+    /// Drops the host copies of idle blocks that `gives_way` picks, last block first,
+    /// until `target_bytes` are freed. The blocks are packed again from the checkpoint
+    /// when they are next read.
+    fn give_up_blocks(
+        &self,
+        target_bytes: usize,
+        gives_way: impl Fn(&SharedBlockSlot) -> bool,
+    ) -> usize {
         if target_bytes == 0 || self.is_active_in_dma() || !self.has_disk_repacker() {
             return 0;
         }
@@ -1376,6 +1405,9 @@ impl HostRamReclaimer for SharedHostWeights {
             }
             // Skip any block currently referenced by an in-flight `HostSliceHandle`.
             if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
+                continue;
+            }
+            if !gives_way(&slot) {
                 continue;
             }
             let blk_bytes = slot.held_bytes();
@@ -1809,6 +1841,85 @@ mod tests {
 
         drop(streamer);
         assert_eq!(held(), 0, "dropping the model left host memory held");
+        let _ = std::fs::remove_file(&ckpt);
+    }
+
+    /// A block's host copy that the system has paged out is given up when the pool looks
+    /// for such copies, the copies still in memory stay, and the block is packed again from
+    /// its checkpoint when it is next read.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_host_copy_the_system_paged_out_is_given_up_and_packed_again() {
+        let _device = dinkster_hal::device_test_guard();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        pool.reset_stats();
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+
+        let num_blocks = 3usize;
+        let block_bytes = (5 << 20) + 517;
+        let salt = 0x5Au8;
+        let ckpt = make_temp_ckpt("paged_out", num_blocks, block_bytes, salt);
+        let expected: Vec<Vec<u8>> = (0..num_blocks)
+            .map(|i| {
+                (0..block_bytes)
+                    .map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ salt)
+                    .collect()
+            })
+            .collect();
+        let held_before = pool.held_bytes();
+        let (_, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            &be,
+            &ckpt,
+            "test.paged_out",
+            &vec![block_bytes + 4096; num_blocks],
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        // Reads every block and returns where each was read from.
+        let read_pass = |streamer: &mut BlockStreamer| -> (Vec<Vec<u8>>, Vec<usize>) {
+            let (mut blocks, mut at) = (Vec::new(), Vec::new());
+            streamer
+                .run_all(None, |_, ptr, _be| {
+                    at.push(ptr as usize);
+                    blocks.push(
+                        unsafe { std::slice::from_raw_parts(ptr as *const u8, block_bytes) }
+                            .to_vec(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            (blocks, at)
+        };
+        let (blocks, at) = read_pass(&mut streamer);
+        assert!(blocks == expected, "blocks read wrong after the load");
+        let held_loaded = pool.held_bytes() - held_before;
+        assert_eq!(pool.give_up_paged_out(), 0, "copies in memory were given up");
+
+        // The middle of the second block goes: neither its first page nor its last.
+        unsafe {
+            dinkster_hal::host_ram_pool::page_out_for_test((at[1] + (1 << 20)) as *mut u8, 5 << 19)
+        };
+        let given_up = pool.give_up_paged_out();
+        assert!(
+            (block_bytes..2 * block_bytes).contains(&given_up),
+            "expected one block of {block_bytes} bytes to be given up, not {given_up}"
+        );
+        assert_eq!(pool.held_bytes() - held_before, held_loaded - given_up);
+        let stats = pool.stats();
+        assert_eq!(stats.paged_out_host_bytes, given_up);
+        assert_eq!(stats.tier2_evicted_bytes, 0, "a paged-out copy counted as an eviction");
+
+        assert!(read_pass(&mut streamer).0 == expected, "the block packed again reads wrong");
+        assert_eq!(pool.held_bytes() - held_before, held_loaded);
+        assert_eq!(pool.give_up_paged_out(), 0);
+
+        drop(streamer);
         let _ = std::fs::remove_file(&ckpt);
     }
 

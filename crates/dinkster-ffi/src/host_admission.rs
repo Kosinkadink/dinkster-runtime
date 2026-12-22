@@ -86,6 +86,9 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
     );
     let demand = demand_of(spec)?;
     let ranks = spec.ranks;
+    // A copy the system has paged out is not one the call can count on: it goes before
+    // the copies are counted and held, and is packed again from its checkpoint.
+    HostRamPool::global().give_up_paged_out();
     let seen = owners
         .iter()
         .chain(&factors)
@@ -254,6 +257,7 @@ mod tests {
 
     #[test]
     fn host_admission_stops_counting_what_its_weights_have_come_to_hold() {
+        let _device = dinkster_hal::device_test_guard();
         let pool = HostRamPool::global();
         let before = pool.required_bytes();
         let host = SharedHostWeights::new(&[4 * MIB, 4 * MIB]);

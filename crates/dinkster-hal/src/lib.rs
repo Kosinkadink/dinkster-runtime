@@ -85,8 +85,8 @@ use pool::PoolSpan;
 
 pub mod host_ram_pool;
 pub use host_ram_pool::{
-    query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
-    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot, RequiredHostBytes,
+    any_page_out_of_memory, query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats,
+    HostRamReclaimer, HostWeightHold, HostWeightOwner, OsHostMemorySnapshot, RequiredHostBytes,
 };
 
 mod workspace;
@@ -2592,6 +2592,14 @@ impl PinnedHostBuffer {
             PinnedBacking::CudaHostAlloc => true,
             PinnedBacking::HugeMmap { registered, .. } => registered.load(Ordering::Acquire),
         }
+    }
+
+    /// Whether a driver holds the buffer's pages in memory. A registration does that only
+    /// with a driver that page-locks what is registered with it; a backend that computes
+    /// in host memory registers nothing, and the system may page its buffers out.
+    #[inline]
+    pub fn is_page_locked(&self) -> bool {
+        cfg!(dk_has_cuda_hal) && self.hal.kind == BackendKind::Cuda && self.is_registered()
     }
 
     /// Transfers `self[src_offset .. src_offset + len]` into `dst[dst_offset .. dst_offset + len]`
