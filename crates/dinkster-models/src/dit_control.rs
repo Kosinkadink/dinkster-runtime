@@ -3253,10 +3253,9 @@ impl H3ControlCurves {
 }
 
 impl HostSpec for H3ControlCurves {
-    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+    fn load_host(st: &SafetensorsFile, _: usize) -> Result<(Self, usize, usize)> {
         let (count, bytes) = Self::layout(st);
         let outputs = 18 * H3_HIDDEN;
-        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
         let curves = (0..count)
             .into_par_iter()
             .map(|i| {
@@ -3345,8 +3344,9 @@ pub struct MiniMaxH3FunControlEngine {
     prepared_target_rows_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     prepared_shape: (usize, usize, usize), // `(vid_t, h_tok, w_tok)`
 
-    skips_vmm: Option<VmmAllocation>, // `[num_blocks, seq_len, 5376]` BF16
-    skips_cap: usize,
+    // These outputs remain active after the control scratch goes idle, until
+    // the base model has consumed them at its injection layers.
+    skips: ManagedWorkspace,
 
     strength: f32,
     lane_idx: usize,
@@ -3469,8 +3469,7 @@ impl MiniMaxH3FunControlEngine {
             wsl,
             prepared_target_rows_f32: None,
             prepared_shape: (0, 0, 0),
-            skips_vmm: None,
-            skips_cap: 0,
+            skips: ManagedWorkspace::new(backend),
             strength: 1.0,
             lane_idx: 0,
             schedule_table: std::ptr::null(),
@@ -3634,18 +3633,14 @@ impl MiniMaxH3FunControlEngine {
         self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
-            + self
-                .skips_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+            + self.skips.mapped_bytes()
     }
 
     pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
         ExactFootprint::new(
             "minimax_h3_fun_controlnet",
             self.stem.block_caps_bytes()[0],
-            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips_cap),
+            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips.mapped_bytes()),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -3712,14 +3707,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
 
         let num_blocks = self.specs.len();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        let skips_needed = num_blocks * single_seq_bytes;
-        if self.skips_cap < skips_needed || self.skips_vmm.is_none() {
-            if self.skips_vmm.is_some() {
-                backend.sync_compute()?;
-            }
-            self.skips_vmm = Some(VmmAllocation::alloc(&self.backend, skips_needed)?);
-            self.skips_cap = skips_needed;
-        }
+        self.skips.fit(num_blocks * single_seq_bytes)?;
 
         let stream = backend.compute_stream();
         let c_ptr = self.ws.ptr_offset(self.wsl.off_h);
@@ -3787,12 +3775,12 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         self.ws
             .upload_slice(self.wsl.off_step_mods, &step_mods, stream)?;
 
-        // 3. Stream all `num_blocks` `ControlDiTBlock`s and store `after_proj(c)` in `skips_vmm[bi]`.
+        // 3. Store each control block's projection for its base-model injection.
         let specs_ref = &self.specs;
         let aux_ref = &self.aux_specs;
         let wsl_ref = &self.wsl;
         let ws_ref = &self.ws;
-        let skips_base = self.skips_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let skips_base = self.skips.ptr_offset(0) as *mut u8;
         let step_mods_ptr = ws_ref.ptr_offset(wsl_ref.off_step_mods) as *const f32;
         let num_mod_segs = 3 * unique_t.len();
         let sigma0 = unique_t.first().copied().unwrap_or(1.0);
@@ -3898,13 +3886,13 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         else {
             return Ok(());
         };
-        let Some(ref skips) = self.skips_vmm else {
+        if self.skips.is_unmapped() {
             return Ok(());
-        };
+        }
 
         let stream = backend.compute_stream();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        let skip_base = (skips.as_ptr() as *const u8).add(ctrl_idx * single_seq_bytes);
+        let skip_base = self.skips.ptr_offset(ctrl_idx * single_seq_bytes) as *const u8;
         let h_u8 = h_bf16 as *mut u8;
 
         // 1. Non-audio prefix rows (`0..target_video_start` excluding `audio_spans`, i.e. text + keyframe/ref rows):
@@ -3990,11 +3978,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
             return Ok(0);
         }
         self.backend.sync_compute()?;
-        let mut freed = 0usize;
-        if let Some(v) = self.skips_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.skips_cap = 0;
+        let mut freed = self.skips.release()?;
         freed += self.ws.release()?;
         freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;

@@ -56,8 +56,9 @@ MODEL_CHECKS = {
     **SOURCE_COUNTS,
     "host cache policy": re.compile(
         r"\b(?:host_staging_bytes|host_cache_bytes|requires_host_grants|set_host_staging_bytes"
-        r"|compute_tier2_shortfall|ensure_host_ram_budget|for_single_pass)\s*\("
+        r"|compute_tier2_shortfall|ensure_host_ram_budget|optional_room_bytes|for_single_pass)\s*\("
     ),
+    "uncounted transfer allocation": re.compile(r"\bPinnedHostBuffer::alloc(?:_huge_unpinned)?\s*\("),
 }
 
 PIECE_FLOORS_NO_KEYFRAMES = {
@@ -76,8 +77,12 @@ PIECE_FLOORS_KEYFRAMES = {
 
 def pipeline_source_counts() -> dict[str, int]:
     counts: dict[str, int] = {}
-    for src in PIPELINE_SOURCES:
-        text = (MODEL_DIR / src).read_text()
+    sources = {src: (MODEL_DIR / src).read_text() for src in PIPELINE_SOURCES}
+    # Other families share this file but do not run in either workflow.
+    controls = (MODEL_DIR / "dit_control.rs").read_text()
+    start = controls.index("const H3_HIDDEN:")
+    sources["dit_control.rs (MiniMax H3)"] = controls[start:controls.index("struct Uni3CBlockSpec", start)]
+    for src, text in sources.items():
         for name, pattern in MODEL_CHECKS.items():
             counts[f"{src}: {name}"] = len(pattern.findall(text))
     hooks = (REPO / "crates" / "dinkster-nn" / "src" / "adapter_hooks.rs").read_text()
