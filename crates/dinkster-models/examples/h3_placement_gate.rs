@@ -452,6 +452,7 @@ fn main() -> Result<()> {
     let mut levels = Vec::new();
     let mut failures = Vec::new();
     let mut same_placement = Vec::new();
+    let mut changed_placement = Vec::new();
     for &budget in &a.budgets {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
@@ -482,7 +483,9 @@ fn main() -> Result<()> {
                 // Equal bits from the same placement say nothing about placement.
                 let moved = placed_differently(&r.placement[key], &run.placement[key]);
                 entry["placement_differs_from_reference"] = json!(moved);
-                if !moved {
+                if moved {
+                    changed_placement.push(format!("{key} at {name}"));
+                } else {
                     same_placement.push(format!("{key} at {name}"));
                 }
             }
@@ -497,12 +500,16 @@ fn main() -> Result<()> {
             reference = Some(run);
         }
     }
+    if changed_placement.is_empty() {
+        failures.push("No output was compared across different placements".to_string());
+    }
     let report = json!({
         "reference_budget": budget_name(a.budgets[0]),
         "shape": { "latent_frames": a.shape[0], "latent_height": a.shape[1], "latent_width": a.shape[2], "audio_ticks": a.shape[3] },
         "levels": levels,
         "failures": failures,
         "same_placement_as_reference": same_placement,
+        "changed_placement_from_reference": changed_placement,
         "passed": failures.is_empty(),
     });
     let text = serde_json::to_string_pretty(&report)?;
@@ -511,10 +518,10 @@ fn main() -> Result<()> {
         None => println!("{text}"),
     }
     for f in &failures {
-        eprintln!("DIFFERS: {f}");
+        eprintln!("FAILED: {f}");
     }
     if !failures.is_empty() {
-        bail!("{} outputs depend on placement", failures.len());
+        bail!("{} placement checks failed", failures.len());
     }
     for s in &same_placement {
         eprintln!("NOT A PLACEMENT TEST: {s} ran with the reference's placement");
