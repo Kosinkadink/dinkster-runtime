@@ -20,7 +20,7 @@
 //! the stages under test.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, PoolUse};
+use dinkster_hal::{CudaBackend, HostRamPool, PoolUse};
 use dinkster_models::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use dinkster_models::minimax_h3::{
     parse_h3_pdd_sigmas, pdd_simple_scheduler_sigmas, pytorch_cpu_randn_f32,
@@ -176,7 +176,10 @@ fn weights_json(p: WeightPlacement) -> Value {
 
 fn pool_json(be: &CudaBackend) -> Value {
     let s = pool_stats(be);
+    let host = HostRamPool::global().stats();
     json!({
+        "host_held_mib": host.held_host_bytes >> 20,
+        "host_peak_mib": host.peak_held_host_bytes >> 20,
         "weights_mib": s.held_for(PoolUse::Weights) >> 20,
         "weight_ring_mib": s.held_for(PoolUse::WeightRing) >> 20,
         "workspace_mib": s.held_for(PoolUse::Workspace) >> 20,
