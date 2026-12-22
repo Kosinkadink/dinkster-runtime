@@ -3126,6 +3126,7 @@ impl BlockStreamer {
     ) -> usize {
         let wanted = a.total_bytes().saturating_add(headroom_bytes);
         let is_wddm = be.pool().is_wddm(be);
+        let (free_before, mut gave, mut asks) = (unused, 0usize, 0usize);
         let mut prev_freed = 0usize;
         for iter in 0..8 {
             if unused >= wanted {
@@ -3143,12 +3144,26 @@ impl BlockStreamer {
             };
             let freed = be.reclaim_vram_to_run(ask);
             unused = Self::post_reclaim_unused(be, unused, freed);
+            gave += freed;
+            asks += 1;
             if freed == 0 || !is_wddm {
                 break;
             }
             prev_freed = freed;
         }
-        Self::choose_resume_avail_on(a, unused, headroom_bytes)
+        let avail = Self::choose_resume_avail_on(a, unused, headroom_bytes);
+        if a.traces() {
+            a.trace_placement(format_args!(
+                "coming back to the device: {} MiB wanted, {} MiB free, other holders gave {} MiB in {} asks, {} MiB free after, placing in {} MiB",
+                wanted >> 20,
+                free_before >> 20,
+                gave >> 20,
+                asks,
+                unused >> 20,
+                avail >> 20
+            ));
+        }
+        avail
     }
 
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
@@ -3470,6 +3485,14 @@ impl BlockStreamer {
             if !a.is_parked() && pool.is_wddm_vram_clamped(&self.backend) {
                 self.backend.sync_all()?;
                 let clamp_cap = a.held_bytes().saturating_sub(deficit);
+                if a.traces() {
+                    a.trace_placement(format_args!(
+                        "before a pass the driver holds {} MiB of this process off the device: all {} MiB leaves and comes back in at most {} MiB",
+                        self.backend.memory_telemetry().nonlocal_spill_bytes >> 20,
+                        a.held_bytes() >> 20,
+                        clamp_cap >> 20
+                    ));
+                }
                 let _ = a.park()?;
                 let unused = self.backend.free_device_bytes();
                 let mut avail =
@@ -3506,6 +3529,15 @@ impl BlockStreamer {
                             unused = Self::post_reclaim_unused(&self.backend, unused, freed);
                         }
                         if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
+                            if a.traces() {
+                                a.trace_placement(format_args!(
+                                    "before the first pass of its turn, {} MiB short of holding everything with {} MiB free: growing from {} MiB to {} MiB",
+                                    short >> 20,
+                                    unused >> 20,
+                                    a.held_bytes() >> 20,
+                                    target >> 20
+                                ));
+                            }
                             self.backend.sync_all()?;
                             a.grow_to(target)?;
                             self.num_resident = a.resident_prefix();
@@ -3524,6 +3556,13 @@ impl BlockStreamer {
                 let Some(target) = a.growth_target() else {
                     return Ok(prev_res.abs_diff(self.num_resident));
                 };
+                if a.traces() {
+                    a.trace_placement(format_args!(
+                        "before a pass, growing from {} MiB to {} MiB",
+                        a.held_bytes() >> 20,
+                        target >> 20
+                    ));
+                }
                 self.backend.sync_all()?;
                 a.grow_to(target)?;
                 self.num_resident = a.resident_prefix();
@@ -3533,7 +3572,18 @@ impl BlockStreamer {
                 return Ok(prev_res.abs_diff(self.num_resident));
             }
             self.backend.sync_all()?;
+            let held = a.held_bytes();
             let freed = a.shrink_for_pass(deficit, driver_deficit)?;
+            if a.traces() {
+                a.trace_placement(format_args!(
+                    "before a pass, {} MiB over what the device allows and {} MiB short for the driver: gave {} MiB of {} MiB{}",
+                    deficit >> 20,
+                    driver_deficit >> 20,
+                    freed >> 20,
+                    held >> 20,
+                    if a.is_parked() { ", all of it, and comes back" } else { "" }
+                ));
+            }
             if a.is_parked() {
                 let unused = self.backend.free_device_bytes();
                 let avail =
