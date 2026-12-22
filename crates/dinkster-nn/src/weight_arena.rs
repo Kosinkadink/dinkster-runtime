@@ -76,6 +76,8 @@ struct OpPaging {
     first: Vec<usize>,
     /// Pages of each block that hold bytes no operation announces and stay resident.
     kept: Vec<Vec<bool>>,
+    /// Fixed pages awaiting their block's first use, so they share its checkpoint read.
+    pending_fixed: Vec<Vec<(usize, usize)>>,
     /// Offset in the arena's range of each resident run mapped for `kept` pages.
     kept_spans: Vec<usize>,
     /// Block and page each ring page holds or is queued to hold.
@@ -618,8 +620,7 @@ impl WeightArena {
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
         let staged = self.stages_blocks();
         match self.plan_blocks(avail_bytes, whole_lookahead, staged) {
-            // Operation paging can overlap smaller transfers, but placing the fixed
-            // pages first would repack every staged block before its one traversal.
+            // Keep staged single-pass reads contiguous when a whole block fits.
             Ok(plan) if !(staged && self.single_pass) && self.streams_everything(&plan) => {
                 Ok(self.plan_by_op(avail_bytes).unwrap_or(plan))
             }
@@ -1909,16 +1910,20 @@ impl WeightArena {
     }
 
     /// Sets up streaming by operation through a ring of `ring_pages` pages of the mapping
-    /// granularity. Nothing of any block is mapped and the host holds every block whole.
+    /// granularity. Nothing of any block is mapped yet.
     fn place_by_op(&mut self, ring_pages: usize) -> Result<()> {
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
+        // A merge can access fixed pages before acquire. Unmodified single-pass
+        // weights need them only when their block runs, not at every refit.
+        let defer_fixed = self.single_pass && self.stages_blocks() && self.static_lora.is_none();
         self.ring = Some(VmmRing::alloc(&self.backend, ring_pages * small, small)?);
         let mut first = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
+        let mut pending_fixed = vec![Vec::new(); n];
         let mut kept_spans = Vec::new();
         let mut at_ring = 0usize;
-        for i in 0..n {
+        for (i, pending) in pending_fixed.iter_mut().enumerate() {
             let k = self.kept_pages(i, small);
             first.push(at_ring);
             let mut p = 0usize;
@@ -1928,7 +1933,11 @@ impl WeightArena {
                 if k[p] {
                     self.range.map(at, (q - p) * small)?;
                     kept_spans.push(at);
-                    self.load_from_host(i, p * small, q * small)?;
+                    if defer_fixed {
+                        pending.push((p * small, q * small));
+                    } else {
+                        self.load_from_host(i, p * small, q * small)?;
+                    }
                 } else {
                     let ring = self.ring.as_ref().unwrap();
                     self.range
@@ -1949,6 +1958,7 @@ impl WeightArena {
             ring_pages,
             first,
             kept,
+            pending_fixed,
             kept_spans,
             content: vec![None; ring_pages],
             reader: vec![NONE; ring_pages],
@@ -2352,6 +2362,11 @@ impl WeightArena {
     fn op_copy_ahead(&self, op: &mut OpPaging) -> Result<()> {
         while op.tape_ok && op.ahead < op.tape.len() {
             let (i, p0, p1) = op.tape[op.ahead];
+            // Looking into another block replaces the single staging buffer
+            // while this block can still need it. Keep lookahead within the block.
+            if self.single_pass && self.stages_blocks() && op.cur.last().map(|r| r.0) != Some(i) {
+                break;
+            }
             let claim = op.pass_abs + op.ahead as u64;
             if self
                 .op_fill(op, i as usize, p0 as usize, p1 as usize, claim, true)?
@@ -2571,7 +2586,15 @@ impl WeightArena {
         i: usize,
         compute_stream: *mut c_void,
     ) -> Result<*const c_void> {
-        if self.by_op.is_some() {
+        if let Some(op) = &self.by_op {
+            if !op.pending_fixed[i].is_empty() {
+                for &(from, to) in &op.pending_fixed[i] {
+                    self.load_from_host(i, from, to)?;
+                }
+                self.dma_done[i].record(self.backend.dma_stream())?;
+                self.dma_done[i].wait_on(compute_stream)?;
+                self.by_op.as_mut().unwrap().pending_fixed[i].clear();
+            }
             // The code that runs the block's operations announces each one.
             return Ok(self.block_ptr(i));
         }
@@ -3321,5 +3344,29 @@ fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
     }
     arena.end_pass();
     assert_eq!(packs.load(Ordering::Relaxed), caps.len());
+    arena.park()?;
+    packs.store(0, Ordering::Relaxed);
+    arena.resume(block - 1)?;
+    assert!(arena.pages_by_op());
+    assert_eq!(packs.load(Ordering::Relaxed), 0);
+    for pass in 1..=2 {
+        arena.begin_pass()?;
+        for i in 0..caps.len() {
+            let ptr = arena.acquire(i, be.compute_stream())?;
+            for offset in [0, 2 << 20, 32 << 20] {
+                let addr = ptr.wrapping_byte_add(offset);
+                if offset != 0 {
+                    arena.bring_in(addr, None, be.compute_stream())?;
+                }
+                be.sync_compute()?;
+                let mut back = [0u8; 1];
+                unsafe { be.d2h_copy_sync(&mut back, addr)? };
+                assert_eq!(back, [i as u8 + 1]);
+            }
+            arena.done(i, be.compute_stream())?;
+        }
+        arena.end_pass();
+        assert_eq!(packs.load(Ordering::Relaxed), pass * caps.len());
+    }
     Ok(())
 }
