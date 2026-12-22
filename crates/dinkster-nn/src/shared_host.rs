@@ -1365,6 +1365,10 @@ impl HostRamReclaimer for SharedHostWeights {
                     && dinkster_hal::any_page_out_of_memory(&p.buf.as_slice()[..p.len])
             })
         };
+        // A host that gives no block up is not looked at, and none of its blocks locked.
+        if self.is_active_in_dma() || !self.has_disk_repacker() {
+            return 0;
+        }
         // Giving a block up waits for the transfers that read from this host. Most looks
         // find nothing paged out, and wait for nothing.
         if !self.blocks.iter().any(|blk| paged_out(&blk.lock().unwrap())) {

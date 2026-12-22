@@ -345,7 +345,7 @@ impl HostRamPool {
     pub fn admit_required(&self, bytes: usize) -> RequiredHostBytes {
         let admitted = self.required_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
         if bytes > 0 {
-            self.give_up_paged_out_if_due();
+            self.give_up_paged_out_if_due(usize::MAX);
             self.ensure_host_ram_budget(admitted, usize::MAX);
         }
         RequiredHostBytes {
@@ -365,7 +365,7 @@ impl HostRamPool {
     /// for one of them. A copy kept this way is given up again through `release` and the
     /// pool's own eviction.
     pub fn admit_optional(&self, bytes: usize, holder_id: usize) -> bool {
-        self.give_up_paged_out_if_due();
+        self.give_up_paged_out_if_due(holder_id);
         let beside = bytes.saturating_add(self.required_bytes());
         match self.shortfall_beside(beside) {
             0 => true,
@@ -495,13 +495,21 @@ impl HostRamPool {
     /// Gives up the idle host copies the system has paged out, and returns their bytes.
     /// Reading such a copy back from the page file is slower than packing it again from
     /// its checkpoint, and the memory the system took back for it reads as available, so
-    /// another copy admitted there is paged out in turn.
+    /// another copy admitted there is paged out in turn. Every holder is asked: this is
+    /// for a caller that is none of them, as when a call is admitted before it runs.
     pub fn give_up_paged_out(&self) -> usize {
+        self.give_up_paged_out_beside(usize::MAX)
+    }
+
+    /// `give_up_paged_out` for every holder but `exclude_id`, which is not asked and so
+    /// not locked: it may be the caller, in the middle of its own work.
+    fn give_up_paged_out_beside(&self, exclude_id: usize) -> usize {
         let now_ms = self.made.elapsed().as_millis() as u64 + 1;
         self.paged_out_probe_ms.store(now_ms, Ordering::Release);
         let freed: usize = self
             .snapshot_holders_lru()
             .iter()
+            .filter(|holder| holder.host_holder_id() != exclude_id)
             .map(|holder| holder.drop_paged_out_host_bytes())
             .sum();
         if freed > 0 {
@@ -512,14 +520,15 @@ impl HostRamPool {
         freed
     }
 
-    /// `give_up_paged_out`, unless the pool looked within `PAGED_OUT_PROBE_INTERVAL_MS`.
-    fn give_up_paged_out_if_due(&self) -> usize {
+    /// `give_up_paged_out_beside`, unless the pool looked within
+    /// `PAGED_OUT_PROBE_INTERVAL_MS`.
+    fn give_up_paged_out_if_due(&self, exclude_id: usize) -> usize {
         let now_ms = self.made.elapsed().as_millis() as u64 + 1;
         let last = self.paged_out_probe_ms.load(Ordering::Acquire);
         if last != 0 && now_ms < last.saturating_add(PAGED_OUT_PROBE_INTERVAL_MS) {
             return 0;
         }
-        self.give_up_paged_out()
+        self.give_up_paged_out_beside(exclude_id)
     }
 
     fn snapshot_holders_lru(&self) -> Vec<Arc<dyn HostRamReclaimer>> {
@@ -588,18 +597,20 @@ impl HostRamPool {
         if need_bytes == 0 {
             return 0;
         }
-        match self.shortfall_to_evict(need_bytes) {
+        match self.shortfall_to_evict(need_bytes, exclude_id) {
             0 => 0,
             shortfall => self.evict_idle_host_bytes(shortfall, exclude_id, true),
         }
     }
 
     /// `shortfall_beside`, after the copies the system has paged out have been given up:
-    /// they go before any copy that is still in memory.
-    fn shortfall_to_evict(&self, need_bytes: usize) -> usize {
+    /// they go before any copy that is still in memory. `exclude_id` is not asked for its.
+    fn shortfall_to_evict(&self, need_bytes: usize, exclude_id: usize) -> usize {
         match self.shortfall_beside(need_bytes) {
             0 => 0,
-            _ if self.give_up_paged_out_if_due() > 0 => self.shortfall_beside(need_bytes),
+            _ if self.give_up_paged_out_if_due(exclude_id) > 0 => {
+                self.shortfall_beside(need_bytes)
+            }
             shortfall => shortfall,
         }
     }
@@ -609,7 +620,7 @@ impl HostRamPool {
     /// does not, over the budget if it must; this is for when it stops. Returns the bytes
     /// freed.
     pub fn settle_idle(&self) -> usize {
-        match self.shortfall_to_evict(self.expected_load_bytes()) {
+        match self.shortfall_to_evict(self.expected_load_bytes(), usize::MAX) {
             0 => 0,
             over => self.evict_idle_host_bytes(over, usize::MAX, true),
         }
@@ -635,7 +646,7 @@ impl HostRamPool {
         if bytes == 0 {
             return 0;
         }
-        self.give_up_paged_out_if_due();
+        self.give_up_paged_out_if_due(usize::MAX);
         let freed = self.evict_idle_host_bytes(bytes, usize::MAX, true);
         crate::flush_async_host_decommits();
         freed
@@ -1040,6 +1051,9 @@ mod tests {
     struct Copies {
         held: AtomicUsize,
         running: AtomicBool,
+        /// Bytes of `held` the system has paged out, and how often the pool asked for them.
+        paged_out: AtomicUsize,
+        asked_for_paged_out: AtomicUsize,
     }
 
     impl Copies {
@@ -1047,6 +1061,8 @@ mod tests {
             let copies = Arc::new(Self {
                 held: AtomicUsize::new(bytes),
                 running: AtomicBool::new(false),
+                paged_out: AtomicUsize::new(0),
+                asked_for_paged_out: AtomicUsize::new(0),
             });
             let pool = HostRamPool::global();
             pool.note_alloc(bytes);
@@ -1089,6 +1105,13 @@ mod tests {
         }
         fn evict_host_to_disk(&self, target_bytes: usize) -> usize {
             let freed = self.held().min(target_bytes);
+            self.held.fetch_sub(freed, Ordering::AcqRel);
+            HostRamPool::global().note_free(freed);
+            freed
+        }
+        fn drop_paged_out_host_bytes(&self) -> usize {
+            self.asked_for_paged_out.fetch_add(1, Ordering::AcqRel);
+            let freed = self.paged_out.swap(0, Ordering::AcqRel).min(self.held());
             self.held.fetch_sub(freed, Ordering::AcqRel);
             HostRamPool::global().note_free(freed);
             freed
@@ -1155,6 +1178,41 @@ mod tests {
         assert_eq!(pool.optional_room_bytes(), 0);
         assert_eq!(pool.over_budget_bytes(), MIB);
         assert_eq!(pool.compute_tier2_shortfall(2 * MIB), 3 * MIB);
+        restore(pool);
+    }
+
+    /// The holder an admission is made for is not asked for its paged-out copies: it may
+    /// be in the middle of its own work. Other holders are, and a call that is admitted
+    /// before it runs asks every holder.
+    #[test]
+    fn the_holder_an_admission_is_for_is_not_asked_for_its_paged_out_copies() {
+        let (_guard, pool) = pool_with_room(64 * MIB);
+        let paged_out = |bytes| {
+            let copies = Copies::holding(bytes);
+            copies.paged_out.store(bytes, Ordering::Release);
+            copies
+        };
+        let (own, other) = (paged_out(8 * MIB), paged_out(8 * MIB));
+        let asked = |copies: &Copies| copies.asked_for_paged_out.swap(0, Ordering::AcqRel);
+        // The pool looks at most once in a while; each step here is due a look.
+        let due = || pool.paged_out_probe_ms.store(0, Ordering::Release);
+
+        due();
+        assert!(pool.admit_optional(MIB, own.host_holder_id()));
+        assert_eq!((asked(&own), asked(&other)), (0, 1));
+        assert_eq!((own.held(), other.held()), (8 * MIB, 0));
+
+        // Required room for the same holder, with none left under the cap.
+        let other = paged_out(8 * MIB);
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
+        due();
+        pool.ensure_host_ram_budget(MIB, own.host_holder_id());
+        assert_eq!((asked(&own), asked(&other)), (0, 1));
+        assert_eq!((own.held(), other.held()), (8 * MIB, 0));
+
+        // A call admitted before it runs is no holder's: everyone is asked.
+        assert_eq!(pool.give_up_paged_out(), 8 * MIB);
+        assert_eq!((asked(&own), own.held()), (1, 0));
         restore(pool);
     }
 
