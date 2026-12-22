@@ -195,6 +195,8 @@ struct Run {
     outputs: BTreeMap<String, Vec<f32>>,
     placement: BTreeMap<String, Value>,
     seconds: BTreeMap<String, f64>,
+    /// Stages that did not finish at this budget, and why. The other stages still ran.
+    errors: BTreeMap<String, String>,
 }
 
 impl Run {
@@ -203,6 +205,13 @@ impl Run {
         self.seconds.insert(key.to_string(), t0.elapsed().as_secs_f64());
         self.placement.insert(key.to_string(), placement);
         self.outputs.insert(key.to_string(), out);
+    }
+
+    fn finish(&mut self, stage: &str, result: Result<()>) {
+        if let Err(e) = result {
+            eprintln!("  {stage}: did not finish: {e:#}");
+            self.errors.insert(stage.to_string(), format!("{e:#}"));
+        }
     }
 }
 
@@ -251,11 +260,15 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
     let noise_a = pytorch_cpu_randn_f32(4200, AUDIO_CHANNELS * 2 * aud_t);
 
     if has("text") {
-        let t0 = Instant::now();
-        let mut qwen = Qwen3VlEncoder::load(&be, need(&a.qwen, "--qwen", "text")?)?;
-        let enc = qwen.encode(&tokens, &tags)?;
-        let placed = json!({ "weights": weights_json(qwen.weight_placement()), "pool": pool_json(&be) });
-        run.put("text", enc.hidden_states, placed, t0);
+        let done = (|| {
+            let t0 = Instant::now();
+            let mut qwen = Qwen3VlEncoder::load(&be, need(&a.qwen, "--qwen", "text")?)?;
+            let enc = qwen.encode(&tokens, &tags)?;
+            let placed = json!({ "weights": weights_json(qwen.weight_placement()), "pool": pool_json(&be) });
+            run.put("text", enc.hidden_states, placed, t0);
+            Ok(())
+        })();
+        run.finish("text", done);
     }
 
     // Later stages read the reference budget's text encoding, so that a text encoder that
@@ -266,104 +279,120 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
         .cloned();
 
     if has("refiner") || has("denoiser") || has("windows") {
-        let dit_path = need(&a.dit, "--dit", "denoiser")?;
-        let st = SafetensorsFile::open(dit_path)?;
-        let sigmas = match parse_h3_pdd_sigmas(&st) {
-            Some(pdd) => pdd_simple_scheduler_sigmas(&pdd, a.passes),
-            None => simple_scheduler_sigmas(a.passes),
-        };
-        drop(st);
-        let attn = AttentionConfig::default();
-        let cond = H3Conditioning::default();
-        let t0 = Instant::now();
-        let mut dit =
-            MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, Some(&sigmas), 0)?;
-        dit.prehoist_sigmas(&sigmas)?;
-        eprintln!("  denoiser loaded in {:.1} s", t0.elapsed().as_secs_f64());
-        let placement = |dit: &MiniMaxH3Model| {
-            let p = dit.placement();
-            json!({
-                "weights": weights_json(p.weights),
-                "workspace_mib": p.workspace_bytes >> 20,
-                "sequence_rows": p.sequence_rows,
-                "mlp_tile_rows": p.mlp_tile_rows,
-                "window_state": match p.window_state {
-                    WindowStatePlacement::None => "none",
-                    WindowStatePlacement::Device => "device",
-                    WindowStatePlacement::Host => "host",
-                },
-                "pool": pool_json(&be),
-            })
-        };
-
-        let hidden = text_hidden.context("the denoiser stages need the text stage")?;
-        let t0 = Instant::now();
-        let refined = dit.refine_text_embeds(&hidden, tokens.len())?;
-        if has("refiner") {
-            run.put("refiner", bf16_to_f32(&refined), placement(&dit), t0);
-        }
-        let refined = match reference.and_then(|r| r.outputs.get("refiner")) {
-            Some(r) => f32_to_bf16(r),
-            None => refined,
-        };
-
-        if has("denoiser") {
-            // Several passes in a row: the weight arena changes its placement over the
-            // first passes of a shape.
-            for (i, &sigma) in sigmas.iter().take(a.passes).enumerate() {
-                let t0 = Instant::now();
-                let (v, au) = dit.forward_raw_velocity(
-                    &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigma, &cond, &attn,
-                )?;
-                let placed = placement(&dit);
-                run.put(&format!("denoiser.{i}.video"), v, placed.clone(), t0);
-                run.put(&format!("denoiser.{i}.audio"), au, placed, t0);
-            }
-        }
-        if has("windows") {
-            let cw = ContextWindowConfig {
-                context_length: a.window[0],
-                context_overlap: a.window[1],
-                ..Default::default()
+        let done = (|| {
+            let dit_path = need(&a.dit, "--dit", "denoiser")?;
+            let st = SafetensorsFile::open(dit_path)?;
+            let sigmas = match parse_h3_pdd_sigmas(&st) {
+                Some(pdd) => pdd_simple_scheduler_sigmas(&pdd, a.passes),
+                None => simple_scheduler_sigmas(a.passes),
             };
-            for (i, &sigma) in sigmas.iter().take(a.passes.min(2)).enumerate() {
-                let t0 = Instant::now();
-                let (v, au) = dit.forward_windowed_velocity(
-                    &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigma, i, &cond, &cw,
-                    &attn,
-                )?;
-                let placed = placement(&dit);
-                run.put(&format!("windows.{i}.video"), v, placed.clone(), t0);
-                run.put(&format!("windows.{i}.audio"), au, placed, t0);
+            drop(st);
+            let attn = AttentionConfig::default();
+            let cond = H3Conditioning::default();
+            let t0 = Instant::now();
+            let mut dit =
+                MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, Some(&sigmas), 0)?;
+            dit.prehoist_sigmas(&sigmas)?;
+            eprintln!("  denoiser loaded in {:.1} s", t0.elapsed().as_secs_f64());
+            let placement = |dit: &MiniMaxH3Model| {
+                let p = dit.placement();
+                json!({
+                    "weights": weights_json(p.weights),
+                    "workspace_mib": p.workspace_bytes >> 20,
+                    "sequence_rows": p.sequence_rows,
+                    "mlp_tile_rows": p.mlp_tile_rows,
+                    "window_state": match p.window_state {
+                        WindowStatePlacement::None => "none",
+                        WindowStatePlacement::Device => "device",
+                        WindowStatePlacement::Host => "host",
+                    },
+                    "pool": pool_json(&be),
+                })
+            };
+
+            let hidden = text_hidden.context("the denoiser stages need the text stage")?;
+            let t0 = Instant::now();
+            let refined = dit.refine_text_embeds(&hidden, tokens.len())?;
+            if has("refiner") {
+                run.put("refiner", bf16_to_f32(&refined), placement(&dit), t0);
             }
-        }
+            let refined = match reference.and_then(|r| r.outputs.get("refiner")) {
+                Some(r) => f32_to_bf16(r),
+                None => refined,
+            };
+
+            if has("denoiser") {
+                // Several passes in a row: the weight arena changes its placement over the
+                // first passes of a shape.
+                for (i, &sigma) in sigmas.iter().take(a.passes).enumerate() {
+                    let t0 = Instant::now();
+                    let (v, au) = dit.forward_raw_velocity(
+                        &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigma, &cond, &attn,
+                    )?;
+                    let placed = placement(&dit);
+                    run.put(&format!("denoiser.{i}.video"), v, placed.clone(), t0);
+                    run.put(&format!("denoiser.{i}.audio"), au, placed, t0);
+                }
+            }
+            if has("windows") {
+                let cw = ContextWindowConfig {
+                    context_length: a.window[0],
+                    context_overlap: a.window[1],
+                    ..Default::default()
+                };
+                for (i, &sigma) in sigmas.iter().take(a.passes.min(2)).enumerate() {
+                    let t0 = Instant::now();
+                    let (v, au) = dit.forward_windowed_velocity(
+                        &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigma, i, &cond, &cw,
+                        &attn,
+                    )?;
+                    let placed = placement(&dit);
+                    run.put(&format!("windows.{i}.video"), v, placed.clone(), t0);
+                    run.put(&format!("windows.{i}.audio"), au, placed, t0);
+                }
+            }
+            Ok(())
+        })();
+        run.finish("denoiser", done);
     }
 
     if has("audio_decode") {
-        let t0 = Instant::now();
-        let mut vae = MiniMaxAudioVaeDecoder::load(&be, need(&a.audio_vae, "--audio-vae", "audio_decode")?)?;
-        let wave = vae.decode(&noise_a, aud_t)?.waveform;
-        let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
-        run.put("audio_decode", wave, placed, t0);
+        let done = (|| {
+            let t0 = Instant::now();
+            let mut vae = MiniMaxAudioVaeDecoder::load(&be, need(&a.audio_vae, "--audio-vae", "audio_decode")?)?;
+            let wave = vae.decode(&noise_a, aud_t)?.waveform;
+            let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
+            run.put("audio_decode", wave, placed, t0);
+            Ok(())
+        })();
+        run.finish("audio_decode", done);
     }
 
     if has("video_decode") {
-        let t0 = Instant::now();
-        let mut vae = MiniMaxVideoVaeDecoder::load(&be, need(&a.video_vae, "--video-vae", "video_decode")?)?;
-        let frames = vae.decode(&noise_v, vid_t, lat_h, lat_w)?.frames;
-        let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
-        run.put("video_decode", frames, placed, t0);
+        let done = (|| {
+            let t0 = Instant::now();
+            let mut vae = MiniMaxVideoVaeDecoder::load(&be, need(&a.video_vae, "--video-vae", "video_decode")?)?;
+            let frames = vae.decode(&noise_v, vid_t, lat_h, lat_w)?.frames;
+            let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
+            run.put("video_decode", frames, placed, t0);
+            Ok(())
+        })();
+        run.finish("video_decode", done);
     }
 
     if has("video_encode") {
-        let t0 = Instant::now();
-        let mut vae =
-            MiniMaxVideoVaeFrameEncoder::load(&be, need(&a.video_vae, "--video-vae", "video_encode")?)?;
-        let frames = 2 * 17;
-        let (height, width) = (lat_h * VAE_RATIO, lat_w * VAE_RATIO);
-        let latent = vae.encode_video(&synthetic_video(frames, height, width), frames, height, width)?;
-        let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
-        run.put("video_encode", latent, placed, t0);
+        let done = (|| {
+            let t0 = Instant::now();
+            let mut vae =
+                MiniMaxVideoVaeFrameEncoder::load(&be, need(&a.video_vae, "--video-vae", "video_encode")?)?;
+            let frames = 2 * 17;
+            let (height, width) = (lat_h * VAE_RATIO, lat_w * VAE_RATIO);
+            let latent = vae.encode_video(&synthetic_video(frames, height, width), frames, height, width)?;
+            let placed = json!({ "weights": weights_json(vae.weight_placement()), "pool": pool_json(&be) });
+            run.put("video_encode", latent, placed, t0);
+            Ok(())
+        })();
+        run.finish("video_encode", done);
     }
     Ok(run)
 }
@@ -397,17 +426,15 @@ fn main() -> Result<()> {
     for &budget in &a.budgets {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
-        // A level that does not finish is a failure of its own; the levels that did finish
-        // are still reported.
-        let run = match run_budget(&a, budget, reference.as_ref()) {
-            Ok(run) => run,
-            Err(e) if reference.is_some() => {
-                failures.push(format!("did not finish at {name}: {e:#}"));
-                levels.push(json!({ "budget": name, "error": format!("{e:#}") }));
-                continue;
-            }
-            Err(e) => return Err(e).with_context(|| format!("at the reference budget of {name}")),
-        };
+        // A stage that does not finish is a failure of its own; the stages that did finish
+        // are still compared.
+        let run = run_budget(&a, budget, reference.as_ref()).with_context(|| format!("at {name}"))?;
+        if let (None, Some((stage, e))) = (&reference, run.errors.iter().next()) {
+            bail!("{stage} did not finish at the reference budget of {name}: {e}");
+        }
+        for (stage, e) in &run.errors {
+            failures.push(format!("{stage} did not finish at {name}: {e}"));
+        }
         let mut stages = serde_json::Map::new();
         for (key, out) in &run.outputs {
             let bytes: &[u8] = bytemuck::cast_slice(out);
@@ -436,7 +463,7 @@ fn main() -> Result<()> {
             }
             stages.insert(key.clone(), entry);
         }
-        levels.push(json!({ "budget": name, "stages": stages }));
+        levels.push(json!({ "budget": name, "stages": stages, "did_not_finish": run.errors }));
         if reference.is_none() {
             reference = Some(run);
         }
