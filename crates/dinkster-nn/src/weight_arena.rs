@@ -1002,7 +1002,7 @@ impl WeightArena {
     }
 
     fn stages_blocks(&self) -> bool {
-        self.backend.host_cache_bytes() != usize::MAX && self.host.has_disk_repacker()
+        self.backend.requires_host_grants() && self.host.has_disk_repacker()
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
@@ -1273,7 +1273,7 @@ impl WeightArena {
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
     /// reads the ring.
     fn measure_link(&mut self) -> Result<()> {
-        if self.by_op.is_some() || self.yielding || self.backend.host_cache_bytes() != usize::MAX {
+        if self.by_op.is_some() || self.yielding || self.backend.requires_host_grants() {
             return Ok(());
         }
         let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
@@ -3312,7 +3312,10 @@ fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
     if be.kind() != dinkster_hal::BackendKind::Cuda {
         return Ok(());
     }
-    be.set_host_staging_bytes(0, 0);
+    // No host memory to spare: every pass packs each block from its source again.
+    be.require_host_grants();
+    let pool = HostRamPool::global();
+    pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
     let block = 64 << 20;
     let caps = [block; 4];
     let mut arena = WeightArena::reserve(&be, &caps, &caps)?;
@@ -3366,5 +3369,6 @@ fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
         arena.end_pass();
         assert_eq!(packs.load(Ordering::Relaxed), pass * caps.len());
     }
+    pool.set_explicit_cap_bytes(None);
     Ok(())
 }

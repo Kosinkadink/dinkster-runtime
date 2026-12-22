@@ -5,6 +5,7 @@ pub mod autoencoder_kl;
 pub mod controlnet;
 pub mod dit_control;
 pub mod flux;
+pub mod host_demand;
 mod host_layout;
 pub mod image_backbones_ext;
 pub mod llm;

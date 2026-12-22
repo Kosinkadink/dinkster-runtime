@@ -880,9 +880,10 @@ impl SharedHostWeights {
         Ok(extract_slices(&slot, from, req_to))
     }
 
-    pub(crate) fn try_charge_retention(&self, backend: &CudaBackend, buf: &AccountedHostBuffer) -> bool {
-        HostRamPool::global().compute_tier2_shortfall(self.repack_bytes) == 0
-            && backend.retain_host_block(buf.accounted_bytes())
+    /// Whether a staged block may stay as this checkpoint's host copy: the pool still has
+    /// room for the next pack beside it. The staging buffer itself is already counted.
+    pub(crate) fn try_charge_retention(&self) -> bool {
+        HostRamPool::global().admit_optional(self.repack_bytes, self.id)
     }
 
     /// A pageable staging block can be replaced as soon as the HAL has
@@ -935,8 +936,8 @@ impl SharedHostWeights {
         let mut upload = upload.filter(|_| whole);
         // A block that can be kept is worth reading whole: no later pass reads it again.
         let keepable = unheld
-            && owner.is_some_and(|be| be.host_cache_bytes() >= tmp.accounted_bytes())
-            && HostRamPool::global().compute_tier2_shortfall(self.repack_bytes) == 0;
+            && owner.is_some()
+            && HostRamPool::global().optional_room_bytes() >= self.repack_bytes;
         let buf = &mut tmp.buf.as_mut_slice()[..cap];
         let (written, held) = if let Some(upload) = &mut upload {
             let mut remaining = len;
@@ -975,7 +976,7 @@ impl SharedHostWeights {
         // Transfer the staging allocation itself. A competing rank may
         // already have populated this slot while the checkpoint was open.
         let complete = crate::range_is_covered(&held, &(0..len));
-        if let Some(be) = owner.filter(|be| complete && be.host_cache_bytes() >= tmp.accounted_bytes()) {
+        if complete && owner.is_some() && unheld && self.try_charge_retention() {
             let mut slot = self.blocks[i].lock().unwrap();
             if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
                 bail!("weight block {i} changed while staging");
@@ -986,7 +987,7 @@ impl SharedHostWeights {
             if slot.covers(from, to) {
                 return Ok(remaining(&slot));
             }
-            if slot.pieces.is_empty() && self.try_charge_retention(be, &tmp) {
+            if slot.pieces.is_empty() {
                 slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
                 slot.evicted_to_disk = false;
                 return Ok(remaining(&slot));
@@ -1722,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_checkpoints_spend_one_retention_grant() {
+    fn cold_checkpoints_keep_host_copies_while_the_pool_has_room_for_the_next_pack() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
@@ -1733,7 +1734,13 @@ mod tests {
         }
         let block = 2 << 20;
         let ckpt = make_temp_ckpt("retention", 3, block, 0x37);
-        be.set_host_staging_bytes(0, 2 * block);
+        be.require_host_grants();
+        // Room for `copies` kept blocks and the buffer the next block is packed in.
+        let pool = HostRamPool::global();
+        let room_for = |copies: usize| {
+            pool.set_explicit_cap_bytes(Some(pool.held_bytes() + (copies + 1) * block));
+        };
+        room_for(2);
         let load = |key, headroom| {
             BlockStreamer::build_streaming_from_checkpoint(
                 &be, &ckpt, key, &[block; 3], headroom, |st, i, sw| {
@@ -1745,30 +1752,28 @@ mod tests {
         let mut resident = load("test.resident", 0);
         assert_eq!(resident.num_resident(), 3);
         assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
-        assert_eq!(be.host_cache_bytes(), 0);
         let reference = read_back_all_blocks(&be, &mut resident, block).unwrap();
         resident.park_to_pinned_host().unwrap();
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut resident, block).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, 1);
         drop(resident);
-        be.set_host_staging_bytes(0, 2 * block);
 
-        // A grant is a ceiling, not proof that the RAM is still available.
-        let pool = HostRamPool::global();
-        pool.set_explicit_cap_bytes(Some(pool.stats().held_host_bytes + block));
+        // With room for the pack alone, nothing is kept.
+        room_for(0);
         let pressured = load("test.pressure", usize::MAX);
-        pool.set_explicit_cap_bytes(None);
         assert_eq!(pressured.shared_host_weights().unwrap().held_host_bytes(), 0);
         drop(pressured);
 
+        // The room is one pool's: what one checkpoint keeps, the next does not find.
+        room_for(2);
         let base = load("test.base", usize::MAX);
         let control = load("test.control", usize::MAX);
         assert_eq!(base.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
         assert_eq!(control.shared_host_weights().unwrap().held_host_bytes(), 0);
         let host = control.shared_host_weights().unwrap();
         let staging = Mutex::new(None);
-        be.set_host_staging_bytes(0, block);
+        room_for(1);
         let mut uploaded = Vec::new();
         let rest = host.staged_slices(0, 0, block, &staging, Some(&be), Some(&mut |bytes| {
             uploaded.extend_from_slice(bytes);
@@ -1777,10 +1782,10 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(uploaded.len(), block);
         assert_eq!(uploaded[251], 0x37);
-        assert_eq!(be.host_cache_bytes(), 0);
         assert!(staging.lock().unwrap().is_none());
         let cached = host.staged_slices(0, 0, block, &staging, Some(&be), None).unwrap();
         assert_eq!(cached[0].as_slice(), uploaded);
+        pool.set_explicit_cap_bytes(None);
         drop((base, control));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
@@ -1841,15 +1846,18 @@ mod tests {
         HostRamPool::global().set_explicit_cap_bytes(None);
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
 
-        // Physical RAM is available now, but the idle model has no grant for it.
+        // Physical RAM is available now, but a managed model parks without a host copy.
         be.require_host_grants();
         HostRamPool::global().release(usize::MAX >> 1);
         assert_eq!(sh.held_host_bytes(), 0);
         assert!(be.reclaim_physical_vram(1 << 30) > 0);
         assert_eq!(sh.held_host_bytes(), 0);
-        // Scratch is funded separately from the retention grant.
+        // The buffer a block is packed in is not a kept copy: it is made with no room
+        // in the pool for one.
         let staging = caps[0].next_multiple_of(2 << 20);
-        be.set_host_staging_bytes(0, 0);
+        let pool = HostRamPool::global();
+        let no_room = || pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
+        no_room();
         be.set_budget_bytes(be.allocated_vram_bytes() + (244 << 20));
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
@@ -1872,6 +1880,7 @@ mod tests {
         // of a missing block would force one extra repack on every pass.
         assert!(be.reclaim_physical_vram(1 << 30) > 0);
         sh.ensure_ranges_in_ram(&[(0, 0, block_bytes)]).unwrap();
+        no_room();
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, num_blocks - 1);
@@ -1879,10 +1888,9 @@ mod tests {
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, streamed - 1);
         assert!(sh.evict_host_to_disk(usize::MAX) > 0);
-        be.set_host_staging_bytes(0, num_blocks * staging);
+        pool.set_explicit_cap_bytes(None);
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(sh.held_host_bytes(), streamed * staging);
-        assert_eq!(be.host_cache_bytes(), (num_blocks - streamed) * staging);
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
         assert_eq!(HostRamPool::global().stats().tier2_reload_events, 0);

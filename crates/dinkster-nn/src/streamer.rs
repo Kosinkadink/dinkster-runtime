@@ -812,7 +812,7 @@ impl BlockStreamer {
                 &aligned_caps,
                 avail,
                 false,
-                backend.host_cache_bytes(),
+                backend.requires_host_grants(),
                 &pack_for_st,
             )?
         };
@@ -951,7 +951,7 @@ impl BlockStreamer {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
-        let placed = arena.begin_load(avail, backend.host_cache_bytes() != usize::MAX)?;
+        let placed = arena.begin_load(avail, backend.requires_host_grants())?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
 
@@ -998,7 +998,7 @@ impl BlockStreamer {
         }
 
         let _active = cached.host.enter_active();
-        if backend.host_cache_bytes() != usize::MAX {
+        if backend.requires_host_grants() {
             copy_from_shared_prefix.append(&mut direct_dev_only);
             tail_reqs.clear();
         }
@@ -1280,7 +1280,7 @@ impl BlockStreamer {
             aligned_caps,
             avail,
             host_only,
-            usize::MAX,
+            false,
             pack_into_pinned,
         )? {
             Ok(Some((specs, streamer)))
@@ -1295,7 +1295,7 @@ impl BlockStreamer {
         aligned_caps: &[usize],
         avail: usize,
         host_only: bool,
-        cache: usize,
+        managed: bool,
         pack_into_pinned: &PackPinned,
     ) -> Result<
         Option<(
@@ -1318,9 +1318,15 @@ impl BlockStreamer {
             .context("reserving the weight arena's address range")?;
         let num_blocks = block_caps_bytes.len();
         // Idle models that give up device memory for this one keep host copies only while
-        // those fit beside it.
+        // those fit beside it. A managed load keeps on the host only what the pool has room
+        // for, so that is all it announces.
+        let host_room = if managed {
+            dinkster_hal::HostRamPool::global().optional_room_bytes()
+        } else {
+            usize::MAX
+        };
         let _load = dinkster_hal::HostRamPool::global()
-            .begin_load(block_caps_bytes.iter().sum::<usize>().min(cache));
+            .begin_load(block_caps_bytes.iter().sum::<usize>().min(host_room));
         // `DK_LOAD_TRACE=1` prints where a load's time went.
         let trace = (std::env::var("DK_LOAD_TRACE").as_deref() == Ok("1"))
             .then(std::time::Instant::now);
@@ -1344,7 +1350,7 @@ impl BlockStreamer {
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
         // The checkpoint repacker is installed only after this load succeeds.
-        let bounded = num_blocks > 1 && cache != usize::MAX;
+        let bounded = num_blocks > 1 && managed;
         let placed = arena.begin_load(if host_only { 0 } else { avail }, bounded)?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
@@ -1361,7 +1367,7 @@ impl BlockStreamer {
             .sum();
         if est_host_need > 0 {
             dinkster_hal::HostRamPool::global()
-                .ensure_host_ram_budget(est_host_need.min(cache), arena.shared_host().id());
+                .ensure_host_ram_budget(est_host_need.min(host_room), arena.shared_host().id());
         }
         note("mapping device memory and making room on the host");
 
@@ -1463,7 +1469,7 @@ impl BlockStreamer {
                     }
                     // Keep room for the next pack even if other processes or mapped
                     // checkpoint pages consumed RAM since the grant was issued.
-                    if arena.shared_host().try_charge_retention(backend, &buf) {
+                    if arena.shared_host().try_charge_retention() {
                         if placed[i].0 < len {
                             arena.shared_host().try_register_with_tier1(buf.inner());
                         }
@@ -4707,7 +4713,6 @@ mod tests {
         // Changing device placement must not publish adapted pages as the base.
         use dinkster_hal::HostRamReclaimer;
         be.require_host_grants();
-        be.set_host_staging_bytes(0, 2 << 20);
         let host = peer.shared_host_weights().unwrap();
         host.evict_host_to_disk(usize::MAX);
         assert_eq!(host.held_host_bytes(), 0);
