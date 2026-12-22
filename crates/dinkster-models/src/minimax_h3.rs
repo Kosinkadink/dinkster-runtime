@@ -8543,6 +8543,8 @@ mod tests {
 
     #[test]
     fn overlapping_schedule_holds_protect_only_matching_rows_until_release() {
+        // The bank's rows are counted in the process's host pool.
+        let _device = dinkster_hal::device_test_guard();
         let kind = SamplerKind::ResMultistep;
         let bank = row_bank(&MiniMaxH3Model::schedule_keys(2, kind).unwrap());
         let reserve = |steps, sampler| {
