@@ -101,8 +101,14 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
     let (held, rows) = match &spec.schedule {
         Some(schedule) if demand.schedule.0 > 0 => {
             let kind = dinkster_samplers::SamplerKind::from_name(&schedule.sampler)?;
-            let (hold, request) =
-                H3ScheduleHold::reserve(owners.into_iter(), schedule.steps, kind, size, demand.schedule.0)?;
+            // The rows the request counts are reserved for the checkpoint that computes them.
+            let checkpoint = spec.weights.iter().find_map(|weights| match weights {
+                WeightSpec::H3Diffusion { path, .. } => Some(path.as_path()),
+                _ => None,
+            });
+            let (hold, request) = H3ScheduleHold::reserve(
+                owners.into_iter(), checkpoint, schedule.steps, kind, size, demand.schedule.0,
+            )?;
             let rows = hold.missing_row_bytes;
             if hold.projection_bytes > 0 {
                 staged = demand.schedule.1;
