@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::shared_host::{
-    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights,
+    AccountedHostBuffer, HostSliceHandle, Keep, SharedHostActiveGuard, SharedHostWeights,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -1014,8 +1014,17 @@ impl WeightArena {
     ) -> Result<Vec<HostSliceHandle>> {
         if staged {
             // An arena that is giving memory back keeps nothing. Otherwise a block that
-            // has been read whole may stay on the host, whatever the device holds of it.
-            return self.host.staged_slices(i, from, to, &self.staged, !self.yielding, upload);
+            // has been read whole may stay on the host. Bytes read into the block's
+            // resident part are the device's from here on, and a block its checkpoint
+            // holds then stays there; bytes past it are read again for every pass.
+            let keep = if self.yielding {
+                Keep::Nothing
+            } else if to <= self.prefix[i] {
+                Keep::Resident
+            } else {
+                Keep::Streamed
+            };
+            return self.host.staged_slices(i, from, to, &self.staged, keep, upload);
         }
         self.host.host_slices(i, from, to)
     }

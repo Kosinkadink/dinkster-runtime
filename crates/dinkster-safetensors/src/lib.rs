@@ -3099,6 +3099,176 @@ mod direct_read {
     }
 }
 
+/// Whether `path` is on storage confirmed to read fast: every disk under it, through
+/// partitions and stacked devices, is an NVMe disk on a PCIe link of 8 GT/s with four
+/// lanes or 32 GT/s with two, or better. None when that cannot be told: no such device is
+/// listed, or a disk does not report its link. Weights on storage confirmed fast are read
+/// from their file again where they would otherwise be copied to stay in memory.
+///
+/// Linux only. Elsewhere nothing is confirmed, and the answer is None.
+pub fn fast_storage(path: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The link of a disk does not change while it holds an open file.
+        static KNOWN: std::sync::Mutex<Vec<(u64, Option<bool>)>> = std::sync::Mutex::new(Vec::new());
+        let device = std::fs::metadata(path).ok()?.dev();
+        let mut known = KNOWN.lock().unwrap();
+        if let Some(&(_, fast)) = known.iter().find(|(d, _)| *d == device) {
+            return fast;
+        }
+        let fast = storage_speed::fast(Path::new("/sys"), device);
+        known.push((device, fast));
+        fast
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod storage_speed {
+    use std::path::Path;
+
+    fn file_name(path: &Path) -> Option<String> {
+        path.file_name().map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// The disks block device `name` stands on: the disk of a partition, the devices under
+    /// a stacked device and theirs in turn, or the device itself.
+    fn physical_block_devices(sys: &Path, name: &str) -> Vec<String> {
+        let class = sys.join("class/block");
+        let mut name = name.to_string();
+        if class.join(&name).join("partition").exists() {
+            let disk = std::fs::canonicalize(class.join(&name)).ok();
+            if let Some(disk) = disk.as_deref().and_then(Path::parent).and_then(file_name) {
+                name = disk;
+            }
+        }
+        let under: Vec<String> = std::fs::read_dir(class.join(&name).join("slaves"))
+            .map(|dir| dir.filter_map(|entry| file_name(&entry.ok()?.path())).collect())
+            .unwrap_or_default();
+        if under.is_empty() {
+            return vec![name];
+        }
+        under.iter().flat_map(|device| physical_block_devices(sys, device)).collect()
+    }
+
+    /// The controller of NVMe namespace `name` (`nvme1` of `nvme1n1`).
+    fn nvme_controller(name: &str) -> Option<&str> {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let controller = 4 + digits(name.strip_prefix("nvme")?);
+        let namespace = name[controller..].strip_prefix('n')?;
+        (controller > 4 && !namespace.is_empty() && digits(namespace) == namespace.len())
+            .then(|| &name[..controller])
+    }
+
+    /// Whether disk `name` is an NVMe disk on a fast link. None when it is one and does
+    /// not report its link.
+    fn fast_nvme(sys: &Path, name: &str) -> Option<bool> {
+        let Some(controller) = nvme_controller(name) else {
+            return Some(false);
+        };
+        let link = sys.join("class/nvme").join(controller).join("device");
+        let read = |file: &str| std::fs::read_to_string(link.join(file)).ok();
+        let (speed, width) = (read("current_link_speed")?, read("current_link_width")?);
+        let gts: f64 = speed.split_whitespace().next()?.parse().ok()?;
+        let lanes: u32 = width.trim().parse().ok()?;
+        Some((gts >= 8.0 && lanes >= 4) || (gts >= 32.0 && lanes >= 2))
+    }
+
+    /// `fast_storage` for device number `device`, as `sys` (`/sys`) describes it.
+    pub(super) fn fast(sys: &Path, device: u64) -> Option<bool> {
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+        let listed = sys.join(format!("dev/block/{major}:{minor}"));
+        if !listed.exists() {
+            return None;
+        }
+        let name = file_name(&std::fs::canonicalize(listed).ok()?)?;
+        let disks = physical_block_devices(sys, &name);
+        let fast: Vec<Option<bool>> = disks.iter().map(|disk| fast_nvme(sys, disk)).collect();
+        if fast.contains(&None) {
+            return None;
+        }
+        Some(fast.iter().all(|fast| *fast == Some(true)))
+    }
+
+    /// Storage is fast only when every disk under a file is an NVMe disk on a link of
+    /// 8 GT/s with four lanes or 32 GT/s with two: through a partition, and through a
+    /// stacked device whatever one of its disks is. A disk that does not report its link,
+    /// and a device the system does not list, leave it unknown.
+    #[test]
+    fn storage_is_fast_only_when_every_disk_under_it_is_nvme_on_a_fast_link() {
+        use std::os::unix::fs::symlink;
+        let sys = std::env::temp_dir().join(format!("dk_storage_speed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        let dir = |path: &str| std::fs::create_dir_all(sys.join(path)).unwrap();
+        let device = |major: u64, minor: u64| (major << 8) | minor;
+        // A device at `at` under devices/, listed by number and by name.
+        let list = |number: &str, name: &str, at: &str| {
+            dir(&format!("devices/{at}"));
+            dir("dev/block");
+            dir("class/block");
+            symlink(format!("../../devices/{at}"), sys.join("dev/block").join(number)).unwrap();
+            symlink(format!("../../devices/{at}"), sys.join("class/block").join(name)).unwrap();
+        };
+        let nvme = |n: u64, link: Option<(&str, &str)>| {
+            list(&format!("259:{}", 2 * n), &format!("nvme{n}n1"), &format!("nvme{n}/nvme{n}n1"));
+            let part = format!("nvme{n}/nvme{n}n1/nvme{n}n1p2");
+            list(&format!("259:{}", 2 * n + 1), &format!("nvme{n}n1p2"), &part);
+            std::fs::write(sys.join("devices").join(&part).join("partition"), "2\n").unwrap();
+            dir(&format!("class/nvme/nvme{n}/device"));
+            if let Some((speed, width)) = link {
+                let link = sys.join(format!("class/nvme/nvme{n}/device"));
+                std::fs::write(link.join("current_link_speed"), speed).unwrap();
+                std::fs::write(link.join("current_link_width"), width).unwrap();
+            }
+        };
+        nvme(0, Some(("8.0 GT/s PCIe\n", "4\n")));
+        nvme(1, Some(("16.0 GT/s PCIe\n", "4\n")));
+        nvme(2, Some(("5.0 GT/s PCIe\n", "4\n")));
+        nvme(3, Some(("16.0 GT/s PCIe\n", "2\n")));
+        nvme(4, Some(("32.0 GT/s PCIe\n", "2\n")));
+        nvme(5, None);
+        nvme(6, Some(("Unknown\n", "4\n")));
+        list("8:0", "sda", "sda");
+        list("8:1", "sda1", "sda/sda1");
+        std::fs::write(sys.join("devices/sda/sda1/partition"), "1\n").unwrap();
+        // Stacked devices: on two fast disks, on a fast disk and a slow one, on another
+        // stacked device, and on a disk that does not report its link.
+        let stack = |n: u64, under: &[&str]| {
+            list(&format!("253:{n}"), &format!("dm-{n}"), &format!("virtual/dm-{n}"));
+            for name in under {
+                dir(&format!("devices/virtual/dm-{n}/slaves/{name}"));
+            }
+        };
+        stack(0, &["nvme0n1p2", "nvme1n1"]);
+        stack(1, &["nvme1n1p2", "sda1"]);
+        stack(2, &["dm-0", "nvme4n1p2"]);
+        stack(3, &["nvme1n1p2", "nvme5n1"]);
+
+        let fast = |major, minor| fast(&sys, device(major, minor));
+        for n in 0..7 {
+            let link = [Some(true), Some(true), Some(false), Some(false), Some(true), None, None][n as usize];
+            assert_eq!((fast(259, 2 * n), fast(259, 2 * n + 1)), (link, link), "nvme{n}");
+        }
+        assert_eq!((fast(8, 0), fast(8, 1)), (Some(false), Some(false)));
+        assert_eq!(fast(253, 0), Some(true));
+        assert_eq!(fast(253, 1), Some(false));
+        assert_eq!(fast(253, 2), Some(true));
+        assert_eq!(fast(253, 3), None);
+        assert_eq!(fast(0, 42), None, "a device the system does not list");
+        assert_eq!(nvme_controller("nvme12n3"), Some("nvme12"));
+        for name in ["nvme0", "nvme0n", "nvmen1", "nvme0n1p2", "nvme0c0n1", "sda"] {
+            assert_eq!(nvme_controller(name), None, "{name}");
+        }
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
+}
+
 /// Every open weight file's mapping.
 static OPEN_MAPPINGS: std::sync::Mutex<Vec<OpenMapping>> =
     std::sync::Mutex::new(Vec::new());

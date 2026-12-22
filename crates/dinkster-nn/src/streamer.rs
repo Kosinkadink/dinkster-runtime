@@ -870,7 +870,7 @@ impl BlockStreamer {
             let st_ref = &st;
             let p_ref = &pack_arc;
             move |idx: usize, sw: &mut SliceBlobWriter<'_>| -> Result<Spec> {
-                sw.reads_from(st_ref.mapped_addresses());
+                sw.reads_from(st_ref.mapped_addresses(), crate::shared_host::is_read_again(st_ref));
                 p_ref(st_ref, idx, sw)
             }
         };
@@ -1556,10 +1556,11 @@ impl BlockStreamer {
                     // processes or mapped checkpoint pages consumed RAM since the grant
                     // was issued.
                     //
-                    // A block packed with bytes straight from the checkpoint comes back
-                    // from there: no copy is made of what the file holds, and only what
-                    // the pack produced stays.
-                    if arena.shared_host().note_pack(i, &trace) {
+                    // A block the device holds whole that was packed with bytes straight
+                    // from a checkpoint that is read again comes back from there: no copy
+                    // is made of what the file holds, and only what the pack produced
+                    // stays. A block that is streamed keeps its copy like any other.
+                    if arena.shared_host().note_pack(i, &trace) && placed[i].0 >= len {
                         if arena.shared_host().try_charge_retention() {
                             arena.shared_host().keep_produced(i, &buf.as_slice()[..len], &trace);
                         }
