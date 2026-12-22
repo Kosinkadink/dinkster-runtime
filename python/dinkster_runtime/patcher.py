@@ -220,6 +220,10 @@ def _get_ffi() -> ctypes.CDLL:
         for fn in (lib.dk_weight_owners_destroy, lib.dk_host_admission_release):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = None
+        lib.dk_host_admission_loaded.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t
+        ]
+        lib.dk_host_admission_loaded.restype = ctypes.c_size_t
         lib.dk_host_weight_bytes_by_group.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
         ]
@@ -5396,8 +5400,7 @@ _HOST_DEMAND_FIELDS = (
 
 
 def _host_spec(weights: Sequence[dict[str, Any]], **call: Any) -> bytes:
-    named = [{**item, "path": str(item["path"])} for item in weights]
-    return json.dumps({"weights": named, **call}, allow_nan=False).encode()
+    return json.dumps({"weights": list(weights), **call}, allow_nan=False, default=os.fspath).encode()
 
 
 def host_demand(weights: Sequence[dict[str, Any]]) -> dict[str, int]:
@@ -5413,42 +5416,76 @@ def host_demand(weights: Sequence[dict[str, Any]]) -> dict[str, int]:
     return dict(zip(_HOST_DEMAND_FIELDS, sizes, strict=True))
 
 
+def _weight_groups(models: Sequence[object], vision: bool) -> list[int]:
+    groups = [group for model in models if (group := getattr(model, "_weight_owners", None))]
+    if vision:
+        groups.extend(group for model in models if (group := getattr(model, "_vision_owners", None)))
+    return groups
+
+
+def _factor_groups(models: Sequence[object], ranks: int) -> list[int]:
+    return [group for model in models for group in getattr(model, "_factor_owners", ())[:ranks]]
+
+
+def _owner_array(groups: list[int]) -> tuple[Any, int]:
+    return (ctypes.c_void_p * len(groups))(*groups), len(groups)
+
+
+class HostAdmission:
+    """What a call was admitted with: `required`, the host bytes it must be able to
+    allocate, and `persistent`, the bytes its weights occupy with nothing on a device."""
+
+    def __init__(self, handle: int, required: int, persistent: int, ranks: int, vision: bool) -> None:
+        self._handle: int | None = handle
+        self._ranks = ranks
+        self._vision = vision
+        self.required = required
+        self.persistent = persistent
+
+    def loaded(self, model: object) -> None:
+        """Say that `model` is loaded for the call. What it holds on the host now is no
+        longer counted as bytes the call has yet to allocate, which leaves that room to
+        optional host copies."""
+        if self._handle is not None:
+            groups = _weight_groups((model,), self._vision) + _factor_groups((model,), self._ranks)
+            _get_ffi().dk_host_admission_loaded(self._handle, *_owner_array(groups))
+
+
 @contextmanager
 def admit_host(
-    weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (), ranks: int = 1,
-    extra: int = 0, schedule: tuple[int, str] | None = None, vision: bool = False,
-) -> Iterator[tuple[int, int]]:
+    weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (),
+    factors: Sequence[object] = (), ranks: int = 1, extra: int = 0,
+    schedule: tuple[int, str] | None = None, vision: bool = False,
+) -> Iterator[HostAdmission]:
     """Admit the host memory a call requires, for as long as the context is open.
 
     `weights` names what the call runs, as for `host_demand`; `models` are those of them
     already loaded, whose host copies count toward it (with `vision`, an encoder's vision
-    tower too); `ranks` is the number of devices; `extra` is bytes of the caller's own data
-    the call copies to the host; `schedule` is the sampler's steps and name when it samples.
+    tower too), and `factors` the loaded samplers whose ranks' adapter factors do;
+    `ranks` is the number of devices; `extra` is bytes of the caller's own data the call
+    copies to the host; `schedule` is the sampler's steps and name when it samples.
 
-    Yields the bytes the call must be able to allocate and the bytes its weights occupy
-    with nothing on a device. The runtime works both out. Copies the first figure counts
-    on stay until the context closes, and no optional host copy takes the admitted room.
+    The runtime works out the admission's figures. Copies the required figure counts on
+    stay until the context closes, and no optional host copy takes the admitted room. A
+    caller that loads a model inside the context reports it with `loaded`.
     """
-    groups = [group for model in models if (group := getattr(model, "_weight_owners", None))]
-    if vision:
-        groups.extend(group for model in models if (group := getattr(model, "_vision_owners", None)))
-    factors = [group for model in models for group in getattr(model, "_factor_owners", ())[:ranks]]
     call: dict[str, Any] = {"ranks": ranks, "extra": extra}
     if schedule is not None:
         call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
     lib = _get_ffi()
     sizes = (ctypes.c_size_t * 2)()
-    admission = lib.dk_host_admit(
-        _host_spec(weights, **call),
-        (ctypes.c_void_p * len(groups))(*groups), len(groups),
-        (ctypes.c_void_p * len(factors))(*factors), len(factors), sizes,
+    handle = lib.dk_host_admit(
+        _host_spec(weights, **call), *_owner_array(_weight_groups(models, vision)),
+        *_owner_array(_factor_groups(factors, ranks)), sizes,
     )
-    if not admission:
+    if not handle:
         _raise_last_err(lib, "dk_host_admit")
+    admission = HostAdmission(handle, sizes[0], sizes[1], ranks, vision)
     try:
-        yield sizes[0], sizes[1]
+        yield admission
     finally:
-        lib.dk_host_admission_release(admission)
+        admission._handle = None
+        lib.dk_host_admission_release(handle)
 
 
 class DinksterDiffusionSampler(_AssignedDiffusionEngine):

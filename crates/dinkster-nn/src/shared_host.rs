@@ -928,20 +928,35 @@ impl SharedHostWeights {
             // Transfer the staging allocation itself. A competing rank may
             // already have populated this slot while the checkpoint was open.
             if owner.is_some() {
-                let mut slot = self.blocks[i].lock().unwrap();
-                if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
-                    bail!("weight block {i} changed while staging");
-                }
                 let remaining = |slot: &SharedBlockSlot| {
                     if upload.is_some() { Vec::new() } else { extract_slices(slot, from, to) }
                 };
-                if slot.covers(from, to) {
-                    return Ok(remaining(&slot));
-                }
-                if slot.pieces.is_empty() && self.try_charge_retention() {
-                    slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
-                    slot.evicted_to_disk = false;
-                    return Ok(remaining(&slot));
+                let unchanged = |slot: &SharedBlockSlot| {
+                    if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
+                        bail!("weight block {i} changed while staging");
+                    }
+                    Ok(())
+                };
+                let empty = {
+                    let slot = self.blocks[i].lock().unwrap();
+                    unchanged(&slot)?;
+                    if slot.covers(from, to) {
+                        return Ok(remaining(&slot));
+                    }
+                    slot.pieces.is_empty()
+                };
+                // The pool asks other holders for room, so no block is locked meanwhile.
+                if empty && self.try_charge_retention() {
+                    let mut slot = self.blocks[i].lock().unwrap();
+                    unchanged(&slot)?;
+                    if slot.covers(from, to) {
+                        return Ok(remaining(&slot));
+                    }
+                    if slot.pieces.is_empty() {
+                        slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
+                        slot.evicted_to_disk = false;
+                        return Ok(remaining(&slot));
+                    }
                 }
             }
             *cache = Some((i, Arc::new(tmp)));
