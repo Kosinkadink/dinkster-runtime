@@ -2021,14 +2021,17 @@ mod tests {
                 },
             ).unwrap().1
         };
+        // A device the system backs with commit keeps no host copy of blocks it holds
+        // whole, and reads all three from the checkpoint when they come back.
+        let (copies, reloads) = if be.pool().is_wddm(&be) { (0, 3) } else { (2, 1) };
         let mut resident = load("test.resident", 0);
         assert_eq!(resident.num_resident(), 3);
-        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
+        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), copies * block);
         let reference = read_back_all_blocks(&be, &mut resident, block).unwrap();
         resident.park_to_pinned_host().unwrap();
         HostRamPool::global().reset_stats();
         assert_eq!(reference, read_back_all_blocks(&be, &mut resident, block).unwrap());
-        assert_eq!(HostRamPool::global().stats().tier2_reload_events, 1);
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, reloads);
         drop(resident);
 
         // With room for the pack alone, nothing is kept.
@@ -2099,9 +2102,11 @@ mod tests {
         };
         let kept = |streamer: &BlockStreamer| streamer.shared_host_weights().unwrap().held_host_bytes();
 
+        // A device the system backs with commit keeps no host copy of a block it holds whole.
+        let copy = if be.pool().is_wddm(&be) { 0 } else { block };
         room_for(1);
         let mut model = load("test.one_block");
-        assert_eq!((model.num_resident(), kept(&model)), (1, block));
+        assert_eq!((model.num_resident(), kept(&model)), (1, copy));
         let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
         assert_eq!(reference[0][251], 0x29);
 
@@ -2123,6 +2128,11 @@ mod tests {
         room_for(0);
         let mut pressured = load("test.one_block.pressure");
         assert_eq!((pressured.num_resident(), kept(&pressured)), (1, 0));
+        drop(pressured.hold_all().unwrap());
+        assert_eq!(reference, read_back_all_blocks(&be, &mut pressured, block).unwrap());
+        // It leaves the device with no copy to keep, and is held again all the same.
+        pressured.park_to_pinned_host().unwrap();
+        assert_eq!((pressured.num_resident(), kept(&pressured)), (0, 0));
         drop(pressured.hold_all().unwrap());
         assert_eq!(reference, read_back_all_blocks(&be, &mut pressured, block).unwrap());
         pool.set_explicit_cap_bytes(None);
