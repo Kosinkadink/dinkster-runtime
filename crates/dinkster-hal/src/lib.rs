@@ -1223,6 +1223,28 @@ impl CudaBackend {
         deficit
     }
 
+    /// Bytes holders of device memory on a discrete Windows/WSL2 WDDM adapter give back at
+    /// once, before more is mapped or run. Where the system counts the device memory it
+    /// has moved to shared system memory and gives the process a budget, this is what the
+    /// process holds beyond the budget or the device, whether or not any of it has been
+    /// moved: memory moved while the process is within both is not owed, and
+    /// `memory_telemetry` goes on reporting it. Where what has moved is an estimate, or
+    /// there is no budget, what has moved is all owed, as it is for every driver but the
+    /// CUDA layer built into this binary. Nothing on other devices.
+    pub(crate) fn wddm_overcommit_bytes(&self) -> usize {
+        if let Some(owed) =
+            vtable::builtin_cuda_wddm_overcommit_bytes(self.hal, self.raw.as_ptr())
+        {
+            return owed;
+        }
+        let tel = self.memory_telemetry();
+        if tel.wddm_mode.is_wddm() && !tel.is_integrated {
+            tel.nonlocal_spill_bytes
+        } else {
+            0
+        }
+    }
+
     #[inline]
     pub fn external_phys_used_bytes(&self) -> usize {
         unsafe { (self.hal.external_phys_used_bytes)(self.raw.as_ptr()) }

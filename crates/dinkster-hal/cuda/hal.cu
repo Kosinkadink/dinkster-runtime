@@ -638,6 +638,105 @@ static size_t compute_wddm_vram_spill_bytes(size_t nonlocal_baseline_bytes, uint
         : 0;
 }
 
+// How the local memory of a WDDM adapter stands for this process at one reading.
+struct WddmLocalReading {
+    uint64_t budget;      // Local.Budget; 0 when the system gives none
+    uint64_t usage;       // Local.CurrentUsage
+    size_t spill;         // moved to shared memory: the system's count, or an estimate
+    bool spill_counted;   // the system counted `spill` itself, on a discrete adapter
+    size_t ledger_usage;  // device memory this process's ledgers hold
+};
+
+// True when `usage` already holds what has spilled. A discrete adapter's Local.CurrentUsage
+// goes on counting memory after the system moves it to shared memory, so the system's own
+// count of what it moved is part of it, and the budget alone says whether the process holds
+// too much. An estimate from growth of the shared segment is not part of local usage, and
+// without a budget there is nothing to hold the usage against.
+static bool wddm_spill_is_in_usage(const WddmLocalReading& r) {
+    return r.spill_counted && r.budget > 0;
+}
+
+// Spilled bytes owed back whatever the budget says: none when they are part of local usage.
+static size_t wddm_spill_owed_bytes(const WddmLocalReading& r) {
+    return wddm_spill_is_in_usage(r) ? 0 : r.spill;
+}
+
+// Bytes of the local budget in use, each counted once.
+static size_t wddm_local_used_bytes(const WddmLocalReading& r) {
+    return std::max((size_t)r.usage + wddm_spill_owed_bytes(r), r.ledger_usage);
+}
+
+// Bytes of the local budget left with `headroom` to spare.
+static size_t wddm_local_avail_bytes(const WddmLocalReading& r, size_t headroom) {
+    size_t used_plus_guard = wddm_local_used_bytes(r) + headroom;
+    return ((size_t)r.budget > used_plus_guard) ? ((size_t)r.budget - used_plus_guard) : 0;
+}
+
+// True when `aligned` more bytes would pass the local budget or what the device has free
+// (`raw_phys_free`, SIZE_MAX when unknown) with `headroom` to spare. `local` is null when the
+// segments could not be read.
+static bool wddm_refuses(
+    const WddmLocalReading* local, size_t raw_phys_free, size_t aligned, size_t headroom
+) {
+    if (local && local->budget > 0
+        && wddm_local_used_bytes(*local) + aligned + headroom > (size_t)local->budget) {
+        return true;
+    }
+    return raw_phys_free != SIZE_MAX && aligned + headroom > raw_phys_free;
+}
+
+// Signed bytes this process holds beyond its local budget or beyond the device with `safety`
+// to spare; negative is room. Spill that is not part of local usage is owed whole on top.
+static int64_t wddm_signed_deficit(
+    const WddmLocalReading* local, size_t raw_phys_free, int64_t safety
+) {
+    const int64_t unknown = INT64_MIN / 4;
+    int64_t over_budget = (local && local->budget > 0)
+        ? ((int64_t)std::max(local->ledger_usage, (size_t)local->usage) + safety
+            - (int64_t)local->budget)
+        : unknown;
+    int64_t over_device = (raw_phys_free != SIZE_MAX)
+        ? (safety - (int64_t)raw_phys_free)
+        : unknown;
+    int64_t deficit = std::max(over_budget, over_device);
+    size_t owed = local ? wddm_spill_owed_bytes(*local) : 0;
+    if (owed > 0) {
+        deficit = std::max(deficit, (int64_t)owed + safety);
+    }
+    return deficit;
+}
+
+// What a reading's deficit has become after this process's own usage changed by
+// `usage_delta` bytes since, with `min_free_headroom` more to keep free: memory the process
+// returned is credited at once, before the system's figures are read again. `spill_owed`
+// is the spill owed beside the deficit at the reading, which returned memory retires too.
+static size_t wddm_deficit_since_reading(
+    int64_t deficit, size_t spill_owed, int64_t usage_delta, size_t min_free_headroom
+) {
+    int64_t cur_def_at_safety = deficit + usage_delta;
+    size_t spill = spill_owed;
+    if (spill > 0 && usage_delta < 0) {
+        size_t retired = (size_t)(-usage_delta);
+        spill = (spill > retired) ? (spill - retired) : 0;
+    }
+
+    if (spill == 0 && cur_def_at_safety <= 0) {
+        return 0;
+    }
+    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
+    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
+    if (wanted < floor_want) wanted = floor_want;
+    return (wanted > 0) ? (size_t)wanted : 0;
+}
+
+// Bytes holders give back at once, before more is mapped. When the spill is part of local
+// usage, that is what the process holds beyond its budget or the device, with or without
+// anything spilled; otherwise it is the spill itself.
+static size_t wddm_overcommit_bytes(const WddmLocalReading& r, int64_t deficit) {
+    if (!wddm_spill_is_in_usage(r)) return r.spill;
+    return deficit > 0 ? (size_t)deficit : 0;
+}
+
 struct LtApi {
 #ifdef _WIN32
     decltype(&cublasLtCreate) create = nullptr;
@@ -1420,8 +1519,10 @@ static size_t observe_ctx_wddm_spill_bytes(
     DkCudaContext* ctx,
     const DkD3dkmtQueryVideoMemoryInfo& loc,
     const DkD3dkmtQueryVideoMemoryInfo& nonloc,
-    size_t raw_phys_free
+    size_t raw_phys_free,
+    bool* out_counted = nullptr
 ) {
+    if (out_counted) *out_counted = false;
 #ifdef _WIN32
     // CurrentUsage reports the requested segment even after VidMm moves
     // device pages to system memory. Demoted excludes intentional host pins.
@@ -1436,6 +1537,7 @@ static size_t observe_ctx_wddm_spill_bytes(
         if (query(&stats) == 0) {
             size_t demoted = 0;
             for (auto bytes : stats.QueryResult.ProcessSegmentGroupInformation.Demoted) demoted += bytes;
+            if (out_counted) *out_counted = true;
             return demoted;
         }
     }
@@ -1476,6 +1578,25 @@ static size_t observe_ctx_wddm_spill_bytes(
     return compute_wddm_vram_spill_bytes(base, nonloc.CurrentUsage);
 }
 
+// Reads how the local memory of `ctx`'s adapter stands from segments already queried.
+static WddmLocalReading observe_ctx_wddm_local(
+    DkCudaContext* ctx,
+    const DkD3dkmtQueryVideoMemoryInfo& loc,
+    const DkD3dkmtQueryVideoMemoryInfo& nonloc,
+    size_t raw_phys_free
+) {
+    bool counted = false;
+    size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free, &counted);
+    // Local and shared memory of an integrated adapter are the same memory.
+    return WddmLocalReading{
+        loc.Budget,
+        loc.CurrentUsage,
+        spill,
+        counted && ctx->is_integrated == 0,
+        device_process_our_usage_bytes(ctx),
+    };
+}
+
 size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (!ctx) return 0;
     bind_ctx(ctx);
@@ -1508,13 +1629,8 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
-            size_t our_usage = device_process_our_usage_bytes(ctx);
-            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
-            size_t used_plus_guard = eff_used + ctx->wddm_headroom_bytes;
-            size_t wddm_avail = ((size_t)loc.Budget > used_plus_guard)
-                ? ((size_t)loc.Budget - used_plus_guard)
-                : 0;
+            WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, raw_phys_free);
+            size_t wddm_avail = wddm_local_avail_bytes(local, ctx->wddm_headroom_bytes);
             if (wddm_avail < best_avail) best_avail = wddm_avail;
         }
     } else if (ctx->wddm_mode != 0 && ctx->is_integrated != 0 && ctx->wddm_adapter != 0) {
@@ -1605,26 +1721,19 @@ static void refresh_pressure_poll_if_due(DkCudaContext* ctx, bool force_refresh)
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         have_d3dkmt = query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc);
     }
-    size_t spill = have_d3dkmt ? observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_free) : 0;
+    WddmLocalReading local{};
+    if (have_d3dkmt) local = observe_ctx_wddm_local(ctx, loc, nonloc, raw_free);
 
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     size_t our_usage = device_process_our_usage_bytes(ctx);
+    local.ledger_usage = our_usage;
     size_t eff_proc_usage = our_usage;
     if (have_d3dkmt && (size_t)loc.CurrentUsage > eff_proc_usage) {
         eff_proc_usage = (size_t)loc.CurrentUsage;
     }
 
     int64_t safety = ctx->wddm_mode != 0 ? (int64_t)ctx->wddm_headroom_bytes : 0;
-    int64_t def_wddm = (have_d3dkmt && loc.Budget > 0)
-        ? ((int64_t)eff_proc_usage + safety - (int64_t)loc.Budget)
-        : (INT64_MIN / 4);
-    int64_t def_phys = (raw_free != SIZE_MAX)
-        ? (safety - (int64_t)raw_free)
-        : (INT64_MIN / 4);
-    int64_t def_sync = std::max(def_wddm, def_phys);
-    if (spill > 0) {
-        def_sync = std::max(def_sync, (int64_t)spill + safety);
-    }
+    int64_t def_sync = wddm_signed_deficit(have_d3dkmt ? &local : nullptr, raw_free, safety);
 
     size_t phys_used = (phys_total > raw_free && raw_free != SIZE_MAX)
         ? (phys_total - raw_free)
@@ -1634,7 +1743,7 @@ static void refresh_pressure_poll_if_due(DkCudaContext* ctx, bool force_refresh)
     ctx->ledger->poll_last_ms = hal_monotonic_ms();
     ctx->ledger->poll_our_usage_at_check = our_usage;
     ctx->ledger->poll_deficit_sync = def_sync;
-    ctx->ledger->poll_spill_bytes = spill;
+    ctx->ledger->poll_spill_bytes = wddm_spill_owed_bytes(local);
     ctx->ledger->poll_external_phys_used = ext_phys_used;
 }
 
@@ -1663,20 +1772,61 @@ extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     size_t cur_our_usage = device_process_our_usage_bytes(ctx);
     int64_t delta = (int64_t)cur_our_usage - (int64_t)ctx->ledger->poll_our_usage_at_check;
-    int64_t cur_def_at_safety = ctx->ledger->poll_deficit_sync + delta;
-    size_t spill = ctx->ledger->poll_spill_bytes;
-    if (spill > 0 && delta < 0) {
-        size_t retired = (size_t)(-delta);
-        spill = (spill > retired) ? (spill - retired) : 0;
-    }
+    return wddm_deficit_since_reading(
+        ctx->ledger->poll_deficit_sync, ctx->ledger->poll_spill_bytes, delta, min_free_headroom);
+}
 
-    if (spill == 0 && cur_def_at_safety <= 0) {
-        return 0;
+// Bytes holders of device memory on a discrete WDDM adapter give back at once, before more
+// is mapped or run. Where the system counts what it moved to shared memory and gives the
+// process a budget, that is what the process holds beyond the budget or the device at the
+// configured headroom. It is owed though none of it has moved, and memory the system moved
+// while the process is within both is not owed. Where the spill is an estimate or there is
+// no budget, it is the spill itself.
+extern "C" size_t dk_cuda_wddm_overcommit_bytes(DkCudaContext* ctx) {
+    if (!ctx || !ctx->ledger) return 0;
+    // Callers on every driver take the context charge to be current after this reading.
+    bind_ctx(ctx);
+    refresh_context_charge(ctx);
+    if (ctx->wddm_mode == 0 || ctx->is_integrated != 0 || ctx->wddm_adapter == 0) return 0;
+    DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+    if (!query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) return 0;
+    WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, SIZE_MAX);
+    // The poll's deficit follows this process's own maps and unmaps between readings.
+    int64_t deficit = wddm_spill_is_in_usage(local)
+        ? (int64_t)dk_cuda_wddm_deficit_bytes(ctx, 0)
+        : 0;
+    return wddm_overcommit_bytes(local, deficit);
+}
+
+// The discrete WDDM memory rules applied to one reading the caller gives, so that readings
+// recorded on one system can be checked on any other: the local budget left, whether
+// `request_bytes` more would be refused, and what holders would give back at once when the
+// process has returned `returned_bytes` since the reading was taken.
+extern "C" void dk_cuda_wddm_policy_probe(
+    size_t local_budget,
+    size_t local_usage,
+    size_t spill,
+    int spill_counted,
+    size_t ledger_usage,
+    size_t raw_phys_free,
+    size_t headroom,
+    size_t request_bytes,
+    size_t returned_bytes,
+    size_t* out_local_avail,
+    int* out_refused,
+    size_t* out_overcommit
+) {
+    WddmLocalReading local{local_budget, local_usage, spill, spill_counted != 0, ledger_usage};
+    if (out_local_avail) *out_local_avail = wddm_local_avail_bytes(local, headroom);
+    if (out_refused) {
+        *out_refused = wddm_refuses(&local, raw_phys_free, request_bytes, headroom) ? 1 : 0;
     }
-    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
-    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
-    if (wanted < floor_want) wanted = floor_want;
-    return (wanted > 0) ? (size_t)wanted : 0;
+    if (out_overcommit) {
+        int64_t at_reading = wddm_signed_deficit(&local, raw_phys_free, (int64_t)headroom);
+        size_t deficit = wddm_deficit_since_reading(
+            at_reading, wddm_spill_owed_bytes(local), -(int64_t)returned_bytes, 0);
+        *out_overcommit = wddm_overcommit_bytes(local, (int64_t)deficit);
+    }
 }
 
 void dk_cuda_memory_telemetry(
@@ -1807,17 +1957,13 @@ static int vmm_admit(
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             pre_nonlocal = (size_t)nonloc.CurrentUsage;
-            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, free_b);
-            size_t our_usage = device_process_our_usage_bytes(ctx);
-            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
-            if (loc.Budget > 0 && eff_used + aligned + ctx->wddm_headroom_bytes > (size_t)loc.Budget) {
+            WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, free_b);
+            if (wddm_refuses(&local, SIZE_MAX, aligned, ctx->wddm_headroom_bytes)) {
                 return -105; // Prevent WDDM Shared GPU Memory spillover!
             }
         }
-        if (free_b != SIZE_MAX) {
-            if (aligned + ctx->wddm_headroom_bytes > free_b) {
-                return -105; // Physical VRAM consumed by DWM/RDP/external process; refuse before WDDM spills!
-            }
+        if (wddm_refuses(nullptr, free_b, aligned, ctx->wddm_headroom_bytes)) {
+            return -105; // Physical VRAM consumed by DWM/RDP/external process; refuse before WDDM spills!
         }
     }
     if (ctx->is_integrated != 0) {

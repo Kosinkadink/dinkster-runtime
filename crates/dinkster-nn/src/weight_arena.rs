@@ -88,6 +88,10 @@ struct Plan {
 
 const NONE: u32 = u32::MAX;
 
+/// How many times a model gives memory back for what it owes on a WDDM device before it
+/// leaves the device whole instead.
+const SPILL_ROUNDS: usize = 3;
+
 /// The least ring an operation read in row tiles runs through.
 const ROW_TILE_RING_BYTES: usize = 32 << 20;
 
@@ -2366,6 +2370,14 @@ impl WeightArena {
         let held = self.held_bytes();
         let max_keep = held.saturating_sub(bytes);
         if self.backend.pool().is_wddm_vram_clamped(&self.backend) {
+            // The system says how much the process owes back, held over its budget or moved
+            // off the device, so that much goes first and the rest of the model stays where
+            // it is. A model that gives memory to another does no more than that: if memory
+            // is still owed, the asker has it leave whole (`give_way`), and it is not read
+            // back in between.
+            if self.give_back_spill(bytes)? || self.yielding {
+                return Ok(held.saturating_sub(self.held_bytes()));
+            }
             // On Windows WDDM, unsigned free VRAM clamps at 0 under external overcommit, hiding
             // how many GiB another process took until this arena releases its handles. Park to
             // host once so the driver unclamps to true remaining physical VRAM, then resume into
@@ -2386,6 +2398,55 @@ impl WeightArena {
         Ok(held.saturating_sub(self.held_bytes()))
     }
 
+    /// `shrink_out_of_spill` against what the device's system says is owed back now
+    /// (`PhysicalVmmPool::wddm_overcommit_bytes`).
+    pub(crate) fn give_back_spill(&mut self, at_least: usize) -> Result<bool> {
+        let backend = Arc::clone(&self.backend);
+        self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend))
+    }
+
+    /// Gives back the device memory this process owes on a WDDM device, which `spill` reads
+    /// in bytes: what it holds beyond its budget or the device, with or without any of it
+    /// moved to shared memory, or what the system has moved where that is the debt. That
+    /// much, and `at_least`, go in a smaller placement that leaves the other blocks where
+    /// they are. What is owed is then read again, and what is left of it is given back the
+    /// same way, up to `SPILL_ROUNDS` times while it shrinks. When nothing is owed by the
+    /// first reading, `at_least` is given back all the same.
+    ///
+    /// Returns whether nothing is owed any more. Memory still is when giving it back did
+    /// not lessen the debt, as when another process holds the device or the memory moved
+    /// was not this model's, or when the model has no more to give and still run. The
+    /// caller then takes the model off the device whole, which is what lets the system say
+    /// what the device has. No device work may be queued against the arena.
+    fn shrink_out_of_spill(&mut self, at_least: usize, spill: &dyn Fn() -> usize) -> Result<bool> {
+        let mut spilled = spill();
+        let mut ask = at_least.max(spilled);
+        for _ in 0..SPILL_ROUNDS {
+            if ask == 0 {
+                return Ok(true);
+            }
+            let held = self.held_bytes();
+            let target = held.saturating_sub(ask).max(self.min_bytes());
+            if self.parked || target >= held {
+                return Ok(spilled == 0);
+            }
+            self.refit(target)?;
+            self.backend.sync_dma()?;
+            self.backend.pool().invalidate_pressure_poll(&self.backend);
+            if spilled == 0 {
+                // Nothing had spilled by the time it was read: only `at_least` was owed.
+                return Ok(true);
+            }
+            let left = spill();
+            if left >= spilled {
+                return Ok(false);
+            }
+            spilled = left;
+            ask = left;
+        }
+        Ok(spilled == 0)
+    }
+
     /// `shrink` for an arena whose host lacks copies of blocks the device holds: gives back
     /// `bytes` or more through a smaller placement that reads nothing from the checkpoint
     /// and copies nothing to the host (`plan_without_reads`), because the checkpoint has
@@ -2393,10 +2454,7 @@ impl WeightArena {
     /// next needs them, and the others stay where they are. Returns 0 with nothing changed
     /// when that cannot be done.
     fn shrink_in_place(&mut self, bytes: usize) -> usize {
-        if self.by_op.is_some()
-            || self.static_lora.is_some()
-            || !self.host.can_park_without_copy()
-            || self.backend.pool().is_wddm_vram_clamped(&self.backend)
+        if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
         {
             return 0;
         }
@@ -3995,5 +4053,90 @@ fn a_model_with_unequal_blocks_gives_back_device_memory_at_every_ask() -> Result
     assert_eq!(model.reads(), [0; 5]);
     model.run_pass()?;
     assert_eq!(model.reads(), [1, 1, 0, 1, 1]);
+    Ok(())
+}
+
+/// The system reports that it has moved some of a model's device memory to shared memory,
+/// as a WDDM device does. The model gives back that much and keeps its other blocks where
+/// they are, without reading any; it reads the spill again and gives back what is left of
+/// it, a bounded number of times. It says the spill is not gone, so that its caller takes
+/// it off the device whole, when giving memory back does not lessen the spill.
+#[test]
+fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spill() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (mib, total) = (1usize << 20, SourcedBlocks::TOTAL);
+    // What the system reports each time it is asked, and how often it was; the last
+    // reading stays.
+    struct Spill(std::cell::RefCell<Vec<usize>>, std::cell::Cell<usize>);
+    impl Spill {
+        fn of(readings: &[usize]) -> Self {
+            Self(std::cell::RefCell::new(readings.to_vec()), std::cell::Cell::new(0))
+        }
+        fn read(&self) -> usize {
+            self.1.set(self.1.get() + 1);
+            let mut left = self.0.borrow_mut();
+            if left.len() > 1 { left.remove(0) } else { left[0] }
+        }
+    }
+    let whole = |model: &mut SourcedBlocks| -> Result<usize> {
+        model.arena.grow_to(total)?;
+        assert_eq!(model.resident(), [true; 8]);
+        model.reads();
+        Ok(model.arena.held_bytes())
+    };
+    model.arena.resume(total)?;
+
+    // One give-back ends the spill: the blocks that stay are not read.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 0]);
+    assert!(model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 2);
+    assert!(model.arena.held_bytes() + 40 * mib <= held);
+    let stayed = model.resident();
+    let kept = stayed.iter().filter(|&&r| r).count();
+    assert!(kept >= 4 && kept < 8, "{kept} blocks stayed");
+    assert_eq!(model.reads(), [0; 8]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), stayed.iter().map(|&r| !r as usize).collect::<Vec<_>>());
+
+    // What is left of the spill after one give-back goes with the next, and the caller's
+    // own ask is met by the first.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 24 * mib, 0]);
+    assert!(model.arena.shrink_out_of_spill(100 * mib, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 3);
+    assert!(model.arena.held_bytes() + 124 * mib <= held);
+    assert!(!model.arena.is_parked() && model.resident().contains(&true));
+    assert_eq!(model.reads(), [0; 8]);
+
+    // The spill is gone by the time it is read: what the caller asked for is still given.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[0]);
+    assert!(model.arena.shrink_out_of_spill(100 * mib, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 1);
+    assert!(model.arena.held_bytes() + 100 * mib <= held && !model.arena.is_parked());
+    assert_eq!(model.reads(), [0; 8]);
+    let held = whole(&mut model)?;
+    assert!(model.arena.shrink_out_of_spill(0, &|| 0)?);
+    assert_eq!(model.arena.held_bytes(), held);
+
+    // Giving memory back does not lessen the spill: the model says so after the first.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib]);
+    assert!(!model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 2);
+    let after_one = model.arena.held_bytes();
+    assert!(after_one + 40 * mib <= held && !model.arena.is_parked());
+
+    // A spill that lessens and never ends is followed only so far.
+    whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 39 * mib, 38 * mib, 37 * mib, 36 * mib, 35 * mib]);
+    assert!(!model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 1 + SPILL_ROUNDS);
+    assert!(!model.arena.is_parked());
+    model.run_pass()?;
     Ok(())
 }
