@@ -1859,17 +1859,20 @@ impl AdalnBackend {
         let AdalnData::Unpruned(cache) = &self.data else {
             return Ok(());
         };
-        let mut rows = cache.lock().unwrap();
-        rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
-        let AdalnRows { schedule, values } = &mut *rows;
-        values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
+        let need = {
+            let mut rows = cache.lock().unwrap();
+            rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
+            let AdalnRows { schedule, values } = &mut *rows;
+            values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
+            schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES
+        };
         // Rows computed ahead of their step are a copy the run can do without: each step
-        // computes its own when the pool has no room for the schedule's.
-        let need = schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES;
-        if !HostRamPool::global().admit_optional(need, self.host_holder_id()) {
+        // computes its own when the pool has no room for the schedule's. The pool asks
+        // other holders to give way while it answers, so the bank is not locked meanwhile.
+        if need > 0 && !HostRamPool::global().admit_optional(need, self.host_holder_id()) {
             return Ok(());
         }
-        self.fill_rows(backend, t_vals, values)
+        self.fill_rows(backend, t_vals, &mut cache.lock().unwrap().values)
     }
 
     /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
@@ -2121,23 +2124,38 @@ impl AdalnBackend {
                 }
             }
             AdalnData::Unpruned(cache) => {
+                // This step's timesteps, as the schedule spells them, and the rows the bank
+                // has for them.
+                let look = |rows: &AdalnRows| {
+                    let wanted: Vec<f32> = unique_t
+                        .iter()
+                        .map(|&t| adaln_cached_key(&rows.schedule, t).map_or(t, |k| rows.schedule[&k]))
+                        .collect();
+                    let hits: Vec<u32> = wanted
+                        .iter()
+                        .filter_map(|&t| adaln_cached_key(&rows.values, t))
+                        .collect();
+                    (wanted, hits)
+                };
+                // Rows of other steps stay only when the pool has room for them beside the
+                // rows this step must compute. The pool asks other holders to give way
+                // while it answers, so the bank is not locked meanwhile.
+                let missing = {
+                    let (wanted, hits) = look(&cache.lock().unwrap());
+                    (wanted.len() - hits.len()) * ADALN_ROW_BYTES
+                };
+                let keep_schedule = missing == 0
+                    || HostRamPool::global().admit_optional(missing, self.host_holder_id());
                 // Pin the rows through assembly. The pool can ask for memory
                 // while the projection pass allocates its own workspace.
                 let mut rows = cache.lock().unwrap();
+                let (wanted, hits) = look(&rows);
                 let AdalnRows { schedule, values } = &mut *rows;
-                let wanted: Vec<_> = unique_t
-                    .iter()
-                    .map(|&t| adaln_cached_key(schedule, t).map_or(t, |k| schedule[&k]))
-                    .collect();
-                let hits: Vec<_> = wanted
-                    .iter()
-                    .filter_map(|&t| adaln_cached_key(values, t))
-                    .collect();
-                values.retain(|k, row| schedule.contains_key(k) || hits.contains(k) || Arc::strong_count(row) > 1);
-                let missing = (wanted.len() - hits.len()) * ADALN_ROW_BYTES;
-                if !HostRamPool::global().admit_optional(missing, self.host_holder_id()) {
-                    values.retain(|k, row| hits.contains(k) || Arc::strong_count(row) > 1);
-                }
+                values.retain(|k, row| {
+                    (keep_schedule && schedule.contains_key(k))
+                        || hits.contains(k)
+                        || Arc::strong_count(row) > 1
+                });
                 self.fill_rows(backend, &wanted, values)?;
                 let out_dim = 18 * HIDDEN_SIZE;
                 for (t_slot, &tv) in wanted.iter().enumerate() {
