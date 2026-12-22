@@ -3,6 +3,8 @@
 mod ckpt;
 pub mod dkst;
 pub mod gguf;
+#[cfg(windows)]
+mod windows_storage;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::DType;
