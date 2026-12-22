@@ -92,7 +92,8 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     int sh,
     int sw,
     int pad_h_top,
-    int pad_w_left
+    int pad_w_left,
+    int up_shift  // 1 when `h_in x w_in` is the nearest 2x upsampling of the stored rows and columns, else 0
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int SMEM_STRIDE = BK + 8;
@@ -169,7 +170,8 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
         b_row_ptr[j] = b_n_valid[j] ? (w_bf16 + gn * k_total) : w_bf16;
     }
 
-    const int64_t hw_c = static_cast<int64_t>(h_in) * w_in * c_in;
+    const int w_stored = w_in >> up_shift;
+    const int64_t hw_c = static_cast<int64_t>(h_in >> up_shift) * w_stored * c_in;
     const void* fallback_ptr = reinterpret_cast<const void*>(x_bf16);
 
     const __nv_bfloat16* tap_a_ptr[A_LOADS];
@@ -191,7 +193,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
                 tap_a_ptr[i] = x_bf16;
                 continue;
             }
-            int64_t spatial_off = (static_cast<int64_t>(ih) * w_in + iw) * c_in;
+            int64_t spatial_off = (static_cast<int64_t>(ih >> up_shift) * w_stored + (iw >> up_shift)) * c_in;
             if constexpr (IS_2D) {
                 tap_a_valid[i] = true;
                 tap_a_ptr[i] = x_bf16 + static_cast<int64_t>(a_b[i]) * hw_c + spatial_off;
@@ -749,7 +751,11 @@ __global__ void __launch_bounds__(128) ad_bsfc_to_bfsc_add_bf16_kernel(
 
 extern "C" {
 
-bool dk_implicit_gemm_conv3d_causal_bf16(
+// Decides whether the implicit kernel takes this convolution, and runs it when `launch` is
+// set. With `up_shift` 1 the stored input has half of `h_in` and `w_in` and is read as its
+// nearest 2x upsampling, with the same block layout and arithmetic as for a stored input of
+// `h_in x w_in`.
+static bool implicit_gemm_conv_dispatch(
     const void* x_bf16,
     int b_count,
     int t_x,
@@ -776,7 +782,9 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
     int sw,
     int pad_h_top,
     int pad_w_left,
-    void* stream
+    void* stream,
+    int up_shift,
+    bool launch
 ) {
     if (b_count <= 0 || t_out <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || c_out <= 0) return false;
     if ((c_in % 16) != 0 || (c_out % 2) != 0) return false;
@@ -823,6 +831,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
     if (!take_3d && !take_2d) {
         return false;
     }
+    if (!launch) return true;
 
     cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
 
@@ -835,7 +844,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             } else if (use_bm128) {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
@@ -844,7 +853,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             } else {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
@@ -853,7 +862,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             }
         } else {
@@ -865,7 +874,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             } else if (use_bm128) {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
@@ -875,7 +884,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             } else {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
@@ -885,7 +894,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
                 );
             }
         }
@@ -900,7 +909,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
             reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
             reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-            h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left
+            h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
         );
     } else {
         dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
@@ -910,10 +919,97 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
             reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
             reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-            h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left
+            h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
         );
     }
     return true;
+}
+
+bool dk_implicit_gemm_conv3d_causal_bf16(
+    const void* x_bf16,
+    int b_count,
+    int t_x,
+    const void* cache_bf16,
+    int t_cache,
+    int t_pad_zeros,
+    const void* w_bf16,
+    const float* bias_f32,
+    const void* resid_bf16,
+    float resid_scale,
+    void* out_bf16,
+    int h_in,
+    int w_in,
+    int c_in,
+    int c_out,
+    int t_out,
+    int h_out,
+    int w_out,
+    int kt,
+    int kh,
+    int kw,
+    int st,
+    int sh,
+    int sw,
+    int pad_h_top,
+    int pad_w_left,
+    void* stream
+) {
+    return implicit_gemm_conv_dispatch(
+        x_bf16, b_count, t_x, cache_bf16, t_cache, t_pad_zeros,
+        w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16,
+        h_in, w_in, c_in, c_out, t_out, h_out, w_out,
+        kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, stream, 0, true
+    );
+}
+
+// Whether `dk_implicit_gemm_conv2d_nhwc_bf16` takes a stride 1 convolution of this shape
+// when its buffers are aligned to 16 bytes.
+bool dk_implicit_gemm_conv2d_takes_nhwc_bf16(
+    int n,
+    int h_out,
+    int w_out,
+    int c_in,
+    int c_out,
+    int kh,
+    int kw
+) {
+    return implicit_gemm_conv_dispatch(
+        nullptr, n, 1, nullptr, 0, 0,
+        nullptr, nullptr, nullptr, 0.0f, nullptr,
+        h_out, w_out, c_in, c_out, 1, h_out, w_out,
+        1, kh, kw, 1, 1, 1, 0, 0, nullptr, 0, false
+    );
+}
+
+// The stride 1 convolution of the nearest 2x upsampling of `x_bf16` (`[n, h_out / 2,
+// w_out / 2, c_in]`), without storing the upsampling. Takes what
+// `dk_implicit_gemm_conv2d_nhwc_bf16` takes for the stored upsampling, and writes the same
+// values.
+bool dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+    const void* x_bf16,
+    const void* w_bf16,
+    const float* bias_f32,
+    const void* resid_bf16,
+    float resid_scale,
+    void* out_bf16,
+    int n,
+    int c_in,
+    int c_out,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int pad_top,
+    int pad_left,
+    void* stream
+) {
+    if ((h_out & 1) != 0 || (w_out & 1) != 0) return false;
+    return implicit_gemm_conv_dispatch(
+        x_bf16, n, 1, nullptr, 0, 0,
+        w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16,
+        h_out, w_out, c_in, c_out, 1, h_out, w_out,
+        1, kh, kw, 1, 1, 1, pad_top, pad_left, stream, 1, true
+    );
 }
 
 bool dk_implicit_gemm_conv2d_nhwc_bf16(
