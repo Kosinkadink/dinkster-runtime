@@ -723,7 +723,9 @@ impl SharedHostWeights {
         slot.covers(from, to.min(slot.packed_len))
     }
 
-    pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+    /// Adopts `buf`, which the pool already counts, as bytes `start..start + len` of block
+    /// `i` saved from the device. A buffer that is not needed is dropped here.
+    pub(crate) fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: AccountedHostBuffer) {
         let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut slot = self.blocks[i].lock().unwrap();
         let comes_back =
@@ -766,7 +768,7 @@ impl SharedHostWeights {
             SharedHostPiece {
                 start,
                 len: eff_len,
-                buf: AccountedHostBuffer::new(buf),
+                buf: Arc::new(buf),
             },
         );
     }
@@ -1198,8 +1200,7 @@ impl SharedHostWeights {
                     let b = end.min(p.start + p.len) - p.start;
                     let sa = off.max(p.start) - off;
                     if Arc::strong_count(&p.buf) > 1 {
-                        let mut cloned = PinnedHostBuffer::alloc_huge_unpinned(p.len.max(4096))?;
-                        cloned.use_ordinary_pages();
+                        let mut cloned = AccountedHostBuffer::for_repack(p.len)?;
                         crate::par_copy_bytes(
                             &mut cloned.as_mut_slice()[..p.len],
                             &p.buf.as_slice()[..p.len],
@@ -1208,8 +1209,8 @@ impl SharedHostWeights {
                             &mut cloned.as_mut_slice()[a..b],
                             &slice[sa..sa + (b - a)],
                         );
-                        self.try_register_with_tier1(&cloned);
-                        p.buf = AccountedHostBuffer::new(cloned);
+                        self.try_register_with_tier1(cloned.inner());
+                        p.buf = Arc::new(cloned);
                     } else {
                         let buf_ptr = p.buf.as_slice().as_ptr() as *mut u8;
                         let dst =
@@ -1373,22 +1374,19 @@ impl HostRamReclaimer for SharedHostWeights {
                     {
                         let cut = res - first.start;
                         let tail_len = first.len - cut;
-                        if let Ok(mut tail_buf) =
-                            PinnedHostBuffer::alloc_huge_unpinned(tail_len.max(4096))
-                        {
-                            tail_buf.use_ordinary_pages();
+                        if let Ok(mut tail_buf) = AccountedHostBuffer::for_repack(tail_len) {
                             crate::par_copy_bytes(
                                 &mut tail_buf.as_mut_slice()[..tail_len],
                                 &first.buf.as_slice()[cut..first.len],
                             );
                             if first.buf.is_registered() {
-                                self.try_register_with_tier1(&tail_buf);
+                                self.try_register_with_tier1(tail_buf.inner());
                             }
                             let old_acc = first.buf.accounted_bytes();
                             let new_piece = SharedHostPiece {
                                 start: res,
                                 len: tail_len,
-                                buf: AccountedHostBuffer::new(tail_buf),
+                                buf: Arc::new(tail_buf),
                             };
                             let new_acc = new_piece.buf.accounted_bytes();
                             slot.pieces[0] = new_piece;

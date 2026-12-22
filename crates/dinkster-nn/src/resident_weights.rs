@@ -12,6 +12,7 @@
 //! one allocation the backend computes on in place, and they give nothing back.
 
 use super::*;
+use crate::shared_host::AccountedHostBuffer;
 use dinkster_hal::{VmmSpanRange, VramReclaimer};
 
 /// Where the weights are computed on.
@@ -40,8 +41,9 @@ impl Place {
 
 struct State {
     place: Place,
-    /// The weights as loaded, kept from the first time they leave the device.
-    host: Option<PinnedHostBuffer>,
+    /// The weights as loaded, kept from the first time they leave the device. The host
+    /// pool counts the copy, which is the only one, and cannot take it.
+    host: Option<AccountedHostBuffer>,
     /// Passes using the weights now.
     pins: usize,
     /// Set once the model first uses or parks the weights. Until then the caller is still
@@ -67,8 +69,10 @@ impl Shared {
         }
         self.backend.sync_all()?;
         if st.host.is_none() {
-            let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len.max(4096))?;
-            buf.try_register_cuda();
+            let mut buf = AccountedHostBuffer::owned(PinnedHostBuffer::alloc_huge_unpinned(
+                self.len.max(4096),
+            )?);
+            buf.inner_mut().try_register_cuda();
             let pinned = buf.is_registered();
             range.copy_to_host(
                 0,
@@ -252,8 +256,8 @@ mod tests {
     }
 
     /// Weights no pass is using give their memory to an allocation that would otherwise be
-    /// refused and read back as loaded when next pinned, at the same address; pinned weights
-    /// keep their memory.
+    /// refused and read back as loaded when next pinned, at the same address, from a host
+    /// copy the host pool counts; pinned weights keep their memory.
     #[test]
     fn idle_weights_give_way_to_an_allocation_and_read_back_as_loaded() {
         let _device = dinkster_hal::device_test_guard();
@@ -278,8 +282,12 @@ mod tests {
         let addr_a = a.pin().unwrap().as_ptr();
         drop(b.pin().unwrap());
 
+        let host_pool = dinkster_hal::HostRamPool::global();
+        let counted = host_pool.held_bytes();
         let big = VmmAllocation::alloc(&be, 4 * eighth).unwrap();
         assert!(a.is_unmapped() || b.is_unmapped());
+        // The host copy a weight left behind is memory the host pool counts.
+        assert!(host_pool.held_bytes() >= counted + len);
         drop(big);
         assert_eq!(read_back(&a), pattern(1, len));
         assert_eq!(read_back(&b), pattern(2, len));

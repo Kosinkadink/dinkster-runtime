@@ -1624,7 +1624,7 @@ impl BlockStreamer {
                                     shared_host,
                                     block_caps_bytes[idx],
                                 ) {
-                                    Ok(buf) => AccountedHostBuffer::owned(buf),
+                                    Ok(buf) => buf,
                                     Err(e) => {
                                         make_err.lock().unwrap().get_or_insert(e);
                                         stop_making.store(true, Relaxed);

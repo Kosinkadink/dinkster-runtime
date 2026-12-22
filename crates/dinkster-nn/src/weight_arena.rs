@@ -950,13 +950,14 @@ impl WeightArena {
         self.host.set_accounted_tail(i, start, len, buf);
     }
 
-    /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    pub(crate) fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<PinnedHostBuffer> {
-        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
-        // Another user of the device is waiting for the memory these buffers free.
-        buf.use_ordinary_pages();
-        buf.touch_on_every_core();
-        shared_host.try_register_with_tier1(&buf);
+    /// A host buffer of `len` bytes, page-locked for the device when the quota allows. The
+    /// pool counts it from here until it is dropped, whoever holds it meanwhile.
+    pub(crate) fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<AccountedHostBuffer> {
+        // Ordinary pages: another user of the device is waiting for the memory these
+        // buffers free.
+        let mut buf = AccountedHostBuffer::for_repack(len)?;
+        buf.inner_mut().touch_on_every_core();
+        shared_host.try_register_with_tier1(buf.inner());
         Ok(buf)
     }
 
@@ -1143,7 +1144,7 @@ impl WeightArena {
         // milliseconds to over a second.
         let shared_host = Arc::clone(&self.host);
         let backend = &self.backend;
-        let bufs: Vec<Result<PinnedHostBuffer>> = to_dtoh
+        let bufs: Vec<Result<AccountedHostBuffer>> = to_dtoh
             .par_iter()
             .map(|&(_, from, to)| {
                 backend.bind_thread();
@@ -1152,7 +1153,7 @@ impl WeightArena {
             .collect();
         let buffers_s = trace.map(|t| t.elapsed().as_secs_f64());
         let mut locked_bytes = 0usize;
-        let mut pending: Vec<(usize, usize, usize, PinnedHostBuffer)> =
+        let mut pending: Vec<(usize, usize, usize, AccountedHostBuffer)> =
             Vec::with_capacity(to_dtoh.len());
         let mut copy_err: Option<anyhow::Error> = None;
         for ((i, from, to), buf_res) in to_dtoh.into_iter().zip(bufs) {
@@ -1179,7 +1180,7 @@ impl WeightArena {
                 break;
             }
         }
-        // Always drain `dma_stream` BEFORE publishing or dropping any `PinnedHostBuffer` that had
+        // Always drain `dma_stream` BEFORE publishing or dropping any host buffer that had
         // an asynchronous DtoH transfer queued against it!
         let sync_res = self.backend.sync_dma();
         if let Some(e) = copy_err {
