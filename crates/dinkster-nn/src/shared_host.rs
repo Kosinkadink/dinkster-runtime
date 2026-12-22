@@ -1023,7 +1023,7 @@ impl SharedHostWeights {
             && owner.is_some()
             && HostRamPool::global().optional_room_bytes() >= self.repack_bytes;
         let buf = &mut tmp.buf.as_mut_slice()[..cap];
-        let (written, held) = if let Some(upload) = &mut upload {
+        let (written, held, reloaded) = if let Some(upload) = &mut upload {
             let mut remaining = len;
             let written = crate::pack_and_upload(
                 buf,
@@ -1036,8 +1036,7 @@ impl SharedHostWeights {
                     upload(bytes)
                 },
             )?;
-            HostRamPool::global().note_reload(written);
-            (written, vec![0..written])
+            (written, vec![0..written], written)
         } else {
             let all = whole || keepable || self.packs_whole_blocks.load(Ordering::Acquire);
             let want = if all { 0..len } else { from..to };
@@ -1050,11 +1049,11 @@ impl SharedHostWeights {
             if packed.unasked >= RANGE_BLIND_BYTES {
                 self.packs_whole_blocks.store(true, Ordering::Release);
             }
-            HostRamPool::global().note_reload(packed.wrote.iter().map(|r| r.len()).sum());
+            let reloaded = packed.wrote.iter().map(|r| r.len()).sum();
             for r in packed.wrote {
                 crate::add_range(&mut held, r);
             }
-            (packed.len, held)
+            (packed.len, held, reloaded)
         };
         if written != len {
             bail!("repacked block {i} changed size");
@@ -1062,6 +1061,8 @@ impl SharedHostWeights {
         if !crate::range_is_covered(&held, &(from..to)) {
             bail!("repacked block {i} lacks bytes {from}..{to} that were asked of it");
         }
+        // Only a pack that produced what was asked of it counts as a reload.
+        HostRamPool::global().note_reload(reloaded);
         // Transfer the staging allocation itself. A competing rank may
         // already have populated this slot while the checkpoint was open.
         let complete = crate::range_is_covered(&held, &(0..len));
@@ -1604,14 +1605,20 @@ mod tests {
                 block
             })
             .collect();
+        // The pack function fails when it reaches the tensor `fails_at` names.
+        let fails_at = Arc::new(AtomicUsize::new(usize::MAX));
         // With `eager`, the pack function produces the first two tensors whether they are
         // asked for or not: one it reads before it pushes it, one into bytes it reserves.
         let new_host = |eager: bool| {
             let host = SharedHostWeights::new(&[len; 2]);
+            let fails_at = Arc::clone(&fails_at);
             host.set_disk_repacker(Arc::new(DiskBlockRepacker {
                 stamp: DiskSourceStamp::capture(&path).unwrap(),
                 repack_fn: Box::new(move |st, i, sw| {
                     for k in 0..4 {
+                        if k == fails_at.load(Ordering::Relaxed) {
+                            bail!("tensor {k} of block {i} cannot be read");
+                        }
                         let raw = st.bytes(&format!("blk.{i}.t{k}"))?;
                         if eager && k == 0 {
                             let mut read = vec![0u8; raw.len()];
@@ -1672,6 +1679,20 @@ mod tests {
             Ok(())
         }));
         assert_eq!(staged(1, 0, 80 * KIB), vec![0xa7; 80 * KIB]);
+        drop(staging);
+
+        // A pack that fails part way leaves nothing staged: what it read before it failed
+        // is not served as part of the block, and the next request reads it again.
+        let host = new_host(false);
+        let staging = StagingCache::default();
+        fails_at.store(3, Ordering::Relaxed);
+        let start = copied();
+        assert!(host.staged_slices(0, at[2], len, &staging, None, None).is_err());
+        assert_eq!(copied() - start, TENSOR);
+        fails_at.store(usize::MAX, Ordering::Relaxed);
+        let read = bytes(host.staged_slices(0, at[2], at[3], &staging, None, None).unwrap());
+        assert_eq!(read, blocks[0][at[2]..at[3]]);
+        assert_eq!(copied() - start, 2 * TENSOR);
         drop(staging);
 
         // A pack function that produces bytes nobody asked for would read them again for
