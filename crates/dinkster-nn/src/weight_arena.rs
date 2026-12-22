@@ -1712,22 +1712,14 @@ impl WeightArena {
             0
         } else {
             let deficit = self.backend.pool().driver_deficit(&self.backend);
-            // First use can load kernels while the pass holds its addresses.
-            // Use observed driver growth as a placement hint, never an admission cost.
-            if self.transient.is_none() || self.driver_growth > 0 {
+            // Context growth before the first pass is already charged to the pool.
+            // Reserve only growth observed between this arena's passes.
+            if self.driver_growth > 0 {
                 let free = self.backend.free_device_bytes();
-                deficit.max(self.driver_headroom().saturating_sub(free))
+                deficit.max(self.driver_growth.saturating_sub(free))
             } else {
                 deficit
             }
-        }
-    }
-
-    fn driver_headroom(&self) -> usize {
-        if self.transient.is_none() {
-            self.backend.context_growth_bytes().div_ceil(self.page) * self.page
-        } else {
-            self.driver_growth
         }
     }
 
@@ -1754,7 +1746,7 @@ impl WeightArena {
         }
         let keep_free = self.transient.unwrap_or(0)
             + self.slack
-            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_headroom());
+            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_growth);
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
@@ -1775,7 +1767,10 @@ impl WeightArena {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
-        if unused < keep_free + 2 * self.page {
+        // Operation rings map at device granularity. Waiting for two whole arena
+        // pages can strand enough memory to overlap the next operation.
+        let growth = 2 * self.by_op.as_ref().map_or(self.page, |op| op.small);
+        if unused < keep_free + growth {
             return None;
         }
         // Worth a refit, which drops captured graphs, only when more weights end up resident
@@ -1793,7 +1788,7 @@ impl WeightArena {
             .sum();
         let grows_by_op_ring = match (&self.by_op, plan.by_op) {
             (Some(op), true) => {
-                plan.ring_pages * op.small >= op.ring_pages * op.small + 2 * self.page
+                plan.ring_pages >= op.ring_pages + 2
             }
             _ => false,
         };
