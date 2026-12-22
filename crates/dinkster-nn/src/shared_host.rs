@@ -101,6 +101,22 @@ impl AccountedHostBuffer {
         Arc::new(Self::owned(buf))
     }
 
+    pub fn pinned(bytes: usize) -> Result<Self> {
+        PinnedHostBuffer::alloc(bytes).map(Self::owned)
+    }
+
+    pub fn ensure_pinned(slot: &mut Option<Self>, bytes: usize) -> Result<&mut PinnedHostBuffer> {
+        let need = bytes.max(4096);
+        if slot.as_ref().is_none_or(|buf| buf.as_slice().len() < need) {
+            *slot = Some(Self::pinned(need)?);
+        }
+        Ok(slot.as_mut().unwrap().inner_mut())
+    }
+
+    pub fn inner_mut(&mut self) -> &mut PinnedHostBuffer {
+        &mut self.buf
+    }
+
     pub(crate) fn for_repack(bytes: usize) -> Result<Self> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
         buf.use_ordinary_pages();
@@ -1362,6 +1378,21 @@ mod tests {
     use super::*;
     use crate::{BlobSink, BlockStreamer};
     use dinkster_hal::{ComputeBackend, ManagedWorkspace};
+
+    #[test]
+    fn pinned_staging_counts_only_the_current_mapping() {
+        let _device = dinkster_hal::device_test_guard();
+        let pool = HostRamPool::global();
+        let base = pool.held_bytes();
+        let mut slot = None;
+        for (requested, expected) in [(4096, 4096), (200, 4096), (8192, 8192)] {
+            let buf = AccountedHostBuffer::ensure_pinned(&mut slot, requested).unwrap();
+            assert_eq!(buf.as_slice().len(), expected);
+            assert_eq!(pool.held_bytes(), base + buf.host_mapped_bytes());
+        }
+        drop(slot);
+        assert_eq!(pool.held_bytes(), base);
+    }
 
     fn write_test_safetensors(path: &Path, entries: &[(&str, &str, &[usize], &[u8])]) {
         let mut hdr = String::from("{");
