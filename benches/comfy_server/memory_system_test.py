@@ -37,8 +37,9 @@ device memory left for weights. Then runs the single-step fidelity comparison
 - With and without the LoRA, the runtime's single-step output with 8 GiB left and at the
   further level is equal, value for value, to its output with the whole card: how much
   device memory is left decides where weights are and never what is computed.
-- `crates/dinkster-models/src/minimax_h3.rs` and the adapter hooks it attaches contain no
-  `VmmAllocation::alloc`, the model makes no use of free or budgeted device memory, and the streamer, arena, and workspace code its path goes
+- `crates/dinkster-models/src/minimax_h3.rs`, `crates/dinkster-models/src/flux.rs` and the
+  adapter hooks they attach contain no `VmmAllocation::alloc`, the models make no use of free
+  or budgeted device memory, and the streamer, arena, and workspace code their path goes
   through reads no budget, allocated, or free counter of the backend itself.
 
 The further level is worked out from the run at 8 GiB: the device memory the workflow
@@ -69,7 +70,10 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 from client import tolerance_ms, verdict  # noqa: E402
-MODEL_SOURCE = REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs"
+MODEL_SOURCES = [
+    REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs",
+    REPO / "crates" / "dinkster-models" / "src" / "flux.rs",
+]
 GIB = 1 << 30
 
 # Steady step of the runtime at each named level before the memory system, from
@@ -122,8 +126,11 @@ def raw_counter_reads(path: Path) -> list[str]:
 
 
 def source_counts() -> dict[str, int]:
-    text = MODEL_SOURCE.read_text()
-    counts = {name: len(pattern.findall(text)) for name, pattern in SOURCE_COUNTS.items()}
+    counts = {}
+    for name, pattern in SOURCE_COUNTS.items():
+        found = {path.name: len(pattern.findall(path.read_text())) for path in MODEL_SOURCES}
+        where = ", ".join(file for file, n in found.items() if n)
+        counts[name + (f" in {where}" if where else "")] = sum(found.values())
     hooks = (REPO / "crates" / "dinkster-nn" / "src" / "adapter_hooks.rs").read_text()
     counts["VmmAllocation::alloc in the adapter hooks the model attaches"] = hooks.count("VmmAllocation::alloc")
     reads = [r for path in SYSTEM_SOURCES for r in raw_counter_reads(path)]

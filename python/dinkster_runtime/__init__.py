@@ -11,6 +11,12 @@ from .client import (
     find_dinkster_cli_binary,
     spawn_dinkster_daemon,
 )
+from .flux import (
+    DinksterFluxSampler,
+    DinksterFluxTextEncoder,
+    DinksterFluxVae,
+    flux_route_supports,
+)
 from .patcher import (
     DinksterBackend,
     DinksterClipTextEngine,
@@ -59,6 +65,9 @@ __all__ = [
     "DinksterDaemonProcess",
     "DinksterDiffusionSampler",
     "DinksterFluxEngine",
+    "DinksterFluxSampler",
+    "DinksterFluxTextEncoder",
+    "DinksterFluxVae",
     "DinksterH3Engine",
     "DinksterLlmEngine",
     "DinksterLtx2Engine",
@@ -88,6 +97,7 @@ __all__ = [
     "host_demand",
     "host_weight_bytes_by_model",
     "find_dinkster_cli_binary",
+    "flux_route_supports",
     "load_dinkster_model",
     "patch_dinkster_model",
     "spawn_dinkster_daemon",

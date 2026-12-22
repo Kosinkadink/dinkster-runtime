@@ -48,7 +48,7 @@ use crate::{
     wan_ext::warp_wan_move_latent_tracks_f32,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_nn::{
     adapter_hooks::AdapterHookSpec,
     control_slots::{
@@ -846,16 +846,16 @@ unsafe fn download_device_tensor_to_f32(
 struct CondDeviceCache {
     ctx_fp: u64,
     ctx_len: usize,
-    ctx_vmm: Option<VmmAllocation>,
+    ctx_vmm: Option<ManagedWorkspace>,
     pooled_fp: u64,
     pooled_len: usize,
-    pooled_vmm: Option<VmmAllocation>,
+    pooled_vmm: Option<ManagedWorkspace>,
     clip_fp: u64,
     clip_len: usize,
-    clip_vmm: Option<VmmAllocation>,
+    clip_vmm: Option<ManagedWorkspace>,
     vace_fp: u64,
     vace_len: usize,
-    vace_vmm: Option<VmmAllocation>,
+    vace_vmm: Option<ManagedWorkspace>,
 }
 
 impl Default for CondDeviceCache {
@@ -882,36 +882,41 @@ impl CondDeviceCache {
         *self = Self::default();
     }
 
+    /// Lets the pool take the cached inputs back between passes. A slot that gave way is
+    /// uploaded again at its next use.
+    fn leave_idle(&mut self) {
+        for slot in [
+            &mut self.ctx_vmm,
+            &mut self.pooled_vmm,
+            &mut self.clip_vmm,
+            &mut self.vace_vmm,
+        ] {
+            if let Some(ws) = slot {
+                ws.leave_idle();
+            }
+        }
+    }
+
     fn ensure_bf16_slot(
         backend: &Arc<CudaBackend>,
         slot_fp: &mut u64,
         slot_len: &mut usize,
-        slot_vmm: &mut Option<VmmAllocation>,
+        slot_vmm: &mut Option<ManagedWorkspace>,
         vals: &ConditioningBuffer,
     ) -> Result<(*const c_void, u64)> {
         let fp = vals.fingerprint();
-        if *slot_fp == fp && *slot_len == vals.len() {
-            if let Some(ref vmm) = slot_vmm {
-                return Ok((vmm.as_ptr(), fp));
+        let ws = slot_vmm.get_or_insert_with(|| ManagedWorkspace::new(backend));
+        // A new address means the slot gave way or was replaced, and its contents are gone.
+        let moved = ws.fit((vals.len() * 2).max(256))?;
+        if moved || *slot_fp != fp || *slot_len != vals.len() {
+            let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+            if !bf.is_empty() {
+                ws.copy_from_host_async(0, bytemuck::cast_slice(&bf), backend.compute_stream())?;
             }
+            *slot_fp = fp;
+            *slot_len = vals.len();
         }
-        let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
-        let need = (bf.len() * 2).max(256);
-        let realloc = slot_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < need)
-            .unwrap_or(true);
-        if realloc {
-            *slot_vmm = None;
-            *slot_vmm = Some(VmmAllocation::alloc(backend, need)?);
-        }
-        let vmm = slot_vmm.as_ref().unwrap();
-        if !bf.is_empty() {
-            vmm.copy_from_host_async(0, bytemuck::cast_slice(&bf), backend.compute_stream())?;
-        }
-        *slot_fp = fp;
-        *slot_len = vals.len();
-        Ok((vmm.as_ptr(), fp))
+        Ok((ws.as_ptr(), fp))
     }
 
     fn ensure_cond(
@@ -959,29 +964,18 @@ impl CondDeviceCache {
         };
         let vace_ptr = if let Some(ref vc) = cond.vace_context_f32 {
             let fp = vc.fingerprint();
-            if self.vace_fp != fp || self.vace_len != vc.len() || self.vace_vmm.is_none() {
-                let need = (vc.len() * 4).max(256);
-                let realloc = self
-                    .vace_vmm
-                    .as_ref()
-                    .map(|v| v.mapped_bytes() < need)
-                    .unwrap_or(true);
-                if realloc {
-                    self.vace_vmm = None;
-                    self.vace_vmm = Some(VmmAllocation::alloc(backend, need)?);
-                }
-                let vmm = self.vace_vmm.as_ref().unwrap();
+            let ws = self
+                .vace_vmm
+                .get_or_insert_with(|| ManagedWorkspace::new(backend));
+            let moved = ws.fit((vc.len() * 4).max(256))?;
+            if moved || self.vace_fp != fp || self.vace_len != vc.len() {
                 if !vc.is_empty() {
-                    vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(vc),
-                        backend.compute_stream(),
-                    )?;
+                    ws.copy_from_host_async(0, bytemuck::cast_slice(vc), backend.compute_stream())?;
                 }
                 self.vace_fp = fp;
                 self.vace_len = vc.len();
             }
-            self.vace_vmm.as_ref().unwrap().as_ptr()
+            ws.as_ptr()
         } else {
             std::ptr::null()
         };
@@ -1305,8 +1299,8 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
 }
 
 struct ReusableHostIo {
-    in_vmm: Option<VmmAllocation>,
-    out_vmm: Option<VmmAllocation>,
+    in_vmm: Option<ManagedWorkspace>,
+    out_vmm: Option<ManagedWorkspace>,
 }
 
 impl Default for ReusableHostIo {
@@ -1324,36 +1318,30 @@ impl ReusableHostIo {
         self.out_vmm = None;
     }
 
+    /// Lets the pool take both buffers back between passes.
+    fn leave_idle(&mut self) {
+        for ws in [&mut self.in_vmm, &mut self.out_vmm].into_iter().flatten() {
+            ws.leave_idle();
+        }
+    }
+
     fn prepare(
         &mut self,
         backend: &Arc<CudaBackend>,
         x_f32: &[f32],
         out_elems: usize,
     ) -> Result<(*const c_void, *mut c_void)> {
-        let in_bytes = (x_f32.len() * 4).max(256);
-        let out_bytes = (out_elems * 4).max(256);
-        if self
+        let iv = self
             .in_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < in_bytes)
-            .unwrap_or(true)
-        {
-            self.in_vmm = None;
-            self.in_vmm = Some(VmmAllocation::alloc(backend, in_bytes)?);
-        }
-        if self
-            .out_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < out_bytes)
-            .unwrap_or(true)
-        {
-            self.out_vmm = None;
-            self.out_vmm = Some(VmmAllocation::alloc(backend, out_bytes)?);
-        }
-        let iv = self.in_vmm.as_ref().unwrap();
-        let ov = self.out_vmm.as_ref().unwrap();
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        iv.fit((x_f32.len() * 4).max(256))?;
         iv.copy_from_host_async(0, bytemuck::cast_slice(x_f32), backend.compute_stream())?;
-        Ok((iv.as_ptr(), ov.ptr_offset(0)))
+        let in_ptr = iv.as_ptr();
+        let ov = self
+            .out_vmm
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        ov.fit((out_elems * 4).max(256))?;
+        Ok((in_ptr, ov.ptr_offset(0)))
     }
 
     fn finish(&self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<Vec<f32>> {

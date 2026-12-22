@@ -6,6 +6,7 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 mod block_graph;
+mod flux;
 mod host_admission;
 mod sampling;
 
