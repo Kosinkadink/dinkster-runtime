@@ -965,7 +965,20 @@ impl WeightArena {
         to: usize,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
-        if self.stages_blocks() {
+        self.slices(i, from, to, self.stages_blocks(), upload)
+    }
+
+    /// `host_slices`, read through the staging buffer when `staged`, whatever the arena
+    /// does for its other blocks.
+    fn slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        staged: bool,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
+        if staged {
             let owner = (!self.yielding && self.prefix[i] < self.dev[i].1)
                 .then_some(self.backend.as_ref());
             return self.host.staged_slices(i, from, to, &self.staged, owner, upload);
@@ -978,6 +991,17 @@ impl WeightArena {
         i: usize,
         from: usize,
         to: usize,
+        copy: impl FnMut(&[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        self.upload_slices_from(i, from, to, self.stages_blocks(), copy)
+    }
+
+    fn upload_slices_from(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        staged: bool,
         mut copy: impl FnMut(&[u8], bool) -> Result<()>,
     ) -> Result<()> {
         // Never block a Rayon worker that the checkpoint reader needs.
@@ -987,9 +1011,9 @@ impl WeightArena {
             && to >= 64 << 20
             && rayon::current_thread_index().is_none()
         {
-            self.host_slices(i, from, to, Some(&mut |src| copy(src, false)))?
+            self.slices(i, from, to, staged, Some(&mut |src| copy(src, false)))?
         } else {
-            self.host_slices(i, from, to, None)?
+            self.slices(i, from, to, staged, None)?
         };
         for piece in pieces {
             copy(piece.as_slice(), piece.is_registered())?;
@@ -1155,9 +1179,27 @@ impl WeightArena {
         to: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        self.load_on_stream(i, from, to, stream, self.stages_blocks())
+    }
+
+    /// Queues the load of bytes `from..to` of block `i`, which are mapped, read from the
+    /// checkpoint through the staging buffer: the host keeps no copy of a block the device
+    /// holds whole.
+    fn load_through_staging(&self, i: usize, from: usize, to: usize) -> Result<()> {
+        self.load_on_stream(i, from, to, self.backend.dma_stream(), true)
+    }
+
+    fn load_on_stream(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        stream: *mut c_void,
+        staged: bool,
+    ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
-        self.upload_slices(i, from, to, |src, pinned| {
+        self.upload_slices_from(i, from, to, staged, |src, pinned| {
             self.range
                 .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
@@ -1650,7 +1692,20 @@ impl WeightArena {
                 needed_host.push((i, from, need_end));
             }
         }
+        // A block the device is about to hold whole needs the host only on its way there.
+        // Host copies of such blocks are read side by side, and stay, while the pool has
+        // room for them. The others are read one after another through the staging buffer
+        // and leave no copy, so a model that comes back to the device is not held on the
+        // host as well meanwhile.
+        let mut through_staging: Vec<usize> = Vec::new();
         if !needed_host.is_empty() && !self.stages_blocks() {
+            let whole: Vec<(usize, usize, usize)> = needed_host
+                .iter()
+                .copied()
+                .filter(|&(i, _, to)| plan.tail_pages[i] == 0 && to == self.dev[i].1)
+                .collect();
+            through_staging = self.host.blocks_without_room_for_copies(&whole);
+            needed_host.retain(|&(i, _, _)| !through_staging.contains(&i));
             self.host.ensure_ranges_in_ram(&needed_host)?;
             for i in 0..n {
                 let pl = self.host.packed_len(i);
@@ -1664,12 +1719,19 @@ impl WeightArena {
             let from = self.prefix[i];
             if target[i] > from {
                 self.map_prefix(i, target[i])?;
-                self.load_from_host(i, from, target[i])?;
+                if through_staging.contains(&i) {
+                    self.load_through_staging(i, from, target[i])?;
+                } else {
+                    self.load_from_host(i, from, target[i])?;
+                }
                 grew_any = true;
             }
         }
         if grew_any {
             self.backend.sync_dma()?;
+        }
+        if !through_staging.is_empty() {
+            self.staged.get_mut().unwrap().take();
         }
         if self.trace.is_some() {
             let resident: usize = self.prefix.iter().sum();
