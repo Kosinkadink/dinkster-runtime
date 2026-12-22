@@ -1486,6 +1486,92 @@ pub unsafe fn dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16: *const c_void, w_bf16: *
     (active_kernel_vtable().dk_implicit_gemm_conv2d_nhwc_bf16)(x_bf16, w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16, n, h_in, w_in, c_in, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left, stream)
 }
 
+/// `dk_groupnorm_silu_nhwc_bf16` written over its input, value for value the same. Returns
+/// whether the backend did it; with a null `x_bf16` it only answers whether it can.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_groupnorm_silu_inplace_nhwc_bf16(
+    x_bf16: *mut c_void,
+    w_f32: *const f32,
+    b_f32: *const f32,
+    n: i32,
+    hw: i32,
+    c: i32,
+    num_groups: i32,
+    eps: f32,
+    apply_silu: i32,
+    stream: *mut c_void,
+) -> bool {
+    crate::trace::note("dk_groupnorm_silu_inplace_nhwc_bf16");
+    (active_kernel_vtable().dk_groupnorm_silu_inplace_nhwc_bf16)(
+        x_bf16, w_f32, b_f32, n, hw, c, num_groups, eps, apply_silu, stream,
+    )
+}
+
+/// Whether `dk_implicit_gemm_conv2d_nhwc_bf16` takes a stride 1 convolution of this shape
+/// when its buffers are aligned to 16 bytes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_implicit_gemm_conv2d_takes_nhwc_bf16(
+    n: i32,
+    h_out: i32,
+    w_out: i32,
+    c_in: i32,
+    c_out: i32,
+    kh: i32,
+    kw: i32,
+) -> bool {
+    crate::trace::note("dk_implicit_gemm_conv2d_takes_nhwc_bf16");
+    (active_kernel_vtable().dk_implicit_gemm_conv2d_takes_nhwc_bf16)(
+        n, h_out, w_out, c_in, c_out, kh, kw,
+    )
+}
+
+/// The stride 1 convolution of the nearest 2x upsampling of `x_bf16` (`[n, h_out / 2,
+/// w_out / 2, c_in]`) without storing the upsampling. Takes what
+/// `dk_implicit_gemm_conv2d_nhwc_bf16` takes for the stored upsampling and writes the same
+/// values; returns false, having written nothing, otherwise.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+    x_bf16: *const c_void,
+    w_bf16: *const c_void,
+    bias_f32: *const f32,
+    resid_bf16: *const c_void,
+    resid_scale: f32,
+    out_bf16: *mut c_void,
+    n: i32,
+    c_in: i32,
+    c_out: i32,
+    h_out: i32,
+    w_out: i32,
+    kh: i32,
+    kw: i32,
+    pad_top: i32,
+    pad_left: i32,
+    stream: *mut c_void,
+) -> bool {
+    crate::trace::note("dk_implicit_gemm_conv2d_up2x_nhwc_bf16");
+    (active_kernel_vtable().dk_implicit_gemm_conv2d_up2x_nhwc_bf16)(
+        x_bf16,
+        w_bf16,
+        bias_f32,
+        resid_bf16,
+        resid_scale,
+        out_bf16,
+        n,
+        c_in,
+        c_out,
+        h_out,
+        w_out,
+        kh,
+        kw,
+        pad_top,
+        pad_left,
+        stream,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void) {

@@ -4899,19 +4899,22 @@ __device__ __forceinline__ double block_reduce_sum_double(double val, double* sm
     return res;
 }
 
+// Normalizes the group of this thread block. Every thread finishes its sums before any
+// thread writes, each element is read once and then written at its own index, and a block
+// touches only its own group's channels, so `out` may be `x`.
 template <int BLOCK_THREADS>
-__global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const float* __restrict__ w_f32,
-    const float* __restrict__ b_f32,
-    __nv_bfloat16* __restrict__ out,
+__device__ __forceinline__ void groupnorm_silu_nhwc_bf16_group(
+    const __nv_bfloat16* x,
+    const float* w_f32,
+    const float* b_f32,
+    __nv_bfloat16* out,
     int hw,
     int c,
     int num_groups,
     float eps,
-    int apply_silu
+    int apply_silu,
+    double* smem_red_d
 ) {
-    __shared__ double smem_red_d[16];
     int ng = (int)blockIdx.x; // 0 .. n * num_groups
     int b = ng / num_groups;
     int g = ng - b * num_groups;
@@ -5021,6 +5024,38 @@ __global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel
         if (apply_silu != 0) v = silu_f(v);
         out_b[sp * c + gc] = from_f32<__nv_bfloat16>(v);
     }
+}
+
+template <int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w_f32,
+    const float* __restrict__ b_f32,
+    __nv_bfloat16* __restrict__ out,
+    int hw,
+    int c,
+    int num_groups,
+    float eps,
+    int apply_silu
+) {
+    __shared__ double smem_red_d[16];
+    groupnorm_silu_nhwc_bf16_group<BLOCK_THREADS>(x, w_f32, b_f32, out, hw, c, num_groups, eps, apply_silu, smem_red_d);
+}
+
+// The same normalization written over its input.
+template <int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_inplace_kernel(
+    __nv_bfloat16* x,
+    const float* __restrict__ w_f32,
+    const float* __restrict__ b_f32,
+    int hw,
+    int c,
+    int num_groups,
+    float eps,
+    int apply_silu
+) {
+    __shared__ double smem_red_d[16];
+    groupnorm_silu_nhwc_bf16_group<BLOCK_THREADS>(x, w_f32, b_f32, x, hw, c, num_groups, eps, apply_silu, smem_red_d);
 }
 
 // NHWC 2D im2col (`x`: [N, H_in, W_in, C_in] -> `col`: [row_count, kH * kW * C_in] starting at `row_offset`)
@@ -5969,6 +6004,34 @@ void dk_groupnorm_silu_nhwc_bf16(
             hw, c, num_groups, eps, apply_silu
         );
     }
+}
+
+// `dk_groupnorm_silu_nhwc_bf16` written over its input, value for value the same.
+bool dk_groupnorm_silu_inplace_nhwc_bf16(
+    void* x_bf16,
+    const float* w_f32,
+    const float* b_f32,
+    int n,
+    int hw,
+    int c,
+    int num_groups,
+    float eps,
+    int apply_silu,
+    void* stream
+) {
+    int total_groups = n * num_groups;
+    if (x_bf16 == nullptr || total_groups <= 0 || hw <= 0 || c <= 0) return true;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (hw >= 8192) {
+        groupnorm_silu_nhwc_bf16_inplace_kernel<512><<<(unsigned int)total_groups, 512, 0, cu_s>>>(
+            (__nv_bfloat16*)x_bf16, w_f32, b_f32, hw, c, num_groups, eps, apply_silu
+        );
+    } else {
+        groupnorm_silu_nhwc_bf16_inplace_kernel<256><<<(unsigned int)total_groups, 256, 0, cu_s>>>(
+            (__nv_bfloat16*)x_bf16, w_f32, b_f32, hw, c, num_groups, eps, apply_silu
+        );
+    }
+    return true;
 }
 
 void dk_im2col_2d_slice_nhwc_bf16(
