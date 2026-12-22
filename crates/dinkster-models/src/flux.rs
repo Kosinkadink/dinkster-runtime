@@ -212,6 +212,133 @@ fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
     bail!("Checkpoint does not match Flux MMDiT architecture (missing img_in / double_blocks.0)")
 }
 
+/// Packed bytes of the Flux weights outside the double and single blocks.
+fn stem_head_capacity(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    crate::stem_capacity(
+        st,
+        pfx,
+        &[
+            "img_in.",
+            "txt_norm.",
+            "txt_in.",
+            "distilled_guidance_layer.",
+            "time_in.",
+            "vector_in.",
+            "guidance_in.",
+            "double_stream_modulation_img.",
+            "double_stream_modulation_txt.",
+            "single_stream_modulation.",
+            "final_layer.",
+        ],
+    )
+}
+
+/// How many double and single blocks the checkpoint has.
+fn block_depths(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize)> {
+    let mut depth_double = 0usize;
+    while st.contains(&format!(
+        "{pfx}double_blocks.{depth_double}.img_attn.proj.weight"
+    )) {
+        depth_double += 1;
+    }
+    let mut depth_single = 0usize;
+    while st.contains(&format!("{pfx}single_blocks.{depth_single}.linear2.weight")) {
+        depth_single += 1;
+    }
+    if depth_double + depth_single == 0 {
+        bail!("Flux checkpoint has 0 double/single blocks");
+    }
+    Ok((depth_double, depth_single))
+}
+
+/// Packed bytes of each double block, then each single block.
+fn block_capacities(
+    st: &SafetensorsFile,
+    pfx: &str,
+    depth_double: usize,
+    depth_single: usize,
+    no_block_mod: bool,
+    yak_mlp: bool,
+) -> Result<Vec<usize>> {
+    let total_blocks = depth_double + depth_single;
+    // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
+    let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
+        if yak_mlp {
+            Ok(
+                estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{mlp_pfx}.gate_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{mlp_pfx}.down_proj"),
+                        DType::BF16,
+                    )?,
+            )
+        } else {
+            Ok(
+                estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?,
+            )
+        }
+    };
+    let mut block_caps = Vec::with_capacity(total_blocks);
+    for idx in 0..total_blocks {
+        let cap_b = if idx < depth_double {
+            let bp = format!("{pfx}double_blocks.{idx}");
+            let mut sum =
+                estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.img_attn.proj"),
+                        DType::BF16,
+                    )?
+                    + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.txt_attn.qkv"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.txt_attn.proj"),
+                        DType::BF16,
+                    )?
+                    + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
+            if !no_block_mod {
+                sum += estimate_packed_linear_bytes(
+                    st,
+                    &format!("{bp}.img_mod.lin"),
+                    DType::BF16,
+                )? + estimate_packed_linear_bytes(
+                    st,
+                    &format!("{bp}.txt_mod.lin"),
+                    DType::BF16,
+                )?;
+            }
+            sum + (2 << 20)
+        } else {
+            let si = idx - depth_double;
+            let bp = format!("{pfx}single_blocks.{si}");
+            let mut sum =
+                estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
+            if !no_block_mod {
+                sum += estimate_packed_linear_bytes(
+                    st,
+                    &format!("{bp}.modulation.lin"),
+                    DType::BF16,
+                )?;
+            }
+            sum + (2 << 20)
+        };
+        block_caps.push(cap_b);
+    }
+    Ok(block_caps)
+}
+
 /// A Flux.1 latent enters the model as `(z - FLUX1_LATENT_SHIFT) * FLUX1_LATENT_SCALE`
 /// (ComfyUI `latent_formats.Flux`).
 pub const FLUX1_LATENT_SCALE: f32 = 0.3611;
@@ -629,6 +756,26 @@ impl FluxEngine {
         Self::from_archive(backend, &st)
     }
 
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them in the double and single blocks, and the largest of those blocks.
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let pfx = detect_flux_prefix(&st)?;
+        let no_block_mod = st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"))
+            || st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight"));
+        let yak_mlp = st.contains(&format!("{pfx}double_blocks.0.img_mlp.gate_proj.weight"));
+        let (depth_double, depth_single) = block_depths(&st, pfx)?;
+        let caps = block_capacities(&st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
+        let blocks = crate::host_layout::mapped_blocks(&caps);
+        let largest = caps.iter().copied().max().context("Empty Flux model")?;
+        let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
+        Ok((
+            stem + blocks + dinkster_safetensors::OpenFileReadAhead::host_capacity(),
+            blocks,
+            crate::host_layout::mapped_blocks(&[largest]),
+        ))
+    }
+
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_flux_prefix(st)?;
         let is_flux2 = st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"));
@@ -664,23 +811,7 @@ impl FluxEngine {
             txt_ids_dims
         };
 
-        let cap = crate::stem_capacity(
-            st,
-            pfx,
-            &[
-                "img_in.",
-                "txt_norm.",
-                "txt_in.",
-                "distilled_guidance_layer.",
-                "time_in.",
-                "vector_in.",
-                "guidance_in.",
-                "double_stream_modulation_img.",
-                "double_stream_modulation_txt.",
-                "single_stream_modulation.",
-                "final_layer.",
-            ],
-        )?;
+        let cap = stem_head_capacity(st, pfx)?;
         let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
@@ -909,96 +1040,9 @@ impl FluxEngine {
         let guidance_embed = is_chroma || guidance_in.is_some();
         let out_channels = final_linear.out_features / (patch_size * patch_size);
 
-        let mut depth_double = 0usize;
-        while st.contains(&format!(
-            "{pfx}double_blocks.{depth_double}.img_attn.proj.weight"
-        )) {
-            depth_double += 1;
-        }
-        let mut depth_single = 0usize;
-        while st.contains(&format!("{pfx}single_blocks.{depth_single}.linear2.weight")) {
-            depth_single += 1;
-        }
-        let total_blocks = depth_double + depth_single;
-        if total_blocks == 0 {
-            bail!("Flux checkpoint has 0 double/single blocks");
-        }
-
-        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
-        let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
-            if yak_mlp {
-                Ok(
-                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{mlp_pfx}.gate_proj"),
-                            DType::BF16,
-                        )?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{mlp_pfx}.down_proj"),
-                            DType::BF16,
-                        )?,
-                )
-            } else {
-                Ok(
-                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
-                        + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?,
-                )
-            }
-        };
-        let mut block_caps = Vec::with_capacity(total_blocks);
-        for idx in 0..total_blocks {
-            let cap_b = if idx < depth_double {
-                let bp = format!("{pfx}double_blocks.{idx}");
-                let mut sum =
-                    estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.img_attn.proj"),
-                            DType::BF16,
-                        )?
-                        + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.txt_attn.qkv"),
-                            DType::BF16,
-                        )?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.txt_attn.proj"),
-                            DType::BF16,
-                        )?
-                        + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
-                if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.img_mod.lin"),
-                        DType::BF16,
-                    )? + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.txt_mod.lin"),
-                        DType::BF16,
-                    )?;
-                }
-                sum + (2 << 20)
-            } else {
-                let si = idx - depth_double;
-                let bp = format!("{pfx}single_blocks.{si}");
-                let mut sum =
-                    estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
-                        + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
-                if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.modulation.lin"),
-                        DType::BF16,
-                    )?;
-                }
-                sum + (2 << 20)
-            };
-            block_caps.push(cap_b);
-        }
+        let (depth_double, depth_single) = block_depths(st, pfx)?;
+        let block_caps =
+            block_capacities(st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
         let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),

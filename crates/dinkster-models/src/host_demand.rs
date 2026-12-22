@@ -4,6 +4,7 @@
 //! arithmetic stay here. A model family is added with one variant and one arm of
 //! `WeightSpec::demand`, which returns the family's own layout.
 use crate::dit_control::MiniMaxH3FunControlEngine;
+use crate::flux::FluxEngine;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::minimax_h3::{lora_host_capacity, MiniMaxH3Model};
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
@@ -114,6 +115,8 @@ pub enum WeightSpec {
     Qwen3VlText { path: PathBuf },
     #[serde(rename = "qwen3_vl.vision")]
     Qwen3VlVision { path: PathBuf },
+    #[serde(rename = "flux1.diffusion")]
+    Flux1Diffusion { path: PathBuf },
 }
 
 const H3_LATENT_CHANNELS: usize = 24;
@@ -178,6 +181,10 @@ impl WeightSpec {
             }
             Self::Qwen3VlVision { path } => {
                 let (total, streamed, largest) = Qwen3VlVisionTower::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::Flux1Diffusion { path } => {
+                let (total, streamed, largest) = FluxEngine::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
         })
