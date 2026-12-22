@@ -1224,7 +1224,7 @@ impl WeightArena {
             );
         }
         for (i, from, len, buf) in pending {
-            self.host.prepend_saved_piece(i, from, len, buf);
+            self.host.prepend_accounted_piece(i, from, len, buf);
         }
         Ok(())
     }

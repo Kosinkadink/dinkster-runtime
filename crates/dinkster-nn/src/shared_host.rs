@@ -723,9 +723,21 @@ impl SharedHostWeights {
         slot.covers(from, to.min(slot.packed_len))
     }
 
-    /// Adopts `buf`, which the pool already counts, as bytes `start..start + len` of block
-    /// `i` saved from the device. A buffer that is not needed is dropped here.
-    pub(crate) fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: AccountedHostBuffer) {
+    /// Adopts `buf` as bytes `start..start + len` of block `i` saved from the device, and
+    /// counts it in the pool from here on.
+    pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+        self.prepend_accounted_piece(i, start, len, AccountedHostBuffer::owned(buf));
+    }
+
+    /// `prepend_saved_piece` for a buffer the pool already counts. A buffer that is not
+    /// needed is dropped here.
+    pub(crate) fn prepend_accounted_piece(
+        &self,
+        i: usize,
+        start: usize,
+        len: usize,
+        buf: AccountedHostBuffer,
+    ) {
         let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut slot = self.blocks[i].lock().unwrap();
         let comes_back =
