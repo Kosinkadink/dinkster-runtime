@@ -388,27 +388,23 @@ impl PhysicalVmmPool {
         tel.wddm_mode.is_wddm() && !tel.is_integrated
     }
 
-    /// Bytes of this process's device memory that a discrete Windows/WSL2 WDDM adapter has
-    /// moved to shared system memory, read from the system now. Nothing on other devices.
-    pub fn wddm_spill_bytes(&self, be: &CudaBackend) -> usize {
+    /// Bytes holders on a discrete Windows/WSL2 WDDM adapter give back at once because the
+    /// system has moved device memory of this process to shared system memory, read from
+    /// the system now (`CudaBackend::wddm_overcommit_bytes`). Nothing on other devices.
+    pub fn wddm_overcommit_bytes(&self, be: &CudaBackend) -> usize {
         #[cfg(test)]
-        if let Some(spill) = *tests::WDDM_SPILL.lock().unwrap() {
-            return spill;
+        if let Some(bytes) = *tests::WDDM_OVERCOMMIT.lock().unwrap() {
+            return bytes;
         }
-        let tel = be.memory_telemetry();
-        if tel.wddm_mode.is_wddm() && !tel.is_integrated {
-            tel.nonlocal_spill_bytes
-        } else {
-            0
-        }
+        be.wddm_overcommit_bytes()
     }
 
-    /// True when a discrete Windows/WSL2 WDDM adapter has involuntary `NonLocal` spillover
-    /// (`wddm_spill_bytes > 0`) on existing handles. Signed own-usage WDDM budget deficits
+    /// True when holders on a discrete Windows/WSL2 WDDM adapter owe memory back
+    /// (`wddm_overcommit_bytes > 0`). Signed own-usage WDDM budget deficits
     /// (`(our_usage + safety) - loc.Budget`) are returned directly by `pressure_deficit` so
     /// `WeightArena::shrink` trims the exact overcommit in one `refit` without probe-parking.
     pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
-        self.wddm_spill_bytes(be) > 0
+        self.wddm_overcommit_bytes(be) > 0
     }
 
     #[inline]
@@ -597,13 +593,13 @@ impl PhysicalVmmPool {
 
     /// Releases idle workspaces and has idle weight arenas give memory back whenever Windows
     /// WDDM `VidMm` has lazily evicted idle device handles into `NonLocal` Shared GPU Memory
-    /// or clamped physical free VRAM at zero under external overcommit, returning
-    /// `nonlocal_spill_bytes` to `0` and unclamping free VRAM before new `Local` pages are
+    /// or clamped physical free VRAM at zero under external overcommit, until nothing is owed
+    /// (`wddm_overcommit_bytes`) and free VRAM is unclamped, before new `Local` pages are
     /// mapped or kernels run.
     ///
-    /// Each idle holder is first asked for as much as has spilled, and the spill is read
+    /// Each idle holder is first asked for as much as is owed, and what is owed is read
     /// again before the next is asked: a holder that keeps the rest of its weights does not
-    /// read them again. Only while memory is still spilled after that, as when another
+    /// read them again. Only while memory is still owed after that, as when another
     /// process holds the device or what was given back was not what the system had moved,
     /// do the holders leave the device whole, one at a time.
     pub fn drain_wddm_spilled_idle_holders(&self, be: &CudaBackend) -> usize {
@@ -625,11 +621,11 @@ impl PhysicalVmmPool {
             freed += holder.reclaim_idle_scratch();
         }
         for holder in &holders {
-            let spilled = self.wddm_spill_bytes(be);
-            if spilled == 0 {
+            let owed = self.wddm_overcommit_bytes(be);
+            if owed == 0 {
                 break;
             }
-            freed += holder.reclaim(spilled, true);
+            freed += holder.reclaim(owed, true);
         }
         for holder in &holders {
             if !self.is_wddm_vram_clamped(be) {
@@ -1359,9 +1355,9 @@ impl PoolSpan {
 mod tests {
     use super::*;
 
-    /// What `wddm_spill_bytes` reads in place of the system, for tests of what follows a
-    /// spill. Set only with the device test guard held.
-    pub(super) static WDDM_SPILL: Mutex<Option<usize>> = Mutex::new(None);
+    /// What `wddm_overcommit_bytes` reads in place of the system, for tests of what follows
+    /// a spill. Set only with the device test guard held.
+    pub(super) static WDDM_OVERCOMMIT: Mutex<Option<usize>> = Mutex::new(None);
 
     /// An idle holder of device memory under a spill: `backs` says how much of the spill
     /// each byte it gives back takes away.
@@ -1385,7 +1381,7 @@ mod tests {
         fn gives(&self, bytes: usize) -> usize {
             let given = bytes.min(self.held.load(Ordering::Relaxed));
             self.held.fetch_sub(given, Ordering::Relaxed);
-            let mut spill = WDDM_SPILL.lock().unwrap();
+            let mut spill = WDDM_OVERCOMMIT.lock().unwrap();
             *spill = spill.map(|s| s.saturating_sub(given * self.backs));
             given
         }
@@ -1417,7 +1413,7 @@ mod tests {
         struct NoSpill;
         impl Drop for NoSpill {
             fn drop(&mut self) {
-                *WDDM_SPILL.lock().unwrap() = None;
+                *WDDM_OVERCOMMIT.lock().unwrap() = None;
             }
         }
         let _no_spill = NoSpill;
@@ -1431,7 +1427,7 @@ mod tests {
                 be.register_reclaimer(Arc::downgrade(&holder));
                 holder
             });
-            *WDDM_SPILL.lock().unwrap() = Some(160 * MIB);
+            *WDDM_OVERCOMMIT.lock().unwrap() = Some(160 * MIB);
             let freed = pool.drain_wddm_spilled_idle_holders(&be);
             drop(registered);
             let asked = |holder: &SpilledHolder| holder.asked.lock().unwrap().clone();
@@ -1456,6 +1452,144 @@ mod tests {
             drain(0, 0),
             ((4096 + 8192) * MIB, [vec![160 * MIB], vec![160 * MIB]], [true, true])
         );
+    }
+
+    /// One reading of a discrete WDDM adapter's memory for a process, and what the CUDA
+    /// layer's rules make of it.
+    #[cfg(dk_has_cuda_hal)]
+    #[derive(Clone, Copy)]
+    struct WddmReading {
+        budget: usize,
+        usage: usize,
+        spill: usize,
+        /// The system counted the spill itself, as native Windows does; otherwise it is an
+        /// estimate from growth of the shared segment.
+        counted: bool,
+        ledger: usize,
+        /// What the device has free, `usize::MAX` when it is not known.
+        device_free: usize,
+        headroom: usize,
+    }
+
+    #[cfg(dk_has_cuda_hal)]
+    impl WddmReading {
+        /// The local budget left, whether `request` more bytes are refused, and the bytes
+        /// holders give back at once.
+        fn rules(&self, request: usize) -> (usize, bool, usize) {
+            extern "C" {
+                fn dk_cuda_wddm_policy_probe(
+                    local_budget: usize,
+                    local_usage: usize,
+                    spill: usize,
+                    spill_counted: i32,
+                    ledger_usage: usize,
+                    raw_phys_free: usize,
+                    headroom: usize,
+                    request_bytes: usize,
+                    out_local_avail: *mut usize,
+                    out_refused: *mut i32,
+                    out_overcommit: *mut usize,
+                );
+            }
+            let (mut avail, mut refused, mut owed) = (0usize, 0i32, 0usize);
+            unsafe {
+                dk_cuda_wddm_policy_probe(
+                    self.budget,
+                    self.usage,
+                    self.spill,
+                    self.counted as i32,
+                    self.ledger,
+                    self.device_free,
+                    self.headroom,
+                    request,
+                    &mut avail,
+                    &mut refused,
+                    &mut owed,
+                );
+            }
+            (avail, refused != 0, owed)
+        }
+
+        fn owed(&self) -> usize {
+            self.rules(0).2
+        }
+    }
+
+    /// Windows goes on counting device memory in the process's local usage after moving it
+    /// to shared memory. A process within its budget that has had 64 or 162 MiB moved owes
+    /// nothing back and keeps the room its budget leaves; counting what was moved a second
+    /// time left it 24 and 8 MiB and had whole models leave the device. Only what is held
+    /// beyond the budget or the device is owed, and giving that much back ends it.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn memory_windows_moved_within_the_budget_is_not_owed_back() {
+        const MIB: usize = 1 << 20;
+        // Two readings a 24 GiB adapter gave between the stages of one workflow. They have
+        // no figure for what the device had free.
+        let recorded = |usage: usize, spill: usize, ledger: usize| WddmReading {
+            budget: 24_570_707_968,
+            usage,
+            spill,
+            counted: true,
+            ledger,
+            device_free: usize::MAX,
+            headroom: 0,
+        };
+        let moved_64 = recorded(24_477_958_144, 67_108_864, 24_245_174_272);
+        let moved_162 = recorded(24_391_974_912, 169_869_312, 24_159_191_040);
+
+        // Within the budget: nothing is owed, and what the budget leaves can be mapped.
+        assert_eq!(moved_64.rules(64 * MIB), (92_749_824, false, 0));
+        assert_eq!(moved_64.rules(96 * MIB), (92_749_824, true, 0));
+        assert_eq!(moved_162.rules(162 * MIB), (178_733_056, false, 0));
+        assert_eq!(moved_162.rules(176 * MIB), (178_733_056, true, 0));
+
+        // An estimate of what moved is not part of local usage: it is owed whole and comes
+        // off the room, which gives the free memory the adapter was reported to have.
+        let estimated = |reading: WddmReading| WddmReading { counted: false, ..reading };
+        assert_eq!(estimated(moved_64).rules(32 * MIB), (25_640_960, true, 67_108_864));
+        assert_eq!(estimated(moved_162).rules(16 * MIB), (8_863_744, true, 169_869_312));
+        // Without a budget there is nothing to hold the usage against.
+        let no_budget = WddmReading { budget: 0, ..moved_64 };
+        assert_eq!(no_budget.owed(), 67_108_864);
+
+        // Beyond the budget by 300 MiB: that is owed, once, whatever has been moved, and
+        // nothing more is mapped. Giving it back leaves nothing owed.
+        let over = |spill: usize| WddmReading {
+            usage: moved_64.budget + 300 * MIB,
+            ledger: moved_64.budget + 78 * MIB,
+            spill,
+            ..moved_64
+        };
+        for spill in [0, 64 * MIB, 2048 * MIB] {
+            assert_eq!(over(spill).rules(2 * MIB), (0, true, 300 * MIB), "{spill}");
+        }
+        let gave_back = WddmReading {
+            usage: over(0).usage - 300 * MIB,
+            ledger: over(0).ledger - 300 * MIB,
+            ..over(0)
+        };
+        assert_eq!(gave_back.rules(2 * MIB), (0, true, 0));
+        // The ledger counts a map before the system's usage shows it.
+        let mapped_ahead = WddmReading { ledger: moved_64.budget + 100 * MIB, ..moved_64 };
+        assert_eq!(mapped_ahead.rules(2 * MIB), (0, true, 100 * MIB));
+
+        // Another process holds the device: a request is refused by what the device has
+        // free, though the budget would take it.
+        let crowded = WddmReading { device_free: 32 * MIB, ..moved_64 };
+        assert_eq!(crowded.rules(64 * MIB), (92_749_824, true, 0));
+        assert_eq!(crowded.rules(16 * MIB), (92_749_824, false, 0));
+        // A configured headroom is kept free of the budget and of the device.
+        let guarded = WddmReading { headroom: 256 * MIB, ..moved_64 };
+        assert_eq!(guarded.rules(2 * MIB), (0, true, 256 * MIB - 92_749_824));
+        let roomy_budget = WddmReading {
+            usage: 8192 * MIB,
+            ledger: 8000 * MIB,
+            device_free: 32 * MIB,
+            headroom: 256 * MIB,
+            ..moved_64
+        };
+        assert_eq!(roomy_budget.owed(), 224 * MIB);
     }
 
     /// Only a request the budget or the device had no room for is a refusal that a caller

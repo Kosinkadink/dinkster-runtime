@@ -325,6 +325,7 @@ pub struct HalDriverVtable {
     pub set_external_inproc_bytes: unsafe fn(device_ordinal: i32, bytes: usize),
     pub invalidate_pressure_poll: unsafe fn(ctx: *mut RawCudaCtx),
     pub device_uuid: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, out: *mut u8) -> i32>,
+    pub wddm_overcommit_bytes: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx) -> usize>,
     pub context_bytes: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, growth_only: i32) -> usize>,
     pub idle_context_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
     pub process_vram_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
@@ -452,6 +453,7 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     set_external_inproc_bytes: stub_set_external_inproc_bytes,
     invalidate_pressure_poll: stub_invalidate_pressure_poll,
     device_uuid: None,
+    wddm_overcommit_bytes: None,
     context_bytes: None,
     idle_context_bytes: None,
     process_vram_bytes: None,
@@ -518,6 +520,7 @@ mod cuda_ffi {
         fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
         fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
         fn dk_cuda_device_uuid(ctx: *mut RawCudaCtx, out: *mut u8) -> i32;
+        fn dk_cuda_wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize;
         fn dk_cuda_context_bytes(ctx: *mut RawCudaCtx, growth_only: i32) -> usize;
         fn dk_cuda_idle_context_bytes(ordinal: i32) -> usize;
         fn dk_cuda_process_vram_bytes(ordinal: i32) -> usize;
@@ -957,6 +960,7 @@ mod cuda_ffi {
         set_external_inproc_bytes: w_set_ext_inproc,
         invalidate_pressure_poll: w_invalidate_poll,
         device_uuid: Some(dk_cuda_device_uuid),
+        wddm_overcommit_bytes: Some(dk_cuda_wddm_overcommit_bytes),
         context_bytes: Some(dk_cuda_context_bytes),
         idle_context_bytes: Some(dk_cuda_idle_context_bytes),
         process_vram_bytes: Some(dk_cuda_process_vram_bytes),
