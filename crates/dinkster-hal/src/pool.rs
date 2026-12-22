@@ -1584,6 +1584,11 @@ mod tests {
         /// The local budget left, whether `request` more bytes are refused, and the bytes
         /// holders give back at once.
         fn rules(&self, request: usize) -> (usize, bool, usize) {
+            self.rules_after_returning(request, 0)
+        }
+
+        /// `rules` when the process has returned `returned` bytes since the reading.
+        fn rules_after_returning(&self, request: usize, returned: usize) -> (usize, bool, usize) {
             extern "C" {
                 fn dk_cuda_wddm_policy_probe(
                     local_budget: usize,
@@ -1594,6 +1599,7 @@ mod tests {
                     raw_phys_free: usize,
                     headroom: usize,
                     request_bytes: usize,
+                    returned_bytes: usize,
                     out_local_avail: *mut usize,
                     out_refused: *mut i32,
                     out_overcommit: *mut usize,
@@ -1610,6 +1616,7 @@ mod tests {
                     self.device_free,
                     self.headroom,
                     request,
+                    returned,
                     &mut avail,
                     &mut refused,
                     &mut owed,
@@ -1620,6 +1627,10 @@ mod tests {
 
         fn owed(&self) -> usize {
             self.rules(0).2
+        }
+
+        fn owed_after_returning(&self, returned: usize) -> usize {
+            self.rules_after_returning(0, returned).2
         }
     }
 
@@ -1698,6 +1709,55 @@ mod tests {
             ..moved_64
         };
         assert_eq!(roomy_budget.owed(), 224 * MIB);
+    }
+
+    /// A process 107.5 MiB beyond its budget, with 166 MiB moved to shared memory and
+    /// nothing free on the device, owes the 107.5 MiB. Once it has returned that much
+    /// nothing is owed, whether the system is read again or the bytes returned are credited
+    /// against the earlier reading, though Windows goes on counting 166 MiB moved. While
+    /// that count was the debt, returning memory could not pay it, and the model left the
+    /// device whole.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn memory_returned_ends_what_is_owed_while_windows_still_counts_it_moved() {
+        const MIB: usize = 1 << 20;
+        // Readings one 24 GiB adapter gave around the first step of a warm sampler, to the
+        // MiB. Its ledger stood 222 MiB under its local usage in every reading recorded.
+        let reading = |usage_mib: usize, moved_mib: usize, device_free: usize| WddmReading {
+            budget: 24_570_707_968,
+            usage: usage_mib * MIB,
+            spill: moved_mib * MIB,
+            counted: true,
+            ledger: (usage_mib - 222) * MIB,
+            device_free,
+            headroom: 0,
+        };
+        let over = reading(23_540, 166, 0);
+        assert_eq!(over.rules(2 * MIB), (0, true, 112_771_072));
+
+        // Returned memory is credited before the system is read again.
+        assert_eq!(over.owed_after_returning(64 * MIB), 112_771_072 - 64 * MIB);
+        assert_eq!(over.owed_after_returning(112_771_072), 0);
+        assert_eq!(over.owed_after_returning(274 * MIB), 0);
+        // The reading after 274 MiB went back: within the budget, 166 MiB still moved.
+        let returned = reading(23_266, 166, 333 * MIB / 2);
+        assert_eq!(returned.rules(166 * MIB), (174_538_752, false, 0));
+
+        // With the moved bytes as the debt, as an estimate of them is, it is the same
+        // before and after the memory went back.
+        let as_debt = |reading: WddmReading| WddmReading { counted: false, ..reading };
+        assert_eq!(as_debt(over).owed(), 166 * MIB);
+        assert_eq!(as_debt(over).owed_after_returning(274 * MIB), 166 * MIB);
+        assert_eq!(as_debt(returned).owed(), 166 * MIB);
+
+        // Later readings within the budget, with 166 and 102 MiB moved, owe nothing. They
+        // have no figure for what the device had free.
+        let budget_cut = WddmReading {
+            budget: 234_298 * MIB / 10,
+            ..reading(23_266, 166, usize::MAX)
+        };
+        assert_eq!(budget_cut.owed(), 0);
+        assert_eq!(reading(22_992, 102, usize::MAX).owed(), 0);
     }
 
     /// Only a request the budget or the device had no room for is a refusal that a caller

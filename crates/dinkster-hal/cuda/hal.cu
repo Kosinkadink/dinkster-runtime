@@ -706,6 +706,29 @@ static int64_t wddm_signed_deficit(
     return deficit;
 }
 
+// What a reading's deficit has become after this process's own usage changed by
+// `usage_delta` bytes since, with `min_free_headroom` more to keep free: memory the process
+// returned is credited at once, before the system's figures are read again. `spill_owed`
+// is the spill owed beside the deficit at the reading, which returned memory retires too.
+static size_t wddm_deficit_since_reading(
+    int64_t deficit, size_t spill_owed, int64_t usage_delta, size_t min_free_headroom
+) {
+    int64_t cur_def_at_safety = deficit + usage_delta;
+    size_t spill = spill_owed;
+    if (spill > 0 && usage_delta < 0) {
+        size_t retired = (size_t)(-usage_delta);
+        spill = (spill > retired) ? (spill - retired) : 0;
+    }
+
+    if (spill == 0 && cur_def_at_safety <= 0) {
+        return 0;
+    }
+    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
+    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
+    if (wanted < floor_want) wanted = floor_want;
+    return (wanted > 0) ? (size_t)wanted : 0;
+}
+
 // Bytes holders give back at once, before more is mapped: what the process holds beyond its
 // budget or the device when the spill is part of local usage, and otherwise the spill itself.
 static size_t wddm_overcommit_bytes(const WddmLocalReading& r, int64_t deficit) {
@@ -1748,20 +1771,8 @@ extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     size_t cur_our_usage = device_process_our_usage_bytes(ctx);
     int64_t delta = (int64_t)cur_our_usage - (int64_t)ctx->ledger->poll_our_usage_at_check;
-    int64_t cur_def_at_safety = ctx->ledger->poll_deficit_sync + delta;
-    size_t spill = ctx->ledger->poll_spill_bytes;
-    if (spill > 0 && delta < 0) {
-        size_t retired = (size_t)(-delta);
-        spill = (spill > retired) ? (spill - retired) : 0;
-    }
-
-    if (spill == 0 && cur_def_at_safety <= 0) {
-        return 0;
-    }
-    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
-    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
-    if (wanted < floor_want) wanted = floor_want;
-    return (wanted > 0) ? (size_t)wanted : 0;
+    return wddm_deficit_since_reading(
+        ctx->ledger->poll_deficit_sync, ctx->ledger->poll_spill_bytes, delta, min_free_headroom);
 }
 
 // Bytes holders of device memory on a discrete WDDM adapter give back at once, before more
@@ -1787,7 +1798,8 @@ extern "C" size_t dk_cuda_wddm_overcommit_bytes(DkCudaContext* ctx) {
 
 // The discrete WDDM memory rules applied to one reading the caller gives, so that readings
 // recorded on one system can be checked on any other: the local budget left, whether
-// `request_bytes` more would be refused, and what holders would give back at once.
+// `request_bytes` more would be refused, and what holders would give back at once when the
+// process has returned `returned_bytes` since the reading was taken.
 extern "C" void dk_cuda_wddm_policy_probe(
     size_t local_budget,
     size_t local_usage,
@@ -1797,6 +1809,7 @@ extern "C" void dk_cuda_wddm_policy_probe(
     size_t raw_phys_free,
     size_t headroom,
     size_t request_bytes,
+    size_t returned_bytes,
     size_t* out_local_avail,
     int* out_refused,
     size_t* out_overcommit
@@ -1807,8 +1820,10 @@ extern "C" void dk_cuda_wddm_policy_probe(
         *out_refused = wddm_refuses(&local, raw_phys_free, request_bytes, headroom) ? 1 : 0;
     }
     if (out_overcommit) {
-        int64_t deficit = wddm_signed_deficit(&local, raw_phys_free, (int64_t)headroom);
-        *out_overcommit = wddm_overcommit_bytes(local, deficit);
+        int64_t at_reading = wddm_signed_deficit(&local, raw_phys_free, (int64_t)headroom);
+        size_t deficit = wddm_deficit_since_reading(
+            at_reading, wddm_spill_owed_bytes(local), -(int64_t)returned_bytes, 0);
+        *out_overcommit = wddm_overcommit_bytes(local, (int64_t)deficit);
     }
 }
 
