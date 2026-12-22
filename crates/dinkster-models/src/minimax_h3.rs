@@ -1951,8 +1951,7 @@ impl AdalnBackend {
             schedule.iter().filter(|(k, _)| !values.contains_key(k)).map(|(_, &t)| t).collect()
         };
         // Rows no admission counted are computed ahead of their step only when the pool has
-        // room for them: otherwise each step computes its own. The pool asks other holders
-        // to give way while it answers, so the bank is not locked meanwhile.
+        // room for them: otherwise each step computes its own.
         let room = |bytes| HostRamPool::global().admit_optional(bytes, self.host_holder_id());
         if !rows_fit(&reserved, &missing, room) {
             missing.retain(|&t| adaln_cached_key(&reserved, t).is_some());
@@ -2234,8 +2233,7 @@ impl AdalnBackend {
                     (wanted, hits)
                 };
                 // Rows of other steps that no admission counted stay only when the pool has
-                // room for them beside the rows this step must compute. The pool asks other
-                // holders to give way while it answers, so the bank is not locked meanwhile.
+                // room for them beside the rows this step must compute.
                 let reserved = self.reserved_keys();
                 let missing: Vec<f32> = {
                     let rows = cache.lock().unwrap();
