@@ -289,7 +289,7 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
             m,
             spec.out_features,
             spec.in_features,
-            dtype.gemm_code(),
+            backend.column_tile_gemm_code(*dtype),
             bias_off.is_some(),
         ),
         LinearEncoding::Fp8E4M3 {
@@ -596,6 +596,40 @@ unsafe fn gemm_column_tile(
         tile,
         m,
         cols,
+        k,
+        backend.column_tile_gemm_code(dtype),
+        1.0,
+        beta,
+    )
+}
+
+/// `gemm_float_beta` for a dense weight matrix: the plan (`column_tile_gemm_code`) rounds a
+/// BF16 output once, after the whole dot product and `beta * c`, where the type's default
+/// plan may round partial sums along `k` and so lose what the next partial sum would keep.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_dense(
+    backend: &CudaBackend,
+    a: *const c_void,
+    b: *const c_void,
+    bias: *const c_void,
+    c: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    dtype: DType,
+    beta: f32,
+    f32_ws: Option<(*mut c_void, usize)>,
+) -> Result<()> {
+    if beta != 0.0 && !bias.is_null() {
+        return gemm_float_beta(backend, a, b, bias, c, m, n, k, dtype, beta, f32_ws);
+    }
+    backend.gemm_float_plan_raw(
+        a,
+        b,
+        bias,
+        c,
+        m,
+        n,
         k,
         backend.column_tile_gemm_code(dtype),
         1.0,
@@ -1296,7 +1330,7 @@ unsafe fn exec_linear_row_tiles(
                 bail!("the fused int8 kernel refused a tile of {rn} rows");
             }
         } else {
-            gemm_float_beta(
+            gemm_dense(
                 backend,
                 x_eff,
                 w_tile,
@@ -2525,9 +2559,9 @@ pub unsafe fn exec_linear(
             };
 
             match epilogue {
-                EpilogueMode::None => {
-                    backend.gemm_float_raw(x_eff, w_ptr, b_ptr, out, m, n, k, *dtype, 1.0, 0.0)
-                }
+                EpilogueMode::None => gemm_dense(
+                    backend, x_eff, w_ptr, b_ptr, out, m, n, k, *dtype, 0.0, None,
+                ),
                 EpilogueMode::AddBeforeRound => {
                     let (dst, beta, _) = gemm_target(
                         epilogue,
@@ -2537,13 +2571,14 @@ pub unsafe fn exec_linear(
                         m * n * dtype.byte_size(),
                         stream,
                     )?;
-                    gemm_float_beta(
+                    gemm_dense(
                         backend, x_eff, w_ptr, b_ptr, dst, m, n, k, *dtype, beta, None,
                     )
                 }
                 EpilogueMode::AddResidual => {
                     if out == residual_in_out && b_ptr.is_null() {
-                        backend.gemm_float_raw(
+                        gemm_dense(
+                            backend,
                             x_eff,
                             w_ptr,
                             std::ptr::null(),
@@ -2553,11 +2588,11 @@ pub unsafe fn exec_linear(
                             k,
                             *dtype,
                             1.0,
-                            1.0,
+                            None,
                         )
                     } else {
-                        backend.gemm_float_raw(
-                            x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0,
+                        gemm_dense(
+                            backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
                         )?;
                         if out != residual_in_out {
                             dinkster_hal::d2d_copy_async(
@@ -2592,8 +2627,9 @@ pub unsafe fn exec_linear(
                     }
                 }
                 EpilogueMode::SegmentedGate => {
-                    backend
-                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    gemm_dense(
+                        backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
+                    )?;
                     if out != residual_in_out {
                         dinkster_hal::d2d_copy_async(
                             out,
@@ -2614,8 +2650,9 @@ pub unsafe fn exec_linear(
                     Ok(())
                 }
                 EpilogueMode::UniformGateBf16 => {
-                    backend
-                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    gemm_dense(
+                        backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
+                    )?;
                     if out != residual_in_out {
                         dinkster_hal::d2d_copy_async(
                             out,
@@ -2635,8 +2672,9 @@ pub unsafe fn exec_linear(
                     Ok(())
                 }
                 EpilogueMode::ChannelScale => {
-                    backend
-                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    gemm_dense(
+                        backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
+                    )?;
                     if out != residual_in_out {
                         dinkster_hal::d2d_copy_async(
                             out,
@@ -4679,6 +4717,95 @@ mod tests {
             .iter()
             .all(|x| x.to_f32() == k as f32));
         Ok(())
+    }
+
+    /// A dense BF16 layer rounds once, after its whole dot product. Every input row holds
+    /// 4096 and 1 in its first half and 1, -4096 and 1 in its second, and the weights are
+    /// ones, so every product is 3; a half's sum rounded to BF16 on its own loses its ones,
+    /// and the type's default plan sums the halves apart at this size. Written, and added to
+    /// a residual after and before rounding, without and with a bias.
+    #[test]
+    fn a_dense_bf16_layer_rounds_after_its_whole_dot_product() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(4 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let (m, n, k) = (384usize, 4096usize, 4096usize);
+        let mut row = vec![bf16::ZERO; k];
+        row[0] = bf16::from_f32(4096.0);
+        row[1] = bf16::ONE;
+        row[k / 2] = bf16::ONE;
+        row[k - 2] = bf16::from_f32(-4096.0);
+        row[k - 1] = bf16::ONE;
+        let (o_w, o_b) = (m * k * 2, m * k * 2 + n * k * 2);
+        let o_out = o_b + n * 2;
+        let o_act = o_out + m * n * 2;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_act + m * n * 2).unwrap();
+        let s = be.compute_stream();
+        ws.upload_slice(0, &row.repeat(m), s).unwrap();
+        ws.upload_slice(o_w, &vec![bf16::ONE; n * k], s).unwrap();
+        ws.upload_slice(o_b, &vec![bf16::ONE; n], s).unwrap();
+        let scratch = LinearScratch {
+            q_act_i8: std::ptr::null_mut(),
+            row_scales: std::ptr::null_mut(),
+            c_i32: std::ptr::null_mut(),
+            act_buf: ws.ptr_offset(o_act),
+        };
+        let mut wrong = Vec::new();
+        for (bias_off, bias) in [(None, 0.0), (Some(o_b), 1.0)] {
+            let spec = LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding: LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off: o_w,
+                    bias_off,
+                },
+            };
+            for (epilogue, residual) in [
+                (EpilogueMode::None, 0.0),
+                (EpilogueMode::AddResidual, 2.0),
+                (EpilogueMode::AddBeforeRound, 2.0),
+            ] {
+                ws.upload_slice(o_out, &vec![bf16::from_f32(2.0); m * n], s)
+                    .unwrap();
+                unsafe {
+                    exec_linear(
+                        &be,
+                        &spec,
+                        ws.ptr_offset(0),
+                        ws.ptr_offset(0),
+                        m,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        epilogue,
+                        ws.ptr_offset(o_out),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(o_out),
+                        &scratch,
+                    )
+                    .unwrap();
+                }
+                be.sync_compute().unwrap();
+                let want = 3.0 + bias + residual;
+                let got = ws.download_vec::<bf16>(o_out, m * n).unwrap();
+                if let Some(first) = got.iter().find(|v| v.to_f32() != want) {
+                    let off = got.iter().filter(|v| v.to_f32() != want).count();
+                    wrong.push(format!(
+                        "{epilogue:?} with bias {bias}: {off} of {} outputs are not {want}, the first is {first}",
+                        m * n
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A residual of 0.3 of the BF16 step at each output survives `AddBeforeRound`: the sum
