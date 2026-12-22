@@ -2002,16 +2002,7 @@ impl AdalnBackend {
             }
             Ok(())
         };
-        // A managed backend stages one projection at a time, and more only while the host
-        // has memory that nothing running was admitted for.
-        let staging = if backend.requires_host_grants() {
-            let largest = caps.iter().copied().max().unwrap_or(0);
-            crate::host_layout::mapped_blocks(&[largest])
-                .max(HostRamPool::global().optional_room_bytes())
-        } else {
-            usize::MAX
-        };
-        for range in crate::host_layout::staging_ranges(&caps, staging)? {
+        for range in crate::host_layout::staging_ranges(backend, &caps) {
             let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint_range(
                 backend,
                 st.path(),
