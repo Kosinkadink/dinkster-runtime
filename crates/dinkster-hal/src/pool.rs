@@ -388,9 +388,11 @@ impl PhysicalVmmPool {
         tel.wddm_mode.is_wddm() && !tel.is_integrated
     }
 
-    /// Bytes holders on a discrete Windows/WSL2 WDDM adapter give back at once because the
-    /// system has moved device memory of this process to shared system memory, read from
-    /// the system now (`CudaBackend::wddm_overcommit_bytes`). Nothing on other devices.
+    /// Bytes holders on a discrete Windows/WSL2 WDDM adapter give back at once, read from
+    /// the system now (`CudaBackend::wddm_overcommit_bytes`): what the process holds beyond
+    /// its budget or the device, whether or not the system has moved any of it to shared
+    /// memory, and where the system does not count what it moved, an estimate of that.
+    /// Nothing on other devices.
     pub fn wddm_overcommit_bytes(&self, be: &CudaBackend) -> usize {
         #[cfg(test)]
         if let Some(bytes) = *tests::WDDM_OVERCOMMIT.lock().unwrap() {
@@ -400,9 +402,10 @@ impl PhysicalVmmPool {
     }
 
     /// True when holders on a discrete Windows/WSL2 WDDM adapter owe memory back
-    /// (`wddm_overcommit_bytes > 0`). Signed own-usage WDDM budget deficits
-    /// (`(our_usage + safety) - loc.Budget`) are returned directly by `pressure_deficit` so
-    /// `WeightArena::shrink` trims the exact overcommit in one `refit` without probe-parking.
+    /// (`wddm_overcommit_bytes > 0`). A process over its budget or the device owes the
+    /// overage with nothing moved to shared memory, and one within both owes nothing for
+    /// what the system moved and counted. Idle holders are then drained, and a model gives
+    /// back what is owed, before more is mapped or run.
     pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
         self.wddm_overcommit_bytes(be) > 0
     }
@@ -591,11 +594,12 @@ impl PhysicalVmmPool {
         freed
     }
 
-    /// Releases idle workspaces and has idle weight arenas give memory back whenever Windows
-    /// WDDM `VidMm` has lazily evicted idle device handles into `NonLocal` Shared GPU Memory
-    /// or clamped physical free VRAM at zero under external overcommit, until nothing is owed
-    /// (`wddm_overcommit_bytes`) and free VRAM is unclamped, before new `Local` pages are
-    /// mapped or kernels run.
+    /// Releases idle workspaces and has idle weight arenas give memory back whenever
+    /// holders on a Windows WDDM adapter owe memory (`wddm_overcommit_bytes`): the process
+    /// holds more than its budget or the device allows, as under external overcommit, or
+    /// `VidMm` has moved device handles into `NonLocal` Shared GPU Memory that it does not
+    /// count. They give until nothing is owed, before new `Local` pages are mapped or
+    /// kernels run.
     ///
     /// Each idle holder is first asked for as much as is owed, and what is owed is read
     /// again before the next is asked: a holder that keeps the rest of its weights does not
@@ -1356,7 +1360,7 @@ mod tests {
     use super::*;
 
     /// What `wddm_overcommit_bytes` reads in place of the system, for tests of what follows
-    /// a spill. Set only with the device test guard held.
+    /// when memory is owed. Set only with the device test guard held.
     pub(super) static WDDM_OVERCOMMIT: Mutex<Option<usize>> = Mutex::new(None);
 
     /// An idle holder of device memory under a spill: `backs` says how much of the spill
@@ -1601,6 +1605,21 @@ mod tests {
             ..moved_64
         };
         assert_eq!(roomy_budget.owed(), 224 * MIB);
+    }
+
+    /// Only the CUDA layer built into this binary is asked what is owed. A context of any
+    /// other driver is not one of its own, and what that driver reports as moved stands.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn only_the_built_in_cuda_layer_is_asked_what_is_owed() {
+        use crate::vtable::{builtin_cuda_wddm_overcommit_bytes as owed, CPU_HAL_VTABLE};
+        let _device = crate::device_test_guard();
+        assert_eq!(owed(&CPU_HAL_VTABLE, std::ptr::null_mut()), None);
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        assert_eq!(owed(&CPU_HAL_VTABLE, be.raw.as_ptr()), None);
+        assert_eq!(owed(be.hal, be.raw.as_ptr()), Some(be.wddm_overcommit_bytes()));
     }
 
     /// A process 107.5 MiB beyond its budget, with 166 MiB moved to shared memory and

@@ -3541,9 +3541,10 @@ impl BlockStreamer {
             if !a.is_parked() && pool.is_wddm_vram_clamped(&self.backend) {
                 self.backend.sync_all()?;
                 let clamp_cap = a.held_bytes().saturating_sub(deficit);
-                // The model gives back what has spilled and keeps the rest of its blocks
-                // where they are. It leaves the device whole, and comes back into what the
-                // device then has, only when that does not end the spill.
+                // The model gives back what is owed, held over the WDDM budget or moved to
+                // shared memory, and keeps the rest of its blocks where they are. It leaves
+                // the device whole, and comes back into what the device then has, only
+                // when memory is still owed after that.
                 if !a.give_back_spill(deficit)? {
                     let _ = a.park()?;
                     let unused = self.backend.free_device_bytes();
@@ -3859,8 +3860,8 @@ impl BlockStreamer {
             let mut a = a_arc.0.lock().unwrap();
             let mut clamp_cap: Option<usize> = None;
             let was_parked = a.is_parked();
-            // As in `govern_wddm_spillover`: what has spilled goes first, and the model
-            // leaves the device whole only when that does not end the spill.
+            // As in `govern_wddm_spillover`: what is owed goes first, and the model leaves
+            // the device whole only when memory is still owed after that.
             let mut gave_back_spill = false;
             if !a.is_parked() && ctx.backend().pool().is_wddm_vram_clamped(ctx.backend()) {
                 self.backend.sync_all()?;

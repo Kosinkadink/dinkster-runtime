@@ -325,7 +325,6 @@ pub struct HalDriverVtable {
     pub set_external_inproc_bytes: unsafe fn(device_ordinal: i32, bytes: usize),
     pub invalidate_pressure_poll: unsafe fn(ctx: *mut RawCudaCtx),
     pub device_uuid: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, out: *mut u8) -> i32>,
-    pub wddm_overcommit_bytes: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx) -> usize>,
     pub context_bytes: Option<unsafe extern "C" fn(ctx: *mut RawCudaCtx, growth_only: i32) -> usize>,
     pub idle_context_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
     pub process_vram_bytes: Option<unsafe extern "C" fn(ordinal: i32) -> usize>,
@@ -453,7 +452,6 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     set_external_inproc_bytes: stub_set_external_inproc_bytes,
     invalidate_pressure_poll: stub_invalidate_pressure_poll,
     device_uuid: None,
-    wddm_overcommit_bytes: None,
     context_bytes: None,
     idle_context_bytes: None,
     process_vram_bytes: None,
@@ -883,6 +881,11 @@ mod cuda_ffi {
         }
     }
 
+    /// `dk_cuda_wddm_overcommit_bytes` for a context this vtable opened.
+    pub(super) unsafe fn wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize {
+        dk_cuda_wddm_overcommit_bytes(ctx)
+    }
+
     pub static VTABLE: HalDriverVtable = HalDriverVtable {
         kind: BackendKind::Cuda,
         device_count: w_device_count,
@@ -960,7 +963,6 @@ mod cuda_ffi {
         set_external_inproc_bytes: w_set_ext_inproc,
         invalidate_pressure_poll: w_invalidate_poll,
         device_uuid: Some(dk_cuda_device_uuid),
-        wddm_overcommit_bytes: Some(dk_cuda_wddm_overcommit_bytes),
         context_bytes: Some(dk_cuda_context_bytes),
         idle_context_bytes: Some(dk_cuda_idle_context_bytes),
         process_vram_bytes: Some(dk_cuda_process_vram_bytes),
@@ -2523,6 +2525,21 @@ pub fn ensure_external_driver_loaded() {
             break;
         }
     });
+}
+
+/// What the CUDA layer built into this binary says holders on `ctx`'s device owe back
+/// (`dk_cuda_wddm_overcommit_bytes`), or `None` when `hal` is any other driver. A driver
+/// loaded from a library made the context itself, and other backends have no such reading.
+pub(crate) fn builtin_cuda_wddm_overcommit_bytes(
+    hal: &'static HalDriverVtable,
+    ctx: *mut RawCudaCtx,
+) -> Option<usize> {
+    #[cfg(dk_has_cuda_hal)]
+    if std::ptr::eq(hal, &cuda_ffi::VTABLE) {
+        return Some(unsafe { cuda_ffi::wddm_overcommit_bytes(ctx) });
+    }
+    let _ = (hal, ctx);
+    None
 }
 
 /// Returns the externally loaded `KernelVtable` pointer for `kind` when `expected_size` matches

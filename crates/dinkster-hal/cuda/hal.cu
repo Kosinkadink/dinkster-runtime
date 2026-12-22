@@ -729,8 +729,9 @@ static size_t wddm_deficit_since_reading(
     return (wanted > 0) ? (size_t)wanted : 0;
 }
 
-// Bytes holders give back at once, before more is mapped: what the process holds beyond its
-// budget or the device when the spill is part of local usage, and otherwise the spill itself.
+// Bytes holders give back at once, before more is mapped. When the spill is part of local
+// usage, that is what the process holds beyond its budget or the device, with or without
+// anything spilled; otherwise it is the spill itself.
 static size_t wddm_overcommit_bytes(const WddmLocalReading& r, int64_t deficit) {
     if (!wddm_spill_is_in_usage(r)) return r.spill;
     return deficit > 0 ? (size_t)deficit : 0;
@@ -1778,8 +1779,9 @@ extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free
 // Bytes holders of device memory on a discrete WDDM adapter give back at once, before more
 // is mapped or run. Where the system counts what it moved to shared memory and gives the
 // process a budget, that is what the process holds beyond the budget or the device at the
-// configured headroom: memory the system moved while the process is within both is not
-// owed. Where the spill is an estimate or there is no budget, it is the spill itself.
+// configured headroom. It is owed though none of it has moved, and memory the system moved
+// while the process is within both is not owed. Where the spill is an estimate or there is
+// no budget, it is the spill itself.
 extern "C" size_t dk_cuda_wddm_overcommit_bytes(DkCudaContext* ctx) {
     if (!ctx || !ctx->ledger) return 0;
     // Callers on every driver take the context charge to be current after this reading.

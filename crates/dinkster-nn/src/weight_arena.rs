@@ -88,8 +88,8 @@ struct Plan {
 
 const NONE: u32 = u32::MAX;
 
-/// How many times a model gives memory back for what the system has moved off the device
-/// before it leaves the device whole instead.
+/// How many times a model gives memory back for what it owes on a WDDM device before it
+/// leaves the device whole instead.
 const SPILL_ROUNDS: usize = 3;
 
 /// The least ring an operation read in row tiles runs through.
@@ -2370,10 +2370,11 @@ impl WeightArena {
         let held = self.held_bytes();
         let max_keep = held.saturating_sub(bytes);
         if self.backend.pool().is_wddm_vram_clamped(&self.backend) {
-            // The system says how much it has moved off the device, so that much goes first
-            // and the rest of the model stays where it is. A model that gives memory to
-            // another does no more than that: if the spill stays, the asker has it leave
-            // whole (`give_way`), and it is not read back in between.
+            // The system says how much the process owes back, held over its budget or moved
+            // off the device, so that much goes first and the rest of the model stays where
+            // it is. A model that gives memory to another does no more than that: if memory
+            // is still owed, the asker has it leave whole (`give_way`), and it is not read
+            // back in between.
             if self.give_back_spill(bytes)? || self.yielding {
                 return Ok(held.saturating_sub(self.held_bytes()));
             }
@@ -2404,18 +2405,19 @@ impl WeightArena {
         self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend))
     }
 
-    /// Gives device memory back because the system has moved some of this process's device
-    /// memory to shared memory, which `spill` reads as the bytes owed back: that much, and
-    /// `at_least`, in a smaller placement that leaves the other blocks where they are. The
-    /// spill is then read again, and what is left of it is given back the same way, up to
-    /// `SPILL_ROUNDS` times while it shrinks. When nothing has spilled by the first reading,
-    /// `at_least` is given back all the same.
+    /// Gives back the device memory this process owes on a WDDM device, which `spill` reads
+    /// in bytes: what it holds beyond its budget or the device, with or without any of it
+    /// moved to shared memory, or what the system has moved where that is the debt. That
+    /// much, and `at_least`, go in a smaller placement that leaves the other blocks where
+    /// they are. What is owed is then read again, and what is left of it is given back the
+    /// same way, up to `SPILL_ROUNDS` times while it shrinks. When nothing is owed by the
+    /// first reading, `at_least` is given back all the same.
     ///
-    /// Returns whether the spill is gone. It is not when giving memory back did not
-    /// lessen it, as when another process holds the device or the memory moved was not
-    /// this model's, or when the model has no more to give and still run. The caller then
-    /// takes the model off the device whole, which is what lets the system say what the
-    /// device has. No device work may be queued against the arena.
+    /// Returns whether nothing is owed any more. Memory still is when giving it back did
+    /// not lessen the debt, as when another process holds the device or the memory moved
+    /// was not this model's, or when the model has no more to give and still run. The
+    /// caller then takes the model off the device whole, which is what lets the system say
+    /// what the device has. No device work may be queued against the arena.
     fn shrink_out_of_spill(&mut self, at_least: usize, spill: &dyn Fn() -> usize) -> Result<bool> {
         let mut spilled = spill();
         let mut ask = at_least.max(spilled);
