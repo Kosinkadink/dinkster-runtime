@@ -1049,6 +1049,8 @@ size_t dk_cuda_idle_context_bytes(int ordinal) {
     return usage.ledgers.empty() ? usage.retained : 0;
 }
 
+static void load_plan_kernels(DkCudaContext* ctx);
+
 int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext** out_ctx) {
     if (!out_ctx || device_ordinal < 0) return -1;
 
@@ -1205,6 +1207,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
     if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
     if (!get_lt_api().create || get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+    load_plan_kernels(ctx);
     ctx->tune_start = nullptr;
     ctx->tune_stop = nullptr;
     // cuBLASLt plans use heuristic 0 by default, so a given GPU, library and shape always run the
@@ -2694,20 +2697,29 @@ void dk_graph_destroy(void* exec) {
     if (exec) cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
 }
 
-static CachedGemmPlan* get_or_create_plan(
-    DkCudaContext* ctx,
-    int64_t M, int64_t N, int64_t K,
-    int dtype_code, int has_bias
-) {
-    PlanKey key{M, N, K, dtype_code, has_bias};
-    bind_ctx(ctx);
-    std::lock_guard<std::mutex> lk(ctx->plans_mu);
-    auto it = ctx->plans.find(key);
-    if (it != ctx->plans.end()) {
-        return it->second.valid ? &it->second : nullptr;
-    }
+static void destroy_plan_descs(CachedGemmPlan* plan) {
+    const LtApi& lt = get_lt_api();
+    if (plan->op_desc) lt.desc_destroy(plan->op_desc);
+    if (plan->a_desc) lt.layout_destroy(plan->a_desc);
+    if (plan->b_desc) lt.layout_destroy(plan->b_desc);
+    if (plan->c_desc) lt.layout_destroy(plan->c_desc);
+    plan->op_desc = nullptr;
+    plan->a_desc = plan->b_desc = plan->c_desc = nullptr;
+}
 
-    CachedGemmPlan plan{};
+constexpr int kMaxHeur = 16;
+
+// Describes the product `key` names in `plan` and asks the library for its algorithms.
+// False leaves `plan` without descriptors.
+static bool query_plan(
+    DkCudaContext* ctx,
+    const PlanKey& key,
+    CachedGemmPlan* plan,
+    cublasLtMatmulHeuristicResult_t* heur,
+    int* returned
+) {
+    const int64_t M = key.m, N = key.n, K = key.k;
+    const int dtype_code = key.dtype_code;
     cudaDataType_t a_type, b_type, c_type, scale_type;
     cublasComputeType_t comp_type;
 
@@ -2745,43 +2757,46 @@ static CachedGemmPlan* get_or_create_plan(
         c_type = scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
     } else {
-        return nullptr;
+        return false;
     }
 
     const LtApi& lt = get_lt_api();
-    if (lt.desc_create(&plan.op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.desc_create(&plan->op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return false;
     cublasOperation_t trans_a = CUBLAS_OP_T; // B_row[N, K] viewed col-major [K, N]^T -> [N, K]
     cublasOperation_t trans_b = CUBLAS_OP_N; // A_row[M, K] viewed col-major [K, M]
-    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+    lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
     if (dtype_code == 6) {
         cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        if (lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS ||
-            lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS) {
-            lt.desc_destroy(plan.op_desc);
-            return nullptr;
+        if (lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS ||
+            lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS) {
+            destroy_plan_descs(plan);
+            return false;
         }
         const void* dummy_sc = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
     } else if (dtype_code == 4) {
         const void* dummy_sc = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
     }
 
-    if (has_bias && dtype_code != 3) {
+    if (key.has_bias && dtype_code != 3) {
         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
         const void* dummy_b = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
     }
 
     // Column-major C_col[N, M] = (B_col[K, N])^T @ A_col[K, M]
-    if (lt.layout_create(&plan.a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (lt.layout_create(&plan.b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (lt.layout_create(&plan.c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.layout_create(&plan->a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS ||
+        lt.layout_create(&plan->b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS ||
+        lt.layout_create(&plan->c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) {
+        destroy_plan_descs(plan);
+        return false;
+    }
 
     cublasLtMatmulPreference_t pref = nullptr;
     lt.pref_create(&pref);
@@ -2793,31 +2808,66 @@ static CachedGemmPlan* get_or_create_plan(
         st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
     }
 
-    constexpr int kMaxHeur = 16;
-    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
-    int returned = 0;
+    *returned = 0;
     if (st == CUBLAS_STATUS_SUCCESS) {
         st = lt.get_heuristic(
-            ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, kMaxHeur, heur, &returned
+            ctx->lt_handle, plan->op_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+            pref, kMaxHeur, heur, returned
         );
     }
     lt.pref_destroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        destroy_plan_descs(plan);
+        return false;
+    }
+    return true;
+}
+
+// CUDA loads a library's kernels into device memory when they are first used, and the first
+// plan of a type is such a use. With no room for them the library returns no algorithm, with
+// room for some it returns other algorithms than it does with room for all, and products
+// planned then can keep failing once there is room. Planning one product of every
+// type while the context is new takes that memory before anything else can, so a later plan
+// returns the same algorithms whatever memory is left. The shape is one every type plans.
+static void load_plan_kernels(DkCudaContext* ctx) {
+    static const int dtype_codes[] = {0, 1, 2, 3, 4, 5, 6, 8, 9};
+    for (int dtype_code : dtype_codes) {
+        CachedGemmPlan plan{};
+        cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+        int returned = 0;
+        if (query_plan(ctx, PlanKey{16, 16, 16, dtype_code, 0}, &plan, heur, &returned)) {
+            destroy_plan_descs(&plan);
+        }
+    }
+}
+
+static CachedGemmPlan* get_or_create_plan(
+    DkCudaContext* ctx,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, int has_bias
+) {
+    PlanKey key{M, N, K, dtype_code, has_bias};
+    bind_ctx(ctx);
+    std::lock_guard<std::mutex> lk(ctx->plans_mu);
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+
+    CachedGemmPlan plan{};
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+    int returned = 0;
+    if (!query_plan(ctx, key, &plan, heur, &returned)) return nullptr;
     int n_valid = 0;
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
-            if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
-                plan.candidates[n_valid] = heur[i].algo;
-                plan.candidate_ws[n_valid] = heur[i].workspaceSize;
-                ++n_valid;
-            }
+    for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
+        if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
+            plan.candidates[n_valid] = heur[i].algo;
+            plan.candidate_ws[n_valid] = heur[i].workspaceSize;
+            ++n_valid;
         }
     }
     if (n_valid == 0) {
-        lt.desc_destroy(plan.op_desc);
-        lt.layout_destroy(plan.a_desc);
-        lt.layout_destroy(plan.b_desc);
-        lt.layout_destroy(plan.c_desc);
+        destroy_plan_descs(&plan);
         return nullptr;
     }
 
