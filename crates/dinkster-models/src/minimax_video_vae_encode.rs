@@ -949,6 +949,8 @@ mod tests {
 
     #[test]
     fn guide_preserves_contrast_smaller_than_one_bf16_step() -> anyhow::Result<()> {
+        // The encoder's workspace is counted in the process's host pool.
+        let _device = dinkster_hal::device_test_guard();
         // A horizontal difference filter sees alternating normalized reds of 1 and
         // 1 + 1/512. Both would round to 1 if converted to BF16 before filtering.
         let mut filter = [0.0; 32 * 3 * 9];
