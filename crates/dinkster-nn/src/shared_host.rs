@@ -1249,7 +1249,8 @@ impl SharedHostWeights {
     /// A block that stays in its checkpoint (`stays_in_file`) is not kept so when it is
     /// read for the device to hold (`Keep::Resident`): the file holds those bytes. What
     /// its pack produced is kept instead, once the buffer holds it, and later requests
-    /// read the checkpoint for the rest. Read for streaming, it is kept like any other.
+    /// read the checkpoint for the rest. Read for streaming, it is kept like any other,
+    /// and a request for part of it reads all of it while the pool has room for that.
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &StagingCache,
@@ -1270,6 +1271,7 @@ impl SharedHostWeights {
         let cap = slot.cap_bytes;
         let len = slot.packed_len;
         let unheld = slot.pieces.is_empty();
+        let left_in_file = unheld && slot.in_file;
         let packed = slot.packed.clone();
         drop(slot);
         let mut cache = staging.lock().unwrap();
@@ -1322,9 +1324,12 @@ impl SharedHostWeights {
             (written, vec![0..written], written, trace)
         } else {
             // What a pack left is laid out again without being produced: any part of
-            // its block is read alone.
+            // its block is read alone. A block that was left in its checkpoint is read
+            // whole the first time part of it is streamed, when the pool has room for
+            // the copy that then stays: no later pass reads it again.
             let all = whole
-                || (packed.is_none() && self.packs_whole_blocks.load(Ordering::Acquire));
+                || (packed.is_none() && self.packs_whole_blocks.load(Ordering::Acquire))
+                || (keep == Keep::Streamed && left_in_file && self.try_charge_retention());
             let want = if all { 0..len } else { from..to };
             let mut held = have.clone();
             let mut sw = SliceBlobWriter::for_part(buf, 0, want, have);
@@ -2431,7 +2436,8 @@ mod tests {
     /// again is not the course to take: when it is read for streaming, which reads it
     /// for every pass; when its checkpoint is not on storage confirmed fast; and when the
     /// pool was told memory is to spare. A block the device held, read for streaming
-    /// afterwards, is read from its checkpoint once more and from the host from then on.
+    /// afterwards in whole or in part, is read from its checkpoint once more and from
+    /// the host from then on.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_block_its_checkpoint_holds_keeps_a_host_copy_when_streamed_or_not_on_fast_storage() {
@@ -2482,18 +2488,23 @@ mod tests {
         assert_eq!((read(&host, 0, Keep::Streamed), host.held_host_bytes()), (len, len));
         assert_eq!((read(&host, 0, Keep::Streamed), read(&host, 0, Keep::Resident)), (0, 0));
         assert_eq!((packs.load(Ordering::Relaxed), host.held_host_bytes()), (1, len));
-        // A block that is streamed from its first read stays too, once the parts it is
-        // read in have made it whole.
-        let (staging, start) = (StagingCache::default(), copied());
-        for (from, to) in [(len / 2, len), (0, len / 2)] {
-            assert_eq!(host.held_host_bytes(), len);
-            let slices = host.staged_slices(1, from, to, &staging, Keep::Streamed, None).unwrap();
+        // A block the device held whole that is then streamed in part is read whole for
+        // the first part and stays, so no pass reads its tail again. Without room for
+        // the copy the part is read alone, each time.
+        let part = |i: usize, from: usize, to: usize| -> usize {
+            let (staging, start) = (StagingCache::default(), copied());
+            let slices = host.staged_slices(i, from, to, &staging, Keep::Streamed, None).unwrap();
             let bytes: Vec<u8> = slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect();
-            assert!(bytes == block(1)[from..to], "bytes {from}..{to} of a streamed block");
-        }
-        assert_eq!((copied() - start, host.held_host_bytes()), (len, 2 * len));
-        drop(staging);
-        assert_eq!(read(&host, 1, Keep::Streamed), 0);
+            assert!(bytes == block(i)[from..to], "bytes {from}..{to} of block {i}");
+            copied() - start
+        };
+        assert_eq!((read(&host, 1, Keep::Resident), host.held_host_bytes()), (len, len));
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
+        assert_eq!((part(1, len / 2, len), part(1, len / 2, len)), (len / 2, len / 2));
+        assert_eq!(host.held_host_bytes(), len);
+        pool.set_explicit_cap_bytes(None);
+        assert_eq!((part(1, len / 2, len), host.held_host_bytes()), (len, 2 * len));
+        assert_eq!((part(1, len / 2, len), read(&host, 1, Keep::Streamed)), (0, 0));
 
         // A pool told that memory is to spare keeps the copy of a block the device holds.
         pool.set_high_ram(true);
