@@ -164,6 +164,20 @@ impl Drop for AccountedHostBuffer {
     }
 }
 
+impl std::ops::Deref for AccountedHostBuffer {
+    type Target = PinnedHostBuffer;
+
+    fn deref(&self) -> &PinnedHostBuffer {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for AccountedHostBuffer {
+    fn deref_mut(&mut self) -> &mut PinnedHostBuffer {
+        &mut self.buf
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedHostPiece {
     pub start: usize,

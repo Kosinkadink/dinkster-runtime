@@ -261,11 +261,57 @@ impl GraphBucket {
     }
 }
 
-fn available_host_ram_bytes() -> usize {
-    if std::env::var("DK_DISABLE_PINNED_OFFLOAD").as_deref() == Ok("1") {
-        return 0;
+/// Blocks held on the heap, which the pool counts for as long as this holds them.
+#[derive(Default)]
+struct CountedBlobs(Vec<Vec<u8>>);
+
+impl CountedBlobs {
+    fn new(blobs: Vec<Vec<u8>>) -> Self {
+        let held = Self(blobs);
+        dinkster_hal::HostRamPool::global().note_alloc(held.bytes());
+        held
     }
-    dinkster_hal::query_host_ram_info().avail_bytes
+
+    fn bytes(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
+    }
+}
+
+impl std::ops::Deref for CountedBlobs {
+    type Target = [Vec<u8>];
+
+    fn deref(&self) -> &[Vec<u8>] {
+        &self.0
+    }
+}
+
+impl Drop for CountedBlobs {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.bytes());
+    }
+}
+
+/// The bytes one host buffer of `bytes` maps: whole huge pages.
+fn host_mapping_bytes(bytes: usize) -> usize {
+    bytes.max(4096).next_multiple_of(2 << 20)
+}
+
+/// Whether the host pool has room to page-lock a buffer that a model holds on the host for
+/// as long as it is loaded, and that the model was admitted for whole as `admitted`: beside
+/// the pool's floor, what other running work was admitted to allocate, and the models that
+/// are loading, after idle copies have given way. The system cannot page out what is
+/// page-locked, so without that room the bytes are held on the heap.
+/// `DK_DISABLE_PINNED_OFFLOAD=1` says there is none.
+fn host_has_room_to_lock(admitted: &dinkster_hal::RequiredHostBytes) -> bool {
+    if admitted.bytes() == 0
+        || std::env::var("DK_DISABLE_PINNED_OFFLOAD").as_deref() == Ok("1")
+    {
+        return false;
+    }
+    let pool = dinkster_hal::HostRamPool::global();
+    // What the pool has admitted counts this buffer once, with every other admission.
+    let required = pool.required_bytes();
+    pool.compute_tier2_shortfall(required.saturating_add(pool.expected_load_bytes())) == 0
 }
 
 pub(crate) enum ContextPassKind<'a> {
@@ -401,12 +447,15 @@ pub struct BlockStreamer {
     num_resident: usize,
     resident_storage: ResidentStorage,
     stream_slots: Vec<VmmAllocation>,
-    host_slots: Option<[PinnedHostBuffer; 2]>,
-    offloaded_pinned: Option<(PinnedHostBuffer, Vec<(usize, usize)>)>,
-    offloaded_blobs: Vec<Vec<u8>>, // fallback when host RAM is too tight for `offloaded_pinned`
+    // The host pool counts every buffer the staging-slot streamer holds on the host: the two
+    // buffers blocks pass through, the blocks the device does not hold, and the parked mirror.
+    host_slots: Option<[AccountedHostBuffer; 2]>,
+    offloaded_pinned: Option<(AccountedHostBuffer, Vec<(usize, usize)>)>,
+    /// The blocks the device does not hold, when the host has no room to page-lock them.
+    offloaded_blobs: CountedBlobs,
     /// Full `0..num_blocks` 2 MiB hugepage pinned host mirror populated on first `park_to_pinned_host()`,
     /// enabling `< 0.2 ms` subsequent `cuMemUnmap` parks and zero-disk PCIe DMA `resume_from_pinned_host()`.
-    parked_mirror: Option<(PinnedHostBuffer, Vec<(usize, usize)>, bool)>,
+    parked_mirror: Option<(AccountedHostBuffer, Vec<(usize, usize)>, bool)>,
     dma_done: [GpuEvent; 3],
     compute_done: [GpuEvent; 3],
     graph_buckets: Vec<GraphBucket>,
@@ -423,6 +472,10 @@ pub struct BlockStreamer {
 
 impl BlockStreamer {
     pub fn uses_weight_arena(backend: &Arc<CudaBackend>) -> bool {
+        #[cfg(test)]
+        if tests::NO_WEIGHT_ARENA.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         !backend.computes_in_host_memory()
             && backend.pool().maps_pages(backend)
             && !backend.memory_telemetry().is_integrated
@@ -548,8 +601,8 @@ impl BlockStreamer {
             GpuEvent::new_on(backend)?,
         ];
         let mut ping_pong = [
-            PinnedHostBuffer::alloc(max_raw_cap)?,
-            PinnedHostBuffer::alloc(max_raw_cap)?,
+            AccountedHostBuffer::pinned(max_raw_cap)?,
+            AccountedHostBuffer::pinned(max_raw_cap)?,
         ];
 
         let dma_stream = backend.dma_stream();
@@ -580,7 +633,7 @@ impl BlockStreamer {
         }
 
         let mut offloaded_pinned = None;
-        let mut offloaded_blobs = Vec::new();
+        let mut offloaded_blobs = CountedBlobs::default();
         let mut need_host_slots = false;
 
         if num_resident < num_blocks {
@@ -594,12 +647,20 @@ impl BlockStreamer {
                 slice_layout.push((total_offload_cap, cap_i));
                 total_offload_cap += cap_i;
             }
-            let host_avail = available_host_ram_bytes();
-            let huge_opt = if total_offload_cap > 0 && host_avail >= total_offload_cap + (8 << 30) {
-                PinnedHostBuffer::alloc_huge_unpinned(total_offload_cap).ok()
+            // The model runs from these blocks on the host for as long as it is loaded, so
+            // idle copies give way to them.
+            let admitted = dinkster_hal::HostRamPool::global()
+                .admit_required(host_mapping_bytes(total_offload_cap));
+            let huge_opt = if total_offload_cap > 0 && host_has_room_to_lock(&admitted) {
+                PinnedHostBuffer::alloc_huge_unpinned(total_offload_cap)
+                    .ok()
+                    .map(AccountedHostBuffer::owned)
             } else {
                 None
             };
+            if let Some(pbuf) = &huge_opt {
+                admitted.note_allocated(pbuf.accounted_bytes());
+            }
 
             if let Some(mut pbuf) = huge_opt {
                 let base_addr = pbuf.as_mut_ptr() as usize;
@@ -667,11 +728,13 @@ impl BlockStreamer {
                     .into_par_iter()
                     .map(&pack_offloaded_vec)
                     .collect::<Result<Vec<_>>>()?;
-                offloaded_blobs.reserve(tail.len());
+                let mut blobs = Vec::with_capacity(tail.len());
                 for (sp, bl) in tail {
                     specs.push(sp);
-                    offloaded_blobs.push(bl);
+                    blobs.push(bl);
                 }
+                offloaded_blobs = CountedBlobs::new(blobs);
+                admitted.note_allocated(usize::MAX);
             }
         }
         backend.sync_dma()?;
@@ -1098,7 +1161,7 @@ impl BlockStreamer {
             stream_slots: Vec::new(),
             host_slots: None,
             offloaded_pinned: None,
-            offloaded_blobs: Vec::new(),
+            offloaded_blobs: CountedBlobs::default(),
             parked_mirror: None,
             dma_done: [
                 GpuEvent::new_on(backend)?,
@@ -1243,7 +1306,7 @@ impl BlockStreamer {
             stream_slots: Vec::new(),
             host_slots: None,
             offloaded_pinned: None,
-            offloaded_blobs: Vec::new(),
+            offloaded_blobs: CountedBlobs::default(),
             parked_mirror: None,
             dma_done,
             compute_done,
@@ -1852,7 +1915,7 @@ impl BlockStreamer {
                 stream_slots: Vec::new(),
                 host_slots: None,
                 offloaded_pinned: None,
-                offloaded_blobs: Vec::new(),
+                offloaded_blobs: CountedBlobs::default(),
                 parked_mirror: None,
                 dma_done: [
                     GpuEvent::new_on(backend)?,
@@ -1925,7 +1988,7 @@ impl BlockStreamer {
                 stream_slots: Vec::new(),
                 host_slots: None,
                 offloaded_pinned: None,
-                offloaded_blobs: Vec::new(),
+                offloaded_blobs: CountedBlobs::default(),
                 parked_mirror: None,
                 dma_done,
                 compute_done,
@@ -1944,8 +2007,8 @@ impl BlockStreamer {
             VmmAllocation::alloc(backend, max_block_aligned)?,
         ];
         let mut ping_pong = [
-            PinnedHostBuffer::alloc(max_block_raw_len)?,
-            PinnedHostBuffer::alloc(max_block_raw_len)?,
+            AccountedHostBuffer::pinned(max_block_raw_len)?,
+            AccountedHostBuffer::pinned(max_block_raw_len)?,
         ];
 
         let used_now = backend.allocated_vram_bytes();
@@ -2003,7 +2066,7 @@ impl BlockStreamer {
             stream_slots: final_stream_slots,
             host_slots: final_host_slots,
             offloaded_pinned: None,
-            offloaded_blobs: tail_blobs,
+            offloaded_blobs: CountedBlobs::new(tail_blobs),
             parked_mirror: None,
             dma_done,
             compute_done,
@@ -2057,7 +2120,7 @@ impl BlockStreamer {
                 stream_slots: Vec::new(),
                 host_slots: None,
                 offloaded_pinned: None,
-                offloaded_blobs: Vec::new(),
+                offloaded_blobs: CountedBlobs::default(),
                 parked_mirror: None,
                 dma_done,
                 compute_done,
@@ -2076,8 +2139,8 @@ impl BlockStreamer {
             VmmAllocation::alloc(backend, max_block_aligned)?,
         ];
         let mut ping_pong = [
-            PinnedHostBuffer::alloc(max_block_raw_len)?,
-            PinnedHostBuffer::alloc(max_block_raw_len)?,
+            AccountedHostBuffer::pinned(max_block_raw_len)?,
+            AccountedHostBuffer::pinned(max_block_raw_len)?,
         ];
 
         let used_now = backend.allocated_vram_bytes();
@@ -2131,7 +2194,7 @@ impl BlockStreamer {
             stream_slots: final_stream_slots,
             host_slots: final_host_slots,
             offloaded_pinned: None,
-            offloaded_blobs: tail_blobs,
+            offloaded_blobs: CountedBlobs::new(tail_blobs),
             parked_mirror: None,
             dma_done,
             compute_done,
@@ -2220,8 +2283,8 @@ impl BlockStreamer {
         ];
 
         let mut ping_pong = [
-            PinnedHostBuffer::alloc(max_raw_len)?,
-            PinnedHostBuffer::alloc(max_raw_len)?,
+            AccountedHostBuffer::pinned(max_raw_len)?,
+            AccountedHostBuffer::pinned(max_raw_len)?,
         ];
 
         let dma_stream = backend.dma_stream();
@@ -2254,7 +2317,7 @@ impl BlockStreamer {
             stream_slots,
             host_slots,
             offloaded_pinned: None,
-            offloaded_blobs: host_blobs,
+            offloaded_blobs: CountedBlobs::new(host_blobs),
             parked_mirror: None,
             dma_done,
             compute_done,
@@ -2777,7 +2840,7 @@ impl BlockStreamer {
     }
 
     #[inline]
-    fn pinned_tail(&self) -> Option<(&PinnedHostBuffer, &[(usize, usize)])> {
+    fn pinned_tail(&self) -> Option<(&AccountedHostBuffer, &[(usize, usize)])> {
         if let Some((pbuf, spans)) = &self.offloaded_pinned {
             if pbuf.is_registered() {
                 return Some((pbuf, spans.as_slice()));
@@ -2899,7 +2962,7 @@ impl BlockStreamer {
             self.stream_slots.clear();
             self.host_slots = None;
             self.offloaded_pinned = None;
-            self.offloaded_blobs.clear();
+            self.offloaded_blobs = CountedBlobs::default();
             *is_p = true;
             return Ok(freed_bytes + stem_freed);
         }
@@ -2913,7 +2976,14 @@ impl BlockStreamer {
             total_cap += (l + 255) & !255;
         }
 
-        let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total_cap.max(4096))?;
+        // Once the device memory goes the mirror is the only copy of the blocks, so idle
+        // copies give way to it.
+        let admitted =
+            dinkster_hal::HostRamPool::global().admit_required(host_mapping_bytes(total_cap));
+        let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total_cap.max(4096))
+            .map(AccountedHostBuffer::owned)?;
+        admitted.note_allocated(pbuf.accounted_bytes());
+        drop(admitted);
         let base_addr = pbuf.as_mut_ptr() as usize;
 
         // Fault 2 MiB hugepages in parallel across all CPU cores (and copy any host tail blocks at the same time).
@@ -2967,7 +3037,7 @@ impl BlockStreamer {
         // Release old offloaded tail buffers BEFORE registering `pbuf` so `g_pinned_host_bytes`
         // never temporarily double-counts both mirrors against the 35% WDDM/WSL2 pinned quota.
         self.offloaded_pinned = None;
-        self.offloaded_blobs.clear();
+        self.offloaded_blobs = CountedBlobs::default();
         self.host_slots = None;
         let is_uma = self.backend.memory_telemetry().is_integrated;
         if !is_uma {
@@ -3062,7 +3132,7 @@ impl BlockStreamer {
         self.stream_slots.clear();
         self.host_slots = None;
         self.offloaded_pinned = None;
-        self.offloaded_blobs.clear();
+        self.offloaded_blobs = CountedBlobs::default();
         self.parked_mirror = Some((pbuf, all_spans, true));
         Ok(freed_bytes + stem_freed)
     }
@@ -3307,8 +3377,8 @@ impl BlockStreamer {
         self.stream_slots = stream_slots;
         self.host_slots = if need_host_slots {
             Some([
-                PinnedHostBuffer::alloc(max_tail_raw)?,
-                PinnedHostBuffer::alloc(max_tail_raw)?,
+                AccountedHostBuffer::pinned(max_tail_raw)?,
+                AccountedHostBuffer::pinned(max_tail_raw)?,
             ])
         } else {
             None
@@ -3323,7 +3393,8 @@ impl BlockStreamer {
                     tail_spans.push((tail_cap, len_i));
                     tail_cap += (len_i + 255) & !255;
                 }
-                let mut tail_pbuf = PinnedHostBuffer::alloc_huge_unpinned(tail_cap.max(4096))?;
+                let mut tail_pbuf = PinnedHostBuffer::alloc_huge_unpinned(tail_cap.max(4096))
+                    .map(AccountedHostBuffer::owned)?;
                 let src_base = pbuf.as_slice().as_ptr();
                 let dst_base = tail_pbuf.as_mut_ptr();
                 for (ti, &(src_off, len_i)) in all_spans[new_res..].iter().enumerate() {
@@ -4694,10 +4765,124 @@ mod tests {
     use super::plan_arena_chunks;
     use super::*;
 
+    /// Has a device that maps pages treated as one that does not, so that its blocks are
+    /// held outside a weight arena. Set only with the device test guard held.
+    pub(super) static NO_WEIGHT_ARENA: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     fn block_pattern(i: usize, len: usize) -> Vec<u8> {
         (0..len)
             .map(|j| ((i * 131 + j * 7 + j / 4099) % 251) as u8)
             .collect()
+    }
+
+    /// A model held outside a weight arena, as on a device that does not map pages, keeps
+    /// on the host the blocks the device has no room for and two buffers they pass
+    /// through, and a mirror of every block while it is parked. The pool counts each of
+    /// these for as long as it is held, and nothing stays admitted once they are made.
+    /// The blocks are page-locked in one buffer where the pool has room beside its floor,
+    /// and held on the heap where it has none.
+    #[test]
+    fn a_model_outside_a_weight_arena_has_its_host_memory_counted_by_the_pool() {
+        use std::sync::atomic::Ordering;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_WEIGHT_ARENA.store(false, Ordering::Relaxed);
+                dinkster_hal::HostRamPool::global().set_explicit_cap_bytes(None);
+            }
+        }
+        let _restore = Restore;
+        NO_WEIGHT_ARENA.store(true, Ordering::Relaxed);
+
+        let mib = 1usize << 20;
+        // Blocks that do not fill whole pages, so that a buffer maps more than they hold.
+        let (blocks, block) = (8usize, 16 * mib + 4096);
+        let lens = vec![block; blocks];
+        let build = |be: &Arc<CudaBackend>| {
+            BlockStreamer::build_streaming_with_caps(
+                be,
+                &lens,
+                0,
+                |i, w: &mut SliceBlobWriter<'_>| {
+                    w.push_aligned(&block_pattern(i, block));
+                    Ok(())
+                },
+                |i| Ok(((), block_pattern(i, block))),
+            )
+            .unwrap()
+            .1
+        };
+        let pool = dinkster_hal::HostRamPool::global();
+        let (held, admitted) = (pool.held_bytes(), pool.required_bytes());
+        // Mappings are made of whole pages, of up to 2 MiB.
+        let counts = |bytes: usize| {
+            let counted = pool.held_bytes() - held;
+            assert!(counted >= bytes && counted <= bytes + 3 * 2 * mib, "{counted} for {bytes}");
+        };
+        // Room on the device for three blocks and the two a block passes through.
+        let base = be.allocated_vram_bytes();
+        let on_device = block.next_multiple_of(be.vmm_granularity());
+        be.set_budget_bytes(base + 5 * on_device);
+
+        let mut s = build(&be);
+        assert!(matches!(s.resident_storage, ResidentStorage::VarArena { .. }));
+        assert_eq!(s.num_resident(), 3);
+        let off_device = (blocks - 3) * block;
+        assert!(s.offloaded_pinned.is_some() && s.offloaded_blobs.is_empty());
+        let slots = if s.host_slots.is_some() { 2 * block } else { 0 };
+        counts(off_device + slots);
+        assert_eq!(pool.required_bytes(), admitted);
+        assert_pass_reads_every_block(&mut s, &lens);
+        s.park_to_pinned_host().unwrap();
+        // The mirror holds the blocks that were on the device at the size they had there.
+        counts(3 * on_device + off_device);
+        assert_eq!(pool.required_bytes(), admitted);
+        s.resume_from_pinned_host(0).unwrap();
+        assert_pass_reads_every_block(&mut s, &lens);
+        drop(s);
+        assert_eq!(pool.held_bytes(), held);
+
+        // With no room to page-lock them, the blocks are held on the heap.
+        pool.set_explicit_cap_bytes(Some(held + 4096));
+        let mut s = build(&be);
+        assert_eq!(s.num_resident(), 3);
+        assert!(s.offloaded_pinned.is_none() && s.offloaded_blobs.len() == blocks - 3);
+        counts(off_device + 2 * block);
+        assert_eq!(pool.required_bytes(), admitted);
+        assert_pass_reads_every_block(&mut s, &lens);
+        drop(s);
+        assert_eq!(pool.held_bytes(), held);
+
+        // The blocks are page-locked exactly when the pages their buffer maps fit beside
+        // the two buffers a block passes through and what other running work was admitted
+        // to allocate.
+        let slot = AccountedHostBuffer::pinned(block).unwrap().accounted_bytes();
+        let mapping = off_device.next_multiple_of(2 * mib);
+        assert!(mapping > off_device);
+        let fits = held + 2 * slot + admitted + pool.expected_load_bytes() + mapping;
+        let locks = |cap: usize| {
+            pool.set_explicit_cap_bytes(Some(cap));
+            let before = pool.required_bytes();
+            let s = build(&be);
+            assert_eq!(pool.required_bytes(), before);
+            s.offloaded_pinned.is_some()
+        };
+        assert!(locks(fits));
+        assert!(!locks(fits - 1));
+        let other = pool.admit_required(4096);
+        assert!(!locks(fits));
+        assert!(locks(fits + 4096));
+        drop(other);
+        assert_eq!((pool.held_bytes(), pool.required_bytes()), (held, admitted));
     }
 
     /// Runs one pass and checks that every block, read at the address its run is given, holds
