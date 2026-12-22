@@ -2126,10 +2126,12 @@ impl VmmRing {
             let handle = pool
                 .map_new(backend, at, page_bytes, PoolUse::WeightRing)
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "a {:.0} MiB ring was refused at page {i} of {pages}: {e}",
+                    // The cause stays what it is: a caller tells a device with no room
+                    // (`DeviceMemoryRefused`) from a call that failed.
+                    e.context(format!(
+                        "a {:.0} MiB ring was refused at page {i} of {pages}",
                         len as f64 / (1024.0 * 1024.0)
-                    )
+                    ))
                 })?;
             ring.handles.push(handle);
         }

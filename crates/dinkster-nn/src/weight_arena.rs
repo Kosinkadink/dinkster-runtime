@@ -1574,11 +1574,6 @@ impl WeightArena {
                 self.parked = true;
                 return Err(err);
             }
-            if self.parked && self.held_bytes() != 0 {
-                // The device could not finish what the placement had queued when it stopped,
-                // and has now: what it left mapped holds no weights.
-                self.release_all();
-            }
             let next = unplaced
                 .refused
                 .as_ref()
@@ -1727,8 +1722,7 @@ impl WeightArena {
                 self.place_by_op(plan.ring_pages)
             })();
             if let Err(unplaced) = placed {
-                self.unmap_placement(&before);
-                return Err(unplaced);
+                return Err(self.unmap_placement(&before, unplaced));
             }
             if let Some(ctrl) = self.static_lora.as_mut() {
                 if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
@@ -1786,13 +1780,11 @@ impl WeightArena {
             .try_for_each(|i| self.map_prefix(i, target[i]))
             .and_then(|()| self.place_tails(plan));
         if let Err(error) = mapped {
-            let refused = self.refused(error);
-            self.unmap_placement(&before);
-            return Err(refused);
+            let unplaced = self.stopped_mapping(error);
+            return Err(self.unmap_placement(&before, unplaced));
         }
         if let Err(error) = self.load_placed(&before, needed_host) {
-            self.unmap_placement(&before);
-            return Err(Unplaced::failed(error));
+            return Err(self.unmap_placement(&before, Unplaced::failed(error)));
         }
         if self.trace.is_some() {
             let resident: usize = self.prefix.iter().sum();
@@ -1865,9 +1857,15 @@ impl WeightArena {
         Ok(())
     }
 
-    /// A placement the device refused memory for, read while what the placement did map is
-    /// still mapped: unmapping lets the system report an idle budget again.
-    fn refused(&self, error: anyhow::Error) -> Unplaced {
+    /// A placement that stopped at `error` from a mapping. It counts as refused only when
+    /// `error` says the device or the budget has no room (`DeviceMemoryRefused`): a mapping
+    /// or access call that failed says nothing about room, and is not tried again smaller.
+    /// The readings are taken while what the placement did map is still mapped: unmapping
+    /// lets the system report an idle budget again.
+    fn stopped_mapping(&self, error: anyhow::Error) -> Unplaced {
+        if !error.is::<dinkster_hal::DeviceMemoryRefused>() {
+            return Unplaced::failed(error);
+        }
         let telemetry = self.backend.memory_telemetry();
         Unplaced {
             error,
@@ -1882,13 +1880,18 @@ impl WeightArena {
     /// Takes back what a placement that stopped part way mapped: each block's resident
     /// part beyond `before`, the ring, and what streaming by operation kept. Mapped memory
     /// holds no weights until the load queued for it completes, so none of it outlives the
-    /// placement, where a later save could copy it to the host as weights. When the device
-    /// cannot finish what was queued the mappings stay and the arena counts as parked, so
-    /// that nothing reads or saves them; `resume` discards them.
-    fn unmap_placement(&mut self, before: &[usize]) {
-        if self.backend.sync_dma().is_err() {
+    /// placement, where a later save could copy it to the host as weights. Returns why the
+    /// placement stopped. When the device cannot finish what was queued, that failure is
+    /// what is returned, and no smaller placement follows it: the mappings stay and the
+    /// arena counts as parked, so that nothing reads or saves them, until `resume`
+    /// discards them.
+    fn unmap_placement(&mut self, before: &[usize], unplaced: Unplaced) -> Unplaced {
+        if let Err(wait) = self.backend.sync_dma() {
             self.parked = true;
-            return;
+            return Unplaced::failed(wait.context(format!(
+                "the device did not finish a placement that stopped: {:#}",
+                unplaced.error
+            )));
         }
         self.clear_ring();
         for (i, &kept) in before.iter().enumerate() {
@@ -1915,6 +1918,7 @@ impl WeightArena {
                 }
             }
         }
+        unplaced
     }
 
     #[inline]
@@ -2103,11 +2107,14 @@ impl WeightArena {
         let total = self.total_bytes();
         let plan = self.plan(total)?;
         if let Err(unplaced) = self.apply(plan, total) {
-            if self.backend.sync_all().is_ok() {
-                self.park_unplaced();
-            } else {
+            if let Err(wait) = self.backend.sync_all() {
                 self.parked = true;
+                return Err(wait.context(format!(
+                    "the device did not finish a placement that stopped: {:#}",
+                    unplaced.error
+                )));
             }
+            self.park_unplaced();
             return Err(unplaced.error);
         }
         self.backend.sync_dma()
@@ -2135,7 +2142,7 @@ impl WeightArena {
         // pages with their block instead of repacking it at every refit.
         let defer_fixed = self.stages_blocks() && self.static_lora.is_none();
         let ring = VmmRing::alloc(&self.backend, ring_pages * small, small)
-            .map_err(|error| self.refused(error))?;
+            .map_err(|error| self.stopped_mapping(error))?;
         self.ring = Some(ring);
         let mut first = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
@@ -2151,7 +2158,7 @@ impl WeightArena {
                 let q = (p..k.len()).find(|&j| k[j] != k[p]).unwrap_or(k.len());
                 let at = self.dev[i].0 + p * small;
                 if k[p] {
-                    self.range.map(at, (q - p) * small).map_err(|error| self.refused(error))?;
+                    self.range.map(at, (q - p) * small).map_err(|error| self.stopped_mapping(error))?;
                     kept_spans.push(at);
                     if defer_fixed {
                         pending.push((p * small, q * small));
@@ -2162,7 +2169,7 @@ impl WeightArena {
                     let ring = self.ring.as_ref().unwrap();
                     self.range
                         .map_ring_pages(at, ring, (at_ring + p) % ring_pages, q - p)
-                        .map_err(|error| self.refused(error))?;
+                        .map_err(|error| self.stopped_mapping(error))?;
                 }
                 p = q;
             }
