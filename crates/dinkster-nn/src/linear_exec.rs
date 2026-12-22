@@ -573,41 +573,12 @@ unsafe fn gemm_target(
     }
 }
 
+/// `gemm_float_beta` for a dense weight matrix and for a column tile of a decoded one: the
+/// plan (`column_tile_gemm_code`) rounds a BF16 output once, after the whole dot product and
+/// `beta * c`, where the type's default plan may round partial sums along `k` and so lose
+/// what the next partial sum would keep. `f32_ws` is `gemm_float_beta`'s.
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_column_tile(
-    backend: &CudaBackend,
-    a: *const c_void,
-    b: *const c_void,
-    bias: *const c_void,
-    tile: *mut c_void,
-    m: usize,
-    cols: usize,
-    k: usize,
-    dtype: DType,
-    beta: f32,
-) -> Result<()> {
-    if beta != 0.0 && !bias.is_null() {
-        return gemm_float_beta(backend, a, b, bias, tile, m, cols, k, dtype, beta, None);
-    }
-    backend.gemm_float_plan_raw(
-        a,
-        b,
-        bias,
-        tile,
-        m,
-        cols,
-        k,
-        backend.column_tile_gemm_code(dtype),
-        1.0,
-        beta,
-    )
-}
-
-/// `gemm_float_beta` for a dense weight matrix: the plan (`column_tile_gemm_code`) rounds a
-/// BF16 output once, after the whole dot product and `beta * c`, where the type's default
-/// plan may round partial sums along `k` and so lose what the next partial sum would keep.
-#[allow(clippy::too_many_arguments)]
-unsafe fn gemm_dense(
+unsafe fn gemm_round_once(
     backend: &CudaBackend,
     a: *const c_void,
     b: *const c_void,
@@ -1330,7 +1301,7 @@ unsafe fn exec_linear_row_tiles(
                 bail!("the fused int8 kernel refused a tile of {rn} rows");
             }
         } else {
-            gemm_dense(
+            gemm_round_once(
                 backend,
                 x_eff,
                 w_tile,
@@ -2559,7 +2530,7 @@ pub unsafe fn exec_linear(
             };
 
             match epilogue {
-                EpilogueMode::None => gemm_dense(
+                EpilogueMode::None => gemm_round_once(
                     backend, x_eff, w_ptr, b_ptr, out, m, n, k, *dtype, 0.0, None,
                 ),
                 EpilogueMode::AddBeforeRound => {
@@ -2571,13 +2542,13 @@ pub unsafe fn exec_linear(
                         m * n * dtype.byte_size(),
                         stream,
                     )?;
-                    gemm_dense(
+                    gemm_round_once(
                         backend, x_eff, w_ptr, b_ptr, dst, m, n, k, *dtype, beta, None,
                     )
                 }
                 EpilogueMode::AddResidual => {
                     if out == residual_in_out && b_ptr.is_null() {
-                        gemm_dense(
+                        gemm_round_once(
                             backend,
                             x_eff,
                             w_ptr,
@@ -2591,7 +2562,7 @@ pub unsafe fn exec_linear(
                             None,
                         )
                     } else {
-                        gemm_dense(
+                        gemm_round_once(
                             backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
                         )?;
                         if out != residual_in_out {
@@ -2627,7 +2598,7 @@ pub unsafe fn exec_linear(
                     }
                 }
                 EpilogueMode::SegmentedGate => {
-                    gemm_dense(
+                    gemm_round_once(
                         backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
                     )?;
                     if out != residual_in_out {
@@ -2650,7 +2621,7 @@ pub unsafe fn exec_linear(
                     Ok(())
                 }
                 EpilogueMode::UniformGateBf16 => {
-                    gemm_dense(
+                    gemm_round_once(
                         backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
                     )?;
                     if out != residual_in_out {
@@ -2672,7 +2643,7 @@ pub unsafe fn exec_linear(
                     Ok(())
                 }
                 EpilogueMode::ChannelScale => {
-                    gemm_dense(
+                    gemm_round_once(
                         backend, x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 0.0, None,
                     )?;
                     if out != residual_in_out {
@@ -2872,7 +2843,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_column_tile(
+                    gemm_round_once(
                         backend,
                         x_eff,
                         tile_w_buf as *const c_void,
@@ -2883,6 +2854,7 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -3180,7 +3152,7 @@ pub unsafe fn exec_linear(
                         if beta != 0.0 {
                             load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                         }
-                        gemm_column_tile(
+                        gemm_round_once(
                             backend,
                             x_eff,
                             tile_w_buf as *const c_void,
@@ -3191,6 +3163,7 @@ pub unsafe fn exec_linear(
                             k,
                             act_dtype,
                             beta,
+                            None,
                         )?;
                         dk_copy_2d_strided_bf16(
                             tile_out_buf as *const c_void,
@@ -3341,7 +3314,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_column_tile(
+                    gemm_round_once(
                         backend,
                         x_eff,
                         tile_w_buf as *const c_void,
@@ -3352,6 +3325,7 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -3760,7 +3734,7 @@ pub unsafe fn exec_linear(
                     if beta != 0.0 {
                         load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
                     }
-                    gemm_column_tile(
+                    gemm_round_once(
                         backend,
                         x_for_main,
                         tile_w_buf as *const c_void,
@@ -3771,6 +3745,7 @@ pub unsafe fn exec_linear(
                         k,
                         act_dtype,
                         beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
