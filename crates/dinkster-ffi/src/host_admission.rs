@@ -38,7 +38,7 @@ struct AdmissionSpec {
 pub struct DkHostAdmission {
     _weights: Option<HostWeightHold>,
     _factors: HostWeightHold,
-    _schedule: Option<H3ScheduleHold>,
+    schedule: Option<H3ScheduleHold>,
     required: RequiredHostBytes,
     kept: Mutex<Kept>,
 }
@@ -52,8 +52,13 @@ struct Kept {
 
 impl DkHostAdmission {
     /// Stops counting what `owners` have come to hold since the call was admitted. The
-    /// blocks a rank packs and the call's own buffers come and go, and stay counted.
+    /// blocks a rank packs and the call's own buffers come and go, and stay counted. A
+    /// schedule admitted before its model was loaded reserves its rows on the model's
+    /// row bank here.
     fn loaded(&self, owners: &Owners) -> usize {
+        if let Some(schedule) = &self.schedule {
+            schedule.loaded(owners);
+        }
         let mut kept = self.kept.lock().unwrap();
         let mut grown = 0;
         for owner in owners {
@@ -115,7 +120,7 @@ fn admit_demand(
         Some(schedule) if demand.schedule.0 > 0 => {
             let kind = dinkster_samplers::SamplerKind::from_name(&schedule.sampler)?;
             let (hold, request) =
-                H3ScheduleHold::reserve(owners.into_iter(), None, schedule.steps, kind, size, demand.schedule.0)?;
+                H3ScheduleHold::reserve(owners.into_iter(), schedule.steps, kind, size, demand.schedule.0)?;
             let rows = hold.missing_row_bytes;
             if hold.projection_bytes > 0 {
                 staged = demand.schedule.1;
@@ -145,7 +150,7 @@ fn admit_demand(
     let admission = DkHostAdmission {
         _weights: weight_hold,
         _factors: factor_hold,
-        _schedule: schedule_hold,
+        schedule: schedule_hold,
         required: HostRamPool::global().admit_required(required),
         kept: Mutex::new(Kept { uncounted: needed - demand.transient - packing, seen }),
     };
@@ -318,7 +323,7 @@ mod tests {
         let admission = DkHostAdmission {
             _weights: None,
             _factors: HostWeightHold::default(),
-            _schedule: None,
+            schedule: None,
             required: pool.admit_required(10 * MIB),
             kept: Mutex::new(Kept {
                 uncounted: 6 * MIB,
