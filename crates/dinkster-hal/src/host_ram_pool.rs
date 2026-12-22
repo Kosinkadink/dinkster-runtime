@@ -1158,6 +1158,42 @@ mod tests {
         restore(pool);
     }
 
+    /// A cap and the system's available memory are each honored whatever room the other
+    /// leaves: an optional copy needs room under both.
+    #[test]
+    fn an_optional_copy_needs_room_under_the_cap_and_in_available_memory() {
+        let guard = crate::device_test_guard();
+        let pool = HostRamPool::global();
+        let total = query_os_host_memory_snapshot().total_bytes;
+        if total == 0 {
+            // The system does not say what it has: only a cap can be honored.
+            return;
+        }
+        pool.set_high_ram(false);
+        let idle = Copies::holding(8 * MIB);
+        let busy = Copies::holding(4 * MIB);
+        busy.running.store(true, Ordering::Release);
+
+        // The cap has room, and the floor is more memory than the machine has.
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + 64 * MIB));
+        pool.set_headroom_bytes(Some(total));
+        assert!(!pool.admit_optional(MIB, usize::MAX), "a copy was kept under the floor");
+        assert_eq!(pool.optional_room_bytes(), 0);
+        // Required work is not refused; idle copies give way to it.
+        let required = pool.admit_required(MIB);
+        assert_eq!((idle.held(), busy.held()), (0, 4 * MIB));
+        drop(required);
+
+        // The platform's floor again, and a cap with no room.
+        pool.set_headroom_bytes(None);
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
+        assert!(!pool.admit_optional(MIB, usize::MAX), "a copy was kept past the cap");
+        assert_eq!(pool.optional_room_bytes(), 0);
+
+        pool.set_explicit_cap_bytes(None);
+        drop(guard);
+    }
+
     #[test]
     fn the_running_model_displaces_idle_copies_of_others_and_never_copies_in_use() {
         let (_guard, pool) = pool_with_room(0);
