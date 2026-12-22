@@ -123,7 +123,8 @@ impl AccountedHostBuffer {
         Ok(Self::owned(buf))
     }
 
-    fn owned(buf: PinnedHostBuffer) -> Self {
+    /// Counts `buf` in the pool from here until it is dropped, whoever holds it meanwhile.
+    pub(crate) fn owned(buf: PinnedHostBuffer) -> Self {
         let accounted_bytes = buf.host_mapped_bytes();
         HostRamPool::global().note_alloc(accounted_bytes);
         Self {
@@ -610,6 +611,16 @@ impl SharedHostWeights {
     }
 
     pub fn set_host_tail(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+        self.set_accounted_tail(i, start, len, AccountedHostBuffer::owned(buf));
+    }
+
+    pub(crate) fn set_accounted_tail(
+        &self,
+        i: usize,
+        start: usize,
+        len: usize,
+        buf: AccountedHostBuffer,
+    ) {
         let mut slot = self.blocks[i].lock().unwrap();
         if slot.packed_len < start + len {
             slot.packed_len = start + len;
@@ -620,7 +631,7 @@ impl SharedHostWeights {
         slot.pieces = vec![SharedHostPiece {
             start,
             len,
-            buf: AccountedHostBuffer::new(buf),
+            buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
     }
@@ -2225,6 +2236,125 @@ mod tests {
         pool.set_explicit_cap_bytes(None);
         assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
         assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, blocks * block));
+        drop((host, model));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A model on a backend with a budget holds its blocks on the device and no copy of
+    /// them on the host. Asked for part of its device memory, it gives that much back and
+    /// keeps its other blocks where they are, so only the blocks that left are read from
+    /// the checkpoint again.
+    #[test]
+    fn a_model_with_no_host_copies_gives_back_only_the_device_memory_asked_for() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        // Blocks large enough that the ring a streamed block passes through leaves room
+        // for others to stay.
+        let (blocks, block) = (8usize, 40 << 20);
+        let ckpt = make_temp_ckpt("gives_back_part", blocks, block, 0x61);
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        // Room for the buffer a block is packed in, and for no copy.
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + block));
+        let (_, mut model) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.gives_back_part", &vec![block; blocks], 0, |st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        ).unwrap();
+        let host = model.shared_host_weights().unwrap();
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+        let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
+
+        pool.reset_stats();
+        assert!(be.reclaim_vram(2 * block, true) >= 2 * block);
+        let stayed = model.num_resident();
+        assert!(stayed > 0 && stayed < blocks, "{stayed} of {blocks} blocks stayed on the device");
+        assert_eq!((host.held_host_bytes(), pool.stats().tier2_reload_events), (0, 0));
+        assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
+        assert_eq!(pool.stats().tier2_reload_events, blocks - stayed);
+        pool.set_explicit_cap_bytes(None);
+        drop((host, model));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A load on a backend with no budget packs its blocks through buffers the pool
+    /// counts while they live. One is always made. The others are made while the pool
+    /// has room for them and are given up, once the device has read them, when it has
+    /// none left; the load then finishes through the one that remains.
+    #[test]
+    fn a_load_packs_through_the_buffers_the_pool_has_room_for_and_always_through_one() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        // Blocks small enough that two buffers leave no room for the buffers a checkpoint
+        // is read through, which the pool counts as well.
+        let (blocks, block) = (16usize, 2 << 20);
+        let ckpt = make_temp_ckpt("pack_buffers", blocks, block, 0x47);
+        let pool = HostRamPool::global();
+        let base = pool.held_bytes();
+        // Room for two buffers, and not for a copy of every block.
+        pool.set_explicit_cap_bytes(Some(base + 2 * block));
+        pool.reset_stats();
+        let held_at_last_block = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&held_at_last_block);
+        let (_, mut model) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.pack_buffers", &vec![block; blocks], 0, move |st, i, sw| {
+                let pool = HostRamPool::global();
+                if i == 4 {
+                    // The room goes while the load is under way.
+                    pool.set_explicit_cap_bytes(Some(base + 4096));
+                }
+                if i == blocks - 1 {
+                    seen.store(pool.held_bytes(), Ordering::Release);
+                }
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(pool.stats().peak_held_host_bytes - base, 2 * block);
+        assert_eq!(held_at_last_block.load(Ordering::Acquire) - base, block);
+        let host = model.shared_host_weights().unwrap();
+        assert_eq!(
+            (model.num_resident(), host.held_host_bytes(), pool.held_bytes()),
+            (blocks, 0, base)
+        );
+        let read = read_back_all_blocks(&be, &mut model, block).unwrap();
+        assert_eq!(read[blocks - 1][251], (15u8.wrapping_mul(37)) ^ 0x47);
+
+        // A pool with no room at all still gives a load its one buffer, whether the load
+        // is the checkpoint's first or joins a model that is already loaded from it.
+        let load = |role: &str| {
+            pool.reset_stats();
+            let (_, mut model) = BlockStreamer::build_streaming_from_checkpoint(
+                &be, &ckpt, role, &vec![block; blocks], 0, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap();
+            let peak = pool.stats().peak_held_host_bytes - base;
+            assert_eq!((model.num_resident(), pool.held_bytes()), (blocks, base));
+            assert_eq!(read, read_back_all_blocks(&be, &mut model, block).unwrap());
+            peak
+        };
+        assert_eq!(load("test.pack_buffers.no_room"), block);
+        assert_eq!(load("test.pack_buffers"), block);
+        pool.set_explicit_cap_bytes(Some(base + 2 * block));
+        assert_eq!(load("test.pack_buffers"), 2 * block);
+        pool.set_explicit_cap_bytes(None);
         drop((host, model));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();

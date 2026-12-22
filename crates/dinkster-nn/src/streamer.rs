@@ -968,7 +968,7 @@ impl BlockStreamer {
         // Any tail needed for streaming on `backend` goes into `cached.host` (`1x` shared across
         // all GPUs). Any prefix that is resident on `backend` AND has no tail (`!has_tail`) does
         // NOT pollute `cached.host` if `cached.host` did not already hold it: we stream-pack it
-        // straight onto `backend` through a `2 x max_cap` ping-pong buffer (`0` extra host RAM!).
+        // straight onto `backend` through the pack buffers, which keep no host copy.
         let mut tail_reqs: Vec<(usize, usize, usize)> = Vec::new();
         let mut direct_dev_only: Vec<usize> = Vec::new();
         let mut copy_from_shared_prefix: Vec<usize> = Vec::new();
@@ -1040,16 +1040,23 @@ impl BlockStreamer {
                 direct_dev_only.len(),
                 max_cap,
             )?;
-            let n_pp = ping_pong.len();
-            let mut done = Vec::with_capacity(n_pp);
-            for _ in 0..n_pp {
-                done.push(GpuEvent::new_on(backend)?);
+            let mut done = Vec::with_capacity(ping_pong.len());
+            for _ in 0..ping_pong.len() {
+                done.push((GpuEvent::new_on(backend)?, false));
             }
             let dma_stream = backend.dma_stream();
             for (n, &idx) in direct_dev_only.iter().enumerate() {
-                let p = n % n_pp;
-                if n >= n_pp {
-                    done[p].synchronize()?;
+                // All buffers but one go when the pool has no room left for them, once
+                // the device has read them.
+                if ping_pong.len() > 1
+                    && dinkster_hal::HostRamPool::global().optional_room_bytes() == 0
+                {
+                    backend.sync_dma()?;
+                    ping_pong.truncate(1);
+                }
+                let p = n % ping_pong.len();
+                if done[p].1 {
+                    done[p].0.synchronize()?;
                 }
                 let cap_i = block_caps_bytes[idx];
                 let written_len = {
@@ -1064,7 +1071,8 @@ impl BlockStreamer {
                     dma_stream,
                     is_reg,
                 )?;
-                done[p].record(dma_stream)?;
+                done[p].0.record(dma_stream)?;
+                done[p].1 = true;
             }
             drop(st);
             dinkster_safetensors::release_open_file_pages();
@@ -1181,7 +1189,9 @@ impl BlockStreamer {
         // that fills them is not.
         let mut bufs = block_caps_bytes
             .iter()
-            .map(|&cap| PinnedHostBuffer::alloc_huge_unpinned(cap.max(4096)))
+            .map(|&cap| {
+                PinnedHostBuffer::alloc_huge_unpinned(cap.max(4096)).map(AccountedHostBuffer::owned)
+            })
             .collect::<Result<Vec<_>>>()?;
         // File pages of weights already packed are dropped as the load goes, so the process
         // does not hold the checkpoint file beside its packed copy.
@@ -1196,7 +1206,7 @@ impl BlockStreamer {
                 let sp = pack_into_pinned(idx, &mut sw)?;
                 let len = sw.len();
                 drop(sw);
-                buf.give_back_unused(len);
+                buf.inner_mut().give_back_unused(len);
                 if packed_since_release.fetch_add(len, Relaxed) + len >= release_every {
                     packed_since_release.store(0, Relaxed);
                     dinkster_safetensors::release_open_file_pages();
@@ -1207,7 +1217,7 @@ impl BlockStreamer {
         dinkster_safetensors::release_open_file_pages();
         let mut specs = Vec::with_capacity(num_blocks);
         for (idx, ((sp, len), buf)) in packed.into_iter().zip(bufs).enumerate() {
-            host.set_host_block(idx, len, buf);
+            host.set_accounted_block(idx, len, buf);
             specs.push(sp);
         }
         Ok(Some((specs, Self::from_host_blocks(backend, host)?)))
@@ -1424,14 +1434,17 @@ impl BlockStreamer {
                 }
             }
         };
-        let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
+        // Every buffer a block is packed in is counted by the pool from the moment it is
+        // made, and once: one that stays as the block's host copy is handed over as it is.
+        let pack_streamed = || -> Result<Vec<(usize, Spec, AccountedHostBuffer, usize)>> {
             streamed_idx
                 .par_iter()
                 .map(|&idx| {
                     // Allocation captures the worker thread's driver for later pin and unpin.
                     backend.bind_thread();
-                    let mut buf =
-                        PinnedHostBuffer::alloc_huge_unpinned(block_caps_bytes[idx].max(4096))?;
+                    let mut buf = AccountedHostBuffer::owned(PinnedHostBuffer::alloc_huge_unpinned(
+                        block_caps_bytes[idx].max(4096),
+                    )?);
                     let (sp, len, shapes) = {
                         let mut sw =
                             SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
@@ -1456,7 +1469,7 @@ impl BlockStreamer {
         // a model as it parks took 1.8 s of the 2.3 s a 13 GiB text encoder needed to leave.
         // A copy that duplicates what the device holds is the first thing `HostRamPool` drops
         // when memory runs short.
-        type HostPart = Option<(PinnedHostBuffer, Option<usize>)>;
+        type HostPart = Option<(AccountedHostBuffer, Option<usize>)>;
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
                 let mut packed = Vec::with_capacity(num_blocks);
@@ -1527,7 +1540,7 @@ impl BlockStreamer {
             // device has their bytes, or a block's own buffer with the block's place in
             // `res_indices`.
             let (free_tx, free_rx) =
-                std::sync::mpsc::sync_channel::<(usize, PinnedHostBuffer)>(n_pp);
+                std::sync::mpsc::sync_channel::<(usize, AccountedHostBuffer)>(n_pp);
             for (slot_id, buf) in staging.into_iter().enumerate() {
                 let _ = free_tx.send((slot_id, buf));
             }
@@ -1537,7 +1550,7 @@ impl BlockStreamer {
             let make_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
             type PackedSlot<S> = Result<(
                 usize,
-                PinnedHostBuffer,
+                AccountedHostBuffer,
                 usize,
                 S,
                 usize,
@@ -1611,7 +1624,7 @@ impl BlockStreamer {
                                     shared_host,
                                     block_caps_bytes[idx],
                                 ) {
-                                    Ok(buf) => buf,
+                                    Ok(buf) => AccountedHostBuffer::owned(buf),
                                     Err(e) => {
                                         make_err.lock().unwrap().get_or_insert(e);
                                         stop_making.store(true, Relaxed);
@@ -1640,9 +1653,12 @@ impl BlockStreamer {
                 let free_tx = (!keeps_host_copies).then_some(free_tx);
 
                 let dma_stream = backend.dma_stream();
-                let mut in_flight: std::collections::VecDeque<(usize, PinnedHostBuffer)> =
+                let mut in_flight: std::collections::VecDeque<(usize, AccountedHostBuffer)> =
                     std::collections::VecDeque::with_capacity(n_pp);
-                let max_in_flight = if n_pp >= 3 { 2usize } else { 1usize };
+                // Staging buffers still in use. All but one are there to pack blocks side by
+                // side, and are given up when the pool has no room left for them.
+                let mut live_staging = n_pp;
+                let mut packed_since_asked = 0usize;
                 let mut out = Vec::with_capacity(total_res);
                 let mut consumer_err: Option<anyhow::Error> = None;
 
@@ -1667,7 +1683,9 @@ impl BlockStreamer {
                     let is_reg = buf.is_registered();
                     let (resident, has_tail) = placed[idx];
                     let tail = if !keeps_host_copies && has_tail && written_len > resident {
-                        match PinnedHostBuffer::alloc_huge_unpinned(written_len - resident) {
+                        match PinnedHostBuffer::alloc_huge_unpinned(written_len - resident)
+                            .map(AccountedHostBuffer::owned)
+                        {
                             Ok(mut t) => {
                                 par_copy_bytes(
                                     &mut t.as_mut_slice()[..written_len - resident],
@@ -1705,13 +1723,28 @@ impl BlockStreamer {
                     }
                     out.push((idx, sp, tail));
                     in_flight.push_back((slot_id, buf));
-                    if in_flight.len() >= max_in_flight {
-                        let ( recycle_id, recycle_buf) = in_flight.pop_front().unwrap();
+                    packed_since_asked += written_len;
+                    // With three buffers or more one copy stays under way while the next
+                    // is queued; with fewer, a buffer goes back as soon as it is read.
+                    while in_flight.len() >= if live_staging >= 3 { 2 } else { 1 } {
+                        let (recycle_id, recycle_buf) = in_flight.pop_front().unwrap();
                         if let Err(e) = done[recycle_id].synchronize() {
                             consumer_err = Some(e);
                             break;
                         }
+                        // The device has read the buffer, so it can go. The pool is asked
+                        // once for every buffer's worth of blocks packed.
+                        if live_staging > 1 && packed_since_asked >= max_raw_cap {
+                            packed_since_asked = 0;
+                            if dinkster_hal::HostRamPool::global().optional_room_bytes() == 0 {
+                                live_staging -= 1;
+                                continue;
+                            }
+                        }
                         let _ = free_tx.send((recycle_id, recycle_buf));
+                    }
+                    if consumer_err.is_some() {
+                        break;
                     }
                 }
                 // Wait for any remaining in-flight DMA copies before dropping staging buffers, and
@@ -1752,7 +1785,7 @@ impl BlockStreamer {
         let mut slots: Vec<Option<Spec>> = (0..num_blocks).map(|_| None).collect();
         // Page-locking a buffer takes from tens of milliseconds to over a second, so the
         // buffers are locked side by side, each thread bound to the device context.
-        let mut host_bufs: Vec<(usize, PinnedHostBuffer, Option<usize>)> = Vec::new();
+        let mut host_bufs: Vec<(usize, AccountedHostBuffer, Option<usize>)> = Vec::new();
         let mut kept_host_bytes = 0usize;
         for (idx, sp, host_part) in res_packed {
             slots[idx] = Some(sp);
@@ -1766,9 +1799,9 @@ impl BlockStreamer {
             host_bufs.push((idx, buf, Some(len)));
         }
         let shared_host_for_reg = Arc::clone(arena.shared_host());
-        host_bufs.par_iter_mut().for_each(|(_, buf, _)| {
+        host_bufs.par_iter().for_each(|(_, buf, _)| {
             backend.bind_thread();
-            shared_host_for_reg.try_register_with_tier1(buf);
+            shared_host_for_reg.try_register_with_tier1(buf.inner());
         });
         note("page-locking host copies");
         for (idx, buf, whole_len) in host_bufs {
@@ -3034,22 +3067,34 @@ impl BlockStreamer {
         Ok(freed_bytes + stem_freed)
     }
 
+    /// The buffers a load packs blocks in on their way to the device when the blocks keep
+    /// no host copy: up to six of `max_cap` bytes, each counted by the pool while it lives.
+    /// One serves the load, so it is made whatever the host has, with idle copies giving
+    /// way to it. The others only let blocks be packed side by side: each is made while
+    /// the pool has room for it with nothing giving way, since an idle copy saves another
+    /// model more than a buffer saves this load, and the load goes on without the ones it
+    /// does not get. Page-locking is a separate matter with a quota of its own: a buffer
+    /// that is not page-locked reaches the device through the device's transfer buffers.
     fn alloc_pack_staging_buffers(
         shared_host: &crate::shared_host::SharedHostWeights,
         block_count: usize,
         max_cap: usize,
-    ) -> Result<Vec<PinnedHostBuffer>> {
-        let n_bufs = block_count.min(6);
-        if n_bufs == 0 {
-            return Ok(Vec::new());
-        }
-        dinkster_hal::HostRamPool::global()
-            .ensure_host_ram_budget(n_bufs.saturating_mul(max_cap), shared_host.id());
-        let mut out = Vec::with_capacity(n_bufs);
-        for _ in 0..n_bufs {
-            let mut buf = PinnedHostBuffer::alloc_huge_unpinned(max_cap.max(4096))?;
-            buf.use_ordinary_pages();
-            shared_host.try_register_with_tier1(&buf);
+    ) -> Result<Vec<AccountedHostBuffer>> {
+        let pool = dinkster_hal::HostRamPool::global();
+        let cap = max_cap.max(4096);
+        let mut out = Vec::with_capacity(block_count.min(6));
+        for n in 0..block_count.min(6) {
+            if n == 0 {
+                pool.ensure_host_ram_budget(cap, shared_host.id());
+            } else if pool.optional_room_bytes() < cap {
+                break;
+            }
+            let buf = match AccountedHostBuffer::for_repack(cap) {
+                Ok(buf) => buf,
+                Err(e) if n == 0 => return Err(e),
+                Err(_) => break,
+            };
+            shared_host.try_register_with_tier1(buf.inner());
             out.push(buf);
         }
         Ok(out)
