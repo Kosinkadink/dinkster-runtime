@@ -2027,24 +2027,35 @@ impl AdalnBackend {
         let mut fraw = Vec::new();
         let mut project = |bi: usize, spec: &LinearSpec, base, be: &CudaBackend| -> Result<()> {
             let cols = if bi < NUM_LAYERS { out_dim } else { fout_dim };
+            // A timestep's row must not depend on which other timesteps are computed with
+            // it: a schedule computes many at once and a step only its own. The quantized
+            // product is exact in integers whatever the number of rows. The library that
+            // multiplies any other projection picks its kernel from the number of rows, and
+            // the kernels round differently, so those run one row at a time.
+            let together = match spec.encoding {
+                dinkster_nn::LinearEncoding::Int8ConvRot { .. } => m_rows,
+                _ => 1,
+            };
             unsafe {
-                exec_linear(
-                    be,
-                    spec,
-                    base,
-                    ws.ptr_offset(off_te),
-                    m_rows,
-                    DType::BF16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_out_bf16),
-                    &scratch,
-                )?;
+                for row in (0..m_rows).step_by(together) {
+                    exec_linear(
+                        be,
+                        spec,
+                        base,
+                        ws.ptr_offset(off_te + row * t_dim * 2),
+                        together,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_out_bf16 + row * cols * 2),
+                        &scratch,
+                    )?;
+                }
                 dinkster_kernels::dk_cast_bf16_to_f32(
                     ws.ptr_offset(off_out_bf16),
                     ws.ptr_offset(off_out_f32) as *mut f32,
