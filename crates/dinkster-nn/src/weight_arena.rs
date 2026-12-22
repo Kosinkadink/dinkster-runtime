@@ -17,8 +17,8 @@
 //! Nothing in a pass waits on the host: a copy that would overwrite a tail still in use is
 //! queued behind that block's completion event.
 //!
-//! When the device cannot hold a ring for the largest block, or holds one and no part of
-//! any block beside it, the arena streams by operation (`OpPaging`). Every block is then
+//! When the largest block cannot fit, the arena streams by operation (`OpPaging`). It can
+//! also do so when all weights stream from RAM without checkpoint staging. Each block is then
 //! read through a ring that may be smaller than the block: page `j` of
 //! a block reads ring page `(first + j) % ring pages`, so each byte still has one address.
 //! The code that runs an operation announces its weights (`weights_in_use`) and the arena
@@ -2349,9 +2349,11 @@ impl WeightArena {
     fn op_copy_ahead(&self, op: &mut OpPaging) -> Result<()> {
         while op.tape_ok && op.ahead < op.tape.len() {
             let (i, p0, p1) = op.tape[op.ahead];
-            // Looking into another block replaces the single staging buffer
-            // while this block can still need it. Keep lookahead within the block.
-            if self.stages_blocks() && op.cur.last().map(|r| r.0) != Some(i) {
+            // A cache hit can overlap the current block without displacing its staging buffer.
+            if self.stages_blocks()
+                && op.cur.last().map(|r| r.0) != Some(i)
+                && !self.host.holds_range(i as usize, p0 as usize * op.small, p1 as usize * op.small)
+            {
                 break;
             }
             let claim = op.pass_abs + op.ahead as u64;

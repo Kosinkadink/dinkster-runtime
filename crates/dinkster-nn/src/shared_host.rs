@@ -636,6 +636,11 @@ impl SharedHostWeights {
         self.blocks[i].lock().unwrap().host_start()
     }
 
+    pub(crate) fn holds_range(&self, i: usize, from: usize, to: usize) -> bool {
+        let slot = self.blocks[i].lock().unwrap();
+        slot.covers(from, to.min(slot.packed_len))
+    }
+
     pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
         let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut slot = self.blocks[i].lock().unwrap();
