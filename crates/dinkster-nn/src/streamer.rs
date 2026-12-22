@@ -385,6 +385,16 @@ impl std::ops::Deref for ResidentPtrs {
     }
 }
 
+/// Where a streamer's blocks are at one moment: how many are whole on the device, and
+/// whether the others are read block by block or one operation at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeightPlacement {
+    pub blocks: usize,
+    pub resident_blocks: usize,
+    pub by_operation: bool,
+    pub device_bytes: usize,
+}
+
 pub struct BlockStreamer {
     backend: Arc<CudaBackend>,
     num_blocks: usize,
@@ -2648,6 +2658,19 @@ impl BlockStreamer {
     /// resident.
     pub fn streams_weights(&self) -> bool {
         self.num_resident < self.num_blocks
+    }
+
+    /// Where the blocks are now. A model's output does not depend on it.
+    pub fn placement(&self) -> WeightPlacement {
+        WeightPlacement {
+            blocks: self.num_blocks,
+            resident_blocks: self.num_resident(),
+            by_operation: match &self.resident_storage {
+                ResidentStorage::Paged(a) => a.0.lock().unwrap().pages_by_op(),
+                _ => false,
+            },
+            device_bytes: self.mapped_vmm_bytes(),
+        }
     }
 
     /// Whether a model whose workspace has `mapped` bytes should plan it again for a shape
