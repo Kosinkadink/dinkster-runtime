@@ -388,13 +388,27 @@ impl PhysicalVmmPool {
         tel.wddm_mode.is_wddm() && !tel.is_integrated
     }
 
+    /// Bytes of this process's device memory that a discrete Windows/WSL2 WDDM adapter has
+    /// moved to shared system memory, read from the system now. Nothing on other devices.
+    pub fn wddm_spill_bytes(&self, be: &CudaBackend) -> usize {
+        #[cfg(test)]
+        if let Some(spill) = *tests::WDDM_SPILL.lock().unwrap() {
+            return spill;
+        }
+        let tel = be.memory_telemetry();
+        if tel.wddm_mode.is_wddm() && !tel.is_integrated {
+            tel.nonlocal_spill_bytes
+        } else {
+            0
+        }
+    }
+
     /// True when a discrete Windows/WSL2 WDDM adapter has involuntary `NonLocal` spillover
-    /// (`nonlocal_spill_bytes > 0`) on existing handles. Signed own-usage WDDM budget deficits
+    /// (`wddm_spill_bytes > 0`) on existing handles. Signed own-usage WDDM budget deficits
     /// (`(our_usage + safety) - loc.Budget`) are returned directly by `pressure_deficit` so
     /// `WeightArena::shrink` trims the exact overcommit in one `refit` without probe-parking.
     pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
-        let tel = be.memory_telemetry();
-        tel.wddm_mode.is_wddm() && !tel.is_integrated && tel.nonlocal_spill_bytes > 0
+        self.wddm_spill_bytes(be) > 0
     }
 
     #[inline]
@@ -581,10 +595,17 @@ impl PhysicalVmmPool {
         freed
     }
 
-    /// Releases idle workspaces and parks idle weight arenas whenever Windows WDDM `VidMm`
-    /// has lazily evicted idle device handles into `NonLocal` Shared GPU Memory or clamped
-    /// physical free VRAM at zero under external overcommit, returning `nonlocal_spill_bytes`
-    /// to `0` and unclamping free VRAM before new `Local` pages are mapped or kernels run.
+    /// Releases idle workspaces and has idle weight arenas give memory back whenever Windows
+    /// WDDM `VidMm` has lazily evicted idle device handles into `NonLocal` Shared GPU Memory
+    /// or clamped physical free VRAM at zero under external overcommit, returning
+    /// `nonlocal_spill_bytes` to `0` and unclamping free VRAM before new `Local` pages are
+    /// mapped or kernels run.
+    ///
+    /// Each idle holder is first asked for as much as has spilled, and the spill is read
+    /// again before the next is asked: a holder that keeps the rest of its weights does not
+    /// read them again. Only while memory is still spilled after that, as when another
+    /// process holds the device or what was given back was not what the system had moved,
+    /// do the holders leave the device whole, one at a time.
     pub fn drain_wddm_spilled_idle_holders(&self, be: &CudaBackend) -> usize {
         if !self.is_wddm_vram_clamped(be) {
             return 0;
@@ -602,6 +623,13 @@ impl PhysicalVmmPool {
                 break;
             }
             freed += holder.reclaim_idle_scratch();
+        }
+        for holder in &holders {
+            let spilled = self.wddm_spill_bytes(be);
+            if spilled == 0 {
+                break;
+            }
+            freed += holder.reclaim(spilled, true);
         }
         for holder in &holders {
             if !self.is_wddm_vram_clamped(be) {
@@ -1330,6 +1358,105 @@ impl PoolSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `wddm_spill_bytes` reads in place of the system, for tests of what follows a
+    /// spill. Set only with the device test guard held.
+    pub(super) static WDDM_SPILL: Mutex<Option<usize>> = Mutex::new(None);
+
+    /// An idle holder of device memory under a spill: `backs` says how much of the spill
+    /// each byte it gives back takes away.
+    struct SpilledHolder {
+        held: AtomicUsize,
+        backs: usize,
+        asked: Mutex<Vec<usize>>,
+        left_whole: AtomicBool,
+    }
+
+    impl SpilledHolder {
+        fn new(held: usize, backs: usize) -> Arc<Self> {
+            Arc::new(Self {
+                held: AtomicUsize::new(held),
+                backs,
+                asked: Mutex::new(Vec::new()),
+                left_whole: AtomicBool::new(false),
+            })
+        }
+
+        fn gives(&self, bytes: usize) -> usize {
+            let given = bytes.min(self.held.load(Ordering::Relaxed));
+            self.held.fetch_sub(given, Ordering::Relaxed);
+            let mut spill = WDDM_SPILL.lock().unwrap();
+            *spill = spill.map(|s| s.saturating_sub(given * self.backs));
+            given
+        }
+    }
+
+    impl VramReclaimer for SpilledHolder {
+        fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+            self.asked.lock().unwrap().push(bytes);
+            self.gives(bytes)
+        }
+
+        fn give_way(&self) -> usize {
+            self.left_whole.store(true, Ordering::Relaxed);
+            self.gives(usize::MAX)
+        }
+    }
+
+    /// When the system has moved some device memory away, idle holders give back that much
+    /// and keep the rest. They leave whole only while the spill stays, as when what they
+    /// gave back was not what the system had moved.
+    #[test]
+    fn idle_holders_give_back_what_spilled_before_any_leaves_whole() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let pool = be.pool();
+        struct NoSpill;
+        impl Drop for NoSpill {
+            fn drop(&mut self) {
+                *WDDM_SPILL.lock().unwrap() = None;
+            }
+        }
+        let _no_spill = NoSpill;
+        // Each case registers an older and a newer holder of 4 and 8 GiB under a spill of
+        // 160 MiB, drains, and drops them.
+        let drain = |older_backs: usize, newer_backs: usize| {
+            let older = SpilledHolder::new(4096 * MIB, older_backs);
+            let newer = SpilledHolder::new(8192 * MIB, newer_backs);
+            let registered = [&older, &newer].map(|holder| {
+                let holder: Arc<dyn VramReclaimer> = holder.clone();
+                be.register_reclaimer(Arc::downgrade(&holder));
+                holder
+            });
+            *WDDM_SPILL.lock().unwrap() = Some(160 * MIB);
+            let freed = pool.drain_wddm_spilled_idle_holders(&be);
+            drop(registered);
+            let asked = |holder: &SpilledHolder| holder.asked.lock().unwrap().clone();
+            let left = |holder: &SpilledHolder| holder.left_whole.load(Ordering::Relaxed);
+            (freed, [asked(&older), asked(&newer)], [left(&older), left(&newer)])
+        };
+
+        // The newest holder's memory is what spilled: it gives 160 MiB of its 8 GiB, and
+        // the older holder is not asked at all.
+        assert_eq!(
+            drain(1, 1),
+            (160 * MIB, [vec![], vec![160 * MIB]], [false, false])
+        );
+        // What the newest holder gives back takes nothing off the spill, so the older one
+        // is asked for as much, and still nothing leaves whole.
+        assert_eq!(
+            drain(1, 0),
+            (320 * MIB, [vec![160 * MIB], vec![160 * MIB]], [false, false])
+        );
+        // Nothing the holders give back takes the spill away: both leave whole, as before.
+        assert_eq!(
+            drain(0, 0),
+            ((4096 + 8192) * MIB, [vec![160 * MIB], vec![160 * MIB]], [true, true])
+        );
+    }
 
     /// Only a request the budget or the device had no room for is a refusal that a caller
     /// with another layout may pass over; a reservation, mapping or access call that failed
