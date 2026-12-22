@@ -31,7 +31,9 @@
 //! way.
 
 use super::*;
-use crate::shared_host::{HostSliceHandle, SharedHostActiveGuard, SharedHostWeights};
+use crate::shared_host::{
+    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights,
+};
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
 
@@ -928,10 +930,10 @@ impl WeightArena {
 
     /// Adopts `buf`, which holds block `i` from the end of its resident part on, as the host
     /// copy of that part. `copy_block_in` has run for the block.
-    pub(crate) fn set_host_tail(&mut self, i: usize, buf: PinnedHostBuffer) {
+    pub(crate) fn set_host_tail(&mut self, i: usize, buf: AccountedHostBuffer) {
         let start = self.prefix[i].min(self.dev[i].1);
         let len = self.dev[i].1 - start;
-        self.host.set_host_tail(i, start, len, buf);
+        self.host.set_accounted_tail(i, start, len, buf);
     }
 
     /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
@@ -946,9 +948,9 @@ impl WeightArena {
 
     /// Adopts `buf`, whose first `len` bytes are block `i` as packed, as the host copy of a
     /// block that is streamed whole.
-    pub(crate) fn set_host_block(&mut self, i: usize, buf: PinnedHostBuffer, len: usize) {
+    pub(crate) fn set_host_block(&mut self, i: usize, buf: AccountedHostBuffer, len: usize) {
         self.dev[i].1 = len;
-        self.host.set_host_block(i, len, buf);
+        self.host.set_accounted_block(i, len, buf);
     }
 
     /// Where the host copy of block `i` starts; the block's length when it has none.
