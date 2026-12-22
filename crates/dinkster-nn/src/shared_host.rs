@@ -184,7 +184,50 @@ pub(crate) struct StagedBlock {
     block: usize,
     buf: Arc<AccountedHostBuffer>,
     held: Vec<Range<usize>>,
+    source: StagedSource,
 }
+
+/// What staged blocks are packed from, kept open from one request to the next so that a
+/// block read in several parts opens its checkpoint once.
+struct StagedSource {
+    repacker: Arc<HostRepacker>,
+    /// The checkpoint; an adapter opens its own files.
+    file: Option<SafetensorsFile>,
+}
+
+impl StagedSource {
+    fn open(repacker: Arc<HostRepacker>) -> Result<Self> {
+        let file = match repacker.as_ref() {
+            HostRepacker::Checkpoint(rep) => {
+                rep.verify_source()?;
+                Some(SafetensorsFile::open(&rep.stamp.canonical_path)?)
+            }
+            HostRepacker::Adapter(_) => None,
+        };
+        Ok(Self { repacker, file })
+    }
+
+    /// Fails when the checkpoint changed on disk since it was opened.
+    fn verify(&self) -> Result<()> {
+        match self.repacker.as_ref() {
+            HostRepacker::Checkpoint(rep) => rep.verify_source(),
+            HostRepacker::Adapter(_) => Ok(()),
+        }
+    }
+
+    fn pack(&self, i: usize, sw: &mut SliceBlobWriter<'_>) -> Result<()> {
+        match (self.repacker.as_ref(), &self.file) {
+            (HostRepacker::Checkpoint(rep), Some(file)) => (rep.repack_fn)(file, i, sw),
+            (HostRepacker::Adapter(pack), _) => pack(i, sw),
+            (HostRepacker::Checkpoint(_), None) => bail!("staged checkpoint is not open"),
+        }
+    }
+}
+
+/// Unasked bytes in one partial pack from which a pack function counts as unable to pack
+/// by parts. Small tables that a pack fills unasked cost less to read again than a whole
+/// block does.
+const RANGE_BLIND_BYTES: usize = 1 << 20;
 
 /// The one block an arena has staged, if any. Emptied when the arena has no more use for
 /// the block's bytes.
@@ -313,6 +356,10 @@ pub struct SharedHostWeights {
     /// Set when a block is given back with a merge in it, so a pass that lost none does not
     /// look at every block.
     any_merge_lost: std::sync::atomic::AtomicBool,
+    /// Set once the pack function is seen to fill bytes a partial request did not ask
+    /// for. Staged blocks are then read whole, as reading them by parts would read those
+    /// bytes once for each part.
+    packs_whole_blocks: std::sync::atomic::AtomicBool,
 }
 
 impl SharedHostWeights {
@@ -346,6 +393,7 @@ impl SharedHostWeights {
             repacker: RwLock::new(None),
             merges_can_be_made_again: std::sync::atomic::AtomicBool::new(false),
             any_merge_lost: std::sync::atomic::AtomicBool::new(false),
+            packs_whole_blocks: std::sync::atomic::AtomicBool::new(false),
         });
         let as_reclaimer: Arc<dyn HostRamReclaimer> = arc.clone();
         HostRamPool::global().register_holder(Arc::downgrade(&as_reclaimer));
@@ -496,10 +544,12 @@ impl SharedHostWeights {
 
     pub fn set_disk_repacker(&self, repacker: Arc<DiskBlockRepacker>) {
         *self.repacker.write().unwrap() = Some(Arc::new(HostRepacker::Checkpoint(repacker)));
+        self.packs_whole_blocks.store(false, Ordering::Release);
     }
 
     pub(crate) fn set_adapter_repacker(&self, pack: Box<PackBlocks<'static>>) {
         *self.repacker.write().unwrap() = Some(Arc::new(HostRepacker::Adapter(pack)));
+        self.packs_whole_blocks.store(false, Ordering::Release);
     }
 
     pub fn has_disk_repacker(&self) -> bool {
@@ -805,7 +855,7 @@ impl SharedHostWeights {
                     Vec::new(),
                 );
                 pack(i, &mut sw)?;
-                let (written_len, _) = sw.finish_part();
+                let written_len = sw.finish_part().len;
                 if written_len > end {
                     bail!("repacked block {i} is {written_len} bytes and was mapped as {end}");
                 }
@@ -914,18 +964,28 @@ impl SharedHostWeights {
                 return Ok(vec![HostSliceHandle { buf: staged.buf.clone(), range: from..to }]);
             }
         }
+        let repacker = self.repacker.read().unwrap().clone().context("missing checkpoint backing")?;
         // Write into the previous mapping only after all readers let it go. What it
         // holds of this block stays; what it holds of another is overwritten as needed.
-        let (mut tmp, have) = match cache.take() {
-            Some(staged) => match Arc::into_inner(staged.buf) {
-                Some(buf) if staged.block == i => (buf, staged.held),
-                Some(buf) if buf.as_slice().len() == cap.max(4096) => (buf, Vec::new()),
-                _ => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
-            },
-            None => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
+        let (previous, have, source) = match cache.take() {
+            Some(staged) => {
+                let have = if staged.block == i { staged.held } else { Vec::new() };
+                (Arc::into_inner(staged.buf), have, Some(staged.source))
+            }
+            None => (None, Vec::new(), None),
         };
-        let repacker = self.repacker.read().unwrap().clone().context("missing checkpoint backing")?;
-        let pack = repacker.open()?;
+        let (mut tmp, have) = match previous {
+            Some(buf) if buf.as_slice().len() == cap.max(4096) => (buf, have),
+            _ => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
+        };
+        let source = match source.filter(|open| Arc::ptr_eq(&open.repacker, &repacker)) {
+            Some(open) => {
+                open.verify()?;
+                open
+            }
+            None => StagedSource::open(repacker)?,
+        };
+        let pack = |i: usize, sw: &mut SliceBlobWriter<'_>| source.pack(i, sw);
         let whole = from == 0 && to == len;
         let mut upload = upload.filter(|_| whole);
         // A block that can be kept is worth reading whole: no later pass reads it again.
@@ -949,18 +1009,23 @@ impl SharedHostWeights {
             HostRamPool::global().note_reload(written);
             (written, vec![0..written])
         } else {
-            let want = if whole || keepable { 0..len } else { from..to };
+            let all = whole || keepable || self.packs_whole_blocks.load(Ordering::Acquire);
+            let want = if all { 0..len } else { from..to };
             let mut held = have.clone();
             let mut sw = SliceBlobWriter::for_part(buf, 0, want, have);
             pack(i, &mut sw)?;
-            let (written, made) = sw.finish_part();
-            HostRamPool::global().note_reload(made.iter().map(|r| r.len()).sum());
-            for r in made {
+            let packed = sw.finish_part();
+            // A pack that fills what was not asked of it reads that again for every
+            // part of a block: its blocks are read whole from here on.
+            if packed.unasked >= RANGE_BLIND_BYTES {
+                self.packs_whole_blocks.store(true, Ordering::Release);
+            }
+            HostRamPool::global().note_reload(packed.wrote.iter().map(|r| r.len()).sum());
+            for r in packed.wrote {
                 crate::add_range(&mut held, r);
             }
-            (written, held)
+            (packed.len, held)
         };
-        drop(pack);
         if written != len {
             bail!("repacked block {i} changed size");
         }
@@ -987,7 +1052,7 @@ impl SharedHostWeights {
                 return Ok(remaining(&slot));
             }
         }
-        let staged = cache.insert(StagedBlock { block: i, buf: Arc::new(tmp), held });
+        let staged = cache.insert(StagedBlock { block: i, buf: Arc::new(tmp), held, source });
         if upload.is_some() {
             return Ok(Vec::new());
         }
@@ -1003,6 +1068,9 @@ impl SharedHostWeights {
             .collect();
         let forked = Self::new(&caps);
         *forked.repacker.write().unwrap() = self.repacker.read().unwrap().clone();
+        forked
+            .packs_whole_blocks
+            .store(self.packs_whole_blocks.load(Ordering::Acquire), Ordering::Release);
         for (i, blk_mu) in self.blocks.iter().enumerate() {
             let src_slot = blk_mu.lock().unwrap();
             let mut dst_slot = forked.blocks[i].lock().unwrap();
@@ -1463,7 +1531,7 @@ mod tests {
         let _device = dinkster_hal::device_test_guard();
         HostRamPool::global().set_explicit_cap_bytes(None);
         // Four tensors a block, with padding after each. The second is packed inverted.
-        const TENSOR: usize = (256 << 10) + 100;
+        const TENSOR: usize = (512 << 10) + 100;
         const KIB: usize = 1 << 10;
         let dir = std::env::temp_dir().join(format!("dk_shared_host_test_{}_ranges", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1491,14 +1559,22 @@ mod tests {
                 block
             })
             .collect();
-        let new_host = || {
+        // `reserves` first tensors are packed into bytes the pack function reserves itself,
+        // which it fills whether they are asked for or not.
+        let new_host = |reserves: usize| {
             let host = SharedHostWeights::new(&[len; 2]);
             host.set_disk_repacker(Arc::new(DiskBlockRepacker {
                 stamp: DiskSourceStamp::capture(&path).unwrap(),
-                repack_fn: Box::new(|st, i, sw| {
+                repack_fn: Box::new(move |st, i, sw| {
                     for k in 0..4 {
                         let raw = st.bytes(&format!("blk.{i}.t{k}"))?;
-                        if k == 1 {
+                        if k < reserves {
+                            let dst = sw.alloc_aligned_slice(raw.len()).1;
+                            crate::par_copy_bytes(dst, raw);
+                            if k == 1 {
+                                dst.iter_mut().for_each(|b| *b = !*b);
+                            }
+                        } else if k == 1 {
                             sw.push_made(raw.len(), || {
                                 let mut inverted = vec![0u8; raw.len()];
                                 crate::par_copy_bytes(&mut inverted, raw);
@@ -1523,7 +1599,7 @@ mod tests {
             slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect()
         };
 
-        let host = new_host();
+        let host = new_host(0);
         let staging = StagingCache::default();
         let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, None, None).unwrap());
         let start = copied();
@@ -1546,8 +1622,22 @@ mod tests {
         assert_eq!(bytes(kept), blocks[0][..80 * KIB]);
         drop(staging);
 
+        // A pack function that fills bytes nobody asked for would read them again for each
+        // part of a block. Once that shows, its blocks are read whole, once each.
+        let host = new_host(2);
+        let staging = StagingCache::default();
+        let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, None, None).unwrap());
+        assert_eq!(staged(1, at[3], len), blocks[1][at[3]..]);
+        assert_eq!(staged(1, at[2], at[3]), blocks[1][at[2]..at[3]]);
+        let start = copied();
+        assert_eq!(staged(0, at[3], len), blocks[0][at[3]..]);
+        assert_eq!(staged(0, at[2], at[3]), blocks[0][at[2]..at[3]]);
+        assert_eq!(staged(0, 0, at[1]), blocks[0][..at[1]]);
+        assert_eq!(copied() - start, 4 * TENSOR);
+        drop(staging);
+
         // Host memory that holds a block from some byte on reads the checkpoint from there.
-        let host = new_host();
+        let host = new_host(0);
         let from = at[2] + 100 * KIB;
         let start = copied();
         assert_eq!(bytes(host.host_slices(0, from, len).unwrap()), blocks[0][from..]);
