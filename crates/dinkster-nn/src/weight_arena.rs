@@ -605,6 +605,11 @@ impl WeightArena {
         self.caps[i].saturating_sub(tail_pages * self.page)
     }
 
+    /// The ring pages block `i`'s tail takes beside what the device holds of the block now.
+    fn tail_beside_held(&self, i: usize) -> usize {
+        (self.caps[i] - self.prefix[i]).div_ceil(self.page)
+    }
+
     /// The most ring pages block `i` can take: the block streamed whole.
     fn max_tail_pages(&self, i: usize) -> usize {
         self.caps[i].div_ceil(self.page)
@@ -1872,7 +1877,7 @@ impl WeightArena {
     fn tails_follow_prefixes(&mut self) {
         let n = self.dev.len();
         for i in 0..n {
-            self.tail_pages[i] = (self.caps[i] - self.prefix[i]).div_ceil(self.page);
+            self.tail_pages[i] = self.tail_beside_held(i);
         }
         self.streamed = (0..n).filter(|&i| self.tail_pages[i] > 0).collect();
         for (k, &i) in self.streamed.iter().enumerate() {
@@ -2382,11 +2387,11 @@ impl WeightArena {
     }
 
     /// `shrink` for an arena whose host lacks copies of blocks the device holds: gives back
-    /// `bytes` or more only when the smaller placement reads nothing from the checkpoint
-    /// and copies nothing to the host, because each block keeps no more than the device
-    /// holds of it or the host has the rest, and the checkpoint has what leaves. The blocks
-    /// that leave are read from the checkpoint by the pass that next needs them, and the
-    /// others stay where they are. Returns 0 with nothing changed when that cannot be done.
+    /// `bytes` or more through a smaller placement that reads nothing from the checkpoint
+    /// and copies nothing to the host (`plan_without_reads`), because the checkpoint has
+    /// what leaves. The blocks that leave are read from the checkpoint by the pass that
+    /// next needs them, and the others stay where they are. Returns 0 with nothing changed
+    /// when that cannot be done.
     fn shrink_in_place(&mut self, bytes: usize) -> usize {
         if self.by_op.is_some()
             || self.static_lora.is_some()
@@ -2400,17 +2405,9 @@ impl WeightArena {
         if target >= held {
             return 0;
         }
-        let Ok(plan) = self.plan(target) else {
+        let Some(plan) = self.plan_without_reads(target) else {
             return 0;
         };
-        let reads_nothing = !plan.by_op
-            && (0..self.dev.len()).all(|i| {
-                let to = self.prefix_for(i, plan.tail_pages[i]).min(self.dev[i].1);
-                to <= self.prefix[i] || self.host.holds_range(i, self.prefix[i], to)
-            });
-        if !reads_nothing {
-            return 0;
-        }
         let moved = self
             .apply(plan, target)
             .map_err(|unplaced| unplaced.error)
@@ -2421,6 +2418,37 @@ impl WeightArena {
             self.release_all();
         }
         held.saturating_sub(self.held_bytes())
+    }
+
+    /// A placement by blocks in `target` bytes for which nothing is read: each block keeps
+    /// no more than the device holds of it, or the host has the rest. It is the placement
+    /// planned for `target`, except that a block of which that one would read keeps the
+    /// tail it has. The room this leaves goes, in the order of the blocks, to blocks of
+    /// which the device holds more than was planned for them: they keep what they have.
+    /// The planned placement alone would have a block that left come back wherever blocks
+    /// of unequal size fit a smaller memory differently, which the device's memory cannot
+    /// be given back for. `None` when `target` is run in by operation.
+    fn plan_without_reads(&self, target: usize) -> Option<Plan> {
+        let mut plan = self.plan(target).ok().filter(|plan| !plan.by_op)?;
+        let n = self.dev.len();
+        let planned = |plan: &Plan, i: usize| self.prefix_for(i, plan.tail_pages[i]);
+        for i in 0..n {
+            let to = planned(&plan, i).min(self.dev[i].1);
+            if to > self.prefix[i] && !self.host.holds_range(i, self.prefix[i], to) {
+                plan.tail_pages[i] = self.tail_beside_held(i);
+            }
+        }
+        let placed: usize = (0..n).map(|i| planned(&plan, i)).sum();
+        let mut room = target.checked_sub(placed + plan.ring_pages * self.page)?;
+        for i in 0..n {
+            let more = self.prefix[i].saturating_sub(planned(&plan, i));
+            if more > 0 && more <= room {
+                plan.tail_pages[i] = self.tail_beside_held(i);
+                room -= more;
+            }
+        }
+        // The ring holds the longest tail whole.
+        (0..n).all(|i| plan.tail_pages[i] <= plan.ring_pages).then_some(plan)
     }
 
     /// Queues the copy of the `k`th tail into the ring. Ring bytes still read by an earlier
@@ -3706,13 +3734,14 @@ fn take_device_memory_but(
     }
 }
 
-/// Eight blocks of 64 MiB with no host copies, for tests of placements that stop part way:
-/// every byte the device holds of them was read from the block's source, which counts how
-/// often each block is read and can be made to fail for block 1.
+/// Blocks with no host copies, for tests that count reads: every byte the device holds of
+/// them was read from the block's source, which counts how often each block is read and
+/// can be made to fail for block 1.
 #[cfg(test)]
 struct SourcedBlocks {
     be: Arc<CudaBackend>,
     arena: WeightArena,
+    caps: Vec<usize>,
     reads: Arc<Vec<std::sync::atomic::AtomicUsize>>,
     source_fails: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -3723,8 +3752,13 @@ impl SourcedBlocks {
     const BLOCKS: usize = 8;
     const TOTAL: usize = Self::BLOCKS * Self::BLOCK;
 
-    /// `None` without a CUDA device.
+    /// Eight blocks of 64 MiB. `None` without a CUDA device.
     fn new() -> Result<Option<Self>> {
+        Self::of(&[Self::BLOCK; Self::BLOCKS])
+    }
+
+    /// Blocks of `caps` bytes each. `None` without a CUDA device.
+    fn of(caps: &[usize]) -> Result<Option<Self>> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         if CudaBackend::device_count() == 0 {
             return Ok(None);
@@ -3736,27 +3770,27 @@ impl SourcedBlocks {
         be.require_host_grants();
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
-        let caps = [Self::BLOCK; Self::BLOCKS];
+        let caps = caps.to_vec();
         let mut arena = WeightArena::reserve(&be, &caps, &caps)?;
         let reads: Arc<Vec<AtomicUsize>> =
             Arc::new(caps.iter().map(|_| AtomicUsize::new(0)).collect());
         let source_fails = Arc::new(AtomicBool::new(false));
-        let (count, fails) = (reads.clone(), source_fails.clone());
+        let (count, fails, lens) = (reads.clone(), source_fails.clone(), caps.clone());
         arena.host.set_adapter_repacker(Box::new(move |i, writer| {
             count[i].fetch_add(1, Ordering::Relaxed);
             if i == 1 && fails.load(Ordering::Relaxed) {
                 bail!("the source of block 1 is gone");
             }
-            let halves = writer.alloc_aligned_slice(Self::BLOCK).1;
-            let (first, last) = halves.split_at_mut(Self::BLOCK / 2);
+            let halves = writer.alloc_aligned_slice(lens[i]).1;
+            let (first, last) = halves.split_at_mut(lens[i] / 2);
             first.fill(i as u8 + 1);
             last.fill(i as u8 + 0x81);
             Ok(())
         }));
-        for i in 0..caps.len() {
-            arena.set_known_packed_len(i, Self::BLOCK);
+        for (i, &cap) in caps.iter().enumerate() {
+            arena.set_known_packed_len(i, cap);
         }
-        Ok(Some(Self { be, arena, reads, source_fails }))
+        Ok(Some(Self { be, arena, caps, reads, source_fails }))
     }
 
     /// How often each block was read from its source since this was last asked.
@@ -3768,12 +3802,12 @@ impl SourcedBlocks {
     }
 
     fn resident(&self) -> Vec<bool> {
-        (0..Self::BLOCKS).map(|i| self.arena.is_resident(i)).collect()
+        (0..self.caps.len()).map(|i| self.arena.is_resident(i)).collect()
     }
 
     /// Checks that block `i`, read at `ptr`, holds its own bytes at both ends.
     fn holds_its_bytes(&self, i: usize, ptr: *const c_void) -> Result<()> {
-        for (offset, want) in [(0, i as u8 + 1), (Self::BLOCK - 1, i as u8 + 0x81)] {
+        for (offset, want) in [(0, i as u8 + 1), (self.caps[i] - 1, i as u8 + 0x81)] {
             let mut back = [0u8; 1];
             unsafe { self.be.d2h_copy_sync(&mut back, ptr.wrapping_byte_add(offset))? };
             assert_eq!(back, [want], "block {i} at {offset}");
@@ -3784,7 +3818,7 @@ impl SourcedBlocks {
     /// Runs a pass in which every block, resident or streamed, holds its own bytes.
     fn run_pass(&mut self) -> Result<()> {
         self.arena.begin_pass()?;
-        for i in 0..Self::BLOCKS {
+        for i in 0..self.caps.len() {
             let ptr = self.arena.acquire(i, self.be.compute_stream())?;
             self.be.sync_compute()?;
             self.holds_its_bytes(i, ptr)?;
@@ -3911,5 +3945,55 @@ fn a_placement_that_stops_leaves_resident_only_blocks_that_are_mapped_whole() ->
         model.reads();
     }
     drop(taken);
+    Ok(())
+}
+
+/// A model with blocks of unequal size and no host copies is asked for device memory
+/// twice. The placement that fits the second, smaller memory best would bring back a block
+/// that left at the first ask, which only a read from its source can do, and nothing is
+/// read while memory is given back: that block stays away, the model still gives back
+/// what it was asked for, and what the device holds stays where there is room for it.
+#[test]
+fn a_model_with_unequal_blocks_gives_back_device_memory_at_every_ask() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let mib = 1usize << 20;
+    let caps = [16 * mib, 64 * mib, 64 * mib, 64 * mib, 40 * mib];
+    let Some(mut model) = SourcedBlocks::of(&caps)? else {
+        return Ok(());
+    };
+    model.arena.resume(caps.iter().sum())?;
+    assert_eq!(model.resident(), [true; 5]);
+    model.run_pass()?;
+    model.reads();
+
+    // With the first ask the three blocks from the third on leave.
+    assert!(model.arena.reclaim(10 * mib, true) >= 10 * mib);
+    assert_eq!(model.resident(), [true, true, false, false, false]);
+    // The best fit now would be the first block and the last, and the last has left.
+    let held = model.arena.held_bytes();
+    assert!(model.arena.reclaim(20 * mib, true) >= 20 * mib);
+    assert!(model.arena.held_bytes() <= held - 20 * mib);
+    assert_eq!(model.resident(), [true, false, false, false, false]);
+    assert_eq!(model.reads(), [0; 5]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), [0, 1, 1, 1, 1]);
+
+    // The third and the last block are on the device, and the best fit after an ask would
+    // be the first two. Neither of those is read, and the third has room to stay.
+    let ring_pages = 2 * (64 * mib / model.arena.page);
+    let tail_pages: Vec<usize> = (0..caps.len())
+        .map(|i| if i == 2 || i == 4 { 0 } else { model.arena.max_tail_pages(i) })
+        .collect();
+    let total: usize = caps.iter().sum();
+    let placed = model.arena.apply(Plan { tail_pages, ring_pages, by_op: false }, total);
+    assert!(placed.is_ok());
+    model.be.sync_all()?;
+    assert_eq!(model.resident(), [false, false, true, false, true]);
+    model.reads();
+    assert!(model.arena.reclaim(24 * mib, true) >= 24 * mib);
+    assert_eq!(model.resident(), [false, false, true, false, false]);
+    assert_eq!(model.reads(), [0; 5]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), [1, 1, 0, 1, 1]);
     Ok(())
 }
