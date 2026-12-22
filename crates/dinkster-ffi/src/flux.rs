@@ -124,80 +124,85 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
 ) -> i32 {
-    status(dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
-        let h = handle.as_mut().context("Null diffusion handle")?;
-        ensure!(
-            h.engine.family_kind() == DiffusionFamilyKind::Flux1,
-            "Expected Flux.1"
-        );
-        ensure!(cfg.is_finite(), "Invalid CFG");
-        let name = cstr_to_str(sampler)?;
-        ensure!(
-            SamplerKind::default_sde_eta(name) == 0.0,
-            "Stochastic samplers require SDE settings"
-        );
-        let report = |event: dinkster_samplers::SamplerProgressEvent| {
-            if let Some(callback) = progress {
-                ensure!(
-                    callback(event.step_idx, event.total_steps),
-                    "Sampling progress callback failed"
-                );
+    status(dinkster_hal::with_cancel_probe(
+        cancelled,
+        || -> Result<()> {
+            let h = handle.as_mut().context("Null diffusion handle")?;
+            ensure!(
+                h.engine.family_kind() == DiffusionFamilyKind::Flux1,
+                "Expected Flux.1"
+            );
+            ensure!(cfg.is_finite(), "Invalid CFG");
+            let name = cstr_to_str(sampler)?;
+            ensure!(
+                SamplerKind::default_sde_eta(name) == 0.0,
+                "Stochastic samplers require SDE settings"
+            );
+            let report = |event: dinkster_samplers::SamplerProgressEvent| {
+                if let Some(callback) = progress {
+                    ensure!(
+                        callback(event.step_idx, event.total_steps),
+                        "Sampling progress callback failed"
+                    );
+                }
+                Ok(())
+            };
+            let guider = CFGGuider {
+                progress_cb: Some(&report),
+                cfg_scale: cfg,
+                sampler: SamplerKind::from_name(name)?,
+                ..Default::default()
+            };
+            let sigmas = simple_sample_schedule(steps, guider.sampler)?;
+            let channels = h.engine.out_channels();
+            let shape = [1, channels, height, width];
+            ensure!(
+                !latent.is_null()
+                    && latent_len > 0
+                    && shape.iter().copied().try_fold(1usize, usize::checked_mul)
+                        == Some(latent_len),
+                "Invalid latent output buffer"
+            );
+            let dim = h.engine.context_dim();
+            let pos = conditioning(positive, dim)?;
+            let neg = if cfg == 1.0 {
+                None
+            } else {
+                Some(conditioning(
+                    negative.as_ref().context("Missing negative prompt")?,
+                    dim,
+                )?)
+            };
+            let noise =
+                prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
+                    .pop()
+                    .context("Missing seeded noise")?;
+            let out = h.engine.sample_f32(
+                1,
+                MultiGpuDiffusionMode::Auto,
+                &guider,
+                noise,
+                Vec::new(),
+                DiffusionTensorShape::bchw(1, channels, height, width),
+                0,
+                &sigmas,
+                &pos,
+                neg.as_ref(),
+                &[],
+                &[],
+                |_, _| Ok(()),
+            )?;
+            ensure!(
+                out.final_video_latent.len() == latent_len,
+                "Unexpected sampled latent shape"
+            );
+            let result = std::slice::from_raw_parts_mut(latent, latent_len);
+            for (dst, &z) in result.iter_mut().zip(&out.final_video_latent) {
+                *dst = z / FLUX1_LATENT_SCALE + FLUX1_LATENT_SHIFT;
             }
             Ok(())
-        };
-        let guider = CFGGuider {
-            progress_cb: Some(&report),
-            cfg_scale: cfg,
-            sampler: SamplerKind::from_name(name)?,
-            ..Default::default()
-        };
-        let sigmas = simple_sample_schedule(steps, guider.sampler)?;
-        let channels = h.engine.out_channels();
-        let shape = [1, channels, height, width];
-        ensure!(
-            !latent.is_null()
-                && latent_len > 0
-                && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(latent_len),
-            "Invalid latent output buffer"
-        );
-        let dim = h.engine.context_dim();
-        let pos = conditioning(positive, dim)?;
-        let neg = if cfg == 1.0 {
-            None
-        } else {
-            Some(conditioning(
-                negative.as_ref().context("Missing negative prompt")?,
-                dim,
-            )?)
-        };
-        let noise = prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
-            .pop()
-            .context("Missing seeded noise")?;
-        let out = h.engine.sample_f32(
-            1,
-            MultiGpuDiffusionMode::Auto,
-            &guider,
-            noise,
-            Vec::new(),
-            DiffusionTensorShape::bchw(1, channels, height, width),
-            0,
-            &sigmas,
-            &pos,
-            neg.as_ref(),
-            &[],
-            &[],
-            |_, _| Ok(()),
-        )?;
-        ensure!(
-            out.final_video_latent.len() == latent_len,
-            "Unexpected sampled latent shape"
-        );
-        let result = std::slice::from_raw_parts_mut(latent, latent_len);
-        for (dst, &z) in result.iter_mut().zip(&out.final_video_latent) {
-            *dst = z / FLUX1_LATENT_SCALE + FLUX1_LATENT_SHIFT;
-        }
-        Ok(())
-    }))
+        },
+    ))
 }
 
 pub struct DkFluxTextEncoderHandle {
@@ -287,10 +292,9 @@ pub unsafe extern "C" fn dk_flux_text_encode(
         );
         let prompt = cstr_to_str(prompt)?;
         let (tokens, _) = h.t5_tokenizer.tokenize_comfy(prompt, T5_MIN_TOKENS)?;
-        let states = h
-            .t5
-            .encode_weighted_tokens(&tokens, 1, tokens.len(), None, false)?
-            .hidden_states_f32;
+        let states =
+            h.t5.encode_weighted_tokens(&tokens, 1, tokens.len(), None, false)?
+                .hidden_states_f32;
         ensure!(
             states.len() == text_len,
             "Expected a text buffer of {} values",
@@ -319,8 +323,14 @@ pub unsafe extern "C" fn dk_flux_text_encoder_mapped_bytes(h: &DkFluxTextEncoder
 pub unsafe extern "C" fn dk_flux_text_encoder_weight_owners(
     h: &DkFluxTextEncoderHandle,
 ) -> *mut DkWeightOwners {
-    let owners = h.clip.host_weight_owners().into_iter().chain(h.t5.host_weight_owners());
-    Box::into_raw(Box::new(DkWeightOwners(owners.map(|o| Arc::downgrade(&o)).collect())))
+    let owners = h
+        .clip
+        .host_weight_owners()
+        .into_iter()
+        .chain(h.t5.host_weight_owners());
+    Box::into_raw(Box::new(DkWeightOwners(
+        owners.map(|o| Arc::downgrade(&o)).collect(),
+    )))
 }
 
 /// Moves both encoders' weights off the device. Returns the device bytes freed, or
@@ -407,7 +417,9 @@ pub unsafe extern "C" fn dk_flux_vae_mapped_bytes(h: &DkVaeEngineHandle) -> usiz
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_vae_weight_owners(h: &DkVaeEngineHandle) -> *mut DkWeightOwners {
     let owners = h.engine.host_weight_owners();
-    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+    Box::into_raw(Box::new(DkWeightOwners(
+        owners.iter().map(Arc::downgrade).collect(),
+    )))
 }
 
 /// Moves the VAE's weights off the device. Returns the device bytes freed, or `usize::MAX`

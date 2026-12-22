@@ -1289,31 +1289,29 @@ impl AutoencoderKlEngine {
         w: usize,
     ) -> Result<()> {
         let hw = h * w;
-        let conv3 = |spec: &Conv2dNhwcSpec,
-                     x: *const c_void,
-                     out: *mut c_void,
-                     resid: *const c_void| {
-            let scale = if resid.is_null() { 0.0 } else { 1.0 };
-            exec_conv2d_nhwc_bf16(
-                backend,
-                spec,
-                w_base,
-                x,
-                im2col.beside(out),
-                out,
-                resid,
-                scale,
-                n,
-                h,
-                w,
-                h,
-                w,
-                1,
-                1,
-                1,
-                1,
-            )
-        };
+        let conv3 =
+            |spec: &Conv2dNhwcSpec, x: *const c_void, out: *mut c_void, resid: *const c_void| {
+                let scale = if resid.is_null() { 0.0 } else { 1.0 };
+                exec_conv2d_nhwc_bf16(
+                    backend,
+                    spec,
+                    w_base,
+                    x,
+                    im2col.beside(out),
+                    out,
+                    resid,
+                    scale,
+                    n,
+                    h,
+                    w,
+                    h,
+                    w,
+                    1,
+                    1,
+                    1,
+                    1,
+                )
+            };
         if let Some(sc) = &blk.shortcut {
             exec_groupnorm_nhwc_bf16(backend, &blk.norm1, w_base, *cur, *other, n, hw, true);
             exec_conv2d_nhwc_bf16(
