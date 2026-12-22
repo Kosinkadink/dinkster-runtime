@@ -2579,6 +2579,20 @@ impl WeightArena {
         self.active_host_guard = None;
     }
 
+    fn load_pending_fixed(&mut self, i: usize, compute_stream: *mut c_void) -> Result<()> {
+        let pending = &self.by_op.as_ref().unwrap().pending_fixed[i];
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for &(from, to) in pending {
+            self.load_from_host(i, from, to)?;
+        }
+        self.dma_done[i].record(self.backend.dma_stream())?;
+        self.dma_done[i].wait_on(compute_stream)?;
+        self.by_op.as_mut().unwrap().pending_fixed[i].clear();
+        Ok(())
+    }
+
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
     /// and returns its address.
     pub(crate) fn acquire(
@@ -2586,15 +2600,8 @@ impl WeightArena {
         i: usize,
         compute_stream: *mut c_void,
     ) -> Result<*const c_void> {
-        if let Some(op) = &self.by_op {
-            if !op.pending_fixed[i].is_empty() {
-                for &(from, to) in &op.pending_fixed[i] {
-                    self.load_from_host(i, from, to)?;
-                }
-                self.dma_done[i].record(self.backend.dma_stream())?;
-                self.dma_done[i].wait_on(compute_stream)?;
-                self.by_op.as_mut().unwrap().pending_fixed[i].clear();
-            }
+        if self.by_op.is_some() {
+            self.load_pending_fixed(i, compute_stream)?;
             // The code that runs the block's operations announces each one.
             return Ok(self.block_ptr(i));
         }
@@ -2771,6 +2778,9 @@ impl WeightArena {
                 }
             }
             for (i, from, to) in refreshes {
+                // Sites registered after placement must not be overwritten by
+                // a deferred base-page upload on the first acquisition.
+                self.load_pending_fixed(i, stream)?;
                 self.load_from_host_on_stream(i, from, to, stream)?;
             }
             let block_ptrs: Vec<*mut u8> = (0..n_blocks)
