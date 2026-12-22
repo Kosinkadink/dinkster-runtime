@@ -1894,15 +1894,18 @@ mod tests {
         assert_eq!(pressured.shared_host_weights().unwrap().held_host_bytes(), 0);
         drop(pressured);
 
-        // The room is one pool's: what one checkpoint keeps, the next does not find.
+        // The second checkpoint cannot displace a running reader of the first.
         room_for(2);
         let base = load("test.base", usize::MAX);
+        let base_host = base.shared_host_weights().unwrap();
+        let reading = base_host.enter_active();
         let control = load("test.control", usize::MAX);
         assert_eq!(base.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
         assert_eq!(control.shared_host_weights().unwrap().held_host_bytes(), 0);
+        // Once idle, the same copies can give way without increasing the cap.
+        drop(reading);
         let host = control.shared_host_weights().unwrap();
         let staging = Mutex::new(None);
-        room_for(1);
         let mut uploaded = Vec::new();
         let rest = host.staged_slices(0, 0, block, &staging, Some(&be), Some(&mut |bytes| {
             uploaded.extend_from_slice(bytes);
@@ -1911,6 +1914,8 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(uploaded.len(), block);
         assert_eq!(uploaded[251], 0x37);
+        assert_eq!(host.held_host_bytes(), block);
+        assert_eq!(base_host.held_host_bytes(), block);
         assert!(staging.lock().unwrap().is_none());
         let cached = host.staged_slices(0, 0, block, &staging, Some(&be), None).unwrap();
         assert_eq!(cached[0].as_slice(), uploaded);

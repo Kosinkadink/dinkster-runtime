@@ -1828,10 +1828,6 @@ impl AdalnBackend {
             let grid_n = st.meta("adaln_t_table")?.shape[0];
             let t_dim = st.meta("adaln_t_table")?.shape[1];
             let pool = HostRamPool::global();
-            pool.ensure_host_ram_budget(
-                table.len() * 4 + (t_dim + 1) * ADALN_ROW_BYTES,
-                self.host_holder_id(),
-            );
             let block_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..NUM_LAYERS)
                 .into_par_iter()
                 .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
