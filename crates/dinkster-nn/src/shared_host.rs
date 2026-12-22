@@ -957,6 +957,43 @@ impl SharedHostWeights {
         HostRamPool::global().admit_optional(self.repack_bytes, self.id)
     }
 
+    /// Of the blocks in `reqs` (`(block, from, to)`) whose bytes the host lacks and the
+    /// checkpoint can supply as they were packed, those the pool has no room to keep a
+    /// host copy of. None when there is room for all of them; otherwise the first that fit
+    /// keep theirs. The caller reads the blocks returned through a staging buffer
+    /// (`staged_slices`) instead of making copies of them.
+    pub(crate) fn blocks_without_room_for_copies(&self, reqs: &[(usize, usize, usize)]) -> Vec<usize> {
+        if !self.has_disk_repacker() {
+            return Vec::new();
+        }
+        // What `ensure_ranges_in_ram` would map for each.
+        let missing: Vec<(usize, usize)> = reqs
+            .iter()
+            .filter_map(|&(i, from, to)| {
+                let slot = self.blocks[i].lock().unwrap();
+                let to = to.min(slot.packed_len);
+                let comes_back = !slot.dirty_host_mutation && !slot.merge_lost;
+                (from < to && comes_back && !slot.covers(from, to))
+                    .then(|| (i, (slot.cap_bytes - from).next_multiple_of(2 << 20)))
+            })
+            .collect();
+        let pool = HostRamPool::global();
+        if missing.is_empty() || pool.admit_optional(missing.iter().map(|m| m.1).sum(), self.id) {
+            return Vec::new();
+        }
+        let mut room = pool.optional_room_bytes();
+        missing
+            .into_iter()
+            .filter_map(|(i, bytes)| match room.checked_sub(bytes) {
+                Some(left) => {
+                    room = left;
+                    None
+                }
+                None => Some(i),
+            })
+            .collect()
+    }
+
     /// A pageable staging block can be replaced as soon as the HAL has
     /// copied its bytes. Never expose it as a pinned asynchronous DMA source.
     /// When a whole block is uploaded during packing, no slices remain to copy.
@@ -2137,6 +2174,58 @@ mod tests {
         assert_eq!(reference, read_back_all_blocks(&be, &mut pressured, block).unwrap());
         pool.set_explicit_cap_bytes(None);
         drop(pressured);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A model on a backend with no budget set comes back to the device from its
+    /// checkpoint. Without room for host copies its blocks pass through one buffer, one
+    /// after another, and none is kept; with room they are all read into copies that stay.
+    #[test]
+    fn blocks_coming_back_to_the_device_are_copied_to_the_host_only_while_the_pool_has_room() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let (blocks, block) = (8usize, 4 << 20);
+        let ckpt = make_temp_ckpt("coming_back", blocks, block, 0x53);
+        let pool = HostRamPool::global();
+        // A cap of nothing is no cap.
+        let no_room = || pool.set_explicit_cap_bytes(Some(pool.held_bytes() + 4096));
+        no_room();
+        let (_, mut model) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.coming_back", &vec![block; blocks], 0, |st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        ).unwrap();
+        let host = model.shared_host_weights().unwrap();
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+        let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
+        assert_eq!(reference[blocks - 1][251], (7u8.wrapping_mul(37)) ^ 0x53);
+
+        // It leaves the device with no copy to keep, and comes back through one buffer.
+        model.park_to_pinned_host().unwrap();
+        assert_eq!(host.held_host_bytes(), 0);
+        no_room();
+        pool.reset_stats();
+        let held = pool.held_bytes();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
+        let peak = pool.stats().peak_held_host_bytes - held;
+        assert!(peak <= 2 * block, "{peak} bytes were held on the host for blocks of {block}");
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+
+        // With room for them, the copies are made and stay.
+        model.park_to_pinned_host().unwrap();
+        assert_eq!(host.held_host_bytes(), 0);
+        pool.set_explicit_cap_bytes(None);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, blocks * block));
+        drop((host, model));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
