@@ -93,7 +93,10 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     int sw,
     int pad_h_top,
     int pad_w_left,
-    int up_shift  // 1 when `h_in x w_in` is the nearest 2x upsampling of the stored rows and columns, else 0
+    int up_shift,   // 1 when `h_in x w_in` is the nearest 2x upsampling of the stored rows and columns, else 0
+    int64_t m_lo,   // the launch computes outputs `m_lo` to `m_total` of the problem, in the blocks
+                    // that hold them when it computes them all, and writes them from `out_bf16[0]` on
+    int64_t x_skip  // elements of the problem's input that lie before `x_bf16[0]` (2D only)
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int SMEM_STRIDE = BK + 8;
@@ -117,7 +120,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     const int warp_m = (warp_id / N_WARPS) * WARP_M_SPAN;
     const int warp_n = (warp_id % N_WARPS) * 32;
 
-    const int64_t m_cta = static_cast<int64_t>(blockIdx.y) * BM;
+    const int64_t m_cta = (m_lo / BM + static_cast<int64_t>(blockIdx.y)) * BM;
     const int64_t n_cta = static_cast<int64_t>(blockIdx.x) * BN;
 
     const int row_in_wave = tid / VEC_PER_ROW;
@@ -134,7 +137,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     for (int i = 0; i < A_LOADS; ++i) {
         int ar = row_in_wave + i * ROWS_PER_WAVE;
         int64_t gm = m_cta + ar;
-        if (gm < m_total) {
+        if (gm >= m_lo && gm < m_total) {
             a_m_valid[i] = true;
             int ow = static_cast<int>(gm % w_out);
             int64_t r1 = gm / w_out;
@@ -196,7 +199,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
             int64_t spatial_off = (static_cast<int64_t>(ih >> up_shift) * w_stored + (iw >> up_shift)) * c_in;
             if constexpr (IS_2D) {
                 tap_a_valid[i] = true;
-                tap_a_ptr[i] = x_bf16 + static_cast<int64_t>(a_b[i]) * hw_c + spatial_off;
+                tap_a_ptr[i] = x_bf16 + (static_cast<int64_t>(a_b[i]) * hw_c + spatial_off - x_skip);
             } else {
                 int it_virt = a_ot[i] * st + kti;
                 if (it_virt < t_pad_zeros) {
@@ -361,8 +364,8 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
         for (int ni = 0; ni < N_TILES; ++ni) {
             int64_t gn0 = n_cta + warp_n + ni * 8 + c0;
             if (gn0 + 1 < c_out) {
-                if (gm0 < m_total) {
-                    int64_t off0 = gm0 * c_out + gn0;
+                if (gm0 >= m_lo && gm0 < m_total) {
+                    int64_t off0 = (gm0 - m_lo) * c_out + gn0;
                     float v0 = acc[mi][ni][0] + bias_pair[ni][0];
                     float v1 = acc[mi][ni][1] + bias_pair[ni][1];
                     if (has_resid) {
@@ -373,8 +376,8 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
                     *reinterpret_cast<__nv_bfloat162*>(out_bf16 + off0) =
                         __floats2bfloat162_rn(v0, v1);
                 }
-                if (gm1 < m_total) {
-                    int64_t off1 = gm1 * c_out + gn0;
+                if (gm1 >= m_lo && gm1 < m_total) {
+                    int64_t off1 = (gm1 - m_lo) * c_out + gn0;
                     float v2 = acc[mi][ni][2] + bias_pair[ni][0];
                     float v3 = acc[mi][ni][3] + bias_pair[ni][1];
                     if (has_resid) {
@@ -386,14 +389,14 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
                         __floats2bfloat162_rn(v2, v3);
                 }
             } else if (gn0 < c_out) {
-                if (gm0 < m_total) {
-                    int64_t off0 = gm0 * c_out + gn0;
+                if (gm0 >= m_lo && gm0 < m_total) {
+                    int64_t off0 = (gm0 - m_lo) * c_out + gn0;
                     float v0 = acc[mi][ni][0] + bias_pair[ni][0];
                     if (has_resid) v0 += resid_scale * __bfloat162float(resid_bf16[off0]);
                     out_bf16[off0] = __float2bfloat16(v0);
                 }
-                if (gm1 < m_total) {
-                    int64_t off1 = gm1 * c_out + gn0;
+                if (gm1 >= m_lo && gm1 < m_total) {
+                    int64_t off1 = (gm1 - m_lo) * c_out + gn0;
                     float v2 = acc[mi][ni][2] + bias_pair[ni][0];
                     if (has_resid) v2 += resid_scale * __bfloat162float(resid_bf16[off1]);
                     out_bf16[off1] = __float2bfloat16(v2);
@@ -784,7 +787,10 @@ static bool implicit_gemm_conv_dispatch(
     int pad_w_left,
     void* stream,
     int up_shift,
-    bool launch
+    bool launch,
+    int64_t m_lo = 0,
+    int64_t m_hi = -1,
+    int64_t x_skip = 0
 ) {
     if (b_count <= 0 || t_out <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || c_out <= 0) return false;
     if ((c_in % 16) != 0 || (c_out % 2) != 0) return false;
@@ -834,67 +840,73 @@ static bool implicit_gemm_conv_dispatch(
     if (!launch) return true;
 
     cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
+    // Everything above is decided by the whole problem. A launch for part of its outputs
+    // runs the blocks of the whole problem that hold them.
+    if (m_hi < 0) m_hi = m_total;
+    auto grid_y = [&](int bm) {
+        return static_cast<unsigned int>((m_hi + bm - 1) / bm - m_lo / bm);
+    };
 
     if ((c_in % 32) == 0) {
         if (is_2d) {
             if (use_bn128) {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                dim3 grid(grid_x, grid_y(128));
                 implicit_gemm_conv_tc_bf16_kernel<128, 128, 32, 256, true><<<grid, 256, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             } else if (use_bm128) {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                dim3 grid(grid_x, grid_y(128));
                 implicit_gemm_conv_tc_bf16_kernel<128, 64, 32, 128, true><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             } else {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
+                dim3 grid(grid_x, grid_y(64));
                 implicit_gemm_conv_tc_bf16_kernel<64, 64, 32, 128, true><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             }
         } else {
             if (use_bn128) {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                dim3 grid(grid_x, grid_y(128));
                 implicit_gemm_conv_tc_bf16_kernel<128, 128, 32, 256, false><<<grid, 256, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
                     reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             } else if (use_bm128) {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                dim3 grid(grid_x, grid_y(128));
                 implicit_gemm_conv_tc_bf16_kernel<128, 64, 32, 128, false><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
                     reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             } else {
-                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
+                dim3 grid(grid_x, grid_y(64));
                 implicit_gemm_conv_tc_bf16_kernel<64, 64, 32, 128, false><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
                     reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
                 );
             }
         }
@@ -903,23 +915,23 @@ static bool implicit_gemm_conv_dispatch(
 
     // BK = 16 path (`c_in % 16 == 0`, e.g. Wan 2.1 z_dim=16 or Wan 2.2 z_dim=48)
     if (is_2d) {
-        dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
+        dim3 grid(grid_x, grid_y(64));
         implicit_gemm_conv_tc_bf16_kernel<64, 64, 16, 128, true><<<grid, 128, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
             reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-            reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-            h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift
+            reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+            h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
         );
     } else {
-        dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
+        dim3 grid(grid_x, grid_y(64));
         implicit_gemm_conv_tc_bf16_kernel<64, 64, 16, 128, false><<<grid, 128, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
             reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
             reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
-            reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
-            h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift
+            reinterpret_cast<__nv_bfloat16*>(out_bf16), m_hi,
+            h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, up_shift, m_lo, x_skip
         );
     }
     return true;
@@ -1009,6 +1021,55 @@ bool dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
         w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16,
         h_out, w_out, c_in, c_out, 1, h_out, w_out,
         1, kh, kw, 1, 1, 1, pad_top, pad_left, stream, 1, true
+    );
+}
+
+// Rows `row_begin` to `row_begin + row_count` of image `image` of the stride 1 convolution
+// that `dk_implicit_gemm_conv2d_nhwc_bf16` computes for `n` images of `h_out x w_out`, or
+// with `up2x` that `dk_implicit_gemm_conv2d_up2x_nhwc_bf16` computes. The kernel, its block
+// layout and each output's place in its block are those of the whole convolution, so the
+// rows hold the values it writes there. `x_rows_bf16` holds the image's stored input rows
+// from `x_row_begin` on, as far as the rows computed read them; `out_rows_bf16` and
+// `resid_rows_bf16` hold the rows computed. Returns false, having written nothing, when the
+// whole convolution is not taken.
+bool dk_implicit_gemm_conv2d_rows_nhwc_bf16(
+    const void* x_rows_bf16,
+    const void* w_bf16,
+    const float* bias_f32,
+    const void* resid_rows_bf16,
+    float resid_scale,
+    void* out_rows_bf16,
+    int n,
+    int c_in,
+    int c_out,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int pad_top,
+    int pad_left,
+    int up2x,
+    int image,
+    int row_begin,
+    int row_count,
+    int x_row_begin,
+    void* stream
+) {
+    if (up2x != 0 && ((h_out & 1) != 0 || (w_out & 1) != 0)) return false;
+    if (image < 0 || image >= n || row_begin < 0 || row_count <= 0 || row_begin + row_count > h_out || x_row_begin < 0) return false;
+    const int up_shift = up2x != 0 ? 1 : 0;
+    const int64_t hw_out = static_cast<int64_t>(h_out) * w_out;
+    const int64_t m_lo = image * hw_out + static_cast<int64_t>(row_begin) * w_out;
+    const int64_t m_hi = m_lo + static_cast<int64_t>(row_count) * w_out;
+    const int64_t stored_w = w_out >> up_shift;
+    const int64_t stored_hw_c = static_cast<int64_t>(h_out >> up_shift) * stored_w * c_in;
+    const int64_t x_skip = image * stored_hw_c + static_cast<int64_t>(x_row_begin) * stored_w * c_in;
+    return implicit_gemm_conv_dispatch(
+        x_rows_bf16, n, 1, nullptr, 0, 0,
+        w_bf16, bias_f32, resid_rows_bf16, resid_scale, out_rows_bf16,
+        h_out, w_out, c_in, c_out, 1, h_out, w_out,
+        1, kh, kw, 1, 1, 1, pad_top, pad_left, stream, up_shift, true,
+        m_lo, m_hi, x_skip
     );
 }
 
