@@ -398,10 +398,8 @@ impl DiffusionModel for UnifiedFluxModel {
                             }
                         }
                     }
-                    let ref_vmm = ManagedWorkspace::with_bytes(
-                        &self.backend,
-                        (ref_data.len() * 4).max(256),
-                    )?;
+                    let ref_vmm =
+                        ManagedWorkspace::with_bytes(&self.backend, (ref_data.len() * 4).max(256))?;
                     ref_vmm.copy_from_host_async(
                         0,
                         bytemuck::cast_slice(&ref_data),
@@ -593,8 +591,8 @@ impl DiffusionModel for UnifiedFluxModel {
                                 step_ss.x_norm,
                             )?
                         };
-                        let cv = concat_vmm
-                            .get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
+                        let cv =
+                            concat_vmm.get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
                         cv.fit((cat_f32.len() * 4).max(256))?;
                         cv.copy_from_host_async(
                             0,

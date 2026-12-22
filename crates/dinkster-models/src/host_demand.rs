@@ -205,7 +205,12 @@ impl WeightSpec {
             }
             Self::Flux1Diffusion { path } => {
                 let (total, streamed, largest) = FluxEngine::host_weight_capacity(path)?;
-                HostDemand { total, streamed, largest, ..Default::default() }
+                HostDemand {
+                    total,
+                    streamed,
+                    largest,
+                    ..Default::default()
+                }
             }
         })
     }

@@ -5,9 +5,14 @@ every device budget.
 Each budget runs the three stages of `dinkster_runtime.flux` in its own process. The first
 budget is the reference. A later budget samples from the reference's text and decodes the
 reference's latent, so a difference names the stage that made it, and every output must
-equal the reference's value for value. The receipt has each budget's device bytes after
-sampling: equal outputs prove nothing for a budget that placed the weights as the reference
-did.
+equal the reference's value for value.
+
+Equal outputs prove nothing where a budget placed a stage as the reference did. The receipt
+has the device bytes each stage's model held when the stage ended, and its `coverage` says
+of each stage whether a budget placed it differently (`changed_placement`) or every
+comparison ran with the reference's placement (`equal_output_only`). The test fails when no
+stage was compared across different placements; choose budgets until the stages under test
+are `changed_placement`.
 
     flux_stage_placement_test.py --models-dir ~/Models --ffi-lib target/release/libdinkster_ffi.so \
         --budgets-gib 0,8 --out results/comfy_server/flux_stage_placement.json
@@ -28,7 +33,8 @@ PROMPT = (
     "A red fox sitting on a mossy log in a misty pine forest at dawn, soft light through "
     "the trees, detailed fur, shallow depth of field."
 )
-STAGES = ("text", "pooled", "latent", "image")
+# Each output and the stage whose model produced it.
+OUTPUTS = {"text": "text", "pooled": "text", "latent": "sampling", "image": "decode"}
 
 
 def run_budget(args: argparse.Namespace, budget: float, reference: str | None, out: str, facts) -> None:
@@ -46,7 +52,11 @@ def run_budget(args: argparse.Namespace, budget: float, reference: str | None, o
         backend, models / "text_encoders" / args.clip_l, models / "text_encoders" / args.t5
     )
     text, pooled = (np.asarray(v) for v in encoder.encode(PROMPT))
-    given = np.load(reference) if reference else {"text": text, "pooled": pooled}
+    placement = {"text": encoder.mapped_vmm_bytes}
+    given = {"text": text, "pooled": pooled}
+    if reference:
+        with np.load(reference) as saved:
+            given = {name: saved[name] for name in ("text", "pooled", "latent")}
     sampler = rt.DinksterFluxSampler(models / "diffusion_models" / args.checkpoint, backends=(backend,))
     side = args.side // 8
     latent = np.asarray(
@@ -55,9 +65,11 @@ def run_budget(args: argparse.Namespace, budget: float, reference: str | None, o
             height=side, width=side, seed=args.seed, steps=args.steps, cfg=1.0, sampler="euler",
         )
     )
-    facts["device_bytes_after_sampling"] = sum(sampler.mapped_bytes_by_rank())
-    decoded = given["latent"] if reference else latent
-    image = np.asarray(rt.DinksterFluxVae(backend, models / "vae" / args.vae).decode(memoryview(decoded)))
+    placement["sampling"] = sum(sampler.mapped_bytes_by_rank())
+    vae = rt.DinksterFluxVae(backend, models / "vae" / args.vae)
+    image = np.asarray(vae.decode(memoryview(given["latent"] if reference else latent)))
+    placement["decode"] = vae.mapped_vmm_bytes
+    facts["device_bytes"] = placement
     facts["refused"] = backend.pool_stats()["refused"]
     np.savez(out, text=text, pooled=pooled, latent=latent, image=image)
 
@@ -85,8 +97,10 @@ def main() -> None:
     ctx = mp.get_context("spawn")
     receipt = {"checkpoint": args.checkpoint, "side": args.side, "steps": args.steps, "seed": args.seed, "budgets": {}}
     failures = []
+    coverage = dict.fromkeys(OUTPUTS.values(), "equal_output_only")
     with tempfile.TemporaryDirectory() as tmp, ctx.Manager() as manager:
         reference = None
+        placed = {}
         for budget in budgets:
             name = "whole card" if budget == 0 else f"{budget:g} GiB"
             out = str(Path(tmp) / f"{len(receipt['budgets'])}.npz")
@@ -97,25 +111,33 @@ def main() -> None:
             assert child.exitcode == 0, f"The stages did not finish at {name}"
             row = dict(facts)
             if reference is None:
-                reference = out
+                reference, placed = out, row["device_bytes"]
             else:
-                expected, found = np.load(reference), np.load(out)
-                for stage in STAGES:
-                    difference = np.abs(found[stage] - expected[stage])
-                    row[stage] = {
-                        "equal": bool(np.array_equal(found[stage], expected[stage])),
-                        "differing_values": int(np.count_nonzero(difference)),
-                        "max_abs_difference": float(difference.max()),
-                    }
-                    print(f"{name}, {stage}: {row[stage]}", flush=True)
-                    if not row[stage]["equal"]:
-                        failures.append(f"{stage} at {name}")
+                for stage, held in row["device_bytes"].items():
+                    if held != placed[stage]:
+                        coverage[stage] = "changed_placement"
+                # Closed before the directory is removed: Windows keeps an open file.
+                with np.load(reference) as expected, np.load(out) as found:
+                    for output in OUTPUTS:
+                        difference = np.abs(found[output] - expected[output])
+                        row[output] = {
+                            "equal": bool(np.array_equal(found[output], expected[output])),
+                            "differing_values": int(np.count_nonzero(difference)),
+                            "max_abs_difference": float(difference.max()),
+                        }
+                        print(f"{name}, {output}: {row[output]}", flush=True)
+                        if not row[output]["equal"]:
+                            failures.append(f"{output} at {name}")
             receipt["budgets"][name] = row
+    if "changed_placement" not in coverage.values():
+        failures.append("no budget placed a stage differently from the reference")
+    receipt["coverage"] = coverage
     receipt["failures"] = failures
+    print(f"coverage: {coverage}", flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(receipt, indent=2) + "\n")
-    assert not failures, f"Outputs depend on the device budget: {', '.join(failures)}"
+    assert not failures, "; ".join(failures)
 
 
 if __name__ == "__main__":
