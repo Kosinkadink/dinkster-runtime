@@ -86,6 +86,10 @@ pub trait BlobSink {
     /// Reserves `len` bytes at the next aligned offset and returns the offset and the bytes
     /// to fill. A sink that keeps only part of the blob (`WindowBlobSink`) returns an empty
     /// slice for bytes it does not keep; the caller then skips producing them.
+    ///
+    /// A `SliceBlobWriter` over part of a blob cannot tell that its caller would skip, and
+    /// has every reservation made here filled. `push_aligned`, `push_made` and
+    /// `push_filled` let it leave unread what it does not keep.
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]);
 
     /// The offset the next `alloc_aligned_slice` returns.
@@ -134,6 +138,84 @@ pub trait BlobSink {
         }
         Ok(off)
     }
+
+    /// Reserves `len` bytes and, when the sink keeps them, has `fill` write all of them in
+    /// place. Returns their offset. For bytes transformed straight into the blob, which a
+    /// sink that keeps only part of it can then leave unread.
+    fn push_filled(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
+        let (off, dst) = self.alloc_aligned_slice(len);
+        if !dst.is_empty() {
+            fill(dst)?;
+        }
+        Ok(off)
+    }
+}
+
+/// Whether `r` lies within one of `ranges`, which are in address order and neither touch
+/// nor overlap.
+pub(crate) fn range_is_covered(ranges: &[std::ops::Range<usize>], r: &std::ops::Range<usize>) -> bool {
+    if r.start >= r.end {
+        return true;
+    }
+    let at = ranges.partition_point(|have| have.end <= r.start);
+    ranges.get(at).is_some_and(|have| have.start <= r.start && r.end <= have.end)
+}
+
+/// `r` without what `ranges` hold of its start and of its end. Empty when they hold all
+/// of it.
+fn range_lacking(ranges: &[std::ops::Range<usize>], mut r: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if r.start >= r.end {
+        return r;
+    }
+    let at = ranges.partition_point(|have| have.end <= r.start);
+    if let Some(have) = ranges.get(at).filter(|have| have.start <= r.start) {
+        r.start = have.end.min(r.end);
+    }
+    let at = ranges.partition_point(|have| have.end < r.end);
+    if let Some(have) = ranges.get(at).filter(|have| have.start < r.end) {
+        r.end = have.start.max(r.start);
+    }
+    r
+}
+
+/// Adds `r` to `ranges`, keeping them in address order with none touching or overlapping.
+pub(crate) fn add_range(ranges: &mut Vec<std::ops::Range<usize>>, r: std::ops::Range<usize>) {
+    if r.start >= r.end {
+        return;
+    }
+    let first = ranges.partition_point(|have| have.end < r.start);
+    let last = ranges.partition_point(|have| have.start <= r.end);
+    if first == last {
+        ranges.insert(first, r);
+        return;
+    }
+    let merged = r.start.min(ranges[first].start)..r.end.max(ranges[last - 1].end);
+    ranges.drain(first + 1..last);
+    ranges[first] = merged;
+}
+
+/// The part of a blob a `SliceBlobWriter` produces when its buffer holds only bytes
+/// `base..base + buf.len()` of the blob and only `want` has to be valid afterwards.
+///
+/// The unit is one reservation: bytes pushed as they are in the file are copied for just
+/// the part that is kept, and bytes that a pack function computes are computed whole or
+/// not at all.
+struct BlobPart {
+    base: usize,
+    want: std::ops::Range<usize>,
+    /// Ranges of the blob the buffer already holds.
+    have: Vec<std::ops::Range<usize>>,
+    /// Ranges of the blob this pack wrote into the buffer.
+    made: Vec<std::ops::Range<usize>>,
+    /// Holds a reservation that does not lie in the buffer while its caller fills it.
+    scratch: Vec<u8>,
+    /// Where the reservation in `scratch` starts in the blob, until what the buffer holds
+    /// of it is copied there.
+    spilled: Option<usize>,
 }
 
 /// Lays a blob out as `BlobBuilder` does and keeps only its bytes from `start` on, as many as
@@ -205,6 +287,8 @@ pub struct SliceBlobWriter<'a> {
     ops: Vec<(usize, usize, bool)>,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this block.
     linear_shapes: Vec<(u32, u32, u8)>,
+    /// Set when `buf` holds only part of the blob.
+    part: Option<BlobPart>,
 }
 
 impl<'a> SliceBlobWriter<'a> {
@@ -216,7 +300,107 @@ impl<'a> SliceBlobWriter<'a> {
             ready: None,
             ops: Vec::new(),
             linear_shapes: Vec::new(),
+            part: None,
         }
+    }
+
+    /// A writer over `buf`, which holds bytes `base..base + buf.len()` of the blob and has
+    /// the ranges `have` of it already. A pack function run against it lays out the whole
+    /// blob and produces the bytes of `want` that `have` lacks: what it pushes straight
+    /// from a file is read for those bytes only, and a reservation it computes is computed
+    /// when it holds any of them. `want` lies in the buffer. End with `finish_part`.
+    pub(crate) fn for_part(
+        buf: &'a mut [u8],
+        base: usize,
+        want: std::ops::Range<usize>,
+        have: Vec<std::ops::Range<usize>>,
+    ) -> Self {
+        assert!(
+            want.start >= want.end || (base <= want.start && want.end <= base + buf.len()),
+            "bytes {want:?} of a blob are wanted in a buffer that holds {base}..{}",
+            base + buf.len()
+        );
+        let mut writer = Self::new(buf);
+        writer.part = Some(BlobPart {
+            base,
+            want,
+            have,
+            made: Vec::new(),
+            scratch: Vec::new(),
+            spilled: None,
+        });
+        writer
+    }
+
+    /// Ends a pack started with `for_part`. Returns the length of the blob and the ranges
+    /// of it this pack wrote into the buffer.
+    pub(crate) fn finish_part(mut self) -> (usize, Vec<std::ops::Range<usize>>) {
+        self.part_settle();
+        let len = self.len();
+        self.part_zero(self.pos..len);
+        (len, self.part.take().map(|part| part.made).unwrap_or_default())
+    }
+
+    /// The bytes of blob range `r` that the buffer of a partial pack holds.
+    fn part_held(&self, r: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let base = self.part.as_ref()?.base;
+        let held = r.start.max(base)..r.end.min(base + self.buf.len());
+        (held.start < held.end).then_some(held)
+    }
+
+    /// Zeroes what the buffer holds of the padding `r`.
+    fn part_zero(&mut self, r: std::ops::Range<usize>) {
+        if let Some(held) = self.part_held(&r) {
+            let part = self.part.as_mut().unwrap();
+            self.buf[held.start - part.base..held.end - part.base].fill(0);
+            add_range(&mut part.made, held);
+        }
+    }
+
+    /// Copies what the buffer holds of blob range `r` out of `src`, whose first byte is
+    /// byte `off` of the blob.
+    fn part_copy(&mut self, off: usize, src: &[u8], r: std::ops::Range<usize>) {
+        if let Some(held) = self.part_held(&r) {
+            let part = self.part.as_mut().unwrap();
+            par_copy_bytes(
+                &mut self.buf[held.start - part.base..held.end - part.base],
+                &src[held.start - off..held.end - off],
+            );
+            add_range(&mut part.made, held);
+        }
+    }
+
+    /// Moves the buffer's share of the reservation its caller filled in `scratch`.
+    fn part_settle(&mut self) {
+        let Some(part) = self.part.as_mut() else {
+            return;
+        };
+        let Some(off) = part.spilled.take() else {
+            return;
+        };
+        let scratch = std::mem::take(&mut part.scratch);
+        self.part_copy(off, &scratch, off..off + scratch.len());
+        self.part.as_mut().unwrap().scratch = scratch;
+    }
+
+    /// Lays out the next `len` bytes of a partial pack. Returns their offset and, when
+    /// some of them are wanted and not yet held, which.
+    fn part_advance(&mut self, len: usize) -> (usize, Option<std::ops::Range<usize>>) {
+        self.part_settle();
+        let off = self.len();
+        self.part_zero(self.pos..off);
+        self.pos = off + len;
+        let part = self.part.as_ref().unwrap();
+        let need = off.max(part.want.start)..(off + len).min(part.want.end);
+        let need = range_lacking(&part.have, need);
+        (off, (need.start < need.end).then_some(need))
+    }
+
+    /// Where blob bytes `off..off + len` lie in the buffer of a partial pack, when all of
+    /// them do.
+    fn part_in_place(&self, off: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        let base = self.part.as_ref()?.base;
+        (base <= off && off + len <= base + self.buf.len()).then(|| off - base..off - base + len)
     }
 
     fn publish(&mut self) {
@@ -270,7 +454,92 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         }
     }
 
+    fn push_aligned(&mut self, bytes: &[u8]) -> usize {
+        if self.part.is_none() {
+            let (off, dst) = self.alloc_aligned_slice(bytes.len());
+            if !dst.is_empty() {
+                par_copy_bytes(dst, bytes);
+            }
+            return off;
+        }
+        let (off, need) = self.part_advance(bytes.len());
+        if let Some(need) = need {
+            self.part_copy(off, bytes, need);
+        }
+        off
+    }
+
+    fn push_made<B: AsRef<[u8]>>(
+        &mut self,
+        len: usize,
+        make: impl FnOnce() -> Result<B>,
+    ) -> Result<usize> {
+        if self.part.is_none() {
+            let (off, dst) = self.alloc_aligned_slice(len);
+            if !dst.is_empty() {
+                dst.copy_from_slice(make()?.as_ref());
+            }
+            return Ok(off);
+        }
+        let (off, need) = self.part_advance(len);
+        if need.is_some() {
+            let made = make()?;
+            let made = made.as_ref();
+            if made.len() != len {
+                bail!("{} bytes were made for a reservation of {len}", made.len());
+            }
+            self.part_copy(off, made, off..off + len);
+        }
+        Ok(off)
+    }
+
+    fn push_filled(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        if self.part.is_none() {
+            let (off, dst) = self.alloc_aligned_slice(len);
+            if !dst.is_empty() {
+                fill(dst)?;
+            }
+            return Ok(off);
+        }
+        let (off, need) = self.part_advance(len);
+        if need.is_none() {
+            return Ok(off);
+        }
+        if let Some(at) = self.part_in_place(off, len) {
+            fill(&mut self.buf[at])?;
+            add_range(&mut self.part.as_mut().unwrap().made, off..off + len);
+        } else {
+            let mut scratch = std::mem::take(&mut self.part.as_mut().unwrap().scratch);
+            scratch.clear();
+            scratch.resize(len, 0);
+            let filled = fill(&mut scratch);
+            if filled.is_ok() {
+                self.part_copy(off, &scratch, off..off + len);
+            }
+            self.part.as_mut().unwrap().scratch = scratch;
+            filled?;
+        }
+        Ok(off)
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
+        if self.part.is_some() {
+            // The caller writes every byte it reserves here, so all of them get memory.
+            let (off, _) = self.part_advance(len);
+            if let Some(at) = self.part_in_place(off, len) {
+                add_range(&mut self.part.as_mut().unwrap().made, off..off + len);
+                return (off, &mut self.buf[at]);
+            }
+            let part = self.part.as_mut().unwrap();
+            part.scratch.clear();
+            part.scratch.resize(len, 0);
+            part.spilled = Some(off);
+            return (off, &mut part.scratch);
+        }
         let pad = (256 - (self.pos % 256)) % 256;
         if pad > 0 {
             self.buf[self.pos - self.sent..self.pos - self.sent + pad].fill(0);
@@ -351,6 +620,101 @@ fn upload_can_start_before_the_next_tensor_is_filled() -> Result<()> {
     )?;
     assert_eq!(len, boundary + 256);
     assert_eq!(at, len);
+    Ok(())
+}
+
+/// A pack run for part of a blob leaves that part as a whole pack would, at reservation
+/// edges, inside reservations and inside padding, whether its buffer holds the whole blob
+/// or only that part. It copies file bytes for the part alone, computes a reservation
+/// only when the part holds some of it, and reports every byte it wrote.
+#[test]
+fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -> Result<()> {
+    use std::cell::Cell;
+
+    let bytes = |len: usize, salt: u8| -> Vec<u8> {
+        (0..len).map(|j| ((j * 7 + j / 251) as u8 ^ salt) | 1).collect()
+    };
+    // Reservations of every kind, none a multiple of the alignment long.
+    let (file_a, made, filled, direct, file_b) =
+        (bytes(1000, 0x11), bytes(700, 0x22), bytes(900, 0x44), bytes(300, 0x88), bytes(500, 0x55));
+    let (made_at, filled_at) = (1024..1724, 1792..2692);
+    let (makes, fills) = (Cell::new(0), Cell::new(0));
+    let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<()> {
+        assert_eq!(sw.push_aligned(&file_a), 0);
+        let off = sw.push_made(made.len(), || {
+            makes.set(makes.get() + 1);
+            Ok(made.clone())
+        })?;
+        assert_eq!(off, made_at.start);
+        let off = sw.push_filled(filled.len(), |dst| {
+            fills.set(fills.get() + 1);
+            dst.copy_from_slice(&filled);
+            Ok(())
+        })?;
+        assert_eq!(off, filled_at.start);
+        sw.alloc_aligned_slice(direct.len()).1.copy_from_slice(&direct);
+        assert_eq!(sw.push_aligned(&file_b), 3328);
+        Ok(())
+    };
+    let mut whole = vec![0u8; 3840];
+    let mut sw = SliceBlobWriter::new(&mut whole);
+    pack(&mut sw)?;
+    let whole_len = sw.len();
+    drop(sw);
+    assert_eq!(whole_len, whole.len());
+    let file_ranges = [0..1000, 3328..3828];
+
+    let mut cuts = vec![0, 1, whole.len() - 1, whole.len()];
+    for edge in [1000, 1024, 1724, 1792, 2692, 2816, 3116, 3328, 3828] {
+        cuts.extend([edge - 1, edge, edge + 1]);
+    }
+    cuts.sort_unstable();
+    const STALE: u8 = 0;
+    for (n, &from) in cuts.iter().enumerate() {
+        for &to in &cuts[n + 1..] {
+            let overlaps = |r: &std::ops::Range<usize>| r.start < to && from < r.end;
+            for base in [0, from] {
+                let mut buf = vec![STALE; if base == 0 { whole.len() } else { to - from }];
+                makes.set(0);
+                fills.set(0);
+                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new());
+                pack(&mut sw)?;
+                let (len, wrote) = sw.finish_part();
+                let case = format!("bytes {from}..{to} in a buffer that starts at {base}");
+                assert_eq!(len, whole.len(), "{case}");
+                assert!(range_is_covered(&wrote, &(from..to)), "{case}: wrote {wrote:?}");
+                assert_eq!(buf[from - base..to - base], whole[from..to], "{case}");
+                assert_eq!(makes.get(), overlaps(&made_at) as usize, "{case}");
+                assert_eq!(fills.get(), overlaps(&filled_at) as usize, "{case}");
+                // Every source byte is odd, so a byte still even was not written.
+                for at in base..base + buf.len() {
+                    let reported = wrote.iter().any(|r| r.contains(&at));
+                    let file_byte = file_ranges.iter().any(|r| r.contains(&at));
+                    if !reported || (file_byte && !(from..to).contains(&at)) {
+                        assert_eq!(buf[at - base], STALE, "{case}: byte {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    // A second pack into the same buffer adds what the first left out, once.
+    for &cut in &cuts[1..cuts.len() - 1] {
+        let mut buf = vec![STALE; whole.len()];
+        makes.set(0);
+        fills.set(0);
+        let mut sw = SliceBlobWriter::for_part(&mut buf, 0, 0..cut, Vec::new());
+        pack(&mut sw)?;
+        let (_, mut held) = sw.finish_part();
+        let mut sw = SliceBlobWriter::for_part(&mut buf, 0, cut..whole.len(), held.clone());
+        pack(&mut sw)?;
+        for r in sw.finish_part().1 {
+            add_range(&mut held, r);
+        }
+        assert_eq!(held, [0..whole.len()], "split at {cut}");
+        assert_eq!(buf, whole, "split at {cut}");
+        assert_eq!((makes.get(), fills.get()), (1, 1), "split at {cut}");
+    }
     Ok(())
 }
 
@@ -1984,11 +2348,7 @@ fn pack_linear_pieces(
                         off
                     } else {
                         let len = st.bf16_byte_len(&w_key)?;
-                        let (off, dst) = builder.alloc_aligned_slice(len);
-                        if !dst.is_empty() {
-                            st.write_bf16_into(&w_key, dst)?;
-                        }
-                        off
+                        builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
                     }
                 }
                 DType::F16 => {
@@ -2199,11 +2559,7 @@ fn pack_linear_pieces(
                     off
                 } else {
                     let len = st.bf16_byte_len(&w_key)?;
-                    let (off, dst) = builder.alloc_aligned_slice(len);
-                    if !dst.is_empty() {
-                        st.write_bf16_into(&w_key, dst)?;
-                    }
-                    off
+                    builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
                 };
                 let bias_off = if has_bias {
                     Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?))
@@ -2245,11 +2601,11 @@ fn pack_linear_pieces(
         }
         QuantSpec::NvFp4 { full_precision_mm } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
-            let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-            if !dst_q.is_empty() {
+            let w_fp4_off = builder.push_filled(raw_q.len(), |dst_q| {
                 // ComfyUI stores the high nibble first; hardware reads the low nibble first.
                 swap_nibbles_into(raw_q, dst_q);
-            }
+                Ok(())
+            })?;
 
             let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
             let unsw_bs = unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16);

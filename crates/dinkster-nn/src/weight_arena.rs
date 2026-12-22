@@ -160,7 +160,7 @@ pub(crate) struct WeightArena {
     /// Shared `1x` portable host copy across multi-GPU ranks and concurrent handles, with
     /// Two-Tier `HostRamPool` pin-unregistration and `EvictedToDisk` reload.
     host: Arc<SharedHostWeights>,
-    staged: Mutex<Option<(usize, Arc<crate::shared_host::AccountedHostBuffer>)>>,
+    staged: crate::shared_host::StagingCache,
     active_host_guard: Option<SharedHostActiveGuard>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
