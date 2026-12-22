@@ -86,7 +86,7 @@ use pool::PoolSpan;
 pub mod host_ram_pool;
 pub use host_ram_pool::{
     query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
-    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot,
+    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot, RequiredHostBytes,
 };
 
 mod workspace;
@@ -521,8 +521,6 @@ pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
     host_grants: Arc<AtomicBool>,
-    host_staging_bytes: Arc<AtomicUsize>,
-    host_cache_bytes: Arc<AtomicUsize>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -761,8 +759,6 @@ impl CudaBackend {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
             host_grants: Arc::new(AtomicBool::new(false)),
-            host_staging_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
-            host_cache_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -814,8 +810,6 @@ impl CudaBackend {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
                 host_grants: self.host_grants.clone(),
-                host_staging_bytes: self.host_staging_bytes.clone(),
-                host_cache_bytes: self.host_cache_bytes.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -1101,7 +1095,9 @@ impl CudaBackend {
         }
     }
 
-    /// A worker grants RAM separately from device memory, across all its lanes.
+    /// A worker admits the host memory its work requires separately from device memory,
+    /// across all its lanes. Weights are then staged from their checkpoint a block at a
+    /// time, and a host copy is kept only as `HostRamPool::admit_optional` allows.
     pub fn require_host_grants(&self) {
         #[cfg(dk_has_cuda_hal)]
         if self.kind == BackendKind::Cuda {
@@ -1115,33 +1111,6 @@ impl CudaBackend {
 
     pub fn requires_host_grants(&self) -> bool {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Temporary checkpoint backing left after persistent weights and outputs.
-    pub fn set_host_staging_bytes(&self, bytes: usize, cache: usize) {
-        // A bounded load must also park without copying evicted weights back
-        // into RAM, even when the caller did not resize the device budget.
-        if cache != usize::MAX && !self.requires_host_grants() {
-            self.require_host_grants();
-        }
-        self.host_staging_bytes.store(bytes, Ordering::Release);
-        self.host_cache_bytes.store(cache, Ordering::Release);
-    }
-
-    pub fn host_cache_bytes(&self) -> usize {
-        self.host_cache_bytes.load(Ordering::Acquire)
-    }
-
-    /// Streamers opened in one invocation share the remaining retention grant.
-    /// The caller budgets the largest transient block separately on each rank.
-    pub fn retain_host_block(&self, bytes: usize) -> bool {
-        self.host_cache_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| room.checked_sub(bytes))
-            .is_ok()
-    }
-
-    pub fn host_staging_bytes(&self) -> usize {
-        self.host_staging_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
