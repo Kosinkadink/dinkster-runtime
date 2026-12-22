@@ -291,17 +291,27 @@ impl Drop for CountedBlobs {
     }
 }
 
-/// Whether the host pool has room to page-lock `bytes` that a model holds on the host for
-/// as long as it is loaded: beside the pool's floor and the models that are loading, after
-/// idle copies have given way. The system cannot page out what is page-locked, so without
-/// that room the bytes are held on the heap. `DK_DISABLE_PINNED_OFFLOAD=1` says there is
-/// none.
-fn host_has_room_to_lock(bytes: usize) -> bool {
-    if std::env::var("DK_DISABLE_PINNED_OFFLOAD").as_deref() == Ok("1") {
+/// The bytes one host buffer of `bytes` maps: whole huge pages.
+fn host_mapping_bytes(bytes: usize) -> usize {
+    bytes.max(4096).next_multiple_of(2 << 20)
+}
+
+/// Whether the host pool has room to page-lock a buffer that a model holds on the host for
+/// as long as it is loaded, and that the model was admitted for whole as `admitted`: beside
+/// the pool's floor, what other running work was admitted to allocate, and the models that
+/// are loading, after idle copies have given way. The system cannot page out what is
+/// page-locked, so without that room the bytes are held on the heap.
+/// `DK_DISABLE_PINNED_OFFLOAD=1` says there is none.
+fn host_has_room_to_lock(admitted: &dinkster_hal::RequiredHostBytes) -> bool {
+    if admitted.bytes() == 0
+        || std::env::var("DK_DISABLE_PINNED_OFFLOAD").as_deref() == Ok("1")
+    {
         return false;
     }
     let pool = dinkster_hal::HostRamPool::global();
-    pool.compute_tier2_shortfall(bytes.saturating_add(pool.expected_load_bytes())) == 0
+    // What the pool has admitted counts this buffer once, with every other admission.
+    let required = pool.required_bytes();
+    pool.compute_tier2_shortfall(required.saturating_add(pool.expected_load_bytes())) == 0
 }
 
 pub(crate) enum ContextPassKind<'a> {
@@ -639,8 +649,9 @@ impl BlockStreamer {
             }
             // The model runs from these blocks on the host for as long as it is loaded, so
             // idle copies give way to them.
-            let admitted = dinkster_hal::HostRamPool::global().admit_required(total_offload_cap);
-            let huge_opt = if total_offload_cap > 0 && host_has_room_to_lock(total_offload_cap) {
+            let admitted = dinkster_hal::HostRamPool::global()
+                .admit_required(host_mapping_bytes(total_offload_cap));
+            let huge_opt = if total_offload_cap > 0 && host_has_room_to_lock(&admitted) {
                 PinnedHostBuffer::alloc_huge_unpinned(total_offload_cap)
                     .ok()
                     .map(AccountedHostBuffer::owned)
@@ -723,6 +734,7 @@ impl BlockStreamer {
                     blobs.push(bl);
                 }
                 offloaded_blobs = CountedBlobs::new(blobs);
+                admitted.note_allocated(usize::MAX);
             }
         }
         backend.sync_dma()?;
@@ -2966,7 +2978,8 @@ impl BlockStreamer {
 
         // Once the device memory goes the mirror is the only copy of the blocks, so idle
         // copies give way to it.
-        let admitted = dinkster_hal::HostRamPool::global().admit_required(total_cap);
+        let admitted =
+            dinkster_hal::HostRamPool::global().admit_required(host_mapping_bytes(total_cap));
         let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total_cap.max(4096))
             .map(AccountedHostBuffer::owned)?;
         admitted.note_allocated(pbuf.accounted_bytes());
@@ -4805,7 +4818,8 @@ mod tests {
         NO_WEIGHT_ARENA.store(true, Ordering::Relaxed);
 
         let mib = 1usize << 20;
-        let (blocks, block) = (8usize, 16 * mib);
+        // Blocks that do not fill whole pages, so that a buffer maps more than they hold.
+        let (blocks, block) = (8usize, 16 * mib + 4096);
         let lens = vec![block; blocks];
         let build = |be: &Arc<CudaBackend>| {
             BlockStreamer::build_streaming_with_caps(
@@ -4830,7 +4844,8 @@ mod tests {
         };
         // Room on the device for three blocks and the two a block passes through.
         let base = be.allocated_vram_bytes();
-        be.set_budget_bytes(base + 5 * block);
+        let on_device = block.next_multiple_of(be.vmm_granularity());
+        be.set_budget_bytes(base + 5 * on_device);
 
         let mut s = build(&be);
         assert!(matches!(s.resident_storage, ResidentStorage::VarArena { .. }));
@@ -4842,7 +4857,8 @@ mod tests {
         assert_eq!(pool.required_bytes(), admitted);
         assert_pass_reads_every_block(&mut s, &lens);
         s.park_to_pinned_host().unwrap();
-        counts(blocks * block);
+        // The mirror holds the blocks that were on the device at the size they had there.
+        counts(3 * on_device + off_device);
         assert_eq!(pool.required_bytes(), admitted);
         s.resume_from_pinned_host(0).unwrap();
         assert_pass_reads_every_block(&mut s, &lens);
@@ -4859,6 +4875,28 @@ mod tests {
         assert_pass_reads_every_block(&mut s, &lens);
         drop(s);
         assert_eq!(pool.held_bytes(), held);
+
+        // The blocks are page-locked exactly when the pages their buffer maps fit beside
+        // the two buffers a block passes through and what other running work was admitted
+        // to allocate.
+        let slot = AccountedHostBuffer::pinned(block).unwrap().accounted_bytes();
+        let mapping = off_device.next_multiple_of(2 * mib);
+        assert!(mapping > off_device);
+        let fits = held + 2 * slot + admitted + pool.expected_load_bytes() + mapping;
+        let locks = |cap: usize| {
+            pool.set_explicit_cap_bytes(Some(cap));
+            let before = pool.required_bytes();
+            let s = build(&be);
+            assert_eq!(pool.required_bytes(), before);
+            s.offloaded_pinned.is_some()
+        };
+        assert!(locks(fits));
+        assert!(!locks(fits - 1));
+        let other = pool.admit_required(4096);
+        assert!(!locks(fits));
+        assert!(locks(fits + 4096));
+        drop(other);
+        assert_eq!((pool.held_bytes(), pool.required_bytes()), (held, admitted));
     }
 
     /// Runs one pass and checks that every block, read at the address its run is given, holds

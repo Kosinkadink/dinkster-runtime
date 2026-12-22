@@ -2407,7 +2407,8 @@ impl WeightArena {
     /// memory to shared memory, which `spill` reads in bytes: as much as has spilled, and
     /// `at_least`, in a smaller placement that leaves the other blocks where they are. The
     /// spill is then read again, and what is left of it is given back the same way, up to
-    /// `SPILL_ROUNDS` times while it shrinks.
+    /// `SPILL_ROUNDS` times while it shrinks. When nothing has spilled by the first reading,
+    /// `at_least` is given back all the same.
     ///
     /// Returns whether the spill is gone. It is not when giving memory back did not
     /// lessen it, as when another process holds the device or the memory moved was not
@@ -2418,17 +2419,21 @@ impl WeightArena {
         let mut spilled = spill();
         let mut ask = at_least.max(spilled);
         for _ in 0..SPILL_ROUNDS {
-            if spilled == 0 {
+            if ask == 0 {
                 return Ok(true);
             }
             let held = self.held_bytes();
             let target = held.saturating_sub(ask).max(self.min_bytes());
             if self.parked || target >= held {
-                return Ok(false);
+                return Ok(spilled == 0);
             }
             self.refit(target)?;
             self.backend.sync_dma()?;
             self.backend.pool().invalidate_pressure_poll(&self.backend);
+            if spilled == 0 {
+                // Nothing had spilled by the time it was read: only `at_least` was owed.
+                return Ok(true);
+            }
             let left = spill();
             if left >= spilled {
                 return Ok(false);
@@ -4103,6 +4108,17 @@ fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spi
     assert!(model.arena.held_bytes() + 124 * mib <= held);
     assert!(!model.arena.is_parked() && model.resident().contains(&true));
     assert_eq!(model.reads(), [0; 8]);
+
+    // The spill is gone by the time it is read: what the caller asked for is still given.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[0]);
+    assert!(model.arena.shrink_out_of_spill(100 * mib, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 1);
+    assert!(model.arena.held_bytes() + 100 * mib <= held && !model.arena.is_parked());
+    assert_eq!(model.reads(), [0; 8]);
+    let held = whole(&mut model)?;
+    assert!(model.arena.shrink_out_of_spill(0, &|| 0)?);
+    assert_eq!(model.arena.held_bytes(), held);
 
     // Giving memory back does not lessen the spill: the model says so after the first.
     let held = whole(&mut model)?;
