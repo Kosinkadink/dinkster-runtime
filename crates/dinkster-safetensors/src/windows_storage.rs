@@ -365,7 +365,6 @@ fn all_fast(results: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
 }
 
 /// Classify actual backing disks by current NVMe PCIe links, not measured throughput.
-#[allow(dead_code)]
 pub(super) fn fast_storage(path: &Path) -> Option<bool> {
     let file = open_existing(&wide(path)?)?;
     let mut final_path = [0u16; 32768];
