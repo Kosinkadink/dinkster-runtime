@@ -14,7 +14,7 @@ use crate::runtime_ext::{
     ContextFuseKind, ContextScheduleKind, ContextWindowConfig, ContextWindowScheduler,
 };
 use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{memset_async, CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::{dk_window_finalize_nd, dk_window_gather_nd, dk_window_scatter_add_nd_f32};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -1057,9 +1057,14 @@ pub fn compute_core761_sequential_window_mask(
 pub struct GpuWindowMergeWorkspace {
     backend: Arc<CudaBackend>,
     shape: Canonical5DShape,
-    acc_val_vmm: VmmAllocation, // f32 [outer * full_t * mid_c * full_h * full_w]
-    acc_w_vmm: VmmAllocation,   // f32 [full_t * full_h * full_w]
-    meta_vmm: VmmAllocation,    // ring-buffered i32 indices + f32 weights per window op
+    // One workspace holding, in order: f32 values [outer * full_t * mid_c * full_h * full_w],
+    // f32 weights [full_t * full_h * full_w] at `off_w`, and the ring of i32 indices and f32
+    // weights per window op at `off_meta`.
+    mem: ManagedWorkspace,
+    val_bytes: usize,
+    off_w: usize,
+    w_bytes: usize,
+    off_meta: usize,
     meta_pin: PinnedHostBuffer,
     meta_cap: usize,
     meta_cursor: usize,
@@ -1073,12 +1078,17 @@ impl GpuWindowMergeWorkspace {
         // never overwrite pinned host indices/weights while prior `cuMemcpyHtoDAsync` DMAs are in flight!
         let per_op_est = ((shape.full_t + shape.full_h + shape.full_w) * 16).max(1024);
         let meta_bytes = (per_op_est * 256).max(1 << 20);
+        let align = |v: usize| (v + 255) & !255;
+        let off_w = align(val_bytes);
+        let off_meta = off_w + align(w_bytes);
         Ok(Self {
             backend: Arc::clone(backend),
             shape,
-            acc_val_vmm: VmmAllocation::alloc(backend, val_bytes)?,
-            acc_w_vmm: VmmAllocation::alloc(backend, w_bytes)?,
-            meta_vmm: VmmAllocation::alloc(backend, meta_bytes)?,
+            mem: ManagedWorkspace::with_bytes(backend, off_meta + meta_bytes)?,
+            val_bytes,
+            off_w,
+            w_bytes,
+            off_meta,
             meta_pin: PinnedHostBuffer::alloc(meta_bytes)?,
             meta_cap: meta_bytes,
             meta_cursor: 0,
@@ -1086,15 +1096,31 @@ impl GpuWindowMergeWorkspace {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.acc_val_vmm.mapped_bytes()
-            + self.acc_w_vmm.mapped_bytes()
-            + self.meta_vmm.mapped_bytes()
+        self.mem.mapped_bytes()
+    }
+
+    /// Takes the memory back after `leave_idle`. The accumulators hold nothing until the
+    /// next `reset_accumulators`.
+    pub fn activate(&mut self) -> Result<()> {
+        if self.mem.fit(self.off_meta + self.meta_cap)? {
+            self.meta_cursor = 0;
+        }
+        Ok(())
+    }
+
+    /// Lets the pool take the memory back between passes.
+    pub fn leave_idle(&mut self) {
+        self.mem.leave_idle();
     }
 
     pub fn reset_accumulators(&self) -> Result<()> {
         let stream = self.backend.compute_stream();
-        self.acc_val_vmm.zero_async(stream)?;
-        self.acc_w_vmm.zero_async(stream)
+        self.backend.bind_thread();
+        // SAFETY: both ranges lie inside the workspace.
+        unsafe {
+            memset_async(self.mem.as_mut_ptr(), 0, self.val_bytes, stream)?;
+            memset_async(self.mem.ptr_offset(self.off_w), 0, self.w_bytes, stream)
+        }
     }
 
     fn upload_window_meta(
@@ -1161,14 +1187,14 @@ impl GpuWindowMergeWorkspace {
         let off_ww = w_weights.map(|s| push_f32(s, &mut cursor, buf));
 
         let copy_len = cursor - base_off;
-        self.meta_vmm.copy_from_host_async(
-            base_off,
+        self.mem.copy_from_host_async(
+            self.off_meta + base_off,
             &self.meta_pin.as_slice()[base_off..cursor],
             self.backend.compute_stream(),
         )?;
         self.meta_cursor = (base_off + copy_len + 63) & !63;
 
-        let base = self.meta_vmm.as_ptr() as *const u8;
+        let base = self.mem.ptr_offset(self.off_meta) as *const u8;
         unsafe {
             Ok((
                 base.add(off_ti) as *const i32,
@@ -1278,8 +1304,8 @@ impl GpuWindowMergeWorkspace {
             tw_p,
             hw_p,
             ww_p,
-            self.acc_val_vmm.as_mut_ptr() as *mut f32,
-            self.acc_w_vmm.as_mut_ptr() as *mut f32,
+            self.mem.as_mut_ptr() as *mut f32,
+            self.mem.ptr_offset(self.off_w) as *mut f32,
             self.shape.outer as i32,
             self.shape.full_t as i32,
             self.shape.mid_c as i32,
@@ -1300,8 +1326,8 @@ impl GpuWindowMergeWorkspace {
     pub unsafe fn finalize_into(&self, full_dst_dev: *mut c_void, dtype: DType) -> Result<()> {
         let code = Self::dtype_code(dtype)?;
         dk_window_finalize_nd(
-            self.acc_val_vmm.as_ptr() as *const f32,
-            self.acc_w_vmm.as_ptr() as *const f32,
+            self.mem.as_ptr() as *const f32,
+            self.mem.ptr_offset(self.off_w) as *const f32,
             full_dst_dev,
             self.shape.outer as i32,
             self.shape.full_t as i32,
