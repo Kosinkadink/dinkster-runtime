@@ -55,6 +55,8 @@ def _ffi() -> ctypes.CDLL:
         "dk_flux_text_rows": ([handle, path], size),
         "dk_flux_text_encode": ([handle, path, _FLOATS, size, _FLOATS, size], ctypes.c_int32),
         "dk_flux_text_encoder_park": ([handle], size),
+        "dk_flux_text_encoder_mapped_bytes": ([handle], size),
+        "dk_flux_text_encoder_weight_owners": ([handle], handle),
         "dk_flux_vae_image_shape": (
             [handle, size, size, size, ctypes.POINTER(size * 4)], ctypes.c_int32
         ),
@@ -62,6 +64,8 @@ def _ffi() -> ctypes.CDLL:
             [handle, _FLOATS, size, size, size, _FLOATS, size], ctypes.c_int32
         ),
         "dk_flux_vae_park": ([handle], size),
+        "dk_flux_vae_mapped_bytes": ([handle], size),
+        "dk_flux_vae_weight_owners": ([handle], handle),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(lib, name)
@@ -95,6 +99,8 @@ class DinksterFluxTextEncoder:
         )
         if not self._handle:
             _raise_last_err(self._lib, "dk_flux_text_encoder_create")
+        self._weight_owners = self._lib.dk_flux_text_encoder_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     def close(self) -> None:
         with self._lock:
@@ -105,6 +111,11 @@ class DinksterFluxTextEncoder:
     def __del__(self) -> None:
         if getattr(self, "_handle", None):
             self.close()
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        with self._lock:
+            return self._lib.dk_flux_text_encoder_mapped_bytes(self._handle) if self._handle else 0
 
     def encode(self, prompt: str) -> tuple[memoryview, memoryview]:
         """Return owned `[rows, width]` T5 states and the `[768]` CLIP-L pooled vector."""
@@ -265,6 +276,8 @@ class DinksterFluxVae:
         )
         if not self._handle:
             _raise_last_err(self._lib, "dk_vae_engine_create")
+        self._weight_owners = self._lib.dk_flux_vae_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     def close(self) -> None:
         with self._lock:
@@ -275,6 +288,11 @@ class DinksterFluxVae:
     def __del__(self) -> None:
         if getattr(self, "_handle", None):
             self.close()
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        with self._lock:
+            return self._lib.dk_flux_vae_mapped_bytes(self._handle) if self._handle else 0
 
     def decode(self, latent: memoryview) -> memoryview:
         """Decode `[n, z, h, w]` latents in the VAE's own space to owned `[n, 3, H, W]`
