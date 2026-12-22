@@ -8,9 +8,8 @@
 //!   DMA-streamable through the staging ring).
 //! - **Tier 2 (OS RAM Exhaustion / Explicit Cap -> Evict to Disk)**:
 //!   Evicts LRU idle disk-backed host weight blocks to `EvictedToDisk` when either an
-//!   explicit host-RAM cap is exceeded or live OS available RAM drops below ComfyUI's
-//!   platform floor (`2.0 GiB` `MemAvailable`/cgroup floor on Linux; `1.0 GiB` physical
-//!   available or `>= 5.0%` swap/pagefile growth on Windows), with `256 MiB` hysteresis.
+//!   explicit host-RAM cap is exceeded or available RAM falls below the OS headroom.
+//!   Windows commit charge is not a measure of how many pages have been swapped out.
 //!   A host application raises the floor with `set_headroom_bytes` (or
 //!   `DK_HOST_RAM_HEADROOM_MIB`) and asks for memory back with `release`.
 //!
@@ -28,7 +27,8 @@ pub const REGISTERABLE_PIN_HYSTERESIS_BYTES: usize = 2 << 30;
 pub const HOST_RAM_EVICTION_HYSTERESIS_BYTES: usize = 256 << 20;
 pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
 pub const WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES: usize = 1 << 30;
-pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500; // 5.00% in basis points
+#[deprecated(note = "Host admission uses available memory rather than estimated swap growth")]
+pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500;
 
 // Registered weights already belong to their host owners. Only the separate
 // CUDA transfer buffers add storage to the pool.
@@ -148,7 +148,6 @@ pub struct HostRamPool {
     required_bytes: AtomicUsize,
     high_ram: AtomicBool,
     clock: AtomicU64,
-    baseline_swap_bp: AtomicUsize,
     tier1_unregistered_bytes: AtomicUsize,
     tier2_evicted_bytes: AtomicUsize,
     tier2_reloaded_bytes: AtomicUsize,
@@ -222,7 +221,6 @@ impl HostRamPool {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map_or(0, |mib| mib << 20);
             let high_ram = std::env::var("DK_HIGH_RAM").as_deref() == Ok("1");
-            let snap = query_os_host_memory_snapshot();
             HostRamPool {
                 held_bytes: AtomicUsize::new(0),
                 peak_held_bytes: AtomicUsize::new(0),
@@ -233,7 +231,6 @@ impl HostRamPool {
                 required_bytes: AtomicUsize::new(0),
                 high_ram: AtomicBool::new(high_ram),
                 clock: AtomicU64::new(1),
-                baseline_swap_bp: AtomicUsize::new(snap.swap_used_bp),
                 tier1_unregistered_bytes: AtomicUsize::new(0),
                 tier2_evicted_bytes: AtomicUsize::new(0),
                 tier2_reloaded_bytes: AtomicUsize::new(0),
@@ -351,19 +348,16 @@ impl HostRamPool {
     /// How many bytes of optional copies fit now, for sizing work that can use more host
     /// memory when there is some: `admit_optional` answers for one copy when it is made.
     pub fn optional_room_bytes(&self) -> usize {
-        self.room_bytes().saturating_sub(self.required_bytes())
+        (self.host_balance() - self.required_bytes() as i128).max(0) as usize
     }
 
-    /// Bytes that can be added to what is held before the budget is passed, as
-    /// `shortfall_beside` measures it, without waiting for memory that is being returned.
-    fn room_bytes(&self) -> usize {
-        let held = self.held_bytes.load(Ordering::Relaxed);
-        let cap = self.explicit_cap_bytes.load(Ordering::Acquire);
-        let cap_room = if cap > 0 {
-            cap.saturating_sub(held)
-        } else {
-            usize::MAX
-        };
+    /// Negative means idle weights must give way even before another allocation.
+    /// The OS already accounts for resident buffers. Only an explicit process cap
+    /// needs the pool's own count, which includes mappings that may not be resident.
+    fn host_balance(&self) -> i128 {
+        let cap_room = self.explicit_cap_bytes().map_or(usize::MAX as i128, |cap| {
+            cap as i128 - self.held_bytes() as i128
+        });
         if self.high_ram.load(Ordering::Acquire) {
             return cap_room;
         }
@@ -371,21 +365,7 @@ impl HostRamPool {
         if snap.total_bytes == 0 {
             return cap_room;
         }
-        let headroom = self.headroom_bytes();
-        let phys_ceiling = snap.total_bytes.saturating_sub(headroom.max(2 << 30));
-        let phys_room = if phys_ceiling > 0 {
-            phys_ceiling.saturating_sub(held)
-        } else {
-            usize::MAX
-        };
-        let mut avail_room = snap.avail_bytes.saturating_sub(headroom);
-        if cfg!(target_os = "windows") {
-            let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
-            if snap.swap_used_bp.saturating_sub(base_swap) >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP {
-                avail_room = avail_room.min(snap.avail_bytes.saturating_sub(4 << 30));
-            }
-        }
-        cap_room.min(phys_room).min(avail_room)
+        cap_room.min(snap.avail_bytes as i128 - self.headroom_bytes() as i128)
     }
 
     /// How many bytes of file cache the system can take on before available memory falls
@@ -529,68 +509,13 @@ impl HostRamPool {
 
     /// How far what is held on the host, with `need_bytes` more, is past the budget.
     fn shortfall_beside(&self, need_bytes: usize) -> usize {
-        let held = self.held_bytes.load(Ordering::Relaxed);
-        let cap = self.explicit_cap_bytes.load(Ordering::Acquire);
-        let cap_shortfall = if cap > 0 {
-            held.saturating_add(need_bytes).saturating_sub(cap)
-        } else {
-            0
-        };
-
-        let os_shortfall = if self.high_ram.load(Ordering::Acquire) {
-            0
-        } else {
-            let snap = query_os_host_memory_snapshot();
-            if snap.total_bytes == 0 {
-                0
-            } else {
-                // Never hold more packed host weights in RAM than physical RAM minus the OS
-                // reserve (e.g. 30 GiB ceiling on a 32 GiB PC), preventing 50+ GiB multi-stage
-                // workflows from pushing Windows into pagefile.sys thrash or commit exhaustion.
-                let headroom = self.headroom_bytes();
-                let phys_ceiling = snap.total_bytes.saturating_sub(headroom.max(2 << 30));
-                let phys_shortfall = if phys_ceiling > 0 {
-                    held.saturating_add(need_bytes).saturating_sub(phys_ceiling)
-                } else {
-                    0
-                };
-                let avail_shortfall = if cfg!(target_os = "windows") {
-                    let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
-                    let swap_growth = snap.swap_used_bp.saturating_sub(base_swap);
-                    let emergency = headroom.saturating_add(need_bytes);
-                    if snap.avail_bytes < emergency {
-                        emergency - snap.avail_bytes
-                    } else if swap_growth >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP
-                        && snap.avail_bytes < (4usize << 30).saturating_add(need_bytes)
-                    {
-                        need_bytes
-                    } else {
-                        0
-                    }
-                } else {
-                    let floor = headroom.saturating_add(need_bytes);
-                    floor.saturating_sub(snap.avail_bytes)
-                };
-                if avail_shortfall > 0 {
-                    // Flush any background OS munmap/VirtualFree jobs before committing to a
-                    // disk eviction so recently dropped buffers count toward OS free RAM.
-                    crate::flush_async_host_decommits();
-                    let snap2 = query_os_host_memory_snapshot();
-                    let avail2 = if cfg!(target_os = "windows") {
-                        let emergency = headroom.saturating_add(need_bytes);
-                        emergency.saturating_sub(snap2.avail_bytes)
-                    } else {
-                        let floor = headroom.saturating_add(need_bytes);
-                        floor.saturating_sub(snap2.avail_bytes)
-                    };
-                    phys_shortfall.max(avail2)
-                } else {
-                    phys_shortfall
-                }
-            }
-        };
-
-        cap_shortfall.max(os_shortfall)
+        let need = need_bytes as i128;
+        if self.host_balance() >= need {
+            return 0;
+        }
+        // Give pending unmaps a chance to satisfy the request before evicting.
+        crate::flush_async_host_decommits();
+        (need - self.host_balance()).clamp(0, usize::MAX as i128) as usize
     }
 
     /// Tier 2: ensures host-RAM headroom for `need_bytes` by evicting LRU idle disk-backed
@@ -906,8 +831,7 @@ fn query_windows_host_memory() -> OsHostMemorySnapshot {
     }
     // In Win32 MEMORYSTATUSEX, `ull_total_page_file` is total system CommitLimit (physical RAM +
     // pagefile.sys), so `commit_used = ull_total_page_file - ull_avail_page_file` includes all
-    // normal VirtualAlloc RAM commits. Only commits exceeding `ull_total_phys` represent actual
-    // pagefile overflow beyond physical RAM.
+    // normal VirtualAlloc RAM commits. This estimate does not measure paging activity.
     let commit_used = ms
         .ull_total_page_file
         .saturating_sub(ms.ull_avail_page_file);
@@ -1034,6 +958,10 @@ mod tests {
         drop(required);
         assert!(pool.admit_optional(4 * MIB, 0));
         assert_eq!(pool.required_bytes(), 0);
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() - MIB));
+        assert_eq!(pool.optional_room_bytes(), 0);
+        assert_eq!(pool.over_budget_bytes(), MIB);
+        assert_eq!(pool.compute_tier2_shortfall(2 * MIB), 3 * MIB);
         restore(pool);
     }
 
