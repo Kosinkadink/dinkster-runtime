@@ -2568,8 +2568,8 @@ void dk_cuda_require_host_grants(DkCudaContext* ctx) {
 //   11 ledger budget, 12 ledger allocated, 13 context charge, 14 spill at the last
 //   pressure poll, 15 signed deficit at the last pressure poll.
 extern "C" void dk_cuda_trace_memory(DkCudaContext* ctx, size_t* out, size_t n) {
-    size_t v[16];
-    for (size_t i = 0; i < 16; ++i) v[i] = SIZE_MAX;
+    size_t v[18];
+    for (size_t i = 0; i < 18; ++i) v[i] = SIZE_MAX;
     if (ctx) {
         bind_ctx(ctx);
         size_t cuda_free = 0, cuda_total = 0;
@@ -2592,7 +2592,12 @@ extern "C" void dk_cuda_trace_memory(DkCudaContext* ctx, size_t* out, size_t n) 
                 v[6] = (size_t)nonloc.CurrentUsage;
                 if (ctx->is_integrated == 0) {
                     size_t raw_free = (v[0] < v[2]) ? v[0] : v[2];
-                    v[7] = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_free);
+                    WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, raw_free);
+                    size_t headroom = ctx->wddm_headroom_bytes;
+                    v[7] = local.spill;
+                    v[16] = wddm_overcommit_bytes(
+                        local, wddm_signed_deficit(&local, raw_free, (int64_t)headroom));
+                    v[17] = wddm_local_avail_bytes(local, headroom);
                 }
             }
         }
@@ -2608,7 +2613,7 @@ extern "C" void dk_cuda_trace_memory(DkCudaContext* ctx, size_t* out, size_t n) 
             v[15] = (size_t)ctx->ledger->poll_deficit_sync;
         }
     }
-    for (size_t i = 0; i < n && i < 16; ++i) out[i] = v[i];
+    for (size_t i = 0; i < n && i < 18; ++i) out[i] = v[i];
 }
 
 static bool ensure_stage_slot(DkCudaContext* ctx, int s) {

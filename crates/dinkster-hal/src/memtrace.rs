@@ -9,6 +9,9 @@
 //!
 //! The device figures:
 //! - `spill`: this process's device memory that WDDM moved to shared memory.
+//! - `owed`: what holders would be asked to give back at once by this reading: on native
+//!   Windows what the process holds beyond its budget or the device, elsewhere the spill.
+//!   The lines that speak of a spill, and of how much spilled, act on this figure.
 //! - `local`, `nonlocal`: WDDM usage and budget of each segment group.
 //! - `cuda_free`, `nvml_free`: free device memory by each source.
 //! - `budget`, `alloc`: the backend's budget and what the ledger counts against it;
@@ -23,8 +26,8 @@
 //!   workspaces, exportable and unclassified memory, and spare.
 //! - `slack`: the room the pool leaves the driver, learned from refusals.
 //! - `whead`: the configured WDDM headroom.
-//! - `poll`: the signed deficit and the spill at the last pressure poll, `none` before the
-//!   first.
+//! - `poll`: the signed deficit at the last pressure poll and the spill owed beside it,
+//!   `none` before the first.
 
 use super::*;
 
@@ -65,7 +68,7 @@ pub fn emit(be: &CudaBackend, who: std::fmt::Arguments<'_>, what: std::fmt::Argu
 /// What the device says about its memory now, as the module describes.
 pub fn device_state(be: &CudaBackend) -> String {
     #[allow(unused_mut)]
-    let mut v = [usize::MAX; 16];
+    let mut v = [usize::MAX; 18];
     #[cfg(dk_has_cuda_hal)]
     if be.kind == BackendKind::Cuda {
         extern "C" {
@@ -76,17 +79,14 @@ pub fn device_state(be: &CudaBackend) -> String {
     if be.kind != BackendKind::Cuda || v[12] == usize::MAX {
         return "dev: no CUDA readings".into();
     }
-    let [cuda_free, _cuda_total, nvml_free, local_budget, local_usage, nonlocal_budget, nonlocal_usage, spill, pinned, whead, ours, budget, alloc, ctx, poll_spill, poll_deficit] =
+    let [cuda_free, _cuda_total, nvml_free, local_budget, local_usage, nonlocal_budget, nonlocal_usage, spill, pinned, whead, ours, budget, alloc, ctx, poll_spill, poll_deficit, owed, local_avail] =
         v;
-    let known = |x: usize| if x == usize::MAX { 0 } else { x };
-    let mut room = budget
+    // `local_avail` is read only on a discrete WDDM adapter, and bounds nothing elsewhere.
+    let room = budget
         .saturating_sub(alloc)
         .min(cuda_free.saturating_sub(whead))
-        .min(nvml_free.saturating_sub(whead));
-    if local_budget != usize::MAX && local_budget > 0 {
-        let used = (known(local_usage) + known(spill)).max(ours);
-        room = room.min(local_budget.saturating_sub(used.saturating_add(whead)));
-    }
+        .min(nvml_free.saturating_sub(whead))
+        .min(local_avail);
     let live = be.vmm_live.load(Ordering::Relaxed);
     let pool = match be.pool.trace_held() {
         Some((held, spare)) => format!(
@@ -108,8 +108,9 @@ pub fn device_state(be: &CudaBackend) -> String {
         format!("{:.1}", poll_deficit as i64 as f64 / 1048576.0)
     };
     format!(
-        "dev: spill={} local={}/{} nonlocal={}/{} cuda_free={} nvml_free={} budget={} alloc={} ctx={} ours={} room={} pinned={} vmm={}+{} kws={} pool[{pool}] slack={} whead={} poll[def={} spill={}]",
+        "dev: spill={} owed={} local={}/{} nonlocal={}/{} cuda_free={} nvml_free={} budget={} alloc={} ctx={} ours={} room={} pinned={} vmm={}+{} kws={} pool[{pool}] slack={} whead={} poll[def={} spill={}]",
         mib(spill),
+        mib(owed),
         mib(local_usage),
         mib(local_budget),
         mib(nonlocal_usage),
