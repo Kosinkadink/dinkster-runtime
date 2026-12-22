@@ -402,6 +402,33 @@ fn detect_vae_prefix(st: &SafetensorsFile) -> Result<&'static str> {
     }
 }
 
+/// Where the 3x3 convolutions of a decoder residual block put their im2col tile.
+#[derive(Clone, Copy)]
+enum BlockIm2col {
+    /// In a region of its own.
+    Own(*mut c_void),
+    /// In the full activation region the convolution writes, after this many bytes: the
+    /// widest activation a block writes there. A decoder whose shortcuts are all 1x1,
+    /// which take no tile, can use this.
+    AfterOutput(usize),
+}
+
+impl BlockIm2col {
+    unsafe fn beside(self, out: *mut c_void) -> *mut c_void {
+        match self {
+            Self::Own(region) => region,
+            Self::AfterOutput(bytes) => (out as *mut u8).add(bytes) as *mut c_void,
+        }
+    }
+
+    fn own(self) -> *mut c_void {
+        match self {
+            Self::Own(region) => region,
+            Self::AfterOutput(_) => std::ptr::null_mut(),
+        }
+    }
+}
+
 /// Executes any `Conv2dNhwcSpec` (`1x1` direct GEMM or `kH x kW` vectorized `im2col` + `cuBLASLt` GEMM)
 /// with optional bias + scaled residual addition (`out = conv(x) + bias + resid_scale * resid`).
 #[allow(clippy::too_many_arguments)]
@@ -1239,6 +1266,88 @@ impl AutoencoderKlEngine {
         Ok(())
     }
 
+    /// Runs `blk` on `*cur` with one other full activation `*other` and the narrower
+    /// `side`, and leaves the result in `*cur`.
+    ///
+    /// A block without a shortcut keeps its input for the residual, so its two
+    /// intermediates share `side` and its result goes to `*other`. A block with a
+    /// shortcut is done with its input once the first norm and the shortcut have read it,
+    /// so the shortcut goes to `side` and the result replaces the input. Either way each
+    /// 3x3 convolution writes one activation of the block's output width into a full
+    /// region, which is where `im2col` may put its tile.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_resblock_between(
+        backend: &CudaBackend,
+        blk: &VaeResBlockSpec,
+        w_base: *const u8,
+        cur: &mut *mut c_void,
+        other: &mut *mut c_void,
+        side: *mut c_void,
+        im2col: BlockIm2col,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<()> {
+        let hw = h * w;
+        let conv3 = |spec: &Conv2dNhwcSpec,
+                     x: *const c_void,
+                     out: *mut c_void,
+                     resid: *const c_void| {
+            let scale = if resid.is_null() { 0.0 } else { 1.0 };
+            exec_conv2d_nhwc_bf16(
+                backend,
+                spec,
+                w_base,
+                x,
+                im2col.beside(out),
+                out,
+                resid,
+                scale,
+                n,
+                h,
+                w,
+                h,
+                w,
+                1,
+                1,
+                1,
+                1,
+            )
+        };
+        if let Some(sc) = &blk.shortcut {
+            exec_groupnorm_nhwc_bf16(backend, &blk.norm1, w_base, *cur, *other, n, hw, true);
+            exec_conv2d_nhwc_bf16(
+                backend,
+                sc,
+                w_base,
+                *cur,
+                im2col.own(),
+                side,
+                std::ptr::null(),
+                0.0,
+                n,
+                h,
+                w,
+                h,
+                w,
+                1,
+                1,
+                (sc.kh / 2) as i32,
+                (sc.kw / 2) as i32,
+            )?;
+            conv3(&blk.conv1, *other, *cur, std::ptr::null())?;
+            exec_groupnorm_nhwc_bf16(backend, &blk.norm2, w_base, *cur, *other, n, hw, true);
+            conv3(&blk.conv2, *other, *cur, side)
+        } else {
+            exec_groupnorm_nhwc_bf16(backend, &blk.norm1, w_base, *cur, side, n, hw, true);
+            conv3(&blk.conv1, side, *other, std::ptr::null())?;
+            exec_groupnorm_nhwc_bf16(backend, &blk.norm2, w_base, *other, side, n, hw, true);
+            conv3(&blk.conv2, side, *other, *cur)?;
+            std::mem::swap(cur, other);
+            Ok(())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_attn(
         backend: &CudaBackend,
@@ -1437,16 +1546,38 @@ impl AutoencoderKlEngine {
         let act_bytes = align(max_act_elems * 2);
         let max_conv1_elems = (n * max_hw * 128).max(n * (max_hw / 4).max(lat_hw) * 512);
         let tmp2_act_bytes = align(max_conv1_elems * 2);
-        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096).max(align(n * lat_hw * 512 * 2));
+        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096);
         let attn_scores_bytes = align(n * lat_hw * 512 * 2) + align(1024 * lat_hw.max(1) * 2);
         let vt_bytes = align(lat_hw * 512 * 2);
+        let attn_qk_bytes = align(n * lat_hw * 512 * 2);
 
+        // Two full activations hold a layer's input and output. `side` holds what a
+        // residual block keeps beside them: the block's narrower activation, or the
+        // attention operands. A block that changes width writes its result back over
+        // its own input, so no third full activation exists.
+        let side_bytes = tmp2_act_bytes.max(vt_bytes + attn_scores_bytes + 2 * attn_qk_bytes);
+        // The im2col tile needs no memory of its own when it fits where nothing is live:
+        // in `side` for a convolution outside the residual blocks, and behind the
+        // narrower activation a block's convolution writes into a full region.
+        let shortcuts_take_no_tile = {
+            let d = &self.decoder;
+            let stage_blocks = d.up_stages.iter().flat_map(|stage| stage.blocks.iter());
+            [&d.mid_block1, &d.mid_block2]
+                .into_iter()
+                .chain(stage_blocks)
+                .filter_map(|blk| blk.shortcut.as_ref())
+                .all(|sc| sc.kh == 1 && sc.kw == 1)
+        };
+        let im2col_is_shared = shortcuts_take_no_tile
+            && side_bytes >= im2col_bytes
+            && act_bytes >= tmp2_act_bytes + im2col_bytes;
         let off_cur = 0usize;
         let off_nxt = off_cur + act_bytes;
-        let off_tmp1 = off_nxt + act_bytes;
-        let off_tmp2 = off_tmp1 + act_bytes;
-        let off_im2col = off_tmp2 + tmp2_act_bytes.max(attn_scores_bytes + vt_bytes);
-        let total_scratch = off_im2col + im2col_bytes;
+        let off_side = off_nxt + act_bytes;
+        let off_attn_q = off_side + vt_bytes + attn_scores_bytes;
+        let off_attn_k = off_attn_q + attn_qk_bytes;
+        let off_im2col = off_side + side_bytes;
+        let total_scratch = off_im2col + if im2col_is_shared { 0 } else { im2col_bytes };
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let weights = self.weights.hold_all()?;
@@ -1459,9 +1590,15 @@ impl AutoencoderKlEngine {
         unsafe {
             let mut cur = s_base.add(off_cur) as *mut c_void;
             let mut nxt = s_base.add(off_nxt) as *mut c_void;
-            let tmp1 = s_base.add(off_tmp1) as *mut c_void;
-            let tmp2 = s_base.add(off_tmp2) as *mut c_void;
-            let im2col = s_base.add(off_im2col) as *mut c_void;
+            let side = s_base.add(off_side) as *mut c_void;
+            let attn_q = s_base.add(off_attn_q) as *mut c_void;
+            let attn_k = s_base.add(off_attn_k) as *mut c_void;
+            let (im2col, block_im2col) = if im2col_is_shared {
+                (side, BlockIm2col::AfterOutput(tmp2_act_bytes))
+            } else {
+                let own = s_base.add(off_im2col) as *mut c_void;
+                (own, BlockIm2col::Own(own))
+            };
 
             let in_code = match z_dtype {
                 DType::BF16 => 1,
@@ -1522,31 +1659,29 @@ impl AutoencoderKlEngine {
             )?;
             std::mem::swap(&mut cur, &mut nxt);
 
-            Self::exec_resblock(
+            Self::exec_resblock_between(
                 &backend,
                 &self.decoder.mid_block1,
                 w_base,
-                cur,
-                tmp1,
-                tmp2,
-                im2col,
-                nxt,
+                &mut cur,
+                &mut nxt,
+                side,
+                block_im2col,
                 n,
                 h_lat,
                 w_lat,
             )?;
-            std::mem::swap(&mut cur, &mut nxt);
 
-            let vt_ptr = s_base.add(off_tmp2) as *mut c_void;
-            let sc_ptr = s_base.add(off_tmp2 + vt_bytes) as *mut c_void;
+            let vt_ptr = side;
+            let sc_ptr = s_base.add(off_side + vt_bytes) as *mut c_void;
             Self::exec_attn(
                 &backend,
                 &self.decoder.mid_attn1,
                 w_base,
                 cur,
                 nxt,
-                tmp1,
-                im2col,
+                attn_q,
+                attn_k,
                 vt_ptr,
                 sc_ptr,
                 n,
@@ -1554,34 +1689,40 @@ impl AutoencoderKlEngine {
                 w_lat,
             )?;
 
-            Self::exec_resblock(
+            Self::exec_resblock_between(
                 &backend,
                 &self.decoder.mid_block2,
                 w_base,
-                cur,
-                tmp1,
-                tmp2,
-                im2col,
-                nxt,
+                &mut cur,
+                &mut nxt,
+                side,
+                block_im2col,
                 n,
                 h_lat,
                 w_lat,
             )?;
-            std::mem::swap(&mut cur, &mut nxt);
 
             let mut cur_h = h_lat;
             let mut cur_w = w_lat;
             let stages = self.decoder.up_stages.clone();
             for stg in &stages {
                 for (bi, blk) in stg.blocks.iter().enumerate() {
-                    Self::exec_resblock(
-                        &backend, blk, w_base, cur, tmp1, tmp2, im2col, nxt, n, cur_h, cur_w,
+                    Self::exec_resblock_between(
+                        &backend,
+                        blk,
+                        w_base,
+                        &mut cur,
+                        &mut nxt,
+                        side,
+                        block_im2col,
+                        n,
+                        cur_h,
+                        cur_w,
                     )?;
-                    std::mem::swap(&mut cur, &mut nxt);
                     if let Some(at) = stg.attns.get(bi) {
                         Self::exec_attn(
-                            &backend, at, w_base, cur, nxt, tmp1, im2col, vt_ptr, sc_ptr, n, cur_h,
-                            cur_w,
+                            &backend, at, w_base, cur, nxt, attn_q, attn_k, vt_ptr, sc_ptr, n,
+                            cur_h, cur_w,
                         )?;
                     }
                 }
