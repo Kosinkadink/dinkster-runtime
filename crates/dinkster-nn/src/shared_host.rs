@@ -341,14 +341,21 @@ enum PackedPart {
 impl PackedBlock {
     /// What `trace` says of a pack whose blob is in `blob`, or at least what it produced
     /// of the blob. None when the pack pushed nothing straight from its file: all of such
-    /// a block is produced, and the buffer it was packed in is its host copy.
-    fn new(trace: &PackTrace, blob: &[u8]) -> Option<Self> {
+    /// a block is produced, and the buffer it was packed in is its host copy. None too
+    /// when `admit` refuses the bytes the pack produced, or the memory for them is not to
+    /// be had: nothing is kept then, and the block is packed by its pack function again.
+    fn new(trace: &PackTrace, blob: &[u8], admit: impl FnOnce(usize) -> bool) -> Option<Self> {
         if trace.in_file.is_empty() {
             return None;
         }
-        let mut produced = Vec::with_capacity(trace.produced().iter().map(|r| r.len()).sum());
-        let reserved = trace
-            .parts()
+        let parts = trace.parts();
+        let bytes = parts.iter().flatten().filter(|(_, in_file)| in_file.is_none()).map(|(r, _)| r.len()).sum();
+        if !admit(bytes) {
+            return None;
+        }
+        let mut produced = Vec::new();
+        produced.try_reserve_exact(bytes).ok()?;
+        let reserved = parts
             .into_iter()
             .map(|parts| {
                 let part = |(r, file_off): (Range<usize>, Option<usize>)| match file_off {
@@ -764,10 +771,10 @@ impl SharedHostWeights {
     }
 
     /// Keeps what the pack of block `i` produced, out of `blob`, which holds the packed
-    /// block. With the checkpoint it packs the block again. The pool counts it as it
-    /// counts a host copy.
+    /// block, when the pool has room for it (`admits_produced`). With the checkpoint it
+    /// packs the block again. The pool counts it as it counts a host copy.
     pub(crate) fn keep_produced(&self, i: usize, blob: &[u8], trace: &PackTrace) {
-        let Some(packed) = PackedBlock::new(trace, blob) else {
+        let Some(packed) = PackedBlock::new(trace, blob, |bytes| self.admits_produced(bytes)) else {
             return;
         };
         let mut slot = self.blocks[i].lock().unwrap();
@@ -1190,6 +1197,13 @@ impl SharedHostWeights {
         HostRamPool::global().admit_optional(self.repack_bytes, self.id)
     }
 
+    /// Whether `bytes` that a pack produced may be copied out of the buffer it packed in
+    /// to stay. Unlike that buffer they are not counted yet, so the pool must have room
+    /// for them and for the next pack together.
+    fn admits_produced(&self, bytes: usize) -> bool {
+        HostRamPool::global().admit_optional(self.repack_bytes.saturating_add(bytes), self.id)
+    }
+
     /// Of the blocks in `reqs` (`(block, from, to)`) whose bytes the host lacks and the
     /// checkpoint can supply as they were packed, those of which no host copy is made:
     /// the blocks that stay in the checkpoint (`stays_in_file`), and of the others those
@@ -1357,10 +1371,15 @@ impl SharedHostWeights {
             keep == Keep::Resident && slot.stays_in_file() && !trace.in_file.is_empty()
         };
         if stays_in_file && packed.is_none() {
-            let produced = (trace.produced().iter().all(|r| crate::range_is_covered(&held, r))
-                && self.try_charge_retention())
-            .then(|| PackedBlock::new(&trace, &tmp.as_slice()[..len]))
-            .flatten();
+            let produced = trace
+                .produced()
+                .iter()
+                .all(|r| crate::range_is_covered(&held, r))
+                .then(|| {
+                    let admit = |bytes| self.admits_produced(bytes);
+                    PackedBlock::new(&trace, &tmp.as_slice()[..len], admit)
+                })
+                .flatten();
             let mut slot = self.blocks[i].lock().unwrap();
             let unchanged = !slot.dirty_host_mutation && !slot.merge_lost && slot.packed_len == len;
             if let (Some(produced), true, None) = (produced, unchanged, &slot.packed) {
@@ -2377,10 +2396,12 @@ mod tests {
         assert_eq!(bytes(host.host_slices(1, at[4], len).unwrap()), blocks[1][at[4]..]);
         assert_eq!((copied() - start, packs_run()), (TENSOR, 2));
 
-        // Without room in the pool nothing is kept. The block is still not copied to
-        // stay, and once there is room a read of it keeps what its pack produced.
+        // What a pack produced is kept only with room for it beside the next pack: one
+        // byte short of that, nothing is kept. The block is still not copied to stay,
+        // and once there is room a read of it keeps what its pack produced.
         let held = host.held_host_bytes();
-        pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
+        let next_pack = len.next_multiple_of(2 << 20);
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + next_pack + produced - 1));
         assert_eq!(staged(0, 0, len), blocks[0]);
         assert_eq!((packs_run(), host.held_host_bytes()), (3, held));
         pool.set_explicit_cap_bytes(None);

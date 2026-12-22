@@ -1561,9 +1561,7 @@ impl BlockStreamer {
                     // is made of what the file holds, and only what the pack produced
                     // stays. A block that is streamed keeps its copy like any other.
                     if arena.shared_host().note_pack(i, &trace) && placed[i].0 >= len {
-                        if arena.shared_host().try_charge_retention() {
-                            arena.shared_host().keep_produced(i, &buf.as_slice()[..len], &trace);
-                        }
+                        arena.shared_host().keep_produced(i, &buf.as_slice()[..len], &trace);
                     } else if arena.shared_host().try_charge_retention() {
                         // Packing the next block is required work and this copy is not:
                         // the buffer is handed over only once the next block has its own.
