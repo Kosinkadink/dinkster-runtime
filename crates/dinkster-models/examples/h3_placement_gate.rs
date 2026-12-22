@@ -304,9 +304,13 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             let attn = AttentionConfig::default();
             let cond = H3Conditioning::default();
             let t0 = Instant::now();
-            let load = || MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, None, 0);
-            let mut dit = load()?;
-            dit.prehoist_sigmas(&sigmas)?;
+            // A model told its schedule computes the schedule's timestep rows before it loads
+            // its weights, as the sampler's model does.
+            let schedule = MiniMaxH3Model::expand_sigmas_to_adaln_t_vals(&sigmas);
+            let load = |rows: Option<&[f32]>| {
+                MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, rows, 0)
+            };
+            let mut dit = load(Some(&schedule))?;
             eprintln!("  denoiser loaded in {:.1} s", t0.elapsed().as_secs_f64());
             let placement = |dit: &MiniMaxH3Model| {
                 let p = dit.placement();
@@ -366,38 +370,40 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
                 }
             }
             if has("lazy_rows") {
-                // The first denoiser pass again on two models of their own. One is told its
-                // schedule and computes the schedule's timestep rows at once, as the
-                // `denoiser` stage's model did. The other is told nothing and computes each
-                // step's rows in that step, as a model does when the host has no room for a
-                // schedule's rows. Both must return the bits of the `denoiser` stage: the
-                // first shows that a model of its own repeats the pass, the second that rows
-                // computed in their step are the rows the schedule computes.
+                // The first denoiser pass again on two models of their own, after the first
+                // model and its rows are gone. One is told its schedule, as the `denoiser`
+                // stage's model was. The other is told nothing and computes each step's rows
+                // in that step, with its weights on the device, as a model does when the
+                // host has no room for a schedule's rows. Both must return the bits of the
+                // `denoiser` stage: the first shows that a model of its own repeats the pass,
+                // the second that rows computed in their step are the schedule's rows.
                 drop(dit);
-                for (rows, told) in [("schedule", true), ("step", false)] {
-                    let t0 = Instant::now();
-                    let mut model = load()?;
-                    if told {
-                        model.prehoist_sigmas(&sigmas)?;
-                    }
-                    let (v, au) = model.forward_raw_velocity(
-                        &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigmas[0], &cond, &attn,
-                    )?;
-                    let placed = placement(&model);
-                    drop(model);
-                    for (stream, got) in [("video", v), ("audio", au)] {
-                        let want = run
-                            .outputs
-                            .get(&format!("denoiser.0.{stream}"))
-                            .context("the lazy_rows stage compares with the denoiser stage")?;
-                        let diff = difference(want, &got);
-                        if diff["equal"] != json!(true) {
-                            run.mismatches
-                                .push(format!("lazy_rows.{rows}.{stream} differs from denoiser.0.{stream}: {diff}"));
+                let done = (|| {
+                    for (rows, told) in [("schedule", Some(schedule.as_slice())), ("step", None)] {
+                        let t0 = Instant::now();
+                        let mut model = load(told)?;
+                        let (v, au) = model.forward_raw_velocity(
+                            &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigmas[0], &cond, &attn,
+                        )?;
+                        let placed = placement(&model);
+                        drop(model);
+                        for (stream, got) in [("video", v), ("audio", au)] {
+                            let want = run
+                                .outputs
+                                .get(&format!("denoiser.0.{stream}"))
+                                .context("the lazy_rows stage compares with the denoiser stage")?;
+                            let diff = difference(want, &got);
+                            if diff["equal"] != json!(true) {
+                                run.mismatches.push(format!(
+                                    "lazy_rows.{rows}.{stream} differs from denoiser.0.{stream}: {diff}"
+                                ));
+                            }
+                            run.put(&format!("lazy_rows.{rows}.{stream}"), got, placed.clone(), t0);
                         }
-                        run.put(&format!("lazy_rows.{rows}.{stream}"), got, placed.clone(), t0);
                     }
-                }
+                    Ok(())
+                })();
+                run.finish(&be, "lazy_rows", done);
             }
             Ok(())
         })();
@@ -480,11 +486,9 @@ fn main() -> Result<()> {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
         // A stage that does not finish is a failure of its own; the stages that did finish
-        // are still compared.
+        // are still compared. What the reference budget did not finish has nothing to be
+        // compared with and stays `not_compared`.
         let run = run_budget(&a, budget, reference.as_ref()).with_context(|| format!("at {name}"))?;
-        if let (None, Some((stage, e))) = (&reference, run.errors.iter().next()) {
-            bail!("{stage} did not finish at the reference budget of {name}: {e}");
-        }
         for (stage, e) in &run.errors {
             failures.push(format!("{stage} did not finish at {name}: {e}"));
         }
