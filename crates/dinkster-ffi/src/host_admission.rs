@@ -7,7 +7,7 @@ use dinkster_models::host_demand::{HostDemand, WeightSpec};
 use dinkster_models::minimax_h3::H3ScheduleHold;
 use serde::Deserialize;
 use std::ffi::c_char;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Deserialize)]
 struct ScheduleSpec {
@@ -33,12 +33,48 @@ struct AdmissionSpec {
 }
 
 /// What a call was admitted with. Until it is released, the copies the admission counted
-/// on stay on the host and its required bytes stay out of reach of optional copies.
+/// on stay on the host and the bytes it has yet to allocate stay out of reach of optional
+/// copies.
 pub struct DkHostAdmission {
     _weights: Option<HostWeightHold>,
     _factors: HostWeightHold,
     _schedule: Option<H3ScheduleHold>,
-    _required: RequiredHostBytes,
+    required: RequiredHostBytes,
+    kept: Mutex<Kept>,
+}
+
+/// The admitted bytes that stay with the call's weights once they are allocated, and what
+/// those weights held when they were last looked at.
+struct Kept {
+    uncounted: usize,
+    seen: Vec<(Weak<dyn HostWeightOwner>, usize)>,
+}
+
+impl DkHostAdmission {
+    /// Stops counting what `owners` have come to hold since the call was admitted. The
+    /// blocks a rank packs and the call's own buffers come and go, and stay counted.
+    fn loaded(&self, owners: &Owners) -> usize {
+        let mut kept = self.kept.lock().unwrap();
+        let mut grown = 0;
+        for owner in owners {
+            let held = owner.held_host_bytes();
+            let at = Arc::as_ptr(owner).cast::<()>();
+            match kept.seen.iter_mut().find(|(seen, _)| seen.as_ptr().cast::<()>() == at) {
+                Some((_, before)) => {
+                    grown += held.saturating_sub(*before);
+                    *before = held.max(*before);
+                }
+                None => {
+                    grown += held;
+                    kept.seen.push((Arc::downgrade(owner), held));
+                }
+            }
+        }
+        let allocated = grown.min(kept.uncounted);
+        kept.uncounted -= allocated;
+        self.required.note_allocated(allocated);
+        self.required.bytes()
+    }
 }
 
 type Owners = Vec<Arc<dyn HostWeightOwner>>;
@@ -50,6 +86,11 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
     );
     let demand = demand_of(spec)?;
     let ranks = spec.ranks;
+    let seen = owners
+        .iter()
+        .chain(&factors)
+        .map(|owner| (Arc::downgrade(owner), owner.held_host_bytes()))
+        .collect();
     let mut factor_hold = HostWeightHold::default();
     let held_factors: usize = factors.iter().map(|owner| factor_hold.protect(owner)).sum();
     let size = demand.persistent(ranks) - held_factors.min(ranks * demand.factors);
@@ -83,11 +124,13 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
         weight_hold = None;
     }
     let required = needed + staged + spec.extra;
+    let packing = if counts_on_copies { 0 } else { ranks * demand.largest };
     let admission = DkHostAdmission {
         _weights: weight_hold,
         _factors: factor_hold,
         _schedule: schedule_hold,
-        _required: HostRamPool::global().admit_required(required),
+        required: HostRamPool::global().admit_required(required),
+        kept: Mutex::new(Kept { uncounted: needed - demand.transient - packing, seen }),
     };
     Ok((admission, [required, demand.persistent(ranks)]))
 }
@@ -147,6 +190,19 @@ pub unsafe extern "C" fn dk_host_admit(
     }
 }
 
+/// Says that the weights in `owners` are loaded. What they have come to hold since the
+/// call was admitted is held now, and stops counting as bytes the call has yet to
+/// allocate, so optional copies are not kept out of room the call no longer needs.
+/// Returns the bytes the admission still counts.
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_admission_loaded(
+    admission: &DkHostAdmission,
+    owners: *const *const DkWeightOwners,
+    count: usize,
+) -> usize {
+    admission.loaded(&live_owners(owners, count))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_admission_release(admission: *mut DkHostAdmission) {
     if !admission.is_null() {
@@ -181,5 +237,51 @@ pub unsafe extern "C" fn dk_host_demand(spec: *const c_char, out: &mut [usize; 8
             set_err(&err);
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dinkster_nn::shared_host::SharedHostWeights;
+
+    const MIB: usize = 1 << 20;
+
+    fn load(host: &SharedHostWeights, block: usize) {
+        let buffer = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(4 * MIB).unwrap();
+        host.set_host_block(block, 4 * MIB, buffer);
+    }
+
+    #[test]
+    fn host_admission_stops_counting_what_its_weights_have_come_to_hold() {
+        let pool = HostRamPool::global();
+        let before = pool.required_bytes();
+        let host = SharedHostWeights::new(&[4 * MIB, 4 * MIB]);
+        load(&host, 0);
+        let owners: Owners = vec![host.clone()];
+        // Ten were admitted, six of which stay with the weights once allocated.
+        let admission = DkHostAdmission {
+            _weights: None,
+            _factors: HostWeightHold::default(),
+            _schedule: None,
+            required: pool.admit_required(10 * MIB),
+            kept: Mutex::new(Kept {
+                uncounted: 6 * MIB,
+                seen: vec![(Arc::downgrade(&owners[0]), 4 * MIB)],
+            }),
+        };
+        assert_eq!(admission.loaded(&owners), 10 * MIB, "a copy the admission counted on was taken off it");
+
+        load(&host, 1);
+        assert_eq!(admission.loaded(&owners), 6 * MIB);
+        assert_eq!(admission.loaded(&owners), 6 * MIB, "the same bytes were taken off twice");
+
+        // Weights loaded after the admission count in full, up to what stays with them.
+        let late = SharedHostWeights::new(&[4 * MIB]);
+        load(&late, 0);
+        assert_eq!(admission.loaded(&vec![late.clone() as Arc<dyn HostWeightOwner>]), 4 * MIB);
+        assert_eq!(pool.required_bytes(), before + 4 * MIB);
+        drop(admission);
+        assert_eq!(pool.required_bytes(), before);
     }
 }

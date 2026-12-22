@@ -2536,11 +2536,10 @@ fn pack_linear_pieces(
                 DType::BF16 => {
                     let w_key = format!("{prefix}.weight");
                     if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
-                        let base = st.read_bf16_bytes(&w_key)?;
-                        let (off, dst_bf16) =
-                            builder.alloc_aligned_slice(out_features * in_features * 2);
-                        merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
-                        off
+                        builder.push_filled(out_features * in_features * 2, |dst_bf16| {
+                            let base = st.read_bf16_bytes(&w_key)?;
+                            merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)
+                        })?
                     } else {
                         let len = st.bf16_byte_len(&w_key)?;
                         builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
@@ -2693,10 +2692,12 @@ fn pack_linear_pieces(
                         builder.push_aligned(raw_bs),
                     )
                 } else {
-                    let (woff, dst_w) = builder.alloc_aligned_slice(out_features * in_features);
-                    for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
-                        row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
-                    }
+                    let woff = builder.push_filled(out_features * in_features, |dst_w| {
+                        for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
+                            row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
+                        }
+                        Ok(())
+                    })?;
                     let mut cropped_unsw = vec![0u8; out_features * k_blks];
                     for r in 0..out_features {
                         cropped_unsw[r * k_blks..(r + 1) * k_blks]
@@ -2747,11 +2748,10 @@ fn pack_linear_pieces(
                 // Static LoRA merge or exotic GGUF type fallback: dequantize on CPU into Dense
                 let w_key = format!("{prefix}.weight");
                 let w_off = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
-                    let base = st.read_bf16_bytes(&w_key)?;
-                    let (off, dst_bf16) =
-                        builder.alloc_aligned_slice(out_features * in_features * 2);
-                    merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
-                    off
+                    builder.push_filled(out_features * in_features * 2, |dst_bf16| {
+                        let base = st.read_bf16_bytes(&w_key)?;
+                        merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)
+                    })?
                 } else {
                     let len = st.bf16_byte_len(&w_key)?;
                     builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
