@@ -197,22 +197,15 @@ def _get_ffi() -> ctypes.CDLL:
     if hasattr(lib, "dk_backend_resize_budget"):
         lib.dk_backend_resize_budget.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.dk_backend_resize_budget.restype = ctypes.c_size_t
-    if hasattr(lib, "dk_h3_frame_host_layout"):
-        lib.dk_h3_frame_host_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
-        lib.dk_h3_frame_host_layout.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_h3_frame_weight_owners"):
         lib.dk_h3_frame_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.dk_h3_frame_encoder_create.restype = ctypes.c_void_p
         lib.dk_h3_frame_weight_owners.argtypes = [ctypes.c_void_p]
         lib.dk_h3_frame_weight_owners.restype = ctypes.c_void_p
-    if hasattr(lib, "dk_h3_decode_host_layout"):
-        lib.dk_h3_decode_host_layout.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_size_t,
-                                                ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-        lib.dk_h3_decode_host_layout.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_h3_audio_weight_owners"):
         lib.dk_h3_audio_weight_owners.argtypes = [ctypes.c_void_p]
         lib.dk_h3_audio_weight_owners.restype = ctypes.c_void_p
-    if hasattr(lib, "dk_h3_host_layout"):
-        lib.dk_qwen3vl_vision_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
-        lib.dk_qwen3vl_vision_layout.restype = ctypes.c_size_t
+    if hasattr(lib, "dk_host_admit"):
         lib.dk_diffusion_factor_owners.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.dk_diffusion_factor_owners.restype = ctypes.c_void_p
         lib.dk_diffusion_mapped_bytes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
@@ -224,32 +217,20 @@ def _get_ffi() -> ctypes.CDLL:
         for fn in (lib.dk_diffusion_weight_owners, lib.dk_qwen3vl_weight_owners, lib.dk_qwen3vl_vision_owners):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = ctypes.c_void_p
-        for fn in (lib.dk_weight_owners_destroy, lib.dk_host_weights_release):
+        for fn in (lib.dk_weight_owners_destroy, lib.dk_host_admission_release):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = None
-        lib.dk_host_weights_hold.argtypes = [
+        lib.dk_host_weight_bytes_by_group.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
         ]
-        lib.dk_host_weights_hold.restype = ctypes.c_void_p
-        lib.dk_host_weight_bytes_by_group.argtypes = lib.dk_host_weights_hold.argtypes
         lib.dk_host_weight_bytes_by_group.restype = None
-        lib.dk_h3_host_layout.argtypes = [
-            ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t),
+        lib.dk_host_admit.argtypes = [
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
         ]
-        lib.dk_h3_host_layout.restype = ctypes.c_size_t
-        lib.dk_h3_projection_bytes.argtypes = [ctypes.c_void_p]
-        lib.dk_h3_projection_bytes.restype = ctypes.c_size_t
-        lib.dk_h3_missing_row_bytes.argtypes = [ctypes.c_void_p]
-        lib.dk_h3_missing_row_bytes.restype = ctypes.c_size_t
-        lib.dk_backend_set_host_staging.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
-        lib.dk_backend_set_host_staging.restype = None
-        lib.dk_h3_hold_schedule.argtypes = [
-            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
-        ]
-        lib.dk_h3_hold_schedule.restype = ctypes.c_void_p
-        lib.dk_h3_release_schedule.argtypes = [ctypes.c_void_p]
-        lib.dk_h3_release_schedule.restype = None
+        lib.dk_host_admit.restype = ctypes.c_void_p
+        lib.dk_host_demand.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+        lib.dk_host_demand.restype = ctypes.c_int32
 
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
@@ -839,10 +820,6 @@ def _get_ffi() -> ctypes.CDLL:
         windows = getattr(lib, f"dk_mgpu_{family}_set_window_plan")
         windows.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         windows.restype = ctypes.c_int32
-    lib.dk_h3_lora_host_capacity.argtypes = [ctypes.c_char_p]
-    lib.dk_h3_lora_host_capacity.restype = ctypes.c_size_t
-    lib.dk_h3_control_layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
-    lib.dk_h3_control_layout.restype = ctypes.c_size_t
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
     lib.dk_h3_sampling_ranks_v2.argtypes = [
@@ -1415,6 +1392,8 @@ class DinksterBackend:
         )
         if hasattr(self._lib, "dk_host_ram_pool_release"):
             names += ("headroom_bytes",)
+        if hasattr(self._lib, "dk_host_admit"):
+            names += ("required_host_bytes",)
         values = (ctypes.c_size_t * len(names))()
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
@@ -1448,11 +1427,6 @@ class DinksterBackend:
         self._host_reclaim = reclaim
         _RECLAIM_OWNERS[self.device_ordinal] = self
         self._lib.dk_backend_set_host_reclaimer(self._handle, _device_reclaimer(self.device_ordinal))
-
-    def set_host_staging(self, nbytes: int | None, cache: int | None) -> None:
-        if any(n is not None and n < 0 for n in (nbytes, cache)):
-            raise MemoryError("Host grant cannot cover persistent allocations")
-        self._lib.dk_backend_set_host_staging(self._handle, -1 if nbytes is None else nbytes, -1 if cache is None else cache)
 
     def resize_budget(self, nbytes: int) -> int:
         """Apply a new total byte limit while idle, parking weights if needed."""
@@ -5415,31 +5389,66 @@ def host_weight_bytes_by_model(models: Sequence[object]) -> list[int]:
     return totals
 
 
-@contextmanager
-def hold_host_weights(
-    models: Sequence[DinksterDiffusionSampler | DinksterQwen3VlEncoder | DinksterMiniMaxFrameEncoder
-                     | DinksterMiniMaxAudioVaeDecoder | DinksterMiniMaxVideoVaeDecoder],
-    *, vision: bool = False,
-) -> Iterator[int]:
-    """Protect existing backing across admission, counting shared owners once."""
-    groups = [model._weight_owners for model in models if model._weight_owners]
-    if vision:
-        groups.extend(model._vision_owners for model in models
-                      if isinstance(model, DinksterQwen3VlEncoder) and model._vision_owners)
-    with _hold_groups(groups) as size:
-        yield size
+_HOST_DEMAND_FIELDS = (
+    "total", "streamed", "largest", "per_rank", "factors", "transient",
+    "schedule_total", "schedule_largest",
+)
 
 
-@contextmanager
-def _hold_groups(groups: Sequence[int]) -> Iterator[int]:
+def _host_spec(weights: Sequence[dict[str, Any]], **call: Any) -> bytes:
+    named = [{**item, "path": str(item["path"])} for item in weights]
+    return json.dumps({"weights": named, **call}, allow_nan=False).encode()
+
+
+def host_demand(weights: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """The host layout the runtime reads from the named weights' checkpoints.
+
+    Each item names a `kind` such as `"minimax_h3.diffusion"`, its checkpoint `path` and
+    what that kind needs to know of the call. Nothing is admitted or loaded.
+    """
     lib = _get_ffi()
-    owners = (ctypes.c_void_p * len(groups))(*groups)
-    size = ctypes.c_size_t()
-    hold = lib.dk_host_weights_hold(owners, len(groups), ctypes.byref(size))
+    sizes = (ctypes.c_size_t * len(_HOST_DEMAND_FIELDS))()
+    if lib.dk_host_demand(_host_spec(weights), sizes) != 0:
+        _raise_last_err(lib, "dk_host_demand")
+    return dict(zip(_HOST_DEMAND_FIELDS, sizes, strict=True))
+
+
+@contextmanager
+def admit_host(
+    weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (), ranks: int = 1,
+    extra: int = 0, schedule: tuple[int, str] | None = None, vision: bool = False,
+) -> Iterator[tuple[int, int]]:
+    """Admit the host memory a call requires, for as long as the context is open.
+
+    `weights` names what the call runs, as for `host_demand`; `models` are those of them
+    already loaded, whose host copies count toward it (with `vision`, an encoder's vision
+    tower too); `ranks` is the number of devices; `extra` is bytes of the caller's own data
+    the call copies to the host; `schedule` is the sampler's steps and name when it samples.
+
+    Yields the bytes the call must be able to allocate and the bytes its weights occupy
+    with nothing on a device. The runtime works both out. Copies the first figure counts
+    on stay until the context closes, and no optional host copy takes the admitted room.
+    """
+    groups = [group for model in models if (group := getattr(model, "_weight_owners", None))]
+    if vision:
+        groups.extend(group for model in models if (group := getattr(model, "_vision_owners", None)))
+    factors = [group for model in models for group in getattr(model, "_factor_owners", ())[:ranks]]
+    call: dict[str, Any] = {"ranks": ranks, "extra": extra}
+    if schedule is not None:
+        call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
+    lib = _get_ffi()
+    sizes = (ctypes.c_size_t * 2)()
+    admission = lib.dk_host_admit(
+        _host_spec(weights, **call),
+        (ctypes.c_void_p * len(groups))(*groups), len(groups),
+        (ctypes.c_void_p * len(factors))(*factors), len(factors), sizes,
+    )
+    if not admission:
+        _raise_last_err(lib, "dk_host_admit")
     try:
-        yield size.value
+        yield sizes[0], sizes[1]
     finally:
-        lib.dk_host_weights_release(hold)
+        lib.dk_host_admission_release(admission)
 
 
 class DinksterDiffusionSampler(_AssignedDiffusionEngine):
@@ -5465,52 +5474,6 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         if not count:
             _raise_last_err(lib, "dk_h3_sampling_ranks_v2")
         return count
-
-    @staticmethod
-    def host_capacities(checkpoint: str | Path, *, encoder: bool) -> tuple[int, int, int, int, int]:
-        """Persistent capacity, then total and largest for projections and streamed weights."""
-        lib = _get_ffi()
-        layout = (ctypes.c_size_t * 4)()
-        size = lib.dk_h3_host_layout(str(checkpoint).encode(), encoder, layout)
-        if not size:
-            _raise_last_err(lib, "dk_h3_host_layout")
-        return int(size), layout[0], layout[1], layout[2], layout[3]
-
-    @staticmethod
-    @contextmanager
-    def hold_schedule(
-        resident: DinksterDiffusionSampler | None, steps: int, sampler: str, base: int, projections: int,
-    ) -> Iterator[tuple[int, int, int]]:
-        """Yield incremental host bytes, uncached projections and missing timestep rows."""
-        lib = _get_ffi()
-        size = ctypes.c_size_t()
-        hold = lib.dk_h3_hold_schedule(
-            resident._weight_owners if resident is not None else None,
-            steps, sampler.encode(), base, projections, ctypes.byref(size),
-        )
-        if not hold:
-            _raise_last_err(lib, "dk_h3_hold_schedule")
-        try:
-            yield size.value, lib.dk_h3_projection_bytes(hold), lib.dk_h3_missing_row_bytes(hold)
-        finally:
-            lib.dk_h3_release_schedule(hold)
-
-    @staticmethod
-    def control_host_layout(path: str | Path) -> tuple[int, int, int, int]:
-        lib = _get_ffi()
-        layout = (ctypes.c_size_t * 3)()
-        size = lib.dk_h3_control_layout(str(path).encode(), layout)
-        if not size:
-            _raise_last_err(lib, "dk_h3_control_layout")
-        return int(size), layout[0], layout[1], layout[2]
-
-    @staticmethod
-    def lora_host_capacity(path: str | Path) -> int:
-        lib = _get_ffi()
-        size = lib.dk_h3_lora_host_capacity(str(path).encode())
-        if not size:
-            _raise_last_err(lib, "dk_h3_lora_host_capacity")
-        return int(size)
 
     def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
                  adapters: Sequence[tuple[str | Path, float]] = ()) -> None:
@@ -5548,11 +5511,6 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 _raise_last_err(self._lib, "dk_diffusion_factor_owners")
             weakref.finalize(self, self._lib.dk_weight_owners_destroy, group)
             self._factor_owners.append(group)
-
-    @contextmanager
-    def hold_factors(self, active: int) -> Iterator[int]:
-        with _hold_groups(self._factor_owners[:active]) as size:
-            yield size
 
     def ensure_backends(self, backends: tuple[DinksterBackend, ...]) -> None:
         """Keep existing ranks and load only newly admitted replicas."""
@@ -5887,19 +5845,6 @@ def decode_minimax_image_vae(
     return out_rgb
 
 
-def minimax_decode_layout(checkpoint: str | Path, *, video: bool, shape: Sequence[int]) -> tuple[int, int, int, int]:
-    if (len(shape) != (5 if video else 4) or any(type(n) is not int or n <= 0 for n in shape)
-            or (tuple(shape[:2]) != (1, 24) if video else tuple(shape[:3]) != (1, 32, 2))):
-        raise ValueError("Invalid MiniMax H3 decoder latent shape")
-    steps, height, width = shape[2:] if video else (shape[3], 1, 1)
-    lib = _get_ffi()
-    layout = (ctypes.c_size_t * 3)()
-    total = lib.dk_h3_decode_host_layout(str(checkpoint).encode(), video, steps, height, width, layout)
-    if not total:
-        _raise_last_err(lib, "dk_h3_decode_host_layout")
-    return total, layout[0], layout[1], layout[2]
-
-
 class DinksterMiniMaxAudioVaeDecoder:
     """The MiniMax-H3 audio VAE decoder, loaded at its first use and kept: its weights give
     way to other users of the device between uses. Loading it when the workflow names it would
@@ -5987,15 +5932,6 @@ class DinksterMiniMaxFrameEncoder:
         if self._lib.dk_minimax_video_vae_park_to_host(self._handle, ctypes.byref(freed)):
             _raise_last_err(self._lib, "dk_minimax_video_vae_park_to_host")
         return freed.value
-
-    @staticmethod
-    def host_capacities(checkpoint: str | Path) -> tuple[int, int]:
-        lib = _get_ffi()
-        block = ctypes.c_size_t()
-        total = lib.dk_h3_frame_host_layout(str(checkpoint).encode(), ctypes.byref(block))
-        if not total:
-            _raise_last_err(lib, "dk_h3_frame_host_layout")
-        return total, block.value
 
     def __init__(self, backend: DinksterBackend, checkpoint: str | Path) -> None:
         self.backend = backend
@@ -6143,15 +6079,6 @@ class DinksterQwen3VlPrefixCache:
 
 class DinksterQwen3VlEncoder:
     """Qwen3-VL encoder with reusable prefixes bound to this encoder instance."""
-
-    @staticmethod
-    def vision_capacities(checkpoint: str | Path) -> tuple[int, int, int]:
-        lib = _get_ffi()
-        layout = (ctypes.c_size_t * 2)()
-        size = lib.dk_qwen3vl_vision_layout(str(checkpoint).encode(), layout)
-        if not size:
-            _raise_last_err(lib, "dk_qwen3vl_vision_layout")
-        return size, layout[0], layout[1]
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()

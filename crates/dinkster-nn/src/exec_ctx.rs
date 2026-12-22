@@ -12,6 +12,7 @@
 //! - Per-lane `CudaGraph` bucket caches keyed by `WeightArena` ID and workspace pointer so two
 //!   concurrent resident workflows replay independent `CudaGraph`s simultaneously on two streams.
 
+use crate::shared_host::AccountedHostBuffer;
 use crate::streamer::GraphBucket;
 use anyhow::Result;
 use dinkster_hal::multigpu::{MultiGpuCommClique, PeerRankFailedError};
@@ -29,8 +30,8 @@ pub(crate) struct ArenaGraphCache {
 pub struct ExecutionContext {
     graph_caches: HashMap<usize, ArenaGraphCache>,
     pub ws: ManagedWorkspace,
-    pinned_in: Option<PinnedHostBuffer>,
-    pinned_out: Option<PinnedHostBuffer>,
+    pinned_in: Option<AccountedHostBuffer>,
+    pinned_out: Option<AccountedHostBuffer>,
     prewarmed_keys: Vec<u64>,
     last_ws_arena_id: Option<usize>,
     uploaded_key: Option<(usize, u64)>,
@@ -166,27 +167,11 @@ impl ExecutionContext {
     }
 
     pub fn ensure_pinned_in(&mut self, min_bytes: usize) -> Result<&mut PinnedHostBuffer> {
-        let need = min_bytes.max(4096);
-        if self
-            .pinned_in
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need)
-        {
-            self.pinned_in = Some(PinnedHostBuffer::alloc(need)?);
-        }
-        Ok(self.pinned_in.as_mut().unwrap())
+        AccountedHostBuffer::ensure_pinned(&mut self.pinned_in, min_bytes)
     }
 
     pub fn ensure_pinned_out(&mut self, min_bytes: usize) -> Result<&mut PinnedHostBuffer> {
-        let need = min_bytes.max(4096);
-        if self
-            .pinned_out
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need)
-        {
-            self.pinned_out = Some(PinnedHostBuffer::alloc(need)?);
-        }
-        Ok(self.pinned_out.as_mut().unwrap())
+        AccountedHostBuffer::ensure_pinned(&mut self.pinned_out, min_bytes)
     }
 
     pub fn pinned_staging_pair(
@@ -194,25 +179,9 @@ impl ExecutionContext {
         min_in_bytes: usize,
         min_out_bytes: usize,
     ) -> Result<(&mut PinnedHostBuffer, &mut PinnedHostBuffer)> {
-        let need_in = min_in_bytes.max(4096);
-        if self
-            .pinned_in
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need_in)
-        {
-            self.pinned_in = Some(PinnedHostBuffer::alloc(need_in)?);
-        }
-        let need_out = min_out_bytes.max(4096);
-        if self
-            .pinned_out
-            .as_ref()
-            .map_or(true, |b| b.as_slice().len() < need_out)
-        {
-            self.pinned_out = Some(PinnedHostBuffer::alloc(need_out)?);
-        }
         Ok((
-            self.pinned_in.as_mut().unwrap(),
-            self.pinned_out.as_mut().unwrap(),
+            AccountedHostBuffer::ensure_pinned(&mut self.pinned_in, min_in_bytes)?,
+            AccountedHostBuffer::ensure_pinned(&mut self.pinned_out, min_out_bytes)?,
         ))
     }
 

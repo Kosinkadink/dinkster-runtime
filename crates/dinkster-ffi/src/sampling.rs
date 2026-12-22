@@ -20,32 +20,6 @@ use dinkster_samplers::{
 use std::ffi::c_char;
 
 #[no_mangle]
-pub unsafe extern "C" fn dk_h3_control_layout(path: *const c_char, layout: &mut [usize; 3]) -> usize {
-    use dinkster_models::dit_control::MiniMaxH3FunControlEngine;
-    match cstr_to_str(path).and_then(|p| MiniMaxH3FunControlEngine::host_capacity(p.as_ref())) {
-        Ok((size, blocks, scratch, modulation)) => {
-            *layout = [blocks, scratch, modulation];
-            size
-        }
-        Err(e) => {
-            set_err(&e);
-            0
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_lora_host_capacity(path: *const c_char) -> usize {
-    match cstr_to_str(path).and_then(|p| dinkster_models::minimax_h3::lora_host_capacity(p.as_ref())) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            set_err(&e);
-            0
-        }
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_with_adapters(
     handles: *const *const DkBackendHandle,
     count: usize,

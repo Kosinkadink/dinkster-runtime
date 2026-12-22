@@ -7,6 +7,7 @@
 
 mod block_graph;
 mod flux;
+mod host_admission;
 mod sampling;
 
 use anyhow::{bail, Context, Result};
@@ -1878,19 +1879,6 @@ pub unsafe extern "C" fn dk_qwen3vl_vision_owners(h: &DkQwen3VlEncoderHandle) ->
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dk_qwen3vl_vision_layout(checkpoint: *const c_char, layout: &mut [usize; 2]) -> usize {
-    let result = cstr_to_str(checkpoint).and_then(|path| {
-        let (size, blocks, scratch) = Qwen3VlVisionTower::host_weight_capacity(Path::new(path))?;
-        *layout = [blocks, scratch];
-        Ok(size)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dk_weight_owners_destroy(h: *mut DkWeightOwners) {
     drop(Box::from_raw(h));
 }
@@ -1931,83 +1919,6 @@ fn host_snapshot_counts_shared_checkpoint_once_and_drops_expired_factors() {
     assert_eq!(snapshot(), [4 << 20, 2 << 20]);
     drop(factors);
     assert_eq!(snapshot(), [4 << 20, 0]);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_host_weights_hold(
-    owners: *const *const DkWeightOwners, count: usize, bytes: &mut usize,
-) -> *mut dinkster_hal::HostWeightHold {
-    let mut hold = Box::<dinkster_hal::HostWeightHold>::default();
-    *bytes = 0;
-    for &group in std::slice::from_raw_parts(owners, count) {
-        for owner in (*group).0.iter().filter_map(std::sync::Weak::upgrade) {
-            *bytes += hold.protect(&owner);
-        }
-    }
-    Box::into_raw(hold)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_host_weights_release(hold: *mut dinkster_hal::HostWeightHold) {
-    drop(Box::from_raw(hold));
-}
-
-/// Capacity of shared host weights before any backend is created.
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_host_layout(checkpoint: *const c_char, encoder: bool, layout: &mut [usize; 4]) -> usize {
-    let result = cstr_to_str(checkpoint).and_then(|path| {
-        let (base, projections, block, blocks, scratch) = if encoder {
-            let (base, blocks, scratch) = Qwen3VlEncoder::host_weight_capacity(Path::new(path))?;
-            (base, 0, 0, blocks, scratch)
-        } else {
-            MiniMaxH3Model::host_weight_capacity(Path::new(path))?
-        };
-        *layout = [projections, block, blocks, scratch];
-        Ok(base)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_backend_set_host_staging(h: &DkBackendHandle, bytes: usize, cache: usize) {
-    h.backend.set_host_staging_bytes(bytes, cache);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_missing_row_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
-    hold.missing_row_bytes
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_projection_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
-    hold.projection_bytes
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_hold_schedule(
-    owners: *const DkWeightOwners, steps: usize, sampler: *const c_char,
-    base: usize, projections: usize, request: &mut usize,
-) -> *mut dinkster_models::minimax_h3::H3ScheduleHold {
-    let live = owners.as_ref().into_iter().flat_map(|group| group.0.iter()).filter_map(std::sync::Weak::upgrade);
-    match cstr_to_str(sampler).and_then(dinkster_samplers::SamplerKind::from_name)
-        .and_then(|kind| dinkster_models::minimax_h3::H3ScheduleHold::reserve(live, steps, kind, base, projections)) {
-        Ok((hold, bytes)) => {
-            *request = bytes;
-            Box::into_raw(Box::new(hold))
-        }
-        Err(err) => {
-            set_err(&err);
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_release_schedule(hold: *mut dinkster_models::minimax_h3::H3ScheduleHold) {
-    drop(Box::from_raw(hold));
 }
 
 /// Writes a JSON capacity estimate without opening a backend. The input and output
@@ -4018,27 +3929,6 @@ pub struct DkMiniMaxAudioVaeHandle {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dk_h3_decode_host_layout(
-    path: *const c_char, video: bool, steps: usize, height: usize, width: usize, layout: &mut [usize; 3],
-) -> usize {
-    let result = cstr_to_str(path).and_then(|path| {
-        let (total, blocks, scratch, staging) = if video {
-            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps, height, width)?
-        } else {
-            let (total, blocks, scratch) = MiniMaxAudioVaeDecoder::host_weight_capacity(Path::new(path))?;
-            // Input copy, permuted latent, planar download, interleaved result and caller output.
-            (total, blocks, scratch, steps * 2 * (2 * 32 + 3 * 800) * 4)
-        };
-        *layout = [blocks, scratch, staging];
-        Ok(total)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dk_h3_audio_weight_owners(h: &DkMiniMaxAudioVaeHandle) -> *mut DkWeightOwners {
     let owners = h.decoder.host_weight_owners();
     Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
@@ -4159,20 +4049,6 @@ pub struct DkMiniMaxVideoVaeHandle {
     backend: Arc<CudaBackend>,
     ckpt: String,
     encoder: Option<MiniMaxVideoVaeFrameEncoder>,
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_frame_host_layout(path: *const c_char, block: &mut usize) -> usize {
-    match cstr_to_str(path).and_then(|p| MiniMaxVideoVaeFrameEncoder::host_weight_capacity(Path::new(p))) {
-        Ok((total, bytes)) => {
-            *block = bytes;
-            total
-        }
-        Err(e) => {
-            set_err(&e);
-            0
-        }
-    }
 }
 
 #[no_mangle]
@@ -5402,11 +5278,11 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them or 12 when `len` allows:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or 12 or 13 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events, [11]=headroom_bytes`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes, [12]=required_host_bytes`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -5427,6 +5303,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[10] = st.tier2_reload_events;
     if len >= 12 {
         *out_stats.add(11) = st.headroom_bytes;
+    }
+    if len >= 13 {
+        *out_stats.add(12) = st.required_host_bytes;
     }
     0
 }

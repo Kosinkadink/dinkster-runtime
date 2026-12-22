@@ -1,6 +1,6 @@
 //! Reclaim CPU tensors independently of the device weights in a mixed model.
 use anyhow::Result;
-use dinkster_hal::{HostRamPool, HostRamReclaimer};
+use dinkster_hal::{CudaBackend, HostRamPool, HostRamReclaimer};
 use dinkster_nn::shared_host::DiskSourceStamp;
 use dinkster_safetensors::SafetensorsFile;
 use std::path::Path;
@@ -18,25 +18,30 @@ pub(crate) fn decoder_capacity(caps: &[usize]) -> (usize, usize, usize) {
     (blocks + dinkster_safetensors::OpenFileReadAhead::host_capacity(), blocks, scratch)
 }
 
-/// Consecutive checkpoint blocks that can share a temporary host grant.
-pub(crate) fn staging_ranges(caps: &[usize], limit: usize) -> Result<Vec<std::ops::Range<usize>>> {
+/// Device streaming already packs one block at a time. Host execution instead
+/// maps every block in a range at once, so split only that path under pressure.
+pub(crate) fn staging_ranges(backend: &CudaBackend, caps: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let limit = if backend.computes_in_host_memory() && backend.requires_host_grants() {
+        HostRamPool::global().optional_room_bytes()
+    } else {
+        usize::MAX
+    };
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut remaining = limit;
     for (i, cap) in caps.iter().enumerate() {
         let bytes = mapped_blocks(std::slice::from_ref(cap));
-        anyhow::ensure!(bytes <= limit, "block {i} needs {bytes} host bytes, granted {limit}");
-        if bytes > remaining {
+        if i > start && bytes > remaining {
             ranges.push(start..i);
             start = i;
             remaining = limit;
         }
-        remaining -= bytes;
+        remaining = remaining.saturating_sub(bytes);
     }
     if start < caps.len() {
         ranges.push(start..caps.len());
     }
-    Ok(ranges)
+    ranges
 }
 
 pub(crate) trait HostSpec: Sized + Send + Sync + 'static {

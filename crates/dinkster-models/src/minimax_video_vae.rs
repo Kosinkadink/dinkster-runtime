@@ -731,6 +731,11 @@ impl MiniMaxVideoVaeDecoder {
         self.streamer.is_parked()
     }
 
+    /// Where the weights are now. The decoded output does not depend on it.
+    pub fn weight_placement(&self) -> dinkster_nn::WeightPlacement {
+        self.streamer.placement()
+    }
+
     /// Takes the weights and the workspace off the device; returns the bytes freed. The
     /// next decode puts back what it needs.
     pub fn park_to_host(&mut self) -> Result<usize> {
