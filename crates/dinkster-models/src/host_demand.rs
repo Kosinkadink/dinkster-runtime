@@ -5,6 +5,7 @@
 //! `WeightSpec::demand`, which returns the family's own layout.
 use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::MiniMaxH3FunControlEngine;
+use crate::flux::FluxEngine;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::minimax_h3::{lora_host_capacity, MiniMaxH3Model};
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
@@ -122,6 +123,8 @@ pub enum WeightSpec {
     T5Text { path: PathBuf },
     #[serde(rename = "autoencoder_kl.decoder")]
     AutoencoderKlDecoder { path: PathBuf, latent: [usize; 3] },
+    #[serde(rename = "flux1.diffusion")]
+    Flux1Diffusion { path: PathBuf },
 }
 
 const H3_LATENT_CHANNELS: usize = 24;
@@ -199,6 +202,10 @@ impl WeightSpec {
             Self::AutoencoderKlDecoder { path, latent } => {
                 let (total, streamed, largest, transient) = AutoencoderKlEngine::host_weight_capacity(path, *latent)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
+            }
+            Self::Flux1Diffusion { path } => {
+                let (total, streamed, largest) = FluxEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
             }
         })
     }
