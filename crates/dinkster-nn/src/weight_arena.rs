@@ -609,19 +609,18 @@ impl WeightArena {
         }
     }
 
-    /// What stays resident in `avail_bytes`. Blocks are streamed whole tails at a time
-    /// while some of the model stays resident, and by operation when none of it does or no
-    /// ring for a whole tail fits.
+    /// What stays resident in `avail_bytes`, falling back to operation paging when
+    /// even a single whole tail cannot fit.
     fn plan(&self, avail_bytes: usize) -> Result<Plan> {
         self.plan_with_lookahead(avail_bytes, self.whole_lookahead)
     }
 
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
-        match self.plan_blocks(avail_bytes, whole_lookahead, self.stages_blocks()) {
-            // With no block resident every byte streams either way. By operation a copy
-            // waits for the operation that last read its pages and not for a whole block,
-            // so a ring too short for two tails does not hold the copies up.
-            Ok(plan) if self.streams_everything(&plan) => {
+        let staged = self.stages_blocks();
+        match self.plan_blocks(avail_bytes, whole_lookahead, staged) {
+            // Operation paging can overlap smaller transfers, but placing the fixed
+            // pages first would repack every staged block before its one traversal.
+            Ok(plan) if !(staged && self.single_pass) && self.streams_everything(&plan) => {
                 Ok(self.plan_by_op(avail_bytes).unwrap_or(plan))
             }
             Ok(plan) => Ok(plan),
@@ -786,13 +785,18 @@ impl WeightArena {
             // The short lookahead must not displace a block when even the
             // largest transfer is smaller than the link's lookahead distance.
             let ahead = self.lookahead_pages_for(top, whole_lookahead);
-            let ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
+            let mut ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
+            // A partial prefix would need a second pack for its tail. Spend spare
+            // pages on lookahead instead when no complete block can stay resident.
+            if self.single_pass {
+                ring_pages = ring_pages.min((avail_bytes / self.page).max(top));
+            }
             if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
                 // On first placement the packed lengths are still unknown.
                 let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
                     self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
                 });
-                if missing.iter().any(|&i| self.caps[i] <= room) {
+                if self.single_pass || missing.iter().any(|&i| self.caps[i] <= room) {
                     let mut tail_pages = vec![0; n];
                     for i in missing.into_iter().chain(cached) {
                         if self.caps[i] <= room {
@@ -3272,4 +3276,50 @@ impl Drop for WeightArena {
         }
         self.clear_ring();
     }
+}
+
+#[test]
+fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return Ok(());
+    }
+    let be = CudaBackend::new(2 << 30)?;
+    if be.kind() != dinkster_hal::BackendKind::Cuda {
+        return Ok(());
+    }
+    be.set_host_staging_bytes(0, 0);
+    let block = 64 << 20;
+    let caps = [block; 4];
+    let mut arena = WeightArena::reserve(&be, &caps, &caps)?;
+    let packs = Arc::new(AtomicUsize::new(0));
+    let count = packs.clone();
+    arena.host.set_adapter_repacker(Box::new(move |i, writer| {
+        count.fetch_add(1, Ordering::Relaxed);
+        writer.alloc_aligned_slice(block).1.fill(i as u8 + 1);
+        Ok(())
+    }));
+    for i in 0..caps.len() {
+        arena.set_known_packed_len(i, block);
+        arena.set_block_ops(i, vec![(2 << 20, 32 << 20, false), (32 << 20, block, false)]);
+    }
+    assert!(arena.plan(block)?.by_op);
+    arena.single_pass = true;
+    assert!(arena.plan(block - 1)?.by_op);
+    arena.resume(block)?;
+    assert!(!arena.pages_by_op());
+    arena.begin_pass()?;
+    for i in 0..caps.len() {
+        let ptr = arena.acquire(i, be.compute_stream())?;
+        be.sync_compute()?;
+        let mut back = [0u8; 1];
+        unsafe { be.d2h_copy_sync(&mut back, ptr)? };
+        assert_eq!(back, [i as u8 + 1]);
+        arena.done(i, be.compute_stream())?;
+    }
+    arena.end_pass();
+    assert_eq!(packs.load(Ordering::Relaxed), caps.len());
+    Ok(())
 }
