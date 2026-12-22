@@ -14,18 +14,18 @@
 //!   `DK_HOST_RAM_HEADROOM_MIB`) and asks for memory back with `release`.
 //!
 //! The same budget decides which host copies may stay. A copy that only saves a later read
-//! is optional: it is kept while it fits (`admit_optional`), whichever model or device it
-//! belongs to, with idle copies of other models giving way to the model that runs, and it
-//! is given up when memory runs short. What running work must allocate is required: its
-//! admission (`admit_required`) makes idle copies give way and keeps optional copies from
-//! taking that room before the work has allocated it.
+//! is optional: it is kept when it fits in the room there is (`admit_optional`), whichever
+//! model or device it belongs to, and nothing gives way for it. It is given up when memory
+//! runs short. What running work must allocate is required: its admission
+//! (`admit_required`) makes idle copies give way and keeps optional copies from taking
+//! that room before the work has allocated it.
 //!
 //! Available memory is an honest measure of room only while the copies the pool holds are
 //! in memory. A system short of memory pages idle copies out, and the memory it gets back
-//! that way reads as available: copies admitted against it are paid for with more paging.
-//! A copy the system has paged out also takes longer to read back than the checkpoint read
-//! it was kept to save. So the pool gives such copies up (`give_up_paged_out`) when a call
-//! is admitted, before the call counts on them, and before it evicts or admits anything.
+//! that way reads as available. A copy the system has paged out also takes longer to read
+//! back than the checkpoint read it was kept to save. So the pool gives such copies up
+//! (`give_up_paged_out`) when required work is admitted or memory is asked back, before it
+//! evicts anything, and for a caller that asks it to.
 //!
 //! Memory in use is not the only thing a host copy takes. A system with a commit limit
 //! charges every private page against it when the page is allocated, and Windows charges
@@ -41,13 +41,18 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub const REGISTERABLE_PIN_HYSTERESIS_BYTES: usize = 2 << 30;
 pub const HOST_RAM_EVICTION_HYSTERESIS_BYTES: usize = 256 << 20;
-pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
+/// Host memory the pool leaves available on every system unless the host application asks
+/// for more: the floor of ComfyUI's `ensure_pin_budget`, `max(cache headroom / 2, 2 GiB)`,
+/// of which the host application passes the first term (`set_headroom_bytes`).
+pub const MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
+pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = MIN_AVAIL_HOST_RAM_BYTES;
+#[deprecated(note = "The pool leaves MIN_AVAIL_HOST_RAM_BYTES available on every system")]
 pub const WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES: usize = 1 << 30;
 /// One page in every this many bytes of a host copy is asked about when the pool looks for
 /// copies the system has paged out.
 pub const PAGED_OUT_SAMPLE_STRIDE_BYTES: usize = 2 << 20;
-/// Admissions that follow one another look for paged-out copies this often. The system
-/// pages idle copies out over minutes, far slower than this.
+/// Admissions of required work that follow one another look for paged-out copies this
+/// often. The system pages idle copies out over minutes, far slower than this.
 const PAGED_OUT_PROBE_INTERVAL_MS: u64 = 1000;
 #[deprecated(note = "Host admission uses available memory rather than estimated swap growth")]
 pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500;
@@ -312,25 +317,20 @@ impl HostRamPool {
     }
 
     /// Sets how much host memory the pool leaves available to the rest of the system, for a
-    /// host application that needs more than the platform's own floor: one that drops its
-    /// caches when available memory falls under a threshold sets that threshold here.
-    /// `None` returns to the platform floor.
+    /// host application that needs more than the pool's own floor
+    /// (`MIN_AVAIL_HOST_RAM_BYTES`): one that keeps a headroom for its caches passes half
+    /// of it, as ComfyUI does when it admits a pin. `None` returns to the pool's floor.
     pub fn set_headroom_bytes(&self, headroom: Option<usize>) {
         self.headroom_bytes
             .store(headroom.unwrap_or(0), Ordering::Release);
     }
 
-    /// Host memory the pool leaves available: the platform floor, or what the host
+    /// Host memory the pool leaves available: `MIN_AVAIL_HOST_RAM_BYTES`, or what the host
     /// application asked for when that is more.
     pub fn headroom_bytes(&self) -> usize {
-        let platform_floor = if cfg!(target_os = "windows") {
-            WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES
-        } else {
-            LINUX_MIN_AVAIL_HOST_RAM_BYTES
-        };
         self.headroom_bytes
             .load(Ordering::Acquire)
-            .max(platform_floor)
+            .max(MIN_AVAIL_HOST_RAM_BYTES)
     }
 
     /// Says that a model of about `bytes` is about to load, for a host application that makes
@@ -378,24 +378,14 @@ impl HostRamPool {
         self.required_bytes.load(Ordering::Acquire)
     }
 
-    /// Whether the running model `holder_id` may keep a host copy of `bytes` that it does
-    /// not need to run: the copy fits within the budget beside what running work was
-    /// admitted to allocate, after idle copies of other holders have given way to it. Every
-    /// model and device asks the same question of the same memory; nothing is set aside
-    /// for one of them. A copy kept this way is given up again through `release` and the
-    /// pool's own eviction.
-    pub fn admit_optional(&self, bytes: usize, holder_id: usize) -> bool {
-        self.give_up_paged_out_if_due(holder_id);
-        let beside = bytes.saturating_add(self.required_bytes());
-        match self.shortfall_of(beside) {
-            // No room is established: nothing is kept, and nothing gives way for it.
-            None => false,
-            Some(0) => true,
-            Some(shortfall) => {
-                self.evict_idle_host_bytes(shortfall, holder_id, false) > 0
-                    && self.shortfall_of(beside) == Some(0)
-            }
-        }
+    /// Whether a model may keep a host copy of `bytes` that it does not need to run: the
+    /// copy fits in the room there is now, beside what running work was admitted to
+    /// allocate. Nothing gives way for it, and nothing is kept when no room is established.
+    /// Every model and device asks the same question of the same memory, so the holder
+    /// that asks makes no difference; nothing is set aside for one of them. A copy kept
+    /// this way is given up again through `release` and the pool's own eviction.
+    pub fn admit_optional(&self, bytes: usize, _holder_id: usize) -> bool {
+        self.shortfall_of(bytes.saturating_add(self.required_bytes())) == Some(0)
     }
 
     /// How many bytes of optional copies fit now, for sizing work that can use more host
@@ -667,7 +657,7 @@ impl HostRamPool {
         }
         let freed = match self.commit_shortfall_for_device(bytes) {
             0 => 0,
-            shortfall => self.evict_idle_host_bytes(shortfall, usize::MAX, true),
+            shortfall => self.evict_idle_host_bytes(shortfall, usize::MAX),
         };
         // The commit comes back only once the copies are unmapped.
         crate::flush_async_host_decommits();
@@ -699,7 +689,7 @@ impl HostRamPool {
         }
         match self.shortfall_to_evict(need_bytes, exclude_id) {
             0 => 0,
-            shortfall => self.evict_idle_host_bytes(shortfall, exclude_id, true),
+            shortfall => self.evict_idle_host_bytes(shortfall, exclude_id),
         }
     }
 
@@ -722,7 +712,7 @@ impl HostRamPool {
     pub fn settle_idle(&self) -> usize {
         match self.shortfall_to_evict(self.expected_load_bytes(), usize::MAX) {
             0 => 0,
-            over => self.evict_idle_host_bytes(over, usize::MAX, true),
+            over => self.evict_idle_host_bytes(over, usize::MAX),
         }
     }
 
@@ -747,46 +737,35 @@ impl HostRamPool {
             return 0;
         }
         self.give_up_paged_out_if_due(usize::MAX);
-        let freed = self.evict_idle_host_bytes(bytes, usize::MAX, true);
+        let freed = self.evict_idle_host_bytes(bytes, usize::MAX);
         crate::flush_async_host_decommits();
         freed
     }
 
-    /// Frees about `shortfall` bytes from holders that are not in use, those other than
-    /// `exclude_id` first. For `required` bytes, idle transfer buffers and then
-    /// `exclude_id` itself give way too; an optional copy of `exclude_id` displaces neither.
-    fn evict_idle_host_bytes(&self, shortfall: usize, exclude_id: usize, required: bool) -> usize {
-        // A cache handoff is not memory pressure. Keep unrelated idle blocks
-        // instead of evicting an extra 256 MiB for every optional copy.
-        let target = if required {
-            shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES)
-        } else {
-            shortfall
-        };
+    /// Frees about `shortfall` bytes, and a little more so that the next few bytes do not
+    /// each ask again: idle transfer buffers first, then what holders that are not in use
+    /// keep, those other than `exclude_id` before `exclude_id` itself.
+    fn evict_idle_host_bytes(&self, shortfall: usize, exclude_id: usize) -> usize {
+        let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
         #[cfg(dk_has_cuda_hal)]
-        let mut trimmed_ram = if required {
-            unsafe { dk_cuda_trim_staging(shortfall) }
-        } else {
-            0
-        };
+        let mut trimmed_ram = unsafe { dk_cuda_trim_staging(shortfall) };
         #[cfg(not(dk_has_cuda_hal))]
         let mut trimmed_ram = 0usize;
         if trimmed_ram >= shortfall {
             return trimmed_ram;
         }
         let holders = self.snapshot_holders_lru();
-        let passes = if required { 2 } else { 1 };
+        // Other holders in the first pass, `exclude_id` in the second.
+        let in_pass = |pass: usize, holder: &Arc<dyn HostRamReclaimer>| {
+            (pass == 1) == (holder.host_holder_id() == exclude_id)
+        };
 
-        // Pass 0 (0 disk I/O): drop host pieces that merely duplicate bytes currently resident in
-        // GPU VRAM before ever evicting non-resident weights to disk.
-        for pass in 0..passes {
-            for holder in &holders {
+        // Without disk I/O: host pieces that merely duplicate bytes resident in GPU VRAM go
+        // before any weights that would have to be read from disk again.
+        for pass in 0..2 {
+            for holder in holders.iter().filter(|holder| in_pass(pass, holder)) {
                 if trimmed_ram >= target {
                     break;
-                }
-                let is_self = holder.host_holder_id() == exclude_id;
-                if (pass == 0 && is_self) || (pass == 1 && !is_self) {
-                    continue;
                 }
                 if holder.is_active_in_dma() || holder.held_host_bytes() == 0 {
                     continue;
@@ -800,9 +779,6 @@ impl HostRamPool {
 
         // Recomputable results give way before weights that would require a file read.
         for holder in &holders {
-            if !required && holder.host_holder_id() == exclude_id {
-                continue;
-            }
             trimmed_ram += holder.discard_cached_results(target - trimmed_ram);
             if trimmed_ram >= shortfall {
                 return trimmed_ram;
@@ -810,15 +786,10 @@ impl HostRamPool {
         }
 
         let mut disk_evicted = 0usize;
-        // Pass 1: evict from other idle disk-repackable holders before touching `exclude_id`.
-        for pass in 0..passes {
-            for holder in &holders {
+        for pass in 0..2 {
+            for holder in holders.iter().filter(|holder| in_pass(pass, holder)) {
                 if trimmed_ram + disk_evicted >= target {
                     break;
-                }
-                let is_self = holder.host_holder_id() == exclude_id;
-                if (pass == 0 && is_self) || (pass == 1 && !is_self) {
-                    continue;
                 }
                 if holder.is_active_in_dma() || !holder.can_evict_to_disk() {
                     continue;
@@ -1326,9 +1297,9 @@ mod tests {
         restore(pool);
     }
 
-    /// The holder an admission is made for is not asked for its paged-out copies: it may
-    /// be in the middle of its own work. Other holders are, and a call that is admitted
-    /// before it runs asks every holder.
+    /// An optional copy asks no holder for its paged-out copies. Room that running work
+    /// requires does, but not of the holder it is for, which may be in the middle of its
+    /// own work; and a call that is admitted before it runs asks every holder.
     #[test]
     fn the_holder_an_admission_is_for_is_not_asked_for_its_paged_out_copies() {
         let (_guard, pool) = pool_with_room(64 * MIB);
@@ -1344,11 +1315,10 @@ mod tests {
 
         due();
         assert!(pool.admit_optional(MIB, own.host_holder_id()));
-        assert_eq!((asked(&own), asked(&other)), (0, 1));
-        assert_eq!((own.held(), other.held()), (8 * MIB, 0));
+        assert_eq!((asked(&own), asked(&other)), (0, 0));
+        assert_eq!((own.held(), other.held()), (8 * MIB, 8 * MIB));
 
         // Required room for the same holder, with none left under the cap.
-        let other = paged_out(8 * MIB);
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
         due();
         pool.ensure_host_ram_budget(MIB, own.host_holder_id());
@@ -1387,7 +1357,7 @@ mod tests {
         assert_eq!((idle.held(), busy.held()), (0, 4 * MIB));
         drop(required);
 
-        // The platform's floor again, and a cap with no room.
+        // The pool's own floor again, and a cap with no room.
         pool.set_headroom_bytes(None);
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
         assert!(!pool.admit_optional(MIB, usize::MAX), "a copy was kept past the cap");
@@ -1418,11 +1388,9 @@ mod tests {
         let os = os_has(32 << 30, Some(2 * MIB));
         assert_eq!(pool.optional_room_bytes(), 2 * MIB);
         assert!(pool.admit_optional(2 * MIB, usize::MAX));
-        assert!(!pool.admit_optional(4 * MIB, idle.host_holder_id()));
-        // An idle copy of another model gives its commit up for the copy of the one that
-        // runs, and a copy in use does not.
-        assert!(pool.admit_optional(6 * MIB, usize::MAX));
-        assert_eq!((idle.held(), busy.held()), (4 * MIB, 4 * MIB));
+        // No copy gives its commit up for an optional copy, idle or in use.
+        assert!(!pool.admit_optional(4 * MIB, usize::MAX));
+        assert_eq!((idle.held(), busy.held()), (8 * MIB, 4 * MIB));
         drop(os);
 
         let os = os_has(MIB, Some(32 << 30));
@@ -1505,8 +1473,11 @@ mod tests {
         pool.set_high_ram(false);
     }
 
+    /// Room that running work requires is made by idle copies, those of other holders
+    /// before the holder's own, and never by copies in use. An optional copy makes none:
+    /// it is kept only in room that is already there.
     #[test]
-    fn the_running_model_displaces_idle_copies_of_others_and_never_copies_in_use() {
+    fn required_work_displaces_idle_copies_and_an_optional_copy_displaces_none() {
         let (_guard, pool) = pool_with_room(0);
         let idle = Copies::holding(8 * MIB);
         let own = Copies::holding(8 * MIB);
@@ -1515,16 +1486,17 @@ mod tests {
         // The cap is what the three hold: nothing more fits until something gives way.
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
 
-        // Its own idle copies are not traded for another copy of its own.
-        idle.running.store(true, Ordering::Release);
         assert!(!pool.admit_optional(4 * MIB, own.host_holder_id()));
+        assert_eq!(pool.optional_room_bytes(), 0);
         assert_eq!((idle.held(), own.held(), busy.held()), (8 * MIB, 8 * MIB, 8 * MIB));
 
-        idle.running.store(false, Ordering::Release);
+        // Bytes `own` must allocate: the idle copies of another holder go first, and the
+        // room they leave is there for an optional copy too.
+        pool.ensure_host_ram_budget(4 * MIB, own.host_holder_id());
+        assert_eq!((idle.held(), own.held(), busy.held()), (0, 8 * MIB, 8 * MIB));
         assert!(pool.admit_optional(4 * MIB, own.host_holder_id()));
-        assert_eq!((idle.held(), own.held(), busy.held()), (4 * MIB, 8 * MIB, 8 * MIB));
 
-        // Required bytes take the model's own idle copies too, and still none in use.
+        // With no other idle holder left its own idle copies go, and still none in use.
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
         let required = pool.admit_required(4 * MIB);
         assert_eq!((own.held(), busy.held()), (0, 8 * MIB));
