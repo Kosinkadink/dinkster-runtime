@@ -3136,6 +3136,106 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// A model that was left in its checkpoint while the device held it whole, and is then
+    /// given less device memory than its largest block, is read one operation at a time.
+    /// The first pass reads each block from the checkpoint once, and the blocks stay on
+    /// the host: the passes that follow read nothing from the checkpoint.
+    #[test]
+    fn a_model_left_in_its_checkpoint_is_read_once_more_when_it_is_paged_by_operation() {
+        use std::ffi::c_void;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let (mib, head, blocks) = (1usize << 20, 4096usize, 4usize);
+        let ops: Vec<(usize, usize)> = [24usize, 10, 40, 16]
+            .iter()
+            .scan(head, |at, m| {
+                let start = *at;
+                *at += m * mib;
+                Some((start, m * mib))
+            })
+            .collect();
+        let len = head + 90 * mib;
+        let ckpt = make_temp_ckpt("in_file_by_op", blocks, len, 0x33);
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (base, budget) = (be.allocated_vram_bytes(), be.vram_budget_bytes());
+        let pack_ops = ops.clone();
+        let mut model = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.in_file_by_op", &vec![len; blocks], 0, move |st, i, sw| {
+                let bytes = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(&bytes[..head]);
+                for &(start, n) in &pack_ops {
+                    let at = sw.push_aligned(&bytes[start..start + n]);
+                    sw.note_op(at, at + n);
+                }
+                Ok(())
+            },
+        ).unwrap().1;
+        let host = model.shared_host_weights().unwrap();
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        let packed: Vec<Vec<u8>> = (0..blocks)
+            .map(|i| (0..len).map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x33).collect())
+            .collect();
+        let mut back: Vec<PinnedHostBuffer> =
+            (0..blocks).map(|_| PinnedHostBuffer::alloc(len).unwrap()).collect();
+        // Runs a pass that reads the head and each operation of every block once the
+        // operation is announced. Returns the checkpoint bytes read.
+        let mut pass = |model: &mut BlockStreamer| -> usize {
+            let start = copied();
+            let dst: Vec<usize> =
+                back.iter_mut().map(|b| b.as_mut_slice().as_mut_ptr() as usize).collect();
+            model
+                .run_all(None, |i, ptr, be| {
+                    let stream = be.compute_stream();
+                    let copy = |at: usize, n: usize| unsafe {
+                        (be.hal_vtable().memcpy_d2h_async)(
+                            (dst[i] + at) as *mut c_void,
+                            (ptr as *const u8).add(at) as *const c_void,
+                            n,
+                            stream,
+                        )
+                    };
+                    assert_eq!(copy(0, head), 0);
+                    for &(at, n) in &ops {
+                        crate::weights_in_use(unsafe { (ptr as *const u8).add(at) } as *const c_void, stream)?;
+                        assert_eq!(copy(at, n), 0);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            be.sync_all().unwrap();
+            for (i, b) in back.iter().enumerate() {
+                assert!(b.as_slice()[..len] == packed[i][..], "block {i} read back wrong");
+            }
+            copied() - start
+        };
+        assert_eq!(pass(&mut model), 0);
+
+        // Room for the heads and a ring of 60 MiB: less than a block, more than an operation.
+        be.set_budget_bytes(base + 60 * mib + blocks * be.vmm_granularity());
+        let first = pass(&mut model);
+        assert!(first > 0 && first <= blocks * len, "{first} bytes read for the first pass");
+        assert!(host.held_host_bytes() >= blocks * len);
+        for _ in 0..3 {
+            assert_eq!(pass(&mut model), 0);
+        }
+        drop(pass);
+        drop((host, model, watch));
+        be.set_budget_bytes(budget);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
     /// A model on a backend with no budget set comes back to the device from its
     /// checkpoint. Without room for host copies its blocks pass through one buffer, one
     /// after another, and none is kept; with room they are all read into copies that stay.
