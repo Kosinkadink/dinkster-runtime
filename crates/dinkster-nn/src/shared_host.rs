@@ -901,7 +901,7 @@ impl SharedHostWeights {
                 None => AccountedHostBuffer::for_repack(cap)?,
             };
             let buf = &mut tmp.buf.as_mut_slice()[..cap];
-            let mut upload = upload.filter(|_| from == 0 && to == len && owner.is_none());
+            let mut upload = upload.filter(|_| from == 0 && to == len);
             let written = if let Some(upload) = &mut upload {
                 let mut remaining = len;
                 crate::pack_and_upload(
@@ -924,10 +924,6 @@ impl SharedHostWeights {
                 bail!("repacked block {i} changed size");
             }
             HostRamPool::global().note_reload(len);
-            if upload.is_some() {
-                *cache = Some((i, Arc::new(tmp)));
-                return Ok(Vec::new());
-            }
             // Transfer the staging allocation itself. A competing rank may
             // already have populated this slot while the checkpoint was open.
             if let Some(be) = owner.filter(|be| be.host_cache_bytes() >= tmp.accounted_bytes()) {
@@ -935,16 +931,22 @@ impl SharedHostWeights {
                 if slot.dirty_host_mutation || slot.merge_lost || slot.packed_len != len {
                     bail!("weight block {i} changed while staging");
                 }
+                let remaining = |slot: &SharedBlockSlot| {
+                    if upload.is_some() { Vec::new() } else { extract_slices(slot, from, to) }
+                };
                 if slot.covers(from, to) {
-                    return Ok(extract_slices(&slot, from, to));
+                    return Ok(remaining(&slot));
                 }
                 if slot.pieces.is_empty() && self.try_charge_retention(be, &tmp) {
                     slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
                     slot.evicted_to_disk = false;
-                    return Ok(extract_slices(&slot, from, to));
+                    return Ok(remaining(&slot));
                 }
             }
             *cache = Some((i, Arc::new(tmp)));
+            if upload.is_some() {
+                return Ok(Vec::new());
+            }
         }
         Ok(vec![HostSliceHandle { buf: cache.as_ref().unwrap().1.clone(), range: from..to }])
     }
@@ -1602,6 +1604,21 @@ mod tests {
         let control = load("test.control", usize::MAX);
         assert_eq!(base.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
         assert_eq!(control.shared_host_weights().unwrap().held_host_bytes(), 0);
+        let host = control.shared_host_weights().unwrap();
+        let staging = Mutex::new(None);
+        be.set_host_staging_bytes(0, block);
+        let mut uploaded = Vec::new();
+        let rest = host.staged_slices(0, 0, block, &staging, Some(&be), Some(&mut |bytes| {
+            uploaded.extend_from_slice(bytes);
+            Ok(())
+        })).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(uploaded.len(), block);
+        assert_eq!(uploaded[251], 0x37);
+        assert_eq!(be.host_cache_bytes(), 0);
+        assert!(staging.lock().unwrap().is_none());
+        let cached = host.staged_slices(0, 0, block, &staging, Some(&be), None).unwrap();
+        assert_eq!(cached[0].as_slice(), uploaded);
         drop((base, control));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();

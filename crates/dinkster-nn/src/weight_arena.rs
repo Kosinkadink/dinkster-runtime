@@ -968,11 +968,17 @@ impl WeightArena {
 
     /// The host copy of bytes `from..to` of block `i`, in order, each with whether it is
     /// page-locked for the device.
-    fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
+    fn host_slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
         if self.stages_blocks() {
             let owner = (!self.yielding && self.prefix[i] < self.dev[i].1)
                 .then_some(self.backend.as_ref());
-            return self.host.staged_slices(i, from, to, &self.staged, owner, None);
+            return self.host.staged_slices(i, from, to, &self.staged, owner, upload);
         }
         self.host.host_slices(i, from, to)
     }
@@ -990,15 +996,11 @@ impl WeightArena {
             && from == 0
             && to == self.dev[i].1
             && to >= 64 << 20
-            && self.backend.host_cache_bytes() == 0
-            && self.stages_blocks()
             && rayon::current_thread_index().is_none()
         {
-            self.host.staged_slices(
-                i, from, to, &self.staged, None, Some(&mut |src| copy(src, false)),
-            )?
+            self.host_slices(i, from, to, Some(&mut |src| copy(src, false)))?
         } else {
-            self.host_slices(i, from, to)?
+            self.host_slices(i, from, to, None)?
         };
         for piece in pieces {
             copy(piece.as_slice(), piece.is_registered())?;
@@ -1286,7 +1288,7 @@ impl WeightArena {
             return Ok(());
         };
         let _active = self.host.enter_active();
-        let pieces = self.host_slices(first, self.prefix[first], self.dev[first].1)?;
+        let pieces = self.host_slices(first, self.prefix[first], self.dev[first].1, None)?;
         let Some(first_piece) = pieces.first() else {
             return Ok(());
         };
@@ -2321,7 +2323,7 @@ impl WeightArena {
             let from = p * op.small;
             let to = (q * op.small).min(len);
             let mut at = from;
-            for piece in self.host_slices(i, from, to)? {
+            for piece in self.host_slices(i, from, to, None)? {
                 let src = piece.as_slice();
                 self.range.copy_from_host(
                     self.dev[i].0 + at,
