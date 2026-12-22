@@ -1378,7 +1378,10 @@ class DinksterBackend:
         return out
 
     def host_ram_pool_stats(self) -> dict[str, int]:
-        """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas."""
+        """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas.
+
+        `os_commit_avail_bytes` is what the process can still commit, and the largest
+        `size_t` where the system sets no commit limit."""
         if not hasattr(self._lib, "dk_host_ram_pool_stats"):
             return {}
         names = (
@@ -1397,9 +1400,12 @@ class DinksterBackend:
         if hasattr(self._lib, "dk_host_ram_pool_release"):
             names += ("headroom_bytes",)
         if hasattr(self._lib, "dk_host_admit"):
-            # A library that does not report the last of these leaves it zero.
-            names += ("required_host_bytes", "paged_out_host_bytes")
+            # A library that does not report the last of these leaves them as they are:
+            # nothing paged out, and no commit limit.
+            names += ("required_host_bytes", "paged_out_host_bytes", "os_commit_avail_bytes")
         values = (ctypes.c_size_t * len(names))()
+        if names[-1] == "os_commit_avail_bytes":
+            values[-1] = ctypes.c_size_t(-1).value
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
         return dict(zip(names, (int(v) for v in values)))

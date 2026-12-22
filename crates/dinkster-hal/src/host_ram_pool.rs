@@ -26,6 +26,15 @@
 //! A copy the system has paged out also takes longer to read back than the checkpoint read
 //! it was kept to save. So the pool gives such copies up (`give_up_paged_out`) when a call
 //! is admitted, before the call counts on them, and before it evicts or admits anything.
+//!
+//! Memory in use is not the only thing a host copy takes. A system with a commit limit
+//! charges every private page against it when the page is allocated, and Windows charges
+//! device memory against the same limit when the device memory is created, long before
+//! anything is written to either. Available memory says nothing about it: a machine with
+//! half its memory free can have no commit left. So room for a copy is room in both, and
+//! idle copies give way before device memory is created that the commit left would not take
+//! (`make_commit_room_for_device`). Reading a checkpoint through the file cache takes no
+//! commit, and `file_cache_room_bytes` goes by available memory alone.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -141,6 +150,8 @@ pub struct HostRamPoolStats {
     pub high_ram: bool,
     pub os_total_ram_bytes: usize,
     pub os_avail_ram_bytes: usize,
+    /// Bytes the process can still commit, `usize::MAX` where the system sets no limit.
+    pub os_commit_avail_bytes: usize,
     pub tier1_unregistered_bytes: usize,
     pub tier2_evicted_bytes: usize,
     pub tier2_reloaded_bytes: usize,
@@ -157,6 +168,9 @@ pub struct OsHostMemorySnapshot {
     pub avail_bytes: usize,
     /// Pagefile / swap usage in basis points (`0..=10000`, where `500` = `5.00%`).
     pub swap_used_bp: usize,
+    /// Bytes the process can still commit before the system's commit limit. `None` where
+    /// the system sets no limit on what is committed.
+    pub commit_avail_bytes: Option<usize>,
 }
 
 pub struct HostRamPool {
@@ -367,11 +381,13 @@ impl HostRamPool {
     pub fn admit_optional(&self, bytes: usize, holder_id: usize) -> bool {
         self.give_up_paged_out_if_due(holder_id);
         let beside = bytes.saturating_add(self.required_bytes());
-        match self.shortfall_beside(beside) {
-            0 => true,
-            shortfall => {
+        match self.shortfall_of(beside) {
+            // No room is established: nothing is kept, and nothing gives way for it.
+            None => false,
+            Some(0) => true,
+            Some(shortfall) => {
                 self.evict_idle_host_bytes(shortfall, holder_id, false) > 0
-                    && self.shortfall_beside(beside) == 0
+                    && self.shortfall_of(beside) == Some(0)
             }
         }
     }
@@ -379,25 +395,50 @@ impl HostRamPool {
     /// How many bytes of optional copies fit now, for sizing work that can use more host
     /// memory when there is some: `admit_optional` answers for one copy when it is made.
     pub fn optional_room_bytes(&self) -> usize {
-        (self.host_balance() - self.required_bytes() as i128).max(0) as usize
+        self.host_balance().map_or(0, |room| {
+            (room - self.required_bytes() as i128).max(0) as usize
+        })
     }
 
-    /// Negative means idle weights must give way even before another allocation.
-    /// The OS already accounts for resident buffers, and the pool gives up the copies
-    /// that have stopped being resident (`give_up_paged_out`). Only an explicit process
-    /// cap needs the pool's own count, which includes mappings that may not be resident.
-    fn host_balance(&self) -> i128 {
-        let cap_room = self.explicit_cap_bytes().map_or(usize::MAX as i128, |cap| {
-            cap as i128 - self.held_bytes() as i128
-        });
+    /// Room the budget leaves for more host bytes. Negative means idle weights must give
+    /// way even before another allocation. The OS already accounts for resident buffers,
+    /// and the pool gives up the copies that have stopped being resident
+    /// (`give_up_paged_out`). Only an explicit process cap needs the pool's own count,
+    /// which includes mappings that may not be resident.
+    ///
+    /// `None` when nothing establishes any room: the system does not say what it has, and
+    /// the caller set neither a cap nor `high_ram`. No optional copy is made then, and no
+    /// copy that is held gives way.
+    fn host_balance(&self) -> Option<i128> {
+        let cap_room = self
+            .explicit_cap_bytes()
+            .map(|cap| cap as i128 - self.held_bytes() as i128);
         if self.high_ram.load(Ordering::Acquire) {
-            return cap_room;
+            return Some(cap_room.unwrap_or(usize::MAX as i128));
         }
-        let snap = query_os_host_memory_snapshot();
+        let snap = self.os_memory();
         if snap.total_bytes == 0 {
             return cap_room;
         }
-        cap_room.min(snap.avail_bytes as i128 - self.headroom_bytes() as i128)
+        let headroom = self.headroom_bytes() as i128;
+        let commit_room = snap
+            .commit_avail_bytes
+            .map_or(usize::MAX as i128, |commit| commit as i128 - headroom);
+        Some(
+            cap_room
+                .unwrap_or(usize::MAX as i128)
+                .min(snap.avail_bytes as i128 - headroom)
+                .min(commit_room),
+        )
+    }
+
+    /// What the system says it has. Tests of the budget say it in its place.
+    fn os_memory(&self) -> OsHostMemorySnapshot {
+        #[cfg(test)]
+        if let Some(snap) = *tests::OS_MEMORY.lock().unwrap() {
+            return snap;
+        }
+        query_os_host_memory_snapshot()
     }
 
     /// How many bytes of file cache the system can take on before available memory falls
@@ -407,7 +448,7 @@ impl HostRamPool {
         if self.high_ram.load(Ordering::Acquire) {
             return usize::MAX;
         }
-        let snap = query_os_host_memory_snapshot();
+        let snap = self.os_memory();
         if snap.total_bytes == 0 {
             return usize::MAX;
         }
@@ -473,7 +514,7 @@ impl HostRamPool {
     }
 
     pub fn stats(&self) -> HostRamPoolStats {
-        let snap = query_os_host_memory_snapshot();
+        let snap = self.os_memory();
         HostRamPoolStats {
             held_host_bytes: self.held_bytes(),
             peak_held_host_bytes: self.peak_held_bytes.load(Ordering::Relaxed),
@@ -483,6 +524,7 @@ impl HostRamPool {
             high_ram: self.high_ram.load(Ordering::Relaxed),
             os_total_ram_bytes: snap.total_bytes,
             os_avail_ram_bytes: snap.avail_bytes,
+            os_commit_avail_bytes: snap.commit_avail_bytes.unwrap_or(usize::MAX),
             tier1_unregistered_bytes: self.tier1_unregistered_bytes.load(Ordering::Relaxed),
             tier2_evicted_bytes: self.tier2_evicted_bytes.load(Ordering::Relaxed),
             tier2_reloaded_bytes: self.tier2_reloaded_bytes.load(Ordering::Relaxed),
@@ -572,23 +614,75 @@ impl HostRamPool {
         freed
     }
 
-    /// Computes how many bytes must be evicted to disk before allocating `need_bytes`.
+    /// How far the budget is short of `need_bytes` more: `0` when they fit. All of them when
+    /// no room is established, so a caller that keeps something only when it fits does not.
     pub fn compute_tier2_shortfall(&self, need_bytes: usize) -> usize {
         if need_bytes == 0 {
             return 0;
         }
-        self.shortfall_beside(need_bytes)
+        self.shortfall_of(need_bytes).unwrap_or(need_bytes)
     }
 
-    /// How far what is held on the host, with `need_bytes` more, is past the budget.
+    /// How far what is held on the host, with `need_bytes` more, is past the budget: what
+    /// idle copies give way for. Nothing when no room is established.
     fn shortfall_beside(&self, need_bytes: usize) -> usize {
-        let need = need_bytes as i128;
-        if self.host_balance() >= need {
+        self.shortfall_of(need_bytes).unwrap_or(0)
+    }
+
+    /// How far `need_bytes` more are past the budget, `None` when no room is established.
+    fn shortfall_of(&self, need_bytes: usize) -> Option<usize> {
+        let short = |room: i128| (need_bytes as i128 - room).clamp(0, usize::MAX as i128) as usize;
+        match short(self.host_balance()?) {
+            0 => Some(0),
+            _ => {
+                // Give pending unmaps a chance to satisfy the request before evicting.
+                crate::flush_async_host_decommits();
+                self.host_balance().map(short)
+            }
+        }
+    }
+
+    /// Makes room in the system's commit for `bytes` of device memory that is about to be
+    /// created, for a device whose memory the system backs with commit. The commit is taken
+    /// when the memory is created, whether or not the device ever pages it out to the
+    /// host, so memory that is available says nothing about it. Idle host copies give way
+    /// as they do for required host bytes, down to the pool's floor and what running work
+    /// was admitted to allocate. The device memory is never refused here. Returns the
+    /// bytes freed.
+    pub fn make_commit_room_for_device(&self, bytes: usize) -> usize {
+        // With nothing held there is nothing to give up, however short the commit is.
+        if self.held_bytes() == 0 || self.commit_shortfall_for_device(bytes) == 0 {
             return 0;
         }
-        // Give pending unmaps a chance to satisfy the request before evicting.
         crate::flush_async_host_decommits();
-        (need - self.host_balance()).clamp(0, usize::MAX as i128) as usize
+        // Copies the system has paged out hold commit like any other, and go first.
+        if self.give_up_paged_out_if_due(usize::MAX) > 0 {
+            crate::flush_async_host_decommits();
+        }
+        let freed = match self.commit_shortfall_for_device(bytes) {
+            0 => 0,
+            shortfall => self.evict_idle_host_bytes(shortfall, usize::MAX, true),
+        };
+        // The commit comes back only once the copies are unmapped.
+        crate::flush_async_host_decommits();
+        freed
+    }
+
+    /// How far the system's commit is short of `bytes` of device memory. Nothing where the
+    /// system sets no commit limit or does not say what it has, and nothing for a host
+    /// declared to have memory to spare (`set_high_ram`).
+    pub fn commit_shortfall_for_device(&self, bytes: usize) -> usize {
+        if bytes == 0 || self.high_ram.load(Ordering::Acquire) {
+            return 0;
+        }
+        let snap = self.os_memory();
+        let Some(commit) = snap.commit_avail_bytes.filter(|_| snap.total_bytes != 0) else {
+            return 0;
+        };
+        bytes
+            .saturating_add(self.headroom_bytes())
+            .saturating_add(self.required_bytes())
+            .saturating_sub(commit)
     }
 
     /// Tier 2: ensures host-RAM headroom for `need_bytes` by evicting LRU idle disk-backed
@@ -864,6 +958,7 @@ pub fn query_os_host_memory_snapshot() -> OsHostMemorySnapshot {
             total_bytes: info.total_bytes,
             avail_bytes: info.avail_bytes,
             swap_used_bp: 0,
+            commit_avail_bytes: None,
         }
     }
 }
@@ -914,6 +1009,7 @@ fn query_linux_host_memory() -> OsHostMemorySnapshot {
         total_bytes: mem_total,
         avail_bytes: mem_avail,
         swap_used_bp,
+        commit_avail_bytes: None,
     }
 }
 
@@ -1038,6 +1134,9 @@ fn query_windows_host_memory() -> OsHostMemorySnapshot {
         total_bytes: ms.ull_total_phys as usize,
         avail_bytes: ms.ull_avail_phys as usize,
         swap_used_bp,
+        // What this process can still commit: the system's limit less what every process
+        // has committed, or what a limit on the process itself leaves when that is less.
+        commit_avail_bytes: Some(ms.ull_avail_page_file as usize),
     }
 }
 
@@ -1046,6 +1145,46 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
+
+    /// What the system says it has, for a test that says it in the system's place.
+    pub(super) static OS_MEMORY: Mutex<Option<OsHostMemorySnapshot>> = Mutex::new(None);
+
+    /// Puts the system's own word back when the test ends.
+    struct OsSays;
+
+    impl Drop for OsSays {
+        fn drop(&mut self) {
+            *OS_MEMORY.lock().unwrap() = None;
+        }
+    }
+
+    fn os_says(snap: OsHostMemorySnapshot) -> OsSays {
+        *OS_MEMORY.lock().unwrap() = Some(snap);
+        OsSays
+    }
+
+    /// The system has `avail` bytes of memory and `commit` bytes of commit left above the
+    /// pool's floor, or no commit limit.
+    fn os_has(avail: usize, commit: Option<usize>) -> OsSays {
+        let floor = HostRamPool::global().headroom_bytes();
+        os_says(OsHostMemorySnapshot {
+            total_bytes: 64 << 30,
+            avail_bytes: floor + avail,
+            swap_used_bp: 0,
+            commit_avail_bytes: commit.map(|commit| floor + commit),
+        })
+    }
+
+    /// A copy that is given up goes back to the pool and to the system.
+    fn give_back(bytes: usize) {
+        HostRamPool::global().note_free(bytes);
+        if let Some(snap) = OS_MEMORY.lock().unwrap().as_mut() {
+            snap.avail_bytes += bytes;
+            if let Some(commit) = snap.commit_avail_bytes.as_mut() {
+                *commit += bytes;
+            }
+        }
+    }
 
     /// A model's host copies: counted in the pool, given up when it is not running.
     struct Copies {
@@ -1106,14 +1245,14 @@ mod tests {
         fn evict_host_to_disk(&self, target_bytes: usize) -> usize {
             let freed = self.held().min(target_bytes);
             self.held.fetch_sub(freed, Ordering::AcqRel);
-            HostRamPool::global().note_free(freed);
+            give_back(freed);
             freed
         }
         fn drop_paged_out_host_bytes(&self) -> usize {
             self.asked_for_paged_out.fetch_add(1, Ordering::AcqRel);
             let freed = self.paged_out.swap(0, Ordering::AcqRel).min(self.held());
             self.held.fetch_sub(freed, Ordering::AcqRel);
-            HostRamPool::global().note_free(freed);
+            give_back(freed);
             freed
         }
     }
@@ -1250,6 +1389,114 @@ mod tests {
 
         pool.set_explicit_cap_bytes(None);
         drop(guard);
+    }
+
+    /// The pool's own measure, with no cap: what the system says it has.
+    fn pool_on_the_systems_word() -> (std::sync::MutexGuard<'static, ()>, &'static HostRamPool) {
+        let guard = crate::device_test_guard();
+        let pool = HostRamPool::global();
+        pool.set_high_ram(false);
+        pool.set_explicit_cap_bytes(None);
+        (guard, pool)
+    }
+
+    /// Commit and available memory are each honored whatever room the other leaves: half
+    /// a machine's memory can be free with no commit left, and the other way round.
+    #[test]
+    fn an_optional_copy_needs_room_in_commit_whatever_memory_is_available() {
+        let (_guard, pool) = pool_on_the_systems_word();
+        let idle = Copies::holding(8 * MIB);
+        let busy = Copies::holding(4 * MIB);
+        busy.running.store(true, Ordering::Release);
+
+        let os = os_has(32 << 30, Some(2 * MIB));
+        assert_eq!(pool.optional_room_bytes(), 2 * MIB);
+        assert!(pool.admit_optional(2 * MIB, usize::MAX));
+        assert!(!pool.admit_optional(4 * MIB, idle.host_holder_id()));
+        // An idle copy of another model gives its commit up for the copy of the one that
+        // runs, and a copy in use does not.
+        assert!(pool.admit_optional(6 * MIB, usize::MAX));
+        assert_eq!((idle.held(), busy.held()), (4 * MIB, 4 * MIB));
+        drop(os);
+
+        let os = os_has(MIB, Some(32 << 30));
+        assert_eq!(pool.optional_room_bytes(), MIB);
+        drop(os);
+        // A system with no commit limit goes by its memory alone.
+        let os = os_has(3 * MIB, None);
+        assert_eq!(pool.optional_room_bytes(), 3 * MIB);
+        drop(os);
+
+        // Required work is not refused for want of commit; idle copies give way to it.
+        let _os = os_has(32 << 30, Some(0));
+        let required = pool.admit_required(MIB);
+        assert_eq!((idle.held(), busy.held()), (0, 4 * MIB));
+        drop(required);
+    }
+
+    /// Device memory the system backs with commit takes it when the memory is created.
+    /// Idle copies give theirs up first when what is left would not do, however much
+    /// memory is available, and nothing gives way while it does.
+    #[test]
+    fn idle_copies_give_way_before_device_memory_takes_the_commit_left() {
+        let (_guard, pool) = pool_on_the_systems_word();
+        let idle = Copies::holding(8 * MIB);
+        let busy = Copies::holding(4 * MIB);
+        busy.running.store(true, Ordering::Release);
+
+        // Commit to spare and no memory available: a device page costs no memory.
+        let os = os_has(0, Some(64 * MIB));
+        assert_eq!(pool.make_commit_room_for_device(32 * MIB), 0);
+        assert_eq!(idle.held(), 8 * MIB);
+        drop(os);
+
+        // Memory to spare and 16 MiB of commit, 4 of them admitted to running work.
+        let os = os_has(32 << 30, Some(16 * MIB));
+        let required = pool.admit_required(4 * MIB);
+        assert_eq!(idle.held(), 8 * MIB);
+        assert_eq!(pool.commit_shortfall_for_device(32 * MIB), 20 * MIB);
+        assert_eq!(pool.make_commit_room_for_device(32 * MIB), 8 * MIB);
+        assert_eq!((idle.held(), busy.held()), (0, 4 * MIB));
+        drop((required, os));
+
+        // No commit limit, or a host declared to have memory to spare: nothing is asked.
+        let idle = Copies::holding(8 * MIB);
+        let os = os_has(0, None);
+        assert_eq!(pool.commit_shortfall_for_device(32 * MIB), 0);
+        drop(os);
+        let _os = os_has(0, Some(0));
+        pool.set_high_ram(true);
+        assert_eq!(pool.make_commit_room_for_device(32 * MIB), 0);
+        assert_eq!(idle.held(), 8 * MIB);
+        pool.set_high_ram(false);
+    }
+
+    /// When the system does not say what it has, no optional copy is made and none that is
+    /// held gives way for one; required work goes on. A cap or `high_ram` is the caller's
+    /// own word for the room there is.
+    #[test]
+    fn no_optional_copy_is_made_when_nothing_says_there_is_room() {
+        let (_guard, pool) = pool_on_the_systems_word();
+        let idle = Copies::holding(8 * MIB);
+        let _os = os_says(OsHostMemorySnapshot::default());
+
+        assert!(!pool.admit_optional(MIB, usize::MAX));
+        assert_eq!(pool.optional_room_bytes(), 0);
+        assert_eq!(pool.compute_tier2_shortfall(MIB), MIB);
+        let required = pool.admit_required(MIB);
+        assert_eq!(idle.held(), 8 * MIB);
+        drop(required);
+
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + 2 * MIB));
+        assert_eq!(pool.optional_room_bytes(), 2 * MIB);
+        assert!(pool.admit_optional(2 * MIB, usize::MAX));
+        assert_eq!(pool.compute_tier2_shortfall(3 * MIB), MIB);
+
+        pool.set_explicit_cap_bytes(None);
+        pool.set_high_ram(true);
+        assert!(pool.admit_optional(64 * MIB, usize::MAX));
+        assert_eq!(idle.held(), 8 * MIB);
+        pool.set_high_ram(false);
     }
 
     #[test]
