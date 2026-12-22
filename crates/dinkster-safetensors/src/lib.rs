@@ -521,6 +521,13 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// The addresses of the file's mapping. `bytes` hands out tensors that lie there
+    /// without reading them.
+    pub fn mapped_addresses(&self) -> std::ops::Range<usize> {
+        let start = self.mmap.as_ptr() as usize;
+        start..start + self.mmap.len()
+    }
+
     /// Bytes that readers have copied out of this file's tensors of 64 KiB and more
     /// (`read_mapped_bytes_direct`) since it was opened, through this or any other mapping
     /// of it open at the same time. Linux and Windows; 0 elsewhere.

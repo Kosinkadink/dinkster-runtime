@@ -244,12 +244,22 @@ struct BlobPart {
     /// Where the reservation in `scratch` starts in the blob, until what the buffer holds
     /// of it is copied there.
     spilled: Option<usize>,
-    /// Bytes of reservations that were filled although none of them were wanted, because
-    /// they were taken with `alloc_aligned_slice`.
+    /// Addresses of the mapping the pack reads from. Bytes pushed from it are read only
+    /// where they are copied; bytes pushed from anywhere else were produced for the push.
+    mapped: std::ops::Range<usize>,
+    /// Bytes the pack function produced that this pack left out: reservations taken with
+    /// `alloc_aligned_slice` that held nothing wanted, and what was not kept of bytes
+    /// pushed from outside `mapped`.
     unasked: usize,
 }
 
 impl BlobPart {
+    /// Whether `bytes` were produced for the push that passes them.
+    fn produced(&self, bytes: &[u8]) -> bool {
+        let at = bytes.as_ptr() as usize;
+        !bytes.is_empty() && !(self.mapped.start <= at && at + bytes.len() <= self.mapped.end)
+    }
+
     /// Makes `scratch` `len` zeroed bytes.
     fn size_scratch(&mut self, len: usize) {
         self.scratch.clear();
@@ -272,9 +282,9 @@ pub(crate) struct PartPacked {
     pub(crate) len: usize,
     /// The ranges of the blob written into the buffer.
     pub(crate) wrote: Vec<std::ops::Range<usize>>,
-    /// Bytes the pack function produced that the wanted range held none of: it reserved
-    /// them with `alloc_aligned_slice`, which cannot leave them out. Each further pack of
-    /// another part of the same blob produces them again.
+    /// Bytes the pack function produced that this pack left out: it reserved them with
+    /// `alloc_aligned_slice`, which cannot skip them, or made them before it pushed them.
+    /// Each further pack of another part of the same blob produces them again.
     pub(crate) unasked: usize,
 }
 
@@ -389,9 +399,17 @@ impl<'a> SliceBlobWriter<'a> {
             scratch: Vec::new(),
             scratch_charged: 0,
             spilled: None,
+            mapped: 0..0,
             unasked: 0,
         });
         writer
+    }
+
+    /// Says that the pack function reads from a file mapped at the addresses `mapped`, so
+    /// that what it pushes from there costs nothing where this pack leaves it out.
+    pub(crate) fn reading(mut self, mapped: std::ops::Range<usize>) -> Self {
+        self.part.as_mut().expect("reading follows for_part").mapped = mapped;
+        self
     }
 
     /// Ends a pack started with `for_part`.
@@ -525,8 +543,13 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             return off;
         }
         let (off, need) = self.part_advance(bytes.len());
+        let kept = need.as_ref().map_or(0, |need| need.len());
         if let Some(need) = need {
             self.part_copy(off, bytes, need);
+        }
+        let part = self.part.as_mut().unwrap();
+        if part.produced(bytes) {
+            part.unasked += bytes.len() - kept;
         }
         off
     }
@@ -540,6 +563,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             return off;
         }
         let (off, need) = self.part_advance(len);
+        let kept = need.as_ref().map_or(0, |need| need.len());
         if let Some(held) = need.and_then(|need| self.part_held(&need)) {
             let part = self.part.as_mut().unwrap();
             copy_joined(
@@ -549,6 +573,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
                 parts,
             );
             add_range(&mut part.made, held);
+        }
+        let part = self.part.as_mut().unwrap();
+        if parts.iter().any(|bytes| part.produced(bytes)) {
+            part.unasked += len - kept;
         }
         off
     }
@@ -720,14 +748,17 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
     let bytes = |len: usize, salt: u8| -> Vec<u8> {
         (0..len).map(|j| ((j * 7 + j / 251) as u8 ^ salt) | 1).collect()
     };
-    // Reservations of every kind, none a multiple of the alignment long.
-    let (file_a, made, filled, direct, file_b) =
-        (bytes(1000, 0x11), bytes(700, 0x22), bytes(900, 0x44), bytes(300, 0x88), bytes(500, 0x55));
-    let joined = [bytes(200, 0x33), Vec::new(), bytes(333, 0x66)];
+    // Reservations of every kind, none a multiple of the alignment long. `file` stands
+    // for a mapping; `read` is pushed from outside it, as a tensor converted first is.
+    let file = [bytes(1000, 0x11), bytes(200, 0x33), bytes(333, 0x66)].concat();
+    let mapped = file.as_ptr() as usize..file.as_ptr() as usize + file.len();
+    let (file_a, joined) = (&file[..1000], [&file[1000..1200], &file[1200..1200], &file[1200..]]);
+    let (made, filled, direct, read) =
+        (bytes(700, 0x22), bytes(900, 0x44), bytes(300, 0x88), bytes(500, 0x55));
     let (made_at, filled_at) = (1024..1724, 1792..2692);
     let (makes, fills) = (Cell::new(0), Cell::new(0));
     let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<()> {
-        assert_eq!(sw.push_aligned(&file_a), 0);
+        assert_eq!(sw.push_aligned(file_a), 0);
         let off = sw.push_made(made.len(), || {
             makes.set(makes.get() + 1);
             Ok(made.clone())
@@ -740,9 +771,8 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
         })?;
         assert_eq!(off, filled_at.start);
         sw.alloc_aligned_slice(direct.len()).1.copy_from_slice(&direct);
-        assert_eq!(sw.push_aligned(&file_b), 3328);
-        let parts: Vec<&[u8]> = joined.iter().map(Vec::as_slice).collect();
-        assert_eq!(sw.push_joined(533, &parts), 3840);
+        assert_eq!(sw.push_aligned(&read), 3328);
+        assert_eq!(sw.push_joined(533, &joined), 3840);
         Ok(())
     };
     let mut whole = vec![0u8; 4608];
@@ -766,7 +796,8 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
                 let mut buf = vec![STALE; if base == 0 { whole.len() } else { to - from }];
                 makes.set(0);
                 fills.set(0);
-                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new());
+                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new())
+                    .reading(mapped.clone());
                 pack(&mut sw)?;
                 let PartPacked { len, wrote, unasked } = sw.finish_part();
                 let case = format!("bytes {from}..{to} in a buffer that starts at {base}");
@@ -775,7 +806,11 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
                 assert_eq!(buf[from - base..to - base], whole[from..to], "{case}");
                 assert_eq!(makes.get(), overlaps(&made_at) as usize, "{case}");
                 assert_eq!(fills.get(), overlaps(&filled_at) as usize, "{case}");
-                assert_eq!(unasked, if overlaps(&(2816..3116)) { 0 } else { direct.len() }, "{case}");
+                // What nobody asked for and was produced all the same: the reservation
+                // filled directly when none of it is wanted, and what is left out of `read`.
+                let direct_unasked = if overlaps(&(2816..3116)) { 0 } else { direct.len() };
+                let read_kept = to.min(3828).saturating_sub(from.max(3328));
+                assert_eq!(unasked, direct_unasked + read.len() - read_kept, "{case}");
                 // Every source byte is odd, so a byte still even was not written.
                 for at in base..base + buf.len() {
                     let reported = wrote.iter().any(|r| r.contains(&at));
@@ -889,6 +924,12 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
             pack_linear(&st, "v", DType::BF16, None, sw)?;
             Ok(())
         };
+        let smallest_weight = named
+            .iter()
+            .filter(|(name, ..)| name.ends_with(".weight"))
+            .map(|(.., data)| data.len())
+            .min()
+            .unwrap();
         let mut whole = vec![0u8; 1 << 20];
         let mut sw = SliceBlobWriter::new(&mut whole);
         pack(&mut sw)?;
@@ -899,12 +940,14 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
         parts.extend([0..len / 3, len / 3..len, ops[0].1 - 3000..ops[0].1 + 3000]);
         for part in parts {
             let mut buf = vec![0u8; part.len()];
-            let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+            let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new())
+                .reading(st.mapped_addresses());
             pack(&mut sw)?;
             let packed = sw.finish_part();
             assert_eq!(packed.len, len, "{format} {part:?}");
             assert!(buf == whole[part.clone()], "{format}: bytes {part:?} differ from the whole pack");
-            assert_eq!(packed.unasked, 0, "{format} {part:?}: bytes outside the part were produced");
+            // Tables of scales and biases are produced for every part; no weight is.
+            assert!(packed.unasked < smallest_weight, "{format} {part:?}: {} bytes", packed.unasked);
         }
         drop(st);
         std::fs::remove_file(&path)?;
@@ -2546,35 +2589,39 @@ fn pack_linear_pieces(
                     }
                 }
                 DType::F16 => {
-                    let base = st.read_f16_bytes(&format!("{prefix}.weight"))?;
-                    builder.push_aligned(&base)
+                    let w_key = format!("{prefix}.weight");
+                    builder.push_made(st.meta(&w_key)?.numel() * 2, || st.read_f16_bytes(&w_key))?
                 }
                 DType::F32 => {
-                    let mut fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
-                    if let Some(pair) = &lora_pair {
-                        let (a_bf, b_bf) = pair.to_bf16_ab_alpha_folded(false)?;
-                        let r = pair.rank;
-                        let alpha_over_r = if r > 0 && pair.alpha != 0.0 {
-                            pair.alpha / (r as f32)
-                        } else {
-                            1.0
-                        };
-                        let sc = pair.scale / alpha_over_r;
-                        for n_i in 0..out_features {
-                            for r_i in 0..r {
-                                let bv = b_bf[n_i * r + r_i].to_f32() * sc;
-                                if bv == 0.0 {
-                                    continue;
-                                }
-                                let a_row = &a_bf[r_i * in_features..(r_i + 1) * in_features];
-                                let w_row = &mut fv[n_i * in_features..(n_i + 1) * in_features];
-                                for k_i in 0..in_features {
-                                    w_row[k_i] += bv * a_row[k_i].to_f32();
+                    let w_key = format!("{prefix}.weight");
+                    builder.push_filled(st.meta(&w_key)?.numel() * 4, |dst| {
+                        let mut fv = st.read_f32_vec(&w_key)?;
+                        if let Some(pair) = &lora_pair {
+                            let (a_bf, b_bf) = pair.to_bf16_ab_alpha_folded(false)?;
+                            let r = pair.rank;
+                            let alpha_over_r = if r > 0 && pair.alpha != 0.0 {
+                                pair.alpha / (r as f32)
+                            } else {
+                                1.0
+                            };
+                            let sc = pair.scale / alpha_over_r;
+                            for n_i in 0..out_features {
+                                for r_i in 0..r {
+                                    let bv = b_bf[n_i * r + r_i].to_f32() * sc;
+                                    if bv == 0.0 {
+                                        continue;
+                                    }
+                                    let a_row = &a_bf[r_i * in_features..(r_i + 1) * in_features];
+                                    let w_row = &mut fv[n_i * in_features..(n_i + 1) * in_features];
+                                    for k_i in 0..in_features {
+                                        w_row[k_i] += bv * a_row[k_i].to_f32();
+                                    }
                                 }
                             }
                         }
-                    }
-                    builder.push_pod(&fv)
+                        par_copy_bytes(dst, bytemuck::cast_slice(&fv));
+                        Ok(())
+                    })?
                 }
                 _ => unreachable!(),
             };
