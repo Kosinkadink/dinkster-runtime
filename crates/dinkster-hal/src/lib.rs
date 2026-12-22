@@ -507,6 +507,8 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_gemm_prewarm(_ctx: *mut RawCudaCtx, _m: i64, _n: i64, _k: i64, _dt: i32, _hb: i32) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_float(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _dt: i32, _al: f32, _be: f32) -> i32 { -1 }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemm_float_rows(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _dt: i32, _al: f32, _be: f32, _pm: i64) -> i32 { -2 }
     pub unsafe fn dk_gemm_s8_s32(_ctx: *mut RawCudaCtx, _a: *const i8, _b: *const i8, _c: *mut i32, _m: i64, _n: i64, _k: i64) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_fp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const f32, _sb: *const f32, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
@@ -1319,6 +1321,77 @@ impl CudaBackend {
         beta: f32,
     ) -> Result<()> {
         self.gemm_float_plan_raw(a, b, bias, c, m, n, k, dtype.gemm_code(), alpha, beta)
+    }
+
+    /// `gemm_float_raw` for `m` rows of the product of `plan_m` rows, run with that
+    /// product's algorithm so that the rows hold the values it writes for them. Returns
+    /// false, having written nothing, when the backend cannot run the rows that way.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_float_rows_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+        alpha: f32,
+        beta: f32,
+        plan_m: usize,
+    ) -> Result<bool> {
+        let dtype_code = dtype.gemm_code();
+        let rc = (self.hal.gemm_float_rows)(
+            self.raw.as_ptr(),
+            a,
+            b,
+            bias,
+            c,
+            m as i64,
+            n as i64,
+            k as i64,
+            dtype_code,
+            alpha,
+            beta,
+            plan_m as i64,
+        );
+        match rc {
+            0 => Ok(true),
+            -2 => Ok(false),
+            _ => bail!(
+                "dk_gemm_float_rows failed ({rc}): m={m} of {plan_m} n={n} k={k} dtype_code={dtype_code}"
+            ),
+        }
+    }
+
+    /// Whether `gemm_float_rows_raw` runs `m` rows of the product of `plan_m` rows without
+    /// a bias. Computes nothing.
+    pub fn gemm_float_rows_planned(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+        plan_m: usize,
+    ) -> bool {
+        let rc = unsafe {
+            (self.hal.gemm_float_rows)(
+                self.raw.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                m as i64,
+                n as i64,
+                k as i64,
+                dtype.gemm_code(),
+                1.0,
+                0.0,
+                plan_m as i64,
+            )
+        };
+        rc == 0
     }
 
     pub fn column_tile_gemm_code(&self, dtype: DType) -> i32 {

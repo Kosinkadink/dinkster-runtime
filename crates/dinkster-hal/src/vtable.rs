@@ -261,6 +261,22 @@ pub struct HalDriverVtable {
         alpha: f32,
         beta: f32,
     ) -> i32,
+    /// `gemm_float` for `m` rows of a product of `plan_m` rows, with that product's
+    /// algorithm. `-2`, having written nothing, when the backend cannot.
+    pub gemm_float_rows: unsafe fn(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+        plan_m: i64,
+    ) -> i32,
     pub gemm_s8_s32: unsafe fn(
         ctx: *mut RawCudaCtx,
         a: *const i8,
@@ -421,6 +437,7 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     graph_destroy: cpu_stubs::dk_graph_destroy,
     gemm_prewarm: cpu_stubs::dk_gemm_prewarm,
     gemm_float: cpu_stubs::dk_gemm_float,
+    gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
     gemm_s8_s32: cpu_stubs::dk_gemm_s8_s32,
     gemm_fp8_bf16: cpu_stubs::dk_gemm_fp8_bf16,
     gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -479,6 +496,7 @@ pub static CPU_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     event_sync: crate::cpu::event_sync,
     gemm_prewarm: crate::cpu::gemm_prewarm,
     gemm_float: crate::cpu::gemm_float,
+    gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
     capabilities: crate::cpu::capabilities,
     host_alloc_huge_unpinned: crate::cpu::host_alloc_huge_unpinned,
     host_free_huge: crate::cpu::host_free_huge,
@@ -684,6 +702,20 @@ mod cuda_ffi {
             alpha: f32,
             beta: f32,
         ) -> i32;
+        fn dk_gemm_float_rows(
+            ctx: *mut RawCudaCtx,
+            a: *const c_void,
+            b: *const c_void,
+            bias: *const c_void,
+            c: *mut c_void,
+            m: i64,
+            n: i64,
+            k: i64,
+            dtype_code: i32,
+            alpha: f32,
+            beta: f32,
+            plan_m: i64,
+        ) -> i32;
         fn dk_gemm_s8_s32(
             ctx: *mut RawCudaCtx,
             a: *const i8,
@@ -797,6 +829,23 @@ mod cuda_ffi {
     unsafe fn w_gemm_float(ctx: *mut RawCudaCtx, a: *const c_void, b: *const c_void, bi: *const c_void, c: *mut c_void, m: i64, n: i64, k: i64, dt: i32, al: f32, be: f32) -> i32 {
         dk_gemm_float(ctx, a, b, bi, c, m, n, k, dt, al, be)
     }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn w_gemm_float_rows(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bi: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dt: i32,
+        al: f32,
+        be: f32,
+        pm: i64,
+    ) -> i32 {
+        dk_gemm_float_rows(ctx, a, b, bi, c, m, n, k, dt, al, be, pm)
+    }
     unsafe fn w_gemm_s8(ctx: *mut RawCudaCtx, a: *const i8, b: *const i8, c: *mut i32, m: i64, n: i64, k: i64) -> i32 { dk_gemm_s8_s32(ctx, a, b, c, m, n, k) }
     #[allow(clippy::too_many_arguments)]
     unsafe fn w_gemm_fp8(ctx: *mut RawCudaCtx, a: *const c_void, b: *const c_void, sa: *const f32, sb: *const f32, bi: *const c_void, c: *mut c_void, m: i64, n: i64, k: i64, al: f32, be: f32) -> i32 {
@@ -893,6 +942,7 @@ mod cuda_ffi {
         graph_destroy: w_graph_destroy,
         gemm_prewarm: w_gemm_prewarm,
         gemm_float: w_gemm_float,
+        gemm_float_rows: w_gemm_float_rows,
         gemm_s8_s32: w_gemm_s8,
         gemm_fp8_bf16: w_gemm_fp8,
         gemm_mxfp8_bf16: w_gemm_mxfp8,
@@ -1030,6 +1080,7 @@ mod rocm_vtable {
         graph_destroy: hal::dk_graph_destroy,
         gemm_prewarm: hal::dk_gemm_prewarm,
         gemm_float: hal::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: hal::dk_gemm_s8_s32,
         gemm_fp8_bf16: hal::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -1148,6 +1199,7 @@ mod xpu_vtable {
         graph_destroy: device::dk_graph_destroy,
         gemm_prewarm: gemm::dk_gemm_prewarm,
         gemm_float: gemm::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: gemm::dk_gemm_s8_s32,
         gemm_fp8_bf16: gemm::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -1556,6 +1608,7 @@ mod metal_ffi {
         graph_destroy: m_graph_destroy,
         gemm_prewarm: m_gemm_prewarm,
         gemm_float: m_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: m_gemm_s8,
         gemm_fp8_bf16: m_gemm_fp8,
         gemm_mxfp8_bf16: m_gemm_mxfp8,
@@ -2151,6 +2204,7 @@ mod vulkan_vtable {
         graph_destroy: vk_graph_destroy,
         gemm_prewarm: cpu_stubs::dk_gemm_prewarm,
         gemm_float: cpu_stubs::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: cpu_stubs::dk_gemm_s8_s32,
         gemm_fp8_bf16: cpu_stubs::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
