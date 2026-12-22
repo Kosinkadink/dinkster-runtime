@@ -2777,6 +2777,26 @@ impl WorkspaceLayout {
     }
 }
 
+/// Where a windowed pass keeps each window's state between blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowStatePlacement {
+    None,
+    Device,
+    Host,
+}
+
+/// Where a pass of the denoiser ran: its weights, and the layout of its scratch memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3Placement {
+    pub weights: dinkster_nn::WeightPlacement,
+    pub workspace_bytes: usize,
+    /// Rows the workspace is laid out for.
+    pub sequence_rows: usize,
+    /// Rows the MLP runs at once; fewer than `sequence_rows` when it runs in tiles.
+    pub mlp_tile_rows: usize,
+    pub window_state: WindowStatePlacement,
+}
+
 enum WindowStateStorage {
     Vmm {
         buf: ManagedWorkspace,
@@ -3327,6 +3347,21 @@ impl MiniMaxH3Model {
 
     pub fn num_resident_blocks(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    /// Where the last pass ran. Its output does not depend on any of this.
+    pub fn placement(&self) -> H3Placement {
+        H3Placement {
+            weights: self.streamer.placement(),
+            workspace_bytes: self.ws.mapped_bytes(),
+            sequence_rows: self.wsl.cap_s_len,
+            mlp_tile_rows: self.wsl.mlp_tile_m,
+            window_state: match &self.win_storage {
+                None => WindowStatePlacement::None,
+                Some(WindowStateStorage::Vmm { .. }) => WindowStatePlacement::Device,
+                Some(WindowStateStorage::HostPinned { .. }) => WindowStatePlacement::Host,
+            },
+        }
     }
 
     #[inline]

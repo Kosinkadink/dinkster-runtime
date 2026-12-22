@@ -1166,6 +1166,11 @@ impl Qwen3VlEncoder {
         self.streamer.num_resident()
     }
 
+    /// Where the layers are now. The encoding does not depend on it.
+    pub fn weight_placement(&self) -> dinkster_nn::WeightPlacement {
+        self.streamer.placement()
+    }
+
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
     }

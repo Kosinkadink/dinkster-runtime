@@ -369,6 +369,11 @@ impl MiniMaxVideoVaeFrameEncoder {
         self.weights.is_parked()
     }
 
+    /// Where the weights are now. The latent does not depend on it.
+    pub fn weight_placement(&self) -> dinkster_nn::WeightPlacement {
+        self.weights.placement()
+    }
+
     /// Takes the weights and the workspace off the device; returns the bytes freed. The
     /// next encode puts back what it needs.
     pub fn park_to_host(&mut self) -> Result<usize> {
