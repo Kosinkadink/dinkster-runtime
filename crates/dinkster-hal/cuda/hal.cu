@@ -558,11 +558,18 @@ static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
 }
 
 static size_t compute_pinned_host_quota_bytes() {
-    if (const char* env_mib = getenv("DK_MAX_PINNED_HOST_MIB")) {
-        long mib = atol(env_mib);
-        if (mib > 0) {
-            return (size_t)mib << 20;
-        }
+    constexpr const char* key = "DK_MAX_PINNED_HOST_MIB";
+#ifdef _WIN32
+    // Rust updates the process environment, not the C runtime's private copy.
+    char value[32];
+    DWORD len = GetEnvironmentVariableA(key, value, sizeof(value));
+    const char* env_mib = len && len < sizeof(value) ? value : nullptr;
+#else
+    const char* env_mib = getenv(key);
+#endif
+    long mib = env_mib ? atol(env_mib) : 0;
+    if (mib > 0) {
+        return (size_t)mib << 20;
     }
     size_t total_b = 0;
     size_t avail_b = 0;

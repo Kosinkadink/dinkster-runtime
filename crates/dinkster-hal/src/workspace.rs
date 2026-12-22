@@ -803,7 +803,9 @@ mod tests {
         // A quota of locked pages with 8 MiB left. The registration refuses, and that is
         // the error: the pages are not locked by an allocator the quota does not see.
         let room = HostRoom::of(1024 * MIB);
-        std::env::set_var("DK_MAX_PINNED_HOST_MIB", ((locked >> 20) + 8).to_string());
+        let quota_mib = (locked >> 20) + 8;
+        std::env::set_var("DK_MAX_PINNED_HOST_MIB", quota_mib.to_string());
+        assert_eq!(query_host_ram_info().pinned_quota_bytes, quota_mib * MIB);
         let Err(refused) = HostWorkspace::locked_pages(64 * MIB) else {
             panic!("pages were locked past the quota");
         };
