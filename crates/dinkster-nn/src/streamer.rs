@@ -2662,13 +2662,20 @@ impl BlockStreamer {
 
     /// Where the blocks are now. A model's output does not depend on it.
     pub fn placement(&self) -> WeightPlacement {
+        // The arena's lock is not reentrant, and the backend takes it when an allocation is
+        // refused. It is held here for two reads that allocate nothing, and released before
+        // `mapped_vmm_bytes` takes it again.
+        let (resident_blocks, by_operation) = match &self.resident_storage {
+            ResidentStorage::Paged(a) => {
+                let arena = a.0.lock().unwrap();
+                (arena.num_resident(), arena.pages_by_op())
+            }
+            _ => (self.num_resident, false),
+        };
         WeightPlacement {
             blocks: self.num_blocks,
-            resident_blocks: self.num_resident(),
-            by_operation: match &self.resident_storage {
-                ResidentStorage::Paged(a) => a.0.lock().unwrap().pages_by_op(),
-                _ => false,
-            },
+            resident_blocks,
+            by_operation,
             device_bytes: self.mapped_vmm_bytes(),
         }
     }
