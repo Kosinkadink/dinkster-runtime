@@ -1378,7 +1378,10 @@ class DinksterBackend:
         return out
 
     def host_ram_pool_stats(self) -> dict[str, int]:
-        """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas."""
+        """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas.
+
+        `os_commit_avail_bytes` is what the process can still commit, and the largest
+        `size_t` where the system sets no commit limit."""
         if not hasattr(self._lib, "dk_host_ram_pool_stats"):
             return {}
         names = (
@@ -1397,14 +1400,24 @@ class DinksterBackend:
         if hasattr(self._lib, "dk_host_ram_pool_release"):
             names += ("headroom_bytes",)
         if hasattr(self._lib, "dk_host_admit"):
-            # A library that does not report the last of these leaves it zero.
-            names += ("required_host_bytes", "paged_out_host_bytes")
+            # A library that does not report the last of these leaves them as they are:
+            # nothing paged out, and no commit limit.
+            names += ("required_host_bytes", "paged_out_host_bytes", "os_commit_avail_bytes")
         values = (ctypes.c_size_t * len(names))()
+        if names[-1] == "os_commit_avail_bytes":
+            values[-1] = ctypes.c_size_t(-1).value
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
         return dict(zip(names, (int(v) for v in values)))
 
     def set_host_ram_cap_bytes(self, cap_bytes: int | None) -> None:
+        """Caps the host memory the runtime's pool counts, for the whole process; `None` or
+        `0` is no cap. Under a cap no optional host copy of weights is made past it, and
+        idle copies give way to work that must allocate. It does not limit that work: a
+        backend that was never given a budget with `resize_budget` holds the blocks it
+        streams on the host while it runs, whatever the cap. Call `resize_budget` to have
+        a backend stage those blocks from the checkpoint and keep copies only within the
+        cap."""
         if hasattr(self._lib, "dk_host_ram_pool_set_cap_bytes"):
             self._lib.dk_host_ram_pool_set_cap_bytes(int(cap_bytes or 0))
 

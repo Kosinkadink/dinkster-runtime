@@ -731,6 +731,24 @@ impl PhysicalVmmPool {
         self.reclaim(short, false, only_be)
     }
 
+    /// Has idle host copies give way before `bytes` of new device memory are created, when
+    /// the system's commit would not take them. The Windows display driver model backs
+    /// device memory with the system's commit, charged when the memory is created; a spare
+    /// that is mapped again was charged when it was made.
+    fn make_commit_room(&self, be: &CudaBackend, bytes: usize) {
+        // Only Windows limits what is committed. Elsewhere this runs for every span a
+        // device maps and must not read the system's memory to learn that it has no limit.
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        let host = HostRamPool::global();
+        if host.commit_shortfall_for_device(bytes) > 0
+            && be.memory_telemetry().wddm_mode.is_wddm()
+        {
+            host.make_commit_room_for_device(bytes);
+        }
+    }
+
     fn take_spare(&self, be: &CudaBackend, bytes: usize) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
         let ctx = ctx_key(be);
@@ -877,6 +895,7 @@ impl PhysicalVmmPool {
                 self.release_handle(be, bytes, spare);
                 bail!("mapping a pooled span of {bytes} bytes failed (rc={rc})");
             }
+            self.make_commit_room(be, bytes);
             let mut handle = 0u64;
             let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
             if rc == 0 {
@@ -1033,6 +1052,7 @@ impl PhysicalVmmPool {
         let mut handle = 0u64;
         let mut rc = -1;
         for attempt in 0..2 {
+            self.make_commit_room(be, bytes);
             rc = unsafe {
                 (be.hal.vmm_alloc)(be.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
             };
@@ -1145,6 +1165,7 @@ impl PhysicalVmmPool {
         mut admit: impl FnMut() -> Result<(T, usize)>,
     ) -> Result<T> {
         let req = self.request(be, bytes);
+        self.make_commit_room(be, bytes);
         let first = admit();
         let out = match first {
             Ok(out) => Ok(out),

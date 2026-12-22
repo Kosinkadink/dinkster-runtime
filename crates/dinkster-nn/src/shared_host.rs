@@ -2068,6 +2068,69 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// A checkpoint held as one block asks the pool for its host copy like any other: the
+    /// copy is kept while there is room, gives way to required work when the model is
+    /// idle, and the model reads the same bytes from its checkpoint afterwards.
+    #[test]
+    fn a_one_block_checkpoint_keeps_its_host_copy_only_while_the_pool_has_room() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let block = 2 << 20;
+        let ckpt = make_temp_ckpt("one_block", 1, block, 0x29);
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        // Room for `copies` kept blocks and the buffer the block is packed in.
+        let room_for = |copies: usize| {
+            pool.set_explicit_cap_bytes(Some(pool.held_bytes() + (copies + 1) * block));
+        };
+        let load = |key| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, &ckpt, key, &[block], 0, |st, _, sw| {
+                    sw.push_aligned(st.bytes("blk.0.raw")?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        let kept = |streamer: &BlockStreamer| streamer.shared_host_weights().unwrap().held_host_bytes();
+
+        room_for(1);
+        let mut model = load("test.one_block");
+        assert_eq!((model.num_resident(), kept(&model)), (1, block));
+        let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
+        assert_eq!(reference[0][251], 0x29);
+
+        // Idle, its copy gives way to what running work must allocate, and the model
+        // comes back from its checkpoint.
+        model.park_to_pinned_host().unwrap();
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
+        let required = pool.admit_required(block);
+        assert_eq!(kept(&model), 0);
+        drop(required);
+        room_for(1);
+        pool.reset_stats();
+        drop(model.hold_all().unwrap());
+        assert_eq!(pool.stats().tier2_reload_events, 1);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
+        drop(model);
+
+        // With room for the pack alone, no copy is kept, and the block is held all the same.
+        room_for(0);
+        let mut pressured = load("test.one_block.pressure");
+        assert_eq!((pressured.num_resident(), kept(&pressured)), (1, 0));
+        drop(pressured.hold_all().unwrap());
+        assert_eq!(reference, read_back_all_blocks(&be, &mut pressured, block).unwrap());
+        pool.set_explicit_cap_bytes(None);
+        drop(pressured);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn two_devices_load_at_once_from_one_pool_and_copies_leave_required_work_its_room() {
         let _device = dinkster_hal::device_test_guard();

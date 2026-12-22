@@ -1359,8 +1359,10 @@ impl BlockStreamer {
         }
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
-        // The checkpoint repacker is installed only after this load succeeds.
-        let bounded = num_blocks > 1 && managed;
+        // The checkpoint repacker is installed only after this load succeeds. A managed
+        // load packs a block at a time and keeps each as a host copy only when the pool
+        // admits it, a checkpoint held as one block included.
+        let bounded = managed;
         let placed = arena.begin_load(if host_only { 0 } else { avail }, bounded)?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
@@ -1477,9 +1479,14 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
+                    // A block a WDDM device holds whole is charged to the system's commit
+                    // there already, and a host copy would be charged again for bytes the
+                    // checkpoint can supply. Such a device keeps host copies only of what
+                    // it streams, as an unmanaged load on it does.
+                    let duplicates_device = is_wddm && !parked && !placed[i].1;
                     // Keep room for the next pack even if other processes or mapped
                     // checkpoint pages consumed RAM since the grant was issued.
-                    if arena.shared_host().try_charge_retention() {
+                    if !duplicates_device && arena.shared_host().try_charge_retention() {
                         if placed[i].0 < len {
                             arena.shared_host().try_register_with_tier1(buf.inner());
                         }

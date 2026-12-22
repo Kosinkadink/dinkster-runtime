@@ -5281,12 +5281,13 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or up to 14 when `len` allows:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or up to 15 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
 /// `[10]=tier2_reload_events, [11]=headroom_bytes, [12]=required_host_bytes,`
-/// `[13]=paged_out_host_bytes`.
+/// `[13]=paged_out_host_bytes, [14]=os_commit_avail_bytes` (`usize::MAX` where the system
+/// sets no commit limit).
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -5313,6 +5314,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     }
     if len >= 14 {
         *out_stats.add(13) = st.paged_out_host_bytes;
+    }
+    if len >= 15 {
+        *out_stats.add(14) = st.os_commit_avail_bytes;
     }
     0
 }
