@@ -2303,15 +2303,6 @@ impl BlockStreamer {
         matches!(self.resident_storage, ResidentStorage::Paged(_))
     }
 
-    /// Streaming a weight once costs the same transfer as making it resident.
-    /// Use free pages, but don't evict another model just to cache it.
-    pub fn for_single_pass(self) -> Self {
-        if let ResidentStorage::Paged(arena) = &self.resident_storage {
-            arena.0.lock().unwrap().single_pass = true;
-        }
-        self
-    }
-
     /// Attaches auxiliary non-block stem/embed/final-head weights to this `BlockStreamer` so the
     /// model owns a single streamer handle that keeps stem weights resident across passes, parks
     /// them automatically with `park_to_pinned_host`, and accounts for them in `mapped_vmm_bytes`
@@ -3040,9 +3031,6 @@ impl BlockStreamer {
         headroom_bytes: usize,
     ) -> usize {
         let wanted = a.total_bytes().saturating_add(headroom_bytes);
-        if a.single_pass && a.can_run_in(unused) {
-            return Self::choose_resume_avail_on(a, unused, headroom_bytes);
-        }
         let is_wddm = be.pool().is_wddm(be);
         let mut prev_freed = 0usize;
         for iter in 0..8 {

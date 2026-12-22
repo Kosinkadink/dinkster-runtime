@@ -1037,7 +1037,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1092,7 +1092,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1137,7 +1137,7 @@ impl Qwen3VlEncoder {
             layer_range: (start_layer, end_layer),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })

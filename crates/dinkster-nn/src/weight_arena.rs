@@ -211,7 +211,6 @@ pub(crate) struct WeightArena {
     traced_copies: (usize, usize),
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
-    pub(crate) single_pass: bool,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
     linear_scratch_shapes: Vec<(u32, u32, u8)>,
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
@@ -506,7 +505,6 @@ impl WeightArena {
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
             stage_ceiling: None,
-            single_pass: false,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
             static_lora: None,
@@ -620,8 +618,8 @@ impl WeightArena {
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
         let staged = self.stages_blocks();
         match self.plan_blocks(avail_bytes, whole_lookahead, staged) {
-            // Keep staged single-pass reads contiguous when a whole block fits.
-            Ok(plan) if !(staged && self.single_pass) && self.streams_everything(&plan) => {
+            // Keep checkpoint reads contiguous whenever a staged block fits.
+            Ok(plan) if !staged && self.streams_everything(&plan) => {
                 Ok(self.plan_by_op(avail_bytes).unwrap_or(plan))
             }
             Ok(plan) => Ok(plan),
@@ -786,28 +784,24 @@ impl WeightArena {
             // The short lookahead must not displace a block when even the
             // largest transfer is smaller than the link's lookahead distance.
             let ahead = self.lookahead_pages_for(top, whole_lookahead);
-            let mut ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
+            let desired = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
             // A partial prefix would need a second pack for its tail. Spend spare
             // pages on lookahead instead when no complete block can stay resident.
-            if self.single_pass {
-                ring_pages = ring_pages.min((avail_bytes / self.page).max(top));
-            }
+            let ring_pages = desired.min((avail_bytes / self.page).max(top));
             if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
                 // On first placement the packed lengths are still unknown.
                 let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
                     self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
                 });
-                if self.single_pass || missing.iter().any(|&i| self.caps[i] <= room) {
-                    let mut tail_pages = vec![0; n];
-                    for i in missing.into_iter().chain(cached) {
-                        if self.caps[i] <= room {
-                            room -= self.caps[i];
-                        } else {
-                            tail_pages[i] = self.max_tail_pages(i);
-                        }
+                let mut tail_pages = vec![0; n];
+                for i in missing.into_iter().chain(cached) {
+                    if self.caps[i] <= room {
+                        room -= self.caps[i];
+                    } else {
+                        tail_pages[i] = self.max_tail_pages(i);
                     }
-                    return Ok(Plan { tail_pages, ring_pages, by_op: false });
                 }
+                return Ok(Plan { tail_pages, ring_pages, by_op: false });
             }
         }
         let need = |limit: usize, ahead: usize| -> usize {
@@ -992,7 +986,6 @@ impl WeightArena {
     ) -> Result<()> {
         // Never block a Rayon worker that the checkpoint reader needs.
         let pieces = if cfg!(windows)
-            && self.single_pass
             && from == 0
             && to == self.dev[i].1
             && to >= 64 << 20
@@ -1762,9 +1755,6 @@ impl WeightArena {
         let keep_free = self.transient.unwrap_or(0)
             + self.slack
             + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_headroom());
-        if self.single_pass {
-            return Some((0, keep_free));
-        }
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
@@ -1916,9 +1906,9 @@ impl WeightArena {
     fn place_by_op(&mut self, ring_pages: usize) -> Result<()> {
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
-        // A merge can access fixed pages before acquire. Unmodified single-pass
-        // weights need them only when their block runs, not at every refit.
-        let defer_fixed = self.single_pass && self.stages_blocks() && self.static_lora.is_none();
+        // A merge can access fixed pages before acquire. Otherwise load staged
+        // pages with their block instead of repacking it at every refit.
+        let defer_fixed = self.stages_blocks() && self.static_lora.is_none();
         self.ring = Some(VmmRing::alloc(&self.backend, ring_pages * small, small)?);
         let mut first = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
@@ -2366,7 +2356,7 @@ impl WeightArena {
             let (i, p0, p1) = op.tape[op.ahead];
             // Looking into another block replaces the single staging buffer
             // while this block can still need it. Keep lookahead within the block.
-            if self.single_pass && self.stages_blocks() && op.cur.last().map(|r| r.0) != Some(i) {
+            if self.stages_blocks() && op.cur.last().map(|r| r.0) != Some(i) {
                 break;
             }
             let claim = op.pass_abs + op.ahead as u64;
@@ -3340,8 +3330,7 @@ fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
         arena.set_known_packed_len(i, block);
         arena.set_block_ops(i, vec![(2 << 20, 32 << 20, false), (32 << 20, block, false)]);
     }
-    assert!(arena.plan(block)?.by_op);
-    arena.single_pass = true;
+    assert!(!arena.plan(block)?.by_op);
     assert!(arena.plan(block - 1)?.by_op);
     arena.resume(block)?;
     assert!(!arena.pages_by_op());
