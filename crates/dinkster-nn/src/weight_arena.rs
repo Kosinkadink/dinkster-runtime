@@ -2710,14 +2710,15 @@ impl WeightArena {
         Ok(held.saturating_sub(self.held_bytes()))
     }
 
-    /// `shrink_out_of_spill` against what the device's system reports now.
+    /// `shrink_out_of_spill` against what the device's system says is owed back now
+    /// (`PhysicalVmmPool::wddm_overcommit_bytes`).
     pub(crate) fn give_back_spill(&mut self, at_least: usize) -> Result<bool> {
         let backend = Arc::clone(&self.backend);
-        self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_spill_bytes(&backend))
+        self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend))
     }
 
     /// Gives device memory back because the system has moved some of this process's device
-    /// memory to shared memory, which `spill` reads in bytes: as much as has spilled, and
+    /// memory to shared memory, which `spill` reads as the bytes owed back: that much, and
     /// `at_least`, in a smaller placement that leaves the other blocks where they are. The
     /// spill is then read again, and what is left of it is given back the same way, up to
     /// `SPILL_ROUNDS` times while it shrinks. When nothing has spilled by the first reading,
