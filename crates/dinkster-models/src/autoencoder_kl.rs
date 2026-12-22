@@ -3184,8 +3184,9 @@ impl AutoencoderKlEngine {
         if device_bytes != layout.device_bytes || regions.regions_bytes() != layout.host_bytes {
             bail!("AutoencoderKL: a decode in parts was sized differently than its layout");
         }
-        // `host` is dropped after the decode, whatever it returns, and waits for the
-        // device before it goes.
+        // A decode that stops at a layer drops `host`, which waits for the device before
+        // its memory goes. One that ran through has its last parts still queued: their
+        // failure is the decode's.
         unsafe {
             self.decoder.decode_in_parts(
                 part_methods,
@@ -3198,8 +3199,9 @@ impl AutoencoderKlEngine {
                 },
                 h_lat,
                 w_lat,
-            )
+            )?;
         }
+        host.finish()
     }
 
     /// Decodes host `z_nchw` (`[n, z_channels, h_lat, w_lat]` raw space OR `[n, 128, h_p, w_p]`
@@ -4368,14 +4370,17 @@ mod tests {
                     host_bytes: regions.regions_bytes(),
                 }])
                 .unwrap();
+            let mut host = placement.host.take().unwrap();
             let on = PartDevice {
                 dev: &dev,
                 arena: &workspace,
-                host: placement.host.as_mut().unwrap(),
+                host: &mut host,
             };
             let ended =
                 unsafe { dec.decode_in_parts(methods, budget, &mut regions, on, h_lat, w_lat) };
-            drop(placement);
+            // As the engine ends a decode: one that ran through waits for its last parts
+            // and reports them, one that stopped only lets the host memory go.
+            let ended = ended.and_then(|()| host.finish());
             (
                 ended,
                 device_bytes,
