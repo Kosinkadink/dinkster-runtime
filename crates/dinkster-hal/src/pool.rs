@@ -736,6 +736,11 @@ impl PhysicalVmmPool {
     /// device memory with the system's commit, charged when the memory is created; a spare
     /// that is mapped again was charged when it was made.
     fn make_commit_room(&self, be: &CudaBackend, bytes: usize) {
+        // Only Windows limits what is committed. Elsewhere this runs for every span a
+        // device maps and must not read the system's memory to learn that it has no limit.
+        if !cfg!(target_os = "windows") {
+            return;
+        }
         let host = HostRamPool::global();
         if host.commit_shortfall_for_device(bytes) > 0
             && be.memory_telemetry().wddm_mode.is_wddm()
