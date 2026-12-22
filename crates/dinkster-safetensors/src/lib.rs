@@ -528,6 +528,16 @@ impl SafetensorsFile {
         start..start + self.mmap.len()
     }
 
+    /// Bytes `range` of the file, which lie in its mapping and are not read by this. None
+    /// when the file is shorter.
+    pub fn mapped_range(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+        let bytes = self.mmap.get(range.clone())?;
+        if let Some(mapping_use) = &self.mapping_use {
+            mapping_use.note_handed_out(range.start, range.end);
+        }
+        Some(bytes)
+    }
+
     /// Bytes that `read_mapped_bytes_direct` has delivered out of this file's tensors of
     /// 64 KiB and more since it was opened, through this or any other mapping of it open at
     /// the same time. A read that fails delivers nothing and is not counted: its caller

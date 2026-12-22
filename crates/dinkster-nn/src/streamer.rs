@@ -870,6 +870,7 @@ impl BlockStreamer {
             let st_ref = &st;
             let p_ref = &pack_arc;
             move |idx: usize, sw: &mut SliceBlobWriter<'_>| -> Result<Spec> {
+                sw.reads_from(st_ref.mapped_addresses());
                 p_ref(st_ref, idx, sw)
             }
         };
@@ -1541,6 +1542,7 @@ impl BlockStreamer {
                     let spec = pack_into_pinned(i, &mut sw)?;
                     block_ops.lock().unwrap()[i] = sw.take_ops();
                     merge_linear_shapes(sw.take_linear_shapes());
+                    let trace = sw.take_trace();
                     let len = sw.len();
                     drop(sw);
                     if parked {
@@ -1553,7 +1555,15 @@ impl BlockStreamer {
                     // left the device. Keep room for the next pack even if other
                     // processes or mapped checkpoint pages consumed RAM since the grant
                     // was issued.
-                    if arena.shared_host().try_charge_retention() {
+                    //
+                    // A block packed with bytes straight from the checkpoint comes back
+                    // from there: no copy is made of what the file holds, and only what
+                    // the pack produced stays.
+                    if arena.shared_host().note_pack(i, &trace) {
+                        if arena.shared_host().try_charge_retention() {
+                            arena.shared_host().keep_produced(i, &buf.as_slice()[..len], &trace);
+                        }
+                    } else if arena.shared_host().try_charge_retention() {
                         // Packing the next block is required work and this copy is not:
                         // the buffer is handed over only once the next block has its own.
                         let spare = match order.get(at + 1) {

@@ -244,22 +244,13 @@ struct BlobPart {
     /// Where the reservation in `scratch` starts in the blob, until what the buffer holds
     /// of it is copied there.
     spilled: Option<usize>,
-    /// Addresses of the mapping the pack reads from. Bytes pushed from it are read only
-    /// where they are copied; bytes pushed from anywhere else were produced for the push.
-    mapped: std::ops::Range<usize>,
     /// Bytes the pack function produced that this pack left out: reservations taken with
     /// `alloc_aligned_slice` that held nothing wanted, and what was not kept of bytes
-    /// pushed from outside `mapped`.
+    /// pushed from outside the file the pack reads.
     unasked: usize,
 }
 
 impl BlobPart {
-    /// Whether `bytes` were produced for the push that passes them.
-    fn produced(&self, bytes: &[u8]) -> bool {
-        let at = bytes.as_ptr() as usize;
-        !bytes.is_empty() && !(self.mapped.start <= at && at + bytes.len() <= self.mapped.end)
-    }
-
     /// Makes `scratch` `len` zeroed bytes.
     fn size_scratch(&mut self, len: usize) {
         self.scratch.clear();
@@ -286,6 +277,54 @@ pub(crate) struct PartPacked {
     /// `alloc_aligned_slice`, which cannot skip them, or made them before it pushed them.
     /// Each further pack of another part of the same blob produces them again.
     pub(crate) unasked: usize,
+    /// What the pack reserved.
+    pub(crate) trace: PackTrace,
+}
+
+/// What a pack reserved in its blob, and which of those bytes it pushed straight from the
+/// file it reads. With the bytes it produced, this packs the blob again without the pack
+/// function.
+#[derive(Default)]
+pub(crate) struct PackTrace {
+    /// Every reservation, in order.
+    pub(crate) reserved: Vec<std::ops::Range<usize>>,
+    /// The ranges of the blob that are in the file as they are in the blob, in order, each
+    /// with the file offset of its first byte.
+    pub(crate) in_file: Vec<(std::ops::Range<usize>, usize)>,
+}
+
+impl PackTrace {
+    /// Each reservation, in order, as the parts that fill it: a range of the blob, with
+    /// its file offset when the file holds it and nothing when the pack produced it.
+    pub(crate) fn parts(&self) -> Vec<Vec<(std::ops::Range<usize>, Option<usize>)>> {
+        let mut in_file = self.in_file.iter().peekable();
+        self.reserved
+            .iter()
+            .map(|reserved| {
+                let mut parts = Vec::new();
+                let mut at = reserved.start;
+                while let Some((r, file_off)) =
+                    in_file.next_if(|(r, _)| reserved.start <= r.start && r.end <= reserved.end)
+                {
+                    if at < r.start {
+                        parts.push((at..r.start, None));
+                    }
+                    parts.push((r.clone(), Some(*file_off)));
+                    at = r.end;
+                }
+                if at < reserved.end {
+                    parts.push((at..reserved.end, None));
+                }
+                parts
+            })
+            .collect()
+    }
+
+    /// The ranges of the blob the pack produced, in order.
+    pub(crate) fn produced(&self) -> Vec<std::ops::Range<usize>> {
+        let parts = self.parts().into_iter().flatten();
+        parts.filter(|(_, file_off)| file_off.is_none()).map(|(r, _)| r).collect()
+    }
 }
 
 /// Lays a blob out as `BlobBuilder` does and keeps only its bytes from `start` on, as many as
@@ -359,6 +398,11 @@ pub struct SliceBlobWriter<'a> {
     linear_shapes: Vec<(u32, u32, u8)>,
     /// Set when `buf` holds only part of the blob.
     part: Option<BlobPart>,
+    /// Addresses of the mapping the pack reads from. Bytes pushed from it are in the file
+    /// as they are in the blob, and a partial pack reads them only where it copies them;
+    /// bytes pushed from anywhere else were produced for the push.
+    mapped: std::ops::Range<usize>,
+    trace: PackTrace,
 }
 
 impl<'a> SliceBlobWriter<'a> {
@@ -371,6 +415,8 @@ impl<'a> SliceBlobWriter<'a> {
             ops: Vec::new(),
             linear_shapes: Vec::new(),
             part: None,
+            mapped: 0..0,
+            trace: PackTrace::default(),
         }
     }
 
@@ -399,17 +445,16 @@ impl<'a> SliceBlobWriter<'a> {
             scratch: Vec::new(),
             scratch_charged: 0,
             spilled: None,
-            mapped: 0..0,
             unasked: 0,
         });
         writer
     }
 
     /// Says that the pack function reads from a file mapped at the addresses `mapped`, so
-    /// that what it pushes from there costs nothing where this pack leaves it out.
-    pub(crate) fn reading(mut self, mapped: std::ops::Range<usize>) -> Self {
-        self.part.as_mut().expect("reading follows for_part").mapped = mapped;
-        self
+    /// that what it pushes from there is known to be in the file, and costs nothing where
+    /// a partial pack leaves it out.
+    pub(crate) fn reads_from(&mut self, mapped: std::ops::Range<usize>) {
+        self.mapped = mapped;
     }
 
     /// Ends a pack started with `for_part`.
@@ -418,7 +463,39 @@ impl<'a> SliceBlobWriter<'a> {
         let len = self.len();
         self.part_zero(self.pos..len);
         let mut part = self.part.take().expect("finish_part ends a pack started with for_part");
-        PartPacked { len, wrote: std::mem::take(&mut part.made), unasked: part.unasked }
+        PartPacked {
+            len,
+            wrote: std::mem::take(&mut part.made),
+            unasked: part.unasked,
+            trace: self.take_trace(),
+        }
+    }
+
+    /// What the pack has reserved so far.
+    pub(crate) fn take_trace(&mut self) -> PackTrace {
+        std::mem::take(&mut self.trace)
+    }
+
+    /// The file offset of `bytes` when they lie in the file the pack reads. Bytes that do
+    /// not were produced for the push that passes them.
+    fn file_offset(&self, bytes: &[u8]) -> Option<usize> {
+        let at = bytes.as_ptr() as usize;
+        (!bytes.is_empty() && self.mapped.start <= at && at + bytes.len() <= self.mapped.end)
+            .then(|| at - self.mapped.start)
+    }
+
+    /// Records which of `parts`, laid end to end from blob offset `off`, are in the file.
+    /// Returns whether any was produced instead.
+    fn note_pushed(&mut self, off: usize, parts: &[&[u8]]) -> bool {
+        let (mut at, mut produced) = (off, false);
+        for bytes in parts {
+            match self.file_offset(bytes) {
+                Some(file_off) => self.trace.in_file.push((at..at + bytes.len(), file_off)),
+                None => produced |= !bytes.is_empty(),
+            }
+            at += bytes.len();
+        }
+        produced
     }
 
     /// The bytes of blob range `r` that the buffer of a partial pack holds.
@@ -470,6 +547,7 @@ impl<'a> SliceBlobWriter<'a> {
         let off = self.len();
         self.part_zero(self.pos..off);
         self.pos = off + len;
+        self.trace.reserved.push(off..off + len);
         let part = self.part.as_ref().unwrap();
         let need = off.max(part.want.start)..(off + len).min(part.want.end);
         let need = range_lacking(&part.have, need);
@@ -540,6 +618,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             if !dst.is_empty() {
                 par_copy_bytes(dst, bytes);
             }
+            self.note_pushed(off, &[bytes]);
             return off;
         }
         let (off, need) = self.part_advance(bytes.len());
@@ -547,9 +626,8 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         if let Some(need) = need {
             self.part_copy(off, bytes, need);
         }
-        let part = self.part.as_mut().unwrap();
-        if part.produced(bytes) {
-            part.unasked += bytes.len() - kept;
+        if self.note_pushed(off, &[bytes]) {
+            self.part.as_mut().unwrap().unasked += bytes.len() - kept;
         }
         off
     }
@@ -560,6 +638,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             if !dst.is_empty() {
                 copy_joined(dst, 0, len, parts);
             }
+            self.note_pushed(off, parts);
             return off;
         }
         let (off, need) = self.part_advance(len);
@@ -574,9 +653,8 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             );
             add_range(&mut part.made, held);
         }
-        let part = self.part.as_mut().unwrap();
-        if parts.iter().any(|bytes| part.produced(bytes)) {
-            part.unasked += len - kept;
+        if self.note_pushed(off, parts) {
+            self.part.as_mut().unwrap().unasked += len - kept;
         }
         off
     }
@@ -671,17 +749,18 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             self.sent + self.buf.len()
         );
         self.pos += len;
+        self.trace.reserved.push(off..off + len);
         (off, &mut self.buf[off - self.sent..self.pos - self.sent])
     }
 }
 
 /// The device thread drains immutable prefixes while the packer fills the rest of
-/// the same granted block.
+/// the same granted block. Returns the blob's length and what the pack reserved.
 fn pack_and_upload(
     buf: &mut [u8],
     pack: impl FnOnce(&mut SliceBlobWriter<'_>) -> Result<()> + Send,
     mut upload: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<usize> {
+) -> Result<(usize, PackTrace)> {
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         let producer = scope.spawn(move || {
@@ -693,7 +772,7 @@ fn pack_and_upload(
             if len > writer.sent {
                 writer.publish();
             }
-            Ok(len)
+            Ok((len, writer.take_trace()))
         });
         for bytes in rx {
             upload(bytes)?;
@@ -709,7 +788,7 @@ fn upload_can_start_before_the_next_tensor_is_filled() -> Result<()> {
     let base = buf.as_ptr() as usize;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut at = 0;
-    let len = pack_and_upload(
+    let (len, _) = pack_and_upload(
         &mut buf,
         move |writer| {
             writer.alloc_aligned_slice(boundary - 1).1.fill(7);
@@ -796,10 +875,10 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
                 let mut buf = vec![STALE; if base == 0 { whole.len() } else { to - from }];
                 makes.set(0);
                 fills.set(0);
-                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new())
-                    .reading(mapped.clone());
+                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new());
+                sw.reads_from(mapped.clone());
                 pack(&mut sw)?;
-                let PartPacked { len, wrote, unasked } = sw.finish_part();
+                let PartPacked { len, wrote, unasked, .. } = sw.finish_part();
                 let case = format!("bytes {from}..{to} in a buffer that starts at {base}");
                 assert_eq!(len, whole.len(), "{case}");
                 assert!(range_is_covered(&wrote, &(from..to)), "{case}: wrote {wrote:?}");
@@ -940,8 +1019,8 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
         parts.extend([0..len / 3, len / 3..len, ops[0].1 - 3000..ops[0].1 + 3000]);
         for part in parts {
             let mut buf = vec![0u8; part.len()];
-            let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new())
-                .reading(st.mapped_addresses());
+            let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+            sw.reads_from(st.mapped_addresses());
             pack(&mut sw)?;
             let packed = sw.finish_part();
             assert_eq!(packed.len, len, "{format} {part:?}");
