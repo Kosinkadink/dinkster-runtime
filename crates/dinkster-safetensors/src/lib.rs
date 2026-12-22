@@ -523,6 +523,12 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// Share the storage probe across blocks and concurrent mappings of this checkpoint.
+    pub fn fast_storage(&self) -> Option<bool> {
+        let mapping = self.mapping_use.as_ref()?;
+        *mapping.fast_storage.get_or_init(|| fast_storage(self.path()))
+    }
+
     /// The addresses of the file's mapping. `bytes` hands out tensors that lie there
     /// without reading them.
     pub fn mapped_addresses(&self) -> std::ops::Range<usize> {
@@ -2715,6 +2721,7 @@ struct MappingUse {
     #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
     identity: Option<(u64, u128)>,
+    fast_storage: std::sync::OnceLock<Option<bool>>,
     /// Bytes of tensors handed to readers since the file was opened.
     handed_out_bytes: std::sync::atomic::AtomicU64,
     /// Bytes of those that their reader fetches itself, past the file cache
@@ -2750,6 +2757,7 @@ impl MappingUse {
             len,
             path,
             identity,
+            fast_storage: std::sync::OnceLock::new(),
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_copied_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -3103,20 +3111,12 @@ mod direct_read {
 
 /// Whether every disk backing `path` qualifies for file-backed weight reuse under
 /// ComfyUI's platform-specific NVMe link rules. Unknown storage keeps the RAM path.
-pub fn fast_storage(path: &Path) -> Option<bool> {
+fn fast_storage(path: &Path) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        // The link of a disk does not change while it holds an open file.
-        static KNOWN: std::sync::Mutex<Vec<(u64, Option<bool>)>> = std::sync::Mutex::new(Vec::new());
         let device = std::fs::metadata(path).ok()?.dev();
-        let mut known = KNOWN.lock().unwrap();
-        if let Some(&(_, fast)) = known.iter().find(|(d, _)| *d == device) {
-            return fast;
-        }
-        let fast = storage_speed::fast(Path::new("/sys"), device);
-        known.push((device, fast));
-        fast
+        storage_speed::fast(Path::new("/sys"), device)
     }
     #[cfg(windows)]
     {

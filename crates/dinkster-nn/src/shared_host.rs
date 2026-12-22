@@ -275,7 +275,7 @@ impl StagedSource {
 
 /// Whether what a pack pushes straight from `file` is read from the file again instead of
 /// being copied to stay on the host: the file is on storage confirmed fast
-/// (`dinkster_safetensors::fast_storage`). On slow storage, and where the storage cannot
+/// (`SafetensorsFile::fast_storage`). On slow storage, and where the storage cannot
 /// be told, a block keeps its host copy whatever it was packed from.
 pub(crate) fn is_read_again(file: &SafetensorsFile) -> bool {
     // A test says what its checkpoint is on: the machine's disks decide nothing there.
@@ -286,7 +286,7 @@ pub(crate) fn is_read_again(file: &SafetensorsFile) -> bool {
     }
     #[cfg(not(test))]
     {
-        dinkster_safetensors::fast_storage(file.path()) == Some(true)
+        file.fast_storage() == Some(true)
     }
 }
 
