@@ -215,6 +215,11 @@ impl StagedSource {
         }
     }
 
+    /// The addresses of the open checkpoint's mapping; empty for an adapter.
+    fn mapped(&self) -> Range<usize> {
+        self.file.as_ref().map_or(0..0, SafetensorsFile::mapped_addresses)
+    }
+
     fn pack(&self, i: usize, sw: &mut SliceBlobWriter<'_>) -> Result<()> {
         match (self.repacker.as_ref(), &self.file) {
             (HostRepacker::Checkpoint(rep), Some(file)) => (rep.repack_fn)(file, i, sw),
@@ -225,8 +230,8 @@ impl StagedSource {
 }
 
 /// Unasked bytes in one partial pack from which a pack function counts as unable to pack
-/// by parts. Small tables that a pack fills unasked cost less to read again than a whole
-/// block does.
+/// by parts. Small tables that a pack produces unasked cost less to read again than a
+/// whole block does.
 const RANGE_BLIND_BYTES: usize = 1 << 20;
 
 /// The one block an arena has staged, if any. Emptied when the arena has no more use for
@@ -356,9 +361,9 @@ pub struct SharedHostWeights {
     /// Set when a block is given back with a merge in it, so a pass that lost none does not
     /// look at every block.
     any_merge_lost: std::sync::atomic::AtomicBool,
-    /// Set once the pack function is seen to fill bytes a partial request did not ask
-    /// for. Staged blocks are then read whole, as reading them by parts would read those
-    /// bytes once for each part.
+    /// Set once the pack function is seen to produce bytes a partial request did not ask
+    /// for. Staged blocks are then read whole, as reading them by parts would produce
+    /// those bytes once for each part.
     packs_whole_blocks: std::sync::atomic::AtomicBool,
 }
 
@@ -1012,10 +1017,10 @@ impl SharedHostWeights {
             let all = whole || keepable || self.packs_whole_blocks.load(Ordering::Acquire);
             let want = if all { 0..len } else { from..to };
             let mut held = have.clone();
-            let mut sw = SliceBlobWriter::for_part(buf, 0, want, have);
+            let mut sw = SliceBlobWriter::for_part(buf, 0, want, have).reading(source.mapped());
             pack(i, &mut sw)?;
             let packed = sw.finish_part();
-            // A pack that fills what was not asked of it reads that again for every
+            // A pack that produces what was not asked of it does so again for every
             // part of a block: its blocks are read whole from here on.
             if packed.unasked >= RANGE_BLIND_BYTES {
                 self.packs_whole_blocks.store(true, Ordering::Release);
@@ -1559,21 +1564,23 @@ mod tests {
                 block
             })
             .collect();
-        // `reserves` first tensors are packed into bytes the pack function reserves itself,
-        // which it fills whether they are asked for or not.
-        let new_host = |reserves: usize| {
+        // With `eager`, the pack function produces the first two tensors whether they are
+        // asked for or not: one it reads before it pushes it, one into bytes it reserves.
+        let new_host = |eager: bool| {
             let host = SharedHostWeights::new(&[len; 2]);
             host.set_disk_repacker(Arc::new(DiskBlockRepacker {
                 stamp: DiskSourceStamp::capture(&path).unwrap(),
                 repack_fn: Box::new(move |st, i, sw| {
                     for k in 0..4 {
                         let raw = st.bytes(&format!("blk.{i}.t{k}"))?;
-                        if k < reserves {
+                        if eager && k == 0 {
+                            let mut read = vec![0u8; raw.len()];
+                            crate::par_copy_bytes(&mut read, raw);
+                            sw.push_aligned(&read);
+                        } else if eager && k == 1 {
                             let dst = sw.alloc_aligned_slice(raw.len()).1;
                             crate::par_copy_bytes(dst, raw);
-                            if k == 1 {
-                                dst.iter_mut().for_each(|b| *b = !*b);
-                            }
+                            dst.iter_mut().for_each(|b| *b = !*b);
                         } else if k == 1 {
                             sw.push_made(raw.len(), || {
                                 let mut inverted = vec![0u8; raw.len()];
@@ -1599,7 +1606,7 @@ mod tests {
             slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect()
         };
 
-        let host = new_host(0);
+        let host = new_host(false);
         let staging = StagingCache::default();
         let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, None, None).unwrap());
         let start = copied();
@@ -1622,9 +1629,9 @@ mod tests {
         assert_eq!(bytes(kept), blocks[0][..80 * KIB]);
         drop(staging);
 
-        // A pack function that fills bytes nobody asked for would read them again for each
-        // part of a block. Once that shows, its blocks are read whole, once each.
-        let host = new_host(2);
+        // A pack function that produces bytes nobody asked for would read them again for
+        // each part of a block. Once that shows, its blocks are read whole, once each.
+        let host = new_host(true);
         let staging = StagingCache::default();
         let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, None, None).unwrap());
         assert_eq!(staged(1, at[3], len), blocks[1][at[3]..]);
@@ -1637,7 +1644,7 @@ mod tests {
         drop(staging);
 
         // Host memory that holds a block from some byte on reads the checkpoint from there.
-        let host = new_host(0);
+        let host = new_host(false);
         let from = at[2] + 100 * KIB;
         let start = copied();
         assert_eq!(bytes(host.host_slices(0, from, len).unwrap()), blocks[0][from..]);
