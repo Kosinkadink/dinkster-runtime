@@ -3,6 +3,7 @@
 //! A caller names the weights it is about to run (`WeightSpec`); the sizes and the
 //! arithmetic stay here. A model family is added with one variant and one arm of
 //! `WeightSpec::demand`, which returns the family's own layout.
+use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::MiniMaxH3FunControlEngine;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::minimax_h3::{lora_host_capacity, MiniMaxH3Model};
@@ -10,6 +11,7 @@ use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
 use crate::minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder;
 use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
+use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -114,6 +116,12 @@ pub enum WeightSpec {
     Qwen3VlText { path: PathBuf },
     #[serde(rename = "qwen3_vl.vision")]
     Qwen3VlVision { path: PathBuf },
+    #[serde(rename = "clip.text")]
+    ClipText { path: PathBuf },
+    #[serde(rename = "t5.text")]
+    T5Text { path: PathBuf },
+    #[serde(rename = "autoencoder_kl.decoder")]
+    AutoencoderKlDecoder { path: PathBuf, latent: [usize; 3] },
 }
 
 const H3_LATENT_CHANNELS: usize = 24;
@@ -179,6 +187,18 @@ impl WeightSpec {
             Self::Qwen3VlVision { path } => {
                 let (total, streamed, largest) = Qwen3VlVisionTower::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::ClipText { path } => {
+                let (total, streamed, largest) = ClipTextEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::T5Text { path } => {
+                let (total, streamed, largest) = T5EncoderEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::AutoencoderKlDecoder { path, latent } => {
+                let (total, streamed, largest, transient) = AutoencoderKlEngine::host_weight_capacity(path, *latent)?;
+                HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
         })
     }

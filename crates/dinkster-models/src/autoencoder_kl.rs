@@ -749,6 +749,28 @@ pub struct AutoencoderKlEngine {
 }
 
 impl AutoencoderKlEngine {
+    pub fn host_weight_capacity(
+        path: &Path,
+        [n, h, w]: [usize; 3],
+    ) -> Result<(usize, usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let mut layout = WindowBlobSink::measure();
+        let (decoder, _, bn) = Self::pack(&st, &mut layout)?;
+        if bn.is_some() {
+            bail!("Expected a VAE with unpatchified latents");
+        }
+        let scale = 1usize << decoder.up_stages.len().saturating_sub(1);
+        // The caller owns the input. The decoded pixels and the destination
+        // provided by the binding coexist until the copy finishes.
+        let transient = [n, h, w, scale, scale, decoder.out_ch, 2, size_of::<f32>()]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&bytes| bytes > 0)
+            .context("Invalid decoder output shape")?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&[layout.next_offset()]);
+        Ok((total, streamed, largest, transient))
+    }
+
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights.mapped_vmm_bytes() + self.scratch.mapped_bytes()
     }
