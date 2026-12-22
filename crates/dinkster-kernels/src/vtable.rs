@@ -239,6 +239,9 @@ pub struct KernelVtable {
     pub dk_zero_masked_tail_bf16: unsafe fn(x_bf16: *mut c_void, valid_lens_dev: *const i32, b_count: i32, s_len: i32, dim: i32, stream: *mut c_void),
     pub dk_implicit_gemm_conv3d_causal_bf16: unsafe fn(x_bf16: *const c_void, b_count: i32, t_x: i32, cache_bf16: *const c_void, t_cache: i32, t_pad_zeros: i32, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, h_in: i32, w_in: i32, c_in: i32, c_out: i32, t_out: i32, h_out: i32, w_out: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, pad_h_top: i32, pad_w_left: i32, stream: *mut c_void) -> bool,
     pub dk_implicit_gemm_conv2d_nhwc_bf16: unsafe fn(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool,
+    pub dk_groupnorm_silu_inplace_nhwc_bf16: unsafe fn(x_bf16: *mut c_void, w_f32: *const f32, b_f32: *const f32, n: i32, hw: i32, c: i32, num_groups: i32, eps: f32, apply_silu: i32, stream: *mut c_void) -> bool,
+    pub dk_implicit_gemm_conv2d_takes_nhwc_bf16: unsafe fn(n: i32, h_out: i32, w_out: i32, c_in: i32, c_out: i32, kh: i32, kw: i32) -> bool,
+    pub dk_implicit_gemm_conv2d_up2x_nhwc_bf16: unsafe fn(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool,
     pub dk_fused_qk_rms_rope_2x2_inplace_bf16: unsafe fn(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void),
     pub dk_rms_tanh_resid_rms_modulate_bf16: unsafe fn(x_bf16: *mut c_void, branch_bf16: *const c_void, res_rms_w_bf16: *const c_void, gate_bf16: *const c_void, gate_b_stride: i64, mod_rms_w_bf16: *const c_void, scale_bf16: *const c_void, scale_b_stride: i64, mod_out_bf16: *mut c_void, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void),
     pub dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16: unsafe fn(txt_qkv_bf16: *const c_void, txt_b_stride: i64, txt_s_stride: i64, txt_q_w_bf16: *const c_void, txt_k_w_bf16: *const c_void, pe_txt: *const f32, img_qkv_bf16: *const c_void, img_b_stride: i64, img_s_stride: i64, img_q_w_bf16: *const c_void, img_k_w_bf16: *const c_void, pe_img: *const f32, freqs_b: i32, rot_pairs: i32, joint_q_bf16: *mut c_void, joint_k_bf16: *mut c_void, joint_v_bf16: *mut c_void, joint_b_stride: i64, b_count: i32, s_txt: i32, s_img: i32, num_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void),
@@ -1416,6 +1419,54 @@ pub(crate) mod cpu_stubs {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_implicit_gemm_conv2d_nhwc_bf16(_x_bf16: *const c_void, _w_bf16: *const c_void, _bias_f32: *const f32, _resid_bf16: *const c_void, _resid_scale: f32, _out_bf16: *mut c_void, _n: i32, _h_in: i32, _w_in: i32, _c_in: i32, _c_out: i32, _h_out: i32, _w_out: i32, _kh: i32, _kw: i32, _stride_h: i32, _stride_w: i32, _pad_top: i32, _pad_left: i32, _stream: *mut c_void) -> bool { false }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_groupnorm_silu_inplace_nhwc_bf16(
+        _x_bf16: *mut c_void,
+        _w_f32: *const f32,
+        _b_f32: *const f32,
+        _n: i32,
+        _hw: i32,
+        _c: i32,
+        _num_groups: i32,
+        _eps: f32,
+        _apply_silu: i32,
+        _stream: *mut c_void,
+    ) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_implicit_gemm_conv2d_takes_nhwc_bf16(
+        _n: i32,
+        _h_out: i32,
+        _w_out: i32,
+        _c_in: i32,
+        _c_out: i32,
+        _kh: i32,
+        _kw: i32,
+    ) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+        _x_bf16: *const c_void,
+        _w_bf16: *const c_void,
+        _bias_f32: *const f32,
+        _resid_bf16: *const c_void,
+        _resid_scale: f32,
+        _out_bf16: *mut c_void,
+        _n: i32,
+        _c_in: i32,
+        _c_out: i32,
+        _h_out: i32,
+        _w_out: i32,
+        _kh: i32,
+        _kw: i32,
+        _pad_top: i32,
+        _pad_left: i32,
+        _stream: *mut c_void,
+    ) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_fused_qk_rms_rope_2x2_inplace_bf16(_qkv_bf16: *mut c_void, _qkv_b_stride: i64, _qkv_s_stride: i64, _k_elem_offset: i32, _k_compact_out_bf16: *mut c_void, _q_rms_w_bf16: *const c_void, _k_rms_w_bf16: *const c_void, _freqs_2x2: *const f32, _freqs_b: i32, _rot_pairs: i32, _b_count: i32, _s_count: i32, _n_q_heads: i32, _n_kv_heads: i32, _head_dim: i32, _eps: f32, _stream: *mut c_void) {
         panic!(
             "Kernel 'dk_fused_qk_rms_rope_2x2_inplace_bf16' is not implemented on active backend '{}'",
@@ -1781,6 +1832,9 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_zero_masked_tail_bf16: cpu_stubs::dk_zero_masked_tail_bf16,
     dk_implicit_gemm_conv3d_causal_bf16: cpu_stubs::dk_implicit_gemm_conv3d_causal_bf16,
     dk_implicit_gemm_conv2d_nhwc_bf16: cpu_stubs::dk_implicit_gemm_conv2d_nhwc_bf16,
+    dk_groupnorm_silu_inplace_nhwc_bf16: cpu_stubs::dk_groupnorm_silu_inplace_nhwc_bf16,
+    dk_implicit_gemm_conv2d_takes_nhwc_bf16: cpu_stubs::dk_implicit_gemm_conv2d_takes_nhwc_bf16,
+    dk_implicit_gemm_conv2d_up2x_nhwc_bf16: cpu_stubs::dk_implicit_gemm_conv2d_up2x_nhwc_bf16,
     dk_fused_qk_rms_rope_2x2_inplace_bf16: cpu_stubs::dk_fused_qk_rms_rope_2x2_inplace_bf16,
     dk_rms_tanh_resid_rms_modulate_bf16: cpu_stubs::dk_rms_tanh_resid_rms_modulate_bf16,
     dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16: cpu_stubs::dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
@@ -2023,6 +2077,9 @@ mod cuda_ffi {
         fn dk_zero_masked_tail_bf16(x_bf16: *mut c_void, valid_lens_dev: *const i32, b_count: i32, s_len: i32, dim: i32, stream: *mut c_void);
         fn dk_implicit_gemm_conv3d_causal_bf16(x_bf16: *const c_void, b_count: i32, t_x: i32, cache_bf16: *const c_void, t_cache: i32, t_pad_zeros: i32, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, h_in: i32, w_in: i32, c_in: i32, c_out: i32, t_out: i32, h_out: i32, w_out: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, pad_h_top: i32, pad_w_left: i32, stream: *mut c_void) -> bool;
         fn dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool;
+        fn dk_groupnorm_silu_inplace_nhwc_bf16(x_bf16: *mut c_void, w_f32: *const f32, b_f32: *const f32, n: i32, hw: i32, c: i32, num_groups: i32, eps: f32, apply_silu: i32, stream: *mut c_void) -> bool;
+        fn dk_implicit_gemm_conv2d_takes_nhwc_bf16(n: i32, h_out: i32, w_out: i32, c_in: i32, c_out: i32, kh: i32, kw: i32) -> bool;
+        fn dk_implicit_gemm_conv2d_up2x_nhwc_bf16(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool;
         fn dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
         fn dk_rms_tanh_resid_rms_modulate_bf16(x_bf16: *mut c_void, branch_bf16: *const c_void, res_rms_w_bf16: *const c_void, gate_bf16: *const c_void, gate_b_stride: i64, mod_rms_w_bf16: *const c_void, scale_bf16: *const c_void, scale_b_stride: i64, mod_out_bf16: *mut c_void, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void);
         fn dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(txt_qkv_bf16: *const c_void, txt_b_stride: i64, txt_s_stride: i64, txt_q_w_bf16: *const c_void, txt_k_w_bf16: *const c_void, pe_txt: *const f32, img_qkv_bf16: *const c_void, img_b_stride: i64, img_s_stride: i64, img_q_w_bf16: *const c_void, img_k_w_bf16: *const c_void, pe_img: *const f32, freqs_b: i32, rot_pairs: i32, joint_q_bf16: *mut c_void, joint_k_bf16: *mut c_void, joint_v_bf16: *mut c_void, joint_b_stride: i64, b_count: i32, s_txt: i32, s_img: i32, num_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
@@ -2552,6 +2609,76 @@ mod cuda_ffi {
     unsafe fn w_dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool { dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16, w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16, n, h_in, w_in, c_in, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    unsafe fn w_dk_groupnorm_silu_inplace_nhwc_bf16(
+        x_bf16: *mut c_void,
+        w_f32: *const f32,
+        b_f32: *const f32,
+        n: i32,
+        hw: i32,
+        c: i32,
+        num_groups: i32,
+        eps: f32,
+        apply_silu: i32,
+        stream: *mut c_void,
+    ) -> bool {
+        dk_groupnorm_silu_inplace_nhwc_bf16(
+            x_bf16, w_f32, b_f32, n, hw, c, num_groups, eps, apply_silu, stream,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_implicit_gemm_conv2d_takes_nhwc_bf16(
+        n: i32,
+        h_out: i32,
+        w_out: i32,
+        c_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+    ) -> bool {
+        dk_implicit_gemm_conv2d_takes_nhwc_bf16(n, h_out, w_out, c_in, c_out, kh, kw)
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+        x_bf16: *const c_void,
+        w_bf16: *const c_void,
+        bias_f32: *const f32,
+        resid_bf16: *const c_void,
+        resid_scale: f32,
+        out_bf16: *mut c_void,
+        n: i32,
+        c_in: i32,
+        c_out: i32,
+        h_out: i32,
+        w_out: i32,
+        kh: i32,
+        kw: i32,
+        pad_top: i32,
+        pad_left: i32,
+        stream: *mut c_void,
+    ) -> bool {
+        dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+            x_bf16,
+            w_bf16,
+            bias_f32,
+            resid_bf16,
+            resid_scale,
+            out_bf16,
+            n,
+            c_in,
+            c_out,
+            h_out,
+            w_out,
+            kh,
+            kw,
+            pad_top,
+            pad_left,
+            stream,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     unsafe fn w_dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void) { dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16, qkv_b_stride, qkv_s_stride, k_elem_offset, k_compact_out_bf16, q_rms_w_bf16, k_rms_w_bf16, freqs_2x2, freqs_b, rot_pairs, b_count, s_count, n_q_heads, n_kv_heads, head_dim, eps, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -3007,6 +3134,9 @@ mod cuda_ffi {
         dk_zero_masked_tail_bf16: w_dk_zero_masked_tail_bf16,
         dk_implicit_gemm_conv3d_causal_bf16: w_dk_implicit_gemm_conv3d_causal_bf16,
         dk_implicit_gemm_conv2d_nhwc_bf16: w_dk_implicit_gemm_conv2d_nhwc_bf16,
+        dk_groupnorm_silu_inplace_nhwc_bf16: w_dk_groupnorm_silu_inplace_nhwc_bf16,
+        dk_implicit_gemm_conv2d_takes_nhwc_bf16: w_dk_implicit_gemm_conv2d_takes_nhwc_bf16,
+        dk_implicit_gemm_conv2d_up2x_nhwc_bf16: w_dk_implicit_gemm_conv2d_up2x_nhwc_bf16,
         dk_fused_qk_rms_rope_2x2_inplace_bf16: w_dk_fused_qk_rms_rope_2x2_inplace_bf16,
         dk_rms_tanh_resid_rms_modulate_bf16: w_dk_rms_tanh_resid_rms_modulate_bf16,
         dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16: w_dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
