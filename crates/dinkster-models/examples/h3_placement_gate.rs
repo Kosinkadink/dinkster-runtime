@@ -15,6 +15,10 @@
 //! A budget of `0` is the whole card. `--dump DIR` writes every stage's output as raw
 //! little-endian `f32`, for comparing against another implementation.
 //!
+//! The `lazy_rows` stage runs the first denoiser pass again on a model that was not told its
+//! schedule, and fails unless it returns the bits of the `denoiser` stage at the same budget:
+//! host memory decides whether timestep rows are computed for a schedule or step by step.
+//!
 //! Equal bits prove nothing where a budget placed a stage as the reference did. The report
 //! lists those under `same_placement_as_reference`; choose budgets until it is empty for
 //! the stages under test.
@@ -41,11 +45,12 @@ use std::time::Instant;
 const VIDEO_CHANNELS: usize = 24;
 const AUDIO_CHANNELS: usize = 32;
 const VAE_RATIO: usize = 16;
-const STAGES: [&str; 7] = [
+const STAGES: [&str; 8] = [
     "text",
     "refiner",
     "denoiser",
     "windows",
+    "lazy_rows",
     "audio_decode",
     "video_decode",
     "video_encode",
@@ -278,7 +283,7 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
         .or(run.outputs.get("text"))
         .cloned();
 
-    if has("refiner") || has("denoiser") || has("windows") {
+    if has("refiner") || has("denoiser") || has("windows") || has("lazy_rows") {
         let done = (|| {
             let dit_path = need(&a.dit, "--dit", "denoiser")?;
             let st = SafetensorsFile::open(dit_path)?;
@@ -350,6 +355,30 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
                     run.put(&format!("windows.{i}.video"), v, placed.clone(), t0);
                     run.put(&format!("windows.{i}.audio"), au, placed, t0);
                 }
+            }
+            if has("lazy_rows") {
+                // A model that was not told its schedule computes each step's timestep rows
+                // in that step, as a model does when the host has no room for a schedule's
+                // rows. They must be the rows the schedule computes at once.
+                drop(dit);
+                let t0 = Instant::now();
+                let mut lazy = MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, None, 0)?;
+                let (v, au) = lazy.forward_raw_velocity(
+                    &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigmas[0], &cond, &attn,
+                )?;
+                for (stream, got) in [("video", &v), ("audio", &au)] {
+                    let want = run
+                        .outputs
+                        .get(&format!("denoiser.0.{stream}"))
+                        .context("the lazy_rows stage compares with the denoiser stage")?;
+                    let diff = difference(want, got);
+                    if diff["equal"] != json!(true) {
+                        bail!("{stream} from rows computed in their step differs from the schedule's rows: {diff}");
+                    }
+                }
+                let placed = placement(&lazy);
+                run.put("lazy_rows.0.video", v, placed.clone(), t0);
+                run.put("lazy_rows.0.audio", au, placed, t0);
             }
             Ok(())
         })();
