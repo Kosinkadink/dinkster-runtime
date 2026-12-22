@@ -197,8 +197,6 @@ pub(crate) struct WeightArena {
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
     transient: Option<usize>,
-    previous_context_bytes: Option<usize>,
-    driver_growth: usize,
     /// Device memory left unused after growing, on top of `transient`.
     slack: usize,
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
@@ -498,8 +496,6 @@ impl WeightArena {
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             epoch: 0,
             transient: None,
-            previous_context_bytes: None,
-            driver_growth: 0,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
@@ -1352,12 +1348,6 @@ impl WeightArena {
     /// `wanted_lookahead_pending`), waiting on the last streamed block's completion event only
     /// on the one or two passes per shape that still need a lookahead sample.
     pub(crate) fn note_between_passes(&mut self) {
-        // Kernels can load after the host queues the last block. Compare the
-        // probes at successive pass boundaries, without synchronizing the GPU.
-        let current = self.backend.context_growth_bytes();
-        if let Some(previous) = self.previous_context_bytes.replace(current) {
-            self.driver_growth = self.driver_growth.max(current.saturating_sub(previous));
-        }
         if self.pass_open || self.pass_began.is_none() {
             return;
         }
@@ -1711,15 +1701,9 @@ impl WeightArena {
         if self.parked {
             0
         } else {
-            let deficit = self.backend.pool().driver_deficit(&self.backend);
-            // Context growth before the first pass is already charged to the pool.
-            // Reserve only growth observed between this arena's passes.
-            if self.driver_growth > 0 {
-                let free = self.backend.free_device_bytes();
-                deficit.max(self.driver_growth.saturating_sub(free))
-            } else {
-                deficit
-            }
+            // CUDA already charges context growth to the device budget. A loaded
+            // module does not need the same amount of spare memory every pass.
+            self.backend.pool().driver_deficit(&self.backend)
         }
     }
 
@@ -1746,7 +1730,7 @@ impl WeightArena {
         }
         let keep_free = self.transient.unwrap_or(0)
             + self.slack
-            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_growth);
+            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend));
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
@@ -1755,7 +1739,7 @@ impl WeightArena {
     pub(crate) fn growth_target(&self) -> Option<usize> {
         self.growth_target_with_unused(
             self.backend.free_device_bytes(),
-            self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend).max(self.driver_growth),
+            self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend),
         )
     }
 
@@ -3274,10 +3258,12 @@ impl WeightArena {
                 if let Some(op) = self.by_op.as_ref() {
                     let (ahead, late) = (self.copied_ahead.get(), self.copied_late.get());
                     eprintln!(
-                        "weight arena pass by operation: {} MiB copied before the operation that reads them was announced, {} MiB when it was; the pass {} the last one's order",
+                        "weight arena pass by operation: {} MiB copied before the operation that reads them was announced, {} MiB when it was; the pass {} the last one's order; ring {} bytes, context growth {} bytes",
                         (ahead - self.traced_copies.0) >> 20,
                         (late - self.traced_copies.1) >> 20,
-                        if op.tape_ok { "followed" } else { "did not follow" }
+                        if op.tape_ok { "followed" } else { "did not follow" },
+                        op.ring_pages * op.small,
+                        self.backend.context_growth_bytes()
                     );
                     self.traced_copies = (ahead, late);
                 }
