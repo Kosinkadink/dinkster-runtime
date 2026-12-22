@@ -40,8 +40,10 @@ struct PlanKey {
     int64_t k;
     int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32, 6=mxfp8_bf16, 8=f16_f32, 9=bf16_unsplit
     int has_bias;
+    int64_t plan_m = 0; // nonzero: `m` rows of the product of `plan_m` rows, run with its algorithm
     bool operator==(const PlanKey& o) const {
-        return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
+        return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias &&
+            plan_m == o.plan_m;
     }
 };
 
@@ -51,6 +53,7 @@ struct PlanKeyHash {
         h ^= (size_t)k.n * 2654435761ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= (size_t)k.k * 2246822519ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= (size_t)(k.dtype_code * 31 + k.has_bias);
+        h ^= (size_t)k.plan_m * 0x9e3779b97f4a7c15ULL;
         return h;
     }
 };
@@ -555,11 +558,18 @@ static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
 }
 
 static size_t compute_pinned_host_quota_bytes() {
-    if (const char* env_mib = getenv("DK_MAX_PINNED_HOST_MIB")) {
-        long mib = atol(env_mib);
-        if (mib > 0) {
-            return (size_t)mib << 20;
-        }
+    constexpr const char* key = "DK_MAX_PINNED_HOST_MIB";
+#ifdef _WIN32
+    // Rust updates the process environment, not the C runtime's private copy.
+    char value[32];
+    DWORD len = GetEnvironmentVariableA(key, value, sizeof(value));
+    const char* env_mib = len && len < sizeof(value) ? value : nullptr;
+#else
+    const char* env_mib = getenv(key);
+#endif
+    long mib = env_mib ? atol(env_mib) : 0;
+    if (mib > 0) {
+        return (size_t)mib << 20;
     }
     size_t total_b = 0;
     size_t avail_b = 0;
@@ -641,6 +651,7 @@ struct LtApi {
     decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = nullptr;
     decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = nullptr;
     decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = nullptr;
+    decltype(&cublasLtMatmulAlgoCheck) algo_check = nullptr; // optional
     decltype(&cublasLtMatmul) matmul = nullptr;
 #else
     decltype(&cublasLtCreate) create = &cublasLtCreate;
@@ -654,6 +665,7 @@ struct LtApi {
     decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = &cublasLtMatmulPreferenceDestroy;
     decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = &cublasLtMatmulPreferenceSetAttribute;
     decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = &cublasLtMatmulAlgoGetHeuristic;
+    decltype(&cublasLtMatmulAlgoCheck) algo_check = &cublasLtMatmulAlgoCheck;
     decltype(&cublasLtMatmul) matmul = &cublasLtMatmul;
 #endif
 };
@@ -672,6 +684,7 @@ static bool try_bind_lt_lib(void* lib, LtApi* out) {
     cand.pref_destroy = reinterpret_cast<decltype(&cublasLtMatmulPreferenceDestroy)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceDestroy"));
     cand.pref_set_attr = reinterpret_cast<decltype(&cublasLtMatmulPreferenceSetAttribute)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceSetAttribute"));
     cand.get_heuristic = reinterpret_cast<decltype(&cublasLtMatmulAlgoGetHeuristic)>(load_dyn_symbol(lib, "cublasLtMatmulAlgoGetHeuristic"));
+    cand.algo_check = reinterpret_cast<decltype(&cublasLtMatmulAlgoCheck)>(load_dyn_symbol(lib, "cublasLtMatmulAlgoCheck"));
     cand.matmul = reinterpret_cast<decltype(&cublasLtMatmul)>(load_dyn_symbol(lib, "cublasLtMatmul"));
     if (!cand.create || !cand.destroy || !cand.desc_create || !cand.desc_destroy || !cand.desc_set_attr ||
         !cand.layout_create || !cand.layout_destroy || !cand.pref_create || !cand.pref_destroy ||
@@ -2999,6 +3012,79 @@ int dk_gemm_float(
     if (!p->autotuned) {
         float zero_f = 0.0f;
         maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, dtype_code, beta == 0.0f && C != A && C != B);
+    }
+    cublasStatus_t st = lt.matmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+// The plan for `M` rows of the product of `M_plan` rows: that product's algorithm on the
+// smaller shape, when the library says it runs there.
+static CachedGemmPlan* get_or_create_rows_plan(
+    DkCudaContext* ctx,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, int has_bias, int64_t M_plan
+) {
+    CachedGemmPlan* whole = get_or_create_plan(ctx, M_plan, N, K, dtype_code, has_bias);
+    if (!whole) return nullptr;
+    const LtApi& lt = get_lt_api();
+    if (!lt.algo_check) return nullptr;
+    PlanKey key{M, N, K, dtype_code, has_bias, M_plan};
+    std::lock_guard<std::mutex> lk(ctx->plans_mu);
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+    CachedGemmPlan plan{};
+    plan.key = key;
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+    int returned = 0;
+    if (query_plan(ctx, key, &plan, heur, &returned)) {
+        cublasLtMatmulHeuristicResult_t checked{};
+        cublasLtMatmulAlgo_t algo = whole->algo;
+        if (lt.algo_check(
+                ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+            checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= ctx->lt_workspace_bytes) {
+            plan.algo = algo;
+            plan.candidates[0] = algo;
+            plan.candidate_ws[0] = checked.workspaceSize;
+            plan.num_candidates = 1;
+            plan.autotuned = true;
+            plan.valid = true;
+        } else {
+            destroy_plan_descs(&plan);
+        }
+    }
+    auto res = ctx->plans.emplace(key, plan);
+    return res.first->second.valid ? &res.first->second : nullptr;
+}
+
+// `dk_gemm_float` for `M` rows of the product of `M_plan` rows, run with the algorithm that
+// product runs with, so that the rows hold the values it writes for them. Returns -2, having
+// written nothing, when that algorithm does not run the smaller shape or algorithms are
+// chosen by timing. With a null `C` it computes nothing and only answers.
+int dk_gemm_float_rows(
+    DkCudaContext* ctx,
+    const void* A, const void* B, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, float alpha, float beta, int64_t M_plan
+) {
+    if (M == M_plan) {
+        if (C == nullptr) return get_or_create_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0) ? 0 : -2;
+        return dk_gemm_float(ctx, A, B, bias, C, M, N, K, dtype_code, alpha, beta);
+    }
+    if (M <= 0 || M > M_plan || ctx->autotune_enabled) return -2;
+    CachedGemmPlan* p = get_or_create_rows_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0, M_plan);
+    if (!p) return -2;
+    if (C == nullptr) return 0; // the caller only asks whether the rows run this way
+    const LtApi& lt = get_lt_api();
+    if (bias != nullptr) {
+        lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     }
     cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,
