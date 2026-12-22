@@ -170,16 +170,33 @@ impl Drop for LoadInProgress {
     }
 }
 
-/// Host bytes running work was admitted to allocate, counted in
-/// `HostRamPool::required_bytes` until dropped. The count stays as the work allocates:
-/// optional copies then leave more room than the work still needs, never less.
+/// Host bytes running work was admitted to allocate and has not allocated yet, counted in
+/// `HostRamPool::required_bytes` until dropped. The pool counts what the work holds, so
+/// the work says what it has allocated (`note_allocated`) or optional copies leave room
+/// for those bytes twice.
 pub struct RequiredHostBytes {
-    bytes: usize,
+    bytes: AtomicUsize,
 }
 
 impl RequiredHostBytes {
+    /// Bytes the admission still counts.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    /// Stops counting up to `bytes` that the work now holds. Returns the bytes that
+    /// were counted until now.
+    pub fn note_allocated(&self, bytes: usize) -> usize {
+        let funded = self
+            .bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                Some(left - left.min(bytes))
+            })
+            .map_or(0, |left| left.min(bytes));
+        HostRamPool::global()
+            .required_bytes
+            .fetch_sub(funded, Ordering::AcqRel);
+        funded
     }
 }
 
@@ -187,7 +204,7 @@ impl Drop for RequiredHostBytes {
     fn drop(&mut self) {
         HostRamPool::global()
             .required_bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+            .fetch_sub(*self.bytes.get_mut(), Ordering::AcqRel);
     }
 }
 
@@ -304,7 +321,9 @@ impl HostRamPool {
         if bytes > 0 {
             self.ensure_host_ram_budget(admitted, usize::MAX);
         }
-        RequiredHostBytes { bytes }
+        RequiredHostBytes {
+            bytes: AtomicUsize::new(bytes),
+        }
     }
 
     /// Bytes of the admissions that are live.
@@ -997,8 +1016,17 @@ mod tests {
         let other = pool.admit_required(2 * MIB);
         assert!(!pool.admit_optional(MIB, 0));
         drop(other);
+
+        // What the work has allocated is held, and is not left room for a second time.
+        let allocated = Copies::holding(6 * MIB);
+        allocated.running.store(true, Ordering::Release);
+        assert_eq!(pool.optional_room_bytes(), 0);
+        assert_eq!(required.note_allocated(6 * MIB), 6 * MIB);
+        assert_eq!((required.bytes(), pool.optional_room_bytes()), (2 * MIB, 2 * MIB));
+        assert_eq!(required.note_allocated(6 * MIB), 2 * MIB, "an admission gave back more than it counted");
+        assert_eq!(pool.optional_room_bytes(), 4 * MIB);
         drop(required);
-        assert!(pool.admit_optional(10 * MIB, 0));
+        assert!(pool.admit_optional(4 * MIB, 0));
         assert_eq!(pool.required_bytes(), 0);
         restore(pool);
     }
