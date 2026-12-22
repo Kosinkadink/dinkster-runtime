@@ -1359,8 +1359,10 @@ impl BlockStreamer {
         }
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
-        // The checkpoint repacker is installed only after this load succeeds.
-        let bounded = num_blocks > 1 && managed;
+        // The checkpoint repacker is installed only after this load succeeds. A managed
+        // load packs a block at a time and keeps each as a host copy only when the pool
+        // admits it, a checkpoint held as one block included.
+        let bounded = managed;
         let placed = arena.begin_load(if host_only { 0 } else { avail }, bounded)?;
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
