@@ -726,6 +726,12 @@ impl BlockStreamer {
         ))
     }
 
+    /// Translate an explicit caller limit into space to leave outside the weight arena.
+    /// With no limit, managed workspaces reclaim pages as they grow.
+    pub fn headroom_for_limit(backend: &CudaBackend, limit: usize) -> usize {
+        backend.pool().reachable_bytes(backend).saturating_sub(limit)
+    }
+
     /// Checkpoint-backed `BlockStreamer` constructor that:
     /// 1. Deduplicates packed host backing (`1x` `Arc<SharedHostWeights>`) across multiple GPUs
     ///    and concurrent model handles loading the same checkpoint & role in this process.

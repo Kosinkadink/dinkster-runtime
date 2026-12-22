@@ -15,7 +15,7 @@
 //!   attention-masked / `zero_out_masked` `UMT5-XXL` execution.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_geglu_split_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
     dk_masked_biased_sdpa_bf16, dk_quick_gelu_bf16, dk_rms_modulate_bf16, dk_t5_rel_pos_bias_f32,
@@ -679,7 +679,7 @@ impl ClipTextEngine {
             ckpt_path.as_ref(),
             "clip_text_engine.weights",
             &[cap],
-            16 << 20,
+            0,
             move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
                 pack_clip_weights(st, pfx, num_layers, proj_pfx.as_deref(), writer)
             },
@@ -2034,7 +2034,7 @@ impl T5EncoderEngine {
             ckpt_path.as_ref(),
             if is_umt5 { "umt5_encoder.fixed" } else { "t5_encoder.fixed" },
             &[fixed_cap],
-            16 << 20,
+            0,
             move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
                 pack_t5_fixed_into(st, pfx, num_layers, writer)
             },
@@ -2081,15 +2081,6 @@ impl T5EncoderEngine {
             block_caps.push(cap);
         }
 
-        let headroom = if vram_budget_bytes == usize::MAX {
-            (512 << 20).min(backend.vram_budget_bytes() / 4)
-        } else {
-            backend
-                .vram_budget_bytes()
-                .saturating_sub(vram_budget_bytes)
-                .max(256 << 20)
-        };
-
         // Built from the checkpoint by path, so a block given back when host memory runs
         // short is packed again from the file, and a second encoder opened from the same
         // checkpoint shares the host copies.
@@ -2098,7 +2089,7 @@ impl T5EncoderEngine {
             ckpt_path.as_ref(),
             if is_umt5 { "umt5_encoder.blocks" } else { "t5_encoder.blocks" },
             &block_caps,
-            headroom,
+            BlockStreamer::headroom_for_limit(backend, vram_budget_bytes),
             move |st: &SafetensorsFile, idx, writer: &mut SliceBlobWriter<'_>| {
                 pack_t5_block_into(st, pfx, block_rel_idx[idx], idx, writer)
             },

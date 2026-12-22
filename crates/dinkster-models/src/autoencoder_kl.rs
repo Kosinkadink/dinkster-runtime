@@ -4,7 +4,7 @@
 //! `cuBLASLt` matrix products and tiled attention.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16,
     dk_im2col_2d_slice_nhwc_bf16, dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_softmax_rows_bf16,
@@ -1678,9 +1678,14 @@ impl AutoencoderKlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<Vec<f32>> {
-        let est = self.estimate_decode_scratch_bytes(n, h_lat, w_lat);
         if (h_lat > 64 || w_lat > 64)
-            && crate::tiled_nd::should_auto_tile_vmm(&self.backend, est, 384 << 20, false)
+            && ManagedWorkspace::pick(
+                &self.backend,
+                &[
+                    self.estimate_decode_scratch_bytes(n, h_lat, w_lat),
+                    self.estimate_decode_scratch_bytes(n, h_lat.min(64), w_lat.min(64)),
+                ],
+            ) == 1
         {
             return self.decode_nchw_raw_tiled_f32(z_nchw, n, h_lat, w_lat, 64, 64, 16);
         }
@@ -1705,22 +1710,23 @@ impl AutoencoderKlEngine {
         let scale = 1usize << self.decoder.up_stages.len().saturating_sub(1);
         let out_elems = n * self.decoder.out_ch * (h_lat * scale) * (w_lat * scale);
 
-        let z_vmm = VmmAllocation::alloc(&self.backend, z_nchw.len() * 4)?;
-        let out_vmm = VmmAllocation::alloc(&self.backend, out_elems * 4)?;
+        let out_offset = std::mem::size_of_val(z_nchw).next_multiple_of(256);
+        let mut io = ManagedWorkspace::with_bytes(&self.backend, out_offset + out_elems * 4)?;
+        let mut out = vec![0.0f32; out_elems];
+        let submission = io.submission();
         let stream = self.backend.compute_stream();
-        z_vmm.copy_from_host_async(0, bytemuck::cast_slice(z_nchw), stream)?;
+        submission.workspace.copy_from_host_async(0, bytemuck::cast_slice(z_nchw), stream)?;
         self.decode_device(
-            z_vmm.as_ptr(),
+            submission.workspace.as_ptr(),
             DType::F32,
-            out_vmm.ptr_offset(0),
+            submission.workspace.ptr_offset(out_offset),
             DType::F32,
             n,
             h_lat,
             w_lat,
         )?;
-        let mut out = vec![0.0f32; out_elems];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
-        self.backend.sync_compute()?;
+        submission.workspace.copy_to_host_async(out_offset, bytemuck::cast_slice_mut(&mut out), stream)?;
+        submission.finish()?;
         Ok(out)
     }
 
@@ -1870,18 +1876,6 @@ impl AutoencoderKlEngine {
         h_img: usize,
         w_img: usize,
     ) -> Result<Vec<f32>> {
-        let result = self.encode_in_scratch(img_nchw, n, h_img, w_img);
-        self.scratch.leave_idle();
-        result
-    }
-
-    fn encode_in_scratch(
-        &mut self,
-        img_nchw: &[f32],
-        n: usize,
-        h_img: usize,
-        w_img: usize,
-    ) -> Result<Vec<f32>> {
         let Some(enc) = self.encoder.clone() else {
             bail!("AutoencoderKL archive does not contain encoder weights");
         };
@@ -1910,19 +1904,22 @@ impl AutoencoderKlEngine {
         let off_tmp1 = off_nxt + act_bytes;
         let off_tmp2 = off_tmp1 + act_bytes;
         let off_im2col = off_tmp2 + act_bytes.max(vt_bytes + attn_scores_bytes);
-        let total_scratch = off_im2col + im2col_bytes;
+        let off_input = off_im2col + im2col_bytes;
+        let off_output = off_input + align(std::mem::size_of_val(img_nchw));
+        let out_elems = n * enc.double_z_channels * lat_hw;
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let weights = self.weights.hold_all()?;
-        self.scratch.fit(total_scratch)?;
-        let s_base = self.scratch.ptr_offset(0) as *mut u8;
+        self.scratch.fit(off_output + out_elems * 4)?;
+        let mut full_moments = vec![0.0f32; out_elems];
+        let submission = self.scratch.submission();
+        let ws = &submission.workspace;
+        let s_base = ws.ptr_offset(0) as *mut u8;
         let w_base = weights[0] as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
-        let in_vmm = VmmAllocation::alloc(&backend, img_nchw.len() * 4)?;
-        let out_vmm = VmmAllocation::alloc(&backend, n * enc.double_z_channels * lat_hw * 4)?;
-        in_vmm.copy_from_host_async(0, bytemuck::cast_slice(img_nchw), stream)?;
+        ws.copy_from_host_async(off_input, bytemuck::cast_slice(img_nchw), stream)?;
 
         unsafe {
             let mut cur = s_base.add(off_cur) as *mut c_void;
@@ -1934,7 +1931,7 @@ impl AutoencoderKlEngine {
             let sc_ptr = s_base.add(off_tmp2 + vt_bytes) as *mut c_void;
 
             dk_nchw_to_nhwc_bf16(
-                in_vmm.as_ptr(),
+                ws.ptr_offset(off_input),
                 cur,
                 n as i32,
                 enc.in_channels as i32,
@@ -2098,7 +2095,7 @@ impl AutoencoderKlEngine {
 
             dk_nhwc_bf16_to_nchw(
                 cur,
-                out_vmm.ptr_offset(0),
+                ws.ptr_offset(off_output),
                 n as i32,
                 enc.double_z_channels as i32,
                 lat_hw as i32,
@@ -2107,9 +2104,8 @@ impl AutoencoderKlEngine {
             );
         }
 
-        let mut full_moments = vec![0.0f32; n * enc.double_z_channels * lat_hw];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut full_moments), stream)?;
-        backend.sync_compute()?;
+        ws.copy_to_host_async(off_output, bytemuck::cast_slice_mut(&mut full_moments), stream)?;
+        submission.finish()?;
 
         // Posterior mode = first `z_channels` of `[mean, logvar]` per batch item
         let mut mean_out = Vec::with_capacity(n * enc.z_channels * lat_hw);
