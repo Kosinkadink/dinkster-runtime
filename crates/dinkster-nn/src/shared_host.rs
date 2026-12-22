@@ -1586,11 +1586,17 @@ mod tests {
                 },
             ).unwrap().1
         };
-        let resident = load("test.resident", 0);
+        let mut resident = load("test.resident", 0);
         assert_eq!(resident.num_resident(), 3);
-        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 0);
-        assert_eq!(be.host_cache_bytes(), 2 * block);
+        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 2 * block);
+        assert_eq!(be.host_cache_bytes(), 0);
+        let reference = read_back_all_blocks(&be, &mut resident, block).unwrap();
+        resident.park_to_pinned_host().unwrap();
+        HostRamPool::global().reset_stats();
+        assert_eq!(reference, read_back_all_blocks(&be, &mut resident, block).unwrap());
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, 1);
         drop(resident);
+        be.set_host_staging_bytes(0, 2 * block);
 
         // A grant is a ceiling, not proof that the RAM is still available.
         let pool = HostRamPool::global();

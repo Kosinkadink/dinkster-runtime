@@ -1436,7 +1436,12 @@ impl BlockStreamer {
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
                 let mut packed = Vec::with_capacity(num_blocks);
-                for (i, &cap) in block_caps_bytes.iter().enumerate() {
+                // Streamed blocks need RAM on this pass. Use only the remaining
+                // grant for device weights that a later stage may displace.
+                let (streamed, resident): (Vec<_>, Vec<_>) =
+                    (0..num_blocks).partition(|&i| placed[i].1);
+                for i in streamed.into_iter().chain(resident) {
+                    let cap = block_caps_bytes[i];
                     backend.check_cancelled()?;
                     let mut buf = AccountedHostBuffer::for_repack(cap)?;
                     let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap]);
@@ -1452,8 +1457,10 @@ impl BlockStreamer {
                     }
                     // Keep room for the next pack even if other processes or mapped
                     // checkpoint pages consumed RAM since the grant was issued.
-                    if placed[i].0 < len && arena.shared_host().try_charge_retention(backend, &buf) {
-                        arena.shared_host().try_register_with_tier1(buf.inner());
+                    if arena.shared_host().try_charge_retention(backend, &buf) {
+                        if placed[i].0 < len {
+                            arena.shared_host().try_register_with_tier1(buf.inner());
+                        }
                         arena.shared_host().set_accounted_block(i, len, buf);
                     }
                     packed.push((i, spec, None));
