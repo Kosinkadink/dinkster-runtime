@@ -283,7 +283,8 @@ pub(crate) struct PartPacked {
 
 /// What a pack reserved in its blob, and which of those bytes it pushed straight from a
 /// file that is read again instead of being copied to stay. With the bytes it produced,
-/// this packs the blob again without the pack function.
+/// this packs the blob again without the pack function. Empty for a pack of anything
+/// else (`SliceBlobWriter::reads_from`), which records nothing.
 #[derive(Default)]
 pub(crate) struct PackTrace {
     /// Every reservation, in order.
@@ -491,6 +492,15 @@ impl<'a> SliceBlobWriter<'a> {
             .then(|| at - self.mapped.start)
     }
 
+    /// Records a reservation of `len` bytes at blob offset `off`. Only a pack of a file
+    /// that is read again is laid out a second time from what it reserved; no other pack
+    /// records anything.
+    fn note_reserved(&mut self, off: usize, len: usize) {
+        if self.read_again {
+            self.trace.reserved.push(off..off + len);
+        }
+    }
+
     /// Records which of `parts`, laid end to end from blob offset `off`, are in the file.
     /// Returns whether any was produced instead.
     fn note_pushed(&mut self, off: usize, parts: &[&[u8]]) -> bool {
@@ -557,7 +567,7 @@ impl<'a> SliceBlobWriter<'a> {
         let off = self.len();
         self.part_zero(self.pos..off);
         self.pos = off + len;
-        self.trace.reserved.push(off..off + len);
+        self.note_reserved(off, len);
         let part = self.part.as_ref().unwrap();
         let need = off.max(part.want.start)..(off + len).min(part.want.end);
         let need = range_lacking(&part.have, need);
@@ -759,7 +769,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             self.sent + self.buf.len()
         );
         self.pos += len;
-        self.trace.reserved.push(off..off + len);
+        self.note_reserved(off, len);
         (off, &mut self.buf[off - self.sent..self.pos - self.sent])
     }
 }
