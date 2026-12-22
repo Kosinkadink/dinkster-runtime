@@ -6,7 +6,7 @@
 
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, set_err, DkBackendHandle, DkDiffusionHandle,
-    DkVaeEngineHandle,
+    DkVaeEngineHandle, DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
@@ -25,6 +25,7 @@ use dinkster_samplers::{
     SamplerKind,
 };
 use std::ffi::c_char;
+use std::sync::Arc;
 
 /// ComfyUI pads a Flux T5 prompt to this many tokens (`T5XXLTokenizer(min_length=256)`).
 const T5_MIN_TOKENS: usize = 256;
@@ -307,6 +308,21 @@ pub unsafe extern "C" fn dk_flux_text_encode(
     })())
 }
 
+/// Device bytes both encoders hold.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encoder_mapped_bytes(h: &DkFluxTextEncoderHandle) -> usize {
+    h.clip.mapped_vmm_bytes() + h.t5.mapped_vmm_bytes()
+}
+
+/// The host copies of both encoders' weights, for `dk_host_weight_bytes_by_group`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encoder_weight_owners(
+    h: &DkFluxTextEncoderHandle,
+) -> *mut DkWeightOwners {
+    let owners = h.clip.host_weight_owners().into_iter().chain(h.t5.host_weight_owners());
+    Box::into_raw(Box::new(DkWeightOwners(owners.map(|o| Arc::downgrade(&o)).collect())))
+}
+
 /// Moves both encoders' weights off the device. Returns the device bytes freed, or
 /// `usize::MAX` after an error.
 #[no_mangle]
@@ -379,6 +395,19 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), image, image_len);
         Ok(())
     })())
+}
+
+/// Device bytes the VAE holds.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_vae_mapped_bytes(h: &DkVaeEngineHandle) -> usize {
+    h.engine.mapped_vmm_bytes()
+}
+
+/// The host copies of the VAE's weights, for `dk_host_weight_bytes_by_group`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_vae_weight_owners(h: &DkVaeEngineHandle) -> *mut DkWeightOwners {
+    let owners = h.engine.host_weight_owners();
+    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
 }
 
 /// Moves the VAE's weights off the device. Returns the device bytes freed, or `usize::MAX`
