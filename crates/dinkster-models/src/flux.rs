@@ -296,11 +296,7 @@ fn block_capacities(
                         DType::BF16,
                     )?
                     + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.txt_attn.qkv"),
-                        DType::BF16,
-                    )?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.qkv"), DType::BF16)?
                     + estimate_packed_linear_bytes(
                         st,
                         &format!("{bp}.txt_attn.proj"),
@@ -308,29 +304,18 @@ fn block_capacities(
                     )?
                     + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
             if !no_block_mod {
-                sum += estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.img_mod.lin"),
-                    DType::BF16,
-                )? + estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.txt_mod.lin"),
-                    DType::BF16,
-                )?;
+                sum += estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_mod.lin"), DType::BF16)?;
             }
             sum + (2 << 20)
         } else {
             let si = idx - depth_double;
             let bp = format!("{pfx}single_blocks.{si}");
-            let mut sum =
-                estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
+            let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
             if !no_block_mod {
-                sum += estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.modulation.lin"),
-                    DType::BF16,
-                )?;
+                sum +=
+                    estimate_packed_linear_bytes(st, &format!("{bp}.modulation.lin"), DType::BF16)?;
             }
             sum + (2 << 20)
         };

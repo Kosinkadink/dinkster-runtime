@@ -1751,6 +1751,12 @@ impl H3ScheduleHold {
         }
         Ok((hold, request))
     }
+
+    /// Lets the weight copies give way again, for an admission whose figure does not
+    /// count on them. The rows the hold was credited with stay in the bank.
+    pub fn release_weights(&mut self) {
+        self.weights = Default::default();
+    }
 }
 
 enum AdalnData {

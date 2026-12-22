@@ -1397,7 +1397,8 @@ class DinksterBackend:
         if hasattr(self._lib, "dk_host_ram_pool_release"):
             names += ("headroom_bytes",)
         if hasattr(self._lib, "dk_host_admit"):
-            names += ("required_host_bytes",)
+            # A library that does not report the last of these leaves it zero.
+            names += ("required_host_bytes", "paged_out_host_bytes")
         values = (ctypes.c_size_t * len(names))()
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
