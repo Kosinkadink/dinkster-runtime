@@ -189,6 +189,29 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static UNCOUNTED_REFUSAL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f`, which asks for memory its caller has another way to do without. The request
+/// goes through every check and asks every holder as any request does; when it is refused
+/// all the same, `PoolStats::refused` does not count it, because the work it was for goes on.
+pub(crate) fn with_uncounted_refusal<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            UNCOUNTED_REFUSAL_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+    UNCOUNTED_REFUSAL_DEPTH.with(|d| d.set(d.get() + 1));
+    let _g = Guard;
+    f()
+}
+
+fn refusal_is_counted() -> bool {
+    UNCOUNTED_REFUSAL_DEPTH.with(|d| d.get() == 0)
+}
+
 /// Record where a recoverable mapping attempt ran out of physical pages.
 pub fn with_elastic_refit<T>(f: impl FnOnce() -> T) -> T {
     struct Guard;
@@ -961,7 +984,7 @@ impl PhysicalVmmPool {
                 if in_elastic {
                     let used_now = be.allocated_vram_bytes();
                     ELASTIC_FAIL_USED_BYTES.with(|u| u.set(Some(used_now)));
-                } else {
+                } else if refusal_is_counted() {
                     self.refused.fetch_add(1, Ordering::Relaxed);
                 }
                 bail!(
@@ -1064,7 +1087,9 @@ impl PhysicalVmmPool {
             }
         }
         if rc != 0 || ptr.is_null() {
-            self.refused.fetch_add(1, Ordering::Relaxed);
+            if refusal_is_counted() {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
             bail!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
                 bytes as f64 / (1024.0 * 1024.0),

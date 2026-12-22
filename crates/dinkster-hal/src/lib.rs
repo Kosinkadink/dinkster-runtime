@@ -90,7 +90,7 @@ pub use host_ram_pool::{
 };
 
 mod workspace;
-pub use workspace::ManagedWorkspace;
+pub use workspace::{HostWorkspace, ManagedWorkspace, WorkspaceLayout, WorkspacePlacement};
 
 pub mod cpu;
 
