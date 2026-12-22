@@ -115,7 +115,7 @@ impl HostWorkspace {
     /// Page-locked memory for a workspace that work is waiting for: on ordinary pages,
     /// which take the same time to lock whatever huge pages the system has to hand.
     fn locked_pages(bytes: usize) -> Result<PinnedHostBuffer> {
-        if PinnedHostBuffer::allocation_bytes(bytes) != bytes.max(64) {
+        if bytes >= PinnedHostBuffer::TOUCH_THEN_REGISTER_BYTES {
             if let Ok(mut buf) = PinnedHostBuffer::alloc_huge_unpinned(bytes) {
                 buf.use_ordinary_pages();
                 buf.touch_on_every_core();
@@ -484,6 +484,31 @@ mod tests {
             const { std::cell::Cell::new(false) };
     }
 
+    /// Whether the mapping that holds `address` was told to stay off huge pages.
+    #[cfg(target_os = "linux")]
+    fn huge_pages_are_off(address: usize) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in maps.lines() {
+            let range = line
+                .split(' ')
+                .next()
+                .and_then(|range| range.split_once('-'));
+            let bounds = range.and_then(|(start, end)| {
+                Some((
+                    usize::from_str_radix(start, 16).ok()?,
+                    usize::from_str_radix(end, 16).ok()?,
+                ))
+            });
+            if let Some((start, end)) = bounds {
+                inside = (start..end).contains(&address);
+            } else if inside && line.starts_with("VmFlags:") {
+                return line.split_whitespace().any(|flag| flag == "nh");
+            }
+        }
+        panic!("no mapping holds {address:#x}");
+    }
+
     /// `place` passes over a layout the device cannot hold without attempting it, attempts
     /// one it might hold and does not count its refusal, and takes the first that fits. The
     /// host bytes of the layout taken are page-locked and counted while the placement lives
@@ -535,6 +560,9 @@ mod tests {
         assert_eq!(host.bytes(), 96 * MIB);
         assert_eq!(HostRamPool::global().held_bytes(), held + 96 * MIB);
         assert!(query_host_ram_info().pinned_used_bytes >= locked + 96 * MIB);
+        // A size that is a whole number of huge pages is on ordinary pages like any other.
+        #[cfg(target_os = "linux")]
+        assert!(huge_pages_are_off(host.buf().as_slice().as_ptr() as usize));
 
         // What is written on the host comes back from the device.
         let pattern: Vec<u8> = (0..4 * MIB).map(|i| (i * 31 % 251) as u8).collect();
