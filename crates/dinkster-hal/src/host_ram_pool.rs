@@ -643,7 +643,13 @@ impl HostRamPool {
     /// `exclude_id` first. For `required` bytes, idle transfer buffers and then
     /// `exclude_id` itself give way too; an optional copy of `exclude_id` displaces neither.
     fn evict_idle_host_bytes(&self, shortfall: usize, exclude_id: usize, required: bool) -> usize {
-        let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
+        // A cache handoff is not memory pressure. Keep unrelated idle blocks
+        // instead of evicting an extra 256 MiB for every optional copy.
+        let target = if required {
+            shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES)
+        } else {
+            shortfall
+        };
         #[cfg(dk_has_cuda_hal)]
         let mut trimmed_ram = if required {
             unsafe { dk_cuda_trim_staging(shortfall) }
@@ -1048,7 +1054,7 @@ mod tests {
 
         idle.running.store(false, Ordering::Release);
         assert!(pool.admit_optional(4 * MIB, own.host_holder_id()));
-        assert_eq!((idle.held(), own.held(), busy.held()), (0, 8 * MIB, 8 * MIB));
+        assert_eq!((idle.held(), own.held(), busy.held()), (4 * MIB, 8 * MIB, 8 * MIB));
 
         // Required bytes take the model's own idle copies too, and still none in use.
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
