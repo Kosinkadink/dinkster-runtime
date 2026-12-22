@@ -228,6 +228,8 @@ struct StagedSource {
     repacker: Arc<HostRepacker>,
     /// The checkpoint; an adapter opens its own files.
     file: Option<SafetensorsFile>,
+    /// `is_read_again` for the checkpoint, asked once when it is opened.
+    read_again: bool,
 }
 
 impl StagedSource {
@@ -239,7 +241,8 @@ impl StagedSource {
             }
             HostRepacker::Adapter(_) => None,
         };
-        Ok(Self { repacker, file })
+        let read_again = file.as_ref().is_some_and(is_read_again);
+        Ok(Self { repacker, file, read_again })
     }
 
     /// Fails when the checkpoint changed on disk since it was opened.
@@ -263,7 +266,7 @@ impl StagedSource {
         packed: Option<&PackedBlock>,
         sw: &mut SliceBlobWriter<'_>,
     ) -> Result<()> {
-        sw.reads_from(self.mapped(), self.file.as_ref().is_some_and(is_read_again));
+        sw.reads_from(self.mapped(), self.read_again);
         match (self.repacker.as_ref(), &self.file, packed) {
             (HostRepacker::Checkpoint(_), Some(file), Some(packed)) => packed.pack(file, sw),
             (HostRepacker::Checkpoint(rep), Some(file), None) => (rep.repack_fn)(file, i, sw),
@@ -277,6 +280,9 @@ impl StagedSource {
 /// being copied to stay on the host: the file is on storage confirmed fast
 /// (`dinkster_safetensors::fast_storage`). On slow storage, and where the storage cannot
 /// be told, a block keeps its host copy whatever it was packed from.
+///
+/// This asks the system about the file's storage. It is asked once for each checkpoint
+/// that is opened to pack from, never for each block.
 pub(crate) fn is_read_again(file: &SafetensorsFile) -> bool {
     // A test says what its checkpoint is on: the machine's disks decide nothing there.
     #[cfg(test)]

@@ -869,8 +869,9 @@ impl BlockStreamer {
         let pack_for_st = {
             let st_ref = &st;
             let p_ref = &pack_arc;
+            let read_again = crate::shared_host::is_read_again(st_ref);
             move |idx: usize, sw: &mut SliceBlobWriter<'_>| -> Result<Spec> {
-                sw.reads_from(st_ref.mapped_addresses(), crate::shared_host::is_read_again(st_ref));
+                sw.reads_from(st_ref.mapped_addresses(), read_again);
                 p_ref(st_ref, idx, sw)
             }
         };
