@@ -163,9 +163,9 @@ impl SafetensorsFile {
 
     /// Lists the file's mapping for `release_open_file_pages` and the read-ahead. A file
     /// that is already open shares its record of what readers took with this mapping.
-    fn listed(mut self, _file: File) -> Self {
+    fn listed(mut self, file: File) -> Self {
         if !self.mmap.is_empty() {
-            let identity = file_identity(&self.path);
+            let identity = file_identity(&file);
             let mut open = OPEN_MAPPINGS.lock().unwrap();
             let mapping_use = open
                 .iter()
@@ -187,7 +187,7 @@ impl SafetensorsFile {
                 used: std::sync::Arc::clone(&mapping_use),
                 #[cfg(windows)]
                 file: std::sync::Arc::new(WindowsReader {
-                    mapped: _file,
+                    mapped: file,
                     readers: std::sync::OnceLock::new(),
                 }),
             });
@@ -2272,14 +2272,20 @@ mod tests {
         let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
         write_raw_safetensors(&path, &[], &[entry]).unwrap();
         let archive = SafetensorsFile::open(&path).unwrap();
+        let watch = SafetensorsFile::open(&path).unwrap();
         let source = archive.bytes("w").unwrap();
-        [3..(10 << 20), (9 << 20) + 7..data.len(), 11..100_003].into_par_iter().for_each(|range| {
+        let ranges = [3..(10 << 20), (9 << 20) + 7..data.len(), 11..100_003];
+        let expected = ranges.iter().map(|r| r.len() as u64).sum::<u64>();
+        ranges.into_par_iter().for_each(|range| {
             let mut dst = vec![0; range.len()];
             assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
             assert_eq!(dst, &data[range]);
         });
         assert!(!read_mapped_bytes_direct(&mut vec![0; data.len()], &data));
         drop(archive);
+        assert_eq!(watch.reader_copied_bytes(), expected);
+        drop(watch);
+        assert_eq!(SafetensorsFile::open(&path).unwrap().reader_copied_bytes(), 0);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2645,17 +2651,41 @@ impl WindowsReader {
     }
 }
 
-/// The device and inode numbers of the file at `path`: what tells whether two mappings are
-/// of one file. `None` where the system gives no such numbers.
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+/// Identify the open file, since its path can be replaced while the mapping is live.
+fn file_identity(file: &File) -> Option<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        file.metadata().ok().map(|m| (m.dev(), m.ino().into()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        #[repr(C)]
+        struct FileIdInfo {
+            volume: u64,
+            id: [u8; 16],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: RawHandle, class: i32, info: *mut FileIdInfo, size: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let mut info = FileIdInfo { volume: 0, id: [0; 16] };
+        // FileIdInfo returns the volume serial and the full 128-bit file ID, including on ReFS.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(), FILE_ID_INFO, &mut info, std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        (ok != 0).then(|| (info.volume, u128::from_le_bytes(info.id)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
         None
     }
 }
@@ -2672,7 +2702,7 @@ struct MappingUse {
     len: usize,
     #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
-    identity: Option<(u64, u64)>,
+    identity: Option<(u64, u128)>,
     /// Bytes of tensors handed to readers since the file was opened.
     handed_out_bytes: std::sync::atomic::AtomicU64,
     /// Bytes of those that their reader fetches itself, past the file cache
@@ -2703,7 +2733,7 @@ const CHUNK_READ_AHEAD: u8 = 1;
 const CHUNK_HANDED_OUT: u8 = 2;
 
 impl MappingUse {
-    fn new(len: usize, path: PathBuf, identity: Option<(u64, u64)>) -> Self {
+    fn new(len: usize, path: PathBuf, identity: Option<(u64, u128)>) -> Self {
         Self {
             len,
             path,
