@@ -1411,6 +1411,13 @@ class DinksterBackend:
         return dict(zip(names, (int(v) for v in values)))
 
     def set_host_ram_cap_bytes(self, cap_bytes: int | None) -> None:
+        """Caps the host memory the runtime's pool counts, for the whole process; `None` or
+        `0` is no cap. Under a cap no optional host copy of weights is made past it, and
+        idle copies give way to work that must allocate. It does not limit that work: a
+        backend that was never given a budget with `resize_budget` holds the blocks it
+        streams on the host while it runs, whatever the cap. Call `resize_budget` to have
+        a backend stage those blocks from the checkpoint and keep copies only within the
+        cap."""
         if hasattr(self._lib, "dk_host_ram_pool_set_cap_bytes"):
             self._lib.dk_host_ram_pool_set_cap_bytes(int(cap_bytes or 0))
 

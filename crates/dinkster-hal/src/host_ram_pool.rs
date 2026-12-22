@@ -295,6 +295,12 @@ impl HostRamPool {
         h.push(holder);
     }
 
+    /// Caps the host bytes the pool counts; `None` or `0` is no cap. Under a cap no optional
+    /// copy is made past it and idle copies give way to required work. It is not a limit on
+    /// required work: on a backend that does not require host grants
+    /// (`CudaBackend::require_host_grants`) a model holds the blocks it streams on the host
+    /// while it runs, whatever the cap. A backend that requires them stages those blocks
+    /// from the checkpoint a block at a time and keeps copies only as the cap allows.
     pub fn set_explicit_cap_bytes(&self, cap: Option<usize>) {
         self.explicit_cap_bytes
             .store(cap.unwrap_or(0), Ordering::Release);

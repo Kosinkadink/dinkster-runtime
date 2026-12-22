@@ -1479,9 +1479,14 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
+                    // A block a WDDM device holds whole is charged to the system's commit
+                    // there already, and a host copy would be charged again for bytes the
+                    // checkpoint can supply. Such a device keeps host copies only of what
+                    // it streams, as an unmanaged load on it does.
+                    let duplicates_device = is_wddm && !parked && !placed[i].1;
                     // Keep room for the next pack even if other processes or mapped
                     // checkpoint pages consumed RAM since the grant was issued.
-                    if arena.shared_host().try_charge_retention() {
+                    if !duplicates_device && arena.shared_host().try_charge_retention() {
                         if placed[i].0 < len {
                             arena.shared_host().try_register_with_tier1(buf.inner());
                         }
