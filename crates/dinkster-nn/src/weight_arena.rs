@@ -41,16 +41,6 @@ const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
 const DEFAULT_SLACK_MIB: usize = 0;
 
-/// What loading blocks onto the device took, for the trace: the bytes loaded, and the
-/// seconds spent producing them on the host (read from the checkpoint and packed, or found
-/// in a host copy) and handing them to the device.
-#[derive(Clone, Copy, Default)]
-struct LoadTimes {
-    bytes: usize,
-    host_s: f64,
-    device_s: f64,
-}
-
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -236,9 +226,6 @@ pub(crate) struct WeightArena {
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
     /// ends of a pass, which slows it slightly.
     trace: Option<std::time::Instant>,
-    /// Under `DK_ARENA_TRACE=1`: what loading blocks has taken since the placement in
-    /// progress began.
-    loading: std::cell::Cell<LoadTimes>,
     /// Bytes copied while streaming by operation: queued before the operation that reads
     /// them was announced, and queued when it was. Then what the trace has reported of each.
     copied_ahead: std::cell::Cell<usize>,
@@ -537,7 +524,6 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
-            loading: std::cell::Cell::new(LoadTimes::default()),
             stage_ceiling: None,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
@@ -1043,17 +1029,6 @@ impl WeightArena {
         staged: bool,
         mut copy: impl FnMut(&[u8], bool) -> Result<()>,
     ) -> Result<()> {
-        let began = self.trace.map(|_| std::time::Instant::now());
-        let mut device_s = 0.0f64;
-        let mut copy = |src: &[u8], pinned: bool| {
-            if began.is_none() {
-                return copy(src, pinned);
-            }
-            let t = std::time::Instant::now();
-            let copied = copy(src, pinned);
-            device_s += t.elapsed().as_secs_f64();
-            copied
-        };
         // Never block a Rayon worker that the checkpoint reader needs.
         let pieces = if cfg!(windows)
             && from == 0
@@ -1067,13 +1042,6 @@ impl WeightArena {
         };
         for piece in pieces {
             copy(piece.as_slice(), piece.is_registered())?;
-        }
-        if let Some(began) = began {
-            let mut times = self.loading.get();
-            times.bytes += to.saturating_sub(from);
-            times.host_s += began.elapsed().as_secs_f64() - device_s;
-            times.device_s += device_s;
-            self.loading.set(times);
         }
         Ok(())
     }
@@ -1625,22 +1593,6 @@ impl WeightArena {
                         is_wddm,
                     )
                 });
-            if self.trace.is_some() {
-                let refused = unplaced.refused.is_some();
-                self.trace_placement(format_args!(
-                    "placing in {} MiB {} at attempt {}{}, and the {} MiB resident before it {}: {:#}",
-                    cur_avail >> 20,
-                    if refused { "was refused by the device" } else { "failed" },
-                    attempt + 1,
-                    if refused { " before anything was read for it" } else { "" },
-                    self.held_bytes() >> 20,
-                    match next {
-                        Some(next) => format!("stay while it is placed in {} MiB", next >> 20),
-                        None => "leave the device".to_string(),
-                    },
-                    unplaced.error
-                ));
-            }
             let Some(next) = next else {
                 self.park_unplaced();
                 return Err(unplaced.error);
@@ -1736,10 +1688,6 @@ impl WeightArena {
     /// `plan` is still resident and holds its weights, nothing else of a block is mapped,
     /// and no ring is behind the tails: the caller places again or parks.
     fn apply(&mut self, plan: Plan, avail_bytes: usize) -> std::result::Result<(), Unplaced> {
-        let began = self.trace.map(|_| std::time::Instant::now());
-        let held_before = self.held_bytes();
-        let read_before = began.map_or(0, |_| HostRamPool::global().stats().tier2_reloaded_bytes);
-        self.loading.set(LoadTimes::default());
         let old_res_prefix = self.resident_prefix();
         let old_by_op = self.by_op.is_some();
         let n = self.dev.len();
@@ -1831,28 +1779,22 @@ impl WeightArena {
                 needed_host.push((i, from, need_end));
             }
         }
-        let left_s = began.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let ring_pages = plan.ring_pages;
         // The device says here whether it has the memory, before any block is read or
         // packed for it: a placement refused at its last page has then read nothing.
-        let mapping = began.map(|_| std::time::Instant::now());
         let mapped = (0..n)
             .try_for_each(|i| self.map_prefix(i, target[i]))
             .and_then(|()| self.place_tails(plan));
-        let map_s = mapping.map_or(0.0, |t| t.elapsed().as_secs_f64());
         if let Err(error) = mapped {
             let refused = self.refused(error);
             self.unmap_placement(&before);
             return Err(refused);
         }
-        let waited_s = match self.load_placed(&before, needed_host) {
-            Ok(waited_s) => waited_s,
-            Err(error) => {
-                self.unmap_placement(&before);
-                return Err(Unplaced::failed(error));
-            }
-        };
-        if let Some(began) = began {
+        if let Err(error) = self.load_placed(&before, needed_host) {
+            self.unmap_placement(&before);
+            return Err(Unplaced::failed(error));
+        }
+        if self.trace.is_some() {
             let resident: usize = self.prefix.iter().sum();
             eprintln!(
                 "weight arena residency for {} MiB: {} MiB resident, ring {} MiB",
@@ -1860,25 +1802,6 @@ impl WeightArena {
                 resident >> 20,
                 (ring_pages * self.page) >> 20
             );
-            let loaded = self.loading.get();
-            self.trace_placement(format_args!(
-                "placed in {} MiB, holding {} MiB before and {} MiB resident after, in {:.0} ms: {:.0} ms for what left, {:.0} ms mapping, {} MiB loaded with {:.0} ms producing it on the host and {:.0} ms handing it to the device, {:.0} ms waiting for the device; {} MiB read from checkpoints meanwhile",
-                avail_bytes >> 20,
-                held_before >> 20,
-                resident >> 20,
-                began.elapsed().as_secs_f64() * 1e3,
-                left_s * 1e3,
-                map_s * 1e3,
-                loaded.bytes >> 20,
-                loaded.host_s * 1e3,
-                loaded.device_s * 1e3,
-                waited_s * 1e3,
-                HostRamPool::global()
-                    .stats()
-                    .tier2_reloaded_bytes
-                    .saturating_sub(read_before)
-                    >> 20,
-            ));
         }
         // As above: placed weights are merged, a parked arena's are not.
         self.parked = false;
@@ -1892,12 +1815,12 @@ impl WeightArena {
 
     /// Reads what a placement mapped of each block beyond `before`, queues it onto the
     /// device, and waits until the device holds it. `needed_host` is what the host has to
-    /// hold of each block for that and for the tails. Returns the seconds spent waiting.
+    /// hold of each block for that and for the tails.
     fn load_placed(
         &mut self,
         before: &[usize],
         mut needed_host: Vec<(usize, usize, usize)>,
-    ) -> Result<f64> {
+    ) -> Result<()> {
         let n = self.dev.len();
         // A block the device is about to hold whole needs the host only on its way there.
         // Host copies of such blocks are read side by side, and stay, while the pool has
@@ -1933,14 +1856,13 @@ impl WeightArena {
                 grew_any = true;
             }
         }
-        let waiting = std::time::Instant::now();
         if grew_any {
             self.backend.sync_dma()?;
         }
         if !through_staging.is_empty() {
             self.staged.get_mut().unwrap().take();
         }
-        Ok(waiting.elapsed().as_secs_f64())
+        Ok(())
     }
 
     /// A placement the device refused memory for, read while what the placement did map is
@@ -1993,21 +1915,6 @@ impl WeightArena {
                 }
             }
         }
-    }
-
-    /// Whether `DK_ARENA_TRACE=1` asked for the trace.
-    pub(crate) fn traces(&self) -> bool {
-        self.trace.is_some()
-    }
-
-    /// One line of the `DK_ARENA_TRACE=1` trace of where this model's weights are placed
-    /// and why. It names the model by the size of its weights, and the time of day in
-    /// seconds so the line can be set beside what the caller logged.
-    pub(crate) fn trace_placement(&self, what: std::fmt::Arguments<'_>) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        eprintln!("weight arena of {} MiB at {now:.3}: {what}", self.total_bytes() >> 20);
     }
 
     #[inline]
@@ -2147,16 +2054,6 @@ impl WeightArena {
         };
         self.yielding = false;
         drop(hold);
-        if self.trace.is_some() {
-            self.trace_placement(format_args!(
-                "asked for {} MiB by another holder of the device{}: gave {} MiB{}, holds {} MiB",
-                bytes >> 20,
-                if idle { " while idle" } else { "" },
-                freed >> 20,
-                if in_place { " without reading or copying" } else { "" },
-                self.held_bytes() >> 20
-            ));
-        }
         if in_place && freed == 0 {
             return 0;
         }
@@ -2189,12 +2086,6 @@ impl WeightArena {
         } else {
             self.park().unwrap_or(0)
         };
-        if self.trace.is_some() {
-            self.trace_placement(format_args!(
-                "gave way to another holder of the device: all {} MiB left",
-                freed >> 20
-            ));
-        }
         // The asker gets the LoRA factors and the merge scratch along with the weights.
         if let Some(ctrl) = self.static_lora.as_mut() {
             freed += ctrl.release_scratch();
