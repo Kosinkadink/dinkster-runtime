@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::shared_host::{
-    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights,
+    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights, StagedCopy,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -1009,9 +1009,18 @@ impl WeightArena {
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         if staged {
-            let owner = (!self.yielding && self.prefix[i] < self.dev[i].1)
-                .then_some(self.backend.as_ref());
-            return self.host.staged_slices(i, from, to, &self.staged, owner, upload);
+            // An arena that is giving memory back keeps nothing. Otherwise a block it
+            // streams is read whole to be kept, and one the device holds whole is kept
+            // when it was read whole anyway: it then comes back from the host the next
+            // time it has left the device.
+            let keep = if self.yielding {
+                StagedCopy::Dropped
+            } else if self.prefix[i] < self.dev[i].1 {
+                StagedCopy::ReadWholeToKeep
+            } else {
+                StagedCopy::KeptWhenWhole
+            };
+            return self.host.staged_slices(i, from, to, &self.staged, keep, upload);
         }
         self.host.host_slices(i, from, to)
     }
@@ -1218,8 +1227,7 @@ impl WeightArena {
     }
 
     /// Queues the load of bytes `from..to` of block `i`, which are mapped, read from the
-    /// checkpoint through the staging buffer: the host keeps no copy of a block the device
-    /// holds whole.
+    /// checkpoint through the staging buffer, for a block the pool had no room to copy.
     fn load_through_staging(&self, i: usize, from: usize, to: usize) -> Result<()> {
         self.load_on_stream(i, from, to, self.backend.dma_stream(), true)
     }
@@ -1827,9 +1835,9 @@ impl WeightArena {
         let n = self.dev.len();
         // A block the device is about to hold whole needs the host only on its way there.
         // Host copies of such blocks are read side by side, and stay, while the pool has
-        // room for them. The others are read one after another through the staging buffer
-        // and leave no copy, so a model that comes back to the device is not held on the
-        // host as well meanwhile.
+        // room for them. The others are read one after another through the staging buffer,
+        // so a model that comes back to the device is not held on the host as well
+        // meanwhile; one of them leaves a copy only if room for it has appeared since.
         let mut through_staging: Vec<usize> = Vec::new();
         if !needed_host.is_empty() && !self.stages_blocks() {
             let whole: Vec<(usize, usize, usize)> = needed_host

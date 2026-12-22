@@ -1540,10 +1540,17 @@ impl BlockStreamer {
                 // grant for device weights that a later stage may displace.
                 let (streamed, resident): (Vec<_>, Vec<_>) =
                     (0..num_blocks).partition(|&i| placed[i].1);
-                for i in streamed.into_iter().chain(resident) {
+                let order: Vec<usize> = streamed.into_iter().chain(resident).collect();
+                // The buffer the next block is packed in, once it has been made so that
+                // the block before it could keep its own.
+                let mut next_buf: Option<AccountedHostBuffer> = None;
+                for (at, &i) in order.iter().enumerate() {
                     let cap = block_caps_bytes[i];
                     backend.check_cancelled()?;
-                    let mut buf = AccountedHostBuffer::for_repack(cap)?;
+                    let mut buf = match next_buf.take() {
+                        Some(buf) => buf,
+                        None => AccountedHostBuffer::for_repack(cap)?,
+                    };
                     let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap]);
                     let spec = pack_into_pinned(i, &mut sw)?;
                     block_ops.lock().unwrap()[i] = sw.take_ops();
@@ -1555,18 +1562,29 @@ impl BlockStreamer {
                     } else {
                         arena.copy_block_in(i, &buf.as_slice()[..len], backend.dma_stream(), false)?;
                     }
-                    // A block a WDDM device holds whole is charged to the system's commit
-                    // there already, and a host copy would be charged again for bytes the
-                    // checkpoint can supply. Such a device keeps host copies only of what
-                    // it streams, as an unmanaged load on it does.
-                    let duplicates_device = is_wddm && !parked && !placed[i].1;
-                    // Keep room for the next pack even if other processes or mapped
-                    // checkpoint pages consumed RAM since the grant was issued.
-                    if !duplicates_device && arena.shared_host().try_charge_retention() {
-                        if placed[i].0 < len {
-                            arena.shared_host().try_register_with_tier1(buf.inner());
+                    // The buffer a block was packed in stays as its host copy while the
+                    // pool has room, so the block comes back from the host once it has
+                    // left the device. A copy of a block the device holds whole is not
+                    // page-locked and displaces no other model's copy. Keep room for the
+                    // next pack even if other processes or mapped checkpoint pages
+                    // consumed RAM since the grant was issued.
+                    let duplicates_device = !parked && !placed[i].1;
+                    if arena.shared_host().try_charge_retention(duplicates_device) {
+                        // Packing the next block is required work and this copy is not:
+                        // the buffer is handed over only once the next block has its own.
+                        let spare = match order.get(at + 1) {
+                            Some(&next) => {
+                                AccountedHostBuffer::for_repack(block_caps_bytes[next]).map(Some)
+                            }
+                            None => Ok(None),
+                        };
+                        if let Ok(spare) = spare {
+                            next_buf = spare;
+                            if placed[i].0 < len {
+                                arena.shared_host().try_register_with_tier1(buf.inner());
+                            }
+                            arena.shared_host().set_accounted_block(i, len, buf);
                         }
-                        arena.shared_host().set_accounted_block(i, len, buf);
                     }
                     packed.push((i, spec, None));
                     note_packed(len);
@@ -4987,9 +5005,13 @@ mod tests {
         let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
         peer.apply_static_lora_merge(Some(StaticLoraStorageMode::OnArrival), &[hook], Some(&base))?;
         check(&mut peer, [4.0, 7.0])?;
+        // What the host holds is the base it read on the way to the device.
+        let held = host.held_host_bytes();
         peer.park_to_pinned_host()?;
-        assert_eq!(host.held_host_bytes(), 0);
+        assert_eq!(host.held_host_bytes(), held);
         check(&mut peer, [4.0, 7.0])?;
+        // With no copy of the base on the host, taking the adapter off reads the file.
+        host.evict_host_to_disk(usize::MAX);
         let missing = dir.join("missing.safetensors");
         std::fs::rename(&base, &missing)?;
         assert!(peer.apply_static_lora_merge(None, &[], Some(&base)).is_err());
