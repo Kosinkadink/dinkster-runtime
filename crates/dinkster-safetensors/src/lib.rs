@@ -528,9 +528,10 @@ impl SafetensorsFile {
         start..start + self.mmap.len()
     }
 
-    /// Bytes that readers have copied out of this file's tensors of 64 KiB and more
-    /// (`read_mapped_bytes_direct`) since it was opened, through this or any other mapping
-    /// of it open at the same time. Linux and Windows; 0 elsewhere.
+    /// Bytes that `read_mapped_bytes_direct` has delivered out of this file's tensors of
+    /// 64 KiB and more since it was opened, through this or any other mapping of it open at
+    /// the same time. A read that fails delivers nothing and is not counted: its caller
+    /// copies those bytes from the mapping. Linux and Windows; 0 elsewhere.
     pub fn reader_copied_bytes(&self) -> u64 {
         self.mapping_use.as_ref().map_or(0, |used| {
             used.reader_copied_bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -2282,6 +2283,37 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// The bytes readers are counted to have copied out of a file are those a read
+    /// delivered. A read that fails counts nothing and leaves the copy to its caller.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_read_that_fails_is_not_counted_as_copied() {
+        let dir = std::env::temp_dir().join(format!("dk_failed_read_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..(1usize << 20) + 5).map(|j| (j * 13 + j / 4093) as u8).collect();
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+            write_raw_safetensors(&path, &[], &[entry]).unwrap();
+            (SafetensorsFile::open(&path).unwrap(), path)
+        };
+        let (read, read_path) = open("read.safetensors");
+        let mut dst = vec![0u8; data.len()];
+        assert!(read_mapped_bytes_direct(&mut dst, read.bytes("w").unwrap()));
+        assert_eq!(dst, data);
+        assert_eq!(read.reader_copied_bytes(), data.len() as u64);
+
+        // A file that is gone by its first read cannot be opened for it.
+        let (gone, gone_path) = open("gone.safetensors");
+        std::fs::remove_file(&gone_path).unwrap();
+        assert!(!read_mapped_bytes_direct(&mut dst, gone.bytes("w").unwrap()));
+        assert_eq!(gone.reader_copied_bytes(), 0);
+
+        drop((read, gone));
+        std::fs::remove_file(&read_path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
     /// come from the disk directly or from the file cache, at offsets and lengths that are
     /// not multiples of a disk block, up to the last byte of the file.
@@ -2647,8 +2679,8 @@ struct MappingUse {
     /// (`read_mapped_bytes_direct`).
     #[cfg_attr(not(unix), allow(dead_code))]
     reader_fetched_bytes: std::sync::atomic::AtomicU64,
-    /// Bytes readers copied out of the file with `read_mapped_bytes_direct`, however they
-    /// were delivered.
+    /// Bytes `read_mapped_bytes_direct` delivered to readers, from the disk or the file
+    /// cache. Bytes a failed read left to a copy out of the mapping are not counted.
     reader_copied_bytes: std::sync::atomic::AtomicU64,
     /// File offset where the tensor handed out last ends.
     last_handed_out_end: std::sync::atomic::AtomicU64,
@@ -2764,9 +2796,12 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
                 .then(|| (m.file.clone(), offset, m.used.clone()))
         });
         range.is_some_and(|(file, offset, used)| {
-            used.reader_copied_bytes
-                .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            file.read(dst, offset)
+            let read = file.read(dst, offset);
+            if read {
+                used.reader_copied_bytes
+                    .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            read
         })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -2979,14 +3014,22 @@ mod direct_read {
             return false;
         };
         let file_off = addr - mapping_addr;
-        mapping
-            .reader_copied_bytes
-            .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        // Only bytes a read delivered count as copied: what a failed read leaves to a copy
+        // out of the mapping does not.
+        let copied = |bytes: usize| {
+            mapping
+                .reader_copied_bytes
+                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        };
         if src.len() < CHUNK {
             // Too short for a request past the file cache: read through the cache, which the
             // system reads ahead into. The caller's copy out of the mapping would bring the
             // same pages into this process as well.
-            return read_cached(&mapping, file_off, dst);
+            let read = read_cached(&mapping, file_off, dst);
+            if read {
+                copied(src.len());
+            }
+            return read;
         }
         let Some(file) = direct_file(&mapping) else {
             return false;
@@ -3002,7 +3045,9 @@ mod direct_read {
             .for_each(|(i, (d, s))| {
                 let off = file_off + i * CHUNK;
                 let direct = !in_file_cache(s) && read_chunk(file, off, d);
-                if !direct && !read_cached(&mapping, off, d) {
+                if direct || read_cached(&mapping, off, d) {
+                    copied(d.len());
+                } else {
                     d.copy_from_slice(s);
                 }
             });
