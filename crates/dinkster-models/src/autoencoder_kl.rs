@@ -1669,8 +1669,9 @@ impl AutoencoderKlEngine {
 
     /// Decodes host `z_nchw` (`[n, z_channels, h_lat, w_lat]` raw space OR `[n, 128, h_p, w_p]`
     /// `Flux.2` `bn`-normalized `2x2`-patchified space) into host NCHW `F32` `[n, out_ch, H_px, W_px]`
-    /// in `[-1, 1]`, automatically switching to ComfyUI 3-pass aspect-jittered overlap-feathered tiling
-    /// whenever estimated peak VMM scratch exceeds safe free physical VRAM.
+    /// in `[-1, 1]` as one full frame. How much device memory is free decides where weights
+    /// are and never what is decoded: blended tiles are a different image, so tiles are
+    /// decoded only by `decode_nchw_tiled_f32`.
     pub fn decode_nchw_f32(
         &mut self,
         z_nchw: &[f32],
@@ -1683,41 +1684,13 @@ impl AutoencoderKlEngine {
             if z_nchw.len() == n * ext_c * h_lat * w_lat {
                 let z_unpatched =
                     bn.denormalize_and_unpatchify(z_nchw, n, self.decoder.z_channels, h_lat, w_lat);
-                return self.decode_nchw_raw_or_auto_tiled_f32(
+                return self.decode_nchw_raw_untiled_f32(
                     &z_unpatched,
                     n,
                     h_lat * bn.patch_size,
                     w_lat * bn.patch_size,
                 );
             }
-        }
-        self.decode_nchw_raw_or_auto_tiled_f32(z_nchw, n, h_lat, w_lat)
-    }
-
-    fn estimate_decode_scratch_bytes(&self, n: usize, h_lat: usize, w_lat: usize) -> usize {
-        let scale = 1usize << self.decoder.up_stages.len().saturating_sub(1);
-        let max_hw = (h_lat * scale) * (w_lat * scale);
-        let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(1) * 512);
-        max_act_elems * 2 * 5 + IM2COL_TILE_CAP_BYTES + n * self.decoder.out_ch * max_hw * 4
-    }
-
-    fn decode_nchw_raw_or_auto_tiled_f32(
-        &mut self,
-        z_nchw: &[f32],
-        n: usize,
-        h_lat: usize,
-        w_lat: usize,
-    ) -> Result<Vec<f32>> {
-        if (h_lat > 64 || w_lat > 64)
-            && ManagedWorkspace::pick(
-                &self.backend,
-                &[
-                    self.estimate_decode_scratch_bytes(n, h_lat, w_lat),
-                    self.estimate_decode_scratch_bytes(n, h_lat.min(64), w_lat.min(64)),
-                ],
-            ) == 1
-        {
-            return self.decode_nchw_raw_tiled_f32(z_nchw, n, h_lat, w_lat, 64, 64, 16);
         }
         self.decode_nchw_raw_untiled_f32(z_nchw, n, h_lat, w_lat)
     }
