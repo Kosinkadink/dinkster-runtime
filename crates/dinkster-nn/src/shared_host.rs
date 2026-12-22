@@ -273,18 +273,6 @@ const RANGE_BLIND_BYTES: usize = 1 << 20;
 /// the block's bytes.
 pub(crate) type StagingCache = Mutex<Option<StagedBlock>>;
 
-/// What becomes of a staged block once its bytes have been handed over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StagedCopy {
-    /// The arena is giving memory back: the block stays in the staging buffer alone.
-    Dropped,
-    /// The device holds the block whole. A request that read all of it leaves the buffer
-    /// it was read into as the block's host copy; a request for part reads that part.
-    KeptWhenWhole,
-    /// The arena streams the block on every pass, so it is read whole to be kept.
-    ReadWholeToKeep,
-}
-
 pub struct DiskBlockRepacker {
     pub stamp: DiskSourceStamp,
     pub repack_fn:
@@ -1008,19 +996,10 @@ impl SharedHostWeights {
 
     /// Whether a block that was just packed may stay as this checkpoint's host copy: the
     /// pool still has room for the next pack beside it. The buffer it was packed in is
-    /// already counted.
-    ///
-    /// Idle copies of other models give way to a copy of bytes the device does not hold.
-    /// A copy that `duplicates_device`, of a block the device holds whole, is of use only
-    /// once the block has left the device: it is kept in room nothing else uses, and never
-    /// costs another model the copy that model would come back from.
-    pub(crate) fn try_charge_retention(&self, duplicates_device: bool) -> bool {
-        let pool = HostRamPool::global();
-        if duplicates_device {
-            pool.optional_room_bytes() >= self.repack_bytes
-        } else {
-            pool.admit_optional(self.repack_bytes, self.id)
-        }
+    /// already counted. Every packed buffer asks this, whatever the device holds of its
+    /// block.
+    pub(crate) fn try_charge_retention(&self) -> bool {
+        HostRamPool::global().admit_optional(self.repack_bytes, self.id)
     }
 
     /// Of the blocks in `reqs` (`(block, from, to)`) whose bytes the host lacks and the
@@ -1064,20 +1043,17 @@ impl SharedHostWeights {
     /// copied its bytes. Never expose it as a pinned asynchronous DMA source.
     /// When a whole block is uploaded during packing, no slices remain to copy.
     ///
-    /// A request for part of a block reads that part from the checkpoint and no more,
-    /// unless the arena streams the block and it can stay in host memory afterwards: then
-    /// it is read whole, once. Later requests for the same block add what they need to the
-    /// same mapping.
+    /// A request for part of a block reads that part from the checkpoint and no more.
+    /// Later requests for the same block add what they need to the same mapping.
     ///
-    /// A block that has been read whole stays as its host copy as `keep` and the pool
-    /// allow: the buffer it was read into is handed over as it is, so a block that leaves
-    /// the device afterwards comes back without its checkpoint being read. The next block
-    /// is packed whether or not this one is kept, so the buffer is handed over only once
-    /// another stands in for it.
+    /// Once all of a block has been read, the buffer it was read into stays as the
+    /// block's host copy when `keep` is set and the pool has room, so the block is not
+    /// read from its checkpoint again. The next block is packed whether or not this one
+    /// is kept, so the buffer is handed over only once another stands in for it.
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &StagingCache,
-        keep: StagedCopy,
+        keep: bool,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
@@ -1128,10 +1104,6 @@ impl SharedHostWeights {
         let pack = |i: usize, sw: &mut SliceBlobWriter<'_>| source.pack(i, sw);
         let whole = from == 0 && to == len;
         let mut upload = upload.filter(|_| whole);
-        // A block that can be kept is worth reading whole: no later pass reads it again.
-        let keepable = unheld
-            && keep == StagedCopy::ReadWholeToKeep
-            && HostRamPool::global().optional_room_bytes() >= self.repack_bytes;
         let buf = &mut tmp.buf.as_mut_slice()[..cap];
         let (written, held, reloaded) = if let Some(upload) = &mut upload {
             let mut remaining = len;
@@ -1148,7 +1120,7 @@ impl SharedHostWeights {
             )?;
             (written, vec![0..written], written)
         } else {
-            let all = whole || keepable || self.packs_whole_blocks.load(Ordering::Acquire);
+            let all = whole || self.packs_whole_blocks.load(Ordering::Acquire);
             let want = if all { 0..len } else { from..to };
             let mut held = have.clone();
             let mut sw = SliceBlobWriter::for_part(buf, 0, want, have).reading(source.mapped());
@@ -1176,10 +1148,7 @@ impl SharedHostWeights {
         // Transfer the staging allocation itself. A competing rank may
         // already have populated this slot while the checkpoint was open.
         let complete = crate::range_is_covered(&held, &(0..len));
-        let kept = complete
-            && unheld
-            && keep != StagedCopy::Dropped
-            && self.try_charge_retention(keep == StagedCopy::KeptWhenWhole);
+        let kept = complete && unheld && keep && self.try_charge_retention();
         // Packing the next block is required work and this copy is not. With no memory
         // for a second buffer this one stays the staging buffer, and nothing is kept.
         if let Some(spare) = kept.then(|| AccountedHostBuffer::for_repack(cap).ok()).flatten() {
@@ -1818,7 +1787,7 @@ mod tests {
 
         let host = new_host(false);
         let staging = StagingCache::default();
-        let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, StagedCopy::Dropped, None).unwrap());
+        let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, false, None).unwrap());
         let start = copied();
         assert_eq!(staged(1, at[3], len), blocks[1][at[3]..]);
         assert_eq!(copied() - start, TENSOR, "the block's last tensor alone");
@@ -1833,7 +1802,7 @@ mod tests {
         assert_eq!(copied() - start, 4 * TENSOR, "the rest of the block, each byte once");
 
         // A reader of staged bytes keeps them as they are while the arena stages others.
-        let kept = host.staged_slices(0, 0, 80 * KIB, &staging, StagedCopy::Dropped, None).unwrap();
+        let kept = host.staged_slices(0, 0, 80 * KIB, &staging, false, None).unwrap();
         assert_eq!(staged(0, at[2], at[3]), blocks[0][at[2]..at[3]]);
         assert_eq!(staged(1, 0, 80 * KIB), blocks[1][..80 * KIB]);
         assert_eq!(bytes(kept), blocks[0][..80 * KIB]);
@@ -1850,10 +1819,10 @@ mod tests {
         let staging = StagingCache::default();
         fails_at.store(3, Ordering::Relaxed);
         let start = copied();
-        assert!(host.staged_slices(0, at[2], len, &staging, StagedCopy::Dropped, None).is_err());
+        assert!(host.staged_slices(0, at[2], len, &staging, false, None).is_err());
         assert_eq!(copied() - start, TENSOR);
         fails_at.store(usize::MAX, Ordering::Relaxed);
-        let read = bytes(host.staged_slices(0, at[2], at[3], &staging, StagedCopy::Dropped, None).unwrap());
+        let read = bytes(host.staged_slices(0, at[2], at[3], &staging, false, None).unwrap());
         assert_eq!(read, blocks[0][at[2]..at[3]]);
         assert_eq!(copied() - start, 2 * TENSOR);
         drop(staging);
@@ -1862,7 +1831,7 @@ mod tests {
         // each part of a block. Once that shows, its blocks are read whole, once each.
         let host = new_host(true);
         let staging = StagingCache::default();
-        let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, StagedCopy::Dropped, None).unwrap());
+        let staged = |i, from, to| bytes(host.staged_slices(i, from, to, &staging, false, None).unwrap());
         assert_eq!(staged(1, at[3], len), blocks[1][at[3]..]);
         assert_eq!(staged(1, at[2], at[3]), blocks[1][at[2]..at[3]]);
         let start = copied();
@@ -1886,15 +1855,14 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
-    /// A block the device holds whole keeps the buffer it was read into as its host copy
-    /// once all of it has been read, and is served from there afterwards. A request for
-    /// part of it still reads that part alone. Nothing is kept for an arena that is giving
-    /// memory back, nothing is kept at the cost of another model's copy, and nothing is
-    /// kept when the system has no second buffer: the next block is then packed through
-    /// the one there is.
+    /// A staged block keeps the buffer it was read into as its host copy once all of it
+    /// has been read, and is served from there afterwards. A request for part of it still
+    /// reads that part alone. Nothing is kept for an arena that is giving memory back,
+    /// nothing is kept without room in the pool, and nothing is kept when the system has
+    /// no second buffer: the next block is then packed through the one there is.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn a_block_read_whole_for_the_device_stays_on_the_host_without_costing_other_work() {
+    fn a_block_read_whole_stays_on_the_host_without_costing_other_work() {
         let _device = dinkster_hal::device_test_guard();
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(None);
@@ -1923,7 +1891,7 @@ mod tests {
             let slices = host.staged_slices(i, from, to, &staging, keep, None).unwrap();
             slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect()
         };
-        let whole = StagedCopy::KeptWhenWhole;
+        let whole = true;
 
         // Part of a block is read alone and kept nowhere but the staging buffer. The rest
         // completes it: each byte was read once, and the host serves it from then on.
@@ -1933,23 +1901,17 @@ mod tests {
         assert_eq!(staged(0, 0, half, whole), block(0)[..half]);
         assert_eq!((copied() - start, host.held_host_bytes()), (len, len));
         assert_eq!(host.registered_pinned_bytes(), 0);
-        assert_eq!(staged(0, 0, len, StagedCopy::Dropped), block(0));
+        assert_eq!(staged(0, 0, len, false), block(0));
         assert_eq!(copied() - start, len);
 
         // An arena that is giving memory back keeps nothing.
-        assert_eq!(staged(1, 0, len, StagedCopy::Dropped), block(1));
+        assert_eq!(staged(1, 0, len, false), block(1));
         assert_eq!(host.held_host_bytes(), len);
 
-        // With no room to spare, a copy of what the device holds is not made at the cost
-        // of the copy an idle model would come back from.
-        let idle = new_host();
-        let idle_staging = StagingCache::default();
-        drop(idle.staged_slices(0, 0, len, &idle_staging, whole, None).unwrap());
-        drop(idle_staging);
-        assert_eq!(idle.held_host_bytes(), len);
+        // The pool has no room: the block is read and not kept.
         pool.set_explicit_cap_bytes(Some(pool.held_bytes()));
         assert_eq!(staged(2, 0, len, whole), block(2));
-        assert_eq!((host.held_host_bytes(), idle.held_host_bytes()), (len, len));
+        assert_eq!(host.held_host_bytes(), len);
         pool.set_explicit_cap_bytes(None);
 
         // With no memory for a second buffer the block is not kept, and the blocks after
@@ -1963,7 +1925,7 @@ mod tests {
         assert_eq!(staged(2, 0, len, whole), block(2));
         assert_eq!(host.held_host_bytes(), 3 * len);
 
-        drop((staging, host, idle, watch));
+        drop((staging, host, watch));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
@@ -2262,7 +2224,7 @@ mod tests {
         let host = control.shared_host_weights().unwrap();
         let staging = Mutex::new(None);
         let mut uploaded = Vec::new();
-        let rest = host.staged_slices(0, 0, block, &staging, StagedCopy::ReadWholeToKeep, Some(&mut |bytes| {
+        let rest = host.staged_slices(0, 0, block, &staging, true, Some(&mut |bytes| {
             uploaded.extend_from_slice(bytes);
             Ok(())
         })).unwrap();
@@ -2273,7 +2235,7 @@ mod tests {
         assert_eq!(base_host.held_host_bytes(), block);
         // The buffer the next block is packed in took the place of the one handed over.
         assert!(staging.lock().unwrap().as_ref().is_some_and(|next| next.held.is_empty()));
-        let cached = host.staged_slices(0, 0, block, &staging, StagedCopy::ReadWholeToKeep, None).unwrap();
+        let cached = host.staged_slices(0, 0, block, &staging, true, None).unwrap();
         assert_eq!(cached[0].as_slice(), uploaded);
         pool.set_explicit_cap_bytes(None);
         drop((base, control));
@@ -2354,8 +2316,7 @@ mod tests {
     /// the pool has room, without page-locking them. It leaves the device with nothing
     /// copied and comes back from those copies with nothing read. Idle, the copies give
     /// way to required work first; the model then comes back from its checkpoint and keeps
-    /// what it reads on the way, as far as there is room. A model that loads beside it
-    /// with no room to spare keeps no copy of what its device holds.
+    /// what it reads on the way, as far as there is room.
     #[test]
     fn a_model_that_left_the_device_comes_back_from_the_copies_its_load_and_return_kept() {
         let _device = dinkster_hal::device_test_guard();
@@ -2424,17 +2385,8 @@ mod tests {
         assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
         assert_eq!((reads(), host.held_host_bytes()), ((3, 3 * block), 3 * block));
 
-        // Off the device, its copies are what it comes back from: a model that loads with
-        // room for its pack alone leaves them, and keeps none of its own.
-        model.park_to_pinned_host().unwrap();
-        room_for(0);
-        let other = load("test.kept_copies.other");
-        let other_host = other.shared_host_weights().unwrap();
-        assert_eq!((other.num_resident(), other_host.held_host_bytes()), (blocks, 0));
-        assert_eq!(host.held_host_bytes(), 3 * block);
-
         pool.set_explicit_cap_bytes(None);
-        drop((other_host, other, host, model));
+        drop((host, model));
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }

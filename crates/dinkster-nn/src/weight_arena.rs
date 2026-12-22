@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::shared_host::{
-    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights, StagedCopy,
+    AccountedHostBuffer, HostSliceHandle, SharedHostActiveGuard, SharedHostWeights,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -1013,18 +1013,9 @@ impl WeightArena {
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         if staged {
-            // An arena that is giving memory back keeps nothing. Otherwise a block it
-            // streams is read whole to be kept, and one the device holds whole is kept
-            // when it was read whole anyway: it then comes back from the host the next
-            // time it has left the device.
-            let keep = if self.yielding {
-                StagedCopy::Dropped
-            } else if self.prefix[i] < self.dev[i].1 {
-                StagedCopy::ReadWholeToKeep
-            } else {
-                StagedCopy::KeptWhenWhole
-            };
-            return self.host.staged_slices(i, from, to, &self.staged, keep, upload);
+            // An arena that is giving memory back keeps nothing. Otherwise a block that
+            // has been read whole may stay on the host, whatever the device holds of it.
+            return self.host.staged_slices(i, from, to, &self.staged, !self.yielding, upload);
         }
         self.host.host_slices(i, from, to)
     }

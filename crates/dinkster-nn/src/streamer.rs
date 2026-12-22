@@ -1550,12 +1550,10 @@ impl BlockStreamer {
                     }
                     // The buffer a block was packed in stays as its host copy while the
                     // pool has room, so the block comes back from the host once it has
-                    // left the device. A copy of a block the device holds whole is not
-                    // page-locked and displaces no other model's copy. Keep room for the
-                    // next pack even if other processes or mapped checkpoint pages
-                    // consumed RAM since the grant was issued.
-                    let duplicates_device = !parked && !placed[i].1;
-                    if arena.shared_host().try_charge_retention(duplicates_device) {
+                    // left the device. Keep room for the next pack even if other
+                    // processes or mapped checkpoint pages consumed RAM since the grant
+                    // was issued.
+                    if arena.shared_host().try_charge_retention() {
                         // Packing the next block is required work and this copy is not:
                         // the buffer is handed over only once the next block has its own.
                         let spare = match order.get(at + 1) {
