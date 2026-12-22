@@ -749,6 +749,14 @@ pub struct AutoencoderKlEngine {
 }
 
 impl AutoencoderKlEngine {
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.weights.mapped_vmm_bytes() + self.scratch.mapped_bytes()
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
             format!(

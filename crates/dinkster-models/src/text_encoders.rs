@@ -616,6 +616,14 @@ pub struct ClipTextEngine {
 }
 
 impl ClipTextEngine {
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.weights.mapped_vmm_bytes() + self.scratch.mapped_bytes()
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn from_safetensors(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         Self::load(backend, st.path())
     }
@@ -1912,6 +1920,10 @@ fn fp8_e4m3_to_f32_clean(b: u8) -> f32 {
 }
 
 impl T5EncoderEngine {
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn num_layers(&self) -> usize {
         self.num_layers
     }
