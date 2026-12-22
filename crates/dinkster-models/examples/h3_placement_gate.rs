@@ -20,6 +20,10 @@
 //! stage at the same budget:
 //! host memory decides whether timestep rows are computed for a schedule or step by step.
 //!
+//! `--rows-after-weights` computes a schedule's rows after the denoiser's weights are on the
+//! device instead of before, so that the rows' first products run on a device the weights
+//! have filled.
+//!
 //! Equal bits prove nothing where a budget placed a stage as the reference did. The report's
 //! `coverage` says of each output whether a budget placed it differently
 //! (`changed_placement`), every comparison ran with the reference's placement
@@ -74,6 +78,8 @@ struct Args {
     window: [usize; 2],
     out: Option<PathBuf>,
     dump: Option<PathBuf>,
+    /// Compute a schedule's timestep rows after the denoiser's weights are loaded.
+    rows_after_weights: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -90,6 +96,7 @@ fn parse_args() -> Result<Args> {
         window: [7, 2],
         out: None,
         dump: None,
+        rows_after_weights: false,
     };
     let list = |v: &str| -> Result<Vec<usize>> {
         v.split(',')
@@ -98,6 +105,10 @@ fn parse_args() -> Result<Args> {
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
+        if flag == "--rows-after-weights" {
+            a.rows_after_weights = true;
+            continue;
+        }
         let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_str() {
             "--qwen" => a.qwen = Some(value()?.into()),
@@ -305,10 +316,15 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             let cond = H3Conditioning::default();
             let t0 = Instant::now();
             // A model told its schedule computes the schedule's timestep rows before it loads
-            // its weights, as the sampler's model does.
+            // its weights, as the sampler's model does, or after them when asked to.
             let schedule = MiniMaxH3Model::expand_sigmas_to_adaln_t_vals(&sigmas);
-            let load = |rows: Option<&[f32]>| {
-                MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, rows, 0)
+            let load = |rows: Option<&[f32]>| -> Result<MiniMaxH3Model> {
+                let before = rows.filter(|_| !a.rows_after_weights);
+                let mut dit = MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, before, 0)?;
+                if let (Some(rows), true) = (rows, a.rows_after_weights) {
+                    dit.prehoist_timesteps(rows)?;
+                }
+                Ok(dit)
             };
             let mut dit = load(Some(&schedule))?;
             eprintln!("  denoiser loaded in {:.1} s", t0.elapsed().as_secs_f64());
@@ -546,6 +562,7 @@ fn main() -> Result<()> {
     let report = json!({
         "reference_budget": budget_name(a.budgets[0]),
         "shape": { "latent_frames": a.shape[0], "latent_height": a.shape[1], "latent_width": a.shape[2], "audio_ticks": a.shape[3] },
+        "schedule_rows": if a.rows_after_weights { "after the weights" } else { "before the weights" },
         "levels": levels,
         "failures": failures,
         "same_placement_as_reference": same_placement,
