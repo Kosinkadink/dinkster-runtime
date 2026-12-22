@@ -31,6 +31,7 @@ use dinkster_nn::{
     BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::SamplerKind;
 use half::bf16;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -209,6 +210,59 @@ fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
         }
     }
     bail!("Checkpoint does not match Flux MMDiT architecture (missing img_in / double_blocks.0)")
+}
+
+/// A Flux.1 latent enters the model as `(z - FLUX1_LATENT_SHIFT) * FLUX1_LATENT_SCALE`
+/// (ComfyUI `latent_formats.Flux`).
+pub const FLUX1_LATENT_SCALE: f32 = 0.3611;
+pub const FLUX1_LATENT_SHIFT: f32 = 0.1159;
+
+/// Width of the CLIP-L pooled vector a Flux.1 prompt carries.
+pub const FLUX1_POOLED_DIM: usize = 768;
+
+/// Whether the checkpoint is a guidance-distilled Flux.1 model (Flux.1 dev and its
+/// fine-tunes), which ComfyUI samples with `ModelSamplingFlux`.
+pub fn is_guidance_distilled_flux1(ckpt_path: impl AsRef<Path>) -> Result<bool> {
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    let Ok(pfx) = detect_flux_prefix(&st) else {
+        return Ok(false);
+    };
+    Ok(st.contains(&format!("{pfx}guidance_in.in_layer.weight"))
+        && st.contains(&format!("{pfx}vector_in.in_layer.weight"))
+        && !st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"))
+        && !st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight")))
+}
+
+/// ComfyUI's `simple` scheduler over the table of `ModelSamplingFlux` at its default shift:
+/// 10000 sigmas `e / (e + 1 / t - 1)` with `e = exp(1.15)`, sampled at `steps` evenly
+/// spaced points from the last one, then zero. The table is computed in `f32` the way
+/// PyTorch divides a scalar by a tensor, as the scalar times the reciprocal, so the
+/// sigmas match ComfyUI's bit for bit.
+fn guidance_distilled_simple_sigmas(steps: usize) -> Vec<f32> {
+    const TABLE_LEN: usize = 10000;
+    let e = 1.15f64.exp() as f32;
+    let sigma = |index: usize| {
+        let t = (index + 1) as f32 / TABLE_LEN as f32;
+        e * (1.0 / (e + (1.0 / t - 1.0)))
+    };
+    let stride = TABLE_LEN as f64 / steps as f64;
+    let mut sigmas: Vec<f32> = (0..steps)
+        .map(|x| sigma(TABLE_LEN - 1 - (x as f64 * stride) as usize))
+        .collect();
+    sigmas.push(0.0);
+    sigmas
+}
+
+/// The sigmas KSampler runs a guidance-distilled Flux.1 model at with the `simple` scheduler.
+pub fn simple_sample_schedule(steps: usize, sampler: SamplerKind) -> Result<Vec<f32>> {
+    if !(1..=1000).contains(&steps) {
+        bail!("Invalid Flux step count");
+    }
+    let sigmas = sampler.schedule(steps, guidance_distilled_simple_sigmas);
+    if sigmas[0] == sigmas[1] {
+        bail!("Flux UniPC needs an extra scheduler interval; use at most 999 steps");
+    }
+    Ok(sigmas)
 }
 
 fn pack_flux_mlp(
@@ -5192,5 +5246,28 @@ impl Drop for FluxMultiGpuEngine {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_schedule_matches_comfyui_model_sampling_flux() {
+        // ComfyUI `simple_scheduler` over `ModelSamplingFlux` at shift 1.15, 7 steps.
+        let expected = [
+            0x3f800000u32,
+            0x3f732c4e,
+            0x3f63391f,
+            0x3f4ee24f,
+            0x3f3402e3,
+            0x3f0eea8b,
+            0x3eb09a67,
+            0,
+        ];
+        let sigmas = simple_sample_schedule(7, SamplerKind::Euler).unwrap();
+        let bits: Vec<u32> = sigmas.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(bits, expected);
     }
 }

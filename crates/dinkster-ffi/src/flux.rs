@@ -1,0 +1,396 @@
+//! Flux.1 text encoding, sampling and decoding for hosts that pass plain host buffers.
+//!
+//! The three stages are the engines the rest of the runtime uses: `ClipTextEngine` and
+//! `T5EncoderEngine`, the universal diffusion engine, and `AutoencoderKlEngine`. Nothing here
+//! takes a memory figure from the caller or reports one for it to plan with.
+
+use crate::{
+    assigned_backends, cstr_to_str, diffusion_handle, set_err, DkBackendHandle, DkDiffusionHandle,
+    DkVaeEngineHandle,
+};
+use anyhow::{bail, ensure, Context, Result};
+use dinkster_models::{
+    flux::{
+        is_guidance_distilled_flux1, simple_sample_schedule, FLUX1_LATENT_SCALE,
+        FLUX1_LATENT_SHIFT, FLUX1_POOLED_DIM,
+    },
+    text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
+    unified::{
+        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, UniversalMultiGpuEngine,
+    },
+};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_samplers::{
+    multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
+    SamplerKind,
+};
+use std::ffi::c_char;
+
+/// ComfyUI pads a Flux T5 prompt to this many tokens (`T5XXLTokenizer(min_length=256)`).
+const T5_MIN_TOKENS: usize = 256;
+
+fn status(result: Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// Returns 1 when this route samples `checkpoint`, 0 when it is some other model, and -1
+/// when the file cannot be read.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_route_supports(checkpoint: *const c_char) -> i32 {
+    match cstr_to_str(checkpoint).and_then(is_guidance_distilled_flux1) {
+        Ok(supported) => i32::from(supported),
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// Opens a guidance-distilled Flux.1 checkpoint on the given backends. The handle is a
+/// diffusion handle: the `dk_diffusion_*` and `dk_mgpu_diffusion_engine_destroy` exports apply.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sampler_create(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    checkpoint: *const c_char,
+) -> *mut DkDiffusionHandle {
+    diffusion_handle(
+        assigned_backends(handles, count).and_then(|backends| {
+            let path = cstr_to_str(checkpoint)?;
+            ensure!(
+                is_guidance_distilled_flux1(path)?,
+                "Expected a guidance-distilled Flux.1 checkpoint"
+            );
+            UniversalMultiGpuEngine::spawn_on_backends(backends, path)
+        }),
+        DiffusionFamilyKind::Flux1,
+    )
+}
+
+/// One prompt: `[rows, 4096]` T5 states, the `[768]` CLIP-L pooled vector, and the
+/// distilled guidance value. Lengths are in f32 elements.
+#[repr(C)]
+pub struct DkFluxPrompt {
+    text: *const f32,
+    text_len: usize,
+    pooled: *const f32,
+    pooled_len: usize,
+    guidance: f32,
+}
+
+unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionConditioning> {
+    ensure!(
+        !prompt.text.is_null() && prompt.text_len > 0 && prompt.text_len % width == 0,
+        "Expected nonempty text rows of width {width}"
+    );
+    ensure!(
+        !prompt.pooled.is_null() && prompt.pooled_len == FLUX1_POOLED_DIM,
+        "Expected a pooled vector of {FLUX1_POOLED_DIM} values"
+    );
+    ensure!(prompt.guidance.is_finite(), "Invalid Flux guidance");
+    Ok(DiffusionConditioning::new(
+        std::slice::from_raw_parts(prompt.text, prompt.text_len).to_vec(),
+        1,
+        prompt.text_len / width,
+        width,
+    )
+    .with_pooled(std::slice::from_raw_parts(prompt.pooled, prompt.pooled_len).to_vec())
+    .with_guidance(prompt.guidance))
+}
+
+/// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
+/// schedule, as KSampler runs it. `latent` receives the result in the VAE's own space.
+/// The cancellation probe may run on the sampling thread until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sample_f32(
+    handle: *mut DkDiffusionHandle,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    positive: &DkFluxPrompt,
+    negative: *const DkFluxPrompt,
+    height: usize,
+    width: usize,
+    latent: *mut f32,
+    latent_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+) -> i32 {
+    status(dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
+        let h = handle.as_mut().context("Null diffusion handle")?;
+        ensure!(
+            h.engine.family_kind() == DiffusionFamilyKind::Flux1,
+            "Expected Flux.1"
+        );
+        ensure!(cfg.is_finite(), "Invalid CFG");
+        let name = cstr_to_str(sampler)?;
+        ensure!(
+            SamplerKind::default_sde_eta(name) == 0.0,
+            "Stochastic samplers require SDE settings"
+        );
+        let report = |event: dinkster_samplers::SamplerProgressEvent| {
+            if let Some(callback) = progress {
+                ensure!(
+                    callback(event.step_idx, event.total_steps),
+                    "Sampling progress callback failed"
+                );
+            }
+            Ok(())
+        };
+        let guider = CFGGuider {
+            progress_cb: Some(&report),
+            cfg_scale: cfg,
+            sampler: SamplerKind::from_name(name)?,
+            ..Default::default()
+        };
+        let sigmas = simple_sample_schedule(steps, guider.sampler)?;
+        let channels = h.engine.out_channels();
+        let shape = [1, channels, height, width];
+        ensure!(
+            !latent.is_null()
+                && latent_len > 0
+                && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(latent_len),
+            "Invalid latent output buffer"
+        );
+        let dim = h.engine.context_dim();
+        let pos = conditioning(positive, dim)?;
+        let neg = if cfg == 1.0 {
+            None
+        } else {
+            Some(conditioning(
+                negative.as_ref().context("Missing negative prompt")?,
+                dim,
+            )?)
+        };
+        let noise = prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
+            .pop()
+            .context("Missing seeded noise")?;
+        let out = h.engine.sample_f32(
+            1,
+            MultiGpuDiffusionMode::Auto,
+            &guider,
+            noise,
+            Vec::new(),
+            DiffusionTensorShape::bchw(1, channels, height, width),
+            0,
+            &sigmas,
+            &pos,
+            neg.as_ref(),
+            &[],
+            &[],
+            |_, _| Ok(()),
+        )?;
+        ensure!(
+            out.final_video_latent.len() == latent_len,
+            "Unexpected sampled latent shape"
+        );
+        let result = std::slice::from_raw_parts_mut(latent, latent_len);
+        for (dst, &z) in result.iter_mut().zip(&out.final_video_latent) {
+            *dst = z / FLUX1_LATENT_SCALE + FLUX1_LATENT_SHIFT;
+        }
+        Ok(())
+    }))
+}
+
+pub struct DkFluxTextEncoderHandle {
+    clip: ClipTextEngine,
+    clip_tokenizer: ClipTokenizer,
+    t5: T5EncoderEngine,
+    t5_tokenizer: T5FastTokenizer,
+}
+
+/// Opens the CLIP-L and T5-XXL encoders a Flux.1 prompt is encoded with.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encoder_create(
+    backend: *const DkBackendHandle,
+    clip_checkpoint: *const c_char,
+    t5_checkpoint: *const c_char,
+) -> *mut DkFluxTextEncoderHandle {
+    let result = (|| -> Result<DkFluxTextEncoderHandle> {
+        let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
+        let clip = ClipTextEngine::load(backend, cstr_to_str(clip_checkpoint)?)?;
+        ensure!(
+            clip.hidden_size() == FLUX1_POOLED_DIM,
+            "Expected a CLIP-L text encoder"
+        );
+        let t5 = T5EncoderEngine::open(backend, cstr_to_str(t5_checkpoint)?)?;
+        if t5.is_umt5() {
+            bail!("Expected a T5-XXL text encoder");
+        }
+        Ok(DkFluxTextEncoderHandle {
+            clip,
+            clip_tokenizer: ClipTokenizer::auto_discover()?,
+            t5,
+            t5_tokenizer: T5FastTokenizer::auto_discover()?,
+        })
+    })();
+    match result {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encoder_destroy(h: *mut DkFluxTextEncoderHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+/// Width of one T5 row.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_width(h: &DkFluxTextEncoderHandle) -> usize {
+    h.t5.hidden_size()
+}
+
+/// Number of T5 rows `prompt` encodes to, or 0 after an error.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_rows(
+    h: &DkFluxTextEncoderHandle,
+    prompt: *const c_char,
+) -> usize {
+    let rows = cstr_to_str(prompt)
+        .and_then(|prompt| h.t5_tokenizer.tokenize_comfy(prompt, T5_MIN_TOKENS))
+        .map(|(tokens, _)| tokens.len());
+    rows.unwrap_or_else(|e| {
+        set_err(&e);
+        0
+    })
+}
+
+/// Writes the `[rows, width]` T5 states and the `[768]` CLIP-L pooled vector of `prompt`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encode(
+    h: *mut DkFluxTextEncoderHandle,
+    prompt: *const c_char,
+    text: *mut f32,
+    text_len: usize,
+    pooled: *mut f32,
+    pooled_len: usize,
+) -> i32 {
+    status((|| -> Result<()> {
+        let h = h.as_mut().context("Null Flux text encoder handle")?;
+        ensure!(
+            !text.is_null() && !pooled.is_null(),
+            "Null text output buffer"
+        );
+        let prompt = cstr_to_str(prompt)?;
+        let (tokens, _) = h.t5_tokenizer.tokenize_comfy(prompt, T5_MIN_TOKENS)?;
+        let states = h
+            .t5
+            .encode_weighted_tokens(&tokens, 1, tokens.len(), None, false)?
+            .hidden_states_f32;
+        ensure!(
+            states.len() == text_len,
+            "Expected a text buffer of {} values",
+            states.len()
+        );
+        let clip = h.clip.encode_prompt(&h.clip_tokenizer, prompt, true)?;
+        ensure!(
+            clip.pooled_f32.len() == pooled_len,
+            "Expected a pooled buffer of {} values",
+            clip.pooled_f32.len()
+        );
+        std::ptr::copy_nonoverlapping(states.as_ptr(), text, text_len);
+        std::ptr::copy_nonoverlapping(clip.pooled_f32.as_ptr(), pooled, pooled_len);
+        Ok(())
+    })())
+}
+
+/// Moves both encoders' weights off the device. Returns the device bytes freed, or
+/// `usize::MAX` after an error.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_text_encoder_park(h: *mut DkFluxTextEncoderHandle) -> usize {
+    let freed = (|| -> Result<usize> {
+        let h = h.as_mut().context("Null Flux text encoder handle")?;
+        Ok(h.clip.park_to_host()? + h.t5.park_to_host()?)
+    })();
+    freed.unwrap_or_else(|e| {
+        set_err(&e);
+        usize::MAX
+    })
+}
+
+/// Writes the `[n, channels, H, W]` shape `[n, z, height, width]` latents decode to.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_vae_image_shape(
+    h: *const DkVaeEngineHandle,
+    n: usize,
+    height: usize,
+    width: usize,
+    shape: &mut [usize; 4],
+) -> i32 {
+    status((|| -> Result<()> {
+        let engine = &h.as_ref().context("Null VAE handle")?.engine;
+        ensure!(
+            !engine.has_patchified_bn(),
+            "Expected a VAE with unpatchified latents"
+        );
+        let scale = engine.external_spatial_scale();
+        *shape = [n, engine.out_channels(), height * scale, width * scale];
+        Ok(())
+    })())
+}
+
+/// Decodes `[n, z, height, width]` latents in the VAE's own space to pixels in `[-1, 1]`.
+/// `image_len` must be the length of the shape `dk_flux_vae_image_shape` reports.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_vae_decode_f32(
+    h: *mut DkVaeEngineHandle,
+    latent: *const f32,
+    n: usize,
+    height: usize,
+    width: usize,
+    image: *mut f32,
+    image_len: usize,
+) -> i32 {
+    status((|| -> Result<()> {
+        let h = h.as_mut().context("Null VAE handle")?;
+        let latent_len = [n, h.engine.z_channels(), height, width]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&len| len > 0)
+            .context("Invalid latent shape")?;
+        ensure!(
+            !latent.is_null() && !image.is_null(),
+            "Null VAE decode buffer"
+        );
+        let pixels = h.engine.decode_nchw_f32(
+            std::slice::from_raw_parts(latent, latent_len),
+            n,
+            height,
+            width,
+        )?;
+        ensure!(
+            pixels.len() == image_len,
+            "Expected an image buffer of {} values",
+            pixels.len()
+        );
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), image, image_len);
+        Ok(())
+    })())
+}
+
+/// Moves the VAE's weights off the device. Returns the device bytes freed, or `usize::MAX`
+/// after an error.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_vae_park(h: *mut DkVaeEngineHandle) -> usize {
+    let freed = h
+        .as_mut()
+        .context("Null VAE handle")
+        .and_then(|h| h.engine.park_to_host());
+    freed.unwrap_or_else(|e| {
+        set_err(&e);
+        usize::MAX
+    })
+}
