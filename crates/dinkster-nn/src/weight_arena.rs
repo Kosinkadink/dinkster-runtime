@@ -1872,20 +1872,28 @@ impl WeightArena {
             return 0;
         }
         // A refit can repack missing blocks even while yielding (for example
-        // when switching to operation paging). Defer to give_way in that case.
+        // when switching to operation paging). Nothing is read from a checkpoint while
+        // memory is given back: an arena whose host lacks blocks gives back only what it
+        // can without reading, and otherwise defers to give_way.
         let mut hold = dinkster_hal::HostWeightHold::default();
+        let mut in_place = false;
         if self.backend.requires_host_grants() {
             let owner: Arc<dyn dinkster_hal::HostWeightOwner> = self.host.clone();
             hold.protect(&owner);
-            if (0..self.dev.len()).any(|i| self.host_start(i) != 0) {
-                return 0;
-            }
+            in_place = (0..self.dev.len()).any(|i| self.host_start(i) != 0);
         }
         self.yielding = true;
-        let freed = self.shrink(bytes).unwrap_or(0);
+        let freed = if in_place {
+            self.shrink_in_place(bytes)
+        } else {
+            self.shrink(bytes).unwrap_or(0)
+        };
         self.yielding = false;
         drop(hold);
-        if !idle && freed > 0 {
+        if in_place && freed == 0 {
+            return 0;
+        }
+        if !idle && freed > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
         // Host copies this model held past the host's budget while it ran go now.
@@ -2154,6 +2162,45 @@ impl WeightArena {
         self.refit(target)?;
         self.backend.sync_dma()?;
         Ok(held.saturating_sub(self.held_bytes()))
+    }
+
+    /// `shrink` for an arena whose host lacks copies of blocks the device holds: gives back
+    /// `bytes` or more only when the smaller placement reads nothing from the checkpoint
+    /// and copies nothing to the host, because each block keeps no more than the device
+    /// holds of it or the host has the rest, and the checkpoint has what leaves. The blocks
+    /// that leave are read from the checkpoint by the pass that next needs them, and the
+    /// others stay where they are. Returns 0 with nothing changed when that cannot be done.
+    fn shrink_in_place(&mut self, bytes: usize) -> usize {
+        if self.by_op.is_some()
+            || self.static_lora.is_some()
+            || !self.host.can_park_without_copy()
+            || self.backend.pool().is_wddm_vram_clamped(&self.backend)
+        {
+            return 0;
+        }
+        let held = self.held_bytes();
+        let target = held.saturating_sub(bytes).max(self.min_bytes());
+        if target >= held {
+            return 0;
+        }
+        let Ok(plan) = self.plan(target) else {
+            return 0;
+        };
+        let reads_nothing = !plan.by_op
+            && (0..self.dev.len()).all(|i| {
+                let to = self.prefix_for(i, plan.tail_pages[i]).min(self.dev[i].1);
+                to <= self.prefix[i] || self.host.holds_range(i, self.prefix[i], to)
+            });
+        if !reads_nothing {
+            return 0;
+        }
+        let moved = self.apply(plan, target).and_then(|()| self.backend.sync_dma());
+        self.staged.get_mut().unwrap().take();
+        if moved.is_err() {
+            // Part way through, the host has nothing to put back: everything goes.
+            self.release_all();
+        }
+        held.saturating_sub(self.held_bytes())
     }
 
     /// Queues the copy of the `k`th tail into the ring. Ring bytes still read by an earlier

@@ -2230,6 +2230,51 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// A model on a backend with a budget holds its blocks on the device and no copy of
+    /// them on the host. Asked for part of its device memory, it gives that much back and
+    /// keeps its other blocks where they are, so only the blocks that left are read from
+    /// the checkpoint again.
+    #[test]
+    fn a_model_with_no_host_copies_gives_back_only_the_device_memory_asked_for() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        // Blocks large enough that the ring a streamed block passes through leaves room
+        // for others to stay.
+        let (blocks, block) = (8usize, 40 << 20);
+        let ckpt = make_temp_ckpt("gives_back_part", blocks, block, 0x61);
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        // Room for the buffer a block is packed in, and for no copy.
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + block));
+        let (_, mut model) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.gives_back_part", &vec![block; blocks], 0, |st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        ).unwrap();
+        let host = model.shared_host_weights().unwrap();
+        assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+        let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
+
+        pool.reset_stats();
+        assert!(be.reclaim_vram(2 * block, true) >= 2 * block);
+        let stayed = model.num_resident();
+        assert!(stayed > 0 && stayed < blocks, "{stayed} of {blocks} blocks stayed on the device");
+        assert_eq!((host.held_host_bytes(), pool.stats().tier2_reload_events), (0, 0));
+        assert_eq!(reference, read_back_all_blocks(&be, &mut model, block).unwrap());
+        assert_eq!(pool.stats().tier2_reload_events, blocks - stayed);
+        pool.set_explicit_cap_bytes(None);
+        drop((host, model));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn two_devices_load_at_once_from_one_pool_and_copies_leave_required_work_its_room() {
         let _device = dinkster_hal::device_test_guard();
