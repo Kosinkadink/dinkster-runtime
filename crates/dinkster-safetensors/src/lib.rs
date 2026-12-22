@@ -521,6 +521,15 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// Bytes that readers have copied out of this file's tensors of 64 KiB and more
+    /// (`read_mapped_bytes_direct`) since it was opened, through this or any other mapping
+    /// of it open at the same time. Linux and Windows; 0 elsewhere.
+    pub fn reader_copied_bytes(&self) -> u64 {
+        self.mapping_use.as_ref().map_or(0, |used| {
+            used.reader_copied_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Evicts cold OS page-cache pages backing `self.mmap` (`MADV_DONTNEED` on Unix;
     /// `VirtualUnlock` working-set trim on Windows). Essential on unified-memory hardware
     /// (`DGX Spark`, `RTX Spark`, `Apple Silicon`, `Strix Halo`) where keeping both the
@@ -2631,6 +2640,9 @@ struct MappingUse {
     /// (`read_mapped_bytes_direct`).
     #[cfg_attr(not(unix), allow(dead_code))]
     reader_fetched_bytes: std::sync::atomic::AtomicU64,
+    /// Bytes readers copied out of the file with `read_mapped_bytes_direct`, however they
+    /// were delivered.
+    reader_copied_bytes: std::sync::atomic::AtomicU64,
     /// File offset where the tensor handed out last ends.
     last_handed_out_end: std::sync::atomic::AtomicU64,
     /// One state per `READ_AHEAD_CHUNK` of the file: `CHUNK_UNREAD`, `CHUNK_READ_AHEAD`, or
@@ -2659,6 +2671,7 @@ impl MappingUse {
             identity,
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
+            reader_copied_bytes: std::sync::atomic::AtomicU64::new(0),
             last_handed_out_end: std::sync::atomic::AtomicU64::new(0),
             chunks: (0..len.div_ceil(READ_AHEAD_CHUNK))
                 .map(|_| std::sync::atomic::AtomicU8::new(CHUNK_UNREAD))
@@ -2740,9 +2753,14 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
         let addr = src.as_ptr() as usize;
         let range = OPEN_MAPPINGS.lock().unwrap().iter().find_map(|m| {
             let offset = addr.checked_sub(m.addr)?;
-            (offset.checked_add(src.len())? <= m.used.len).then(|| (m.file.clone(), offset))
+            (offset.checked_add(src.len())? <= m.used.len)
+                .then(|| (m.file.clone(), offset, m.used.clone()))
         });
-        range.is_some_and(|(file, offset)| file.read(dst, offset))
+        range.is_some_and(|(file, offset, used)| {
+            used.reader_copied_bytes
+                .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            file.read(dst, offset)
+        })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -2954,6 +2972,9 @@ mod direct_read {
             return false;
         };
         let file_off = addr - mapping_addr;
+        mapping
+            .reader_copied_bytes
+            .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if src.len() < CHUNK {
             // Too short for a request past the file cache: read through the cache, which the
             // system reads ahead into. The caller's copy out of the mapping would bring the
