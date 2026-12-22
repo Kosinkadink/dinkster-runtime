@@ -15,7 +15,6 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
 use dinkster_hal::{
     ComputeBackend, CudaBackend, DType, GpuEvent, HostRamPool, HostRamReclaimer, ManagedWorkspace,
-    PinnedHostBuffer,
 };
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
@@ -34,6 +33,7 @@ use dinkster_nn::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
         SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
     },
+    shared_host::AccountedHostBuffer,
     static_lora::{StaticLoraLayerSite, StaticLoraStorageMode},
     window_plan::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
@@ -1867,8 +1867,10 @@ impl AdalnBackend {
         rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
         let AdalnRows { schedule, values } = &mut *rows;
         values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
+        // Rows computed ahead of their step are a copy the run can do without: each step
+        // computes its own when the pool has no room for the schedule's.
         let need = schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES;
-        if HostRamPool::global().compute_tier2_shortfall(need) > 0 {
+        if !HostRamPool::global().admit_optional(need, self.host_holder_id()) {
             return Ok(());
         }
         self.fill_rows(backend, t_vals, values)
@@ -2136,10 +2138,8 @@ impl AdalnBackend {
                     .filter_map(|&t| adaln_cached_key(values, t))
                     .collect();
                 values.retain(|k, row| schedule.contains_key(k) || hits.contains(k) || Arc::strong_count(row) > 1);
-                if HostRamPool::global()
-                    .compute_tier2_shortfall((wanted.len() - hits.len()) * ADALN_ROW_BYTES)
-                    > 0
-                {
+                let missing = (wanted.len() - hits.len()) * ADALN_ROW_BYTES;
+                if !HostRamPool::global().admit_optional(missing, self.host_holder_id()) {
                     values.retain(|k, row| hits.contains(k) || Arc::strong_count(row) > 1);
                 }
                 self.fill_rows(backend, &wanted, values)?;
@@ -2802,7 +2802,7 @@ enum WindowStateStorage {
         buf: ManagedWorkspace,
     },
     HostPinned {
-        slots: Vec<PinnedHostBuffer>,
+        slots: Vec<AccountedHostBuffer>,
     },
 }
 
@@ -7403,7 +7403,7 @@ impl MiniMaxH3Model {
             if win_storage.is_none() {
                 let mut slots = Vec::with_capacity(k_wins);
                 for _ in 0..k_wins {
-                    slots.push(PinnedHostBuffer::alloc(max_s_len * HIDDEN_SIZE * 2)?);
+                    slots.push(AccountedHostBuffer::pinned(max_s_len * HIDDEN_SIZE * 2)?);
                 }
                 win_storage = Some(WindowStateStorage::HostPinned { slots });
             }
@@ -7486,7 +7486,7 @@ impl MiniMaxH3Model {
                     let h_bytes = p.geo.seq_len * HIDDEN_SIZE * 2;
                     self.ws.copy_to_host_async(
                         self.wsl.off_h,
-                        &mut slots[wi].as_mut_slice()[..h_bytes],
+                        &mut slots[wi].inner_mut().as_mut_slice()[..h_bytes],
                         stream,
                     )?;
                     self.backend.sync_compute()?;
@@ -7600,7 +7600,7 @@ impl MiniMaxH3Model {
                         )?;
                         ws.copy_to_host_async(
                             wsl.off_h,
-                            &mut slots[wi].as_mut_slice()[..h_bytes],
+                            &mut slots[wi].inner_mut().as_mut_slice()[..h_bytes],
                             s_ptr,
                         )?;
                         be.sync_compute()

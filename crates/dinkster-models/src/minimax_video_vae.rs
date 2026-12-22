@@ -22,7 +22,8 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_linear, par_copy_bytes, prewarm_linear,
-    BlobSink, BlockStreamer, ExecutionContext, LinearEncoding, LinearScratch, LinearSpec,
+    shared_host::AccountedHostBuffer, BlobSink, BlockStreamer, ExecutionContext, LinearEncoding,
+    LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::f16;
@@ -498,8 +499,6 @@ pub struct MiniMaxVideoVaeDecoder {
     streamer: BlockStreamer,
     ws: ManagedWorkspace,
     last_ws_ptr: usize,
-    pinned_upload: Option<PinnedHostBuffer>,
-    pinned_out: Option<PinnedHostBuffer>,
 }
 
 /// The latent's per-channel mean and deviation, for a checkpoint that does not store them.
@@ -706,8 +705,6 @@ impl MiniMaxVideoVaeDecoder {
             streamer,
             ws: ManagedWorkspace::new(backend),
             last_ws_ptr: 0,
-            pinned_upload: None,
-            pinned_out: None,
         })
     }
 
@@ -1170,7 +1167,7 @@ impl MiniMaxVideoVaeDecoder {
         }
         // The submission must drain before the head lease or staging drops.
         let head_held;
-        let mut temporary = (None, None);
+        let mut staging = (None, None);
         let submission = self.ws.submission();
         let ws = &*submission.workspace;
         head_held = streamer
@@ -1178,20 +1175,10 @@ impl MiniMaxVideoVaeDecoder {
             .context("the ViT VAE decoder's first and last layers are not on the device")?;
         let head_gpu = HeadAddr(head_held[0]);
 
-        // A worker's staging grant ends with this call, even on a failed decode.
-        let (upload, output) = if backend.requires_host_grants() {
-            (&mut temporary.0, &mut temporary.1)
-        } else {
-            (&mut self.pinned_upload, &mut self.pinned_out)
-        };
-        fn staging(slot: &mut Option<PinnedHostBuffer>, bytes: usize) -> Result<&mut PinnedHostBuffer> {
-            if slot.as_ref().is_none_or(|b| b.as_slice().len() < bytes) {
-                *slot = Some(PinnedHostBuffer::alloc(bytes.max(4096))?);
-            }
-            Ok(slot.as_mut().unwrap())
-        }
-        let pinned_upload = staging(upload, upload_blob_bytes)?;
-        let pinned_out = staging(output, total_out_elems * 4)?;
+        // The host pool counts the staging while this call holds it. It ends with the
+        // call, even on a failed decode, as the decoder's transient host demand says.
+        let pinned_upload = AccountedHostBuffer::ensure_pinned(&mut staging.0, upload_blob_bytes)?;
+        let pinned_out = AccountedHostBuffer::ensure_pinned(&mut staging.1, total_out_elems * 4)?;
         {
             let up = pinned_upload.as_mut_slice();
             let put = |up: &mut [u8], abs_off: usize, src: &[u8]| {
