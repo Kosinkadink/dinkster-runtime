@@ -1400,16 +1400,10 @@ impl BlockStreamer {
         let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
             .context("reserving the weight arena's address range")?;
         let num_blocks = block_caps_bytes.len();
-        // Idle models that give up device memory for this one keep host copies only while
-        // those fit beside it. A managed load keeps on the host only what the pool has room
-        // for, so that is all it announces.
-        let host_room = if managed {
-            dinkster_hal::HostRamPool::global().optional_room_bytes()
-        } else {
-            usize::MAX
-        };
-        let _load = dinkster_hal::HostRamPool::global()
-            .begin_load(block_caps_bytes.iter().sum::<usize>().min(host_room));
+        // Managed loads already reserve their staging space. Clear any load announcement
+        // without asking idle models to make room for optional checkpoint copies.
+        let pool = dinkster_hal::HostRamPool::global();
+        let _load = pool.begin_load(if managed { 0 } else { block_caps_bytes.iter().sum() });
         // `DK_LOAD_TRACE=1` prints where a load's time went.
         let trace = (std::env::var("DK_LOAD_TRACE").as_deref() == Ok("1"))
             .then(std::time::Instant::now);
@@ -1440,19 +1434,12 @@ impl BlockStreamer {
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
         let whole_on_host = |i: usize| placed[i] == (0, true);
-        let est_host_need: usize = (0..num_blocks)
-            .map(|i| {
-                let (res, has_tail) = placed[i];
-                if has_tail {
-                    block_caps_bytes[i].saturating_sub(res)
-                } else {
-                    0
-                }
-            })
-            .sum();
-        if est_host_need > 0 {
-            dinkster_hal::HostRamPool::global()
-                .ensure_host_ram_budget(est_host_need.min(host_room), arena.shared_host().id());
+        if !managed {
+            let tails = (0..num_blocks)
+                .filter(|&i| placed[i].1)
+                .map(|i| block_caps_bytes[i].saturating_sub(placed[i].0))
+                .sum();
+            pool.ensure_host_ram_budget(tails, arena.shared_host().id());
         }
         note("mapping device memory and making room on the host");
 
@@ -1461,7 +1448,6 @@ impl BlockStreamer {
         // this one included, which reads its file while the copies are made. A WDDM device
         // page-locks host memory under a quota of its own and keeps to staging buffers.
         let keep_host_copies_of = |indices: &[usize]| -> bool {
-            let pool = dinkster_hal::HostRamPool::global();
             let bytes: usize = indices.iter().map(|&i| block_caps_bytes[i]).sum();
             !is_wddm
                 && pool.compute_tier2_shortfall(bytes.saturating_add(pool.expected_load_bytes())) == 0
@@ -1890,10 +1876,11 @@ impl BlockStreamer {
         }
         note("finishing");
         if trace.is_some() {
+            use dinkster_hal::HostRamReclaimer;
             eprintln!(
                 "weight load of {} MiB ({} MiB on the host, {} MiB read past the file cache):{} total {:.2} s",
                 block_caps_bytes.iter().sum::<usize>() >> 20,
-                (if kept_host_bytes > 0 { kept_host_bytes } else { est_host_need }) >> 20,
+                arena.shared_host().held_host_bytes() >> 20,
                 (dinkster_safetensors::direct_read_bytes() - direct_before) >> 20,
                 traced,
                 last
