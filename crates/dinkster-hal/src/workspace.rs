@@ -71,8 +71,8 @@ pub struct WorkspacePlacement {
 
 /// Scratch in page-locked host memory, for work that keeps on the device only the part it
 /// has in hand and moves the rest by whole copies. It is admitted with the host pool as
-/// memory running work must hold, counted there while it is held, and unlocked and returned
-/// when dropped, after device work queued against it has finished.
+/// memory running work must hold and that the host has room to lock, counted there while it
+/// is held, and unlocked and returned once the device work queued against it has finished.
 pub struct HostWorkspace {
     backend: Arc<CudaBackend>,
     buf: Option<PinnedHostBuffer>,
@@ -81,10 +81,30 @@ pub struct HostWorkspace {
 }
 
 impl HostWorkspace {
+    /// Bytes the system maps and locks for a workspace of `bytes`: a whole number of the
+    /// 2 MiB steps its mapping is made in.
+    fn locked_bytes(bytes: usize) -> usize {
+        bytes.max(1).next_multiple_of(2 << 20)
+    }
+
     fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
         let pool = HostRamPool::global();
-        let counted = PinnedHostBuffer::allocation_bytes(bytes);
+        let counted = Self::locked_bytes(bytes);
+        // Idle copies give way to the admission, and it is counted with every other one
+        // that is live until this returns.
         let admission = pool.admit_required(counted);
+        // Locked pages cannot be paged out, so they are touched only when the host has the
+        // memory and the commit for them beside what running work was admitted to
+        // allocate and has not yet, these bytes among it once. Work that the system can
+        // page out is admitted without this.
+        let short = pool.compute_tier2_shortfall(pool.required_bytes());
+        if short > 0 {
+            bail!(
+                "{} MiB of page-locked host workspace is {} MiB more than the host has room for",
+                counted >> 20,
+                short.div_ceil(1 << 20)
+            );
+        }
         let ram = query_host_ram_info();
         let over = ram
             .pinned_used_bytes
@@ -102,6 +122,7 @@ impl HostWorkspace {
             );
         }
         let buf = Self::locked_pages(bytes)?;
+        let counted = buf.host_mapped_bytes();
         admission.note_allocated(counted);
         pool.note_alloc(counted);
         Ok(Self {
@@ -114,17 +135,16 @@ impl HostWorkspace {
 
     /// Page-locked memory for a workspace that work is waiting for: on ordinary pages,
     /// which take the same time to lock whatever huge pages the system has to hand.
+    ///
+    /// The pages are locked by registering them, which reserves them in the quota of
+    /// locked pages or refuses. A refusal is returned: there is no second way to lock
+    /// them that the quota does not see, and no second mapping is touched.
     fn locked_pages(bytes: usize) -> Result<PinnedHostBuffer> {
-        if bytes >= PinnedHostBuffer::TOUCH_THEN_REGISTER_BYTES {
-            if let Ok(mut buf) = PinnedHostBuffer::alloc_huge_unpinned(bytes) {
-                buf.use_ordinary_pages();
-                buf.touch_on_every_core();
-                if buf.register_cuda().is_ok() {
-                    return Ok(buf);
-                }
-            }
-        }
-        PinnedHostBuffer::alloc(bytes)
+        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes)?;
+        buf.use_ordinary_pages();
+        buf.touch_on_every_core();
+        buf.register_cuda()?;
+        Ok(buf)
     }
 
     fn buf(&self) -> &PinnedHostBuffer {
@@ -175,30 +195,39 @@ impl HostWorkspace {
 }
 
 impl HostWorkspace {
-    /// Ends the work the workspace was for: waits for the device work queued against it and
-    /// returns that work's failure, if it had one. The memory is returned either way.
-    /// Work that succeeded ends here; dropping the workspace instead is for work that has
-    /// failed already, and tells nothing about what was queued.
+    /// Ends the work the workspace was for: waits for the device work queued against it,
+    /// returns its memory, and returns that work's failure if it had one. Work that
+    /// succeeded ends here; dropping the workspace instead is for work that has failed
+    /// already, and tells nothing about what was queued.
+    ///
+    /// When the wait itself fails, nothing says that the device is done with the memory.
+    /// It is then neither unlocked nor unmapped nor taken out of the host pool's count: it
+    /// stays as it is for as long as the process runs.
     pub fn finish(mut self) -> Result<()> {
-        let finished = queued_work_finished(&self.backend);
-        self.release();
-        finished
+        self.end()
     }
 
-    fn release(&mut self) {
-        if self.buf.take().is_some() {
-            HostRamPool::global().note_free(self.counted);
+    fn end(&mut self) -> Result<()> {
+        let Some(buf) = self.buf.take() else {
+            return Ok(());
+        };
+        match queued_work_finished(&self.backend) {
+            Ok(()) => {
+                drop(buf);
+                HostRamPool::global().note_free(self.counted);
+                Ok(())
+            }
+            Err(failed) => {
+                std::mem::forget(buf);
+                Err(failed)
+            }
         }
     }
 }
 
 impl Drop for HostWorkspace {
     fn drop(&mut self) {
-        if self.buf.is_some() {
-            // A copy still queued would read or write memory that is about to be unlocked.
-            let _ = queued_work_finished(&self.backend);
-            self.release();
-        }
+        let _ = self.end();
     }
 }
 
@@ -484,9 +513,9 @@ mod tests {
             const { std::cell::Cell::new(false) };
     }
 
-    /// Whether the mapping that holds `address` was told to stay off huge pages.
+    /// The flags of the mapping that holds `address`, when one does.
     #[cfg(target_os = "linux")]
-    fn huge_pages_are_off(address: usize) -> bool {
+    fn mapping_flags(address: usize) -> Option<Vec<String>> {
         let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;
         for line in maps.lines() {
@@ -503,11 +532,21 @@ mod tests {
             if let Some((start, end)) = bounds {
                 inside = (start..end).contains(&address);
             } else if inside && line.starts_with("VmFlags:") {
-                return line.split_whitespace().any(|flag| flag == "nh");
+                return Some(line.split_whitespace().skip(1).map(String::from).collect());
             }
         }
-        panic!("no mapping holds {address:#x}");
+        None
     }
+
+    /// Whether the mapping that holds `address` was told to stay off huge pages.
+    #[cfg(target_os = "linux")]
+    fn huge_pages_are_off(address: usize) -> bool {
+        mapping_flags(address)
+            .unwrap()
+            .iter()
+            .any(|flag| flag == "nh")
+    }
+
 
     /// `place` passes over a layout the device cannot hold without attempting it, attempts
     /// one it might hold and does not count its refusal, and takes the first that fits. The
@@ -644,18 +683,145 @@ mod tests {
         assert_eq!(ws.mapped_bytes(), 256 * MIB);
         assert_eq!(be.pool().stats().refused, refused);
 
-        // A host workspace that ends its work reports what was queued against it, and
-        // returns its memory whether that failed or not.
+        // A host workspace that ends its work reports what was queued against it. Its
+        // memory is returned when that work finished. When the wait for it failed, the
+        // device may still read or write the memory, which then stays mapped, locked and
+        // counted, whether the workspace was ended or dropped.
         let with_host = [WorkspaceLayout {
             device_bytes: 256 * MIB,
             host_bytes: 16 * MIB,
         }];
-        for fails in [true, false] {
+        let locked = query_host_ram_info().pinned_used_bytes;
+        let mut kept = 0;
+        for (fails, ended) in [(false, true), (false, false), (true, true), (true, false)] {
             let host = ws.place(&with_host).unwrap().host.unwrap();
-            assert_eq!(HostRamPool::global().held_bytes(), held + 16 * MIB);
+            let address = host.buf().as_slice().as_ptr() as usize;
+            assert_eq!(HostRamPool::global().held_bytes(), held + kept + 16 * MIB);
             QUEUED_WORK_FAILS.set(fails);
-            assert_eq!(host.finish().is_err(), fails);
-            assert_eq!(HostRamPool::global().held_bytes(), held);
+            if ended {
+                assert_eq!(host.finish().is_err(), fails);
+            } else {
+                drop(host);
+            }
+            assert!(
+                !QUEUED_WORK_FAILS.get(),
+                "the workspace went without a wait"
+            );
+            kept += if fails { 16 * MIB } else { 0 };
+            assert_eq!(HostRamPool::global().held_bytes(), held + kept);
+            assert_eq!(query_host_ram_info().pinned_used_bytes, locked + kept);
+            #[cfg(target_os = "linux")]
+            if fails {
+                crate::flush_async_host_decommits();
+                assert!(
+                    mapping_flags(address).is_some(),
+                    "memory the device may still use was unmapped"
+                );
+            }
+            let _ = address;
         }
+        // What was kept is the process's from here on; the pool's count says so.
+        assert_eq!(kept, 32 * MIB);
+    }
+
+    /// Puts the host pool's own measure back when a test that set it ends.
+    struct HostRoom;
+
+    impl HostRoom {
+        /// The host has room for `room` bytes more than the pool holds, whatever the
+        /// machine has.
+        fn of(room: usize) -> Self {
+            let pool = HostRamPool::global();
+            pool.set_high_ram(true);
+            pool.set_explicit_cap_bytes(Some(pool.held_bytes() + room));
+            Self
+        }
+    }
+
+    impl Drop for HostRoom {
+        fn drop(&mut self) {
+            let pool = HostRamPool::global();
+            pool.set_explicit_cap_bytes(None);
+            pool.set_high_ram(false);
+            std::env::remove_var("DK_MAX_PINNED_HOST_MIB");
+        }
+    }
+
+    /// A host workspace is locked only when the host has room for it beside what running
+    /// work was admitted to allocate, its own bytes counted once, and only within the
+    /// quota of locked pages. One that is refused for either leaves nothing mapped, locked,
+    /// counted or admitted, and is not locked some other way.
+    #[test]
+    fn a_host_workspace_without_room_or_quota_is_refused_and_leaves_nothing() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2048 * MIB).unwrap();
+        if be.kind() != BackendKind::Cuda {
+            return;
+        }
+        let pool = HostRamPool::global();
+        let mut ws = ManagedWorkspace::new(&be);
+        let layout = [WorkspaceLayout {
+            device_bytes: 32 * MIB,
+            host_bytes: 64 * MIB,
+        }];
+        let held = pool.held_bytes();
+        let required = pool.required_bytes();
+        let locked = query_host_ram_info().pinned_used_bytes;
+        let nothing_left = || {
+            assert_eq!(pool.held_bytes(), held);
+            assert_eq!(pool.required_bytes(), required);
+            assert_eq!(query_host_ram_info().pinned_used_bytes, locked);
+        };
+
+        // Room for exactly the workspace: it fits, counted once.
+        let room = HostRoom::of(64 * MIB);
+        ws.place(&layout).unwrap().host.unwrap().finish().unwrap();
+        nothing_left();
+        // Other work was admitted to allocate 8 MiB of that room and has not yet.
+        let other = pool.admit_required(8 * MIB);
+        let Err(refused) = ws.place(&layout) else {
+            panic!("a host workspace was locked in room that other work was admitted to");
+        };
+        assert!(
+            format!("{refused:#}").contains("more than the host has room for"),
+            "{refused:#}"
+        );
+        assert_eq!(pool.required_bytes(), required + 8 * MIB);
+        drop(other);
+        nothing_left();
+        // One byte less room than the workspace takes.
+        drop(room);
+        let room = HostRoom::of(64 * MIB - 1);
+        assert!(ws.place(&layout).is_err());
+        nothing_left();
+        drop(room);
+
+        // A quota of locked pages with 8 MiB left. The registration refuses, and that is
+        // the error: the pages are not locked by an allocator the quota does not see.
+        let room = HostRoom::of(1024 * MIB);
+        std::env::set_var("DK_MAX_PINNED_HOST_MIB", ((locked >> 20) + 8).to_string());
+        let Err(refused) = HostWorkspace::locked_pages(64 * MIB) else {
+            panic!("pages were locked past the quota");
+        };
+        assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
+        crate::flush_async_host_decommits();
+        nothing_left();
+        // Asked for as a layout, it is refused before its pages are touched.
+        let Err(refused) = ws.place(&layout) else {
+            panic!("a host workspace was locked past the quota");
+        };
+        assert!(
+            format!("{refused:#}").contains("over the quota"),
+            "{refused:#}"
+        );
+        nothing_left();
+        std::env::remove_var("DK_MAX_PINNED_HOST_MIB");
+        ws.place(&layout).unwrap().host.unwrap().finish().unwrap();
+        nothing_left();
+        drop(room);
     }
 }
