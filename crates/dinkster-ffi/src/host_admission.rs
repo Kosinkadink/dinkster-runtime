@@ -84,8 +84,18 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
         (1..=dinkster_hal::multigpu::MAX_WORKGROUP_RANKS).contains(&spec.ranks),
         "invalid rank count for host admission"
     );
-    let demand = demand_of(spec)?;
-    let ranks = spec.ranks;
+    admit_demand(&demand_of(spec)?, spec.ranks, spec.extra, spec.schedule.as_ref(), owners, factors)
+}
+
+/// Admits `ranks` running weights of `demand` beside `extra` bytes of the caller's data.
+fn admit_demand(
+    demand: &HostDemand,
+    ranks: usize,
+    extra: usize,
+    schedule: Option<&ScheduleSpec>,
+    owners: Owners,
+    factors: Owners,
+) -> Result<(DkHostAdmission, [usize; 2])> {
     // A copy the system has paged out is not one the call can count on: it goes before
     // the copies are counted and held, and is packed again from its checkpoint.
     HostRamPool::global().give_up_paged_out();
@@ -101,7 +111,7 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
     let mut weight_hold = None;
     let mut schedule_hold = None;
     let mut staged = 0;
-    let (held, rows) = match &spec.schedule {
+    let (held, rows) = match schedule {
         Some(schedule) if demand.schedule.0 > 0 => {
             let kind = dinkster_samplers::SamplerKind::from_name(&schedule.sampler)?;
             let (hold, request) =
@@ -123,10 +133,14 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
     };
     let (needed, counts_on_copies) = demand.required(ranks, held, held_factors, rows);
     if !counts_on_copies {
-        // Copies the figure does not count on may give way to it.
+        // Copies the figure does not count on may give way to it. The rows a schedule
+        // was credited with stay.
         weight_hold = None;
+        if let Some(hold) = &mut schedule_hold {
+            hold.release_weights();
+        }
     }
-    let required = needed + staged + spec.extra;
+    let required = needed + staged + extra;
     let packing = if counts_on_copies { 0 } else { ranks * demand.largest };
     let admission = DkHostAdmission {
         _weights: weight_hold,
@@ -247,12 +261,49 @@ pub unsafe extern "C" fn dk_host_demand(spec: *const c_char, out: &mut [usize; 8
 mod tests {
     use super::*;
     use dinkster_nn::shared_host::SharedHostWeights;
+    use std::sync::atomic::Ordering;
 
     const MIB: usize = 1 << 20;
 
     fn load(host: &SharedHostWeights, block: usize) {
         let buffer = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(4 * MIB).unwrap();
         host.set_host_block(block, 4 * MIB, buffer);
+    }
+
+    /// Copies the admitted figure does not count on are left free to give way, whether
+    /// or not the call samples. Copies it counts on are held until the call is released.
+    #[test]
+    fn an_admission_holds_only_the_copies_its_figure_counts_on() {
+        let _device = dinkster_hal::device_test_guard();
+        let schedule = ScheduleSpec { steps: 1, sampler: "res_multistep".into() };
+        // The holds on a model with one 4 MiB block on the host while a call is admitted.
+        let holds_during = |demand: HostDemand, schedule: Option<&ScheduleSpec>| {
+            let host = SharedHostWeights::new(&[4 * MIB]);
+            load(&host, 0);
+            let owner: Arc<dyn HostWeightOwner> = host.clone();
+            let (admission, _) =
+                admit_demand(&demand, 1, 0, schedule, vec![owner.clone()], Vec::new()).unwrap();
+            let holds = owner.admission_holds().load(Ordering::Acquire);
+            drop(admission);
+            assert_eq!(owner.admission_holds().load(Ordering::Acquire), 0);
+            holds
+        };
+        for sampled in [false, true] {
+            let schedule = sampled.then_some(&schedule);
+            let demand = |total, streamed, largest| HostDemand {
+                total,
+                streamed,
+                largest,
+                schedule: if sampled { (2 * MIB, MIB) } else { (0, 0) },
+                ..Default::default()
+            };
+            // 96 of 100 MiB are missing and read a block at a time: no copy is counted on.
+            let streaming = demand(100 * MIB, 96 * MIB, 8 * MIB);
+            assert_eq!(holds_during(streaming, schedule), 0, "sampled: {sampled}");
+            // Half of 8 MiB is on the host, and the call needs no more than the other half.
+            let warm = demand(8 * MIB, 4 * MIB, 4 * MIB);
+            assert_eq!(holds_during(warm, schedule), 1, "sampled: {sampled}");
+        }
     }
 
     #[test]
