@@ -15,8 +15,9 @@
 //! A budget of `0` is the whole card. `--dump DIR` writes every stage's output as raw
 //! little-endian `f32`, for comparing against another implementation.
 //!
-//! The `lazy_rows` stage runs the first denoiser pass again on a model that was not told its
-//! schedule, and fails unless it returns the bits of the `denoiser` stage at the same budget:
+//! The `lazy_rows` stage runs the first denoiser pass again on two models of their own, one
+//! told its schedule and one not, and fails unless both return the bits of the `denoiser`
+//! stage at the same budget:
 //! host memory decides whether timestep rows are computed for a schedule or step by step.
 //!
 //! Equal bits prove nothing where a budget placed a stage as the reference did. The report's
@@ -205,6 +206,10 @@ struct Run {
     seconds: BTreeMap<String, f64>,
     /// Stages that did not finish at this budget, and why. The other stages still ran.
     errors: BTreeMap<String, String>,
+    /// The device pool as each of those stages left it.
+    failed_pool: BTreeMap<String, Value>,
+    /// Outputs of this budget that had to equal another output of it and did not.
+    mismatches: Vec<String>,
 }
 
 impl Run {
@@ -215,10 +220,11 @@ impl Run {
         self.outputs.insert(key.to_string(), out);
     }
 
-    fn finish(&mut self, stage: &str, result: Result<()>) {
+    fn finish(&mut self, be: &CudaBackend, stage: &str, result: Result<()>) {
         if let Err(e) = result {
             eprintln!("  {stage}: did not finish: {e:#}");
             self.errors.insert(stage.to_string(), format!("{e:#}"));
+            self.failed_pool.insert(stage.to_string(), pool_json(be));
         }
     }
 }
@@ -276,7 +282,7 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             run.put("text", enc.hidden_states, placed, t0);
             Ok(())
         })();
-        run.finish("text", done);
+        run.finish(&be, "text", done);
     }
 
     // Later stages read the reference budget's text encoding, so that a text encoder that
@@ -298,9 +304,13 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             let attn = AttentionConfig::default();
             let cond = H3Conditioning::default();
             let t0 = Instant::now();
-            let mut dit =
-                MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, Some(&sigmas), 0)?;
-            dit.prehoist_sigmas(&sigmas)?;
+            // A model told its schedule computes the schedule's timestep rows before it loads
+            // its weights, as the sampler's model does.
+            let schedule = MiniMaxH3Model::expand_sigmas_to_adaln_t_vals(&sigmas);
+            let load = |rows: Option<&[f32]>| {
+                MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, rows, 0)
+            };
+            let mut dit = load(Some(&schedule))?;
             eprintln!("  denoiser loaded in {:.1} s", t0.elapsed().as_secs_f64());
             let placement = |dit: &MiniMaxH3Model| {
                 let p = dit.placement();
@@ -360,32 +370,44 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
                 }
             }
             if has("lazy_rows") {
-                // A model that was not told its schedule computes each step's timestep rows
-                // in that step, as a model does when the host has no room for a schedule's
-                // rows. They must be the rows the schedule computes at once.
+                // The first denoiser pass again on two models of their own, after the first
+                // model and its rows are gone. One is told its schedule, as the `denoiser`
+                // stage's model was. The other is told nothing and computes each step's rows
+                // in that step, with its weights on the device, as a model does when the
+                // host has no room for a schedule's rows. Both must return the bits of the
+                // `denoiser` stage: the first shows that a model of its own repeats the pass,
+                // the second that rows computed in their step are the schedule's rows.
                 drop(dit);
-                let t0 = Instant::now();
-                let mut lazy = MiniMaxH3Model::load(&be, dit_path, None, 1.0, 4096, 256, 8, &attn, None, 0)?;
-                let (v, au) = lazy.forward_raw_velocity(
-                    &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigmas[0], &cond, &attn,
-                )?;
-                for (stream, got) in [("video", &v), ("audio", &au)] {
-                    let want = run
-                        .outputs
-                        .get(&format!("denoiser.0.{stream}"))
-                        .context("the lazy_rows stage compares with the denoiser stage")?;
-                    let diff = difference(want, got);
-                    if diff["equal"] != json!(true) {
-                        bail!("{stream} from rows computed in their step differs from the schedule's rows: {diff}");
+                let done = (|| {
+                    for (rows, told) in [("schedule", Some(schedule.as_slice())), ("step", None)] {
+                        let t0 = Instant::now();
+                        let mut model = load(told)?;
+                        let (v, au) = model.forward_raw_velocity(
+                            &refined, &tags, &noise_v, &noise_a, vid_t, lat_h, lat_w, aud_t, sigmas[0], &cond, &attn,
+                        )?;
+                        let placed = placement(&model);
+                        drop(model);
+                        for (stream, got) in [("video", v), ("audio", au)] {
+                            let want = run
+                                .outputs
+                                .get(&format!("denoiser.0.{stream}"))
+                                .context("the lazy_rows stage compares with the denoiser stage")?;
+                            let diff = difference(want, &got);
+                            if diff["equal"] != json!(true) {
+                                run.mismatches.push(format!(
+                                    "lazy_rows.{rows}.{stream} differs from denoiser.0.{stream}: {diff}"
+                                ));
+                            }
+                            run.put(&format!("lazy_rows.{rows}.{stream}"), got, placed.clone(), t0);
+                        }
                     }
-                }
-                let placed = placement(&lazy);
-                run.put("lazy_rows.0.video", v, placed.clone(), t0);
-                run.put("lazy_rows.0.audio", au, placed, t0);
+                    Ok(())
+                })();
+                run.finish(&be, "lazy_rows", done);
             }
             Ok(())
         })();
-        run.finish("denoiser", done);
+        run.finish(&be, "denoiser", done);
     }
 
     if has("audio_decode") {
@@ -397,7 +419,7 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             run.put("audio_decode", wave, placed, t0);
             Ok(())
         })();
-        run.finish("audio_decode", done);
+        run.finish(&be, "audio_decode", done);
     }
 
     if has("video_decode") {
@@ -409,7 +431,7 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             run.put("video_decode", frames, placed, t0);
             Ok(())
         })();
-        run.finish("video_decode", done);
+        run.finish(&be, "video_decode", done);
     }
 
     if has("video_encode") {
@@ -424,7 +446,7 @@ fn run_budget(a: &Args, budget: usize, reference: Option<&Run>) -> Result<Run> {
             run.put("video_encode", latent, placed, t0);
             Ok(())
         })();
-        run.finish("video_encode", done);
+        run.finish(&be, "video_encode", done);
     }
     Ok(run)
 }
@@ -464,13 +486,14 @@ fn main() -> Result<()> {
         let name = budget_name(budget);
         eprintln!("budget: {name}");
         // A stage that does not finish is a failure of its own; the stages that did finish
-        // are still compared.
+        // are still compared. What the reference budget did not finish has nothing to be
+        // compared with and stays `not_compared`.
         let run = run_budget(&a, budget, reference.as_ref()).with_context(|| format!("at {name}"))?;
-        if let (None, Some((stage, e))) = (&reference, run.errors.iter().next()) {
-            bail!("{stage} did not finish at the reference budget of {name}: {e}");
-        }
         for (stage, e) in &run.errors {
             failures.push(format!("{stage} did not finish at {name}: {e}"));
+        }
+        for mismatch in &run.mismatches {
+            failures.push(format!("{mismatch} at {name}"));
         }
         let mut stages = serde_json::Map::new();
         for (key, out) in &run.outputs {
@@ -507,7 +530,12 @@ fn main() -> Result<()> {
             }
             stages.insert(key.clone(), entry);
         }
-        levels.push(json!({ "budget": name, "stages": stages, "did_not_finish": run.errors }));
+        let did_not_finish: BTreeMap<&String, Value> = run
+            .errors
+            .iter()
+            .map(|(stage, e)| (stage, json!({ "error": e, "pool": run.failed_pool[stage] })))
+            .collect();
+        levels.push(json!({ "budget": name, "stages": stages, "did_not_finish": did_not_finish }));
         if reference.is_none() {
             reference = Some(run);
         }

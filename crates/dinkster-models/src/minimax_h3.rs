@@ -52,8 +52,8 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 const HIDDEN_SIZE: usize = 5376;
@@ -1592,7 +1592,10 @@ fn adaln_t_key(t: f32) -> u32 {
 /// reaches the cache through different float arithmetic at warm-up and at each step, and a
 /// value at a rounding boundary would otherwise miss and evaluate every layer again.
 fn adaln_cached_key<V>(cache: &BTreeMap<u32, V>, t: f32) -> Option<u32> {
-    let k = adaln_t_key(t);
+    adaln_key_near(cache, adaln_t_key(t))
+}
+
+fn adaln_key_near<V>(cache: &BTreeMap<u32, V>, k: u32) -> Option<u32> {
     [k, k.wrapping_sub(1), k.wrapping_add(1)]
         .into_iter()
         .find(|c| cache.contains_key(c))
@@ -1660,17 +1663,40 @@ struct AdalnRows {
     values: BTreeMap<u32, Arc<AdalnRow>>,
 }
 
+/// Timestep rows that a live admission counted among the bytes its run must allocate.
+/// The one bank the admission attaches them to computes these without asking the pool
+/// for them a second time and keeps them until the admission ends. Nothing else stands
+/// for an admission there: not the pool's required bytes, and not rows it does not list.
+struct ReservedRows {
+    keys: Vec<u32>,
+}
+
+/// Whether rows for the timesteps `missing` may be added to a bank. Rows in `reserved`
+/// are required work an admission already made room for. The others are a copy the run
+/// can do without, and `room` says whether the pool has room for their bytes.
+fn rows_fit(reserved: &BTreeMap<u32, ()>, missing: &[f32], room: impl FnOnce(usize) -> bool) -> bool {
+    let extra = missing.iter().filter(|&&t| adaln_cached_key(reserved, t).is_none()).count();
+    extra == 0 || room(extra * ADALN_ROW_BYTES)
+}
+
 /// Admission can overlap a different schedule on the same checkpoint. Keep
 /// credited rows in the bank across both schedule changes and pool reclaim.
 #[derive(Default)]
 pub struct H3ScheduleHold {
     weights: dinkster_hal::HostWeightHold,
     rows: Vec<Arc<AdalnRow>>,
+    /// The rows the request counts as missing, and whether a bank has them yet.
+    reserved: Option<Arc<ReservedRows>>,
+    attached: AtomicBool,
     pub projection_bytes: usize,
     pub missing_row_bytes: usize,
 }
 
 impl H3ScheduleHold {
+    /// The rows of the schedule that the row bank among `owners` already has are held, and
+    /// the others are counted in the request and reserved on that bank until the hold
+    /// drops. With no row bank among `owners` the model is not loaded yet: every row is
+    /// counted, and `loaded` reserves them once it is.
     pub fn reserve(
         owners: impl Iterator<Item = Arc<dyn dinkster_hal::HostWeightOwner>>,
         steps: usize,
@@ -1678,32 +1704,65 @@ impl H3ScheduleHold {
         base: usize,
         projections: usize,
     ) -> Result<(Self, usize)> {
-        let keys = MiniMaxH3Model::schedule_keys(steps, sampler)?;
+        let mut absent = MiniMaxH3Model::schedule_keys(steps, sampler)?;
         let mut hold = Self::default();
         let mut held = 0;
         for owner in owners {
             if let Some(bank) = (&*owner as &dyn std::any::Any).downcast_ref::<AdalnBackend>() {
                 if let AdalnData::Unpruned(cache) = &bank.data {
-                    if let Ok(rows) = cache.try_lock() {
-                        hold.rows.extend(keys.iter().filter_map(|k| rows.values.get(k).cloned()));
+                    // One bank computes the call's rows. A second reference to it, or a
+                    // second bank, is credited with nothing and reserves nothing.
+                    if hold.reserved.is_none() {
+                        // The reservation is attached under the lock the bank discards
+                        // rows under, so a row is either held here or reserved there.
+                        let rows = cache.try_lock().ok();
+                        if let Some(rows) = &rows {
+                            hold.rows = absent.iter().filter_map(|k| rows.values.get(k).cloned()).collect();
+                            absent.retain(|k| !rows.values.contains_key(k));
+                        }
+                        hold.reserved = Some(Arc::new(ReservedRows { keys: std::mem::take(&mut absent) }));
+                        hold.attach(bank);
                     }
                     continue;
                 }
             }
             held += hold.weights.protect(&owner);
         }
-        let missing = keys.len() - hold.rows.len();
-        hold.missing_row_bytes = missing * ADALN_ROW_BYTES;
+        let reserved = hold.reserved.get_or_insert_with(|| Arc::new(ReservedRows { keys: absent }));
+        hold.missing_row_bytes = reserved.keys.len() * ADALN_ROW_BYTES;
         let mut request = base.saturating_sub(held) + hold.missing_row_bytes;
-        if missing != 0 {
+        if hold.missing_row_bytes != 0 {
             hold.projection_bytes = projections;
             request += projections;
         }
         Ok((hold, request))
     }
 
+    /// Says that the weights in `owners` are loaded for the call. A hold that found no
+    /// row bank when it was made reserves its rows on the one among them. It does so
+    /// once: a second call, a second reference and a second bank change nothing. Until
+    /// then a bank asks the pool before it computes the rows ahead of their steps.
+    pub fn loaded(&self, owners: &[Arc<dyn dinkster_hal::HostWeightOwner>]) {
+        let bank = owners.iter().find_map(|owner| {
+            (&**owner as &dyn std::any::Any)
+                .downcast_ref::<AdalnBackend>()
+                .filter(|bank| matches!(bank.data, AdalnData::Unpruned(_)))
+        });
+        if let Some(bank) = bank {
+            self.attach(bank);
+        }
+    }
+
+    fn attach(&self, bank: &AdalnBackend) {
+        let Some(reserved) = &self.reserved else { return };
+        if !self.attached.swap(true, Ordering::AcqRel) && !reserved.keys.is_empty() {
+            bank.reserved.lock().unwrap().push(Arc::downgrade(reserved));
+        }
+    }
+
     /// Lets the weight copies give way again, for an admission whose figure does not
-    /// count on them. The rows the hold was credited with stay in the bank.
+    /// count on them. The rows the hold was credited with stay in the bank, and the rows
+    /// it reserved stay reserved.
     pub fn release_weights(&mut self) {
         self.weights = Default::default();
     }
@@ -1719,6 +1778,8 @@ struct AdalnBackend {
     data: AdalnData,
     last_use: AtomicU64,
     admission_holds: AtomicUsize,
+    /// What live admissions reserved on this bank. Locked after the rows, never before.
+    reserved: Mutex<Vec<Weak<ReservedRows>>>,
 }
 
 impl dinkster_hal::HostWeightOwner for AdalnBackend {
@@ -1769,9 +1830,13 @@ impl HostRamReclaimer for AdalnBackend {
         if self.admission_holds.load(Ordering::Acquire) != 0 {
             return 0;
         }
+        let reserved = self.reserved_keys();
         let mut freed = 0;
-        rows.values.retain(|_, row| {
-            if freed >= target || Arc::strong_count(row) > 1 {
+        rows.values.retain(|k, row| {
+            if freed >= target
+                || Arc::strong_count(row) > 1
+                || adaln_key_near(&reserved, *k).is_some()
+            {
                 return true;
             }
             freed += ADALN_ROW_BYTES;
@@ -1810,6 +1875,7 @@ impl AdalnBackend {
             },
             last_use: AtomicU64::new(HostRamPool::global().next_tick()),
             admission_holds: AtomicUsize::new(0),
+            reserved: Mutex::default(),
         })?;
         bank.curve(Some(st))?;
         Ok(bank)
@@ -1861,21 +1927,37 @@ impl AdalnBackend {
         Ok(slot.clone())
     }
 
+    /// The keys of the rows that live admissions reserved on this bank.
+    fn reserved_keys(&self) -> BTreeMap<u32, ()> {
+        let mut live = self.reserved.lock().unwrap();
+        live.retain(|r| r.strong_count() > 0);
+        live.iter().filter_map(Weak::upgrade).flat_map(|r| r.keys.clone()).map(|k| (k, ())).collect()
+    }
+
     fn prehoist(&self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
         let AdalnData::Unpruned(cache) = &self.data else {
             return Ok(());
         };
-        let mut rows = cache.lock().unwrap();
-        rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
-        let AdalnRows { schedule, values } = &mut *rows;
-        values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
-        // Rows computed ahead of their step are a copy the run can do without: each step
-        // computes its own when the pool has no room for the schedule's.
-        let need = schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES;
-        if !HostRamPool::global().admit_optional(need, self.host_holder_id()) {
-            return Ok(());
+        let reserved = self.reserved_keys();
+        let mut missing: Vec<f32> = {
+            let mut rows = cache.lock().unwrap();
+            rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
+            let AdalnRows { schedule, values } = &mut *rows;
+            values.retain(|k, row| {
+                schedule.contains_key(k)
+                    || adaln_key_near(&reserved, *k).is_some()
+                    || Arc::strong_count(row) > 1
+            });
+            schedule.iter().filter(|(k, _)| !values.contains_key(k)).map(|(_, &t)| t).collect()
+        };
+        // Rows no admission counted are computed ahead of their step only when the pool has
+        // room for them: otherwise each step computes its own. The pool asks other holders
+        // to give way while it answers, so the bank is not locked meanwhile.
+        let room = |bytes| HostRamPool::global().admit_optional(bytes, self.host_holder_id());
+        if !rows_fit(&reserved, &missing, room) {
+            missing.retain(|&t| adaln_cached_key(&reserved, t).is_some());
         }
-        self.fill_rows(backend, t_vals, values)
+        self.fill_rows(backend, &missing, &mut cache.lock().unwrap().values)
     }
 
     /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
@@ -1970,24 +2052,35 @@ impl AdalnBackend {
         let mut fraw = Vec::new();
         let mut project = |bi: usize, spec: &LinearSpec, base, be: &CudaBackend| -> Result<()> {
             let cols = if bi < NUM_LAYERS { out_dim } else { fout_dim };
+            // A timestep's row must not depend on which other timesteps are computed with
+            // it: a schedule computes many at once and a step only its own. The quantized
+            // product is exact in integers whatever the number of rows. The library that
+            // multiplies any other projection picks its kernel from the number of rows, and
+            // the kernels round differently, so those run one row at a time.
+            let together = match spec.encoding {
+                dinkster_nn::LinearEncoding::Int8ConvRot { .. } => m_rows,
+                _ => 1,
+            };
             unsafe {
-                exec_linear(
-                    be,
-                    spec,
-                    base,
-                    ws.ptr_offset(off_te),
-                    m_rows,
-                    DType::BF16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_out_bf16),
-                    &scratch,
-                )?;
+                for row in (0..m_rows).step_by(together) {
+                    exec_linear(
+                        be,
+                        spec,
+                        base,
+                        ws.ptr_offset(off_te + row * t_dim * 2),
+                        together,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_out_bf16 + row * cols * 2),
+                        &scratch,
+                    )?;
+                }
                 dinkster_kernels::dk_cast_bf16_to_f32(
                     ws.ptr_offset(off_out_bf16),
                     ws.ptr_offset(off_out_f32) as *mut f32,
@@ -2127,23 +2220,41 @@ impl AdalnBackend {
                 }
             }
             AdalnData::Unpruned(cache) => {
+                // This step's timesteps, as the schedule spells them, and the rows the bank
+                // has for them.
+                let look = |rows: &AdalnRows| {
+                    let wanted: Vec<f32> = unique_t
+                        .iter()
+                        .map(|&t| adaln_cached_key(&rows.schedule, t).map_or(t, |k| rows.schedule[&k]))
+                        .collect();
+                    let hits: Vec<u32> = wanted
+                        .iter()
+                        .filter_map(|&t| adaln_cached_key(&rows.values, t))
+                        .collect();
+                    (wanted, hits)
+                };
+                // Rows of other steps that no admission counted stay only when the pool has
+                // room for them beside the rows this step must compute. The pool asks other
+                // holders to give way while it answers, so the bank is not locked meanwhile.
+                let reserved = self.reserved_keys();
+                let missing: Vec<f32> = {
+                    let rows = cache.lock().unwrap();
+                    let (wanted, _) = look(&rows);
+                    wanted.into_iter().filter(|&t| adaln_cached_key(&rows.values, t).is_none()).collect()
+                };
+                let room = |bytes| HostRamPool::global().admit_optional(bytes, self.host_holder_id());
+                let keep_schedule = rows_fit(&reserved, &missing, room);
                 // Pin the rows through assembly. The pool can ask for memory
                 // while the projection pass allocates its own workspace.
                 let mut rows = cache.lock().unwrap();
+                let (wanted, hits) = look(&rows);
                 let AdalnRows { schedule, values } = &mut *rows;
-                let wanted: Vec<_> = unique_t
-                    .iter()
-                    .map(|&t| adaln_cached_key(schedule, t).map_or(t, |k| schedule[&k]))
-                    .collect();
-                let hits: Vec<_> = wanted
-                    .iter()
-                    .filter_map(|&t| adaln_cached_key(values, t))
-                    .collect();
-                values.retain(|k, row| schedule.contains_key(k) || hits.contains(k) || Arc::strong_count(row) > 1);
-                let missing = (wanted.len() - hits.len()) * ADALN_ROW_BYTES;
-                if !HostRamPool::global().admit_optional(missing, self.host_holder_id()) {
-                    values.retain(|k, row| hits.contains(k) || Arc::strong_count(row) > 1);
-                }
+                values.retain(|k, row| {
+                    (keep_schedule && schedule.contains_key(k))
+                        || hits.contains(k)
+                        || adaln_key_near(&reserved, *k).is_some()
+                        || Arc::strong_count(row) > 1
+                });
                 self.fill_rows(backend, &wanted, values)?;
                 let out_dim = 18 * HIDDEN_SIZE;
                 for (t_slot, &tv) in wanted.iter().enumerate() {
@@ -8406,38 +8517,96 @@ mod tests {
         assert_eq!(bytes(3, SamplerKind::Res3s).unwrap(), 15 * ADALN_ROW_BYTES);
     }
 
-    #[test]
-    fn overlapping_schedule_holds_protect_only_matching_rows_until_release() {
-        let kind = SamplerKind::ResMultistep;
+    /// A row bank of this test's own holding a row for each of `keys`.
+    fn row_bank(keys: &[u32]) -> Arc<AdalnBackend> {
         let mut rows = AdalnRows::default();
-        for key in MiniMaxH3Model::schedule_keys(2, kind).unwrap() {
+        for &key in keys {
             HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
             rows.values.insert(key, Arc::new(AdalnRow {
                 blocks: Vec::new(),
                 final_layer: Vec::new(),
             }));
         }
-        let bank = Arc::new(AdalnBackend {
+        Arc::new(AdalnBackend {
             source: crate::DiskSourceStamp::capture(&std::env::current_exe().unwrap()).unwrap(),
             data: AdalnData::Unpruned(Mutex::new(rows)),
             last_use: AtomicU64::new(0),
             admission_holds: AtomicUsize::new(0),
-        });
+            reserved: Mutex::default(),
+        })
+    }
+
+    /// The model's owners as a caller that names it twice passes them.
+    fn named_twice(bank: &Arc<AdalnBackend>) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        vec![bank.clone(), bank.clone()]
+    }
+
+    #[test]
+    fn overlapping_schedule_holds_protect_only_matching_rows_until_release() {
+        let kind = SamplerKind::ResMultistep;
+        let bank = row_bank(&MiniMaxH3Model::schedule_keys(2, kind).unwrap());
         let reserve = |steps, sampler| {
-            let owner: Arc<dyn dinkster_hal::HostWeightOwner> = bank.clone();
-            H3ScheduleHold::reserve(std::iter::once(owner), steps, sampler, 0, 123).unwrap()
+            H3ScheduleHold::reserve(named_twice(&bank).into_iter(), steps, sampler, 0, 123).unwrap()
         };
         let (full, bytes) = reserve(2, kind);
         assert_eq!(bytes, 0);
+        assert!(bank.reserved_keys().is_empty());
         assert_eq!(reserve(2, SamplerKind::Res2s).1, 123 + 2 * ADALN_ROW_BYTES);
         let (changed, bytes) = reserve(3, kind);
         assert_eq!(bytes, 123 + 4 * ADALN_ROW_BYTES);
+        // Two live holds reserve what either lacks, and each takes its own away.
+        let (other, _) = reserve(2, SamplerKind::Res2s);
+        assert_eq!(bank.reserved_keys().len(), 6);
+        drop(other);
+        assert_eq!(bank.reserved_keys().len(), 4);
         assert_eq!(bank.discard_cached_results(usize::MAX), 0);
         drop(full);
         assert_eq!(bank.discard_cached_results(usize::MAX), 2 * ADALN_ROW_BYTES);
         assert_eq!(reserve(2, kind).1, 123 + 2 * ADALN_ROW_BYTES);
         drop(changed);
+        assert!(bank.reserved_keys().is_empty());
         assert_eq!(bank.discard_cached_results(usize::MAX), 3 * ADALN_ROW_BYTES);
+    }
+
+    #[test]
+    fn rows_an_admission_counted_are_reserved_on_one_bank_and_not_asked_of_the_pool_again() {
+        let kind = SamplerKind::ResMultistep;
+        let timesteps = |steps| -> Vec<f32> {
+            MiniMaxH3Model::schedule_keys(steps, kind).unwrap().iter().map(|&k| k as f32 / 1e6).collect()
+        };
+        let (two, three) = (timesteps(2), timesteps(3));
+        let unasked = |_| -> bool { panic!("the pool was asked about rows an admission counted") };
+        let asked = std::cell::Cell::new(0);
+        let refuse = |bytes| { asked.set(bytes); false };
+        // Two banks of one checkpoint, neither loaded when the call is admitted.
+        let (bank, twin) = (row_bank(&[]), row_bank(&[]));
+        let (mut hold, bytes) = H3ScheduleHold::reserve(std::iter::empty(), 2, kind, 0, 0).unwrap();
+        assert_eq!(bytes, two.len() * ADALN_ROW_BYTES);
+
+        // Until the admission is told of a bank, every row is the pool's to refuse.
+        assert!(!rows_fit(&bank.reserved_keys(), &two, refuse));
+        assert_eq!(asked.get(), two.len() * ADALN_ROW_BYTES);
+
+        // Told twice, of a model named twice, and then of the twin: one reservation.
+        hold.loaded(&named_twice(&bank));
+        hold.loaded(&named_twice(&bank));
+        hold.loaded(&named_twice(&twin));
+        assert_eq!(bank.reserved.lock().unwrap().len(), 1);
+        assert!(twin.reserved_keys().is_empty());
+        let reserved = bank.reserved_keys();
+        // The admission's own rows fit however full the host is.
+        assert!(rows_fit(&reserved, &two, unasked));
+        // Another schedule is asked about the rows this admission did not count, and only those.
+        let extra = three.iter().filter(|&&t| adaln_cached_key(&reserved, t).is_none()).count();
+        assert!(extra > 0 && extra < three.len());
+        assert!(!rows_fit(&reserved, &three, refuse));
+        assert_eq!(asked.get(), extra * ADALN_ROW_BYTES);
+
+        // The rows stay reserved when the weights are let go, and until the hold drops.
+        hold.release_weights();
+        assert!(rows_fit(&bank.reserved_keys(), &two, unasked));
+        drop(hold);
+        assert!(bank.reserved_keys().is_empty());
     }
 
     #[test]

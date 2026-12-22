@@ -62,8 +62,48 @@ struct EncoderSpec {
     quant: Conv2dNhwcSpec,
     /// Pixels per latent position along a side.
     ratio: usize,
-    /// Channels of the widest activation times its area relative to the input tile's.
-    widest_channels: usize,
+}
+
+impl EncoderSpec {
+    /// Frames left of `frames` after the temporal strides.
+    fn output_frames(&self, frames: usize) -> usize {
+        self.layers.iter().fold(frames, |n, layer| match layer {
+            Layer::Down(_, stride) => n.div_ceil(*stride),
+            Layer::Res(_) => n,
+        })
+    }
+
+    /// The most 16-bit values any activation holds while `frames` frames of `rows` by
+    /// `cols` pixels are encoded: every layer's output, and every convolution's input with
+    /// its reflected border.
+    fn widest_activation(&self, frames: usize, rows: usize, cols: usize) -> usize {
+        let (mut n, mut rows, mut cols) = (frames, rows, cols);
+        let mut most = (n * (rows + 2) * (cols + 2) * 3).max(n * rows * cols * self.rgb_channels);
+        for layer in &self.layers {
+            match layer {
+                Layer::Res(block) => {
+                    if let Some(sc) = &block.shortcut {
+                        most = most.max(n * rows * cols * sc.c_out);
+                    }
+                    if let Some((_, conv1, _, conv2)) = &block.body {
+                        let widest_input = conv1.c_in.max(conv2.c_in);
+                        most = most
+                            .max(n * (rows + 2) * (cols + 2) * widest_input)
+                            .max(n * rows * cols * conv1.c_out.max(conv2.c_out));
+                    }
+                }
+                Layer::Down(conv, stride) => {
+                    most = most.max(n * (rows + 1) * (cols + 1) * conv.c_in);
+                    n = n.div_ceil(*stride);
+                    rows /= 2;
+                    cols /= 2;
+                    most = most.max(n * rows * cols * conv.c_out);
+                }
+            }
+        }
+        most.max(n * (rows + 2) * (cols + 2) * self.conv_out.c_in)
+            .max(n * rows * cols * self.conv_out.c_out.max(self.quant.c_out))
+    }
 }
 
 /// Packs RGB and pointwise projections as `[c_out, kt, kh, kw, c_in]`.
@@ -142,8 +182,6 @@ fn pack_encoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<EncoderSp
     };
     let mut layers = Vec::new();
     let mut ratio = 1usize;
-    let mut channels = rgb_channels;
-    let mut widest_channels = channels;
     let mut level = 0;
     while st.contains(&format!("encoder.down.{level}.block.0.conv1.weight"))
         || st.contains(&format!("encoder.down.{level}.block.0.nin_shortcut.weight"))
@@ -172,22 +210,12 @@ fn pack_encoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<EncoderSp
             } else {
                 None
             };
-            if let Some(c) = body
-                .as_ref()
-                .map(|b| b.3.c_out)
-                .or(shortcut.as_ref().map(|s| s.c_out))
-            {
-                channels = c;
-            }
-            // Relative to the input tile, the area at this depth is `1 / ratio^2`.
-            widest_channels = widest_channels.max(channels.div_ceil(ratio * ratio));
             layers.push(Layer::Res(ResBlockSpec { body, shortcut }));
             i += 1;
         }
         let down = format!("encoder.down.{level}.downsample.conv");
         if st.contains(&format!("{down}.weight")) {
             let conv = pack_causal_conv3d_bf16(st, &down, b)?;
-            channels = conv.c_out;
             layers.push(Layer::Down(
                 conv,
                 if matches!(level, 1 | 2) { 2 } else { 1 },
@@ -213,7 +241,6 @@ fn pack_encoder(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<EncoderSp
         conv_out,
         quant,
         ratio,
-        widest_channels,
     })
 }
 
@@ -563,51 +590,59 @@ impl MiniMaxVideoVaeFrameEncoder {
         let out_c = spec.quant.c_out;
         let (lr, lc) = (th / ratio, tw / ratio);
         let align = |x: usize| (x + 255) & !255;
-        // An activation never holds more values than the widest layer over a padded tile.
-        let act_bytes =
-            |n: usize| align(n * (th + 2) * (tw + 2) * spec.widest_channels.max(out_c) * 2);
-        let f32_in = |n: usize| align(n * th * tw * 3 * 4);
-        let f32_out = |n: usize| align(n * lr * lc * out_c * 4);
+        // Three activations are alive at once: an operation reads one and writes another
+        // while a block's input or projection waits to be added to its output.
+        let act_values = spec.widest_activation(count, th, tw);
+        let act_bytes = align(act_values * 2);
+        let f32_in = align(count * th * tw * 3 * 4);
+        let f32_out = align(spec.output_frames(count) * lr * lc * out_c * 4);
         let im2col = align(IM2COL_TILE_CAP_BYTES + 4096);
-        let total = |n: usize| 5 * act_bytes(n) + f32_in(n) + f32_out(n) + im2col;
-        let batch = count;
 
         let held = self.weights.hold_all()?;
-        self.ws.fit(total(batch))?;
+        self.ws.fit(3 * act_bytes + f32_in + f32_out + im2col)?;
         let ws = &self.ws;
         let be: &CudaBackend = &self.backend;
         let stream = be.compute_stream();
         let base = held[0] as *const u8;
-        let off = |i: usize| i * act_bytes(batch);
-        let off_in = 5 * act_bytes(batch);
-        let off_out = off_in + f32_in(batch);
-        let off_im2col = off_out + f32_out(batch);
-        let im2col_ptr = ws.ptr_offset(off_im2col);
+        let off_in = 3 * act_bytes;
+        let off_out = off_in + f32_in;
+        let im2col_ptr = ws.ptr_offset(off_out + f32_out);
+        let read = |i: usize| ws.ptr_offset(i * act_bytes) as *const c_void;
+        // Where an operation writes `values` 16-bit values of activation `i`.
+        let write = |i: usize, values: usize| -> Result<*mut c_void> {
+            ensure!(
+                values <= act_values,
+                "an activation of {values} values does not fit the {act_values} planned"
+            );
+            Ok(ws.ptr_offset(i * act_bytes))
+        };
 
-        // Buffer roles; `a` holds the running activation.
-        let (mut a, mut h, pad, norm, mut short) = (0usize, 1usize, 2usize, 3usize, 4usize);
+        // `a` holds the running activation; `b` and `c` are the other two.
+        let (mut a, mut b, mut c) = (0usize, 1usize, 2usize);
         let mut n = count;
         ws.upload_slice(off_in, tiles, stream)?;
         unsafe {
             dk_cast_f32_to_f16(
                 ws.ptr_offset(off_in) as *const f32,
-                ws.ptr_offset(off(norm)),
+                write(a, n * th * tw * 3)?,
                 (n * th * tw * 3) as i64,
                 stream,
             );
             let (mut rows, mut cols) = (th, tw);
-            // `dst = conv(reflect_pad(src))` for a 3 by 3 convolution of stride 1.
+            // `dst = conv(reflect_pad(src)) + resid` for a 3 by 3 convolution of stride 1.
+            // The padded input goes to `padded`, which may not be `src`, `dst` or `resid`.
             let conv3 = |conv: &CausalConv3dSpec,
                          n: usize,
                          src: usize,
+                         padded: usize,
                          dst: usize,
                          resid: Option<usize>,
                          rows: usize,
                          cols: usize|
              -> Result<()> {
                 reflect_pad(
-                    ws.ptr_offset(off(src)),
-                    ws.ptr_offset(off(pad)),
+                    read(src),
+                    write(padded, n * (rows + 2) * (cols + 2) * conv.c_in)?,
                     n,
                     rows,
                     cols,
@@ -619,14 +654,14 @@ impl MiniMaxVideoVaeFrameEncoder {
                     be,
                     conv,
                     base,
-                    ws.ptr_offset(off(pad)),
+                    read(padded),
                     n,
                     std::ptr::null(),
                     0,
                     conv.kt - 1,
                     im2col_ptr,
-                    ws.ptr_offset(off(dst)),
-                    resid.map_or(std::ptr::null(), |r| ws.ptr_offset(off(r)) as *const c_void),
+                    write(dst, n * rows * cols * conv.c_out)?,
+                    resid.map_or(std::ptr::null(), read),
                     1.0,
                     rows + 2,
                     cols + 2,
@@ -640,11 +675,60 @@ impl MiniMaxVideoVaeFrameEncoder {
                     0,
                 )
             };
+            // `dst = project(src)` for a 1 by 1 convolution.
+            let pointwise = |conv: &Conv2dNhwcSpec,
+                             n: usize,
+                             src: usize,
+                             dst: usize,
+                             rows: usize,
+                             cols: usize|
+             -> Result<()> {
+                exec_conv2d_nhwc_bf16(
+                    be,
+                    conv,
+                    base,
+                    read(src),
+                    im2col_ptr,
+                    write(dst, n * rows * cols * conv.c_out)?,
+                    std::ptr::null(),
+                    1.0,
+                    n,
+                    rows,
+                    cols,
+                    rows,
+                    cols,
+                    1,
+                    1,
+                    0,
+                    0,
+                )
+            };
+            // `dst = activate(normalize(src))`. The kernel may not write where it reads.
+            let norm = |norm: &GroupNormSpec,
+                        n: usize,
+                        src: usize,
+                        dst: usize,
+                        channels: usize,
+                        rows: usize,
+                        cols: usize|
+             -> Result<()> {
+                exec_groupnorm_nhwc_bf16(
+                    be,
+                    norm,
+                    base,
+                    read(src),
+                    write(dst, n * rows * cols * channels)?,
+                    n,
+                    rows * cols,
+                    true,
+                );
+                Ok(())
+            };
             // Rounding normalized RGB to BF16 before the first filters loses fine contrast.
             // Padding and im2col only copy 16-bit lanes. Round to BF16 after projection.
             reflect_pad(
-                ws.ptr_offset(off(norm)),
-                ws.ptr_offset(off(pad)),
+                read(a),
+                write(b, n * (rows + 2) * (cols + 2) * 3)?,
                 n,
                 rows,
                 cols,
@@ -653,9 +737,10 @@ impl MiniMaxVideoVaeFrameEncoder {
                 stream,
             );
             let m = rows * cols;
+            let projected = write(c, n * m * spec.rgb_channels)? as *mut u8;
             for frame in 0..n {
                 dk_wan_causal_im2col_3d_slice_bf16(
-                    ws.ptr_offset(off(pad)),
+                    read(b),
                     n as i32,
                     std::ptr::null(),
                     0,
@@ -684,7 +769,7 @@ impl MiniMaxVideoVaeFrameEncoder {
                     base.add(spec.rgb_weights_f16).cast(),
                     spec.rgb_bias_f16
                         .map_or(std::ptr::null(), |o| base.add(o).cast()),
-                    ws.ptr_offset(off(h) + frame * m * spec.rgb_channels * 2),
+                    projected.add(frame * m * spec.rgb_channels * 2).cast(),
                     m,
                     spec.rgb_channels,
                     27 * spec.rgb_taps,
@@ -694,75 +779,46 @@ impl MiniMaxVideoVaeFrameEncoder {
                 )?;
             }
             dk_cast_f16_to_bf16(
-                ws.ptr_offset(off(h)),
-                ws.ptr_offset(off(a)),
+                read(c),
+                write(a, n * m * spec.rgb_channels)?,
                 (n * m * spec.rgb_channels) as i64,
                 stream,
             );
+            let mut channels = spec.rgb_channels;
             for layer in &spec.layers {
                 match layer {
-                    Layer::Res(block) => {
-                        // The input, or its 1 by 1 projection, is what the body adds to.
-                        let skip = match &block.shortcut {
-                            Some(sc) => {
-                                exec_conv2d_nhwc_bf16(
-                                    be,
-                                    sc,
-                                    base,
-                                    ws.ptr_offset(off(a)),
-                                    im2col_ptr,
-                                    ws.ptr_offset(off(short)),
-                                    std::ptr::null(),
-                                    1.0,
-                                    n,
-                                    rows,
-                                    cols,
-                                    rows,
-                                    cols,
-                                    1,
-                                    1,
-                                    0,
-                                    0,
-                                )?;
-                                short
+                    Layer::Res(block) => match (&block.body, &block.shortcut) {
+                        (Some((norm1, conv1, norm2, conv2)), shortcut) => {
+                            norm(norm1, n, a, b, channels, rows, cols)?;
+                            conv3(conv1, n, b, c, b, None, rows, cols)?;
+                            match shortcut {
+                                // The input is projected once the first convolution has
+                                // read it, and then gives its place to the output.
+                                Some(sc) => {
+                                    pointwise(sc, n, a, c, rows, cols)?;
+                                    norm(norm2, n, b, a, conv1.c_out, rows, cols)?;
+                                    conv3(conv2, n, a, b, a, Some(c), rows, cols)?;
+                                }
+                                None => {
+                                    norm(norm2, n, b, c, conv1.c_out, rows, cols)?;
+                                    conv3(conv2, n, c, b, c, Some(a), rows, cols)?;
+                                    std::mem::swap(&mut a, &mut c);
+                                }
                             }
-                            None => a,
-                        };
-                        match &block.body {
-                            Some((norm1, conv1, norm2, conv2)) => {
-                                exec_groupnorm_nhwc_bf16(
-                                    be,
-                                    norm1,
-                                    base,
-                                    ws.ptr_offset(off(a)),
-                                    ws.ptr_offset(off(norm)),
-                                    n,
-                                    rows * cols,
-                                    true,
-                                );
-                                conv3(conv1, n, norm, h, None, rows, cols)?;
-                                exec_groupnorm_nhwc_bf16(
-                                    be,
-                                    norm2,
-                                    base,
-                                    ws.ptr_offset(off(h)),
-                                    ws.ptr_offset(off(norm)),
-                                    n,
-                                    rows * cols,
-                                    true,
-                                );
-                                conv3(conv2, n, norm, h, Some(skip), rows, cols)?;
-                                std::mem::swap(&mut a, &mut h);
-                            }
-                            // A block pruned to its projection: the projection is the output.
-                            None if skip == short => std::mem::swap(&mut a, &mut short),
-                            None => {}
+                            channels = conv2.c_out;
                         }
-                    }
+                        // A block pruned to its projection: the projection is the output.
+                        (None, Some(sc)) => {
+                            pointwise(sc, n, a, b, rows, cols)?;
+                            std::mem::swap(&mut a, &mut b);
+                            channels = sc.c_out;
+                        }
+                        (None, None) => {}
+                    },
                     Layer::Down(conv, stride) => {
                         reflect_pad(
-                            ws.ptr_offset(off(a)),
-                            ws.ptr_offset(off(pad)),
+                            read(a),
+                            write(b, n * (rows + 1) * (cols + 1) * conv.c_in)?,
                             n,
                             rows,
                             cols,
@@ -770,22 +826,23 @@ impl MiniMaxVideoVaeFrameEncoder {
                             0,
                             stream,
                         );
+                        let n_out = n.div_ceil(*stride);
                         CausalConv3dSpec::exec_causal_conv3d_raw(
                             be,
                             conv,
                             base,
-                            ws.ptr_offset(off(pad)),
+                            read(b),
                             n,
                             std::ptr::null(),
                             0,
                             conv.kt - 1,
                             im2col_ptr,
-                            ws.ptr_offset(off(h)),
+                            write(c, n_out * (rows / 2) * (cols / 2) * conv.c_out)?,
                             std::ptr::null(),
                             1.0,
                             rows + 1,
                             cols + 1,
-                            n.div_ceil(*stride),
+                            n_out,
                             rows / 2,
                             cols / 2,
                             *stride,
@@ -794,45 +851,19 @@ impl MiniMaxVideoVaeFrameEncoder {
                             0,
                             0,
                         )?;
-                        std::mem::swap(&mut a, &mut h);
+                        std::mem::swap(&mut a, &mut c);
                         rows /= 2;
                         cols /= 2;
-                        n = n.div_ceil(*stride);
+                        n = n_out;
+                        channels = conv.c_out;
                     }
                 }
             }
-            exec_groupnorm_nhwc_bf16(
-                be,
-                &spec.norm_out,
-                base,
-                ws.ptr_offset(off(a)),
-                ws.ptr_offset(off(norm)),
-                n,
-                rows * cols,
-                true,
-            );
-            conv3(&spec.conv_out, n, norm, h, None, rows, cols)?;
-            exec_conv2d_nhwc_bf16(
-                be,
-                &spec.quant,
-                base,
-                ws.ptr_offset(off(h)),
-                im2col_ptr,
-                ws.ptr_offset(off(a)),
-                std::ptr::null(),
-                1.0,
-                n,
-                rows,
-                cols,
-                rows,
-                cols,
-                1,
-                1,
-                0,
-                0,
-            )?;
+            norm(&spec.norm_out, n, a, b, channels, rows, cols)?;
+            conv3(&spec.conv_out, n, b, c, b, None, rows, cols)?;
+            pointwise(&spec.quant, n, b, a, rows, cols)?;
             dk_cast_bf16_to_f32(
-                ws.ptr_offset(off(a)),
+                read(a),
                 ws.ptr_offset(off_out) as *mut f32,
                 (n * lr * lc * out_c) as i64,
                 stream,
