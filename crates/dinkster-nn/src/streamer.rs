@@ -4976,6 +4976,8 @@ mod tests {
             return;
         }
         let base = be.allocated_vram_bytes();
+        let initial_growth = be.context_growth_bytes();
+        let initial_pool = be.pool().stats().held_bytes();
         be.set_budget_bytes(base + 16 * mib);
         let mut s = BlockStreamer::build_streaming_with_caps(
             &be,
@@ -5109,7 +5111,9 @@ mod tests {
         assert_eq!(s.num_resident(), blocks);
         assert_pass_reads_every_block(&mut s, &caps);
         drop(s);
-        assert_eq!(be.allocated_vram_bytes(), base);
+        // The driver keeps loaded modules after the weight arena releases its pages.
+        assert_eq!(be.pool().stats().held_bytes(), initial_pool);
+        assert_eq!(be.allocated_vram_bytes() + initial_growth, base + be.context_growth_bytes());
     }
 
     /// A backend that maps at most 6 bytes at once gets several chunks of whole blocks, packed in
