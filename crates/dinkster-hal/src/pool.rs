@@ -107,6 +107,17 @@ impl StageCeiling {
         self.beside = self.beside.max(bytes);
     }
 
+    /// The ceiling as latched, for the memory trace: nothing is read from the device.
+    pub fn trace(&self) -> String {
+        format!(
+            "held={} external={} beside={} budget={}",
+            crate::memtrace::mib(self.held),
+            crate::memtrace::mib(self.external),
+            crate::memtrace::mib(self.beside),
+            crate::memtrace::mib(self.budget)
+        )
+    }
+
     pub fn active_limit(&self, be: &CudaBackend, held: usize) -> Option<usize> {
         if be.requires_host_grants() && be.vram_budget_bytes() > self.budget {
             return None;
@@ -459,6 +470,22 @@ impl PhysicalVmmPool {
         }
     }
 
+    /// Bytes held for each use and spare, for the memory trace. `None` while the pool's
+    /// state is in use, which the trace does not wait for.
+    pub(crate) fn trace_held(&self) -> Option<([usize; USES], usize)> {
+        let st = self.state.try_lock().ok()?;
+        Some((st.held, st.spare_bytes))
+    }
+
+    /// The room left to the driver as learned from its refusals, for the memory trace.
+    pub(crate) fn trace_slack(&self) -> usize {
+        self.refused_slack.load(Ordering::Relaxed)
+    }
+
+    fn trace(&self, be: &CudaBackend, what: std::fmt::Arguments<'_>) {
+        crate::memtrace::emit(be, format_args!("pool"), what);
+    }
+
     pub fn stats(&self) -> PoolStats {
         let (held, spare_bytes, peak_bytes) = {
             let st = self.state.lock().unwrap();
@@ -617,28 +644,58 @@ impl PhysicalVmmPool {
                 .filter_map(|h| h.reclaimer.upgrade())
                 .collect()
         };
+        let trace = crate::memtrace::enabled();
+        let mib = crate::memtrace::mib;
+        if trace {
+            self.trace(be, format_args!(
+                "drain of idle holders begins: the system reports a spill, {} holders registered",
+                holders.len()
+            ));
+        }
         let mut freed = 0usize;
         for holder in &holders {
             if !self.is_wddm_vram_clamped(be) {
                 break;
             }
-            freed += holder.reclaim_idle_scratch();
+            let gave = holder.reclaim_idle_scratch();
+            if trace && gave > 0 {
+                self.trace(be, format_args!("drain: a holder released {} of idle scratch", mib(gave)));
+            }
+            freed += gave;
         }
-        for holder in &holders {
+        for (i, holder) in holders.iter().enumerate() {
             let spilled = self.wddm_spill_bytes(be);
             if spilled == 0 {
                 break;
             }
-            freed += holder.reclaim(spilled, true);
+            let gave = holder.reclaim(spilled, true);
+            if trace {
+                self.trace(be, format_args!(
+                    "drain: holder {i} asked for the {} spilled, gave {}",
+                    mib(spilled),
+                    mib(gave)
+                ));
+            }
+            freed += gave;
         }
-        for holder in &holders {
+        for (i, holder) in holders.iter().enumerate() {
             if !self.is_wddm_vram_clamped(be) {
                 break;
             }
-            freed += holder.give_way();
+            let gave = holder.give_way();
+            if trace {
+                self.trace(be, format_args!(
+                    "drain: spill remains, holder {i} asked to leave whole, gave {}",
+                    mib(gave)
+                ));
+            }
+            freed += gave;
         }
         if freed > 0 {
             self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
+        }
+        if trace {
+            self.trace(be, format_args!("drain of idle holders ends: {} freed", mib(freed)));
         }
         freed
     }
@@ -675,7 +732,17 @@ impl PhysicalVmmPool {
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
         let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
-        drained + self.reclaim(bytes - drained, idle, only_be)
+        let got = self.reclaim(bytes - drained, idle, only_be);
+        if crate::memtrace::enabled() {
+            self.trace(be, format_args!(
+                "holders asked for {} (idle={idle}, only this backend's={}): drain gave {}, asking gave {}",
+                crate::memtrace::mib(bytes),
+                only_be.is_some(),
+                crate::memtrace::mib(drained),
+                crate::memtrace::mib(got)
+            ));
+        }
+        drained + got
     }
 
     /// Asks for `bytes` for a model of `be` that is about to run and holds no addresses yet.
@@ -691,6 +758,13 @@ impl PhysicalVmmPool {
             let host = self.host_reclaimer.lock().unwrap().clone();
             if let Some(host) = host {
                 freed += host(bytes);
+                if crate::memtrace::enabled() {
+                    self.trace(be, format_args!(
+                        "host application asked for {} for a model about to run, gave {}",
+                        crate::memtrace::mib(bytes),
+                        crate::memtrace::mib(freed)
+                    ));
+                }
             }
         }
         if freed < bytes {
@@ -760,7 +834,19 @@ impl PhysicalVmmPool {
             } else {
                 0
             };
-            self.make_room(be, needed - free, keep, only_be);
+            let made = self.make_room(be, needed - free, keep, only_be);
+            if crate::memtrace::enabled() {
+                let mib = crate::memtrace::mib;
+                self.trace(be, format_args!(
+                    "request for {} does not fit: free {} with spares {}, pressure deficit {}, holders asked for {} gave {}",
+                    mib(bytes),
+                    mib(free),
+                    mib(matching_spares),
+                    mib(wddm_def),
+                    mib(needed - free),
+                    mib(made)
+                ));
+            }
         }
         PoolRequest { pool: self, be }
     }
@@ -959,6 +1045,13 @@ impl PhysicalVmmPool {
                 return Ok(handle);
             }
             self.count_calls(1);
+            if crate::memtrace::enabled() {
+                self.trace(be, format_args!(
+                    "mapping {} for {usage:?} was refused (rc={rc}; -100 budget, -102 driver, -105 before a spill), holders asked {} times so far",
+                    crate::memtrace::mib(bytes),
+                    *asked
+                ));
+            }
             // If this request holds a spare of another size (such as a 32 MiB page while
             // mapping a short first span), return it to the driver before asking holders again.
             if self.release_one_other_spare(be, bytes) {
@@ -997,6 +1090,14 @@ impl PhysicalVmmPool {
                         (free - bytes).saturating_add(gran).min(page),
                         Ordering::Relaxed,
                     );
+                    if crate::memtrace::enabled() {
+                        self.trace(be, format_args!(
+                            "the driver refused {} with {} reported free: room left to the driver is now {}",
+                            crate::memtrace::mib(bytes),
+                            crate::memtrace::mib(free),
+                            crate::memtrace::mib(self.trace_slack())
+                        ));
+                    }
                 }
                 // Each trim can remap an entire streaming ring. If the smallest
                 // release failed, ask for a span we can reuse directly.
@@ -1009,6 +1110,13 @@ impl PhysicalVmmPool {
             } else {
                 0
             };
+            if crate::memtrace::enabled() {
+                self.trace(be, format_args!(
+                    "after the refusal (rc={rc}) holders were asked for {}, gave {}",
+                    crate::memtrace::mib(short),
+                    crate::memtrace::mib(freed)
+                ));
+            }
             *asked += 1;
             if freed == 0 {
                 let in_elastic = (physical_refusal || (rc == -105 && self.is_wddm(be)))

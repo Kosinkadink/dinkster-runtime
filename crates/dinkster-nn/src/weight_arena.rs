@@ -542,6 +542,69 @@ impl WeightArena {
         self.arena_id
     }
 
+    /// Whether `DK_MEMORY_TRACE=1` asked for the memory trace.
+    #[inline]
+    pub(crate) fn mem_traces(&self) -> bool {
+        dinkster_hal::memtrace::enabled()
+    }
+
+    /// One line of the memory trace about this model: `what`, then what the arena holds,
+    /// then what the device says (`dinkster_hal::memtrace`). The arena's figures are its
+    /// own fields: nothing is asked of the device's pool, so tracing changes no decision.
+    pub(crate) fn mem_trace(&self, what: std::fmt::Arguments<'_>) {
+        if !self.mem_traces() {
+            return;
+        }
+        let mib = dinkster_hal::memtrace::mib;
+        let ceiling = self
+            .stage_ceiling
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |c| c.trace());
+        dinkster_hal::memtrace::emit(
+            &self.backend,
+            format_args!("arena#{} of {}", self.arena_id, mib(self.total_bytes())),
+            format_args!(
+                "{what} || arena: held={} resident={} whole_blocks={}/{} ring={} min={} transient={} keep_slack={} ceiling[{ceiling}] parked={} busy={} yielding={} by_op={} whole_lookahead={} leases={} epoch={}",
+                mib(self.held_bytes()),
+                mib(self.prefix.iter().sum()),
+                self.dev.len() - self.streamed.len(),
+                self.dev.len(),
+                mib(self.ring.as_ref().map_or(0, |r| r.len_bytes())),
+                mib(self.min_bytes()),
+                self.transient.map_or_else(|| "unknown".to_string(), mib),
+                mib(self.slack),
+                self.parked,
+                self.busy,
+                self.yielding,
+                self.by_op.is_some(),
+                self.whole_lookahead,
+                self.leases.load(std::sync::atomic::Ordering::Acquire),
+                self.epoch,
+            ),
+        );
+    }
+
+    /// What `plan` keeps resident and gives the ring, for the memory trace.
+    fn trace_plan(&self, plan: &Plan) -> String {
+        let mib = dinkster_hal::memtrace::mib;
+        let resident: usize = (0..self.dev.len())
+            .map(|i| self.prefix_for(i, plan.tail_pages[i]))
+            .sum();
+        let ring_page = if plan.by_op {
+            self.backend.vmm_granularity().max(1)
+        } else {
+            self.page
+        };
+        format!(
+            "resident={} whole_blocks={}/{} ring={} by_op={}",
+            mib(resident),
+            plan.tail_pages.iter().filter(|&&t| t == 0).count(),
+            self.dev.len(),
+            mib(plan.ring_pages * ring_page),
+            plan.by_op
+        )
+    }
+
     #[inline]
     pub(crate) fn total_bytes(&self) -> usize {
         self.caps.iter().sum()
@@ -1312,6 +1375,13 @@ impl WeightArena {
         // Before packing there is no data to copy back. Retry the placement
         // using only the bytes actually mapped before a refused page.
         while let Ok(plan) = self.plan_blocks(avail, self.whole_lookahead, stage_blocks) {
+            if self.mem_traces() {
+                self.mem_trace(format_args!(
+                    "load: first placement in {} (stage_blocks={stage_blocks}), plan {}",
+                    dinkster_hal::memtrace::mib(avail),
+                    self.trace_plan(&plan)
+                ));
+            }
             let beside = self.backend.pool().held_beside(&self.backend, 0);
             let result = dinkster_hal::pool::with_elastic_refit(|| {
                 for i in 0..self.dev.len() {
@@ -1322,10 +1392,18 @@ impl WeightArena {
             let used = dinkster_hal::pool::take_elastic_fail_used_bytes();
             let Err(error) = result else {
                 self.parked = false;
+                self.mem_trace(format_args!("load: first placement mapped"));
                 return Ok((0..self.dev.len())
                     .map(|i| (self.prefix[i], self.tail_pages[i] > 0))
                     .collect());
             };
+            if self.mem_traces() {
+                self.mem_trace(format_args!(
+                    "load: first placement in {} was refused with the backend holding {}: {error:#}",
+                    dinkster_hal::memtrace::mib(avail),
+                    used.map_or_else(|| "-".to_string(), dinkster_hal::memtrace::mib)
+                ));
+            }
             if self.backend.pool().is_wddm(&self.backend) {
                 break;
             }
@@ -1338,6 +1416,9 @@ impl WeightArena {
         // Operation paging needs packed block metadata. Load parked and let
         // the first pass place the model once that metadata is available.
         self.release_all();
+        self.mem_trace(format_args!(
+            "load: nothing placed, the model loads parked and its first pass places it"
+        ));
         Ok(vec![(0, true); self.dev.len()])
     }
 
@@ -1345,6 +1426,7 @@ impl WeightArena {
     pub(crate) fn finish_load(&mut self) {
         self.settle();
         let _ = self.measure_link();
+        self.mem_trace(format_args!("load: finished"));
     }
 
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
@@ -1520,6 +1602,10 @@ impl WeightArena {
         };
         let before = self.whole_lookahead;
         self.whole_lookahead = want;
+        self.mem_trace(format_args!(
+            "lookahead changes to {}: placing again in what is held",
+            if want { "a whole tail" } else { "short" }
+        ));
         if let Err(e) = self.refit(self.held_bytes()) {
             self.whole_lookahead = before;
             return Err(e);
@@ -1550,10 +1636,26 @@ impl WeightArena {
         let is_wddm = self.backend.pool().is_wddm(&self.backend);
         let max_attempts = 6usize;
         let mut cur_avail = avail_bytes;
+        let tracing = self.mem_traces();
+        let began = std::time::Instant::now();
+        let read_before = if tracing {
+            HostRamPool::global().stats().tier2_reloaded_bytes
+        } else {
+            0
+        };
         for attempt in 0..max_attempts {
             let plan = self.plan(cur_avail)?;
             let held_before = self.held_bytes();
             let beside_before = self.backend.pool().held_beside(&self.backend, held_before);
+            if tracing {
+                self.mem_trace(format_args!(
+                    "placement attempt {} in {} with {} held beside it: plan {}",
+                    attempt + 1,
+                    dinkster_hal::memtrace::mib(cur_avail),
+                    dinkster_hal::memtrace::mib(beside_before),
+                    self.trace_plan(&plan)
+                ));
+            }
             let moved = if attempt + 1 < max_attempts {
                 dinkster_hal::pool::with_elastic_refit(|| self.apply(plan, cur_avail))
             } else {
@@ -1566,6 +1668,20 @@ impl WeightArena {
                     if attempt > 0 {
                         // What is resident changed by way of a placement that was refused.
                         self.timing.warmed = false;
+                    }
+                    if tracing {
+                        self.mem_trace(format_args!(
+                            "placed at attempt {} in {} (asked {}), {} held before, in {:.0} ms, {} read back from checkpoints meanwhile",
+                            attempt + 1,
+                            dinkster_hal::memtrace::mib(cur_avail),
+                            dinkster_hal::memtrace::mib(avail_bytes),
+                            dinkster_hal::memtrace::mib(held_before),
+                            began.elapsed().as_secs_f64() * 1e3,
+                            dinkster_hal::memtrace::mib(
+                                (HostRamPool::global().stats().tier2_reloaded_bytes
+                                    .saturating_sub(read_before)) as usize
+                            ),
+                        ));
                     }
                     if !self.yielding {
                         // The model is about to run: with the host past its budget, the copies of
@@ -1598,6 +1714,31 @@ impl WeightArena {
                         is_wddm,
                     )
                 });
+            if tracing {
+                let mib = dinkster_hal::memtrace::mib;
+                let refusal = unplaced.refused.as_ref().map_or_else(
+                    || "not a refusal by the device".to_string(),
+                    |r| {
+                        format!(
+                            "refused holding {}, local {}/{}",
+                            mib(r.held),
+                            mib(r.local_usage),
+                            mib(r.local_budget)
+                        )
+                    },
+                );
+                self.mem_trace(format_args!(
+                    "placement attempt {} in {} stopped ({refusal}; backend held {} at the refusal): {}: {:#}",
+                    attempt + 1,
+                    mib(cur_avail),
+                    fail_used.map_or_else(|| "-".to_string(), mib),
+                    next.map_or_else(
+                        || "no smaller placement, everything leaves the device".to_string(),
+                        |n| format!("placing again in {}", mib(n))
+                    ),
+                    unplaced.error
+                ));
+            }
             let Some(next) = next else {
                 self.park_unplaced();
                 return Err(unplaced.error);
@@ -1978,6 +2119,16 @@ impl WeightArena {
         let pressure = deficit > 0 || self.backend.pool().driver_deficit(&self.backend) > 0;
         let freed = self.shrink(deficit)?;
         let total = freed + self.shrink_of_own_accord(driver.saturating_sub(freed))?;
+        if self.mem_traces() {
+            let mib = dinkster_hal::memtrace::mib;
+            self.mem_trace(format_args!(
+                "before a pass, {} over what the device allows and {} short for the driver: gave {} for the first and {} in all",
+                mib(deficit),
+                mib(driver),
+                mib(freed),
+                mib(total)
+            ));
+        }
         if pressure && total > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
@@ -2003,6 +2154,15 @@ impl WeightArena {
     }
 
     pub(crate) fn growth_target(&self) -> Option<usize> {
+        if self.transient.is_none()
+            && !self.parked
+            && !self.busy
+            && (self.by_op.is_some() || !self.streamed.is_empty())
+        {
+            self.mem_trace(format_args!(
+                "no growth: no pass that streams has finished, so what a pass needs beside the weights is unknown"
+            ));
+        }
         self.growth_target_with_unused(
             self.backend.free_device_bytes(),
             self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend),
@@ -2020,16 +2180,36 @@ impl WeightArena {
         // Operation rings map at device granularity. Waiting for two whole arena
         // pages can strand enough memory to overlap the next operation.
         let growth = 2 * self.by_op.as_ref().map_or(self.page, |op| op.small);
+        let tracing = self.mem_traces();
+        let mib = dinkster_hal::memtrace::mib;
         if unused < keep_free + growth {
+            if tracing {
+                self.mem_trace(format_args!(
+                    "no growth: {} unused is less than {} kept free plus a step of {}",
+                    mib(unused),
+                    mib(keep_free),
+                    mib(growth)
+                ));
+            }
             return None;
         }
         // Worth a refit, which drops captured graphs, only when more weights end up resident
         // or the arena leaves operation-at-a-time paging for whole-block streaming.
         let mut target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
+        let uncapped = target;
         if let Some(cap) = self.active_stage_ceiling() {
             target = target.min(cap);
         }
         if target <= self.held_bytes() {
+            if tracing {
+                self.mem_trace(format_args!(
+                    "no growth: {} unused with {} kept free would allow {}, the stage ceiling allows {}, no more than is held",
+                    mib(unused),
+                    mib(keep_free),
+                    mib(uncapped),
+                    mib(target)
+                ));
+            }
             return None;
         }
         let plan = self.plan(target).ok()?;
@@ -2042,17 +2222,34 @@ impl WeightArena {
             }
             _ => false,
         };
-        ((self.by_op.is_some() && !plan.by_op)
+        let worth = (self.by_op.is_some() && !plan.by_op)
             || grows_by_op_ring
-            || resident > self.prefix.iter().sum())
-        .then_some(target)
+            || resident > self.prefix.iter().sum();
+        if tracing {
+            self.mem_trace(format_args!(
+                "growth {}: {} unused, {} kept free (a pass's own need, slack and the driver's room), target {} of {} uncapped, plan {}",
+                if worth { "chosen" } else { "not worth a placement, nothing more would be resident" },
+                mib(unused),
+                mib(keep_free),
+                mib(target),
+                mib(uncapped),
+                self.trace_plan(&plan)
+            ));
+        }
+        worth.then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
     /// arena.
     pub(crate) fn grow_to(&mut self, target_bytes: usize) -> Result<()> {
+        self.mem_trace(format_args!(
+            "growing to {}",
+            dinkster_hal::memtrace::mib(target_bytes)
+        ));
         self.refit(target_bytes)?;
-        self.backend.sync_dma()
+        let grown = self.backend.sync_dma();
+        self.mem_trace(format_args!("grew"));
+        grown
     }
 
     /// Keeps the arena from giving memory back until the lease is dropped, for code that
@@ -2067,14 +2264,19 @@ impl WeightArena {
     /// block addresses are leased. A fully resident model starts streaming when it gives
     /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
     fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
-        if self.parked
-            || self.busy
-            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
-            || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
-        {
+        if let Some(why) = self.cannot_give() {
+            if self.mem_traces() {
+                self.mem_trace(format_args!(
+                    "asked for {} by another holder (idle={idle}): gives nothing, {why}",
+                    dinkster_hal::memtrace::mib(bytes)
+                ));
+            }
             return 0;
         }
+        self.mem_trace(format_args!(
+            "asked for {} by another holder (idle={idle})",
+            dinkster_hal::memtrace::mib(bytes)
+        ));
         // A refit can repack missing blocks even while yielding (for example
         // when switching to operation paging). Nothing is read from a checkpoint while
         // memory is given back: an arena whose host lacks blocks gives back only what it
@@ -2094,6 +2296,14 @@ impl WeightArena {
         };
         self.yielding = false;
         drop(hold);
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "gave {} of the {} another holder asked for{}",
+                dinkster_hal::memtrace::mib(freed),
+                dinkster_hal::memtrace::mib(bytes),
+                if in_place { ", in place: no host copy of what left" } else { "" }
+            ));
+        }
         if in_place && freed == 0 {
             return 0;
         }
@@ -2108,16 +2318,16 @@ impl WeightArena {
     /// Gives all device memory back when no pass is running; the next pass puts back what
     /// then fits.
     fn give_way(&mut self) -> usize {
-        if self.parked
-            || self.busy
-            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
-            || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
-        {
+        if let Some(why) = self.cannot_give() {
+            self.mem_trace(format_args!("asked to leave the device whole: stays, {why}"));
             return 0;
         }
+        self.mem_trace(format_args!("asked to leave the device whole"));
         let mut freed = if self.backend.requires_host_grants() {
             if !self.host.can_park_without_copy() {
+                self.mem_trace(format_args!(
+                    "stays: the host lacks blocks that would have to be copied to it"
+                ));
                 return 0;
             }
             let held = self.held_bytes();
@@ -2131,7 +2341,32 @@ impl WeightArena {
             freed += ctrl.release_scratch();
         }
         HostRamPool::global().settle_idle();
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "left the device whole: {} freed",
+                dinkster_hal::memtrace::mib(freed)
+            ));
+        }
         freed
+    }
+
+    /// Why the arena gives no memory back now, if it does not. The checks and their order
+    /// are those `reclaim` and `give_way` make; the device is waited for last, and only
+    /// when nothing before it refused.
+    fn cannot_give(&self) -> Option<&'static str> {
+        if self.parked {
+            Some("it is parked")
+        } else if self.busy {
+            Some("a pass is running")
+        } else if self.leases.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            Some("its block addresses are leased")
+        } else if self.backend.is_capturing_graph() {
+            Some("a graph is being captured")
+        } else if self.backend.sync_all().is_err() {
+            Some("the device did not finish its queued work")
+        } else {
+            None
+        }
     }
 
     /// Makes every block resident, or leaves the arena parked when that fails. No device
@@ -2142,7 +2377,14 @@ impl WeightArena {
         }
         let total = self.total_bytes();
         let plan = self.plan(total)?;
+        self.mem_trace(format_args!("held whole on the device: placing every block"));
         if let Err(unplaced) = self.apply(plan, total) {
+            if self.mem_traces() {
+                self.mem_trace(format_args!(
+                    "placing every block stopped, everything leaves the device: {:#}",
+                    unplaced.error
+                ));
+            }
             if let Err(wait) = self.backend.sync_all() {
                 self.parked = true;
                 return Err(wait.context(format!(
@@ -2288,9 +2530,18 @@ impl WeightArena {
             return Ok(0);
         }
         let freed = self.held_bytes();
+        let began = std::time::Instant::now();
+        self.mem_trace(format_args!("park begins: everything leaves the device"));
         self.save_to_host(|_| 0, SaveReason::Park)?;
         self.backend.sync_dma()?;
         self.release_all();
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "parked: {} freed in {:.0} ms",
+                dinkster_hal::memtrace::mib(freed),
+                began.elapsed().as_secs_f64() * 1e3
+            ));
+        }
         Ok(freed)
     }
 
@@ -2302,7 +2553,21 @@ impl WeightArena {
         if self.held_bytes() != 0 {
             self.discard_failed_placement()?;
         }
+        let began = std::time::Instant::now();
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "resume begins: coming back to the device in {}",
+                dinkster_hal::memtrace::mib(avail_bytes)
+            ));
+        }
         let result = self.refit(avail_bytes).and_then(|_| self.backend.sync_dma());
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "resume {} after {:.0} ms",
+                if result.is_ok() { "done" } else { "failed" },
+                began.elapsed().as_secs_f64() * 1e3
+            ));
+        }
         if result.is_err() && !self.parked {
             self.discard_failed_placement()?;
         }
@@ -2369,13 +2634,36 @@ impl WeightArena {
         }
         let held = self.held_bytes();
         let max_keep = held.saturating_sub(bytes);
+        let tracing = self.mem_traces();
+        let mib = dinkster_hal::memtrace::mib;
         if self.backend.pool().is_wddm_vram_clamped(&self.backend) {
+            if tracing {
+                self.mem_trace(format_args!(
+                    "asked to give {} while the system reports a spill: what spilled goes first",
+                    mib(bytes)
+                ));
+            }
             // The system says how much it has moved off the device, so that much goes first
             // and the rest of the model stays where it is. A model that gives memory to
             // another does no more than that: if the spill stays, the asker has it leave
             // whole (`give_way`), and it is not read back in between.
-            if self.give_back_spill(bytes)? || self.yielding {
+            let gone = self.give_back_spill(bytes)?;
+            if gone || self.yielding {
+                if tracing {
+                    self.mem_trace(format_args!(
+                        "gave {} of {} asked under a spill, spill gone={gone}{}",
+                        mib(held.saturating_sub(self.held_bytes())),
+                        mib(bytes),
+                        if gone { "" } else { ": it yields to another holder and does no more" }
+                    ));
+                }
                 return Ok(held.saturating_sub(self.held_bytes()));
+            }
+            if tracing {
+                self.mem_trace(format_args!(
+                    "the spill outlasted giving memory back: the model leaves the device whole and comes back in at most {}",
+                    mib(max_keep)
+                ));
             }
             // On Windows WDDM, unsigned free VRAM clamps at 0 under external overcommit, hiding
             // how many GiB another process took until this arena releases its handles. Park to
@@ -2385,15 +2673,40 @@ impl WeightArena {
             let avail = self.backend.free_device_bytes().min(max_keep);
             if self.can_run_in(avail) {
                 self.resume(avail)?;
+            } else if tracing {
+                self.mem_trace(format_args!(
+                    "stays parked: it cannot run in the {} the device has for it",
+                    mib(avail)
+                ));
             }
             return Ok(held.saturating_sub(self.held_bytes()));
         }
         let target = max_keep.max(self.min_bytes());
         if target >= held {
+            if tracing {
+                self.mem_trace(format_args!(
+                    "asked to give {}: gives nothing, it holds the least it runs in",
+                    mib(bytes)
+                ));
+            }
             return Ok(0);
+        }
+        if tracing {
+            self.mem_trace(format_args!(
+                "asked to give {}: placing again in {}",
+                mib(bytes),
+                mib(target)
+            ));
         }
         self.refit(target)?;
         self.backend.sync_dma()?;
+        if tracing {
+            self.mem_trace(format_args!(
+                "gave {} of {} asked",
+                mib(held.saturating_sub(self.held_bytes())),
+                mib(bytes)
+            ));
+        }
         Ok(held.saturating_sub(self.held_bytes()))
     }
 
@@ -2418,13 +2731,34 @@ impl WeightArena {
     fn shrink_out_of_spill(&mut self, at_least: usize, spill: &dyn Fn() -> usize) -> Result<bool> {
         let mut spilled = spill();
         let mut ask = at_least.max(spilled);
-        for _ in 0..SPILL_ROUNDS {
+        let tracing = self.mem_traces();
+        let mib = dinkster_hal::memtrace::mib;
+        for round in 0..SPILL_ROUNDS {
             if ask == 0 {
+                self.mem_trace(format_args!("spill give-back: nothing spilled and nothing asked"));
                 return Ok(true);
             }
             let held = self.held_bytes();
             let target = held.saturating_sub(ask).max(self.min_bytes());
+            if tracing {
+                self.mem_trace(format_args!(
+                    "spill give-back round {}: {} spilled, {} asked beside it, giving {} by placing {} in {}",
+                    round + 1,
+                    mib(spilled),
+                    mib(at_least),
+                    mib(ask),
+                    mib(held),
+                    mib(target)
+                ));
+            }
             if self.parked || target >= held {
+                if tracing {
+                    self.mem_trace(format_args!(
+                        "spill give-back stops: {}, spill gone={}",
+                        if self.parked { "parked" } else { "it holds the least it runs in" },
+                        spilled == 0
+                    ));
+                }
                 return Ok(spilled == 0);
             }
             self.refit(target)?;
@@ -2432,14 +2766,33 @@ impl WeightArena {
             self.backend.pool().invalidate_pressure_poll(&self.backend);
             if spilled == 0 {
                 // Nothing had spilled by the time it was read: only `at_least` was owed.
+                self.mem_trace(format_args!(
+                    "spill give-back done: nothing had spilled, what was asked beside it was given"
+                ));
                 return Ok(true);
             }
             let left = spill();
+            if tracing {
+                self.mem_trace(format_args!(
+                    "spill give-back round {} gave {}: spill was {}, is now {}{}",
+                    round + 1,
+                    mib(held.saturating_sub(self.held_bytes())),
+                    mib(spilled),
+                    mib(left),
+                    if left >= spilled { ", not lessened: giving back stops" } else { "" }
+                ));
+            }
             if left >= spilled {
                 return Ok(false);
             }
             spilled = left;
             ask = left;
+        }
+        if tracing {
+            self.mem_trace(format_args!(
+                "spill give-back ends after {SPILL_ROUNDS} rounds with {} spilled",
+                mib(spilled)
+            ));
         }
         Ok(spilled == 0)
     }
@@ -2453,16 +2806,29 @@ impl WeightArena {
     fn shrink_in_place(&mut self, bytes: usize) -> usize {
         if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
         {
+            self.mem_trace(format_args!(
+                "gives nothing in place: it streams by operation, has adapters merged, or the host lacks what a copy would need"
+            ));
             return 0;
         }
         let held = self.held_bytes();
         let target = held.saturating_sub(bytes).max(self.min_bytes());
         if target >= held {
+            self.mem_trace(format_args!("gives nothing in place: it holds the least it runs in"));
             return 0;
         }
         let Some(plan) = self.plan_without_reads(target) else {
+            self.mem_trace(format_args!("gives nothing in place: no placement without reads"));
             return 0;
         };
+        if self.mem_traces() {
+            self.mem_trace(format_args!(
+                "giving {} in place by placing in {}: plan {}",
+                dinkster_hal::memtrace::mib(bytes),
+                dinkster_hal::memtrace::mib(target),
+                self.trace_plan(&plan)
+            ));
+        }
         let moved = self
             .apply(plan, target)
             .map_err(|unplaced| unplaced.error)
@@ -2903,6 +3269,7 @@ impl WeightArena {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
+        self.mem_trace(format_args!("pass begins"));
         self.remake_lost_merges()?;
         self.busy = true;
         if self.active_host_guard.is_none() {
@@ -2959,6 +3326,14 @@ impl WeightArena {
 
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
+        if self.mem_traces() {
+            // The device may still be computing what the pass queued. The high-water mark
+            // is reset when a pass that streams begins.
+            self.mem_trace(format_args!(
+                "pass ends for the arena: allocations stand {} above their level when a pass that streams last began",
+                dinkster_hal::memtrace::mib(self.backend.vmm_transient_bytes())
+            ));
+        }
         self.busy = false;
         self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;

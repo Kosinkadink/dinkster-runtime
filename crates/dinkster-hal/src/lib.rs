@@ -85,6 +85,8 @@ pub use pool::{
 };
 use pool::PoolSpan;
 
+pub mod memtrace;
+
 pub mod host_ram_pool;
 pub use host_ram_pool::{
     any_page_out_of_memory, query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats,

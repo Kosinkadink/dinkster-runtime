@@ -2430,6 +2430,58 @@ void dk_cuda_require_host_grants(DkCudaContext* ctx) {
     ctx->ledger->host_grants.store(true, std::memory_order_release);
 }
 
+// Reads what the driver, the system and the ledger say about device memory, for the memory
+// trace. Nothing the planner reads is refreshed: not the context charge and not the
+// pressure poll. `out[0..n]` receives bytes, `SIZE_MAX` where nothing could be read:
+//   0 CUDA free, 1 CUDA total, 2 NVML free, 3 WDDM local budget, 4 WDDM local usage,
+//   5 WDDM non-local budget, 6 WDDM non-local usage, 7 spilled, 8 pinned host bytes,
+//   9 configured WDDM headroom, 10 this process's usage as the ledger counts it,
+//   11 ledger budget, 12 ledger allocated, 13 context charge, 14 spill at the last
+//   pressure poll, 15 signed deficit at the last pressure poll.
+extern "C" void dk_cuda_trace_memory(DkCudaContext* ctx, size_t* out, size_t n) {
+    size_t v[16];
+    for (size_t i = 0; i < 16; ++i) v[i] = SIZE_MAX;
+    if (ctx) {
+        bind_ctx(ctx);
+        size_t cuda_free = 0, cuda_total = 0;
+        if (cudaMemGetInfo(&cuda_free, &cuda_total) == cudaSuccess) {
+            v[0] = cuda_free;
+            v[1] = cuda_total;
+        }
+        if (ctx->nvml_dev && ctx->nvml_get_mem) {
+            NvmlMemInfo info{};
+            if (ctx->nvml_get_mem(ctx->nvml_dev, &info) == 0 && info.total > 0) {
+                v[2] = (size_t)info.free;
+            }
+        }
+        if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
+            DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+            if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
+                v[3] = (size_t)loc.Budget;
+                v[4] = (size_t)loc.CurrentUsage;
+                v[5] = (size_t)nonloc.Budget;
+                v[6] = (size_t)nonloc.CurrentUsage;
+                if (ctx->is_integrated == 0) {
+                    size_t raw_free = (v[0] < v[2]) ? v[0] : v[2];
+                    v[7] = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_free);
+                }
+            }
+        }
+        v[8] = g_pinned_host_bytes.load(std::memory_order_relaxed);
+        v[9] = ctx->wddm_headroom_bytes;
+        v[10] = device_process_our_usage_bytes(ctx);
+        if (ctx->ledger) {
+            std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+            v[11] = ctx->ledger->budget_bytes;
+            v[12] = ctx->ledger->allocated_bytes;
+            v[13] = ctx->ledger->context_overhead_bytes.load();
+            v[14] = ctx->ledger->poll_spill_bytes;
+            v[15] = (size_t)ctx->ledger->poll_deficit_sync;
+        }
+    }
+    for (size_t i = 0; i < n && i < 16; ++i) out[i] = v[i];
+}
+
 static bool ensure_stage_slot(DkCudaContext* ctx, int s) {
     if (ctx->stage_ring_buf[s]) return true;
     // A worker grants the checkpoint buffer, not another copy for DMA.

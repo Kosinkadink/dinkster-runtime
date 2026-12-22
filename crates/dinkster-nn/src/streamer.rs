@@ -3197,6 +3197,7 @@ impl BlockStreamer {
         let wanted = a.total_bytes().saturating_add(headroom_bytes);
         let is_wddm = be.pool().is_wddm(be);
         let mut prev_freed = 0usize;
+        let (free_before, mut gave, mut asks) = (unused, 0usize, 0usize);
         for iter in 0..8 {
             if unused >= wanted {
                 break;
@@ -3213,12 +3214,28 @@ impl BlockStreamer {
             };
             let freed = be.reclaim_vram_to_run(ask);
             unused = Self::post_reclaim_unused(be, unused, freed);
+            gave += freed;
+            asks += 1;
             if freed == 0 || !is_wddm {
                 break;
             }
             prev_freed = freed;
         }
-        Self::choose_resume_avail_on(a, unused, headroom_bytes)
+        let avail = Self::choose_resume_avail_on(a, unused, headroom_bytes);
+        if a.mem_traces() {
+            let mib = dinkster_hal::memtrace::mib;
+            a.mem_trace(format_args!(
+                "coming back to the device: {} wanted with {} of headroom, the planner read {} free, other holders gave {} in {} asks, it read {} free after: placing in {}",
+                mib(wanted),
+                mib(headroom_bytes),
+                mib(free_before),
+                mib(gave),
+                asks,
+                mib(unused),
+                mib(avail)
+            ));
+        }
+        avail
     }
 
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
@@ -3513,6 +3530,7 @@ impl BlockStreamer {
     }
 
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mib = dinkster_hal::memtrace::mib;
         let _stem_held = self.hold_stem()?;
         if matches!(self.resident_storage, ResidentStorage::Host(_)) {
             return Ok(0);
@@ -3527,9 +3545,25 @@ impl BlockStreamer {
                 let pre_def = pool.pressure_deficit(&self.backend, headroom_bytes);
                 let pre_drv = a_arc.0.lock().unwrap().driver_deficit();
                 let need_idle = pre_def.max(pre_drv);
+                let tracing = dinkster_hal::memtrace::enabled();
+                if tracing {
+                    a_arc.0.lock().unwrap().mem_trace(format_args!(
+                        "pass entry (governor) begins: headroom {}, the planner read a deficit of {} and {} short for the driver",
+                        mib(headroom_bytes),
+                        mib(pre_def),
+                        mib(pre_drv)
+                    ));
+                }
                 if need_idle > 0 && pool.reclaimable_idle_bytes(&self.backend) > 0 {
                     self.backend.sync_all()?;
-                    let _ = self.backend.reclaim_vram_to_run(need_idle);
+                    let got = self.backend.reclaim_vram_to_run(need_idle);
+                    if tracing {
+                        a_arc.0.lock().unwrap().mem_trace(format_args!(
+                            "pass entry: idle holders asked for {} before this model gives anything, gave {}",
+                            mib(need_idle),
+                            mib(got)
+                        ));
+                    }
                 }
             }
             let deficit = pool.pressure_deficit(&self.backend, headroom_bytes);
@@ -3541,10 +3575,22 @@ impl BlockStreamer {
             if !a.is_parked() && pool.is_wddm_vram_clamped(&self.backend) {
                 self.backend.sync_all()?;
                 let clamp_cap = a.held_bytes().saturating_sub(deficit);
+                if a.mem_traces() {
+                    a.mem_trace(format_args!(
+                        "pass entry decision: the system reports a spill, deficit {} (first pass of its turn={stage_switched}): what spilled is given back first",
+                        mib(deficit)
+                    ));
+                }
                 // The model gives back what has spilled and keeps the rest of its blocks
                 // where they are. It leaves the device whole, and comes back into what the
                 // device then has, only when that does not end the spill.
                 if !a.give_back_spill(deficit)? {
+                    if a.mem_traces() {
+                        a.mem_trace(format_args!(
+                            "pass entry decision: the spill is not gone, so the model leaves the device whole and comes back in at most {}",
+                            mib(clamp_cap)
+                        ));
+                    }
                     let _ = a.park()?;
                     let unused = self.backend.free_device_bytes();
                     let mut avail =
@@ -3555,6 +3601,7 @@ impl BlockStreamer {
                     a.resume(avail)?;
                 }
                 a.latch_stage_ceiling();
+                a.mem_trace(format_args!("pass entry ends after a spill"));
                 let prev_res = self.num_resident;
                 self.num_resident = a.resident_prefix();
                 self.graph_buckets.clear();
@@ -3563,23 +3610,51 @@ impl BlockStreamer {
                 return Ok(prev_res.abs_diff(self.num_resident));
             }
             if a.is_parked() {
+                a.mem_trace(format_args!(
+                    "pass entry ends: the model is parked and the governor places nothing"
+                ));
                 return Ok(0);
             }
             let prev_res = self.num_resident;
             a.note_between_passes();
             let driver_deficit = a.driver_deficit();
+            if a.mem_traces() {
+                a.mem_trace(format_args!(
+                    "pass entry decision: no spill, deficit {}, {} short for the driver, first pass of its turn={stage_switched}: {}",
+                    mib(deficit),
+                    mib(driver_deficit),
+                    if deficit == 0 && driver_deficit == 0 {
+                        "nothing to give, growth is considered"
+                    } else {
+                        "memory is given back"
+                    }
+                ));
+            }
             if deficit == 0 && driver_deficit == 0 {
                 if stage_switched {
                     if let Some((short, keep_free)) =
                         a.stage_turn_shortfall_and_floor(headroom_bytes)
                     {
                         let mut unused = self.backend.free_device_bytes();
+                        let unused_before = unused;
+                        let mut freed_idle = 0usize;
                         if short > 0
                             && self.backend.pool().reclaimable_idle_bytes(&self.backend) > 0
                         {
                             self.backend.sync_all()?;
                             let freed = self.backend.reclaim_vram_to_run(short);
+                            freed_idle = freed;
                             unused = Self::post_reclaim_unused(&self.backend, unused, freed);
+                        }
+                        if a.mem_traces() {
+                            a.mem_trace(format_args!(
+                                "first pass of its turn: {} short of holding everything with {} kept free, the planner read {} free, idle holders gave {}, it read {} free after",
+                                mib(short),
+                                mib(keep_free),
+                                mib(unused_before),
+                                mib(freed_idle),
+                                mib(unused)
+                            ));
                         }
                         if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                             self.backend.sync_all()?;
@@ -3611,6 +3686,9 @@ impl BlockStreamer {
             self.backend.sync_all()?;
             let freed = a.shrink_for_pass(deficit, driver_deficit)?;
             if a.is_parked() {
+                a.mem_trace(format_args!(
+                    "pass entry: giving memory back left the model parked, it comes back now"
+                ));
                 let unused = self.backend.free_device_bytes();
                 let avail =
                     Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
@@ -3797,11 +3875,20 @@ impl BlockStreamer {
         } else {
             None
         };
+        let mib = dinkster_hal::memtrace::mib;
+        let tracing = dinkster_hal::memtrace::enabled();
         if let Some((arena_id, arena_epoch, block_ptrs, lease)) = fast_candidate {
             if let Ok(ws_ptr) = ctx.fit_workspace(ws_bytes) {
                 self.backend
                     .pool()
                     .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+                if tracing {
+                    a_arc.0.lock().unwrap().mem_trace(format_args!(
+                        "pass entry decision: every block is resident and nothing is short, the pass runs without the governor; workspace {} asked, {} mapped",
+                        mib(ws_bytes),
+                        mib(ctx.ws.mapped_bytes())
+                    ));
+                }
                 ctx.note_arena_workspace_use(arena_id);
                 return Ok(ContextPassGuard {
                     kind: ContextPassKind::ParallelResident {
@@ -3841,13 +3928,36 @@ impl BlockStreamer {
             let pre_def = pool.pressure_deficit(ctx.backend(), headroom_bytes);
             let pre_drv = a_arc.0.lock().unwrap().driver_deficit();
             let need_idle = pre_def.max(pre_drv);
+            if tracing {
+                a_arc.0.lock().unwrap().mem_trace(format_args!(
+                    "pass entry (serialized) begins: first pass of its turn={stage_switched}, headroom {}, the planner read a deficit of {} and {} short for the driver; workspace {} asked, {} mapped",
+                    mib(headroom_bytes),
+                    mib(pre_def),
+                    mib(pre_drv),
+                    mib(ws_bytes),
+                    mib(ctx.ws.mapped_bytes())
+                ));
+            }
             if need_idle > 0 && pool.reclaimable_idle_bytes(ctx.backend()) > 0 {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
-                let _ = ctx.backend().reclaim_vram_to_run(need_idle);
+                let got = ctx.backend().reclaim_vram_to_run(need_idle);
+                if tracing {
+                    a_arc.0.lock().unwrap().mem_trace(format_args!(
+                        "pass entry: idle holders asked for {} before this model gives anything, gave {}",
+                        mib(need_idle),
+                        mib(got)
+                    ));
+                }
             }
         }
         let ws_ptr = ctx.fit_workspace(ws_bytes)?;
+        if tracing {
+            a_arc.0.lock().unwrap().mem_trace(format_args!(
+                "pass entry: workspace fitted, {} mapped",
+                mib(ctx.ws.mapped_bytes())
+            ));
+        }
         let _ = self.ensure_on_arrival_scratch_unlocked()?;
 
         let deficit = ctx
@@ -3866,11 +3976,26 @@ impl BlockStreamer {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
                 let cap = a.held_bytes().saturating_sub(deficit);
+                if tracing {
+                    a.mem_trace(format_args!(
+                        "pass entry decision: the system reports a spill, deficit {}: what spilled is given back first",
+                        mib(deficit)
+                    ));
+                }
                 gave_back_spill = a.give_back_spill(deficit)?;
                 if gave_back_spill {
                     a.latch_stage_ceiling();
+                    a.mem_trace(format_args!(
+                        "pass entry decision: the spill is gone, the pass runs with what is held"
+                    ));
                 } else {
                     clamp_cap = Some(cap);
+                    if tracing {
+                        a.mem_trace(format_args!(
+                            "pass entry decision: the spill is not gone, so the model leaves the device whole and comes back in at most {}",
+                            mib(cap)
+                        ));
+                    }
                     let _ = a.park()?;
                 }
             }
@@ -3879,6 +4004,19 @@ impl BlockStreamer {
                 a.note_pass_footprint(beside);
                 a.note_between_passes();
                 let driver_deficit = a.driver_deficit();
+                if tracing {
+                    a.mem_trace(format_args!(
+                        "pass entry decision: no spill, deficit {}, {} short for the driver, {} held beside the weights: {}",
+                        mib(deficit),
+                        mib(driver_deficit),
+                        mib(beside),
+                        if deficit == 0 && driver_deficit == 0 {
+                            "nothing to give, growth is considered"
+                        } else {
+                            "memory is given back"
+                        }
+                    ));
+                }
                 if deficit == 0 && driver_deficit == 0 {
                     let mut grew_on_turn = false;
                     if stage_switched {
@@ -3886,13 +4024,26 @@ impl BlockStreamer {
                             a.stage_turn_shortfall_and_floor(headroom_bytes)
                         {
                             let mut unused = ctx.backend().free_device_bytes();
+                            let unused_before = unused;
+                            let mut freed_idle = 0usize;
                             if short > 0
                                 && ctx.backend().pool().reclaimable_idle_bytes(ctx.backend()) > 0
                             {
                                 self.backend.sync_all()?;
                                 ctx.backend().sync_all()?;
                                 let freed = ctx.backend().reclaim_vram_to_run(short);
+                                freed_idle = freed;
                                 unused = Self::post_reclaim_unused(ctx.backend(), unused, freed);
+                            }
+                            if tracing {
+                                a.mem_trace(format_args!(
+                                    "first pass of its turn: {} short of holding everything with {} kept free, the planner read {} free, idle holders gave {}, it read {} free after",
+                                    mib(short),
+                                    mib(keep_free),
+                                    mib(unused_before),
+                                    mib(freed_idle),
+                                    mib(unused)
+                                ));
                             }
                             if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                                 self.backend.sync_all()?;
@@ -3931,11 +4082,22 @@ impl BlockStreamer {
                         avail = avail.min(cap);
                     }
                 }
+                if tracing {
+                    a.mem_trace(format_args!(
+                        "pass entry decision: the model is parked (it was before this entry={was_parked}) and comes back in {}{}",
+                        mib(avail),
+                        clamp_cap.map_or_else(String::new, |cap| format!(
+                            ", held to at most {} by the spill",
+                            mib(cap)
+                        ))
+                    ));
+                }
                 a.resume(avail)?;
                 if !was_parked {
                     a.latch_stage_ceiling();
                 }
             }
+            a.mem_trace(format_args!("pass entry (serialized) ends"));
             (a.arena_id(), a.epoch(), a.reads_row_tiles())
         };
 
@@ -3951,6 +4113,9 @@ impl BlockStreamer {
                 ctx.backend().sync_all()?;
                 let unused = ctx.backend().free_device_bytes();
                 let avail = Self::reclaim_until_runnable_on(ctx.backend(), &a, unused, 0);
+                a.mem_trace(format_args!(
+                    "pass entry: mapping the row tile scratch left the model parked, it comes back"
+                ));
                 a.resume(avail)?;
                 arena_epoch = a.epoch();
             }
