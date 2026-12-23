@@ -112,6 +112,16 @@ pub trait BlobSink {
     /// automatically before a pass or graph capture without manual per-model probing loops.
     fn note_linear_scratch_shape(&mut self, _out_features: u32, _in_features: u32, _flags: u8) {}
 
+    /// The addresses of the file mapping this sink's pack is known to read from
+    /// (`SliceBlobWriter::reads_from`); empty for a sink told of none. Bytes pushed from
+    /// there (`push_aligned`, `push_joined`) are the file's to such a sink: a pack that
+    /// leaves them out does not read them, and a block read again from its file keeps no
+    /// host copy of them. Bytes written into a reservation count as produced by the pack,
+    /// whatever they are.
+    fn file_mapping(&self) -> std::ops::Range<usize> {
+        0..0
+    }
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
         if !dst.is_empty() {
@@ -164,6 +174,26 @@ pub trait BlobSink {
         }
         Ok(off)
     }
+}
+
+/// The tensors `keys` as `st` holds them, when `sink` packs from the mapping of `st`
+/// (`BlobSink::file_mapping`) and every one of them lies there. A pack pushes such bytes
+/// from the file when they are what it packs. None otherwise, and for no keys.
+fn in_file_of<'a>(
+    sink: &impl BlobSink,
+    st: &'a SafetensorsFile,
+    keys: &[String],
+) -> Result<Option<Vec<&'a [u8]>>> {
+    let mapped = st.mapped_addresses();
+    if keys.is_empty() || mapped.is_empty() || sink.file_mapping() != mapped {
+        return Ok(None);
+    }
+    let stored = keys.iter().map(|key| st.bytes(key)).collect::<Result<Vec<_>>>()?;
+    let lies_there = |raw: &&[u8]| {
+        let at = raw.as_ptr() as usize;
+        mapped.start <= at && at + raw.len() <= mapped.end
+    };
+    Ok(stored.iter().all(lies_there).then_some(stored))
 }
 
 /// Copies into `dst` the bytes from `at` on of `parts` laid end to end, which are `len`
@@ -694,6 +724,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         }
     }
 
+    fn file_mapping(&self) -> std::ops::Range<usize> {
+        self.mapped.clone()
+    }
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         if self.part.is_none() {
             let (off, dst) = self.alloc_aligned_slice(bytes.len());
@@ -1053,6 +1087,9 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
 fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<()> {
     use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
 
+    // A partial pack counts its scratch in the host pool, whose totals other tests read.
+    let _device = dinkster_hal::device_test_guard();
+
     let mut seed = 0x1234_5678_9abc_def1u64;
     let mut noise = |n: usize| -> Vec<u8> {
         (0..n)
@@ -1102,6 +1139,42 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
         ("weight", "BF16", vec![o, k], noise(o * k * 2)),
         ("bias", "BF16", vec![o], noise(o * 2)),
     ]);
+    // Weights that are converted to be packed as BF16, and siblings of which one is.
+    let halves = |n: usize, first: f32| -> Vec<u8> {
+        (0..n).flat_map(|j| half::f16::from_f32(first + j as f32 / 1024.0).to_le_bytes()).collect()
+    };
+    add("f32", &mut |o| vec![
+        ("weight", "F32", vec![o, k], floats(o * k, -7.25)),
+        ("bias", "F32", vec![o], floats(o, 0.75)),
+    ]);
+    add("f16", &mut |o| vec![
+        ("weight", "F16", vec![o, k], halves(o * k, -3.5)),
+        ("bias", "F16", vec![o], halves(o, 0.375)),
+    ]);
+    let mut sibling = 0;
+    add("bf16 with an f16 sibling", &mut |o| {
+        sibling += 1;
+        if sibling == 2 {
+            vec![("weight", "F16", vec![o, k], halves(o * k, 1.5))]
+        } else {
+            vec![("weight", "BF16", vec![o, k], noise(o * k * 2))]
+        }
+    });
+    // A weight as BF16, converted without the packers.
+    let as_bf16 = |dtype: &str, data: &[u8]| -> Vec<u8> {
+        match dtype {
+            "BF16" => data.to_vec(),
+            "F16" => data
+                .chunks_exact(2)
+                .flat_map(|c| bf16::from_f32(half::f16::from_le_bytes([c[0], c[1]]).to_f32()).to_le_bytes())
+                .collect(),
+            "F32" => data
+                .chunks_exact(4)
+                .flat_map(|c| bf16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_le_bytes())
+                .collect(),
+            other => unreachable!("{other} is not packed as BF16"),
+        }
+    };
 
     let dir = std::env::temp_dir().join(format!("dk_partial_pack_test_{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
@@ -1122,10 +1195,11 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
         let path = dir.join(format!("{format}.safetensors"));
         write_raw_safetensors(&path, &[], &entries)?;
         let st = SafetensorsFile::open(&path)?;
-        let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<()> {
-            pack_combined_linears(&st, &["q", "k", "v"], DType::BF16, sw)?;
-            pack_linear(&st, "v", DType::BF16, None, sw)?;
-            Ok(())
+        let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<[LinearSpec; 2]> {
+            Ok([
+                pack_combined_linears(&st, &["q", "k", "v"], DType::BF16, sw)?,
+                pack_linear(&st, "v", DType::BF16, None, sw)?,
+            ])
         };
         let smallest_weight = named
             .iter()
@@ -1135,10 +1209,43 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
             .unwrap();
         let mut whole = vec![0u8; 1 << 20];
         let mut sw = SliceBlobWriter::new(&mut whole);
-        pack(&mut sw)?;
-        let (len, ops) = (sw.len(), sw.take_ops());
+        sw.reads_from(st.mapped_addresses(), true);
+        let specs = pack(&mut sw)?;
+        let (len, ops, trace) = (sw.len(), sw.take_ops(), sw.take_trace());
         drop(sw);
         assert_eq!(ops.len(), 2, "{format}: siblings pack as one operation");
+        // What the pack says the file holds is in the file at the offset it gives.
+        let mut in_file = Vec::new();
+        for (r, file_off) in &trace.in_file {
+            assert!(
+                st.mapped_range(*file_off..*file_off + r.len()) == Some(&whole[r.clone()]),
+                "{format}: bytes {r:?} are not the file's from {file_off}"
+            );
+            add_range(&mut in_file, r.clone());
+        }
+        // A weight packed as BF16 is the file's weights converted, end to end. It is the
+        // file's own, and no copy of it is kept, only when the file holds every one of
+        // them as BF16.
+        let stored: Vec<(&str, Vec<u8>)> = named
+            .iter()
+            .filter(|(name, dtype, ..)| name.ends_with(".weight") && ["BF16", "F16", "F32"].contains(dtype))
+            .map(|(_, dtype, _, data)| (*dtype, as_bf16(dtype, data)))
+            .collect();
+        if stored.len() == 3 {
+            for (spec, siblings) in specs.iter().zip([&stored[..], &stored[2..]]) {
+                let LinearEncoding::Dense { dtype: DType::BF16, w_off, .. } = spec.encoding else {
+                    panic!("{format}: not packed as one BF16 weight");
+                };
+                let expected = siblings.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect::<Vec<u8>>();
+                let at = w_off..w_off + expected.len();
+                assert!(whole[at.clone()] == expected[..], "{format}: weight at {w_off} packed wrong");
+                assert_eq!(
+                    range_is_covered(&in_file, &at),
+                    siblings.iter().all(|(dtype, _)| *dtype == "BF16"),
+                    "{format}: weight at {w_off}"
+                );
+            }
+        }
         let mut parts: Vec<std::ops::Range<usize>> = ops.iter().map(|op| op.0..op.1).collect();
         parts.extend([0..len / 3, len / 3..len, ops[0].1 - 3000..ops[0].1 + 3000]);
         for part in parts {
@@ -1151,6 +1258,15 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
             assert!(buf == whole[part.clone()], "{format}: bytes {part:?} differ from the whole pack");
             // Tables of scales and biases are produced for every part; no weight is.
             assert!(packed.unasked < smallest_weight, "{format} {part:?}: {} bytes", packed.unasked);
+            // A writer told of no file has a weight packed as BF16 written into it, and
+            // leaves out as much.
+            if stored.len() == 3 {
+                let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+                pack(&mut sw)?;
+                let unasked = sw.finish_part().unasked;
+                assert!(buf == whole[part.clone()], "{format}: bytes {part:?} differ without a file");
+                assert!(unasked < smallest_weight, "{format} {part:?}: {unasked} bytes without a file");
+            }
         }
         drop(st);
         std::fs::remove_file(&path)?;
@@ -2787,8 +2903,21 @@ fn pack_linear_pieces(
                             merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)
                         })?
                     } else {
-                        let len = st.bf16_byte_len(&w_key)?;
-                        builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
+                        // A weight the file holds as BF16 is packed as it is stored and
+                        // pushed from the file; any other is converted into its
+                        // reservation.
+                        let stored = if src_dt == DType::BF16 {
+                            in_file_of(&*builder, st, std::slice::from_ref(&w_key))?
+                        } else {
+                            None
+                        };
+                        match stored {
+                            Some(raw) => builder.push_aligned(raw[0]),
+                            None => {
+                                let len = st.bf16_byte_len(&w_key)?;
+                                builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
+                            }
+                        }
                     }
                 }
                 DType::F16 => {
@@ -3728,7 +3857,22 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             for &p in prefixes {
                 total_out += st.meta(&format!("{p}.weight"))?.shape[0];
             }
-            let w_off = builder.push_filled(total_out * in_features * elem_sz, |dst_w| {
+            let w_len = total_out * in_features * elem_sz;
+            // Siblings the file holds as BF16, every one, are packed as they are stored
+            // and pushed from the file, end to end. With one that is converted, each is
+            // written into the reservation.
+            let all_stored = target_dt == DType::BF16
+                && prefixes.iter().all(|p| {
+                    matches!(st.module_quant_spec(p), Ok(QuantSpec::Unquantized(DType::BF16)))
+                });
+            let stored = if all_stored {
+                let keys: Vec<String> = prefixes.iter().map(|p| format!("{p}.weight")).collect();
+                in_file_of(&*builder, st, &keys)?
+                    .filter(|parts| parts.iter().map(|raw| raw.len()).sum::<usize>() == w_len)
+            } else {
+                None
+            };
+            let convert = |dst_w: &mut [u8]| -> Result<()> {
                 let mut cur_w = 0usize;
                 for &p in prefixes {
                     match target_dt {
@@ -3753,7 +3897,11 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                     }
                 }
                 Ok(())
-            })?;
+            };
+            let w_off = match stored {
+                Some(parts) => builder.push_joined(w_len, &parts),
+                None => builder.push_filled(w_len, convert)?,
+            };
             let mut all_b = Vec::new();
             for &p in prefixes {
                 let m = st.meta(&format!("{p}.weight"))?;
