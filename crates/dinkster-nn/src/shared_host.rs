@@ -522,28 +522,35 @@ impl SharedBlockSlot {
 
 /// The buffers copies were queued from on one stream and that the stream may not have
 /// run yet. See `SharedHostWeights::sources`.
+///
+/// The backend is held, not watched: a backend waits for its streams only once nothing
+/// holds it any more, so one that could go while buffers are kept for its stream would
+/// leave a time in which the stream can no longer be waited for and has not yet run. A
+/// held backend's stream is also the only one at its address for as long as this is kept.
 struct StreamSources {
-    backend: Weak<CudaBackend>,
+    backend: Arc<CudaBackend>,
     stream: usize,
     buffers: Vec<Arc<AccountedHostBuffer>>,
 }
 
 impl StreamSources {
+    /// Whether this is kept for `stream` of `backend`. A stream is told by its backend
+    /// too: two backends' streams need not differ by their addresses alone.
+    fn is_stream(&self, backend: &Arc<CudaBackend>, stream: usize) -> bool {
+        self.stream == stream && Arc::ptr_eq(&self.backend, backend)
+    }
+
     /// Waits for the stream. False when it could not be waited for: what was queued on it
     /// may then still be to run.
     fn wait(&self) -> bool {
         #[cfg(test)]
-        if !tests::during_source_wait(self) {
-            return false;
+        if let Some(waited) = tests::during_source_wait(self) {
+            return waited;
         }
-        // A backend waits for its streams before it goes.
-        let Some(backend) = self.backend.upgrade() else {
-            return true;
-        };
-        if self.stream == backend.dma_stream() as usize {
-            backend.sync_dma().is_ok()
-        } else if self.stream == backend.compute_stream() as usize {
-            backend.sync_compute().is_ok()
+        if self.stream == self.backend.dma_stream() as usize {
+            self.backend.sync_dma().is_ok()
+        } else if self.stream == self.backend.compute_stream() as usize {
+            self.backend.sync_compute().is_ok()
         } else {
             false
         }
@@ -706,11 +713,11 @@ impl SharedHostWeights {
     ) {
         let stream = stream as usize;
         let mut sources = self.sources.lock().unwrap();
-        let on_stream = match sources.iter().position(|s| s.stream == stream) {
+        let on_stream = match sources.iter().position(|s| s.is_stream(backend, stream)) {
             Some(at) => &mut sources[at],
             None => {
                 sources.push(StreamSources {
-                    backend: Arc::downgrade(backend),
+                    backend: Arc::clone(backend),
                     stream,
                     buffers: Vec::new(),
                 });
@@ -771,7 +778,7 @@ impl SharedHostWeights {
             };
             let mut taken = Vec::new();
             for on_stream in sources.iter_mut() {
-                if backend.is_some_and(|be| !std::ptr::eq(on_stream.backend.as_ptr(), be)) {
+                if backend.is_some_and(|be| !std::ptr::eq(Arc::as_ptr(&on_stream.backend), be)) {
                     continue;
                 }
                 let (buffers, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut on_stream.buffers)
@@ -786,7 +793,8 @@ impl SharedHostWeights {
                     });
                 }
             }
-            sources.retain(|s| !s.buffers.is_empty() || s.backend.strong_count() > 0);
+            // A stream nothing is kept for is not kept track of, nor its backend held.
+            sources.retain(|s| !s.buffers.is_empty());
             taken
         };
         let (mut all_run, mut freed) = (true, 0usize);
@@ -808,7 +816,7 @@ impl SharedHostWeights {
     /// Puts back the buffers of a stream that could not be waited for.
     fn keep_sources(&self, unrun: StreamSources) {
         let mut sources = self.sources.lock().unwrap();
-        match sources.iter().position(|s| s.stream == unrun.stream) {
+        match sources.iter().position(|s| s.is_stream(&unrun.backend, unrun.stream)) {
             Some(at) => {
                 for buffer in unrun.buffers {
                     if !sources[at].buffers.iter().any(|kept| Arc::ptr_eq(kept, &buffer)) {
@@ -1759,7 +1767,8 @@ fn extract_slices(slot: &SharedBlockSlot, from: usize, to: usize) -> Vec<HostSli
 impl Drop for SharedHostWeights {
     fn drop(&mut self) {
         // The blocks' pieces go with these weights. A buffer whose stream cannot be
-        // waited for is never freed: a transfer may still read or write it.
+        // waited for is never freed, nor its backend let go of: a transfer may still read
+        // or write the buffer.
         if !self.release_sources_run() {
             std::mem::forget(std::mem::take(self.sources.get_mut().unwrap()));
         }
@@ -2081,18 +2090,19 @@ mod tests {
             const { std::cell::Cell::new(false) };
 
         /// Run when this thread waits for a stream that host buffers are kept for, once
-        /// the buffers are taken and before the stream is waited for, with the stream.
-        /// Returns whether the stream can be waited for.
-        static SOURCE_WAIT: std::cell::RefCell<Option<Box<dyn FnMut(usize) -> bool>>> =
+        /// the buffers are taken and before the stream is waited for, with the stream and
+        /// its backend. Returns how the wait went, or `None` for the stream to be waited
+        /// for as it would be.
+        static SOURCE_WAIT: std::cell::RefCell<Option<Box<SourceWait>>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn during_source_wait(on_stream: &StreamSources) -> bool {
+    type SourceWait = dyn FnMut(&Arc<CudaBackend>, usize) -> Option<bool>;
+
+    pub(super) fn during_source_wait(on_stream: &StreamSources) -> Option<bool> {
         // Taken out while it runs: what it calls may wait for streams itself.
-        let Some(mut run) = SOURCE_WAIT.with(|slot| slot.borrow_mut().take()) else {
-            return true;
-        };
-        let waited = run(on_stream.stream);
+        let mut run = SOURCE_WAIT.with(|slot| slot.borrow_mut().take())?;
+        let waited = run(&on_stream.backend, on_stream.stream);
         SOURCE_WAIT.with(|slot| *slot.borrow_mut() = Some(run));
         waited
     }
@@ -2102,7 +2112,7 @@ mod tests {
     struct DuringSourceWait;
 
     impl DuringSourceWait {
-        fn run(run: impl FnMut(usize) -> bool + 'static) -> Self {
+        fn run(run: impl FnMut(&Arc<CudaBackend>, usize) -> Option<bool> + 'static) -> Self {
             SOURCE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
             Self
         }
@@ -3078,9 +3088,9 @@ mod tests {
         let piece = host.host_slices(0, 0, len).unwrap().remove(0);
         {
             let waits = Arc::clone(&waits);
-            let _during = DuringSourceWait::run(move |_| {
+            let _during = DuringSourceWait::run(move |_, _| {
                 waits.fetch_add(1, Ordering::Relaxed);
-                true
+                None
             });
             assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
         }
@@ -3092,13 +3102,13 @@ mod tests {
         queue_from(&host, &be, be.dma_stream(), piece);
         {
             let (again, be, waits) = (Arc::clone(&host), Arc::clone(&be), Arc::clone(&waits));
-            let _during = DuringSourceWait::run(move |stream| {
+            let _during = DuringSourceWait::run(move |_, stream| {
                 assert_eq!(stream, be.dma_stream() as usize);
                 if waits.fetch_add(1, Ordering::Relaxed) == 0 {
                     let piece = again.host_slices(0, 0, len).unwrap().remove(0);
                     queue_from(&again, &be, be.dma_stream(), piece);
                 }
-                true
+                None
             });
             assert_eq!(host.evict_host_to_disk(usize::MAX), 0, "given up under a copy queued during the wait");
         }
@@ -3142,9 +3152,9 @@ mod tests {
         let waits = Arc::new(AtomicUsize::new(0));
         {
             let counted = Arc::clone(&waits);
-            let _during = DuringSourceWait::run(move |_| {
+            let _during = DuringSourceWait::run(move |_, _| {
                 counted.fetch_add(1, Ordering::Relaxed);
-                false
+                Some(false)
             });
             host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
             assert_eq!(waits.load(Ordering::Relaxed), 0, "the replacement waited for the first handle's stream");
@@ -3214,12 +3224,141 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A backend waits for its streams only once nothing holds it, and from then on its
+    /// streams cannot be waited for by anyone else. So the host holds the backend of every
+    /// stream it keeps a buffer for. Whoever else lets go of the backend, and whenever, a
+    /// waiter still finds the stream and waits for it before the buffer goes, and keeps
+    /// buffer and backend when that wait fails. Once the stream has run the host holds
+    /// neither.
+    #[test]
+    fn a_backend_stays_until_the_copies_queued_on_its_stream_have_been_waited_for() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let len = (2 << 20) + 512;
+        let (path, host, _) = weights_over_a_checkpoint("source_backend_gone", len);
+        host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+        let piece = host.host_slices(0, 0, len).unwrap().remove(0);
+        let stream = be.dma_stream() as usize;
+        queue_from(&host, &be, be.dma_stream(), piece);
+
+        // The backend's owner lets go of it with the copy still queued.
+        let backend = Arc::downgrade(&be);
+        drop(be);
+        assert!(
+            backend.strong_count() > 0,
+            "a backend went with copies queued on its stream that nobody had waited for"
+        );
+
+        // Its stream is not taken to have run for that. It is waited for, and cannot be.
+        let waits = Arc::new(AtomicUsize::new(0));
+        {
+            let (waits, backend) = (Arc::clone(&waits), backend.clone());
+            let _during = DuringSourceWait::run(move |of, on| {
+                assert!(std::ptr::eq(Arc::as_ptr(of), backend.as_ptr()) && on == stream);
+                waits.fetch_add(1, Ordering::Relaxed);
+                Some(false)
+            });
+            assert_eq!(host.evict_host_to_disk(usize::MAX), 0, "given up without its stream's wait");
+        }
+        assert_eq!(waits.load(Ordering::Relaxed), 1, "the stream was not waited for");
+        assert!(host.holds_range(0, 0, len));
+        assert!(backend.strong_count() > 0, "the backend went after a wait that failed");
+
+        // It can: the stream itself is waited for, and buffer and backend go.
+        assert!(host.evict_host_to_disk(usize::MAX) >= len);
+        assert!(!host.holds_range(0, 0, len));
+        assert!(host.sources.lock().unwrap().is_empty());
+        assert_eq!(backend.strong_count(), 0, "the host holds a backend it keeps nothing for");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A stream is told by its backend as well as by its address. Buffers kept for two
+    /// backends' streams at one address are kept apart and each waited for on its own
+    /// backend, also once a wait that failed has put them back: the wait for one stream
+    /// lets go of nothing the other has yet to read. And a stream nothing is kept for is
+    /// forgotten, so a backend that later has a stream at an address a backend now gone
+    /// had is waited for itself.
+    #[test]
+    fn streams_of_two_backends_at_one_address_are_waited_for_apart() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let open = || CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let (a, b) = (open(), open());
+        let (of_a, of_b) = (Arc::as_ptr(&a) as usize, Arc::as_ptr(&b) as usize);
+        let len = (2 << 20) + 512;
+        let (path, host, _) = weights_over_a_checkpoint("source_one_address", len);
+        host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+        let piece = || host.host_slices(0, 0, len).unwrap().remove(0);
+        // Has the waits for the streams of the backends in `run` succeed and the others
+        // fail, tries to give the block up, and returns the backends waited for and
+        // whether the block was given up.
+        let give_up = |run: &[usize]| -> (Vec<usize>, bool) {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (seen, run) = (Arc::clone(&asked), run.to_vec());
+            let _during = DuringSourceWait::run(move |of, _| {
+                let of = Arc::as_ptr(of) as usize;
+                seen.lock().unwrap().push(of);
+                Some(run.contains(&of))
+            });
+            let freed = host.evict_host_to_disk(usize::MAX);
+            let mut asked = asked.lock().unwrap().clone();
+            asked.sort();
+            assert!(freed == 0 || freed >= len);
+            (asked, freed > 0)
+        };
+        let mut both = vec![of_a, of_b];
+        both.sort();
+
+        // The address of a stream of `a`, taken to be that of a stream of `b` too.
+        let at = a.dma_stream();
+        queue_from(&host, &a, at, piece());
+        queue_from(&host, &b, at, piece());
+        assert_eq!(kept_for_streams(&host), 2, "two backends' streams were taken for one");
+
+        // Neither can be waited for. Both are put back, apart.
+        assert_eq!(give_up(&[]), (both.clone(), false));
+        assert_eq!(kept_for_streams(&host), 2, "streams put back after a failed wait became one");
+
+        // The stream of `a` has run and that of `b` has not: the buffer stays, for `b`.
+        assert_eq!(give_up(&[of_a]), (both.clone(), false));
+        assert!(host.holds_range(0, 0, len), "given up after the wait for another backend's stream");
+        {
+            let sources = host.sources.lock().unwrap();
+            assert!(sources.len() == 1 && Arc::ptr_eq(&sources[0].backend, &b));
+        }
+        assert_eq!(give_up(&[of_b]), (vec![of_b], true));
+        assert!(host.sources.lock().unwrap().is_empty());
+
+        // `a` goes. Nothing is remembered of its stream, so a copy queued on a stream of
+        // `b` at that address is waited for on `b`.
+        let gone = Arc::downgrade(&a);
+        drop(a);
+        assert_eq!(gone.strong_count(), 0);
+        host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+        queue_from(&host, &b, at, piece());
+        assert_eq!(
+            give_up(&[]),
+            (vec![of_b], false),
+            "a stream was taken to have run with a backend that is gone"
+        );
+        assert!(host.holds_range(0, 0, len));
+        assert_eq!(give_up(&[of_b]), (vec![of_b], true));
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Two handles to one checkpoint on one device. The first streams the second half of
-    /// each block from the host and has queued the copy of the last block's; the device
-    /// has yet to run that copy when the second handle, which holds nothing of the block
-    /// on the device, has the host's half replaced by the whole block. The copy then runs
-    /// and the device holds the block's own bytes: the half it was queued from outlived
-    /// its replacement. That half goes with the first handle, whose stream has run by then.
+    /// each block from the host and, as its pass ends, queues the copy of the first
+    /// block's half for the next pass. The device has yet to run that copy when the second
+    /// handle, which holds nothing of the block on the device, has the host's half
+    /// replaced by the whole block: where the copy is to write, the device still holds
+    /// what it held before. The copy then runs and the device holds the block's own bytes,
+    /// so the half it was queued from outlived its replacement. That half goes with the
+    /// first handle, whose stream has run by then.
+    ///
+    /// No host buffer is freed while the test holds the stream: the Linux driver was seen
+    /// to wait for the held stream before it unlocked a page-locked buffer, one that no
+    /// queued copy read included.
     #[test]
     fn a_device_copy_still_to_run_reads_the_tail_another_handle_replaced_meanwhile() {
         const MIB: usize = 1 << 20;
@@ -3267,25 +3406,35 @@ mod tests {
         pool.set_explicit_cap_bytes(None);
         let host = first.shared_host_weights().unwrap();
 
+        // Reads every block in a pass that is left open, and returns where the first is.
         let mut back = vec![0u8; len];
+        let mut read_all = |pass: &mut crate::streamer::BlockPass| {
+            let mut first_at = std::ptr::null();
+            for (i, block) in expected.iter().enumerate() {
+                let at = pass.block(i).unwrap();
+                unsafe { be.d2h_copy_sync(&mut back, at).unwrap() };
+                assert!(back == *block, "block {i} read wrong before any of it was replaced");
+                if i == 0 {
+                    first_at = at;
+                }
+            }
+            first_at
+        };
         let mut pass = first.begin_pass().unwrap();
-        for (i, block) in expected.iter().enumerate() {
-            let at = pass.block(i).unwrap();
-            unsafe { be.d2h_copy_sync(&mut back, at).unwrap() };
-            assert!(back == *block, "block {i} read wrong before any of it was replaced");
-        }
+        read_all(&mut pass);
         pass.finish().unwrap();
         // Nothing is kept for a stream from here on but what the next pass queues from.
         assert!(host.release_sources_run());
         assert_eq!(kept_for_streams(&host), 0);
-
         let mut pass = first.begin_pass().unwrap();
-        let tail_from = host.host_start(last);
+        let at = read_all(&mut pass);
+
+        let tail_from = host.host_start(0);
         assert!(
-            tail_from > 0 && host.holds_range_registered(last, tail_from, len),
-            "block {last} was to be streamed from a page-locked host copy of its second half alone; the host holds it from byte {tail_from}"
+            tail_from > 0 && (0..blocks).all(|i| host.holds_range_registered(i, tail_from, len)),
+            "every block was to be streamed from a page-locked host copy of its second half alone; the host holds the first from byte {tail_from}"
         );
-        let old = Arc::downgrade(&host.host_slices(last, tail_from, len).unwrap()[0].buf);
+        let old = Arc::downgrade(&host.host_slices(0, tail_from, len).unwrap()[0].buf);
         let queued_from_old = || {
             let sources = host.sources.lock().unwrap();
             sources.iter().any(|on_stream| {
@@ -3293,6 +3442,12 @@ mod tests {
                     && on_stream.buffers.iter().any(|kept| std::ptr::eq(Arc::as_ptr(kept), old.as_ptr()))
             })
         };
+        // The first block's half and the last one's go through the same page of the ring:
+        // where the first block's is read, the device now holds the last block's.
+        let mut on_device = vec![0u8; len];
+        let before_the_copy = [&expected[0][..tail_from], &expected[last][tail_from..]].concat();
+        unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
+        assert!(on_device == before_the_copy);
 
         // The stream that copies weights to the device stands still from here on. Declared
         // after everything that waits for that stream when it is dropped, so that the
@@ -3302,12 +3457,9 @@ mod tests {
             .hold_stream_for_test(be.dma_stream())
             .expect("the stream that copies weights to the device could not be held");
         assert!(!queued_from_old());
-        let mut at = std::ptr::null();
-        for i in 0..blocks {
-            at = pass.block(i).unwrap();
-        }
-        assert!(queued_from_old(), "no copy of block {last} was queued from its host copy");
-        assert!(hold.holds());
+        // The pass ends by queueing the copy of the first block's half for the next one.
+        pass.finish().unwrap();
+        assert!(queued_from_old(), "no copy of the first block's half was queued as the pass ended");
 
         second = BlockStreamer::build_streaming_from_checkpoint(
             &other, &ckpt, "test.pending_copy", &vec![cap; blocks], 0, pack,
@@ -3315,20 +3467,25 @@ mod tests {
         .unwrap()
         .1;
         assert!(Arc::ptr_eq(&second.shared_host_weights().unwrap(), &host));
-        assert_eq!(host.host_start(last), 0, "the second handle did not have the half replaced");
+        assert_eq!(host.host_start(0), 0, "the second handle did not have the half replaced");
         assert!(
             hold.holds(),
             "the copy was not still to run when the half it reads had been replaced"
         );
+        unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
+        assert!(
+            on_device == before_the_copy,
+            "the device no longer holds what it held before the copy, which was still to run"
+        );
         assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
 
         drop(hold);
-        unsafe { be.d2h_copy_sync(&mut back, at).unwrap() };
+        be.sync_dma().unwrap();
+        unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
         assert!(
-            back == expected[last],
-            "the device does not hold block {last} as the checkpoint has it after the copy ran"
+            on_device == expected[0],
+            "the device does not hold the first block as the checkpoint has it after the copy ran"
         );
-        pass.finish().unwrap();
         drop(first);
         assert!(old.upgrade().is_none(), "the replaced half outlived the handle whose copy read it");
         drop(second);
