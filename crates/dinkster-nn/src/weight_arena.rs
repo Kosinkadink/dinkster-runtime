@@ -2539,6 +2539,26 @@ impl WeightArena {
         (0..n).all(|i| plan.tail_pages[i] <= plan.ring_pages).then_some(plan)
     }
 
+    /// Whether the first tail's copy is left to `acquire`, which makes it once the caller
+    /// has queued the resident blocks that run before the first streamed block.
+    ///
+    /// Under host grants a copy from host memory that is not page-locked holds the thread
+    /// that queues it until the device has the bytes. Queued when a pass ends or begins,
+    /// nothing is queued behind it and the device waits for it. Queued at `acquire`, it runs
+    /// while the device works through the resident blocks. A tail in page-locked memory is
+    /// copied without its caller, and without host grants the device layer stages a copy
+    /// from other memory: those are queued as early as they can be.
+    fn first_tail_waits_for_acquire(&self) -> bool {
+        let Some(&first) = self.streamed.first() else {
+            return false;
+        };
+        self.backend.requires_host_grants()
+            && first > 0
+            && !self
+                .host
+                .holds_range_registered(first, self.prefix[first], self.dev[first].1)
+    }
+
     /// Queues the copy of the `k`th tail into the ring. Ring bytes still read by an earlier
     /// tail of this pass are written only after that block's completion event.
     ///
@@ -2984,6 +3004,9 @@ impl WeightArena {
         if self.prefetched {
             self.prefetched = false;
             self.next_copy = 1;
+            Ok(())
+        } else if self.first_tail_waits_for_acquire() {
+            self.next_copy = 0;
             Ok(())
         } else {
             self.queue_streamed(0)
@@ -3666,12 +3689,11 @@ impl WeightArena {
         } else if self.tail_pages[i] > 0 {
             self.compute_done[i].record(compute_stream)?;
             let k = self.stream_idx[i];
-            // Do not repack a missing block speculatively for a future pass.
+            // Do not repack a missing block speculatively for a future pass, and do not
+            // read the first tail ahead where the next pass copies it at `acquire`.
             let first = self.streamed[0];
-            if k + 1 < self.streamed.len()
-                || !self.stages_blocks()
-                || self.host_start(first) <= self.prefix[first]
-            {
+            let repacks = self.stages_blocks() && self.host_start(first) > self.prefix[first];
+            if k + 1 < self.streamed.len() || !(repacks || self.first_tail_waits_for_acquire()) {
                 self.queue_streamed(k + 1)?;
             }
         }
@@ -3929,6 +3951,31 @@ impl SourcedBlocks {
         self.arena.end_pass();
         Ok(())
     }
+
+    /// Runs a pass in which every block, resident or streamed, holds its own bytes from
+    /// its first to its last.
+    fn run_pass_reading_every_byte(&mut self) -> Result<()> {
+        let mut back = vec![0u8; self.caps.iter().copied().max().unwrap_or(0)];
+        self.arena.begin_pass()?;
+        for i in 0..self.caps.len() {
+            let ptr = self.arena.acquire(i, self.be.compute_stream())?;
+            self.be.sync_compute()?;
+            let back = &mut back[..self.caps[i]];
+            unsafe { self.be.d2h_copy_sync(back, ptr)? };
+            let (first, last) = back.split_at(self.caps[i] / 2);
+            assert!(
+                first.iter().all(|&b| b == i as u8 + 1),
+                "block {i}, first half"
+            );
+            assert!(
+                last.iter().all(|&b| b == i as u8 + 0x81),
+                "block {i}, last half"
+            );
+            self.arena.done(i, self.be.compute_stream())?;
+        }
+        self.arena.end_pass();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3988,6 +4035,96 @@ fn a_placement_the_device_refuses_part_way_reads_no_block_twice() -> Result<()> 
     model.source_fails.store(false, std::sync::atomic::Ordering::Relaxed);
     model.arena.resume(room)?;
     model.run_pass()?;
+    drop(taken);
+    Ok(())
+}
+
+/// A model under host grants streams the blocks that follow its resident ones from host
+/// copies that are not page-locked, which the device copies while the thread that queues the
+/// copy waits. The first of those copies is made when its block is asked for, once the
+/// resident blocks before it are queued, and not ahead of the next pass, where nothing would
+/// run beside it. Every byte of every block is its own in pass after pass: while the host
+/// keeps no copy and each streamed block is read from its source once a pass, once the host
+/// keeps the copies and nothing is read again, and after the model is parked and comes back,
+/// comes back into less memory, and grows. Passes with nothing changed between them leave
+/// the placement as it is.
+#[test]
+fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    let total = SourcedBlocks::TOTAL;
+    // Two passes with nothing changed between them: every byte, and the same placement.
+    let two_passes = |model: &mut SourcedBlocks| -> Result<()> {
+        let placed = model.arena.epoch();
+        model.run_pass_reading_every_byte()?;
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.arena.epoch(), placed);
+        Ok(())
+    };
+
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    assert_eq!(
+        model.resident(),
+        [true, true, true, true, true, false, false, false]
+    );
+    model.reads();
+    let placed = model.arena.epoch();
+
+    // The host keeps no copy: each streamed block is read from its source once a pass.
+    for _ in 0..2 {
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+        assert!(!model.arena.prefetched);
+    }
+
+    // The host keeps what it reads from here on, in memory that is not page-locked. The
+    // first streamed block is not copied ahead of the next pass, and nothing is read again.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!(model.arena.host.holds_range(5, 0, block));
+    assert!(!model.arena.host.holds_range_registered(5, 0, block));
+    assert!(!model.arena.prefetched);
+    for _ in 0..3 {
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0; 8]);
+        assert!(!model.arena.prefetched);
+    }
+    assert_eq!(model.arena.epoch(), placed);
+
+    // Parked and back into the same memory.
+    model.arena.park()?;
+    model.arena.resume(room)?;
+    let back = model.resident().iter().filter(|&&r| r).count();
+    assert!(back > 0 && back < blocks, "{back} blocks are resident");
+    two_passes(&mut model)?;
+
+    // Parked and back into less: the device refuses the placement part way.
+    model.arena.park()?;
+    drop(taken);
+    let taken = take_device_memory_but(&other, 5 * block + block / 2)?;
+    model.arena.resume(total)?;
+    let stayed = model.resident().iter().filter(|&&r| r).count();
+    assert!(
+        stayed > 0 && stayed < blocks,
+        "{stayed} blocks are resident"
+    );
+    two_passes(&mut model)?;
+
+    // The other user gives back room for two more blocks.
+    drop(taken);
+    let taken = take_device_memory_but(&other, 2 * block + block / 2)?;
+    model.arena.grow_to(total)?;
+    let now = model.resident().iter().filter(|&&r| r).count();
+    assert!(now > stayed, "{now} blocks are resident after {stayed}");
+    two_passes(&mut model)?;
     drop(taken);
     Ok(())
 }

@@ -937,6 +937,19 @@ impl SharedHostWeights {
         slot.covers(from, to.min(slot.packed_len))
     }
 
+    /// Whether bytes `from..to` of block `i` are on the host in page-locked memory alone:
+    /// the device then copies them without the thread that queues the copy.
+    pub(crate) fn holds_range_registered(&self, i: usize, from: usize, to: usize) -> bool {
+        let slot = self.blocks[i].lock().unwrap();
+        let to = to.min(slot.packed_len);
+        slot.covers(from, to)
+            && slot
+                .pieces
+                .iter()
+                .filter(|p| p.start < to && from < p.start + p.len)
+                .all(|p| p.buf.is_registered())
+    }
+
     /// Adopts `buf` as bytes `start..start + len` of block `i` saved from the device, and
     /// counts it in the pool from here on.
     pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
