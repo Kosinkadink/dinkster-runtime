@@ -64,8 +64,14 @@ pub(crate) fn note_opened_backend_kind(kind: BackendKind) {
 }
 
 /// What the calling thread is bound to: the kind of backend its calls go to, which may be
-/// none yet, and the device context it is in of the CUDA layer built into this binary,
-/// which may be none. Dropping this binds the thread as it was when this was made.
+/// none yet, and the driver context it is in as the CUDA layer built into this binary
+/// reads it, which may be none. Dropping this binds the thread as it was when this was
+/// made.
+///
+/// The driver context is whichever the thread is in, also one that another library in
+/// the process made and before any backend has been opened. When the driver cannot be
+/// asked, what the thread is in is not known, and its driver context is then left alone:
+/// not knowing is not taken for none.
 ///
 /// For a caller that lends its thread to others, as the host memory pool does when it
 /// asks holders for memory. They bind the thread to backends of their own to wait for
@@ -78,7 +84,7 @@ pub(crate) fn note_opened_backend_kind(kind: BackendKind) {
 pub struct ThreadBinding {
     kind: u8,
     #[cfg(dk_has_cuda_hal)]
-    device: [*mut c_void; 2],
+    device: Option<[*mut c_void; 2]>,
     /// Put back on the thread it was read on.
     _of_this_thread: std::marker::PhantomData<*mut ()>,
 }
@@ -99,7 +105,9 @@ impl Drop for ThreadBinding {
     fn drop(&mut self) {
         TLS_BOUND_BACKEND.with(|c| c.set(self.kind));
         #[cfg(dk_has_cuda_hal)]
-        cuda_ffi::restore_thread_binding(self.device);
+        if let Some(device) = self.device {
+            cuda_ffi::restore_thread_binding(device);
+        }
     }
 }
 
@@ -559,7 +567,7 @@ mod cuda_ffi {
         fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
         fn dk_cuda_device_uuid(ctx: *mut RawCudaCtx, out: *mut u8) -> i32;
         fn dk_cuda_wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize;
-        fn dk_cuda_thread_binding(out_current: *mut *mut c_void, out_bound: *mut *mut c_void);
+        fn dk_cuda_thread_binding(out_current: *mut *mut c_void, out_bound: *mut *mut c_void) -> i32;
         fn dk_cuda_restore_thread_binding(current: *mut c_void, bound: *mut c_void);
         fn dk_cuda_context_bytes(ctx: *mut RawCudaCtx, growth_only: i32) -> usize;
         fn dk_cuda_idle_context_bytes(ordinal: i32) -> usize;
@@ -928,12 +936,12 @@ mod cuda_ffi {
         dk_cuda_wddm_overcommit_bytes(ctx)
     }
 
-    /// `dk_cuda_thread_binding` for the calling thread.
-    pub(super) fn thread_binding() -> [*mut c_void; 2] {
+    /// `dk_cuda_thread_binding` for the calling thread: `None` when the driver did not say
+    /// what context the thread is in.
+    pub(super) fn thread_binding() -> Option<[*mut c_void; 2]> {
         let mut binding = [std::ptr::null_mut(); 2];
         let [current, bound] = &mut binding;
-        unsafe { dk_cuda_thread_binding(current, bound) };
-        binding
+        (unsafe { dk_cuda_thread_binding(current, bound) } != 0).then_some(binding)
     }
 
     /// `dk_cuda_restore_thread_binding`, on the thread `thread_binding` was read on.
