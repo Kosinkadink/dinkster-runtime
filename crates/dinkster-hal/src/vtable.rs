@@ -63,6 +63,54 @@ pub(crate) fn note_opened_backend_kind(kind: BackendKind) {
     bind_thread_backend_kind(kind);
 }
 
+/// What the calling thread is bound to: the kind of backend its calls go to, which may be
+/// none yet, and the driver context it is in as the CUDA layer built into this binary
+/// reads it, which may be none. Dropping this binds the thread as it was when this was
+/// made.
+///
+/// The driver context is whichever the thread is in, also one that another library in
+/// the process made and before any backend has been opened. When the driver cannot be
+/// asked, what the thread is in is not known, and its driver context is then left alone:
+/// not knowing is not taken for none.
+///
+/// For a caller that lends its thread to others, as the host memory pool does when it
+/// asks holders for memory. They bind the thread to backends of their own to wait for
+/// streams and to free what they hold, and a backend that goes on the thread binds it
+/// too. The caller is in the middle of work on another backend, on another device, or on
+/// none, and its next call that goes by the thread's binding must find it unchanged.
+///
+/// A driver loaded from a library binds threads to contexts of its own; of those only the
+/// kind is kept.
+pub struct ThreadBinding {
+    kind: u8,
+    #[cfg(dk_has_cuda_hal)]
+    device: Option<[*mut c_void; 2]>,
+    /// Put back on the thread it was read on.
+    _of_this_thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl ThreadBinding {
+    /// Reads the calling thread's binding, to put it back when the result is dropped.
+    pub fn keep() -> Self {
+        Self {
+            kind: TLS_BOUND_BACKEND.with(Cell::get),
+            #[cfg(dk_has_cuda_hal)]
+            device: cuda_ffi::thread_binding(),
+            _of_this_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ThreadBinding {
+    fn drop(&mut self) {
+        TLS_BOUND_BACKEND.with(|c| c.set(self.kind));
+        #[cfg(dk_has_cuda_hal)]
+        if let Some(device) = self.device {
+            cuda_ffi::restore_thread_binding(device);
+        }
+    }
+}
+
 /// Returns the `BackendKind` bound to the current OS thread in `O(1)` (`~0.3 ns` TLS read).
 /// If this thread has never bound a backend, inherits the most recently opened backend in this
 /// process (or `BackendRegistry::resolve_default_kind()` if none has been opened yet).
@@ -519,6 +567,8 @@ mod cuda_ffi {
         fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
         fn dk_cuda_device_uuid(ctx: *mut RawCudaCtx, out: *mut u8) -> i32;
         fn dk_cuda_wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize;
+        fn dk_cuda_thread_binding(out_current: *mut *mut c_void, out_bound: *mut *mut c_void) -> i32;
+        fn dk_cuda_restore_thread_binding(current: *mut c_void, bound: *mut c_void);
         fn dk_cuda_context_bytes(ctx: *mut RawCudaCtx, growth_only: i32) -> usize;
         fn dk_cuda_idle_context_bytes(ordinal: i32) -> usize;
         fn dk_cuda_process_vram_bytes(ordinal: i32) -> usize;
@@ -884,6 +934,19 @@ mod cuda_ffi {
     /// `dk_cuda_wddm_overcommit_bytes` for a context this vtable opened.
     pub(super) unsafe fn wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize {
         dk_cuda_wddm_overcommit_bytes(ctx)
+    }
+
+    /// `dk_cuda_thread_binding` for the calling thread: `None` when the driver did not say
+    /// what context the thread is in.
+    pub(super) fn thread_binding() -> Option<[*mut c_void; 2]> {
+        let mut binding = [std::ptr::null_mut(); 2];
+        let [current, bound] = &mut binding;
+        (unsafe { dk_cuda_thread_binding(current, bound) } != 0).then_some(binding)
+    }
+
+    /// `dk_cuda_restore_thread_binding`, on the thread `thread_binding` was read on.
+    pub(super) fn restore_thread_binding([current, bound]: [*mut c_void; 2]) {
+        unsafe { dk_cuda_restore_thread_binding(current, bound) };
     }
 
     pub static VTABLE: HalDriverVtable = HalDriverVtable {

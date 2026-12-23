@@ -1091,6 +1091,48 @@ size_t dk_cuda_trim_staging(size_t bytes) {
     return freed;
 }
 
+// Whether the driver's library is in this process, so that it can be asked what context a
+// thread is in. Asking does not load it: on a system without the driver nothing is loaded
+// for the question, and no thread is in a context there.
+static bool driver_in_process() {
+#ifdef _WIN32
+    return GetModuleHandleA("nvcuda.dll") != nullptr;
+#else
+    return true;
+#endif
+}
+
+// What the calling thread is bound to on the device: the driver context it is in, null
+// for none, and the context this layer last bound it to. A caller that lends its thread to
+// others, who bind it to contexts of their own, reads this first and gives it to
+// dk_cuda_restore_thread_binding when they are done.
+//
+// The context is the driver's word, whoever made it: a thread may be in one that another
+// library made, before this layer has made any. Returns whether the driver said. When it
+// did not, what the thread is in is not known, which is not the same as none, and there is
+// nothing to put back.
+int dk_cuda_thread_binding(void** out_current, void** out_bound) {
+    CUcontext current = nullptr;
+    const bool read = driver_in_process() && cuCtxGetCurrent(&current) == CUDA_SUCCESS;
+    *out_current = read ? current : nullptr;
+    *out_bound = g_tls_bound_ctx;
+    return read ? 1 : 0;
+}
+
+// Puts the calling thread back in the driver context dk_cuda_thread_binding read, or in
+// none when it read none. Nothing is done for a thread nobody has bound since, nor when
+// the driver does not say what the thread is in now. Otherwise the thread's next call that
+// binds a context binds it anew: a context of this layer that went meanwhile, as the last
+// on its device, may have taken the device's driver context along. A thread whose own
+// context went that way is left in none.
+void dk_cuda_restore_thread_binding(void* current, void* bound) {
+    CUcontext was = static_cast<CUcontext>(current), now = nullptr;
+    if (cuCtxGetCurrent(&now) != CUDA_SUCCESS) return;
+    if (now == was && g_tls_bound_ctx == static_cast<CUcontext>(bound)) return;
+    if (now != was && cuCtxSetCurrent(was) != CUDA_SUCCESS) cuCtxSetCurrent(nullptr);
+    g_tls_bound_ctx = nullptr;
+}
+
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
 int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle);
 int dk_vmm_range_reserve(DkCudaContext* ctx, size_t bytes, void** out_ptr);

@@ -86,6 +86,11 @@ extern "C" {
 
 /// Implemented by `SharedHostWeights` so `HostRamPool` can reclaim CUDA pinned-page
 /// registrations (Tier 1) or evict disk-repackable blocks to `.safetensors` (Tier 2).
+///
+/// The pool calls a holder on the thread of whoever asked it for memory, which is in the
+/// middle of work on a backend of its own or on none. A holder may bind that thread to
+/// its backends as it frees what it holds; the pool binds the thread as it was before the
+/// call returns to its caller (`ThreadBinding`).
 pub trait HostRamReclaimer: Send + Sync {
     fn host_holder_id(&self) -> usize;
     fn last_used_tick(&self) -> u64;
@@ -544,6 +549,7 @@ impl HostRamPool {
     fn give_up_paged_out_beside(&self, exclude_id: usize) -> usize {
         let now_ms = self.made.elapsed().as_millis() as u64 + 1;
         self.paged_out_probe_ms.store(now_ms, Ordering::Release);
+        let _as_it_came = crate::ThreadBinding::keep();
         let freed: usize = self
             .snapshot_holders_lru()
             .iter()
@@ -591,6 +597,7 @@ impl HostRamPool {
         }
         let target = need_bytes.saturating_add(REGISTERABLE_PIN_HYSTERESIS_BYTES);
         let mut freed = 0usize;
+        let _as_it_came = crate::ThreadBinding::keep();
         for holder in self.snapshot_holders_lru() {
             if freed >= target {
                 break;
@@ -724,6 +731,7 @@ impl HostRamPool {
 
     /// Drops idle computed results without evicting model weights.
     pub fn discard_cached_results(&self) -> usize {
+        let _as_it_came = crate::ThreadBinding::keep();
         self.snapshot_holders_lru()
             .iter()
             .map(|holder| holder.discard_cached_results(usize::MAX))
@@ -754,6 +762,7 @@ impl HostRamPool {
         if trimmed_ram >= shortfall {
             return trimmed_ram;
         }
+        let _as_it_came = crate::ThreadBinding::keep();
         let holders = self.snapshot_holders_lru();
         // Other holders in the first pass, `exclude_id` in the second.
         let in_pass = |pass: usize, holder: &Arc<dyn HostRamReclaimer>| {
