@@ -1,6 +1,8 @@
 """CPU-only check of the stock step trace against the pinned ComfyUI solver.
 
-usage: python -B test_step_trace.py
+usage: python -B test_step_trace.py COMFYUI_ROOT
+COMFYUI_ROOT is a ComfyUI checkout at the commit the trace is used with; run the test in
+an interpreter that can import that checkout's requirements.
 Runs ComfyUI's own res_multistep on a toy model three times in fresh interpreters: without
 the trace, with the trace and a keyword callback (how sample_res_multistep calls it), and
 with the trace and a positional callback. The traced results must equal the untraced one
@@ -19,7 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
-LANE = Path(__file__).resolve().parents[3]
+HERE = Path(__file__).resolve().parent
+COMFY = Path(sys.argv[1]).resolve()
 CHILD = r"""
 import os, sys, json
 sys.argv = ["x", "--cpu"]
@@ -62,7 +65,7 @@ json.dump({"seen": seen, "marked": bool(getattr(s.res_multistep, "__lane_step_tr
 
 def child(work: Path, name: str, mode: str, trace: Path | None) -> tuple[np.ndarray, dict]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("LANE_H3_")}
-    env.update(CUDA_VISIBLE_DEVICES="", T_TAP=str(LANE / "trc/tap"), T_COMFY=str(LANE / "ComfyUI"), T_OUT=str(work / name), T_MODE=mode)
+    env.update(CUDA_VISIBLE_DEVICES="", T_TAP=str(HERE), T_COMFY=str(COMFY), T_OUT=str(work / name), T_MODE=mode)
     if trace is not None:
         env["LANE_H3_TRACE_DIR"] = str(trace)
     done = subprocess.run([sys.executable, "-B", "-c", CHILD], env=env, capture_output=True, text=True, cwd=work)
