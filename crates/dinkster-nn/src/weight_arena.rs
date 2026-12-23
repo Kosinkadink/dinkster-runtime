@@ -1154,6 +1154,9 @@ impl WeightArena {
         staged: bool,
         mut copy: impl FnMut(&[u8], bool) -> Result<()>,
     ) -> Result<()> {
+        // From before the pieces are looked up until their copies are queued
+        // (`SharedHostWeights::enter_active`).
+        let _active = self.host.enter_active();
         // Never block a Rayon worker that the checkpoint reader needs.
         let pieces = if cfg!(windows)
             && from == 0
@@ -1303,6 +1306,10 @@ impl WeightArena {
         // Always drain `dma_stream` BEFORE publishing or dropping any host buffer that had
         // an asynchronous DtoH transfer queued against it!
         let sync_res = self.backend.sync_dma();
+        if sync_res.is_err() {
+            // The device may still write to these buffers: they are never freed.
+            std::mem::forget(std::mem::take(&mut pending));
+        }
         if let Some(e) = copy_err {
             return Err(e);
         }
@@ -1353,7 +1360,13 @@ impl WeightArena {
     ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
+        // Any other stream is the compute stream of this arena's backend or of the backend
+        // of the pass it is in.
+        let on_compute_stream = stream != self.backend.dma_stream();
         self.upload_slices_from(i, from, to, staged, |src, pinned| {
+            if pinned && on_compute_stream {
+                self.host.note_copy_on_compute_stream();
+            }
             self.range
                 .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
@@ -2936,15 +2949,18 @@ impl WeightArena {
             let from = p * op.small;
             let to = (q * op.small).min(len);
             let mut at = from;
-            for piece in self.host_slices(i, from, to, None)? {
-                let src = piece.as_slice();
-                self.range.copy_from_host(
-                    self.dev[i].0 + at,
-                    src,
-                    dma_stream,
-                    piece.is_registered(),
-                )?;
-                at += src.len();
+            {
+                let _active = self.host.enter_active();
+                for piece in self.host_slices(i, from, to, None)? {
+                    let src = piece.as_slice();
+                    self.range.copy_from_host(
+                        self.dev[i].0 + at,
+                        src,
+                        dma_stream,
+                        piece.is_registered(),
+                    )?;
+                    at += src.len();
+                }
             }
             let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
             counter.set(counter.get() + (to - from));
@@ -3169,13 +3185,18 @@ impl WeightArena {
         self.begin_pass_on(&be)
     }
 
-    pub(crate) fn begin_pass_on(&mut self, pass_backend: &CudaBackend) -> Result<()> {
+    pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
         self.remake_lost_merges()?;
         // Before the arena counts as in a pass: when this fails there is no pass to end.
         self.map_ring_behind_blocks()?;
+        if !Arc::ptr_eq(pass_backend, &self.backend) {
+            // The pass may queue copies from the host on this backend's compute stream;
+            // whoever gives the host copies up waits for the streams of attached backends.
+            self.host.attach_backend(pass_backend);
+        }
         self.busy = true;
         if self.active_host_guard.is_none() {
             self.active_host_guard = Some(self.host.enter_active());
@@ -3963,10 +3984,13 @@ impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
         // and `op_copy_ahead`), and `self.range` aliases `self.ring`. Drain both streams and
-        // unmap ring aliases before `range`, `host`, and `ring` drop.
-        self.host.note_arena_detach();
-        if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
-            let _ = self.backend.sync_all();
+        // unmap ring aliases before `range`, `host`, and `ring` drop. The arena counts as
+        // reading the host until its streams have run: with no arena attached the host
+        // copies may be dropped without a wait (`SharedHostWeights::drop_copies_when_unread`).
+        // After a wait that failed it stays counted.
+        let queued = !self.parked || self.pass_open || self.prefetched || self.ring.is_some();
+        if !queued || self.backend.sync_all().is_ok() {
+            self.host.note_arena_detach();
         }
         self.clear_ring();
     }

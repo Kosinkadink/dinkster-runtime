@@ -534,6 +534,16 @@ pub struct SharedHostWeights {
     id: usize,
     last_tick: AtomicU64,
     active_users: Arc<AtomicUsize>,
+    /// Every `enter_active` so far. See `wait_until_unread`.
+    entries: AtomicU64,
+    /// Held while a reader enters, and by a reclaimer while it looks at the readers and
+    /// changes one block: for a few instructions, never across a wait for a device or a
+    /// call into another holder.
+    entry_gate: Mutex<()>,
+    /// Copies queued on a compute stream from a page-locked piece so far, and how many of
+    /// them a wait for the compute streams has covered.
+    compute_copies: AtomicU64,
+    compute_copies_waited: AtomicU64,
     admission_holds: AtomicUsize,
     attached_arenas: AtomicUsize,
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
@@ -575,6 +585,10 @@ impl SharedHostWeights {
             id,
             last_tick: AtomicU64::new(tick),
             active_users: Arc::new(AtomicUsize::new(0)),
+            entries: AtomicU64::new(0),
+            entry_gate: Mutex::new(()),
+            compute_copies: AtomicU64::new(0),
+            compute_copies_waited: AtomicU64::new(0),
             admission_holds: AtomicUsize::new(0),
             attached_arenas: AtomicUsize::new(0),
             attached_backends: Mutex::new(Vec::new()),
@@ -607,12 +621,55 @@ impl SharedHostWeights {
             .store(HostRamPool::global().next_tick(), Ordering::Relaxed);
     }
 
+    /// Marks these weights as read until the guard drops. A copy from a page-locked piece
+    /// reads the piece when its stream runs it, after the call that queued it has returned
+    /// and often after the guard has dropped. So every such copy is queued under a guard
+    /// that was entered before the piece was looked up: that is what lets a reclaimer tell
+    /// which copies its wait covered (`wait_until_unread`).
     pub fn enter_active(&self) -> SharedHostActiveGuard {
         self.touch();
+        // One step for a reclaimer that looks under the gate.
+        let _gate = self.entry_gate.lock().unwrap();
+        self.entries.fetch_add(1, Ordering::AcqRel);
         self.active_users.fetch_add(1, Ordering::AcqRel);
         SharedHostActiveGuard {
             active: Arc::clone(&self.active_users),
         }
+    }
+
+    /// Waits until every copy queued from these weights' pieces has run, for a reclaimer
+    /// that is about to unregister or drop pieces. Returns the entries counted before the
+    /// wait, to be passed to `unread_since`, or `None` when a reader is active or a stream
+    /// could not be waited for: nothing may then be unregistered or dropped.
+    ///
+    /// The wait holds no lock, so a reader may enter during it and queue copies the wait
+    /// does not cover. `unread_since` finds that out.
+    fn wait_until_unread(&self) -> Option<u64> {
+        // Before `active_users`: a reader that enters after this is told by its entry, one
+        // that entered earlier and still reads by `active_users`, and one that has left
+        // queued its copies before the wait.
+        let entries = self.entries.load(Ordering::Acquire);
+        if self.active_users.load(Ordering::Acquire) > 0 || !self.wait_for_transfers() {
+            return None;
+        }
+        Some(entries)
+    }
+
+    /// Whether no reader has entered since `wait_until_unread` returned `entries`. While
+    /// the guard is held none can: it is `enter_active`'s gate. Taken for one block at a
+    /// time and before that block's lock; buffers are dropped after it is released.
+    fn unread_since(&self, entries: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let gate = self.entry_gate.lock().unwrap();
+        (self.active_users.load(Ordering::Acquire) == 0
+            && self.entries.load(Ordering::Acquire) == entries)
+            .then_some(gate)
+    }
+
+    /// Records that a copy from a page-locked piece is about to be queued on a compute
+    /// stream. A reclaimer then waits for the compute streams as well as the transfer
+    /// streams; with no such copy it leaves the work queued there alone.
+    pub(crate) fn note_copy_on_compute_stream(&self) {
+        self.compute_copies.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Serializes device-to-host weight saves across concurrent GPU arenas sharing `self` so
@@ -650,25 +707,37 @@ impl SharedHostWeights {
     /// to be read from the checkpoint by the next arena that attaches. Returns whether the
     /// copies were dropped. A buffer that another `SharedHostWeights` holds too lives on
     /// there. Blocks with a merge written into them are kept.
+    ///
+    /// Like every reclaimer it first waits for the transfers that read the copies, and
+    /// drops nothing a reader has come to since.
     pub fn drop_copies_when_unread(&self) -> bool {
-        if self.attached_arenas.load(Ordering::Acquire) != 0
-            || !self.has_disk_repacker()
-            || self.active_users.load(Ordering::Acquire) > 0
-        {
+        if self.attached_arenas.load(Ordering::Acquire) != 0 || !self.has_disk_repacker() {
             return false;
         }
+        let Some(entries) = self.wait_until_unread() else {
+            return false;
+        };
         let _save_guard = self.lock_save();
         for blk in &self.blocks {
-            let mut slot = blk.lock().unwrap();
-            if self.admission_holds.load(Ordering::Acquire) != 0 {
-                return false;
-            }
-            slot.packed = None;
-            if slot.packed_len == 0 || slot.dirty_host_mutation {
-                continue;
-            }
-            slot.pieces.clear();
-            slot.evicted_to_disk = true;
+            let dropped = {
+                // A model that is attaching reads these weights before it is counted.
+                let Some(_unread) = self.unread_since(entries) else {
+                    return false;
+                };
+                let mut slot = blk.lock().unwrap();
+                if self.admission_holds.load(Ordering::Acquire) != 0 {
+                    return false;
+                }
+                let packed = slot.packed.take();
+                let pieces = if slot.packed_len == 0 || slot.dirty_host_mutation {
+                    Vec::new()
+                } else {
+                    slot.evicted_to_disk = true;
+                    std::mem::take(&mut slot.pieces)
+                };
+                (packed, pieces)
+            };
+            drop(dropped);
         }
         true
     }
@@ -716,7 +785,11 @@ impl SharedHostWeights {
         }
     }
 
-    fn sync_attached_dma_streams(&self) {
+    /// Waits for every copy queued so far from these weights' pieces: on the transfer
+    /// stream of each attached backend, and on its compute stream when copies were queued
+    /// there since such a wait last succeeded. False when a wait failed: what was queued
+    /// may then still be to run.
+    fn wait_for_transfers(&self) -> bool {
         let backends: Vec<Arc<CudaBackend>> = {
             let mut list = self.attached_backends.lock().unwrap();
             let mut live = Vec::with_capacity(list.len());
@@ -729,9 +802,23 @@ impl SharedHostWeights {
             });
             live
         };
+        let on_compute = self.compute_copies.load(Ordering::Acquire);
+        let compute_too = on_compute != self.compute_copies_waited.load(Ordering::Acquire);
+        let mut all_ran = true;
         for be in backends {
-            let _ = be.sync_dma();
+            all_ran &= be.sync_dma().is_ok();
+            if compute_too {
+                all_ran &= be.sync_compute().is_ok();
+            }
         }
+        #[cfg(test)]
+        {
+            all_ran &= tests::during_transfer_wait();
+        }
+        if all_ran && compute_too {
+            self.compute_copies_waited.fetch_max(on_compute, Ordering::AcqRel);
+        }
+        all_ran
     }
 
     /// The load that packed the blocks before this read the same checkpoint: what it
@@ -1600,24 +1687,29 @@ impl HostRamReclaimer for SharedHostWeights {
     }
 
     fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0 || self.is_active_in_dma() {
+        if target_bytes == 0 {
             return 0;
         }
-        self.sync_attached_dma_streams();
-        if self.is_active_in_dma() {
+        let Some(entries) = self.wait_until_unread() else {
             return 0;
-        }
+        };
         let mut freed = 0usize;
         for blk in self.blocks.iter().rev() {
             if freed >= target_bytes {
                 break;
             }
+            let Some(_unread) = self.unread_since(entries) else {
+                break;
+            };
             let slot = blk.lock().unwrap();
             for p in &slot.pieces {
                 if freed >= target_bytes {
                     break;
                 }
-                if p.buf.is_registered() {
+                // A buffer held elsewhere may be read there, by readers these weights do
+                // not see and on streams they did not wait for: a fork holds the buffers
+                // of the weights it was forked from.
+                if p.buf.is_registered() && Arc::strong_count(&p.buf) == 1 {
                     freed += p.buf.inner().unregister_shared();
                 }
             }
@@ -1626,17 +1718,16 @@ impl HostRamReclaimer for SharedHostWeights {
     }
 
     fn trim_gpu_redundant_host_bytes(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0
-            || self.is_active_in_dma()
-            || self.attached_arenas.load(Ordering::Acquire) != 1
-        {
+        if target_bytes == 0 || self.attached_arenas.load(Ordering::Acquire) != 1 {
             return 0;
         }
         let Ok(_save_guard) = self.save_mu.try_lock() else {
             return 0;
         };
-        self.sync_attached_dma_streams();
-        if self.is_active_in_dma() || self.attached_arenas.load(Ordering::Acquire) != 1 {
+        let Some(entries) = self.wait_until_unread() else {
+            return 0;
+        };
+        if self.attached_arenas.load(Ordering::Acquire) != 1 {
             return 0;
         }
         // A partial copy cannot be credited toward a whole-block reload.
@@ -1647,60 +1738,52 @@ impl HostRamReclaimer for SharedHostWeights {
             if freed >= target_bytes {
                 break;
             }
-            let mut slot = blk.lock().unwrap();
-            if self.admission_holds.load(Ordering::Acquire) != 0 {
-                break;
-            }
-            if slot.dirty_host_mutation || slot.pieces.is_empty() {
-                continue;
-            }
-            if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
-                continue;
-            }
-            let res = if slot.packed_len > 0 {
-                slot.gpu_resident_bytes.min(slot.packed_len)
-            } else {
-                0
-            };
-            if res == 0 {
-                continue;
-            }
-            while let Some(first) = slot.pieces.first() {
-                if first.start + first.len <= res {
-                    let dropped = slot.pieces.remove(0);
-                    freed += dropped.buf.accounted_bytes();
-                } else {
+            // Dropped, and a piece the device holds in part cut, once the gate and the
+            // block are released.
+            let mut dropped: Vec<SharedHostPiece> = Vec::new();
+            let mut held_in_part: Option<(SharedHostPiece, usize)> = None;
+            {
+                let Some(_unread) = self.unread_since(entries) else {
+                    break;
+                };
+                let mut slot = blk.lock().unwrap();
+                if self.admission_holds.load(Ordering::Acquire) != 0 {
                     break;
                 }
-            }
-            if !whole_only && freed < target_bytes {
-                if let Some(first) = slot.pieces.first() {
-                    if first.start < res
-                        && res < first.start + first.len
-                        && (res - first.start) >= (16 << 20)
-                    {
-                        let cut = res - first.start;
-                        let tail_len = first.len - cut;
-                        if let Ok(mut tail_buf) = AccountedHostBuffer::for_repack(tail_len) {
-                            crate::par_copy_bytes(
-                                &mut tail_buf.as_mut_slice()[..tail_len],
-                                &first.buf.as_slice()[cut..first.len],
-                            );
-                            if first.buf.is_registered() {
-                                self.try_register_with_tier1(tail_buf.inner());
-                            }
-                            let old_acc = first.buf.accounted_bytes();
-                            let new_piece = SharedHostPiece {
-                                start: res,
-                                len: tail_len,
-                                buf: Arc::new(tail_buf),
-                            };
-                            let new_acc = new_piece.buf.accounted_bytes();
-                            slot.pieces[0] = new_piece;
-                            freed += old_acc.saturating_sub(new_acc);
-                        }
-                    }
+                if slot.dirty_host_mutation || slot.pieces.is_empty() {
+                    continue;
                 }
+                if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
+                    continue;
+                }
+                let res = if slot.packed_len > 0 {
+                    slot.gpu_resident_bytes.min(slot.packed_len)
+                } else {
+                    0
+                };
+                if res == 0 {
+                    continue;
+                }
+                while slot.pieces.first().is_some_and(|first| first.start + first.len <= res) {
+                    let piece = slot.pieces.remove(0);
+                    freed += piece.buf.accounted_bytes();
+                    dropped.push(piece);
+                }
+                if !whole_only && freed < target_bytes {
+                    held_in_part = slot
+                        .pieces
+                        .first()
+                        .filter(|first| {
+                            first.start < res
+                                && res < first.start + first.len
+                                && (res - first.start) >= (16 << 20)
+                        })
+                        .map(|first| (first.clone(), res));
+                }
+            }
+            drop(dropped);
+            if let Some((first, res)) = held_in_part {
+                freed += self.keep_only_past(blk, entries, first, res);
             }
         }
         freed
@@ -1740,53 +1823,110 @@ impl SharedHostWeights {
         target_bytes: usize,
         gives_way: impl Fn(&SharedBlockSlot) -> bool,
     ) -> usize {
-        if target_bytes == 0 || self.is_active_in_dma() || !self.has_disk_repacker() {
+        if target_bytes == 0 || !self.has_disk_repacker() {
             return 0;
         }
-        self.sync_attached_dma_streams();
-        if self.is_active_in_dma() {
+        let Some(entries) = self.wait_until_unread() else {
             return 0;
-        }
+        };
         let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut freed = 0usize;
         for blk in self.blocks.iter().rev() {
             if freed >= target_bytes {
                 break;
             }
-            let mut slot = blk.lock().unwrap();
-            if self.admission_holds.load(Ordering::Acquire) != 0 {
-                break;
-            }
-            if slot.pieces.is_empty() {
-                // What a pack left is packed again like the rest of its block. A pack
-                // that is reading it holds it meanwhile.
-                if slot.packed.as_ref().is_some_and(|packed| Arc::strong_count(packed) == 1)
-                    && gives_way(&slot)
-                {
-                    freed += slot.held_bytes();
-                    slot.packed = None;
+            // Dropped once the gate and the block are released.
+            let mut pieces: Vec<SharedHostPiece> = Vec::new();
+            let mut packed: Vec<Arc<PackedBlock>> = Vec::new();
+            {
+                let Some(_unread) = self.unread_since(entries) else {
+                    break;
+                };
+                let mut slot = blk.lock().unwrap();
+                if self.admission_holds.load(Ordering::Acquire) != 0 {
+                    break;
                 }
-                continue;
+                if slot.pieces.is_empty() {
+                    // What a pack left is packed again like the rest of its block. A pack
+                    // that is reading it holds it meanwhile.
+                    if slot.packed.as_ref().is_some_and(|packed| Arc::strong_count(packed) == 1)
+                        && gives_way(&slot)
+                    {
+                        freed += slot.held_bytes();
+                        packed.extend(slot.packed.take());
+                    }
+                    continue;
+                }
+                if slot.dirty_host_mutation && !merges_come_back {
+                    continue;
+                }
+                // A buffer held elsewhere may be read there: through a handle, or by a
+                // fork of these weights.
+                if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
+                    continue;
+                }
+                if !gives_way(&slot) {
+                    continue;
+                }
+                freed += slot.pieces.iter().map(|p| p.buf.accounted_bytes()).sum::<usize>();
+                pieces.append(&mut slot.pieces);
+                slot.evicted_to_disk = true;
+                slot.merge_lost = slot.dirty_host_mutation;
+                if slot.merge_lost {
+                    self.any_merge_lost.store(true, Ordering::Release);
+                }
             }
-            if slot.dirty_host_mutation && !merges_come_back {
-                continue;
-            }
-            // Skip any block currently referenced by an in-flight `HostSliceHandle`.
-            if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
-                continue;
-            }
-            if !gives_way(&slot) {
-                continue;
-            }
-            let blk_bytes = slot.pieces.iter().map(|p| p.buf.accounted_bytes()).sum::<usize>();
-            slot.pieces.clear();
-            slot.evicted_to_disk = true;
-            slot.merge_lost = slot.dirty_host_mutation;
-            if slot.merge_lost {
-                self.any_merge_lost.store(true, Ordering::Release);
-            }
-            freed += blk_bytes;
+            drop((pieces, packed));
         }
+        freed
+    }
+
+    /// Replaces `first`, the first piece of the block behind `blk`, by a copy of what it
+    /// holds from byte `res` of the block on: the device holds the rest. The copy is made
+    /// with no lock held, and takes the piece's place only if no reader entered meanwhile
+    /// and the block still holds that piece alone. Returns the bytes freed.
+    fn keep_only_past(
+        &self,
+        blk: &Mutex<SharedBlockSlot>,
+        entries: u64,
+        first: SharedHostPiece,
+        res: usize,
+    ) -> usize {
+        let cut = res - first.start;
+        let tail_len = first.len - cut;
+        let Ok(mut tail_buf) = AccountedHostBuffer::for_repack(tail_len) else {
+            return 0;
+        };
+        crate::par_copy_bytes(
+            &mut tail_buf.as_mut_slice()[..tail_len],
+            &first.buf.as_slice()[cut..first.len],
+        );
+        if first.buf.is_registered() {
+            self.try_register_with_tier1(tail_buf.inner());
+        }
+        let tail = SharedHostPiece {
+            start: res,
+            len: tail_len,
+            buf: Arc::new(tail_buf),
+        };
+        let freed = first.buf.accounted_bytes().saturating_sub(tail.buf.accounted_bytes());
+        let replaced = {
+            let Some(_unread) = self.unread_since(entries) else {
+                return 0;
+            };
+            let mut slot = blk.lock().unwrap();
+            // `first` here and in the block, and no handle to it.
+            let unchanged = self.admission_holds.load(Ordering::Acquire) == 0
+                && !slot.dirty_host_mutation
+                && slot.gpu_resident_bytes.min(slot.packed_len) >= res
+                && slot.pieces.first().is_some_and(|p| Arc::ptr_eq(&p.buf, &first.buf))
+                && Arc::strong_count(&first.buf) == 2;
+            if !unchanged {
+                return 0;
+            }
+            std::mem::replace(&mut slot.pieces[0], tail)
+        };
+        drop((replaced, first));
         freed
     }
 }
@@ -1860,6 +2000,38 @@ mod tests {
         /// Has the system refuse memory for the buffers this thread packs blocks in.
         pub(super) static REPACK_BUFFERS_FAIL: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+
+        /// Run by this thread's reclaimers once they have waited for the transfers of the
+        /// weights they are about to give up, before they look at the readers again.
+        /// Returns whether the wait is to count as having succeeded.
+        static DURING_TRANSFER_WAIT: std::cell::RefCell<Option<Box<dyn FnMut() -> bool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn during_transfer_wait() -> bool {
+        // Taken out while it runs: what it calls may wait for transfers itself.
+        let Some(mut run) = DURING_TRANSFER_WAIT.with(|slot| slot.borrow_mut().take()) else {
+            return true;
+        };
+        let waited = run();
+        DURING_TRANSFER_WAIT.with(|slot| *slot.borrow_mut() = Some(run));
+        waited
+    }
+
+    /// Has `run` happen during every wait this thread's reclaimers make, until dropped.
+    struct DuringTransferWait;
+
+    impl DuringTransferWait {
+        fn run(run: impl FnMut() -> bool + 'static) -> Self {
+            DURING_TRANSFER_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+            Self
+        }
+    }
+
+    impl Drop for DuringTransferWait {
+        fn drop(&mut self) {
+            DURING_TRANSFER_WAIT.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 
     /// What `is_read_again` answers for every checkpoint: whether the tests' checkpoints
@@ -2772,6 +2944,95 @@ mod tests {
         drop(streamer);
         assert_eq!(held(), 0, "dropping the model left host memory held");
         let _ = std::fs::remove_file(&ckpt);
+    }
+
+    /// Whoever gives host copies up first waits, with no lock held, for the transfers that
+    /// read them. A reader that came and went during the wait may have queued transfers the
+    /// wait did not cover, so the copies stay; they stay too when the wait failed. After a
+    /// wait that covered everything they are given up.
+    #[test]
+    fn copies_read_during_the_wait_for_their_transfers_or_not_waited_for_are_kept() {
+        let _device = dinkster_hal::device_test_guard();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+
+        let num_blocks = 3usize;
+        let block_bytes = (1 << 20) + 517;
+        let ckpt = make_temp_ckpt("reclaim_wait", num_blocks, block_bytes, 0x21);
+        let (_, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            &be,
+            &ckpt,
+            "test.reclaim_wait",
+            &vec![block_bytes + 4096; num_blocks],
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        streamer.run_all(None, |_, _, _| Ok(())).unwrap();
+        let host = streamer.shared_host_weights().unwrap();
+        let held = host.held_host_bytes();
+        assert!(held >= num_blocks * block_bytes, "the load kept {held} bytes on the host");
+
+        {
+            let reader = Arc::clone(&host);
+            let _during = DuringTransferWait::run(move || {
+                drop(reader.enter_active());
+                true
+            });
+            pool.release(usize::MAX >> 1);
+            assert_eq!(
+                host.held_host_bytes(),
+                held,
+                "copies were given up that a reader had come to during the wait"
+            );
+        }
+        {
+            let _during = DuringTransferWait::run(|| false);
+            pool.release(usize::MAX >> 1);
+            assert_eq!(host.held_host_bytes(), held, "copies were given up after a wait that failed");
+        }
+        pool.release(usize::MAX >> 1);
+        assert_eq!(host.held_host_bytes(), 0, "idle copies were kept after a wait that covered them");
+
+        drop(streamer);
+        let _ = std::fs::remove_file(&ckpt);
+    }
+
+    /// Of a block the device holds in part, the host gives up what the device holds and
+    /// keeps the rest, byte for byte.
+    #[test]
+    fn a_block_the_device_holds_in_part_keeps_only_the_rest_on_the_host() {
+        let _device = dinkster_hal::device_test_guard();
+        let (len, on_device) = (20usize << 20, (17usize << 20) + 4096);
+        let host = SharedHostWeights::new(&[len]);
+        let mut whole = AccountedHostBuffer::for_repack(len).unwrap();
+        for (j, byte) in whole.as_mut_slice()[..len].iter_mut().enumerate() {
+            *byte = (j % 251) as u8;
+        }
+        host.set_accounted_block(0, len, whole);
+        host.note_arena_attach();
+        host.set_gpu_resident_prefixes(&[on_device]);
+        let held = host.held_host_bytes();
+
+        let freed = host.trim_gpu_redundant_host_bytes(usize::MAX);
+        assert!(freed >= 16 << 20, "{freed} bytes freed of {on_device} the device holds");
+        assert_eq!(host.held_host_bytes(), held - freed);
+        assert_eq!(host.host_start(0), on_device);
+        let rest: Vec<u8> = host
+            .host_slices(0, on_device, len)
+            .unwrap()
+            .iter()
+            .flat_map(|piece| piece.as_slice().to_vec())
+            .collect();
+        assert!(
+            rest.iter().copied().eq((on_device..len).map(|j| (j % 251) as u8)),
+            "the bytes the host kept are not the block's"
+        );
     }
 
     /// A block's host copy that the system has paged out is given up when the pool looks
