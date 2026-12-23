@@ -105,10 +105,13 @@ impl AccountedHostBuffer {
         PinnedHostBuffer::alloc(bytes).map(Self::owned)
     }
 
+    /// The staging buffer in `slot`, made anew when it is missing or shorter than `bytes`.
+    /// Such a buffer is made while a transfer waits for it, by some callers on every call,
+    /// so a large one is on ordinary pages (`PinnedHostBuffer::alloc_staging`).
     pub fn ensure_pinned(slot: &mut Option<Self>, bytes: usize) -> Result<&mut PinnedHostBuffer> {
         let need = bytes.max(4096);
         if slot.as_ref().is_none_or(|buf| buf.as_slice().len() < need) {
-            *slot = Some(Self::pinned(need)?);
+            *slot = Some(Self::owned(PinnedHostBuffer::alloc_staging(need)?));
         }
         Ok(slot.as_mut().unwrap().inner_mut())
     }
@@ -1881,6 +1884,135 @@ mod tests {
         }
         drop(slot);
         assert_eq!(pool.held_bytes(), base);
+    }
+
+    /// What the system says of the mappings that hold `len` bytes at `ptr`: whether all of
+    /// them are advised against huge pages and none for them, and the bytes they hold in
+    /// huge pages and in memory. A mapping the system has joined to a neighbour is counted
+    /// whole.
+    #[cfg(target_os = "linux")]
+    fn pages_of(ptr: *const u8, len: usize) -> (bool, usize, usize) {
+        let (from, to) = (ptr as usize, ptr as usize + len);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let kib = |line: &str| -> usize {
+            line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() << 10
+        };
+        let (mut within, mut found) = (false, 0);
+        let (mut ordinary, mut huge, mut resident) = (true, 0, 0);
+        for line in smaps.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if let Some((start, end)) = first.split_once('-').and_then(|(s, e)| {
+                Some((usize::from_str_radix(s, 16).ok()?, usize::from_str_radix(e, 16).ok()?))
+            }) {
+                within = start < to && end > from;
+                found += if within { end.min(to) - start.max(from) } else { 0 };
+            } else if within && first == "AnonHugePages:" {
+                huge += kib(line);
+            } else if within && first == "Rss:" {
+                resident += kib(line);
+            } else if within && first == "VmFlags:" {
+                let advised = |flag: &str| line.split_whitespace().any(|f| f == flag);
+                ordinary &= advised("nh") && !advised("hg");
+            }
+        }
+        assert_eq!(found, len, "the buffer's mappings as the system lists them");
+        (ordinary, huge, resident)
+    }
+
+    /// Staging for a large transfer is on ordinary pages by the time it is first written,
+    /// with all of it in memory and none of it in huge pages. A large buffer made any other
+    /// way, as for weights, is still advised for huge pages. Both are counted alike.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn large_staging_is_on_ordinary_pages_and_other_large_buffers_are_not() {
+        let _device = dinkster_hal::device_test_guard();
+        // The pages are the same on every backend; this one needs no device.
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        be.bind_thread();
+        let pool = HostRamPool::global();
+        let base = pool.held_bytes();
+        let (bytes, mapped) = ((64 << 20) + 4096, 66 << 20);
+
+        let mut slot = None;
+        let staging = AccountedHostBuffer::ensure_pinned(&mut slot, bytes).unwrap();
+        assert_eq!((staging.as_slice().len(), staging.host_mapped_bytes()), (bytes, mapped));
+        assert_eq!(pool.held_bytes(), base + mapped);
+        let (ordinary, huge, resident) = pages_of(staging.as_slice().as_ptr(), mapped);
+        assert!(ordinary, "staging is not advised against huge pages");
+        assert_eq!(huge, 0);
+        assert!(resident >= bytes, "{resident} bytes of staging are in memory");
+        drop(slot);
+        assert_eq!(pool.held_bytes(), base);
+
+        let other = AccountedHostBuffer::pinned(bytes).unwrap();
+        assert_eq!((other.host_mapped_bytes(), pool.held_bytes()), (mapped, base + mapped));
+        assert!(!pages_of(other.as_slice().as_ptr(), mapped).0, "a buffer that is no staging");
+        drop(other);
+        assert_eq!(pool.held_bytes(), base);
+    }
+
+    /// One decoded clip, 56 frames of 768 x 1344 x 3 floats, leaves the device through
+    /// staging made for it. The staging is on ordinary pages, page-locked and counted by
+    /// the pool and the driver while it lives and by neither afterwards, and holds every
+    /// byte the device held.
+    #[test]
+    fn a_clip_leaves_the_device_exact_through_staging_made_for_it() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        const BYTES: usize = 56 * 768 * 1344 * 3 * 4;
+        const PIECE: usize = 32 << 20;
+        assert_eq!(BYTES, 693_633_024);
+        let mapped = BYTES.next_multiple_of(2 << 20);
+        // The clip's bytes from `at` on: each eight say where in the clip they are.
+        let clip = |piece: &mut [u64], at: usize| {
+            for (k, word) in piece.iter_mut().enumerate() {
+                *word = ((at / 8 + k) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+        };
+        let pieces = || (0..BYTES).step_by(PIECE).map(|at| (at, PIECE.min(BYTES - at)));
+        let device = dinkster_hal::VmmAllocation::alloc(&be, BYTES).unwrap();
+        let mut piece = vec![0u64; PIECE / 8];
+        for (at, len) in pieces() {
+            clip(&mut piece[..len / 8], at);
+            let bytes: &[u8] = bytemuck::cast_slice(&piece[..len / 8]);
+            device.copy_from_host_async(at, bytes, be.dma_stream()).unwrap();
+            be.sync_dma().unwrap();
+        }
+
+        let pool = HostRamPool::global();
+        dinkster_hal::flush_async_host_decommits();
+        let (held, locked) = (pool.held_bytes(), be.memory_telemetry().pinned_host_bytes);
+        let mut slot = None;
+        let staging = AccountedHostBuffer::ensure_pinned(&mut slot, BYTES).unwrap();
+        assert_eq!((staging.as_slice().len(), staging.host_mapped_bytes()), (BYTES, mapped));
+        assert!(staging.is_page_locked());
+        assert_eq!(pool.held_bytes(), held + mapped);
+        assert_eq!(be.memory_telemetry().pinned_host_bytes, locked + mapped);
+        #[cfg(target_os = "linux")]
+        {
+            let (ordinary, huge, resident) = pages_of(staging.as_slice().as_ptr(), mapped);
+            assert!(ordinary && huge == 0, "staging holds {huge} bytes in huge pages");
+            assert!(resident >= mapped, "{resident} bytes of staging are in memory");
+        }
+
+        device.copy_to_host_async(0, staging.as_mut_slice(), be.dma_stream()).unwrap();
+        be.sync_dma().unwrap();
+        for (at, len) in pieces() {
+            clip(&mut piece[..len / 8], at);
+            let want: &[u8] = bytemuck::cast_slice(&piece[..len / 8]);
+            assert!(staging.as_slice()[at..at + len] == *want, "the clip's bytes from {at}");
+        }
+
+        drop(slot);
+        dinkster_hal::flush_async_host_decommits();
+        assert_eq!(pool.held_bytes(), held);
+        assert_eq!(be.memory_telemetry().pinned_host_bytes, locked);
     }
 
     fn write_test_safetensors(path: &Path, entries: &[(&str, &str, &[usize], &[u8])]) {

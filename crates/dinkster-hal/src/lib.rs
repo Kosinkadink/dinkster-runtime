@@ -2505,10 +2505,26 @@ impl PinnedHostBuffer {
     }
 
     pub fn alloc(bytes: usize) -> Result<Self> {
+        Self::alloc_on(bytes, false)
+    }
+
+    /// `alloc` for the staging a transfer passes through, which is made while the transfer
+    /// waits for it and is dropped or overwritten after it. A large one is put on ordinary
+    /// pages before it is first written (`use_ordinary_pages`): the system has those to
+    /// hand, where every thread that first writes a huge page it lacks compacts and
+    /// reclaims memory for it, anew for each such buffer. On Linux; elsewhere as `alloc`.
+    pub fn alloc_staging(bytes: usize) -> Result<Self> {
+        Self::alloc_on(bytes, true)
+    }
+
+    fn alloc_on(bytes: usize, ordinary_pages: bool) -> Result<Self> {
         // The driver's page-locked allocator takes about a third of a second for 650 MiB.
         // Pages touched on several cores and then registered are ready in a tenth of that.
         if bytes >= Self::TOUCH_THEN_REGISTER_BYTES {
             if let Ok(mut buf) = Self::alloc_huge_unpinned(bytes) {
+                if ordinary_pages {
+                    buf.use_ordinary_pages();
+                }
                 buf.touch_on_every_core();
                 if buf.register_cuda().is_ok() {
                     return Ok(buf);
