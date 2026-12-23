@@ -406,7 +406,7 @@ impl PackedBlock {
 /// Unasked bytes in one partial pack from which a pack function counts as unable to pack
 /// by parts. Small tables that a pack produces unasked cost less to read again than a
 /// whole block does.
-const RANGE_BLIND_BYTES: usize = 1 << 20;
+pub(crate) const RANGE_BLIND_BYTES: usize = 1 << 20;
 
 /// The one block an arena has staged, if any. Emptied when the arena has no more use for
 /// the block's bytes.
@@ -1959,6 +1959,11 @@ mod tests {
         path
     }
 
+    /// Places a model that a managed load laid out, as its first pass does.
+    fn place(model: &mut BlockStreamer) {
+        model.resume_from_pinned_host(0).unwrap();
+    }
+
     fn read_back_all_blocks(
         backend: &Arc<CudaBackend>,
         streamer: &mut BlockStreamer,
@@ -2801,6 +2806,9 @@ mod tests {
         // from the checkpoint.
         let (copies, reloads) = (2, 1);
         let mut resident = load("test.resident", 0);
+        // The load reads nothing; the copies are of what the first placement read.
+        assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), 0);
+        place(&mut resident);
         assert_eq!(resident.num_resident(), 3);
         assert_eq!(resident.shared_host_weights().unwrap().held_host_bytes(), copies * block);
         let reference = read_back_all_blocks(&be, &mut resident, block).unwrap();
@@ -2812,7 +2820,8 @@ mod tests {
 
         // With room for the pack alone, nothing is kept.
         room_for(0);
-        let pressured = load("test.pressure", usize::MAX);
+        let mut pressured = load("test.pressure", 0);
+        place(&mut pressured);
         assert_eq!(pressured.shared_host_weights().unwrap().held_host_bytes(), 0);
         drop(pressured);
 
@@ -2820,7 +2829,8 @@ mod tests {
         // or once it is idle: it keeps none of its own.
         room_for(2);
         let cap = pool.explicit_cap_bytes().unwrap();
-        let base = load("test.base", usize::MAX);
+        let mut base = load("test.base", 0);
+        place(&mut base);
         let base_host = base.shared_host_weights().unwrap();
         let reading = base_host.enter_active();
         let control = load("test.control", usize::MAX);
@@ -2895,6 +2905,8 @@ mod tests {
         let copy = block;
         room_for(1);
         let mut model = load("test.one_block");
+        assert_eq!((model.num_resident(), kept(&model)), (0, 0));
+        place(&mut model);
         assert_eq!((model.num_resident(), kept(&model)), (1, copy));
         let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
         assert_eq!(reference[0][251], 0x29);
@@ -2916,6 +2928,7 @@ mod tests {
         // With room for the pack alone, no copy is kept, and the block is held all the same.
         room_for(0);
         let mut pressured = load("test.one_block.pressure");
+        place(&mut pressured);
         assert_eq!((pressured.num_resident(), kept(&pressured)), (1, 0));
         drop(pressured.hold_all().unwrap());
         assert_eq!(reference, read_back_all_blocks(&be, &mut pressured, block).unwrap());
@@ -2971,6 +2984,7 @@ mod tests {
         pool.set_explicit_cap_bytes(None);
         let mut model = load("test.kept_copies");
         let host = model.shared_host_weights().unwrap();
+        place(&mut model);
         assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, blocks * block));
         assert_eq!(host.registered_pinned_bytes(), 0);
         let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
@@ -3105,11 +3119,10 @@ mod tests {
         let start = copied();
         let mut model = load("test.in_file_managed");
         let host = model.shared_host_weights().unwrap();
-        assert_eq!(
-            (model.num_resident(), host.held_host_bytes(), copied() - start),
-            (blocks, 0, blocks * block)
-        );
-        assert_eq!(pass(&mut model), 0);
+        // The load reads nothing, and the first pass reads each block once.
+        assert_eq!((model.num_resident(), host.held_host_bytes(), copied() - start), (0, 0, 0));
+        assert_eq!((pass(&mut model), model.num_resident()), (blocks * block, blocks));
+        assert_eq!((pass(&mut model), host.held_host_bytes()), (0, 0));
         // It leaves the device and comes back from its checkpoint, each time.
         for _ in 0..2 {
             model.park_to_pinned_host().unwrap();
@@ -3138,23 +3151,150 @@ mod tests {
         assert_eq!(host.held_host_bytes(), streamed * block);
         drop((host, model));
 
-        // Loaded into less than it needs, it keeps the copies of what it streams from the
-        // load on, and reads nothing for its passes.
+        // First run in less than it needs, it keeps the copies of what it streams from
+        // that pass on, and reads nothing for the passes that follow.
         be.set_budget_bytes(be.allocated_vram_bytes() + 4 * block);
-        let start = copied();
         let mut tight = load("test.in_file_managed.tight");
         let host = tight.shared_host_weights().unwrap();
+        assert_eq!(pass(&mut tight), blocks * block);
         let whole = tight.num_resident();
         assert!(whole < blocks, "{whole} blocks held whole");
-        assert_eq!(
-            (copied() - start, host.held_host_bytes()),
-            (blocks * block, (blocks - whole) * block)
-        );
+        assert_eq!(host.held_host_bytes(), (blocks - whole) * block);
         assert_eq!((pass(&mut tight), pass(&mut tight)), (0, 0));
         drop((host, tight, watch));
         be.set_budget_bytes(budget);
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A managed load lays its blocks out and reads none of their bytes, so nothing is
+    /// read twice when another stage takes the device before the weights are used. The
+    /// first pass places the weights and reads each byte of the checkpoint once, and the
+    /// blocks are those a whole pack gives. A first pass that is cancelled reads nothing
+    /// and leaves the weights unplaced for the next.
+    ///
+    /// A pack function that produces a block whatever is asked of it has done so by the
+    /// time the load can tell. Its blocks go on the device as the load runs, each read
+    /// once, as before; only when it also makes bytes on request in the block that shows
+    /// this is what it produced unasked in that block produced a second time.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_managed_load_reads_its_checkpoint_when_the_weights_are_first_used() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.require_host_grants();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        const TENSOR: usize = (2 << 20) + 100;
+        const BLOCKS: usize = 4;
+        let dir = std::env::temp_dir().join(format!("dk_shared_host_test_{}_deferred", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weights.safetensors");
+        let names: Vec<String> =
+            (0..BLOCKS).flat_map(|i| (0..4).map(move |k| format!("blk.{i}.t{k}"))).collect();
+        let tensors: Vec<Vec<u8>> = (0..names.len())
+            .map(|n| (0..TENSOR).map(|j| (j % 239) as u8 ^ (n as u8).wrapping_mul(29).wrapping_add(3)).collect())
+            .collect();
+        let entries: Vec<(&str, &str, &[usize], &[u8])> = names
+            .iter()
+            .zip(&tensors)
+            .map(|(name, raw)| (name.as_str(), "U8", [TENSOR].as_slice(), raw.as_slice()))
+            .collect();
+        write_test_safetensors(&path, &entries);
+        // Every block is a file tensor, two inverted ones, and a file tensor.
+        let padded = TENSOR.next_multiple_of(256);
+        let (len, offsets) = (4 * padded, vec![0, padded, 2 * padded, 3 * padded]);
+        let packed: Vec<Vec<u8>> = (0..BLOCKS)
+            .map(|i| {
+                let mut block = vec![0u8; len];
+                for k in 0..4 {
+                    let raw = tensors[i * 4 + k].iter().map(|&b| if k == 1 || k == 2 { !b } else { b });
+                    block[k * padded..k * padded + TENSOR].iter_mut().zip(raw).for_each(|(d, b)| *d = b);
+                }
+                block
+            })
+            .collect();
+        fn invert(dst: &mut [u8], raw: &[u8]) {
+            crate::par_copy_bytes(dst, raw);
+            dst.iter_mut().for_each(|b| *b = !*b);
+        }
+        // The inverted tensors are made when asked for (`0`), in reservations the pack
+        // function fills whatever is asked (`2`), or one of each, the one made on
+        // request first (`1`).
+        let load = |key: &str, unasked: usize| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, &path, key, &[len; BLOCKS], 0, move |st, i, sw| {
+                    let raw = |k: usize| st.bytes(&format!("blk.{i}.t{k}"));
+                    let mut at = vec![sw.push_aligned(raw(0)?)];
+                    for (k, fills_unasked) in [(1, unasked == 2), (2, unasked >= 1)] {
+                        let raw = raw(k)?;
+                        at.push(if fills_unasked {
+                            let (off, dst) = sw.alloc_aligned_slice(TENSOR);
+                            invert(dst, raw);
+                            off
+                        } else {
+                            sw.push_filled(TENSOR, |dst| {
+                                invert(dst, raw);
+                                Ok(())
+                            })?
+                        });
+                    }
+                    at.push(sw.push_aligned(raw(3)?));
+                    Ok(at)
+                },
+            )
+            .unwrap()
+        };
+        let watch = SafetensorsFile::open(&path).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        let pass = |model: &mut BlockStreamer| -> usize {
+            let start = copied();
+            let read = read_back_all_blocks(&be, model, len).unwrap();
+            assert!(read == packed, "a block read back wrong");
+            copied() - start
+        };
+        let whole = BLOCKS * 4 * TENSOR;
+
+        // Laid out only: nothing is read, placed or kept.
+        let (specs, mut model) = load("test.deferred", 0);
+        assert_eq!(specs, vec![offsets.clone(); BLOCKS]);
+        assert!(model.is_parked());
+        assert_eq!((copied(), model.mapped_vmm_bytes(), model.held_checkpoint_bytes()), (0, 0, 0));
+        // A cancelled request does not read the weights it will not use.
+        be.trip_cancel();
+        assert!(model.begin_pass().is_err());
+        be.clear_cancel();
+        assert!(model.is_parked());
+        assert_eq!((copied(), model.mapped_vmm_bytes()), (0, 0));
+
+        // A pack function that fills its reservations unasked loads as it is built, and
+        // takes the device first here. Each of its bytes is read once.
+        let (specs, mut unasked) = load("test.deferred.unasked", 2);
+        assert_eq!(specs, vec![offsets.clone(); BLOCKS]);
+        assert_eq!((copied(), unasked.num_resident()), (whole, BLOCKS));
+        assert_eq!(pass(&mut unasked), 0);
+        drop(unasked);
+
+        // The first pass of the model that was laid out reads the checkpoint once.
+        assert_eq!((pass(&mut model), model.num_resident()), (whole, BLOCKS));
+        assert_eq!(pass(&mut model), 0);
+        drop(model);
+
+        // One reservation made on request before one filled unasked: the block that shows
+        // it is packed a second time for the first of them, and reads its other again.
+        let start = copied();
+        let (specs, mut mixed) = load("test.deferred.mixed", 1);
+        assert_eq!(specs, vec![offsets.clone(); BLOCKS]);
+        assert_eq!((copied() - start, mixed.num_resident()), (whole + TENSOR, BLOCKS));
+        assert_eq!(pass(&mut mixed), 0);
+        drop((mixed, watch));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A model that was left in its checkpoint while the device held it whole, and is then
@@ -3201,6 +3341,7 @@ mod tests {
             },
         ).unwrap().1;
         let host = model.shared_host_weights().unwrap();
+        place(&mut model);
         assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
         let watch = SafetensorsFile::open(&ckpt).unwrap();
         let copied = || watch.reader_copied_bytes() as usize;
@@ -3338,6 +3479,7 @@ mod tests {
             },
         ).unwrap();
         let host = model.shared_host_weights().unwrap();
+        place(&mut model);
         assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
         let reference = read_back_all_blocks(&be, &mut model, block).unwrap();
 
@@ -3463,21 +3605,28 @@ mod tests {
         // again free for them once that call holds what it was admitted for.
         room_for(4);
         let required = pool.admit_required(2 * block);
-        let beside = load(&second, "competing.beside", usize::MAX);
+        let mut beside = load(&second, "competing.beside", 0);
+        place(&mut beside);
         assert_eq!(kept(&beside), 2 * block, "copies took room admitted to required work");
         drop(beside);
         required.note_allocated(2 * block);
-        let after = load(&second, "competing.after", usize::MAX);
+        let mut after = load(&second, "competing.after", 0);
+        place(&mut after);
         assert_eq!(kept(&after), 3 * block);
         drop((after, required));
 
-        // Two devices that load at once both get their weights, whichever of them keeps
-        // the one copy there is room for.
+        // Two devices that place their weights at once both get them, whichever of them
+        // keeps the one copy there is room for.
         room_for(1);
         let cap = pool.explicit_cap_bytes().unwrap();
+        let placed = |be: &Arc<CudaBackend>, key: &str| {
+            let mut model = load(be, key, 0);
+            place(&mut model);
+            model
+        };
         let (mut one, mut other) = std::thread::scope(|scope| {
-            let other = scope.spawn(|| load(&second, "competing.other", 0));
-            (load(&first, "competing.one", 0), other.join().unwrap())
+            let other = scope.spawn(|| placed(&second, "competing.other"));
+            (placed(&first, "competing.one"), other.join().unwrap())
         });
         assert!(pool.held_bytes() <= cap, "two loads kept more than the pool has room for");
         pool.set_explicit_cap_bytes(None);

@@ -248,6 +248,21 @@ struct BlobPart {
     /// `alloc_aligned_slice` that held nothing wanted, and what was not kept of bytes
     /// pushed from outside the file the pack reads.
     unasked: usize,
+    /// Set for a pack that only lays the blob out (`SliceBlobWriter::for_layout`): what
+    /// it leaves unread and unmade, while what the pack function produces all the same is
+    /// kept in the buffer.
+    left: Option<LeftOut>,
+}
+
+/// What a pack that only laid its blob out left of it. With the bytes the pack function
+/// produced unasked, these are the whole blob.
+#[derive(Default)]
+pub(crate) struct LeftOut {
+    /// Ranges of the blob pushed straight from the file the pack reads, each with where
+    /// it starts in the file.
+    pub(crate) in_file: Vec<(std::ops::Range<usize>, usize)>,
+    /// Reservations whose bytes the pack function makes only when they are wanted.
+    pub(crate) unmade: Vec<std::ops::Range<usize>>,
 }
 
 impl BlobPart {
@@ -279,6 +294,8 @@ pub(crate) struct PartPacked {
     pub(crate) unasked: usize,
     /// What the pack reserved.
     pub(crate) trace: PackTrace,
+    /// What a pack started with `for_layout` left unread and unmade; empty otherwise.
+    pub(crate) left: LeftOut,
 }
 
 /// What a pack reserved in its blob, and which of those bytes it pushed straight from a
@@ -451,7 +468,20 @@ impl<'a> SliceBlobWriter<'a> {
             scratch_charged: 0,
             spilled: None,
             unasked: 0,
+            left: None,
         });
+        writer
+    }
+
+    /// A writer over `buf`, which can hold the whole blob, for a pack of which nothing is
+    /// wanted yet. The pack function lays the blob out: what it pushes straight from a
+    /// file is not read, and a reservation it computes when asked is not computed. Bytes
+    /// it produces all the same, by filling a reservation itself or by making them before
+    /// it pushes them, are kept in `buf`, so that a blob wanted whole after all is
+    /// completed from what `finish_part` reports as left without producing them again.
+    pub(crate) fn for_layout(buf: &'a mut [u8]) -> Self {
+        let mut writer = Self::for_part(buf, 0, 0..0, Vec::new());
+        writer.part.as_mut().unwrap().left = Some(LeftOut::default());
         writer
     }
 
@@ -476,6 +506,7 @@ impl<'a> SliceBlobWriter<'a> {
             wrote: std::mem::take(&mut part.made),
             unasked: part.unasked,
             trace: self.take_trace(),
+            left: part.left.take().unwrap_or_default(),
         }
     }
 
@@ -544,6 +575,37 @@ impl<'a> SliceBlobWriter<'a> {
                 &src[held.start - off..held.end - off],
             );
             add_range(&mut part.made, held);
+        }
+    }
+
+    /// For a pack that only lays the blob out: records which of `parts`, laid end to end
+    /// from blob offset `off`, stay in the file, and keeps the others, which were made
+    /// for the push.
+    fn part_leave(&mut self, off: usize, parts: &[&[u8]]) {
+        if self.part.as_ref().is_none_or(|part| part.left.is_none()) {
+            return;
+        }
+        let mut at = off;
+        for bytes in parts {
+            let r = at..at + bytes.len();
+            match self.file_offset(bytes) {
+                Some(file_off) => {
+                    let left = self.part.as_mut().unwrap().left.as_mut().unwrap();
+                    left.in_file.push((r, file_off));
+                }
+                None => self.part_copy(at, bytes, r),
+            }
+            at += bytes.len();
+        }
+    }
+
+    /// For a pack that only lays the blob out: records a reservation of `len` bytes at
+    /// blob offset `off` that was not made.
+    fn part_unmade(&mut self, off: usize, len: usize) {
+        if let Some(left) = self.part.as_mut().and_then(|part| part.left.as_mut()) {
+            if len > 0 {
+                left.unmade.push(off..off + len);
+            }
         }
     }
 
@@ -649,6 +711,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         if self.note_pushed(off, &[bytes]) {
             self.part.as_mut().unwrap().unasked += bytes.len() - kept;
         }
+        self.part_leave(off, &[bytes]);
         off
     }
 
@@ -676,6 +739,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         if self.note_pushed(off, parts) {
             self.part.as_mut().unwrap().unasked += len - kept;
         }
+        self.part_leave(off, parts);
         off
     }
 
@@ -699,6 +763,8 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
                 bail!("{} bytes were made for a reservation of {len}", made.len());
             }
             self.part_copy(off, made, off..off + len);
+        } else {
+            self.part_unmade(off, len);
         }
         Ok(off)
     }
@@ -717,6 +783,7 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         }
         let (off, need) = self.part_advance(len);
         if need.is_none() {
+            self.part_unmade(off, len);
             return Ok(off);
         }
         if let Some(at) = self.part_in_place(off, len) {
@@ -939,6 +1006,43 @@ fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -
         assert_eq!(buf, whole, "split at {cut}");
         assert_eq!((makes.get(), fills.get()), (1, 1), "split at {cut}");
     }
+
+    // A pack that only lays the blob out reads nothing from the file and makes nothing
+    // that is made when asked. It keeps what the pack function produced all the same and
+    // says what it left, from which the blob is completed without producing that again.
+    let mut buf = vec![STALE; whole.len()];
+    makes.set(0);
+    fills.set(0);
+    let mut sw = SliceBlobWriter::for_layout(&mut buf);
+    sw.reads_from(mapped.clone(), false);
+    pack(&mut sw)?;
+    let PartPacked { len, wrote, unasked, left, .. } = sw.finish_part();
+    assert_eq!(len, whole.len());
+    assert_eq!((makes.get(), fills.get()), (0, 0));
+    assert_eq!(unasked, direct.len() + read.len());
+    assert_eq!(left.in_file, [(0..1000, 0), (3840..4040, 1000), (4040..4373, 1200)]);
+    assert_eq!(left.unmade, [made_at.clone(), filled_at.clone()]);
+    for produced in [2816..3116, 3328..3828] {
+        assert!(range_is_covered(&wrote, &produced), "wrote {wrote:?}");
+        assert_eq!(buf[produced.clone()], whole[produced]);
+    }
+    for (r, _) in &left.in_file {
+        assert!(buf[r.clone()].iter().all(|&b| b == STALE), "bytes {r:?} were read");
+    }
+    let mut held = wrote;
+    for (r, file_off) in &left.in_file {
+        buf[r.clone()].copy_from_slice(&file[*file_off..*file_off + r.len()]);
+        add_range(&mut held, r.clone());
+    }
+    let mut sw = SliceBlobWriter::for_part(&mut buf, 0, 0..len, held.clone());
+    sw.reads_from(mapped.clone(), false);
+    pack(&mut sw)?;
+    for r in sw.finish_part().wrote {
+        add_range(&mut held, r);
+    }
+    assert_eq!(held, [0..whole.len()]);
+    assert_eq!(buf, whole);
+    assert_eq!((makes.get(), fills.get()), (1, 1));
     Ok(())
 }
 
