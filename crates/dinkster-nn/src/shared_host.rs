@@ -18,6 +18,7 @@ use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
 use std::any::Any;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -519,6 +520,54 @@ impl SharedBlockSlot {
     }
 }
 
+/// The buffers copies were queued from on one stream and that the stream may not have
+/// run yet. See `SharedHostWeights::sources`.
+struct StreamSources {
+    backend: Weak<CudaBackend>,
+    stream: usize,
+    buffers: Vec<Arc<AccountedHostBuffer>>,
+}
+
+impl StreamSources {
+    /// Waits for the stream. False when it could not be waited for: what was queued on it
+    /// may then still be to run.
+    fn wait(&self) -> bool {
+        #[cfg(test)]
+        if !tests::during_source_wait(self) {
+            return false;
+        }
+        // A backend waits for its streams before it goes.
+        let Some(backend) = self.backend.upgrade() else {
+            return true;
+        };
+        if self.stream == backend.dma_stream() as usize {
+            backend.sync_dma().is_ok()
+        } else if self.stream == backend.compute_stream() as usize {
+            backend.sync_compute().is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+/// A page-locked piece while copies from it are queued on `stream`. Dropping this hands
+/// the piece's buffer to the weights it is of, which keep it until `stream` has run
+/// (`SharedHostWeights::sources`). It borrows the handle the copies were queued through,
+/// so the buffer is handed over before that handle lets go of it, however the queueing
+/// went.
+pub(crate) struct QueuedFrom<'a> {
+    host: &'a SharedHostWeights,
+    backend: &'a Arc<CudaBackend>,
+    stream: *mut c_void,
+    piece: &'a HostSliceHandle,
+}
+
+impl Drop for QueuedFrom<'_> {
+    fn drop(&mut self) {
+        self.host.keep_source(self.backend, self.stream, &self.piece.buf);
+    }
+}
+
 /// RAII guard marking a `SharedHostWeights` as actively read by an open `WeightArena` pass or DMA.
 pub struct SharedHostActiveGuard {
     active: Arc<AtomicUsize>,
@@ -534,6 +583,21 @@ pub struct SharedHostWeights {
     id: usize,
     last_tick: AtomicU64,
     active_users: Arc<AtomicUsize>,
+    /// Page-locked buffers that copies were queued from, by the stream the copies are on.
+    ///
+    /// Such a copy reads its buffer when the stream runs it, after the call that queued it
+    /// has returned and the handle it went through is gone. So the buffer is owned here
+    /// from before that handle is dropped until the stream has been waited for: whoever
+    /// waits takes the stream's buffers out first and drops them after. A buffer is put
+    /// here only once its copies are queued, so no wait is ever counted for a copy that
+    /// was not yet on the stream.
+    ///
+    /// While a buffer is here it has another holder than its block, and the paths that
+    /// unregister or drop a block's pieces leave such a buffer alone. A piece that is
+    /// replaced or cleared meanwhile lives on here until its stream has run.
+    ///
+    /// Locked for a few instructions and with no other lock taken inside.
+    sources: Mutex<Vec<StreamSources>>,
     admission_holds: AtomicUsize,
     attached_arenas: AtomicUsize,
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
@@ -575,6 +639,7 @@ impl SharedHostWeights {
             id,
             last_tick: AtomicU64::new(tick),
             active_users: Arc::new(AtomicUsize::new(0)),
+            sources: Mutex::new(Vec::new()),
             admission_holds: AtomicUsize::new(0),
             attached_arenas: AtomicUsize::new(0),
             attached_backends: Mutex::new(Vec::new()),
@@ -615,6 +680,146 @@ impl SharedHostWeights {
         }
     }
 
+    /// Starts queueing copies from `piece`, which is page-locked, on `stream` of `backend`.
+    /// Held until the last of them is queued, or could not be.
+    pub(crate) fn queueing_from<'a>(
+        &'a self,
+        backend: &'a Arc<CudaBackend>,
+        stream: *mut c_void,
+        piece: &'a HostSliceHandle,
+    ) -> QueuedFrom<'a> {
+        QueuedFrom {
+            host: self,
+            backend,
+            stream,
+            piece,
+        }
+    }
+
+    /// Keeps `buffer` until `stream` of `backend` has run. For a buffer that transfers
+    /// already queued on that stream read or write, called while the caller still holds it.
+    pub(crate) fn keep_source(
+        &self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        buffer: &Arc<AccountedHostBuffer>,
+    ) {
+        let stream = stream as usize;
+        let mut sources = self.sources.lock().unwrap();
+        let on_stream = match sources.iter().position(|s| s.stream == stream) {
+            Some(at) => &mut sources[at],
+            None => {
+                sources.push(StreamSources {
+                    backend: Arc::downgrade(backend),
+                    stream,
+                    buffers: Vec::new(),
+                });
+                sources.last_mut().unwrap()
+            }
+        };
+        // One reference for a stream, however many copies read the buffer.
+        if !on_stream.buffers.iter().any(|kept| Arc::ptr_eq(kept, buffer)) {
+            on_stream.buffers.push(Arc::clone(buffer));
+        }
+    }
+
+    /// Waits for the streams that copies from these weights' buffers were queued on, and
+    /// lets go of those buffers. Returns whether every stream was waited for: the buffers
+    /// of one that could not be are kept.
+    pub(crate) fn release_sources_run(&self) -> bool {
+        self.retire_sources(None, false).0
+    }
+
+    /// `release_sources_run` for the streams of `backend` alone.
+    pub(crate) fn release_sources_run_on(&self, backend: &CudaBackend) -> bool {
+        self.retire_sources(Some(backend), false).0
+    }
+
+    /// Lets go of the buffers that are kept for a stream alone, no block or reader holding
+    /// them any more, once their streams have run. A path that takes pieces from a block
+    /// without waiting for whoever reads them calls this first, so what it leaves behind
+    /// is all that is ever kept beyond the blocks' own pieces.
+    pub(crate) fn release_unheld_sources(&self) -> bool {
+        self.retire_sources(None, true).0
+    }
+
+    /// Whether nothing holds `buffer` but the streams it is kept for.
+    fn held_for_streams_alone(sources: &[StreamSources], buffer: &Arc<AccountedHostBuffer>) -> bool {
+        let kept = sources
+            .iter()
+            .filter(|s| s.buffers.iter().any(|kept| Arc::ptr_eq(kept, buffer)))
+            .count();
+        Arc::strong_count(buffer) == kept
+    }
+
+    /// Takes the buffers kept for each stream (of `backend`, when given; only those nothing
+    /// else holds, when `unheld_only`), waits for the stream and drops them. The buffers
+    /// are taken before the wait, so a copy queued during it is in what the stream keeps
+    /// next. Returns whether every wait succeeded, and the bytes freed.
+    fn retire_sources(&self, backend: Option<&CudaBackend>, unheld_only: bool) -> (bool, usize) {
+        let taken: Vec<StreamSources> = {
+            let mut sources = self.sources.lock().unwrap();
+            let unheld: Vec<*const AccountedHostBuffer> = if unheld_only {
+                sources
+                    .iter()
+                    .flat_map(|s| &s.buffers)
+                    .filter(|buffer| Self::held_for_streams_alone(&sources, buffer))
+                    .map(Arc::as_ptr)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut taken = Vec::new();
+            for on_stream in sources.iter_mut() {
+                if backend.is_some_and(|be| !std::ptr::eq(on_stream.backend.as_ptr(), be)) {
+                    continue;
+                }
+                let (buffers, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut on_stream.buffers)
+                    .into_iter()
+                    .partition(|buffer| !unheld_only || unheld.contains(&Arc::as_ptr(buffer)));
+                on_stream.buffers = stay;
+                if !buffers.is_empty() {
+                    taken.push(StreamSources {
+                        backend: on_stream.backend.clone(),
+                        stream: on_stream.stream,
+                        buffers,
+                    });
+                }
+            }
+            sources.retain(|s| !s.buffers.is_empty() || s.backend.strong_count() > 0);
+            taken
+        };
+        let (mut all_run, mut freed) = (true, 0usize);
+        for on_stream in taken {
+            if on_stream.wait() {
+                for buffer in on_stream.buffers {
+                    if Arc::strong_count(&buffer) == 1 {
+                        freed += buffer.accounted_bytes();
+                    }
+                }
+            } else {
+                all_run = false;
+                self.keep_sources(on_stream);
+            }
+        }
+        (all_run, freed)
+    }
+
+    /// Puts back the buffers of a stream that could not be waited for.
+    fn keep_sources(&self, unrun: StreamSources) {
+        let mut sources = self.sources.lock().unwrap();
+        match sources.iter().position(|s| s.stream == unrun.stream) {
+            Some(at) => {
+                for buffer in unrun.buffers {
+                    if !sources[at].buffers.iter().any(|kept| Arc::ptr_eq(kept, &buffer)) {
+                        sources[at].buffers.push(buffer);
+                    }
+                }
+            }
+            None => sources.push(unrun),
+        }
+    }
+
     /// Serializes device-to-host weight saves across concurrent GPU arenas sharing `self` so
     /// the second GPU sees pieces already saved by the first GPU (`0` duplicate host RAM or
     /// duplicate PCIe DtoH copies) and no piece is ever published or dropped before its DMA
@@ -649,7 +854,8 @@ impl SharedHostWeights {
     /// Drops every host copy when no arena reads these weights any more, leaving each block
     /// to be read from the checkpoint by the next arena that attaches. Returns whether the
     /// copies were dropped. A buffer that another `SharedHostWeights` holds too lives on
-    /// there. Blocks with a merge written into them are kept.
+    /// there, and one a stream has yet to read until that stream has run (`sources`).
+    /// Blocks with a merge written into them are kept.
     pub fn drop_copies_when_unread(&self) -> bool {
         if self.attached_arenas.load(Ordering::Acquire) != 0
             || !self.has_disk_repacker()
@@ -713,24 +919,6 @@ impl SharedHostWeights {
         let ptr = Arc::as_ptr(backend);
         if !list.iter().any(|w| w.as_ptr() == ptr) {
             list.push(Arc::downgrade(backend));
-        }
-    }
-
-    fn sync_attached_dma_streams(&self) {
-        let backends: Vec<Arc<CudaBackend>> = {
-            let mut list = self.attached_backends.lock().unwrap();
-            let mut live = Vec::with_capacity(list.len());
-            list.retain(|w| match w.upgrade() {
-                Some(be) => {
-                    live.push(be);
-                    true
-                }
-                None => false,
-            });
-            live
-        };
-        for be in backends {
-            let _ = be.sync_dma();
         }
     }
 
@@ -870,6 +1058,9 @@ impl SharedHostWeights {
 
     /// Marks block `i` as clean on disk without allocating a host copy (used when `HostRamPool`
     /// budget is already full while parking/shrinking a disk-backed block).
+    ///
+    /// Nobody who reads the block's copy is waited for: a buffer a stream has yet to read
+    /// lives until that stream has run (`sources`).
     pub fn try_evict_on_park(&self, i: usize) -> bool {
         let mut slot = self.blocks[i].lock().unwrap();
         if self.admission_holds.load(Ordering::Acquire) != 0 {
@@ -1145,6 +1336,9 @@ impl SharedHostWeights {
         drop(source);
         dinkster_safetensors::release_open_file_pages();
 
+        // A piece that is replaced below may be one a stream has yet to read; it then
+        // lives until that stream has run. What earlier replacements left goes first.
+        self.release_unheld_sources();
         let mut total_reloaded = 0usize;
         for item in repacked {
             let (i, need_from, written_len, buf, trace) = item?;
@@ -1562,6 +1756,16 @@ fn extract_slices(slot: &SharedBlockSlot, from: usize, to: usize) -> Vec<HostSli
     out
 }
 
+impl Drop for SharedHostWeights {
+    fn drop(&mut self) {
+        // The blocks' pieces go with these weights. A buffer whose stream cannot be
+        // waited for is never freed: a transfer may still read or write it.
+        if !self.release_sources_run() {
+            std::mem::forget(std::mem::take(self.sources.get_mut().unwrap()));
+        }
+    }
+}
+
 impl dinkster_hal::HostWeightOwner for SharedHostWeights {
     fn admission_holds(&self) -> &AtomicUsize {
         &self.admission_holds
@@ -1586,10 +1790,22 @@ impl HostRamReclaimer for SharedHostWeights {
     }
 
     fn held_host_bytes(&self) -> usize {
-        self.blocks
+        let in_blocks: usize = self.blocks.iter().map(|b| b.lock().unwrap().held_bytes()).sum();
+        // What no block holds any more and a stream has yet to be waited for.
+        let sources = self.sources.lock().unwrap();
+        let mut seen: Vec<*const AccountedHostBuffer> = Vec::new();
+        let for_streams_alone: usize = sources
             .iter()
-            .map(|b| b.lock().unwrap().held_bytes())
-            .sum()
+            .flat_map(|s| &s.buffers)
+            .filter(|buffer| Self::held_for_streams_alone(&sources, buffer))
+            .filter(|buffer| {
+                let new = !seen.contains(&Arc::as_ptr(buffer));
+                seen.push(Arc::as_ptr(buffer));
+                new
+            })
+            .map(|buffer| buffer.accounted_bytes())
+            .sum();
+        in_blocks + for_streams_alone
     }
 
     fn registered_pinned_bytes(&self) -> usize {
@@ -1603,7 +1819,7 @@ impl HostRamReclaimer for SharedHostWeights {
         if target_bytes == 0 || self.is_active_in_dma() {
             return 0;
         }
-        self.sync_attached_dma_streams();
+        self.retire_sources(None, false);
         if self.is_active_in_dma() {
             return 0;
         }
@@ -1617,7 +1833,11 @@ impl HostRamReclaimer for SharedHostWeights {
                 if freed >= target_bytes {
                     break;
                 }
-                if p.buf.is_registered() {
+                // The block alone holds the buffer: no reader has a handle to it, no
+                // stream has yet to read it, and no fork of these weights, whose readers
+                // are not seen from here, holds it. None can come to hold it while the
+                // block is locked.
+                if p.buf.is_registered() && Arc::strong_count(&p.buf) == 1 {
                     freed += p.buf.inner().unregister_shared();
                 }
             }
@@ -1635,14 +1855,13 @@ impl HostRamReclaimer for SharedHostWeights {
         let Ok(_save_guard) = self.save_mu.try_lock() else {
             return 0;
         };
-        self.sync_attached_dma_streams();
+        let mut freed = self.retire_sources(None, false).1;
         if self.is_active_in_dma() || self.attached_arenas.load(Ordering::Acquire) != 1 {
-            return 0;
+            return freed;
         }
         // A partial copy cannot be credited toward a whole-block reload.
         let whole_only = self.attached_backends.lock().unwrap().iter()
             .filter_map(Weak::upgrade).any(|be| be.requires_host_grants());
-        let mut freed = 0usize;
         for blk in &self.blocks {
             if freed >= target_bytes {
                 break;
@@ -1743,12 +1962,11 @@ impl SharedHostWeights {
         if target_bytes == 0 || self.is_active_in_dma() || !self.has_disk_repacker() {
             return 0;
         }
-        self.sync_attached_dma_streams();
+        let mut freed = self.retire_sources(None, false).1;
         if self.is_active_in_dma() {
-            return 0;
+            return freed;
         }
         let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
-        let mut freed = 0usize;
         for blk in self.blocks.iter().rev() {
             if freed >= target_bytes {
                 break;
@@ -1771,7 +1989,8 @@ impl SharedHostWeights {
             if slot.dirty_host_mutation && !merges_come_back {
                 continue;
             }
-            // Skip any block currently referenced by an in-flight `HostSliceHandle`.
+            // A buffer held elsewhere may still be read: through a handle, by a stream
+            // that has yet to run (`sources`), or by a fork of these weights.
             if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
                 continue;
             }
@@ -1860,6 +2079,39 @@ mod tests {
         /// Has the system refuse memory for the buffers this thread packs blocks in.
         pub(super) static REPACK_BUFFERS_FAIL: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+
+        /// Run when this thread waits for a stream that host buffers are kept for, once
+        /// the buffers are taken and before the stream is waited for, with the stream.
+        /// Returns whether the stream can be waited for.
+        static SOURCE_WAIT: std::cell::RefCell<Option<Box<dyn FnMut(usize) -> bool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn during_source_wait(on_stream: &StreamSources) -> bool {
+        // Taken out while it runs: what it calls may wait for streams itself.
+        let Some(mut run) = SOURCE_WAIT.with(|slot| slot.borrow_mut().take()) else {
+            return true;
+        };
+        let waited = run(on_stream.stream);
+        SOURCE_WAIT.with(|slot| *slot.borrow_mut() = Some(run));
+        waited
+    }
+
+    /// Has `run` happen at every wait this thread makes for a stream that host buffers
+    /// are kept for, until dropped.
+    struct DuringSourceWait;
+
+    impl DuringSourceWait {
+        fn run(run: impl FnMut(usize) -> bool + 'static) -> Self {
+            SOURCE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+            Self
+        }
+    }
+
+    impl Drop for DuringSourceWait {
+        fn drop(&mut self) {
+            SOURCE_WAIT.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 
     /// What `is_read_again` answers for every checkpoint: whether the tests' checkpoints
@@ -2771,6 +3023,315 @@ mod tests {
 
         drop(streamer);
         assert_eq!(held(), 0, "dropping the model left host memory held");
+        let _ = std::fs::remove_file(&ckpt);
+    }
+
+    /// Weights of one block of `len` bytes, a multiple of 256, over a checkpoint
+    /// `make_temp_ckpt` wrote, with nothing on the host yet, and the block's bytes.
+    fn weights_over_a_checkpoint(tag: &str, len: usize) -> (PathBuf, Arc<SharedHostWeights>, Vec<u8>) {
+        let salt = 0x4Du8;
+        let path = make_temp_ckpt(tag, 1, len, salt);
+        let host = SharedHostWeights::new(&[len + 4096]);
+        host.set_disk_repacker(Arc::new(DiskBlockRepacker {
+            stamp: DiskSourceStamp::capture(&path).unwrap(),
+            repack_fn: Box::new(|st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            }),
+        }));
+        host.set_packed_len(0, len);
+        let block = (0..len).map(|j| (j % 251) as u8 ^ salt).collect();
+        (path, host, block)
+    }
+
+    /// The buffers `host` keeps for streams, counted once for each stream.
+    fn kept_for_streams(host: &SharedHostWeights) -> usize {
+        host.sources.lock().unwrap().iter().map(|s| s.buffers.len()).sum()
+    }
+
+    /// As an arena does once it has queued copies from `piece` on `stream`.
+    fn queue_from(
+        host: &SharedHostWeights,
+        be: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        piece: HostSliceHandle,
+    ) {
+        drop(host.queueing_from(be, stream, &piece));
+    }
+
+    /// A copy from a page-locked buffer reads it when its stream runs. A buffer is not
+    /// given up while a reader is still queueing from it, nor once its copies are queued
+    /// until their stream has been waited for, nor when more were queued during that
+    /// wait. A wait counts only for what was queued before it began.
+    #[test]
+    fn a_buffer_is_not_given_up_before_the_stream_has_run_the_copies_queued_from_it() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let len = (2 << 20) + 512;
+        let (path, host, _) = weights_over_a_checkpoint("source_queue_wait", len);
+        host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+        let waits = Arc::new(AtomicUsize::new(0));
+
+        // A reader holds the piece and has queued nothing yet: there is no stream to wait
+        // for, and the piece stays.
+        let piece = host.host_slices(0, 0, len).unwrap().remove(0);
+        {
+            let waits = Arc::clone(&waits);
+            let _during = DuringSourceWait::run(move |_| {
+                waits.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        }
+        assert_eq!(waits.load(Ordering::Relaxed), 0, "a wait was made for a copy not yet queued");
+        assert!(host.holds_range(0, 0, len));
+
+        // Its copies are queued. Whoever gives the piece up waits for that stream, and
+        // during the wait another copy is queued from it: the piece stays.
+        queue_from(&host, &be, be.dma_stream(), piece);
+        {
+            let (again, be, waits) = (Arc::clone(&host), Arc::clone(&be), Arc::clone(&waits));
+            let _during = DuringSourceWait::run(move |stream| {
+                assert_eq!(stream, be.dma_stream() as usize);
+                if waits.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let piece = again.host_slices(0, 0, len).unwrap().remove(0);
+                    queue_from(&again, &be, be.dma_stream(), piece);
+                }
+                true
+            });
+            assert_eq!(host.evict_host_to_disk(usize::MAX), 0, "given up under a copy queued during the wait");
+        }
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+        assert!(host.holds_range(0, 0, len));
+        assert_eq!(kept_for_streams(&host), 1);
+
+        // The next wait covers that copy too.
+        assert!(host.evict_host_to_disk(usize::MAX) >= len);
+        assert!(!host.holds_range(0, 0, len));
+        assert_eq!(kept_for_streams(&host), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two handles read one checkpoint's host copy. The second needs more of a block than
+    /// the host holds and has the tail replaced while a copy the first queued from that
+    /// tail is still to run. The old tail lives until its stream has been waited for: not
+    /// when that wait fails, and no longer once it succeeds.
+    #[test]
+    fn a_tail_replaced_under_a_queued_copy_lives_until_that_copy_s_stream_has_run() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let (len, tail_from) = ((3 << 20) + 512, 1 << 20);
+        let (path, host, block) = weights_over_a_checkpoint("source_replaced_tail", len);
+        let bytes = |from: usize| -> Vec<u8> {
+            let slices = host.host_slices(0, from, len).unwrap();
+            slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect()
+        };
+
+        // The first handle streams the block from `tail_from` on.
+        host.ensure_ranges_in_ram(&[(0, tail_from, len)]).unwrap();
+        assert_eq!(host.host_start(0), tail_from);
+        let tail = host.host_slices(0, tail_from, len).unwrap().remove(0);
+        let old = Arc::downgrade(&tail.buf);
+        let old_bytes = tail.buf.accounted_bytes();
+        queue_from(&host, &be, be.dma_stream(), tail);
+
+        // The second handle holds none of the block on its device. No stream is waited for
+        // on its way: the old tail is the block's own piece until it is replaced.
+        let waits = Arc::new(AtomicUsize::new(0));
+        {
+            let counted = Arc::clone(&waits);
+            let _during = DuringSourceWait::run(move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+            host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+            assert_eq!(waits.load(Ordering::Relaxed), 0, "the replacement waited for the first handle's stream");
+            assert_eq!(host.host_start(0), 0);
+            assert!(bytes(0) == block, "the block read wrong after its tail was replaced");
+            let whole = host.held_host_bytes() - old_bytes;
+            assert!(
+                old.upgrade().is_some_and(|tail| tail.as_slice()[..len - tail_from] == block[tail_from..]),
+                "the tail a queued copy reads was dropped or changed"
+            );
+
+            // The stream cannot be waited for: the tail stays, and stays counted.
+            assert!(!host.release_unheld_sources());
+            assert_eq!(waits.load(Ordering::Relaxed), 1);
+            assert!(old.upgrade().is_some(), "the tail was dropped after a wait that failed");
+            assert_eq!(host.held_host_bytes(), whole + old_bytes);
+            assert_eq!(kept_for_streams(&host), 1);
+        }
+
+        // It can: the tail goes, and the block's own piece is all that is left.
+        assert!(host.release_unheld_sources());
+        assert!(old.upgrade().is_none(), "the replaced tail outlived its stream");
+        assert_eq!(kept_for_streams(&host), 0);
+        assert!(bytes(tail_from) == block[tail_from..]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A stream keeps one reference to a buffer however many copies read it, each stream
+    /// its own. Pieces replaced and given back again and again, each under queued copies,
+    /// leave behind no more than the last round did.
+    #[test]
+    fn buffers_kept_for_streams_do_not_grow_with_use() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap();
+        let (len, tail_from) = ((3 << 20) + 512, 1 << 20);
+        let (path, host, _) = weights_over_a_checkpoint("source_bounded", len);
+
+        host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+        for _ in 0..50 {
+            let piece = host.host_slices(0, 0, len).unwrap().remove(0);
+            queue_from(&host, &be, be.dma_stream(), piece);
+        }
+        assert_eq!(kept_for_streams(&host), 1);
+        let piece = host.host_slices(0, 0, len).unwrap().remove(0);
+        queue_from(&host, &be, be.compute_stream(), piece);
+        assert_eq!(kept_for_streams(&host), 2);
+        assert!(host.release_sources_run());
+        assert_eq!(kept_for_streams(&host), 0);
+
+        // Each round: the block leaves with no copy while a stream has yet to read its
+        // piece, comes back as a tail, a copy is queued from the tail, and the tail is
+        // replaced by the whole block, from which a copy is queued in turn.
+        let mut after_a_round = None;
+        for round in 0..6 {
+            assert!(host.try_evict_on_park(0));
+            host.ensure_ranges_in_ram(&[(0, tail_from, len)]).unwrap();
+            let tail = host.host_slices(0, tail_from, len).unwrap().remove(0);
+            queue_from(&host, &be, be.dma_stream(), tail);
+            host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+            let whole = host.host_slices(0, 0, len).unwrap().remove(0);
+            queue_from(&host, &be, be.dma_stream(), whole);
+            let now = (kept_for_streams(&host), host.held_host_bytes());
+            assert_eq!(*after_a_round.get_or_insert(now), now, "round {round} left more behind");
+        }
+        assert_eq!(after_a_round.unwrap().0, 2, "the tail and the whole block of the last round");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two handles to one checkpoint on one device. The first streams the second half of
+    /// each block from the host and has queued the copy of the last block's; the device
+    /// has yet to run that copy when the second handle, which holds nothing of the block
+    /// on the device, has the host's half replaced by the whole block. The copy then runs
+    /// and the device holds the block's own bytes: the half it was queued from outlived
+    /// its replacement. That half goes with the first handle, whose stream has run by then.
+    #[test]
+    fn a_device_copy_still_to_run_reads_the_tail_another_handle_replaced_meanwhile() {
+        const MIB: usize = 1 << 20;
+        fn pack(st: &SafetensorsFile, i: usize, sw: &mut SliceBlobWriter<'_>) -> Result<usize> {
+            let raw = st.bytes(&format!("blk.{i}.raw"))?;
+            push_produced(sw, raw)?;
+            Ok(raw.len())
+        }
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        // A backend for each handle, so each has streams of its own: the second handle
+        // waits for its own transfers as it loads, and those are none of the first one's.
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let other = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        let (blocks, cap, salt) = (3usize, 64 * MIB, 0x3Cu8);
+        let (len, last) = (cap - 4096, blocks - 1);
+        let ckpt = make_temp_ckpt("pending_copy", blocks, len, salt);
+        let expected: Vec<Vec<u8>> = (0..blocks)
+            .map(|i| {
+                (0..len)
+                    .map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ salt)
+                    .collect()
+            })
+            .collect();
+
+        // The first handle's device has room for the first half of every block and a ring
+        // of two halves, the second one's for nothing. What the process's device context
+        // takes is counted before either is told so.
+        let _ = (be.free_device_bytes(), other.free_device_bytes());
+        be.set_budget_bytes(be.allocated_vram_bytes() + 176 * MIB);
+        other.set_budget_bytes(other.allocated_vram_bytes() + 2 * MIB);
+        // With no host memory to spare the load keeps no copy of what the device holds:
+        // the host copy of each block is the half that is streamed.
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
+        let (_, mut first) = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.pending_copy", &vec![cap; blocks], 0, pack,
+        )
+        .unwrap();
+        pool.set_explicit_cap_bytes(None);
+        let host = first.shared_host_weights().unwrap();
+
+        let mut back = vec![0u8; len];
+        let mut pass = first.begin_pass().unwrap();
+        for (i, block) in expected.iter().enumerate() {
+            let at = pass.block(i).unwrap();
+            unsafe { be.d2h_copy_sync(&mut back, at).unwrap() };
+            assert!(back == *block, "block {i} read wrong before any of it was replaced");
+        }
+        pass.finish().unwrap();
+        // Nothing is kept for a stream from here on but what the next pass queues from.
+        assert!(host.release_sources_run());
+        assert_eq!(kept_for_streams(&host), 0);
+
+        let mut pass = first.begin_pass().unwrap();
+        let tail_from = host.host_start(last);
+        assert!(
+            tail_from > 0 && host.holds_range_registered(last, tail_from, len),
+            "block {last} was to be streamed from a page-locked host copy of its second half alone; the host holds it from byte {tail_from}"
+        );
+        let old = Arc::downgrade(&host.host_slices(last, tail_from, len).unwrap()[0].buf);
+        let queued_from_old = || {
+            let sources = host.sources.lock().unwrap();
+            sources.iter().any(|on_stream| {
+                on_stream.stream == be.dma_stream() as usize
+                    && on_stream.buffers.iter().any(|kept| std::ptr::eq(Arc::as_ptr(kept), old.as_ptr()))
+            })
+        };
+
+        // The stream that copies weights to the device stands still from here on. Declared
+        // after everything that waits for that stream when it is dropped, so that the
+        // stream runs on first however the test ends.
+        let second: BlockStreamer;
+        let hold = be
+            .hold_stream_for_test(be.dma_stream())
+            .expect("the stream that copies weights to the device could not be held");
+        assert!(!queued_from_old());
+        let mut at = std::ptr::null();
+        for i in 0..blocks {
+            at = pass.block(i).unwrap();
+        }
+        assert!(queued_from_old(), "no copy of block {last} was queued from its host copy");
+        assert!(hold.holds());
+
+        second = BlockStreamer::build_streaming_from_checkpoint(
+            &other, &ckpt, "test.pending_copy", &vec![cap; blocks], 0, pack,
+        )
+        .unwrap()
+        .1;
+        assert!(Arc::ptr_eq(&second.shared_host_weights().unwrap(), &host));
+        assert_eq!(host.host_start(last), 0, "the second handle did not have the half replaced");
+        assert!(
+            hold.holds(),
+            "the copy was not still to run when the half it reads had been replaced"
+        );
+        assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
+
+        drop(hold);
+        unsafe { be.d2h_copy_sync(&mut back, at).unwrap() };
+        assert!(
+            back == expected[last],
+            "the device does not hold block {last} as the checkpoint has it after the copy ran"
+        );
+        pass.finish().unwrap();
+        drop(first);
+        assert!(old.upgrade().is_none(), "the replaced half outlived the handle whose copy read it");
+        drop(second);
         let _ = std::fs::remove_file(&ckpt);
     }
 

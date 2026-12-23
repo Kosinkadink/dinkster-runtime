@@ -1117,6 +1117,22 @@ impl CudaBackend {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// For tests of what a transfer still to run reads. Holds `stream`, one of this
+    /// backend's, so that what is queued on it from here on stays queued until the hold is
+    /// dropped. Returns once the stream has run everything queued on it before. `None`
+    /// where streams cannot be held.
+    #[doc(hidden)]
+    pub fn hold_stream_for_test(&self, stream: *mut c_void) -> Option<StreamHoldForTest> {
+        #[cfg(dk_has_cuda_hal)]
+        if self.kind == BackendKind::Cuda {
+            self.bind_thread();
+            let hold = unsafe { dk_cuda_stream_hold(self.raw.as_ptr(), stream) };
+            return NonNull::new(hold).map(StreamHoldForTest);
+        }
+        let _ = stream;
+        None
+    }
+
     #[inline]
     pub fn set_budget_bytes(&self, new_budget_bytes: usize) {
         unsafe {
@@ -3317,6 +3333,43 @@ impl Drop for CudaIpcExportAllocation {
 fn _check_pod() {
     let _ = bf16::from_f32(1.0);
     let _ = f16::from_f32(1.0);
+}
+
+#[cfg(dk_has_cuda_hal)]
+extern "C" {
+    fn dk_cuda_stream_hold(ctx: *mut RawCudaCtx, stream: *mut c_void) -> *mut c_void;
+    fn dk_cuda_stream_hold_holds(hold: *mut c_void) -> i32;
+    fn dk_cuda_stream_hold_release(hold: *mut c_void);
+}
+
+/// A stream held by `CudaBackend::hold_stream_for_test`. Dropping it lets the stream run
+/// on.
+#[doc(hidden)]
+pub struct StreamHoldForTest(#[cfg_attr(not(dk_has_cuda_hal), allow(dead_code))] NonNull<c_void>);
+
+impl StreamHoldForTest {
+    /// Whether the stream still stands in the hold: nothing queued on it since the hold
+    /// was made has started. A hold nothing releases ends by itself after two minutes, so
+    /// a test that goes wrong under one fails where it would hang.
+    pub fn holds(&self) -> bool {
+        #[cfg(dk_has_cuda_hal)]
+        {
+            unsafe { dk_cuda_stream_hold_holds(self.0.as_ptr()) != 0 }
+        }
+        #[cfg(not(dk_has_cuda_hal))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for StreamHoldForTest {
+    fn drop(&mut self) {
+        #[cfg(dk_has_cuda_hal)]
+        unsafe {
+            dk_cuda_stream_hold_release(self.0.as_ptr())
+        };
+    }
 }
 
 /// Held by a test that uses the device. A device has one pool for the whole process, so

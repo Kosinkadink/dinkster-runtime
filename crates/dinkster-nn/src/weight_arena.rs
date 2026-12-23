@@ -38,6 +38,7 @@ use crate::shared_host::{
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
+use std::sync::Weak;
 
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
@@ -292,6 +293,9 @@ pub(crate) struct WeightArena {
     host: Arc<SharedHostWeights>,
     staged: crate::shared_host::StagingCache,
     active_host_guard: Option<SharedHostActiveGuard>,
+    /// The backend of the pass the arena was last in, when not its own: host copies are
+    /// read on its compute stream too.
+    pass_backend: Weak<CudaBackend>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
     /// Each streamed block's index in `streamed`.
@@ -618,6 +622,7 @@ impl WeightArena {
             host,
             staged: Mutex::new(None),
             active_host_guard: None,
+            pass_backend: Weak::new(),
             ring: None,
             next_copy: 0,
             wait_cursor: 0,
@@ -1136,22 +1141,42 @@ impl WeightArena {
         self.host.host_slices(i, from, to)
     }
 
+    /// The backend `stream` is a stream of: this arena's, or that of the pass it is in.
+    fn stream_backend(&self, stream: *mut c_void) -> Option<Arc<CudaBackend>> {
+        let of = |be: &CudaBackend| stream == be.dma_stream() || stream == be.compute_stream();
+        if of(&self.backend) {
+            return Some(Arc::clone(&self.backend));
+        }
+        self.pass_backend.upgrade().filter(|be| of(be))
+    }
+
+    /// Gives `copy` the host copy of bytes `from..to` of block `i`, piece by piece, to
+    /// queue on `stream`, and whether each piece is to be copied as page-locked memory.
     fn upload_slices(
         &self,
         i: usize,
         from: usize,
         to: usize,
+        stream: *mut c_void,
         copy: impl FnMut(&[u8], bool) -> Result<()>,
     ) -> Result<()> {
-        self.upload_slices_from(i, from, to, self.stages_blocks(), copy)
+        self.upload_slices_from(i, from, to, self.stages_blocks(), stream, copy)
     }
 
+    /// `upload_slices`, read through the staging buffer when `staged`.
+    ///
+    /// A copy from page-locked memory reads it when `stream` runs the copy, so each such
+    /// piece is handed to the host to keep until then, after its copies are queued and
+    /// before its handle is dropped, also when queueing fails part way. A piece on a
+    /// stream nobody could wait for is copied as memory that is not page-locked: such a
+    /// copy has read the piece when it returns.
     fn upload_slices_from(
         &self,
         i: usize,
         from: usize,
         to: usize,
         staged: bool,
+        stream: *mut c_void,
         mut copy: impl FnMut(&[u8], bool) -> Result<()>,
     ) -> Result<()> {
         // Never block a Rayon worker that the checkpoint reader needs.
@@ -1165,8 +1190,13 @@ impl WeightArena {
         } else {
             self.slices(i, from, to, staged, None)?
         };
+        let backend = self.stream_backend(stream);
         for piece in pieces {
-            copy(piece.as_slice(), piece.is_registered())?;
+            let queued = backend
+                .as_ref()
+                .filter(|_| piece.is_registered())
+                .map(|backend| self.host.queueing_from(backend, stream, &piece));
+            copy(piece.as_slice(), queued.is_some())?;
         }
         Ok(())
     }
@@ -1218,6 +1248,12 @@ impl WeightArena {
         if unsaved.is_empty() {
             return Ok(());
         }
+        // A block given back below without a copy takes its host pieces along. Those this
+        // backend's streams have read go at once; one another reader's stream has yet to
+        // read lives until that stream has run, and what an earlier such block left goes
+        // first.
+        self.host.release_sources_run_on(&self.backend);
+        self.host.release_unheld_sources();
         let total_need: usize = unsaved.iter().map(|&(_, from, to)| to - from).sum();
         HostRamPool::global().ensure_host_ram_budget(total_need, self.host.id());
 
@@ -1303,6 +1339,14 @@ impl WeightArena {
         // Always drain `dma_stream` BEFORE publishing or dropping any host buffer that had
         // an asynchronous DtoH transfer queued against it!
         let sync_res = self.backend.sync_dma();
+        if sync_res.is_err() {
+            // The device may still write to these buffers: the host keeps them until the
+            // stream has run.
+            for (_, _, _, buf) in pending.drain(..) {
+                self.host
+                    .keep_source(&self.backend, self.backend.dma_stream(), &Arc::new(buf));
+            }
+        }
         if let Some(e) = copy_err {
             return Err(e);
         }
@@ -1353,7 +1397,7 @@ impl WeightArena {
     ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
-        self.upload_slices_from(i, from, to, staged, |src, pinned| {
+        self.upload_slices_from(i, from, to, staged, stream, |src, pinned| {
             self.range
                 .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
@@ -1503,8 +1547,11 @@ impl WeightArena {
         let dst_off = self.dev[first].0 + self.prefix[first];
         self.backend.sync_dma()?;
         let t = std::time::Instant::now();
-        self.range
-            .copy_from_host(dst_off, &src[..len], self.backend.dma_stream(), pinned)?;
+        let dma_stream = self.backend.dma_stream();
+        // Kept by the host should the wait below fail.
+        let _queued =
+            pinned.then(|| self.host.queueing_from(&self.backend, dma_stream, first_piece));
+        self.range.copy_from_host(dst_off, &src[..len], dma_stream, pinned)?;
         self.backend.sync_dma()?;
         self.link_rate = Some(len as f64 / t.elapsed().as_secs_f64().max(1e-6));
         Ok(())
@@ -2762,7 +2809,7 @@ impl WeightArena {
         let mut p = start;
         let mut j = self.wait_cursor;
         let dst_base = self.dev[i].0 + self.prefix[i];
-        self.upload_slices(i, self.prefix[i], self.dev[i].1, |src, pinned| {
+        self.upload_slices(i, self.prefix[i], self.dev[i].1, dma_stream, |src, pinned| {
             let end = p + src.len();
             let piece_start = p;
             while p < end {
@@ -2938,12 +2985,12 @@ impl WeightArena {
             let mut at = from;
             for piece in self.host_slices(i, from, to, None)? {
                 let src = piece.as_slice();
-                self.range.copy_from_host(
-                    self.dev[i].0 + at,
-                    src,
-                    dma_stream,
-                    piece.is_registered(),
-                )?;
+                // Kept by the host until the stream has run the copy.
+                let queued = piece
+                    .is_registered()
+                    .then(|| self.host.queueing_from(&self.backend, dma_stream, &piece));
+                self.range
+                    .copy_from_host(self.dev[i].0 + at, src, dma_stream, queued.is_some())?;
                 at += src.len();
             }
             let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
@@ -3169,10 +3216,15 @@ impl WeightArena {
         self.begin_pass_on(&be)
     }
 
-    pub(crate) fn begin_pass_on(&mut self, pass_backend: &CudaBackend) -> Result<()> {
+    pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
+        self.pass_backend = if Arc::ptr_eq(pass_backend, &self.backend) {
+            Weak::new()
+        } else {
+            Arc::downgrade(pass_backend)
+        };
         self.remake_lost_merges()?;
         // Before the arena counts as in a pass: when this fails there is no pass to end.
         self.map_ring_behind_blocks()?;
@@ -3815,6 +3867,9 @@ impl WeightArena {
 
     fn begin_host_merge(&mut self) -> Result<SharedHostActiveGuard> {
         self.backend.sync_all()?;
+        // A buffer a stream has yet to read is kept by the host and would be copied
+        // before it is written. One whose stream cannot be waited for still is.
+        self.host.release_sources_run();
         if Arc::strong_count(&self.host) > 1 {
             let forked = self.host.fork_independent()?;
             self.host.note_arena_detach();
@@ -3963,11 +4018,14 @@ impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
         // and `op_copy_ahead`), and `self.range` aliases `self.ring`. Drain both streams and
-        // unmap ring aliases before `range`, `host`, and `ring` drop.
-        self.host.note_arena_detach();
+        // unmap ring aliases before `range`, `host`, and `ring` drop. The host then lets go
+        // of the buffers it kept for this backend's streams; after a wait that failed it
+        // keeps them.
         if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
             let _ = self.backend.sync_all();
         }
+        self.host.release_sources_run_on(&self.backend);
+        self.host.note_arena_detach();
         self.clear_ring();
     }
 }
