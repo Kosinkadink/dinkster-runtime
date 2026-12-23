@@ -1062,10 +1062,25 @@ impl BlockStreamer {
         // A managed load places nothing, here as when the checkpoint is first laid out
         // (`build_paged_inner`): the first pass places the blocks and reads them once.
         let deferred = backend.requires_host_grants();
-        let mut avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
+        let free = backend.free_device_bytes();
+        let mut avail = free.saturating_sub(headroom_bytes);
+        let trace = crate::weight_arena::placement_trace();
+        if trace {
+            arena.trace_placement(format_args!(
+                "load on a shared checkpoint free={free} headroom={headroom_bytes} in={avail} left_to_first_pass={deferred}"
+            ));
+        }
         if !deferred && arena.total_bytes() > avail {
-            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
-            avail = avail.min(backend.free_device_bytes());
+            let asked = arena.total_bytes() - avail;
+            let gave = backend.reclaim_vram(asked, true);
+            avail += gave;
+            let free_after = backend.free_device_bytes();
+            avail = avail.min(free_after);
+            if trace {
+                arena.trace_placement(format_args!(
+                    "load asked={asked} others_gave={gave} free_before={free} free_after={free_after} in={avail}"
+                ));
+            }
         }
         let placed = if deferred {
             arena.defer_placement(headroom_bytes);
@@ -1533,9 +1548,23 @@ impl BlockStreamer {
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;
+        let placement_trace = crate::weight_arena::placement_trace();
+        if placement_trace {
+            arena.trace_placement(format_args!(
+                "load in={avail} host_only={host_only} managed={managed} left_to_first_pass={deferred}"
+            ));
+        }
         if !host_only && !deferred && arena.total_bytes() > avail {
-            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
-            avail = avail.min(backend.free_device_bytes());
+            let asked = arena.total_bytes() - avail;
+            let gave = backend.reclaim_vram(asked, true);
+            avail += gave;
+            let free_after = backend.free_device_bytes();
+            avail = avail.min(free_after);
+            if placement_trace {
+                arena.trace_placement(format_args!(
+                    "load asked={asked} others_gave={gave} free_after={free_after} in={avail}"
+                ));
+            }
         }
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
@@ -3330,9 +3359,9 @@ impl BlockStreamer {
         if trace {
             a.trace_placement(format_args!(
                 "to come back wanted={} free={} headroom={}",
-                wanted >> 20,
-                unused >> 20,
-                headroom_bytes >> 20
+                wanted,
+                unused,
+                headroom_bytes
             ));
         }
         let mut prev_freed = 0usize;
@@ -3357,10 +3386,10 @@ impl BlockStreamer {
                 a.trace_placement(format_args!(
                     "to come back ask={} asked={} others_gave={} free_before={} free_after={}",
                     iter + 1,
-                    ask >> 20,
-                    freed >> 20,
-                    free_before >> 20,
-                    unused >> 20
+                    ask,
+                    freed,
+                    free_before,
+                    unused
                 ));
             }
             if freed == 0 || !is_wddm {
@@ -3372,8 +3401,8 @@ impl BlockStreamer {
         if trace {
             a.trace_placement(format_args!(
                 "to come back free={} placing_in={}",
-                unused >> 20,
-                avail >> 20
+                unused,
+                avail
             ));
         }
         avail
@@ -3408,9 +3437,9 @@ impl BlockStreamer {
             if crate::weight_arena::placement_trace() {
                 a.trace_placement(format_args!(
                     "resume asked free={} headroom={} deferred={}",
-                    unused >> 20,
-                    headroom_bytes >> 20,
-                    deferred >> 20
+                    unused,
+                    headroom_bytes,
+                    deferred
                 ));
             }
             let avail = Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
@@ -3708,10 +3737,10 @@ impl BlockStreamer {
                     if crate::weight_arena::placement_trace() {
                         a_arc.0.lock().unwrap().trace_placement(format_args!(
                             "govern idle holders over={} driver_short={} asked={} gave={}",
-                            pre_def >> 20,
-                            pre_drv >> 20,
-                            need_idle >> 20,
-                            gave >> 20
+                            pre_def,
+                            pre_drv,
+                            need_idle,
+                            gave
                         ));
                     }
                 }
@@ -3726,9 +3755,9 @@ impl BlockStreamer {
             if trace {
                 a.trace_placement(format_args!(
                     "govern over={} headroom={} first_of_turn={stage_switched} held={} parked={}",
-                    deficit >> 20,
-                    headroom_bytes >> 20,
-                    a.held_bytes() >> 20,
+                    deficit,
+                    headroom_bytes,
+                    a.held_bytes(),
                     a.is_parked()
                 ));
             }
@@ -3738,8 +3767,8 @@ impl BlockStreamer {
                 if trace {
                     a.trace_placement(format_args!(
                         "govern owes on the system's count: give back over={} or leave and come back in at most {}",
-                        deficit >> 20,
-                        clamp_cap >> 20
+                        deficit,
+                        clamp_cap
                     ));
                 }
                 // The model gives back what is owed, held over the WDDM budget or moved to
@@ -3757,9 +3786,9 @@ impl BlockStreamer {
                     if trace {
                         a.trace_placement(format_args!(
                             "govern left whole free={} cap={} placing_in={}",
-                            unused >> 20,
-                            clamp_cap >> 20,
-                            avail >> 20
+                            unused,
+                            clamp_cap,
+                            avail
                         ));
                     }
                     a.resume(avail)?;
@@ -3794,10 +3823,10 @@ impl BlockStreamer {
                             if trace {
                                 a.trace_placement(format_args!(
                                     "govern stage turn asked={} others_gave={} free_before={} free_after={}",
-                                    short >> 20,
-                                    freed >> 20,
-                                    free_before >> 20,
-                                    unused >> 20
+                                    short,
+                                    freed,
+                                    free_before,
+                                    unused
                                 ));
                             }
                         }
@@ -3837,8 +3866,8 @@ impl BlockStreamer {
                 if trace {
                     a.trace_placement(format_args!(
                         "govern left whole before a pass free={} placing_in={}",
-                        unused >> 20,
-                        avail >> 20
+                        unused,
+                        avail
                     ));
                 }
                 a.resume(avail)?;
@@ -4075,10 +4104,10 @@ impl BlockStreamer {
                 if crate::weight_arena::placement_trace() {
                     a_arc.0.lock().unwrap().trace_placement(format_args!(
                         "pass idle holders over={} driver_short={} asked={} gave={}",
-                        pre_def >> 20,
-                        pre_drv >> 20,
-                        need_idle >> 20,
-                        gave >> 20
+                        pre_def,
+                        pre_drv,
+                        need_idle,
+                        gave
                     ));
                 }
             }
@@ -4099,10 +4128,10 @@ impl BlockStreamer {
             if trace {
                 a.trace_placement(format_args!(
                     "pass workspace={} over={} headroom={} first_of_turn={stage_switched} held={} parked={was_parked}",
-                    ws_bytes >> 20,
-                    deficit >> 20,
-                    headroom_bytes >> 20,
-                    a.held_bytes() >> 20
+                    ws_bytes,
+                    deficit,
+                    headroom_bytes,
+                    a.held_bytes()
                 ));
             }
             // As in `govern_wddm_spillover`: what is owed goes first, and the model leaves
@@ -4115,8 +4144,8 @@ impl BlockStreamer {
                 if trace {
                     a.trace_placement(format_args!(
                         "pass owes on the system's count: give back over={} or leave and come back in at most {}",
-                        deficit >> 20,
-                        cap >> 20
+                        deficit,
+                        cap
                     ));
                 }
                 gave_back_spill = a.give_back_spill(deficit)?;
@@ -4150,10 +4179,10 @@ impl BlockStreamer {
                                 if trace {
                                     a.trace_placement(format_args!(
                                         "pass stage turn asked={} others_gave={} free_before={} free_after={}",
-                                        short >> 20,
-                                        freed >> 20,
-                                        free_before >> 20,
-                                        unused >> 20
+                                        short,
+                                        freed,
+                                        free_before,
+                                        unused
                                     ));
                                 }
                             }
@@ -4197,9 +4226,9 @@ impl BlockStreamer {
                 if trace {
                     a.trace_placement(format_args!(
                         "pass comes back free={} cap={} placing_in={}",
-                        unused >> 20,
-                        clamp_cap.map_or(-1, |c| (c >> 20) as i64),
-                        avail >> 20
+                        unused,
+                        clamp_cap.map_or(-1, |c| c as i64),
+                        avail
                     ));
                 }
                 a.resume(avail)?;

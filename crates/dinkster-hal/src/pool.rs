@@ -84,7 +84,7 @@ impl PoolStats {
 /// out from it, and what holders were asked for and gave. A line holds only numbers the
 /// code had already read for its own decision, or that this process keeps in its own
 /// ledgers. The trace asks the device and the system nothing and waits for nothing, so a
-/// traced run decides from the same readings as an untraced one. Sizes are in MiB.
+/// traced run decides from the same readings as an untraced one. Sizes are in bytes.
 pub fn placement_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DK_PLACEMENT_TRACE").as_deref() == Ok("1"))
@@ -613,10 +613,10 @@ impl PhysicalVmmPool {
         if placement_trace() {
             placement_line(format_args!(
                 "holders asked={} idle={idle} own_backend_only={} holders={} gave={}",
-                bytes >> 20,
+                bytes,
                 only_be.is_some(),
                 holders.len(),
-                freed >> 20
+                freed
             ));
         }
         self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
@@ -699,8 +699,8 @@ impl PhysicalVmmPool {
             if placement_trace() {
                 placement_line(format_args!(
                     "owed on the system's count: idle holders gave={} of asked={}",
-                    drained >> 20,
-                    bytes >> 20
+                    drained,
+                    bytes
                 ));
             }
             if drained >= bytes {
@@ -737,11 +737,11 @@ impl PhysicalVmmPool {
         if placement_trace() {
             placement_line(format_args!(
                 "to run asked={} budget_left={} device_free={} host_gave={} holders_gave={}",
-                bytes >> 20,
-                budget_left >> 20,
-                device_free >> 20,
-                host_gave >> 20,
-                (freed - host_gave) >> 20
+                bytes,
+                budget_left,
+                device_free,
+                host_gave,
+                (freed - host_gave)
             ));
         }
         freed
@@ -1060,10 +1060,10 @@ impl PhysicalVmmPool {
             if placement_trace() {
                 placement_line(format_args!(
                     "mapping refused rc={rc} span={} over={} asked_holders={} gave={} ask={}",
-                    bytes >> 20,
-                    wddm_def >> 20,
-                    short >> 20,
-                    freed >> 20,
+                    bytes,
+                    wddm_def,
+                    short,
+                    freed,
                     *asked + 1
                 ));
             }
