@@ -3804,22 +3804,36 @@ fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
     Ok(())
 }
 
-/// Takes the device's free memory for another user of it, in allocations no holder can be
-/// asked for, until `leave` bytes are free.
+/// Takes the device's memory for another user of it, in allocations no holder can be asked
+/// for, until the device grants `leave` bytes more and nothing beyond them.
+///
+/// What a device reports free is not what it grants: it keeps back some of it, and more
+/// of it the more a desktop or another process holds there. So `leave` bytes are held
+/// while everything else the device grants is taken, down to the smallest allocation it
+/// refuses, and are then given back.
 #[cfg(test)]
 fn take_device_memory_but(
     other: &Arc<CudaBackend>,
     leave: usize,
 ) -> Result<Vec<dinkster_hal::VmmAllocation>> {
+    use dinkster_hal::{DeviceMemoryRefused, VmmAllocation};
     let gran = other.vmm_granularity();
+    let left = if leave > 0 { Some(VmmAllocation::alloc(other, leave)?) } else { None };
     let mut taken = Vec::new();
+    let mut most = 1usize << 30;
     loop {
-        let over = other.free_device_bytes().saturating_sub(leave) / gran * gran;
-        if over == 0 {
-            return Ok(taken);
+        let ask = (other.free_device_bytes() / gran * gran).min(most);
+        if ask == 0 {
+            break;
         }
-        taken.push(dinkster_hal::VmmAllocation::alloc(other, over.min(1 << 30))?);
+        match VmmAllocation::alloc(other, ask) {
+            Ok(granted) => taken.push(granted),
+            Err(refused) if refused.is::<DeviceMemoryRefused>() => most = ask / 2 / gran * gran,
+            Err(error) => return Err(error),
+        }
     }
+    drop(left);
+    Ok(taken)
 }
 
 /// Blocks with no host copies, for tests that count reads: every byte the device holds of
@@ -4009,7 +4023,7 @@ fn a_placement_that_stops_leaves_resident_only_blocks_that_are_mapped_whole() ->
     let stops_at_the_ring =
         ([pages_in_block, 0, 0, 0, 0, 0, 0, pages_in_block], 2 * pages_in_block);
     for (tail_pages, ring_pages) in [stops_mapping_a_block, stops_at_the_ring] {
-        // The device refuses an allocation of all it reports free.
+        // Less than a page is left for the placement to take.
         let spare = take_device_memory_but(&other, block / 8)?;
         let plan = Plan { tail_pages: tail_pages.to_vec(), ring_pages, by_op: false };
         assert!(model.arena.apply(plan, room).is_err());
