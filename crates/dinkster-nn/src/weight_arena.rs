@@ -251,9 +251,13 @@ pub(crate) struct WeightArena {
 #[derive(Clone, Copy, Default)]
 struct ShapeTiming {
     shape: u64,
-    /// Set once the shape's initial cold pass (or a prefix-graph-recapturing residency
-    /// change) has run, so the next pass measures steady-state timing directly.
+    /// Set once the shape's initial cold pass (or the pass after a prefix-graph-recapturing
+    /// residency change or a change of lookahead) has run, so the next pass measures
+    /// steady-state timing directly.
     warmed: bool,
+    /// How often the lookahead was changed with this shape in hand since a pass of it was
+    /// last timed.
+    untimed_changes: u8,
     /// The shortest time from one pass's start to the next since the lookahead was last
     /// changed, with how many such times were seen.
     pass_period: Option<(f64, u32)>,
@@ -263,6 +267,67 @@ struct ShapeTiming {
     short_s: Option<f64>,
     /// Arena device bytes held when those were measured.
     held: usize,
+}
+
+/// Changes of lookahead in a row whose first pass goes untimed.
+const UNTIMED_CHANGES: u8 = 2;
+
+impl ShapeTiming {
+    /// Whether the shape should run with room in the ring for a whole further tail: each
+    /// lookahead is timed, the whole tail first, and the faster is kept.
+    fn wants_whole(&self) -> bool {
+        match (self.whole_s, self.short_s) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(whole), Some(short)) => whole <= short,
+        }
+    }
+
+    /// The lookahead was changed with this shape in hand.
+    ///
+    /// The pass that follows starts from a new placement, with nothing read ahead for it
+    /// by the pass before, so it is slower than the passes after it and is not timed,
+    /// whether or not the change moved a whole block: timed, it would be compared with the
+    /// steady passes of the other lookahead. A shape that runs one pass at a turn, between
+    /// shapes that put the other lookahead back, has no second pass to time. After
+    /// `UNTIMED_CHANGES` such changes its first pass is timed after all, so that it stops
+    /// asking for the same change at every turn.
+    fn lookahead_changed(&mut self) {
+        self.warmed = self.untimed_changes >= UNTIMED_CHANGES;
+        self.untimed_changes = self.untimed_changes.saturating_add(1);
+        self.pass_period = None;
+    }
+
+    /// Counts `period` seconds as one pass of the shape under the lookahead in use, with
+    /// `held` arena device bytes. `tune` is whether the lookahead is chosen from these times.
+    fn count_pass(&mut self, period: f64, whole_lookahead: bool, held: usize, tune: bool) {
+        if !self.warmed {
+            self.warmed = true;
+            return;
+        }
+        self.untimed_changes = 0;
+        let (least, seen) = match self.pass_period {
+            Some((least, seen)) => (least.min(period), seen + 1),
+            None => (period, 1),
+        };
+        self.pass_period = Some((least, seen));
+        if !tune {
+            return;
+        }
+        // A quarter more or less device memory held by the arena is another trade: both
+        // lookaheads are timed again.
+        if self.held > 0 && self.held.abs_diff(held) * 4 > self.held {
+            self.whole_s = None;
+            self.short_s = None;
+        }
+        self.held = held;
+        let slot = if whole_lookahead {
+            &mut self.whole_s
+        } else {
+            &mut self.short_s
+        };
+        *slot = Some(slot.map_or(least, |s: f64| s.min(least)));
+    }
 }
 
 /// Shapes whose timing is kept besides the one in hand.
@@ -1439,11 +1504,7 @@ impl WeightArena {
         if !self.tune_lookahead || self.streamed.is_empty() || self.by_op.is_some() {
             return None;
         }
-        let want = match (self.timing.whole_s, self.timing.short_s) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(whole), Some(short)) => whole <= short,
-        };
+        let want = self.timing.wants_whole();
         if want == self.whole_lookahead || !self.alt_lookahead_changes_plan() {
             return None;
         }
@@ -1501,33 +1562,10 @@ impl WeightArena {
         let Some(began) = self.pass_began.take() else {
             return;
         };
-        if !self.timing.warmed {
-            self.timing.warmed = true;
-            return;
-        }
         let period = (now - began).as_secs_f64();
-        let (least, seen) = match self.timing.pass_period {
-            Some((least, seen)) => (least.min(period), seen + 1),
-            None => (period, 1),
-        };
-        self.timing.pass_period = Some((least, seen));
-        if !self.tune_lookahead {
-            return;
-        }
-        // A quarter more or less device memory held by the arena is another trade: both
-        // lookaheads are timed again.
         let held = self.held_bytes();
-        if self.timing.held > 0 && self.timing.held.abs_diff(held) * 4 > self.timing.held {
-            self.timing.whole_s = None;
-            self.timing.short_s = None;
-        }
-        self.timing.held = held;
-        let slot = if self.whole_lookahead {
-            &mut self.timing.whole_s
-        } else {
-            &mut self.timing.short_s
-        };
-        *slot = Some(slot.map_or(least, |s: f64| s.min(least)));
+        self.timing
+            .count_pass(period, self.whole_lookahead, held, self.tune_lookahead);
     }
 
     pub(crate) fn wanted_lookahead_pending(&self) -> bool {
@@ -1550,7 +1588,7 @@ impl WeightArena {
             return Err(e);
         }
         self.backend.sync_dma()?;
-        self.timing.pass_period = None;
+        self.timing.lookahead_changed();
         if self.trace.is_some() {
             eprintln!(
                 "weight arena lookahead: {}",
@@ -4183,4 +4221,78 @@ fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spi
     assert!(!model.arena.is_parked());
     model.run_pass()?;
     Ok(())
+}
+
+/// A lookahead is timed by a pass that follows another pass under it. The pass after a
+/// change of lookahead is slower than those, here slower than the steady passes of the
+/// lookahead it is compared with, and is not what decides between the two.
+#[test]
+fn the_pass_after_a_change_of_lookahead_is_not_its_time() {
+    let held = 6 << 30;
+    // The whole tail is timed first. The short lookahead is the faster once it is steady.
+    let mut shape = ShapeTiming::default();
+    shape.count_pass(3.00, true, held, true);
+    shape.count_pass(1.40, true, held, true);
+    assert_eq!((shape.whole_s, shape.short_s), (Some(1.40), None));
+    assert!(!shape.wants_whole());
+    shape.lookahead_changed();
+    shape.count_pass(1.44, false, held, true);
+    assert_eq!(shape.short_s, None);
+    assert!(!shape.wants_whole());
+    shape.count_pass(1.38, false, held, true);
+    assert_eq!((shape.whole_s, shape.short_s), (Some(1.40), Some(1.38)));
+    assert!(!shape.wants_whole());
+
+    // The other way: a shape timed short first, as when the other lookahead would not have
+    // changed what is resident, for which the whole tail is the faster once it is steady.
+    let mut shape = ShapeTiming::default();
+    shape.count_pass(3.00, false, held, true);
+    shape.count_pass(1.40, false, held, true);
+    assert!(shape.wants_whole());
+    shape.lookahead_changed();
+    shape.count_pass(1.44, true, held, true);
+    assert_eq!(shape.whole_s, None);
+    shape.count_pass(1.38, true, held, true);
+    assert_eq!((shape.whole_s, shape.short_s), (Some(1.38), Some(1.40)));
+    assert!(shape.wants_whole());
+}
+
+/// Two shapes take turns of one pass under the one lookahead the arena has. One has yet
+/// to time the short lookahead, and the other puts the whole tail back at every turn, so
+/// no pass of the first follows another under the short lookahead. It is timed by the
+/// pass after a change once that is all it gets, and the changes end.
+#[test]
+fn a_shape_that_runs_one_pass_at_a_turn_stops_asking_for_the_other_lookahead() {
+    let held = 6 << 30;
+    let timed = ShapeTiming {
+        warmed: true,
+        whole_s: Some(1.0),
+        held,
+        ..ShapeTiming::default()
+    };
+    let mut single = timed;
+    let mut keeps_whole = ShapeTiming {
+        short_s: Some(1.2),
+        ..timed
+    };
+    let mut whole_lookahead = true;
+    let mut changes = [0; 6];
+    for turn in &mut changes {
+        for shape in [&mut single, &mut keeps_whole] {
+            let changed = shape.wants_whole() != whole_lookahead;
+            if changed {
+                whole_lookahead = !whole_lookahead;
+                shape.lookahead_changed();
+                *turn += 1;
+            }
+            let period = match (changed, whole_lookahead) {
+                (true, _) => 1.3,
+                (false, true) => 1.0,
+                (false, false) => 1.2,
+            };
+            shape.count_pass(period, whole_lookahead, held, true);
+        }
+    }
+    assert_eq!(changes, [2, 2, 2, 0, 0, 0]);
+    assert_eq!(single.short_s, Some(1.3));
 }
