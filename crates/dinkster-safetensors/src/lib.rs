@@ -697,7 +697,8 @@ impl SafetensorsFile {
         if self.ggml_types.contains_key(name) {
             return Ok(m.numel() * 2);
         }
-        let raw_len = self.bytes(name)?.len();
+        // Asking for a size must not register a tensor read with file read-ahead.
+        let raw_len = m.byte_len();
         match m.dtype {
             DType::BF16 | DType::F16 => Ok(raw_len),
             DType::F32 => Ok(raw_len / 2),
@@ -2477,8 +2478,8 @@ mod tests {
                 .into_iter()
                 .map(|name| RawSafetensorEntry {
                     name,
-                    dtype: "U8",
-                    shape: &[READ_AHEAD_CHUNK],
+                    dtype: "BF16",
+                    shape: &[READ_AHEAD_CHUNK / 2],
                     data: &tensor,
                 })
                 .collect();
@@ -2495,6 +2496,7 @@ mod tests {
         };
 
         let read_ahead = OpenFileReadAhead::start();
+        assert_eq!(idle.bf16_byte_len("b").unwrap(), READ_AHEAD_CHUNK);
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             states(&read).iter().all(|&s| s == CHUNK_UNREAD),
