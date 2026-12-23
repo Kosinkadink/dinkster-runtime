@@ -2308,6 +2308,119 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A checkpoint is read from the file that was mapped, through the file objects
+    /// opened for concurrent reads as through the mapped one, also once its path names
+    /// another file.
+    #[test]
+    #[cfg(windows)]
+    fn a_checkpoint_whose_path_names_another_file_is_read_from_the_file_that_was_mapped() {
+        let dir = std::env::temp_dir().join(format!("dk_reopen_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, moved) = (dir.join("w.safetensors"), dir.join("moved.safetensors"));
+        let data: Vec<u8> = (0..(9 << 20) + 5).map(|i| ((i * 29 + i / 4091) % 251) as u8).collect();
+        let other: Vec<u8> = data.iter().map(|b| !b).collect();
+        let write = |bytes: &[u8]| {
+            let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[bytes.len()], data: bytes };
+            write_raw_safetensors(&path, &[], &[entry]).unwrap();
+        };
+        write(&data);
+        let archive = SafetensorsFile::open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        write(&other);
+        let source = archive.bytes("w").unwrap();
+        // All but a byte of the tensor is read by several file objects, a mebibyte by one.
+        for range in [1..data.len(), 7..(1 << 20) + 7] {
+            let mut dst = vec![0; range.len()];
+            assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
+            assert!(dst == data[range.clone()], "bytes {range:?} are not the mapped file's");
+        }
+        drop(archive);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A range read through several file objects at once holds the file's bytes, at
+    /// offsets and lengths that divide unevenly. Each lane asks for its share in order
+    /// in requests of 2 MiB and a last one for what remains, with four lanes and with
+    /// the fewer there are when the file could not be reopened. A read that delivers
+    /// less than was asked is continued where it stopped. A lane whose read fails, or
+    /// that runs out of file, fails the whole read.
+    #[test]
+    fn a_range_read_in_lanes_is_asked_for_in_requests_of_two_mebibytes() {
+        const MIB: usize = 1 << 20;
+        let file: Vec<u8> = (0..21 * MIB + 77).map(|i| ((i * 31 + i / 4099) % 253) as u8).collect();
+        // Reads `len` bytes from `offset` through `lanes` lanes of a source that delivers at
+        // most `most` bytes for a request and fails the requests `fails` picks. Returns
+        // whether the read succeeded, whether it holds the file's bytes, and the requests
+        // made, as (lane, file offset, bytes asked), in order.
+        let read = |offset: usize, len: usize, lanes: usize, most: usize, fails: &(dyn Fn(usize, usize) -> bool + Sync)| {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let mut dst = vec![0u8; len];
+            let done = read_in_lanes(&mut dst, offset, lanes, |lane, part, at| {
+                let at = at as usize;
+                asked.lock().unwrap().push((lane, at, part.len()));
+                if fails(lane, at) {
+                    return Err(std::io::Error::other("the read failed"));
+                }
+                let n = part.len().min(most).min(file.len().saturating_sub(at));
+                part[..n].copy_from_slice(&file[at..at + n]);
+                Ok(n)
+            });
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            (done, done && file.get(offset..offset + len) == Some(&dst[..]), asked)
+        };
+        let never = |_: usize, _: usize| false;
+
+        // Four lanes share 8 MiB and a byte: three take 2 MiB and a byte, the last two
+        // bytes less than 2 MiB.
+        assert_eq!(
+            read(5, 8 * MIB + 1, 4, usize::MAX, &never),
+            (true, true, vec![
+                (0, 5, 2 * MIB),
+                (0, 5 + 2 * MIB, 1),
+                (1, 6 + 2 * MIB, 2 * MIB),
+                (1, 6 + 4 * MIB, 1),
+                (2, 7 + 4 * MIB, 2 * MIB),
+                (2, 7 + 6 * MIB, 1),
+                (3, 8 + 6 * MIB, 2 * MIB - 2),
+            ])
+        );
+        // Two lanes, as when the file was reopened once, and one, as when it was not.
+        assert_eq!(
+            read(4097, 8 * MIB + 3, 2, usize::MAX, &never),
+            (true, true, vec![
+                (0, 4097, 2 * MIB),
+                (0, 4097 + 2 * MIB, 2 * MIB),
+                (0, 4097 + 4 * MIB, 2),
+                (1, 4099 + 4 * MIB, 2 * MIB),
+                (1, 4099 + 6 * MIB, 2 * MIB),
+                (1, 4099 + 8 * MIB, 1),
+            ])
+        );
+        assert_eq!(
+            read(0, 4 * MIB + 123, 1, usize::MAX, &never),
+            (true, true, vec![(0, 0, 2 * MIB), (0, 2 * MIB, 2 * MIB), (0, 4 * MIB, 123)])
+        );
+        // Shares that are whole requests have no short one, up to the file's last byte.
+        let end = file.len() - 8 * MIB;
+        assert_eq!(
+            read(end, 8 * MIB, 4, usize::MAX, &never),
+            (true, true, (0..4).map(|lane| (lane, end + lane * 2 * MIB, 2 * MIB)).collect())
+        );
+
+        // A source that delivers part of what is asked is asked for the rest from where it
+        // stopped, and never for more than 2 MiB.
+        let (done, right, asked) = read(3, 10 * MIB - 3, 4, MIB - 3, &never);
+        assert!(done && right);
+        assert!(asked.len() > 10 && asked.iter().all(|&(_, _, bytes)| bytes <= 2 * MIB));
+        // One lane fails its second request; the file ends before the range does.
+        let third_lane_later = |lane: usize, at: usize| lane == 2 && at > 7 * MIB;
+        assert!(!read(3, 10 * MIB - 3, 4, usize::MAX, &third_lane_later).0);
+        assert!(!read(file.len() - 9 * MIB, 9 * MIB + 1, 4, usize::MAX, &never).0);
+    }
+
     /// The bytes readers are counted to have copied out of a file are those a read
     /// delivered. A read that fails counts nothing and leaves the copy to its caller.
     #[test]
@@ -2624,21 +2737,8 @@ impl WindowsReader {
         use std::os::windows::fs::FileExt;
         use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 
-        fn fill(file: &File, mut dst: &mut [u8], mut offset: usize) -> bool {
-            while !dst.is_empty() {
-                match file.seek_read(dst, offset as u64) {
-                    Ok(0) | Err(_) => return false,
-                    Ok(n) => {
-                        dst = &mut dst[n..];
-                        offset += n;
-                    }
-                }
-            }
-            true
-        }
-
         if dst.len() < 8 << 20 {
-            return fill(&self.mapped, dst, offset);
+            return fill_from(dst, offset, dst.len(), |part, at| self.mapped.seek_read(part, at));
         }
         // Duplicated handles share a synchronous file object's I/O queue. Reopen the
         // mapped object, never its path, so disjoint ranges can be in flight together.
@@ -2663,12 +2763,55 @@ impl WindowsReader {
             }
             files
         });
-        let chunk = dst.len().div_ceil(readers.len() + 1);
-        dst.par_chunks_mut(chunk).enumerate().all(|(i, part)| {
-            let file = if i == 0 { &self.mapped } else { &readers[i - 1] };
-            fill(file, part, offset + i * chunk)
+        read_in_lanes(dst, offset, readers.len() + 1, |lane, part, at| {
+            let file = if lane == 0 { &self.mapped } else { &readers[lane - 1] };
+            file.seek_read(part, at)
         })
     }
+}
+
+/// The most one request asks of a file object when several read a range together. Four
+/// file objects gave a higher rate on an NVMe disk in requests of this size than in one
+/// request each for a quarter of a tensor.
+#[cfg(any(windows, test))]
+const LANE_REQUEST: usize = 2 << 20;
+
+/// Fills `dst` with the bytes from `offset` on of the file `read_at` reads, in requests
+/// of at most `request` bytes. False when a read fails or the file ends first.
+#[cfg(any(windows, test))]
+fn fill_from(
+    dst: &mut [u8],
+    offset: usize,
+    request: usize,
+    read_at: impl Fn(&mut [u8], u64) -> std::io::Result<usize>,
+) -> bool {
+    let mut done = 0;
+    while done < dst.len() {
+        let ask = (dst.len() - done).min(request);
+        match read_at(&mut dst[done..done + ask], (offset + done) as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
+/// Fills `dst` with the bytes from `offset` on of a file through `lanes` file objects at
+/// once. Each lane takes an equal share of the range, the last what is left of it, and
+/// reads its share in order in requests of at most `LANE_REQUEST` bytes, down to a last
+/// request for what remains. `read_at` reads through the file object of the lane it is
+/// given. False when any lane's read fails or the file ends first.
+#[cfg(any(windows, test))]
+fn read_in_lanes(
+    dst: &mut [u8],
+    offset: usize,
+    lanes: usize,
+    read_at: impl Fn(usize, &mut [u8], u64) -> std::io::Result<usize> + Sync,
+) -> bool {
+    let share = dst.len().div_ceil(lanes).max(1);
+    dst.par_chunks_mut(share).enumerate().all(|(lane, part)| {
+        fill_from(part, offset + lane * share, LANE_REQUEST, |piece, at| read_at(lane, piece, at))
+    })
 }
 
 /// Identify the open file, since its path can be replaced while the mapping is live.
