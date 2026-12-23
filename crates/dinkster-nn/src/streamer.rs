@@ -5433,7 +5433,8 @@ mod tests {
     /// bytes no operation covers are what was packed: in the first pass, in the passes that
     /// copy ahead from the order the pass before recorded, and when that order changes. The
     /// weights give up no more than leaves a ring for the largest operation, and when memory
-    /// frees up whole blocks are read again.
+    /// frees up whole blocks are read again. Weights that give memory up more than once
+    /// between passes map their blocks' pages onto the ring once, at the next pass.
     #[test]
     fn a_block_larger_than_the_memory_left_is_read_one_operation_at_a_time() {
         let _device = dinkster_hal::device_test_guard();
@@ -5578,6 +5579,28 @@ mod tests {
         pass(&mut s, &in_order);
         pass(&mut s, &in_order);
         drop(other);
+        assert_eq!(runs.get(), 0);
+
+        // Weights that give memory to others twice before their next pass are placed each
+        // time with no page of a block mapped onto the ring. The pass maps them once, onto
+        // the ring it reads through, and reads what was packed.
+        let mapped = || crate::weight_arena::ring_pages_mapped_in_tests();
+        s.park_to_pinned_host().unwrap();
+        let before = mapped();
+        s.resume_from_pinned_host(0).unwrap();
+        let through_ring = mapped() - before;
+        assert!(through_ring > 0);
+        let held = s.mapped_vmm_bytes();
+        let first = VmmAllocation::alloc(&be, 4 * mib).unwrap();
+        assert!(!s.is_parked() && s.mapped_vmm_bytes() < held);
+        let held = s.mapped_vmm_bytes();
+        let second = VmmAllocation::alloc(&be, 8 * mib).unwrap();
+        assert!(!s.is_parked() && s.mapped_vmm_bytes() < held);
+        assert_eq!(mapped() - before, through_ring);
+        pass(&mut s, &in_order);
+        assert_eq!(mapped() - before, 2 * through_ring);
+        pass(&mut s, &[2, 0, 3, 1]);
+        drop((first, second));
         assert_eq!(runs.get(), 0);
 
         // With less left than the 40 MiB operation, that one is read in runs of rows.
