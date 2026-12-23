@@ -2355,6 +2355,11 @@ impl VmmSpanRange {
         Ok(())
     }
 
+    /// The number of pages `map_ring_pages` has mapped in the range.
+    pub fn ring_page_count(&self) -> usize {
+        self.ring_pages.len()
+    }
+
     /// Removes every mapping `map_ring_pages` made. The caller makes sure no queued device
     /// work still reads through them.
     pub fn unmap_ring_pages(&mut self) {

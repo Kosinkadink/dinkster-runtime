@@ -21,6 +21,8 @@
 //! also do so when all weights stream from RAM without checkpoint staging. Each block is then
 //! read through a ring that may be smaller than the block: page `j` of
 //! a block reads ring page `(first + j) % ring pages`, so each byte still has one address.
+//! A placement that gives memory to another user maps those pages when the model is next
+//! used, so a model asked several times before it runs maps them once.
 //! The code that runs an operation announces its weights (`weights_in_use`) and the arena
 //! copies in the pages the ring does not hold, behind the completion of whatever read those
 //! ring pages last. The order of announcements is recorded each pass and replayed in the
@@ -161,6 +163,20 @@ const SPILL_ROUNDS: usize = 3;
 /// The least ring an operation read in row tiles runs through.
 const ROW_TILE_RING_BYTES: usize = 32 << 20;
 
+/// The runs of adjacent pages for which `kept` is `which`: the first page of each and the
+/// page past its last.
+fn page_runs(kept: &[bool], which: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut p = 0usize;
+    std::iter::from_fn(move || {
+        p += kept[p..].iter().take_while(|&&k| k != which).count();
+        (p < kept.len()).then(|| {
+            let from = p;
+            p += kept[p..].iter().take_while(|&&k| k == which).count();
+            (from, p)
+        })
+    })
+}
+
 /// State of streaming by operation; see the module documentation.
 struct OpPaging {
     /// Page size: the device's mapping granularity.
@@ -174,6 +190,12 @@ struct OpPaging {
     pending_fixed: Vec<Vec<(usize, usize)>>,
     /// Offset in the arena's range of each resident run mapped for `kept` pages.
     kept_spans: Vec<usize>,
+    /// Whether the pages that are not `kept` are still to be mapped onto the ring. A
+    /// placement that gives memory to another user leaves that to the model's next use
+    /// (`map_ring_behind_blocks`): mapping them costs by the model's size, and a model
+    /// asked again before it runs is placed again without their having been mapped.
+    /// Nothing reads such a page before `op_fill` has copied into it.
+    ring_unmapped: bool,
     /// Block and page each ring page holds or is queued to hold.
     content: Vec<Option<(u32, u32)>>,
     /// Number in the pass of the announcement that last read each ring page.
@@ -955,6 +977,12 @@ impl WeightArena {
     #[cfg(test)]
     pub(crate) fn bytes_copied_late(&self) -> usize {
         self.copied_late.get()
+    }
+
+    /// Pages of the blocks that are mapped onto the ring now.
+    #[cfg(test)]
+    pub(crate) fn ring_pages_mapped(&self) -> usize {
+        self.range.ring_page_count()
     }
 
     pub(crate) fn pages_by_op(&self) -> bool {
@@ -2299,7 +2327,9 @@ impl WeightArena {
 
     /// Sets up streaming by operation through a ring of `ring_pages` pages of the mapping
     /// granularity. Nothing of any block is mapped yet. The ring and the pages that stay
-    /// resident are mapped before any of those pages is loaded.
+    /// resident are mapped before any of those pages is loaded. The other pages are mapped
+    /// onto the ring here too, unless the placement gives memory to another user
+    /// (`yielding`): they are then mapped when the model is next used.
     fn place_by_op(&mut self, ring_pages: usize) -> std::result::Result<(), Unplaced> {
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
@@ -2318,28 +2348,24 @@ impl WeightArena {
         for (i, pending) in pending_fixed.iter_mut().enumerate() {
             let k = self.kept_pages(i, small);
             first.push(at_ring);
-            let mut p = 0usize;
-            while p < k.len() {
-                let q = (p..k.len()).find(|&j| k[j] != k[p]).unwrap_or(k.len());
+            for (p, q) in page_runs(&k, true) {
                 let at = self.dev[i].0 + p * small;
-                if k[p] {
-                    self.range.map(at, (q - p) * small).map_err(|error| self.stopped_mapping(error))?;
-                    kept_spans.push(at);
-                    if defer_fixed {
-                        pending.push((p * small, q * small));
-                    } else {
-                        to_load.push((i, p * small, q * small));
-                    }
+                self.range.map(at, (q - p) * small).map_err(|error| self.stopped_mapping(error))?;
+                kept_spans.push(at);
+                if defer_fixed {
+                    pending.push((p * small, q * small));
                 } else {
-                    let ring = self.ring.as_ref().unwrap();
-                    self.range
-                        .map_ring_pages(at, ring, (at_ring + p) % ring_pages, q - p)
-                        .map_err(|error| self.stopped_mapping(error))?;
+                    to_load.push((i, p * small, q * small));
                 }
-                p = q;
             }
             at_ring = (at_ring + k.len()) % ring_pages;
             kept.push(k);
+        }
+        let ring_unmapped = self.yielding;
+        if !ring_unmapped {
+            let ring = self.ring.as_ref().unwrap();
+            Self::map_ring_behind(&mut self.range, ring, &self.dev, &first, &kept)
+                .map_err(|error| self.stopped_mapping(error))?;
         }
         for (i, from, to) in to_load {
             self.load_from_host(i, from, to).map_err(Unplaced::failed)?;
@@ -2356,6 +2382,7 @@ impl WeightArena {
             kept,
             pending_fixed,
             kept_spans,
+            ring_unmapped,
             content: vec![None; ring_pages],
             reader: vec![NONE; ring_pages],
             filled: vec![NONE; ring_pages],
@@ -2378,6 +2405,47 @@ impl WeightArena {
             consumed: 1,
             ahead: 0,
         });
+        Ok(())
+    }
+
+    /// Maps every page of every block that is not `kept` onto `ring`: page `j` of block `i`
+    /// onto ring page `(first[i] + j) % ring pages`, which is where `op_fill` puts it. When
+    /// the device refuses a mapping, the ones made are taken back and none is left.
+    fn map_ring_behind(
+        range: &mut VmmSpanRange,
+        ring: &VmmRing,
+        dev: &[(usize, usize)],
+        first: &[usize],
+        kept: &[Vec<bool>],
+    ) -> Result<()> {
+        let small = ring.page_bytes();
+        let ring_pages = ring.len_bytes() / small;
+        for (i, k) in kept.iter().enumerate() {
+            for (p, q) in page_runs(k, false) {
+                let at = dev[i].0 + p * small;
+                let mapped = range.map_ring_pages(at, ring, (first[i] + p) % ring_pages, q - p);
+                if let Err(error) = mapped {
+                    range.unmap_ring_pages();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the pages streamed by operation onto the ring when the placement left that to
+    /// the model's next use (`OpPaging::ring_unmapped`). Runs before anything is copied
+    /// into the ring: when a pass begins and when an operation is announced. When it fails
+    /// no page is mapped and the next use tries again.
+    fn map_ring_behind_blocks(&mut self) -> Result<()> {
+        let Some(op) = self.by_op.as_mut().filter(|op| op.ring_unmapped) else {
+            return Ok(());
+        };
+        let ring = self.ring.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("weight arena has no ring to stream an operation through")
+        })?;
+        Self::map_ring_behind(&mut self.range, ring, &self.dev, &op.first, &op.kept)?;
+        op.ring_unmapped = false;
         Ok(())
     }
 
@@ -2952,6 +3020,7 @@ impl WeightArena {
             None => (start, end),
         };
         let (p0, p1) = (from / small, to.div_ceil(small));
+        self.map_ring_behind_blocks()?;
         let mut op = self.by_op.take().unwrap();
         let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
         self.by_op = Some(op);
@@ -3061,6 +3130,7 @@ impl WeightArena {
             self.active_host_guard = Some(self.host.enter_active());
         }
         if self.by_op.is_some() {
+            self.map_ring_behind_blocks()?;
             if !self.stages_blocks() {
                 let reqs: Vec<(usize, usize, usize)> =
                     (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
@@ -4510,4 +4580,17 @@ fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_the
     assert_eq!(small, [5, 0, 5, 0]);
     assert_eq!(large, [5, 10, 0, 0]);
     assert!(!grows_at_once(false, &small, large.into_iter()));
+}
+
+/// The pages of a block that stay resident and the pages mapped onto the ring are the
+/// runs of `kept` and of the rest: between them they cover every page once, so a model
+/// whose ring pages are mapped at its next use has no page left without memory behind it.
+#[test]
+fn the_runs_of_kept_pages_and_of_the_rest_cover_a_block_once() {
+    let kept = [true, false, false, true, true, false];
+    assert_eq!(page_runs(&kept, true).collect::<Vec<_>>(), [(0, 1), (3, 5)]);
+    assert_eq!(page_runs(&kept, false).collect::<Vec<_>>(), [(1, 3), (5, 6)]);
+    assert_eq!(page_runs(&[false, false], true).count(), 0);
+    assert_eq!(page_runs(&[false, false], false).collect::<Vec<_>>(), [(0, 2)]);
+    assert_eq!(page_runs(&[], false).count(), 0);
 }
