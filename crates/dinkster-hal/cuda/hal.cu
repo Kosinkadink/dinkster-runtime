@@ -2603,6 +2603,15 @@ static bool can_stage(cudaStream_t stream) {
     return cudaStreamIsCapturing(stream, &status) == cudaSuccess && status == cudaStreamCaptureStatusNone;
 }
 
+// How copies from host memory that is not page-locked went, for diagnostics: calls and bytes
+// through the stage buffers, calls and bytes copied from the pageable source with a wait for
+// the stream, and waits for a stage buffer still in use.
+static std::atomic<uint64_t> g_h2d_unpinned_counts[5];
+
+void dk_h2d_unpinned_path_counts(uint64_t* out) {
+    for (int i = 0; i < 5; ++i) out[i] = g_h2d_unpinned_counts[i].load(std::memory_order_relaxed);
+}
+
 int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpinned, size_t bytes, void* stream) {
     if (bytes == 0) return 0;
     if (!ctx || !dst_dev || !src_unpinned) return -1;
@@ -2610,10 +2619,14 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
     cudaStream_t st = stream ? reinterpret_cast<cudaStream_t>(stream) : ctx->dma_stream;
     if (!can_stage(st)) return -5;
     if (!ensure_stage_slot(ctx, 0)) {
+        g_h2d_unpinned_counts[2].fetch_add(1, std::memory_order_relaxed);
+        g_h2d_unpinned_counts[3].fetch_add(bytes, std::memory_order_relaxed);
         // The caller can reuse pageable storage as soon as we return.
         if (dk_memcpy_h2d_async(dst_dev, src_unpinned, bytes, st) != 0) return -3;
         return cudaStreamSynchronize(st) == cudaSuccess ? 0 : -4;
     }
+    g_h2d_unpinned_counts[0].fetch_add(1, std::memory_order_relaxed);
+    g_h2d_unpinned_counts[1].fetch_add(bytes, std::memory_order_relaxed);
     const size_t chunk_cap = ctx->stage_ring_chunk_bytes;
     size_t off = 0;
     while (off < bytes) {
@@ -2625,6 +2638,7 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
             }
         }
         if (ctx->stage_ring_slot_used[slot]) {
+            g_h2d_unpinned_counts[4].fetch_add(1, std::memory_order_relaxed);
             if (cudaEventSynchronize(ctx->stage_ring_ev[slot]) != cudaSuccess) return -2;
             ctx->stage_ring_slot_used[slot] = false;
         }
@@ -2818,6 +2832,25 @@ int dk_event_create_on_ctx(DkCudaContext* ctx, void** out_ev) {
     cudaEvent_t ev = nullptr;
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return -1;
     *out_ev = reinterpret_cast<void*>(ev);
+    return 0;
+}
+
+// An event the device stamps with its time, for diagnostics. The events the runtime orders
+// its work by have timing off.
+int dk_event_create_timed_on_ctx(DkCudaContext* ctx, void** out_ev) {
+    if (ctx) bind_ctx(ctx);
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreate(&ev) != cudaSuccess) return -1;
+    *out_ev = reinterpret_cast<void*>(ev);
+    return 0;
+}
+
+// Milliseconds on the device from one timed event to another. Fails until both have happened.
+int dk_event_elapsed_ms(void* start, void* end, float* out_ms) {
+    if (cudaEventElapsedTime(out_ms, reinterpret_cast<cudaEvent_t>(start), reinterpret_cast<cudaEvent_t>(end)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
     return 0;
 }
 

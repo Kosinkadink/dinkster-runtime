@@ -1808,6 +1808,23 @@ impl Drop for CudaGraph {
     }
 }
 
+/// How copies to the device from host memory that is not page-locked went since the process
+/// began, for diagnostics: calls and bytes through the stage buffers, calls and bytes copied
+/// from the pageable source with a wait for the stream, and waits for a stage buffer still in
+/// use. Zeros without the CUDA backend.
+pub fn unpinned_h2d_path_counts() -> [u64; 5] {
+    #[allow(unused_mut)]
+    let mut counts = [0u64; 5];
+    #[cfg(dk_has_cuda_hal)]
+    {
+        extern "C" {
+            fn dk_h2d_unpinned_path_counts(out: *mut u64);
+        }
+        unsafe { dk_h2d_unpinned_path_counts(counts.as_mut_ptr()) };
+    }
+    counts
+}
+
 pub struct GpuEvent {
     hal: &'static HalDriverVtable,
     cuda_ordinal: Option<i32>,
@@ -1845,6 +1862,57 @@ impl GpuEvent {
                 .then(|| backend.device_ordinal() as i32),
             ev,
         })
+    }
+
+    /// An event the device stamps with its time, for diagnostics: `elapsed_ms_since` reads
+    /// the time between two of them once both have happened. `None` where the backend has
+    /// no such events.
+    pub fn new_timed_on(backend: &CudaBackend) -> Result<Option<Self>> {
+        #[cfg(dk_has_cuda_hal)]
+        if backend.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_event_create_timed_on_ctx(
+                    ctx: *mut RawCudaCtx,
+                    out_ev: *mut *mut c_void,
+                ) -> i32;
+            }
+            let mut ev = std::ptr::null_mut();
+            let rc = unsafe { dk_event_create_timed_on_ctx(backend.raw.as_ptr(), &mut ev) };
+            if rc != 0 || ev.is_null() {
+                bail!(
+                    "dk_event_create_timed_on_ctx failed on device {}",
+                    backend.device_ordinal()
+                );
+            }
+            return Ok(Some(Self {
+                hal: backend.hal,
+                cuda_ordinal: Some(backend.device_ordinal() as i32),
+                ev,
+            }));
+        }
+        let _ = backend;
+        Ok(None)
+    }
+
+    /// Milliseconds on the device from `earlier` to this event, both made by `new_timed_on`.
+    /// `None` until both have happened.
+    pub fn elapsed_ms_since(&self, earlier: &GpuEvent) -> Option<f32> {
+        #[cfg(dk_has_cuda_hal)]
+        if self.cuda_ordinal.is_some() {
+            extern "C" {
+                fn dk_event_elapsed_ms(
+                    start: *mut c_void,
+                    end: *mut c_void,
+                    out_ms: *mut f32,
+                ) -> i32;
+            }
+            self.bind_ctx();
+            let mut ms = 0f32;
+            let rc = unsafe { dk_event_elapsed_ms(earlier.ev, self.ev, &mut ms) };
+            return (rc == 0).then_some(ms);
+        }
+        let _ = earlier;
+        None
     }
 
     #[inline]

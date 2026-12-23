@@ -238,6 +238,8 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
+    /// Present under `DK_ARENA_PASS_TIMING=1` with `DK_ARENA_TRACE=1`.
+    pass_timing: Option<std::cell::RefCell<PassTiming>>,
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
@@ -245,6 +247,296 @@ pub(crate) struct WeightArena {
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
     probed_streams: Vec<usize>,
     pub(crate) static_lora: Option<crate::static_lora::StaticLoraArenaController>,
+}
+
+/// One copy call a pass made into the ring.
+struct CopyTiming {
+    /// Index of the tail in `streamed`; the count of streamed blocks for the tail read ahead
+    /// for the next pass.
+    k: usize,
+    block: usize,
+    bytes: usize,
+    pinned: bool,
+    /// Blocks whose completion the copy stream was told to wait for before this call.
+    waits: Vec<usize>,
+    /// Host milliseconds since the pass began when the tail's copy was asked for, which is
+    /// before the host has the bytes to copy, when the call was made and when it returned.
+    host_asked: f64,
+    host_in: f64,
+    host_out: f64,
+    /// Timed events on the copy stream before and after the copy.
+    began: Option<usize>,
+    ended: Option<usize>,
+}
+
+/// One block a pass ran.
+struct BlockTiming {
+    block: usize,
+    k: Option<usize>,
+    /// Host milliseconds since the pass began when the block was acquired, when its work
+    /// had been queued, and when the copy queued after it had been submitted.
+    host_acquired: f64,
+    host_queued: Option<f64>,
+    host_next_copy_submitted: Option<f64>,
+    /// Timed events on the compute stream once the block's weights are there and once its
+    /// work is done.
+    began: Option<usize>,
+    ended: Option<usize>,
+}
+
+/// Device times of one finished pass, in milliseconds since it began.
+#[cfg_attr(not(test), allow(dead_code))]
+struct PassReport {
+    /// Tail index, bytes, page-locked source, and when the device began and ended the copy.
+    copies: Vec<(usize, usize, bool, Option<f32>, Option<f32>)>,
+    /// Block, and when the device could begin its work and ended it.
+    blocks: Vec<(usize, Option<f32>, Option<f32>)>,
+    reused_read_ahead: bool,
+    first_queued: Option<usize>,
+    /// What `unpinned_h2d_path_counts` counted during the pass.
+    unpinned: [u64; 5],
+}
+
+/// Under `DK_ARENA_PASS_TIMING=1` with `DK_ARENA_TRACE=1`: what each pass that streams by
+/// blocks queued, when the host queued it and when the device ran it. Device times are those
+/// of timed events, read at the trace's own wait for the device at the end of the pass, so
+/// no copy and no block waits for them.
+struct PassTiming {
+    events: Vec<GpuEvent>,
+    used: usize,
+    active: bool,
+    began: Option<usize>,
+    host_began: std::time::Instant,
+    pass: u32,
+    reused_read_ahead: bool,
+    first_queued: Option<usize>,
+    copies: Vec<CopyTiming>,
+    blocks: Vec<BlockTiming>,
+    waits: Vec<usize>,
+    /// Host milliseconds since the pass began when its last work had been queued, before
+    /// the trace waits for the device.
+    host_all_queued: f64,
+    unpinned_before: [u64; 5],
+    last: Option<PassReport>,
+}
+
+impl PassTiming {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            used: 0,
+            active: false,
+            began: None,
+            host_began: std::time::Instant::now(),
+            pass: 0,
+            reused_read_ahead: false,
+            first_queued: None,
+            copies: Vec::new(),
+            blocks: Vec::new(),
+            waits: Vec::new(),
+            host_all_queued: 0.0,
+            unpinned_before: [0; 5],
+            last: None,
+        }
+    }
+
+    fn from_env() -> Option<std::cell::RefCell<Self>> {
+        if std::env::var("DK_ARENA_PASS_TIMING").as_deref() != Ok("1")
+            || std::env::var("DK_ARENA_TRACE").as_deref() != Ok("1")
+        {
+            return None;
+        }
+        // Said once an arena: which library is timing its passes.
+        let library = std::fs::read_to_string("/proc/self/maps")
+            .ok()
+            .and_then(|maps| {
+                maps.lines()
+                    .find(|line| line.contains("dinkster_ffi"))
+                    .and_then(|line| line.split_whitespace().last().map(str::to_owned))
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+        eprintln!("weight arena timing: on, library {library}");
+        Some(std::cell::RefCell::new(Self::new()))
+    }
+
+    fn ms(&self) -> f64 {
+        self.host_began.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Records a timed event on `stream`. `None` when the device has none to give.
+    fn stamp(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void) -> Option<usize> {
+        if self.used == self.events.len() {
+            self.events
+                .push(GpuEvent::new_timed_on(backend).ok().flatten()?);
+        }
+        self.events[self.used].record(stream).ok()?;
+        self.used += 1;
+        Some(self.used - 1)
+    }
+
+    /// A pass begins with nothing queued on the device and the copy stream idle.
+    fn begin(&mut self, backend: &Arc<CudaBackend>, reused_read_ahead: bool) {
+        self.used = 0;
+        self.copies.clear();
+        self.blocks.clear();
+        self.waits.clear();
+        self.pass += 1;
+        self.reused_read_ahead = reused_read_ahead;
+        self.first_queued = None;
+        self.unpinned_before = dinkster_hal::unpinned_h2d_path_counts();
+        self.began = self.stamp(backend, backend.dma_stream());
+        self.host_began = std::time::Instant::now();
+        self.active = true;
+    }
+
+    fn copy_begins(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+    ) -> (Option<usize>, f64) {
+        let began = self.stamp(backend, stream);
+        (began, self.ms())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_ends(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        (began, host_in): (Option<usize>, f64),
+        host_asked: f64,
+        k: usize,
+        block: usize,
+        bytes: usize,
+        pinned: bool,
+    ) {
+        let host_out = self.ms();
+        let ended = self.stamp(backend, stream);
+        let waits = std::mem::take(&mut self.waits);
+        self.copies.push(CopyTiming {
+            k,
+            block,
+            bytes,
+            pinned,
+            waits,
+            host_asked,
+            host_in,
+            host_out,
+            began,
+            ended,
+        });
+    }
+
+    fn block_begins(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        block: usize,
+        k: Option<usize>,
+    ) {
+        let host_acquired = self.ms();
+        let began = self.stamp(backend, stream);
+        self.blocks.push(BlockTiming {
+            block,
+            k,
+            host_acquired,
+            host_queued: None,
+            host_next_copy_submitted: None,
+            began,
+            ended: None,
+        });
+    }
+
+    fn block_queued(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void, block: usize) {
+        let host_queued = self.ms();
+        let ended = self.stamp(backend, stream);
+        if let Some(row) = self.blocks.iter_mut().rev().find(|row| row.block == block) {
+            row.host_queued = Some(host_queued);
+            row.ended = ended;
+        }
+    }
+
+    fn next_copy_submitted(&mut self, block: usize) {
+        let now = self.ms();
+        if let Some(row) = self.blocks.iter_mut().rev().find(|row| row.block == block) {
+            row.host_next_copy_submitted = Some(now);
+        }
+    }
+
+    fn all_queued(&mut self) {
+        self.host_all_queued = self.ms();
+    }
+
+    /// Says what the pass queued and when, once the device has finished all of it.
+    fn report(&mut self, arena: usize, plan: &str, planned_bytes: usize, streamed: usize) {
+        self.active = false;
+        let host_ended = self.ms();
+        let at = |event: Option<usize>| -> Option<f32> {
+            self.events[event?].elapsed_ms_since(&self.events[self.began?])
+        };
+        let num = |v: Option<f32>| v.map_or("null".to_owned(), |v| format!("{v:.3}"));
+        let opt = |v: Option<f64>| v.map_or("null".to_owned(), |v| format!("{v:.3}"));
+        let mut copies = Vec::with_capacity(self.copies.len());
+        let mut copy_rows = Vec::with_capacity(self.copies.len());
+        for c in &self.copies {
+            let (began, ended) = (at(c.began), at(c.ended));
+            copies.push((c.k, c.bytes, c.pinned, began, ended));
+            copy_rows.push(format!(
+                "[{},{},{},{},{:?},{:.3},{:.3},{:.3},{},{}]",
+                c.k,
+                c.block,
+                c.bytes,
+                c.pinned as u8,
+                c.waits,
+                c.host_asked,
+                c.host_in,
+                c.host_out,
+                num(began),
+                num(ended)
+            ));
+        }
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut block_rows = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            let (began, ended) = (at(b.began), at(b.ended));
+            blocks.push((b.block, began, ended));
+            block_rows.push(format!(
+                "[{},{},{:.3},{},{},{},{}]",
+                b.block,
+                b.k.map_or(-1, |k| k as i64),
+                b.host_acquired,
+                opt(b.host_queued),
+                opt(b.host_next_copy_submitted),
+                num(began),
+                num(ended)
+            ));
+        }
+        let now = dinkster_hal::unpinned_h2d_path_counts();
+        let unpinned: [u64; 5] =
+            std::array::from_fn(|i| now[i].saturating_sub(self.unpinned_before[i]));
+        let copied: usize = self.copies.iter().map(|c| c.bytes).sum();
+        eprintln!(
+            "weight arena timing: {{\"arena\":{arena},\"pass\":{},\"plan\":\"{plan}\",\"streamed_blocks\":{streamed},\"planned_bytes\":{planned_bytes},\"copied_bytes\":{copied},\"reused_read_ahead\":{},\"first_queued\":{},\"host_all_queued_ms\":{:.3},\"host_ended_ms\":{host_ended:.3},\"unpinned_stage_calls\":{},\"unpinned_stage_bytes\":{},\"unpinned_pageable_calls\":{},\"unpinned_pageable_bytes\":{},\"unpinned_stage_waits\":{},\"copies\":[{}],\"blocks\":[{}]}}",
+            self.pass,
+            self.reused_read_ahead,
+            self.first_queued.map_or("null".to_owned(), |k| k.to_string()),
+            self.host_all_queued,
+            unpinned[0],
+            unpinned[1],
+            unpinned[2],
+            unpinned[3],
+            unpinned[4],
+            copy_rows.join(","),
+            block_rows.join(",")
+        );
+        self.last = Some(PassReport {
+            copies,
+            blocks,
+            reused_read_ahead: self.reused_read_ahead,
+            first_queued: self.first_queued,
+            unpinned,
+        });
+    }
 }
 
 /// What passes of one shape have measured.
@@ -590,6 +882,7 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
+            pass_timing: PassTiming::from_env(),
             stage_ceiling: None,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
@@ -2596,6 +2889,15 @@ impl WeightArena {
         let mut p = start;
         let mut j = self.wait_cursor;
         let dst_base = self.dev[i].0 + self.prefix[i];
+        let timing = self.pass_timing.as_ref().filter(|t| t.borrow().active);
+        let mut host_asked = 0.0;
+        if let Some(timing) = timing {
+            let mut timing = timing.borrow_mut();
+            if timing.first_queued.is_none() {
+                timing.first_queued = Some(k);
+            }
+            host_asked = timing.ms();
+        }
         self.upload_slices(i, self.prefix[i], self.dev[i].1, |src, pinned| {
             let end = p + src.len();
             let piece_start = p;
@@ -2612,16 +2914,33 @@ impl WeightArena {
                     // Write directly through block `i`'s mapped range VA (`VA_block`) rather than
                     // `VmmRing`'s secondary virtual alias (`VA_ring`), guaranteeing L2 cache-tag
                     // coherency across 72 MiB L2 architectures (`sm_89`).
+                    let mark =
+                        timing.map(|t| t.borrow_mut().copy_begins(&self.backend, dma_stream));
                     self.range.copy_from_host(
                         dst_base + (p - start),
                         &src[p - piece_start..q - piece_start],
                         dma_stream,
                         pinned,
                     )?;
+                    if let (Some(timing), Some(mark)) = (timing, mark) {
+                        timing.borrow_mut().copy_ends(
+                            &self.backend,
+                            dma_stream,
+                            mark,
+                            host_asked,
+                            k,
+                            i,
+                            q - p,
+                            pinned,
+                        );
+                    }
                     p = q;
                 }
                 if p < end {
                     self.compute_done[self.streamed[j]].wait_on(dma_stream)?;
+                    if let Some(timing) = timing {
+                        timing.borrow_mut().waits.push(self.streamed[j]);
+                    }
                     j += 1;
                 }
             }
@@ -3013,6 +3332,9 @@ impl WeightArena {
         if let Some(t) = &mut self.trace {
             self.backend.sync_all()?;
             *t = std::time::Instant::now();
+            if let Some(timing) = &self.pass_timing {
+                timing.borrow_mut().begin(&self.backend, self.prefetched);
+            }
         }
         if self.prefetched {
             self.prefetched = false;
@@ -3065,6 +3387,12 @@ impl WeightArena {
             if self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
                 self.merge_on_arrival_streamed_block(i, compute_stream)?;
             }
+        }
+        if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+            let k = (self.tail_pages[i] > 0).then(|| self.stream_idx[i]);
+            timing
+                .borrow_mut()
+                .block_begins(&self.backend, compute_stream, i, k);
         }
         Ok(self.block_ptr(i))
     }
@@ -3698,6 +4026,11 @@ impl WeightArena {
             }
         } else if self.tail_pages[i] > 0 {
             self.compute_done[i].record(compute_stream)?;
+            if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+                timing
+                    .borrow_mut()
+                    .block_queued(&self.backend, compute_stream, i);
+            }
             let k = self.stream_idx[i];
             // Do not repack a missing block speculatively for a future pass.
             let first = self.streamed[0];
@@ -3707,12 +4040,22 @@ impl WeightArena {
             {
                 self.queue_streamed(k + 1)?;
             }
+            if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+                timing.borrow_mut().next_copy_submitted(i);
+            }
+        } else if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+            timing
+                .borrow_mut()
+                .block_queued(&self.backend, compute_stream, i);
         }
         if i + 1 == self.dev.len() && self.pass_open {
             self.pass_open = false;
             let needed = self.backend.vmm_transient_bytes();
             self.transient = Some(self.transient.map_or(needed, |t| t.max(needed)));
             if let Some(t) = self.trace {
+                if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+                    timing.borrow_mut().all_queued();
+                }
                 self.backend.sync_all()?;
                 let streamed: usize = self
                     .streamed
@@ -3744,6 +4087,19 @@ impl WeightArena {
                         self.backend.context_growth_bytes()
                     );
                     self.traced_copies = (ahead, late);
+                }
+                if let Some(timing) = self.pass_timing.as_ref().filter(|t| t.borrow().active) {
+                    let plan = if self.whole_lookahead {
+                        "whole"
+                    } else {
+                        "short"
+                    };
+                    timing.borrow_mut().report(
+                        self.arena_id as usize,
+                        plan,
+                        streamed,
+                        self.streamed.len(),
+                    );
                 }
             }
         }
@@ -4363,4 +4719,123 @@ fn another_amount_of_memory_times_both_lookaheads_again_after_one_pass() {
     shape.count_pass(1.60, true, more / 2);
     shape.count_pass(1.70, true, more / 2);
     assert_eq!((shape.whole_s, shape.short_s), (Some(1.60), None));
+}
+
+#[cfg(test)]
+impl WeightArena {
+    /// Times passes as `DK_ARENA_PASS_TIMING=1` with `DK_ARENA_TRACE=1` does.
+    fn time_passes(&mut self) {
+        self.trace = Some(std::time::Instant::now());
+        self.pass_timing = Some(std::cell::RefCell::new(PassTiming::new()));
+    }
+
+    /// The device times of the last pass, once.
+    fn last_pass_report(&self) -> Option<PassReport> {
+        self.pass_timing.as_ref()?.borrow_mut().last.take()
+    }
+}
+
+/// A timed pass reads back from the device when it began and ended every copy the pass
+/// queued and every block the pass ran, without a wait of its own. The copies follow one
+/// another on the copy stream and carry the bytes of the tails the pass streamed, a
+/// streamed block begins once its last copy has ended, and the bytes copied from memory
+/// that is not page-locked are the bytes the device layer counted on its two paths for
+/// such memory. A pass that reuses the tail the last pass read ahead says so and names the
+/// first tail it queued itself.
+#[test]
+fn a_timed_pass_reads_back_when_the_device_ran_each_copy_and_block() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    assert_eq!(
+        model.resident(),
+        [true, true, true, true, true, false, false, false]
+    );
+    assert!(model.arena.by_op.is_none());
+    model.arena.time_passes();
+    let streamed = model.arena.streamed.clone();
+    let count = streamed.len();
+    let tails: Vec<usize> = streamed
+        .iter()
+        .map(|&b| model.arena.dev[b].1 - model.arena.prefix[b])
+        .collect();
+    assert_eq!((count, tails.iter().sum::<usize>()), (3, 3 * block));
+
+    let mut read_ahead = false;
+    let mut passes_that_reused = 0;
+    for pass in 0..5 {
+        if pass == 2 {
+            // From here on the host keeps what it packs, so the first tail is read ahead.
+            HostRamPool::global().set_explicit_cap_bytes(None);
+        }
+        model.run_pass()?;
+        let report = model.arena.last_pass_report().expect("the pass was timed");
+        let reads_ahead = model.arena.prefetched;
+        assert_eq!(report.reused_read_ahead, read_ahead, "pass {pass}");
+        assert_eq!(
+            report.first_queued,
+            Some(read_ahead as usize),
+            "pass {pass}"
+        );
+        passes_that_reused += read_ahead as usize;
+
+        // Every copy began and ended, after the copy before it.
+        let mut copied = vec![0usize; count + 1];
+        let mut last_copy_ended = vec![None; count + 1];
+        let mut stream_at = 0f32;
+        for &(k, bytes, _, began, ended) in &report.copies {
+            let (began, ended) = (began.expect("a copy began"), ended.expect("a copy ended"));
+            assert!(
+                stream_at <= began && began <= ended,
+                "pass {pass} tail {k}: {began} {ended}"
+            );
+            stream_at = ended;
+            copied[k] += bytes;
+            last_copy_ended[k] = Some(ended);
+        }
+        let mut wanted = tails.clone();
+        wanted.push(if reads_ahead { tails[0] } else { 0 });
+        if read_ahead {
+            wanted[0] = 0;
+        }
+        assert_eq!(copied, wanted, "pass {pass}");
+        let unpinned: usize = report.copies.iter().filter(|c| !c.2).map(|c| c.1).sum();
+        assert_eq!(
+            unpinned as u64,
+            report.unpinned[1] + report.unpinned[3],
+            "pass {pass}"
+        );
+
+        // Every block began and ended in order, a streamed one after its last copy.
+        let ran: Vec<usize> = report.blocks.iter().map(|b| b.0).collect();
+        assert_eq!(ran, (0..blocks).collect::<Vec<_>>(), "pass {pass}");
+        let mut stream_at = 0f32;
+        for &(b, began, ended) in &report.blocks {
+            let (began, ended) = (began.expect("a block began"), ended.expect("a block ended"));
+            assert!(
+                stream_at <= began && began <= ended,
+                "pass {pass} block {b}: {began} {ended}"
+            );
+            stream_at = ended;
+            let copy_ended = streamed
+                .iter()
+                .position(|&s| s == b)
+                .and_then(|k| last_copy_ended[k]);
+            assert!(
+                copy_ended.is_none_or(|at| at <= began),
+                "pass {pass} block {b}: {copy_ended:?}"
+            );
+        }
+        read_ahead = reads_ahead;
+    }
+    assert!(passes_that_reused > 0, "no pass reused a tail read ahead");
+    drop(taken);
+    Ok(())
 }
