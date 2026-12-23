@@ -1,0 +1,32 @@
+[pack]
+name = "dinkster-minimax"
+version = "0.0.42"
+engine = ">=0.0.23.dev1836,!=0.0.23,<0.1"
+publisher = "dinkster"
+namespaces = [
+    "dinkster.minimax",
+]
+requires = [
+    "torch",
+    "dinkster-inference",
+    "dinkster-pack-helpers>=0.0.37,<1",
+    "numpy>=1.26",
+    "pillow>=11.3",
+    "dinkster-runtime[text]==0.1.7",
+]
+
+[pack.sandbox]
+gpu = true
+
+[pack.contracts]
+host = "dinkster-pack-host/1"
+api = "dinkster-api/v1"
+
+[pack.dependencies]
+dinkster-models = ">=0.0.35"
+
+[pack.entry]
+nodes = "dinkster_minimax.managed_catalog:NODES"
+types = "dinkster_minimax:register_types"
+consumers = "dinkster_minimax:consumers"
+reservations = "dinkster_minimax.native:plan_reservations"
