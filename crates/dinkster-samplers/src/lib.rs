@@ -1770,6 +1770,7 @@ impl<'a> CFGGuider<'a> {
             let ts0 = Instant::now();
             let sigma = sigmas[step_idx];
             let sigma_next = sigmas[step_idx + 1];
+            lane_trace::write("x", step_idx + step_idx_offset, sigma, sigma_next, &x_v, &x_a);
 
             // When DifferentialDiffusion runs without `orig_clean_primary` (pure velocity-masking mode),
             // apply the smoothstep per-step mask ramp directly to `apply_masks`.
@@ -1905,6 +1906,7 @@ impl<'a> CFGGuider<'a> {
                 crt.observe_step_output(sigma, pend, cache_xv, &x_a, x_sub, &den_v, &den_a, out_sub);
             }
 
+            lane_trace::write("denoised", step_idx + step_idx_offset, sigma, sigma_next, &den_v, &den_a);
             if step_idx == 0 {
                 step0_v = den_v.clone();
                 step0_a = den_a.clone();
@@ -2553,9 +2555,11 @@ impl<'a> CFGGuider<'a> {
         }
 
         let sample_wall_s = t_samp0.elapsed().as_secs_f64();
+        lane_trace::write("x_end", steps + step_idx_offset, sigmas[steps], sigmas[steps], &x_v, &x_a);
         if warmup_prediction.is_none() {
             self.finish_latents(&mut x_v, &mut x_a, sigmas)?;
         }
+        lane_trace::write("x_return", steps + step_idx_offset, sigmas[steps], sigmas[steps], &x_v, &x_a);
 
         Ok(GuiderSampleResult {
             sigmas: sigmas.to_vec(),
@@ -3693,6 +3697,43 @@ mod tests {
                 assert_eq!(&row[..65], &[8.; 65]);
                 assert!(row[65..].iter().all(|x| (x - 2.5).abs() < 1e-3));
             }
+        }
+    }
+}
+
+/// Lane-only diagnostic, not product code: when `<temp dir>/lane-h3-trace` exists,
+/// `CFGGuider::sample_from_state` writes the solver state and the model's prediction of
+/// every step there as raw little-endian `f32`, with one line per write in `steps.jsonl`.
+/// Values are copied and none is changed; a write error is printed and ignored.
+mod lane_trace {
+    use std::io::Write;
+
+    pub fn write(name: &str, step: usize, sigma: f32, sigma_next: f32, video: &[f32], audio: &[f32]) {
+        let dir = std::env::temp_dir().join("lane-h3-trace");
+        if !dir.is_dir() {
+            return;
+        }
+        let put = |role: &str, values: &[f32]| -> std::io::Result<()> {
+            let mut bytes = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            std::fs::write(dir.join(format!("{name}-{step:02}.{role}.f32")), bytes)
+        };
+        let result = put("video", video).and_then(|_| put("audio", audio)).and_then(|_| {
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("steps.jsonl"))?;
+            writeln!(
+                log,
+                "{{\"name\":\"{name}\",\"step\":{step},\"sigma_bits\":{},\"sigma_next_bits\":{},\"video_len\":{},\"audio_len\":{},\"pid\":{}}}",
+                sigma.to_bits(),
+                sigma_next.to_bits(),
+                video.len(),
+                audio.len(),
+                std::process::id(),
+            )
+        });
+        if let Err(error) = result {
+            eprintln!("lane_trace: {error}");
         }
     }
 }
