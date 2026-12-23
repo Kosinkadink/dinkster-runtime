@@ -766,9 +766,9 @@ impl SharedHostWeights {
     ///
     /// A wait binds the calling thread to the stream's backend, and a backend that goes
     /// here, these weights having been the last to hold it, binds the thread once more as
-    /// it goes. The caller may be anyone the pool asks for host memory, in the middle of
-    /// work on a backend of another kind: its thread is handed back bound to the kind it
-    /// came with.
+    /// it goes. The caller may be anyone who lets go of these weights or whom the pool
+    /// asks for host memory, in the middle of work on a backend of another kind, on
+    /// another device, or on none: its thread is handed back bound as it came.
     fn retire_sources(&self, backend: Option<&CudaBackend>, unheld_only: bool) -> (bool, usize) {
         let taken: Vec<StreamSources> = {
             let mut sources = self.sources.lock().unwrap();
@@ -806,7 +806,7 @@ impl SharedHostWeights {
         if taken.is_empty() {
             return (true, 0);
         }
-        let came_bound_to = dinkster_hal::active_thread_backend_kind();
+        let _as_it_came = dinkster_hal::ThreadBinding::keep();
         let (mut all_run, mut freed) = (true, 0usize);
         for on_stream in taken {
             if on_stream.wait() {
@@ -820,7 +820,6 @@ impl SharedHostWeights {
                 self.keep_sources(on_stream);
             }
         }
-        dinkster_hal::bind_thread_backend_kind(came_bound_to);
         (all_run, freed)
     }
 
@@ -3640,14 +3639,18 @@ mod tests {
     /// A lane's owner lets go of it while the host still keeps a buffer for a copy queued
     /// on the lane's stream: the host alone holds the lane from then on, and with it the
     /// device memory of the lane's workspaces. The pool then takes host memory back, on a
-    /// thread that is in the middle of work on the lane's base backend or on a backend of
-    /// another kind. That call returns. The lane has gone by then and its workspaces are
-    /// the device's again, the copy has run from the bytes the buffer held, and the base
-    /// backend's own workspace is as it was. The thread is bound as before: to the kind
-    /// of backend it was working on and, on the base backend, in the same driver context,
-    /// in which work can still be waited for.
+    /// thread that is in the middle of work on the lane's base backend, and on one that
+    /// works on a backend of another kind and is in no driver context. That call returns.
+    /// The lane has gone by then and its workspaces are the device's again, the copy has
+    /// run from the bytes the buffer held, and the base backend's own workspace is as it
+    /// was. The same when a thread in no driver context has the weights let go of the
+    /// buffer without the pool, as when it drops them.
+    ///
+    /// Every time the thread is bound as before: to the kind of backend it was working
+    /// on, and in the driver context it was in, where work can still be waited for, or in
+    /// none.
     #[test]
-    fn a_lane_only_the_host_still_holds_goes_when_the_pool_takes_host_memory_back() {
+    fn a_lane_only_the_host_still_holds_goes_and_leaves_the_thread_bound_as_it_was() {
         use dinkster_hal::{BackendKind, PoolUse, VmmAllocation};
         use std::time::Duration;
         const MIB: usize = 1 << 20;
@@ -3671,7 +3674,7 @@ mod tests {
         let in_workspaces = || be.pool().stats().held_for(PoolUse::Library);
         let mut back = vec![0u8; len];
 
-        for on_the_device in [true, false] {
+        for (on_the_device, by_the_pool) in [(true, true), (false, true), (false, false)] {
             host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
             assert!(host.holds_range_registered(0, 0, len), "the block's host copy is not page-locked");
             let without_lane = in_workspaces();
@@ -3694,7 +3697,7 @@ mod tests {
             assert_eq!(in_workspaces(), with_lane);
 
             let (done, returned) = std::sync::mpsc::channel();
-            let base = Arc::clone(&be);
+            let (base, weights) = (Arc::clone(&be), Arc::clone(&host));
             let reclaiming = std::thread::spawn(move || {
                 // In the middle of work on the base backend, or on one of another kind.
                 let working_on = if on_the_device {
@@ -3705,26 +3708,34 @@ mod tests {
                 working_on.bind_thread();
                 let bound = || (dinkster_hal::active_thread_backend_kind(), driver_context_of_this_thread());
                 let before = bound();
-                let freed = HostRamPool::global().release(usize::MAX >> 1);
+                let freed = if by_the_pool {
+                    HostRamPool::global().release(usize::MAX >> 1)
+                } else {
+                    usize::from(weights.release_sources_run())
+                };
                 let _ = done.send((freed, before, bound()));
             });
             let (freed, before, after) = returned
                 .recv_timeout(Duration::from_secs(60))
-                .expect("the pool did not come back from taking host memory when the host alone held a lane");
+                .expect("the thread did not come back from letting go of the buffer when the host alone held a lane");
             reclaiming.join().unwrap();
 
-            assert!(freed >= len && !host.holds_range(0, 0, len), "the host gave up {freed} bytes");
+            if by_the_pool {
+                assert!(freed >= len && !host.holds_range(0, 0, len), "the host gave up {freed} bytes");
+            } else {
+                assert!(freed == 1 && host.holds_range(0, 0, len), "the lane's stream was not waited for");
+            }
             assert!(host.sources.lock().unwrap().is_empty());
             assert_eq!(gone.strong_count(), 0, "the lane outlived the wait for its stream");
             assert_eq!(in_workspaces(), without_lane, "the lane's workspaces are still held on the device");
             assert_eq!((be.workspace_ptr_and_cap(), be.kernel_workspace_mapped_bytes()), own);
             assert_eq!(after.0, before.0, "the thread came back bound to another kind of backend");
+            assert_eq!(after.1, before.1, "the thread came back in another driver context");
+            let (in_context, waited) = before.1.expect("the driver could not be asked");
             if on_the_device {
-                let (in_context, waited) = after.1.expect("the driver could not be asked");
-                assert_eq!(before.1, after.1, "the thread came back in another driver context");
-                assert!(in_context != 0 && waited, "the thread's driver context cannot be waited in");
+                assert!(in_context != 0 && waited, "the thread was to be in a driver context it can wait in");
             } else {
-                assert_eq!(before.0, BackendKind::Cpu);
+                assert_eq!((before.0, in_context), (BackendKind::Cpu, 0), "the thread was to be in no driver context");
             }
 
             // The copy read what the buffer held, and the base backend's workspace is

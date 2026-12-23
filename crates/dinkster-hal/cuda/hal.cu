@@ -1039,6 +1039,9 @@ static void refresh_context_charge(DkCudaContext* ctx, bool released = false) {
 }
 
 static thread_local CUcontext g_tls_bound_ctx = nullptr;
+// Set once this layer has made a context. Until then no thread is in one, and the driver
+// is not asked: it may not be loaded.
+static std::atomic<bool> g_context_made{false};
 
 static inline void bind_ctx(DkCudaContext* ctx) {
     if (ctx && g_tls_bound_ctx != ctx->cu_ctx) {
@@ -1089,6 +1092,32 @@ size_t dk_cuda_trim_staging(size_t bytes) {
     }
     if (cuCtxSetCurrent(previous) != CUDA_SUCCESS) g_tls_bound_ctx = nullptr;
     return freed;
+}
+
+// What the calling thread is bound to on the device: the driver context it is in, null
+// for none, and the context this layer last bound it to. A caller that lends its thread to
+// others, who bind it to contexts of their own, reads this first and gives it to
+// dk_cuda_restore_thread_binding when they are done.
+void dk_cuda_thread_binding(void** out_current, void** out_bound) {
+    CUcontext current = nullptr;
+    if (!g_context_made.load(std::memory_order_acquire) || cuCtxGetCurrent(&current) != CUDA_SUCCESS) {
+        current = nullptr;
+    }
+    *out_current = current;
+    *out_bound = g_tls_bound_ctx;
+}
+
+// Puts the calling thread back in the driver context dk_cuda_thread_binding found it in,
+// or in none. Nothing is done for a thread nobody has bound since. Otherwise the thread's
+// next call that binds a context binds it anew: a context of this layer that went
+// meanwhile, as the last on its device, may have taken the device's driver context along.
+// A thread whose own context went that way is left in none.
+void dk_cuda_restore_thread_binding(void* current, void* bound) {
+    CUcontext was = static_cast<CUcontext>(current), now = nullptr;
+    if (!g_context_made.load(std::memory_order_acquire) || cuCtxGetCurrent(&now) != CUDA_SUCCESS) return;
+    if (now == was && g_tls_bound_ctx == static_cast<CUcontext>(bound)) return;
+    if (now != was && cuCtxSetCurrent(was) != CUDA_SUCCESS) cuCtxSetCurrent(nullptr);
+    g_tls_bound_ctx = nullptr;
 }
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
@@ -1253,6 +1282,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     }
     cuCtxSetCurrent(cu_ctx);
     g_tls_bound_ctx = cu_ctx;
+    g_context_made.store(true, std::memory_order_release);
 
     std::unique_ptr<DkCudaContext, decltype(&dk_cuda_destroy)> owner(new DkCudaContext{}, dk_cuda_destroy);
     auto* ctx = owner.get();

@@ -99,7 +99,7 @@ pub mod cpu;
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
-    has_compiled_hal_driver, install_external_hal_vtable, HalDriverVtable,
+    has_compiled_hal_driver, install_external_hal_vtable, HalDriverVtable, ThreadBinding,
 };
 
 #[cfg(feature = "rocm")]
