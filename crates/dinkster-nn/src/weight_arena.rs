@@ -211,6 +211,9 @@ pub(crate) struct WeightArena {
     dma_done: Vec<GpuEvent>,
     compute_done: Vec<GpuEvent>,
     parked: bool,
+    /// Device memory to leave free at the first placement of weights whose load placed
+    /// nothing (`defer_placement`).
+    deferred_headroom: usize,
     /// A pass is running; memory is not given back until it ends.
     busy: bool,
     /// Memory is being given back for another user of the device, with no pass of this
@@ -519,6 +522,7 @@ impl WeightArena {
             dma_done,
             compute_done,
             parked: true,
+            deferred_headroom: 0,
             busy: false,
             yielding: false,
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1301,6 +1305,7 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = false;
+        self.deferred_headroom = 0;
         // The time since the last pass now includes this change.
         self.pass_began = None;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1347,6 +1352,18 @@ impl WeightArena {
         // the first pass place the model once that metadata is available.
         self.release_all();
         Ok(vec![(0, true); self.dev.len()])
+    }
+
+    /// Leaves the arena as it was reserved, with nothing placed, for a load that only
+    /// laid its blocks out: `resume` or `hold_whole` places them when they are first read.
+    /// `headroom_bytes` is the device memory the load was to leave free, for whoever
+    /// places them first (`take_deferred_headroom`).
+    pub(crate) fn defer_placement(&mut self, headroom_bytes: usize) {
+        self.deferred_headroom = headroom_bytes;
+    }
+
+    pub(crate) fn take_deferred_headroom(&mut self) -> usize {
+        std::mem::take(&mut self.deferred_headroom)
     }
 
     /// Ends the load `begin_load` started, once every block has been handed over.
@@ -1863,6 +1880,11 @@ impl WeightArena {
         for i in 0..n {
             let (from, to) = (before[i], self.prefix[i]);
             if to > from {
+                // Blocks staged from their checkpoint are read here, one after another:
+                // a request that was cancelled does not wait for the rest of them.
+                if self.stages_blocks() {
+                    self.backend.check_cancelled()?;
+                }
                 if through_staging.contains(&i) {
                     self.load_through_staging(i, from, to)?;
                 } else {

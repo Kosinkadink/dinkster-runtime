@@ -385,6 +385,45 @@ impl<'a> ContextPassGuard<'a> {
     }
 }
 
+/// Completes a block in `buf` that a pack only laid out (`SliceBlobWriter::for_layout`)
+/// and that is wanted whole after all: `buf` holds what the pack function produced, and
+/// the rest is read from the checkpoint `st`. Only a reservation the pack function makes
+/// when asked takes a second call of it, `pack_again`. Returns what the pack reserved.
+fn complete_laid_out(
+    st: &SafetensorsFile,
+    buf: &mut [u8],
+    part: crate::PartPacked,
+    pack_again: impl FnOnce(&mut SliceBlobWriter<'_>) -> Result<()>,
+) -> Result<PackTrace> {
+    let len = part.len;
+    let mut held = part.wrote;
+    for (r, file_off) in &part.left.in_file {
+        let src = st
+            .mapped_range(*file_off..*file_off + r.len())
+            .context("the checkpoint is shorter than the block laid out from it")?;
+        let dst = buf.get_mut(r.clone()).context("a block was laid out past its size")?;
+        par_copy_bytes(dst, src);
+        crate::add_range(&mut held, r.clone());
+    }
+    let mut trace = part.trace;
+    if !crate::range_is_covered(&held, &(0..len)) {
+        let mut sw = SliceBlobWriter::for_part(buf, 0, 0..len, held.clone());
+        pack_again(&mut sw)?;
+        let again = sw.finish_part();
+        if again.len != len {
+            bail!("a block packed a second time changed size from {len} to {}", again.len);
+        }
+        for r in again.wrote {
+            crate::add_range(&mut held, r);
+        }
+        trace = again.trace;
+    }
+    if !crate::range_is_covered(&held, &(0..len)) {
+        bail!("a block of {len} bytes was packed with bytes missing");
+    }
+    Ok(trace)
+}
+
 pub(crate) fn ensure_graph_bucket_in(
     graph_buckets: &mut Vec<GraphBucket>,
     graph_tick: &mut u64,
@@ -886,7 +925,7 @@ impl BlockStreamer {
                 &aligned_caps,
                 avail,
                 false,
-                backend.requires_host_grants(),
+                backend.requires_host_grants().then_some((&st, headroom_bytes)),
                 &pack_for_st,
             )?
         };
@@ -1020,12 +1059,20 @@ impl BlockStreamer {
         }
         arena.set_linear_scratch_shapes(cached.linear_scratch_shapes.clone());
 
+        // A managed load places nothing, here as when the checkpoint is first laid out
+        // (`build_paged_inner`): the first pass places the blocks and reads them once.
+        let deferred = backend.requires_host_grants();
         let mut avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
-        if arena.total_bytes() > avail {
+        if !deferred && arena.total_bytes() > avail {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
-        let placed = arena.begin_load(avail, backend.requires_host_grants())?;
+        let placed = if deferred {
+            arena.defer_placement(headroom_bytes);
+            vec![(0, true); block_caps_bytes.len()]
+        } else {
+            arena.begin_load(avail, false)?
+        };
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
 
@@ -1364,7 +1411,7 @@ impl BlockStreamer {
             aligned_caps,
             avail,
             host_only,
-            false,
+            None,
             pack_into_pinned,
         )? {
             Ok(Some((specs, streamer)))
@@ -1379,7 +1426,9 @@ impl BlockStreamer {
         aligned_caps: &[usize],
         avail: usize,
         host_only: bool,
-        managed: bool,
+        // The checkpoint of a load whose host memory is admitted (`requires_host_grants`),
+        // and the device memory the load leaves free.
+        managed: Option<(&SafetensorsFile, usize)>,
         pack_into_pinned: &PackPinned,
     ) -> Result<
         Option<(
@@ -1404,6 +1453,8 @@ impl BlockStreamer {
         // Managed loads already reserve their staging space. Clear any load announcement
         // without asking idle models to make room for optional checkpoint copies.
         let pool = dinkster_hal::HostRamPool::global();
+        let source = managed;
+        let managed = source.is_some();
         let _load = pool.begin_load(if managed { 0 } else { block_caps_bytes.iter().sum() });
         // `DK_LOAD_TRACE=1` prints where a load's time went.
         let trace = (std::env::var("DK_LOAD_TRACE").as_deref() == Ok("1"))
@@ -1418,10 +1469,71 @@ impl BlockStreamer {
                 last = now;
             }
         };
+        // What each block's operations and linear shapes cover, as its pack call reports it.
+        let block_ops: Mutex<Vec<Vec<(usize, usize, bool)>>> =
+            Mutex::new(vec![Vec::new(); num_blocks]);
+        let linear_shapes: Mutex<Vec<(u32, u32, u8)>> = Mutex::new(Vec::new());
+        let merge_linear_shapes = |shapes: Vec<(u32, u32, u8)>| {
+            if shapes.is_empty() {
+                return;
+            }
+            let mut dst = linear_shapes.lock().unwrap();
+            for s in shapes {
+                if !dst.contains(&s) {
+                    dst.push(s);
+                }
+            }
+        };
+        // A managed load first lays its blocks out and reads nothing: the pass that first
+        // reads the weights places them and reads each from the checkpoint once, whatever
+        // took the device in between. Weights put on the device here are read a second
+        // time when another stage takes the device before they are used.
+        //
+        // That holds for a pack function that produces nothing it is not asked for. One
+        // that does has produced a block by the time this is known, so its blocks are
+        // loaded now, as they always were: the block is completed from what the layout
+        // left and is the first that the load below puts on the device.
+        let mut laid_out: Option<Vec<Spec>> = None;
+        let mut packed_first: Option<(usize, Spec, AccountedHostBuffer, usize, PackTrace)> = None;
+        if let Some((st, headroom_bytes)) = source {
+            let mut specs = Vec::with_capacity(num_blocks);
+            let mut spare: Option<AccountedHostBuffer> = None;
+            for i in 0..num_blocks {
+                backend.check_cancelled()?;
+                let cap = block_caps_bytes[i];
+                let mut buf = match spare.take() {
+                    Some(buf) if buf.as_slice().len() == cap.max(4096) => buf,
+                    _ => AccountedHostBuffer::for_repack(cap)?,
+                };
+                let mut sw = SliceBlobWriter::for_layout(&mut buf.as_mut_slice()[..cap]);
+                let spec = pack_into_pinned(i, &mut sw)?;
+                block_ops.lock().unwrap()[i] = sw.take_ops();
+                merge_linear_shapes(sw.take_linear_shapes());
+                let part = sw.finish_part();
+                if part.unasked >= crate::shared_host::RANGE_BLIND_BYTES {
+                    let len = part.len;
+                    let trace = complete_laid_out(st, &mut buf.as_mut_slice()[..cap], part, |sw| {
+                        pack_into_pinned(i, sw).map(drop)
+                    })
+                    .with_context(|| format!("completing weight block {i}"))?;
+                    packed_first = Some((i, spec, buf, len, trace));
+                    break;
+                }
+                arena.set_known_packed_len(i, part.len);
+                arena.shared_host().note_pack(i, &part.trace);
+                specs.push(spec);
+                spare = Some(buf);
+            }
+            if packed_first.is_none() {
+                arena.defer_placement(headroom_bytes);
+                laid_out = Some(specs);
+            }
+        }
+        let deferred = laid_out.is_some();
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;
-        if !host_only && arena.total_bytes() > avail {
+        if !host_only && !deferred && arena.total_bytes() > avail {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
@@ -1431,7 +1543,11 @@ impl BlockStreamer {
         // load packs a block at a time and keeps each as a host copy only when the pool
         // admits it, a checkpoint held as one block included.
         let bounded = managed;
-        let placed = arena.begin_load(if host_only { 0 } else { avail }, bounded)?;
+        let placed = if deferred {
+            vec![(0, true); num_blocks]
+        } else {
+            arena.begin_load(if host_only { 0 } else { avail }, bounded)?
+        };
         let parked = arena.is_parked();
         let fits = !parked && placed.iter().all(|&(_, tail)| !tail);
         let whole_on_host = |i: usize| placed[i] == (0, true);
@@ -1454,7 +1570,9 @@ impl BlockStreamer {
                 && pool.compute_tier2_shortfall(bytes.saturating_add(pool.expected_load_bytes())) == 0
         };
 
-        let _read_ahead = dinkster_safetensors::OpenFileReadAhead::start();
+        // A load that reads nothing starts no read-ahead: the tensors it lays out count as
+        // handed to a reader, and the read-ahead would read the file to follow them.
+        let _read_ahead = (!deferred).then(dinkster_safetensors::OpenFileReadAhead::start);
         // File pages of weights already packed are dropped as the load goes, so the process
         // does not hold the checkpoint file beside its packed copy.
         let packed_since_release = std::sync::atomic::AtomicUsize::new(0);
@@ -1469,21 +1587,6 @@ impl BlockStreamer {
         // Blocks with nothing resident are packed into their host buffers on the thread pool
         // while this thread packs the others through two pinned buffers onto the device.
         let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| !bounded && whole_on_host(i)).collect();
-        // What each block's operations and linear shapes cover, as its pack call reports it.
-        let block_ops: Mutex<Vec<Vec<(usize, usize, bool)>>> =
-            Mutex::new(vec![Vec::new(); num_blocks]);
-        let linear_shapes: Mutex<Vec<(u32, u32, u8)>> = Mutex::new(Vec::new());
-        let merge_linear_shapes = |shapes: Vec<(u32, u32, u8)>| {
-            if shapes.is_empty() {
-                return;
-            }
-            let mut dst = linear_shapes.lock().unwrap();
-            for s in shapes {
-                if !dst.contains(&s) {
-                    dst.push(s);
-                }
-            }
-        };
         // Every buffer a block is packed in is counted by the pool from the moment it is
         // made, and once: one that stays as the block's host copy is handed over as it is.
         let pack_streamed = || -> Result<Vec<(usize, Spec, AccountedHostBuffer, usize)>> {
@@ -1522,29 +1625,44 @@ impl BlockStreamer {
         type HostPart = Option<(AccountedHostBuffer, Option<usize>)>;
         let mut pack_resident = || -> Result<Vec<(usize, Spec, HostPart)>> {
             if bounded {
+                if let Some(specs) = laid_out.take() {
+                    return Ok(specs.into_iter().enumerate().map(|(i, spec)| (i, spec, None)).collect());
+                }
                 let mut packed = Vec::with_capacity(num_blocks);
                 // Streamed blocks need RAM on this pass. Use only the remaining
                 // grant for device weights that a later stage may displace.
                 let (streamed, resident): (Vec<_>, Vec<_>) =
                     (0..num_blocks).partition(|&i| placed[i].1);
-                let order: Vec<usize> = streamed.into_iter().chain(resident).collect();
+                let mut order: Vec<usize> = streamed.into_iter().chain(resident).collect();
+                // The block the layout packed comes first, in the buffer it was packed in.
+                let mut packed_first = packed_first.take();
+                if let Some((first, ..)) = &packed_first {
+                    order.retain(|i| i != first);
+                    order.insert(0, *first);
+                }
                 // The buffer the next block is packed in, once it has been made so that
                 // the block before it could keep its own.
                 let mut next_buf: Option<AccountedHostBuffer> = None;
                 for (at, &i) in order.iter().enumerate() {
                     let cap = block_caps_bytes[i];
                     backend.check_cancelled()?;
-                    let mut buf = match next_buf.take() {
-                        Some(buf) => buf,
-                        None => AccountedHostBuffer::for_repack(cap)?,
+                    let (spec, buf, len, trace) = match packed_first.take() {
+                        Some((_, spec, buf, len, trace)) => (spec, buf, len, trace),
+                        None => {
+                            let mut buf = match next_buf.take() {
+                                Some(buf) => buf,
+                                None => AccountedHostBuffer::for_repack(cap)?,
+                            };
+                            let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap]);
+                            let spec = pack_into_pinned(i, &mut sw)?;
+                            block_ops.lock().unwrap()[i] = sw.take_ops();
+                            merge_linear_shapes(sw.take_linear_shapes());
+                            let trace = sw.take_trace();
+                            let len = sw.len();
+                            drop(sw);
+                            (spec, buf, len, trace)
+                        }
                     };
-                    let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..cap]);
-                    let spec = pack_into_pinned(i, &mut sw)?;
-                    block_ops.lock().unwrap()[i] = sw.take_ops();
-                    merge_linear_shapes(sw.take_linear_shapes());
-                    let trace = sw.take_trace();
-                    let len = sw.len();
-                    drop(sw);
                     if parked {
                         arena.set_known_packed_len(i, len);
                     } else {
@@ -3255,8 +3373,17 @@ impl BlockStreamer {
             // free is this process's to map again even while the device is below the
             // driver's reserve, where it does not show as free.
             let unused = self.backend.free_device_bytes();
+            // Weights whose load left placing them to their first pass keep the device
+            // memory that load was to leave free.
+            let deferred = a.take_deferred_headroom();
+            let headroom_bytes = headroom_bytes.max(deferred);
             let avail = Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
-            a.resume(avail)?;
+            if let Err(error) = a.resume(avail) {
+                if a.is_parked() {
+                    a.defer_placement(deferred);
+                }
+                return Err(error);
+            }
             self.num_resident = a.resident_prefix();
             return Ok(a.held_bytes());
         }
