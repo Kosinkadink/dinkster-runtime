@@ -140,6 +140,27 @@ pub(crate) fn reading_short_of_release(
     freed > 0 && now_unused < pre_unused.saturating_add(freed).min(budget_left)
 }
 
+/// Whether a model asked for `bytes` of the `held` it has on the device leaves whole
+/// instead of being placed again in what the ask leaves it: that, or the `floor` it runs
+/// in when the ask leaves less, as `shrink` has it. `by_operation` says whether a
+/// placement in so many bytes streams by operation. It leaves when what it is left is
+/// less than it holds and is streamed by operation. Such a placement keeps no block on
+/// the device whole and maps every page of the model again, so its cost goes with the
+/// model's size and not with the ask, and all it keeps is what any later placement loads
+/// anyway. A model placed by blocks in what is left keeps blocks where they are and is
+/// not asked to leave. Not on a Windows device that holds more than the system allows it
+/// (`clamped`), where what is owed is settled first.
+fn leaves_whole_for(
+    held: usize,
+    bytes: usize,
+    floor: usize,
+    by_operation: impl FnOnce(usize) -> bool,
+    clamped: impl FnOnce() -> bool,
+) -> bool {
+    let left = held.saturating_sub(bytes).max(floor);
+    left < held && by_operation(left) && !clamped()
+}
+
 /// Whether a model placed a moment ago grows at once into a placement that keeps
 /// `planned` bytes of each block resident where it has `resident`. Not when the device
 /// `refused` part of the placement: the growth would ask it for that memory again. Not
@@ -2195,6 +2216,8 @@ impl WeightArena {
     /// Frees about `bytes` for another user of the device. Refuses during a pass and while
     /// block addresses are leased. A fully resident model starts streaming when it gives
     /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
+    /// A model that would be streamed by operation in what is left gives all its device
+    /// memory back instead (`leaves_whole_for`).
     fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
         if self.parked
             || self.busy
@@ -2214,6 +2237,16 @@ impl WeightArena {
             let owner: Arc<dyn dinkster_hal::HostWeightOwner> = self.host.clone();
             hold.protect(&owner);
             in_place = (0..self.dev.len()).any(|i| self.host_start(i) != 0);
+        }
+        // What the ask leaves would be streamed by operation: the model leaves whole, as
+        // `give_way` has it leave, and is placed once when it next runs. When it cannot
+        // leave, it gives the memory back as it otherwise does.
+        if !in_place && self.reclaim_places_by_operation(bytes) {
+            if let Some(freed) = self.leave_whole() {
+                drop(hold);
+                HostRamPool::global().settle_idle();
+                return freed;
+            }
         }
         self.yielding = true;
         let freed = if in_place {
@@ -2245,22 +2278,47 @@ impl WeightArena {
         {
             return 0;
         }
+        let freed = match self.leave_whole() {
+            Some(freed) => freed,
+            None if self.backend.requires_host_grants() => return 0,
+            // The weights stay, and the asker still gets what merges them.
+            None => self.static_lora.as_mut().map_or(0, |ctrl| ctrl.release_scratch()),
+        };
+        HostRamPool::global().settle_idle();
+        freed
+    }
+
+    /// Takes the weights off the device whole and returns the bytes freed, with the LoRA
+    /// factors and the merge scratch, which the asker gets along with the weights. `None`
+    /// when the weights cannot leave: the host has not all of them and cannot read them
+    /// again, or could not take the copy. Nothing has left the device then. The caller has
+    /// checked that no pass runs, no address is leased and no device work is queued.
+    fn leave_whole(&mut self) -> Option<usize> {
         let mut freed = if self.backend.requires_host_grants() {
             if !self.host.can_park_without_copy() {
-                return 0;
+                return None;
             }
             let held = self.held_bytes();
             self.release_all();
             held
         } else {
-            self.park().unwrap_or(0)
+            self.park().ok()?
         };
-        // The asker gets the LoRA factors and the merge scratch along with the weights.
         if let Some(ctrl) = self.static_lora.as_mut() {
             freed += ctrl.release_scratch();
         }
-        HostRamPool::global().settle_idle();
-        freed
+        Some(freed)
+    }
+
+    /// `leaves_whole_for` an ask of `bytes` as this model is placed now.
+    fn reclaim_places_by_operation(&self, bytes: usize) -> bool {
+        leaves_whole_for(
+            self.held_bytes(),
+            bytes,
+            self.min_bytes(),
+            |left| self.plan(left).is_ok_and(|plan| plan.by_op),
+            || self.backend.pool().is_wddm_vram_clamped(&self.backend),
+        )
     }
 
     /// Makes every block resident, or leaves the arena parked when that fails. No device
@@ -4510,4 +4568,35 @@ fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_the
     assert_eq!(small, [5, 0, 5, 0]);
     assert_eq!(large, [5, 10, 0, 0]);
     assert!(!grows_at_once(false, &small, large.into_iter()));
+}
+
+/// A model asked for memory leaves the device whole when what it would be left is
+/// streamed by operation, and gives back only the ask when what it is left is placed by
+/// blocks. The figures are a text encoder holding a 768 MiB ring that runs in 128 MiB and
+/// was asked for 408, 2, 32 and 306 MiB in turn, and was placed by operation four times
+/// before it left.
+#[test]
+fn a_model_asked_for_memory_leaves_whole_when_it_would_be_streamed_by_operation() {
+    const MIB: usize = 1 << 20;
+    let (held, floor) = (768 * MIB, 128 * MIB);
+    // By blocks while a block and its ring fit.
+    let by_operation = |left: usize| left < 512 * MIB;
+    let leaves = |held, bytes| leaves_whole_for(held, bytes, floor, by_operation, || false);
+
+    assert!(leaves(held, 408 * MIB));
+    // What is left is placed by blocks: the blocks that stay are not moved.
+    assert!(!leaves(held, 256 * MIB));
+    // Already streamed by operation, the least ask would map every page again.
+    assert!(leaves(360 * MIB, 2 * MIB));
+    // More than it holds is asked: it is left what it runs in, by operation.
+    assert!(leaves(held, usize::MAX));
+    assert!(!leaves_whole_for(held, usize::MAX, floor, |_| false, || false));
+
+    // Nothing is given back, so nothing is placed again and the model stays.
+    let unasked = |_: usize| -> bool { panic!("no placement is planned") };
+    assert!(!leaves_whole_for(held, 0, floor, unasked, || false));
+    assert!(!leaves_whole_for(floor, 64 * MIB, floor, unasked, || false));
+
+    // A Windows device holding more than it is allowed settles that first.
+    assert!(!leaves_whole_for(held, 408 * MIB, floor, by_operation, || true));
 }

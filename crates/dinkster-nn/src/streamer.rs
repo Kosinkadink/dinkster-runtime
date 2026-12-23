@@ -5431,9 +5431,10 @@ mod tests {
     /// A model whose largest block does not fit the memory left runs with its blocks streamed
     /// by operation. Every operation's bytes, read by work queued without waiting, and the
     /// bytes no operation covers are what was packed: in the first pass, in the passes that
-    /// copy ahead from the order the pass before recorded, and when that order changes. The
-    /// weights give up no more than leaves a ring for the largest operation, and when memory
-    /// frees up whole blocks are read again.
+    /// copy ahead from the order the pass before recorded, and when that order changes. Asked
+    /// for memory between passes, the weights leave the device whole and come back in what
+    /// is left, down to a ring for the largest operation, and when memory frees up whole
+    /// blocks are read again.
     #[test]
     fn a_block_larger_than_the_memory_left_is_read_one_operation_at_a_time() {
         let _device = dinkster_hal::device_test_guard();
@@ -5567,10 +5568,11 @@ mod tests {
         assert_eq!(s.bytes_copied_late(), late);
         pass(&mut s, &in_order);
 
-        // Another allocation gets what leaves a ring for the 40 MiB operation. A further one
-        // takes the weights off the device whole, and the next pass puts them back.
+        // Another allocation takes the weights off the device whole, because what it leaves
+        // would be streamed by operation again, and the next pass puts them back in what
+        // is left: a ring for the 40 MiB operation. A further one does the same.
         let other = VmmAllocation::alloc(&be, 16 * mib).unwrap();
-        assert!(!s.is_parked());
+        assert!(s.is_parked());
         pass(&mut s, &in_order);
         let further = VmmAllocation::alloc(&be, 16 * mib).unwrap();
         assert!(s.is_parked());
