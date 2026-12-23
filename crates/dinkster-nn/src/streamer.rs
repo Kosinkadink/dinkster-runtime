@@ -3318,15 +3318,19 @@ impl BlockStreamer {
         avail
     }
 
+    /// Asks other holders for what `a` lacks of `unused` free bytes to come back whole,
+    /// and returns the memory to place `a` in and whether the last reading of free memory
+    /// showed less than the holders gave (`grow_after_short_reclaim`).
     fn reclaim_until_runnable_on(
         be: &CudaBackend,
         a: &WeightArena,
         mut unused: usize,
         headroom_bytes: usize,
-    ) -> usize {
+    ) -> (usize, bool) {
         let wanted = a.total_bytes().saturating_add(headroom_bytes);
         let is_wddm = be.pool().is_wddm(be);
         let mut prev_freed = 0usize;
+        let (first_unused, mut freed_in_all) = (unused, 0usize);
         for iter in 0..8 {
             if unused >= wanted {
                 break;
@@ -3343,12 +3347,43 @@ impl BlockStreamer {
             };
             let freed = be.reclaim_vram_to_run(ask);
             unused = Self::post_reclaim_unused(be, unused, freed);
+            freed_in_all = freed_in_all.saturating_add(freed);
             if freed == 0 || !is_wddm {
                 break;
             }
             prev_freed = freed;
         }
-        Self::choose_resume_avail_on(a, unused, headroom_bytes)
+        let fell_short = be
+            .pool()
+            .reclaim_fell_short(be, first_unused, freed_in_all, unused);
+        (
+            Self::choose_resume_avail_on(a, unused, headroom_bytes),
+            fell_short,
+        )
+    }
+
+    /// Lets `a` take the device memory other holders gave back for it that its placement
+    /// could not count on. A reading of free memory taken right after holders release
+    /// memory can show less than they released: the system's budget for the process stays
+    /// lowered for a moment on Windows, and the placement was sized by that reading. The
+    /// placement has taken its time since, so free memory is read once more here, before
+    /// the model runs, and the model grows into what the device reports, leaving
+    /// `keep_free`. Nothing is assumed of the release: memory another process took is not
+    /// free in the new reading either, and the model stays as it was placed. A model that
+    /// runs one pass a stage has no later pass to grow before.
+    fn grow_after_short_reclaim(
+        &self,
+        be: &CudaBackend,
+        a: &mut WeightArena,
+        keep_free: usize,
+    ) -> Result<()> {
+        let unused = be.free_device_bytes();
+        if let Some(target) = a.growth_target_after_short_reclaim(unused, keep_free) {
+            self.backend.sync_all()?;
+            be.sync_all()?;
+            a.grow_to(target)?;
+        }
+        Ok(())
     }
 
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
@@ -3377,12 +3412,17 @@ impl BlockStreamer {
             // memory that load was to leave free.
             let deferred = a.take_deferred_headroom();
             let headroom_bytes = headroom_bytes.max(deferred);
-            let avail = Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
+            let (avail, fell_short) =
+                Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
             if let Err(error) = a.resume(avail) {
                 if a.is_parked() {
                     a.defer_placement(deferred);
                 }
                 return Err(error);
+            }
+            if fell_short {
+                let keep_free = a.stage_floor(headroom_bytes);
+                self.grow_after_short_reclaim(&self.backend, &mut a, keep_free)?;
             }
             self.num_resident = a.resident_prefix();
             return Ok(a.held_bytes());
@@ -3687,7 +3727,7 @@ impl BlockStreamer {
                 if !a.give_back_spill(deficit)? {
                     let _ = a.park()?;
                     let unused = self.backend.free_device_bytes();
-                    let mut avail =
+                    let (mut avail, _) =
                         Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
                     if a.can_run_in(avail.min(clamp_cap)) {
                         avail = avail.min(clamp_cap);
@@ -3714,16 +3754,27 @@ impl BlockStreamer {
                         a.stage_turn_shortfall_and_floor(headroom_bytes)
                     {
                         let mut unused = self.backend.free_device_bytes();
+                        let mut fell_short = false;
                         if short > 0
                             && self.backend.pool().reclaimable_idle_bytes(&self.backend) > 0
                         {
                             self.backend.sync_all()?;
                             let freed = self.backend.reclaim_vram_to_run(short);
-                            unused = Self::post_reclaim_unused(&self.backend, unused, freed);
+                            let before = unused;
+                            unused = Self::post_reclaim_unused(&self.backend, before, freed);
+                            fell_short = self.backend.pool().reclaim_fell_short(
+                                &self.backend,
+                                before,
+                                freed,
+                                unused,
+                            );
                         }
                         if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                             self.backend.sync_all()?;
                             a.grow_to(target)?;
+                            if fell_short {
+                                self.grow_after_short_reclaim(&self.backend, &mut a, keep_free)?;
+                            }
                             self.num_resident = a.resident_prefix();
                             if self.num_resident != prev_res {
                                 self.residency_epoch = self.residency_epoch.wrapping_add(1);
@@ -3752,7 +3803,7 @@ impl BlockStreamer {
             let freed = a.shrink_for_pass(deficit, driver_deficit)?;
             if a.is_parked() {
                 let unused = self.backend.free_device_bytes();
-                let avail =
+                let (avail, _) =
                     Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
                 a.resume(avail)?;
                 a.latch_stage_ceiling();
@@ -4026,18 +4077,33 @@ impl BlockStreamer {
                             a.stage_turn_shortfall_and_floor(headroom_bytes)
                         {
                             let mut unused = ctx.backend().free_device_bytes();
+                            let mut fell_short = false;
                             if short > 0
                                 && ctx.backend().pool().reclaimable_idle_bytes(ctx.backend()) > 0
                             {
                                 self.backend.sync_all()?;
                                 ctx.backend().sync_all()?;
                                 let freed = ctx.backend().reclaim_vram_to_run(short);
-                                unused = Self::post_reclaim_unused(ctx.backend(), unused, freed);
+                                let before = unused;
+                                unused = Self::post_reclaim_unused(ctx.backend(), before, freed);
+                                fell_short = ctx.backend().pool().reclaim_fell_short(
+                                    ctx.backend(),
+                                    before,
+                                    freed,
+                                    unused,
+                                );
                             }
                             if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                                 self.backend.sync_all()?;
                                 ctx.backend().sync_all()?;
                                 a.grow_to(target)?;
+                                if fell_short {
+                                    self.grow_after_short_reclaim(
+                                        ctx.backend(),
+                                        &mut a,
+                                        keep_free,
+                                    )?;
+                                }
                                 grew_on_turn = true;
                             }
                         }
@@ -4064,7 +4130,7 @@ impl BlockStreamer {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
                 let unused = ctx.backend().free_device_bytes();
-                let mut avail =
+                let (mut avail, fell_short) =
                     Self::reclaim_until_runnable_on(ctx.backend(), &a, unused, headroom_bytes);
                 if let Some(cap) = clamp_cap {
                     if a.can_run_in(avail.min(cap)) {
@@ -4074,6 +4140,11 @@ impl BlockStreamer {
                 a.resume(avail)?;
                 if !was_parked {
                     a.latch_stage_ceiling();
+                } else if fell_short {
+                    // The model was off the device when its stage began, so no memory
+                    // was owed and nothing bounds it but what the device has free.
+                    let keep_free = a.stage_floor(headroom_bytes);
+                    self.grow_after_short_reclaim(ctx.backend(), &mut a, keep_free)?;
                 }
             }
             (a.arena_id(), a.epoch(), a.reads_row_tiles())
@@ -4090,7 +4161,7 @@ impl BlockStreamer {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
                 let unused = ctx.backend().free_device_bytes();
-                let avail = Self::reclaim_until_runnable_on(ctx.backend(), &a, unused, 0);
+                let (avail, _) = Self::reclaim_until_runnable_on(ctx.backend(), &a, unused, 0);
                 a.resume(avail)?;
                 arena_epoch = a.epoch();
             }
@@ -4180,7 +4251,7 @@ impl BlockStreamer {
                 be.sync_all()?;
                 let headroom_bytes = be.pool().driver_headroom(&be);
                 let unused = be.free_device_bytes();
-                let avail = Self::reclaim_until_runnable_on(&be, &ag, unused, headroom_bytes);
+                let (avail, _) = Self::reclaim_until_runnable_on(&be, &ag, unused, headroom_bytes);
                 ag.resume(avail)?;
             }
             ag.begin_pass_on(&be)?;

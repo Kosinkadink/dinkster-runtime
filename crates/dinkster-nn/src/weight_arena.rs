@@ -86,6 +86,51 @@ struct Plan {
     by_op: bool,
 }
 
+/// Which of the blocks of `caps` bytes stay on the device whole in `room` bytes when
+/// they are taken in `order` and each stays if it still fits.
+fn whole_blocks_in(
+    caps: &[usize],
+    order: impl Iterator<Item = usize>,
+    mut room: usize,
+) -> Vec<bool> {
+    let mut whole = vec![false; caps.len()];
+    for i in order {
+        if caps[i] <= room {
+            room -= caps[i];
+            whole[i] = true;
+        }
+    }
+    whole
+}
+
+/// The device memory a model that holds `held` of its `total` bytes takes in all when
+/// `unused` bytes are free and `keep_free` of them stay free, or `None` when less than
+/// `growth` bytes would be gained. `ceiling` is asked for a limit a stage set on what the
+/// model holds only when there is memory to gain.
+fn grown_bytes(
+    held: usize,
+    unused: usize,
+    keep_free: usize,
+    growth: usize,
+    total: usize,
+    ceiling: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if unused < keep_free + growth {
+        return None;
+    }
+    let mut target = (held + unused - keep_free).min(total);
+    if let Some(cap) = ceiling() {
+        target = target.min(cap);
+    }
+    (target > held).then_some(target)
+}
+
+/// Whether a placement that keeps `planned` bytes of each block resident leaves every
+/// block at least the `resident` bytes it has.
+fn keeps_what_is_resident(resident: &[usize], planned: &[usize]) -> bool {
+    resident.iter().zip(planned).all(|(&has, &keeps)| keeps >= has)
+}
+
 const NONE: u32 = u32::MAX;
 
 /// How many times a model gives memory back for what it owes on a WDDM device before it
@@ -821,19 +866,15 @@ impl WeightArena {
             // A partial prefix would need a second pack for its tail. Spend spare
             // pages on lookahead instead when no complete block can stay resident.
             let ring_pages = desired.min((avail_bytes / self.page).max(top));
-            if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
+            if let Some(room) = avail_bytes.checked_sub(ring_pages * self.page) {
                 // On first placement the packed lengths are still unknown.
                 let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
                     self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
                 });
-                let mut tail_pages = vec![0; n];
-                for i in missing.into_iter().chain(cached) {
-                    if self.caps[i] <= room {
-                        room -= self.caps[i];
-                    } else {
-                        tail_pages[i] = self.max_tail_pages(i);
-                    }
-                }
+                let whole = whole_blocks_in(&self.caps, missing.into_iter().chain(cached), room);
+                let tail_pages = (0..n)
+                    .map(|i| if whole[i] { 0 } else { self.max_tail_pages(i) })
+                    .collect();
                 return Ok(Plan { tail_pages, ring_pages, by_op: false });
             }
         }
@@ -2024,12 +2065,19 @@ impl WeightArena {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
-        let keep_free = self.transient.unwrap_or(0)
-            + self.slack
-            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend));
+        let keep_free = self.stage_floor(headroom_bytes);
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
+    }
+
+    /// The free memory a model leaves beside itself when it takes memory at the start of
+    /// a stage: what a pass has been seen to need, when one has run, and room for the
+    /// driver.
+    pub(crate) fn stage_floor(&self, headroom_bytes: usize) -> usize {
+        self.transient.unwrap_or(0)
+            + self.slack
+            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend))
     }
 
     pub(crate) fn growth_target(&self) -> Option<usize> {
@@ -2050,18 +2098,16 @@ impl WeightArena {
         // Operation rings map at device granularity. Waiting for two whole arena
         // pages can strand enough memory to overlap the next operation.
         let growth = 2 * self.by_op.as_ref().map_or(self.page, |op| op.small);
-        if unused < keep_free + growth {
-            return None;
-        }
         // Worth a refit, which drops captured graphs, only when more weights end up resident
         // or the arena leaves operation-at-a-time paging for whole-block streaming.
-        let mut target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
-        if let Some(cap) = self.active_stage_ceiling() {
-            target = target.min(cap);
-        }
-        if target <= self.held_bytes() {
-            return None;
-        }
+        let target = grown_bytes(
+            self.held_bytes(),
+            unused,
+            keep_free,
+            growth,
+            self.total_bytes(),
+            || self.active_stage_ceiling(),
+        )?;
         let plan = self.plan(target).ok()?;
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
@@ -2076,6 +2122,28 @@ impl WeightArena {
             || grows_by_op_ring
             || resident > self.prefix.iter().sum())
         .then_some(target)
+    }
+
+    /// `growth_target_with_unused` for a model that was placed a moment ago from a reading
+    /// of free memory that showed less than other holders had just given back, with
+    /// `unused` read now that the placement is done. Nothing is credited: only memory the
+    /// device now reports free is taken, so memory another process took stays with it. The
+    /// growth is taken only when every block keeps what it has resident, so that no block
+    /// placed a moment ago is read a second time.
+    pub(crate) fn growth_target_after_short_reclaim(
+        &self,
+        unused: usize,
+        keep_free: usize,
+    ) -> Option<usize> {
+        if self.by_op.is_some() {
+            return None;
+        }
+        let target = self.growth_target_with_unused(unused, keep_free)?;
+        let plan = self.plan(target).ok()?;
+        let planned: Vec<usize> = (0..self.dev.len())
+            .map(|i| self.prefix_for(i, plan.tail_pages[i]))
+            .collect();
+        (!plan.by_op && keeps_what_is_resident(&self.prefix, &planned)).then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
@@ -4320,4 +4388,78 @@ fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spi
     assert!(!model.arena.is_parked());
     model.run_pass()?;
     Ok(())
+}
+
+/// A text encoder of fifty equal blocks came back to a Windows device at a changed prompt
+/// while the sampler gave memory back for it. The figures are that run's: the reading
+/// right after the release showed 4.2 GB less than was released, the encoder was placed
+/// in what it showed with 38 blocks on the device, and ran its one pass that way. Once the
+/// placement is done, the device reporting the release in full, as the budget the adapter
+/// gave before the release has it, puts 47 blocks on the device, which is what the same
+/// encoder had on a device with nothing to release, and moves none of the 38.
+///
+/// The second reading is all that is taken: when another process holds what was released
+/// no block is gained, a limit a stage set on the model holds, and so does what the stage
+/// keeps free. A placement that would take a resident block off the device is not made.
+#[test]
+fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_then_reports() {
+    const CAP: usize = 490_733_568;
+    const RING: usize = 1_006_632_960;
+    const PAGE: usize = 33_554_432;
+    let caps = vec![CAP; 50];
+    let total: usize = caps.iter().sum();
+    let on_device = |target: usize| whole_blocks_in(&caps, 0..caps.len(), target - RING);
+    let count = |whole: &[bool]| whole.iter().filter(|&&w| w).count();
+    let prefixes = |whole: &[bool]| -> Vec<usize> {
+        whole.iter().map(|&w| if w { CAP } else { 0 }).collect()
+    };
+
+    // The stage turn: 1.99 GB held, 15.6 GB free, 6.6 GB given back, 18.0 GB then read.
+    let (held, free_before, gave, read) =
+        (1_988_100_096usize, 15_621_685_248usize, 6_595_543_040usize, 18_014_507_007usize);
+    let first = grown_bytes(held, read, 0, 2 * PAGE, total, || None).unwrap();
+    assert_eq!(first, 20_002_607_103);
+    let placed = on_device(first);
+    assert_eq!(count(&placed), 38);
+    let held_placed = 38 * CAP + RING;
+    let took = held_placed - held;
+
+    // The device reports the release in full.
+    let free = free_before + gave - took;
+    let second = grown_bytes(held_placed, free, 0, 2 * PAGE, total, || None).unwrap();
+    let grown = on_device(second);
+    assert_eq!(count(&grown), 47);
+    assert!(keeps_what_is_resident(&prefixes(&placed), &prefixes(&grown)));
+
+    // Another process holds what was released: the device reports what the first reading
+    // left, and no block is gained.
+    let free = read - took;
+    let same = grown_bytes(held_placed, free, 0, 2 * PAGE, total, || None)
+        .map_or(38, |target| count(&on_device(target)));
+    assert_eq!(same, 38);
+    // Less is free than a growth is worth.
+    assert_eq!(grown_bytes(held_placed, 2 * PAGE - 1, 0, 2 * PAGE, total, || None), None);
+
+    // The stage holds the model to what it has, or keeps free what the device reports.
+    let free = free_before + gave - took;
+    assert_eq!(grown_bytes(held_placed, free, 0, 2 * PAGE, total, || Some(held_placed)), None);
+    assert_eq!(grown_bytes(held_placed, free, free, 2 * PAGE, total, || None), None);
+    // What the stage keeps free comes off the growth: 3 GiB kept leaves room for 40 blocks.
+    let kept = grown_bytes(held_placed, free, 3 << 30, 2 * PAGE, total, || None).unwrap();
+    assert_eq!(count(&on_device(kept)), 40);
+
+    // Unequal blocks: more room lets an early large block stay, and a later block that
+    // was resident no longer fits. That placement would read the later block again.
+    let caps = [5usize, 10, 5, 5];
+    let resident_in = |room: usize| -> Vec<usize> {
+        whole_blocks_in(&caps, 0..4, room)
+            .iter()
+            .zip(caps)
+            .map(|(&w, cap)| if w { cap } else { 0 })
+            .collect()
+    };
+    let (small, large) = (resident_in(10), resident_in(16));
+    assert_eq!(small, [5, 0, 5, 0]);
+    assert_eq!(large, [5, 10, 0, 0]);
+    assert!(!keeps_what_is_resident(&small, &large));
 }
