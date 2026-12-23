@@ -238,6 +238,8 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
+    /// Present under `DK_ARENA_PASS_TIMING=1` with `DK_ARENA_TRACE=1`.
+    op_timing: Option<std::cell::RefCell<OpPassTiming>>,
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
@@ -245,6 +247,458 @@ pub(crate) struct WeightArena {
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
     probed_streams: Vec<usize>,
     pub(crate) static_lora: Option<crate::static_lora::StaticLoraArenaController>,
+}
+
+/// One operation a pass streamed by operation announced. `T` is a timed event of the pass
+/// while it runs and milliseconds on the device since the pass began once it is reported.
+#[cfg_attr(not(test), allow(dead_code))]
+struct OpTiming<T> {
+    block: u32,
+    p0: u32,
+    p1: u32,
+    /// Host milliseconds since the pass began: when the operation was announced, when the
+    /// copies of its own pages had been queued, when copying ahead had returned, which is
+    /// when the caller can first queue the operation's work, and when the next announcement
+    /// or the end of the pass found that work queued.
+    host_in: f64,
+    host_filled: Option<f64>,
+    host_out: Option<f64>,
+    host_closed: Option<f64>,
+    /// On the compute stream: once the operation's pages are there and the work before it
+    /// is done, once copying ahead had returned as well, and once its own work is done.
+    ready: Option<T>,
+    dispatch: Option<T>,
+    ended: Option<T>,
+}
+
+/// One copy call a pass streamed by operation made into the ring.
+#[cfg_attr(not(test), allow(dead_code))]
+struct OpCopyTiming<T> {
+    /// The operation being announced when the copy was queued, counted from the pass's
+    /// first; the number of operations the pass announced for a copy queued as it ended.
+    during: usize,
+    /// The operation the pages are for, counted the same way. An operation of the next
+    /// pass counts on from one past this pass's number of operations.
+    for_op: u64,
+    /// Queued before the operation that reads the pages was announced.
+    ahead: bool,
+    block: u32,
+    bytes: usize,
+    pinned: bool,
+    /// The operation whose work the copy stream was told to wait for before the run of
+    /// pages this copy is part of.
+    wait: Option<u32>,
+    /// Host milliseconds since the pass began: when the host was asked for the bytes, when
+    /// the copy call was made and when it returned.
+    host_asked: f64,
+    host_in: f64,
+    host_out: f64,
+    /// On the copy stream, before and after the copy.
+    began: Option<T>,
+    ended: Option<T>,
+}
+
+/// A finished pass streamed by operation, with device times read back.
+#[cfg_attr(not(test), allow(dead_code))]
+struct OpPassReport {
+    ops: Vec<OpTiming<f32>>,
+    copies: Vec<OpCopyTiming<f32>>,
+    followed: bool,
+    /// What `unpinned_h2d_path_counts` counted during the pass.
+    unpinned: [u64; 5],
+}
+
+/// The run of pages a copy call is part of: the position its pages are claimed for in the
+/// sequence of all announcements, whether it is queued ahead, its block, and the operation
+/// the copy stream was told to wait for.
+#[derive(Clone, Copy)]
+struct OpCopyRun {
+    claim: u64,
+    ahead: bool,
+    block: usize,
+    wait: Option<u32>,
+}
+
+/// What marks one copy call for `OpPassTiming::copy_ends`.
+struct OpCopyMark {
+    run: OpCopyRun,
+    host_asked: f64,
+    host_in: f64,
+    began: Option<usize>,
+}
+
+/// Under `DK_ARENA_PASS_TIMING=1` with `DK_ARENA_TRACE=1`: what each pass streamed by
+/// operation queued, when the host queued it and when the device ran it. Device times are
+/// those of timed events, read at the trace's own wait for the device at the end of the
+/// pass, so no copy and no operation waits for them.
+struct OpPassTiming {
+    events: Vec<GpuEvent>,
+    used: usize,
+    active: bool,
+    began: Option<usize>,
+    host_began: std::time::Instant,
+    began_unix_ms: u128,
+    pass: u32,
+    /// Position of the pass's first announcement in the sequence of all announcements.
+    pass_abs: u64,
+    /// What `during` is for a copy queued now.
+    at: usize,
+    /// The pass announced what the pass before it did, in the same order.
+    followed: bool,
+    ops: Vec<OpTiming<usize>>,
+    copies: Vec<OpCopyTiming<usize>>,
+    /// Host milliseconds since the pass began when its last work had been queued, before
+    /// the trace waits for the device.
+    host_all_queued: f64,
+    unpinned_before: [u64; 5],
+    last: Option<OpPassReport>,
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+impl OpPassTiming {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            used: 0,
+            active: false,
+            began: None,
+            host_began: std::time::Instant::now(),
+            began_unix_ms: 0,
+            pass: 0,
+            pass_abs: 0,
+            at: 0,
+            followed: false,
+            ops: Vec::new(),
+            copies: Vec::new(),
+            host_all_queued: 0.0,
+            unpinned_before: [0; 5],
+            last: None,
+        }
+    }
+
+    fn from_env() -> Option<std::cell::RefCell<Self>> {
+        if std::env::var("DK_ARENA_PASS_TIMING").as_deref() != Ok("1")
+            || std::env::var("DK_ARENA_TRACE").as_deref() != Ok("1")
+        {
+            return None;
+        }
+        // Said once an arena: which library is timing its passes.
+        let library = std::fs::read_to_string("/proc/self/maps")
+            .ok()
+            .and_then(|maps| {
+                maps.lines()
+                    .find(|line| line.contains("dinkster_ffi"))
+                    .and_then(|line| line.split_whitespace().last().map(str::to_owned))
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+        eprintln!("weight arena timing: on, library {library}");
+        Some(std::cell::RefCell::new(Self::new()))
+    }
+
+    fn ms(&self) -> f64 {
+        self.host_began.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Records a timed event on `stream`. `None` when the device has none to give.
+    fn stamp(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void) -> Option<usize> {
+        if self.used == self.events.len() {
+            self.events
+                .push(GpuEvent::new_timed_on(backend).ok().flatten()?);
+        }
+        self.events[self.used].record(stream).ok()?;
+        self.used += 1;
+        Some(self.used - 1)
+    }
+
+    /// A pass begins with nothing queued on the device and the copy stream idle.
+    fn begin(&mut self, backend: &Arc<CudaBackend>, pass_abs: u64) {
+        self.used = 0;
+        self.ops.clear();
+        self.copies.clear();
+        self.pass += 1;
+        self.pass_abs = pass_abs;
+        self.at = 0;
+        self.unpinned_before = dinkster_hal::unpinned_h2d_path_counts();
+        self.began = self.stamp(backend, backend.dma_stream());
+        self.host_began = std::time::Instant::now();
+        self.began_unix_ms = unix_ms();
+        self.active = true;
+    }
+
+    /// The work of the operation announced last is queued: `stream` reaches this once it
+    /// is done.
+    fn closed(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void) {
+        let now = self.ms();
+        let ended = self.stamp(backend, stream);
+        if let Some(row) = self.ops.last_mut() {
+            row.host_closed = Some(now);
+            row.ended = ended;
+        }
+    }
+
+    fn announced(&mut self, block: usize, p0: usize, p1: usize) {
+        self.at = self.ops.len();
+        self.ops.push(OpTiming {
+            block: block as u32,
+            p0: p0 as u32,
+            p1: p1 as u32,
+            host_in: self.ms(),
+            host_filled: None,
+            host_out: None,
+            host_closed: None,
+            ready: None,
+            dispatch: None,
+            ended: None,
+        });
+    }
+
+    /// The copies of the announced operation's own pages are queued and `stream` waits for
+    /// them.
+    fn filled(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void) {
+        let now = self.ms();
+        let ready = self.stamp(backend, stream);
+        if let Some(row) = self.ops.last_mut() {
+            row.host_filled = Some(now);
+            row.ready = ready;
+        }
+    }
+
+    /// Copying ahead has returned: the caller queues the announced operation's work next.
+    fn copied_ahead(&mut self, backend: &Arc<CudaBackend>, stream: *mut c_void) {
+        let now = self.ms();
+        let dispatch = self.stamp(backend, stream);
+        if let Some(row) = self.ops.last_mut() {
+            row.host_out = Some(now);
+            row.dispatch = dispatch;
+        }
+    }
+
+    /// The pass has announced its last operation; copies queued from here on are for the
+    /// next pass.
+    fn ending(&mut self, followed: bool) {
+        self.at = self.ops.len();
+        self.followed = followed;
+    }
+
+    fn copy_begins(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        run: OpCopyRun,
+        host_asked: f64,
+    ) -> OpCopyMark {
+        let host_in = self.ms();
+        let began = self.stamp(backend, stream);
+        OpCopyMark {
+            run,
+            host_asked,
+            host_in,
+            began,
+        }
+    }
+
+    /// Returns the host time the call returned at, which is when the host is asked for the
+    /// bytes of the next copy of the same run.
+    fn copy_ends(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        stream: *mut c_void,
+        mark: OpCopyMark,
+        bytes: usize,
+        pinned: bool,
+    ) -> f64 {
+        let host_out = self.ms();
+        let ended = self.stamp(backend, stream);
+        self.copies.push(OpCopyTiming {
+            during: self.at,
+            for_op: mark.run.claim.saturating_sub(self.pass_abs),
+            ahead: mark.run.ahead,
+            block: mark.run.block as u32,
+            bytes,
+            pinned,
+            wait: mark.run.wait,
+            host_asked: mark.host_asked,
+            host_in: mark.host_in,
+            host_out,
+            began: mark.began,
+            ended,
+        });
+        host_out
+    }
+
+    fn all_queued(&mut self) {
+        self.host_all_queued = self.ms();
+    }
+
+    /// Says what the pass queued and when, once the device has finished all of it.
+    ///
+    /// The sums are of this one pass. Of the compute stream they are, in device time,
+    /// what it spent waiting for an operation's pages or for the host to announce it, what
+    /// it then spent with those pages there while the host copied ahead, and the rest up to
+    /// the end of each operation's work, which is the work and the host queueing it. Of
+    /// the copy stream they are the device time inside copies, and the time from each copy
+    /// call on the host's clock to the copy's start on the device's, which is the stream
+    /// waiting for work that still reads the pages. Of the host they are the time inside
+    /// copy calls, getting the bytes to copy, and in each announcement its own pages,
+    /// copying ahead, and the caller between announcements.
+    fn report(&mut self, arena: usize, ring_bytes: usize) {
+        self.active = false;
+        let followed = self.followed;
+        let host_ended = self.ms();
+        let events = &self.events;
+        let began = self.began;
+        let at = |event: Option<usize>| -> Option<f32> {
+            events[event?].elapsed_ms_since(&events[began?])
+        };
+        let ops: Vec<OpTiming<f32>> = self
+            .ops
+            .drain(..)
+            .map(|o| OpTiming {
+                block: o.block,
+                p0: o.p0,
+                p1: o.p1,
+                host_in: o.host_in,
+                host_filled: o.host_filled,
+                host_out: o.host_out,
+                host_closed: o.host_closed,
+                ready: at(o.ready),
+                dispatch: at(o.dispatch),
+                ended: at(o.ended),
+            })
+            .collect();
+        let copies: Vec<OpCopyTiming<f32>> = self
+            .copies
+            .drain(..)
+            .map(|c| OpCopyTiming {
+                during: c.during,
+                for_op: c.for_op,
+                ahead: c.ahead,
+                block: c.block,
+                bytes: c.bytes,
+                pinned: c.pinned,
+                wait: c.wait,
+                host_asked: c.host_asked,
+                host_in: c.host_in,
+                host_out: c.host_out,
+                began: at(c.began),
+                ended: at(c.ended),
+            })
+            .collect();
+        let dev = |v: Option<f32>| v.map_or("null".to_owned(), |v| format!("{v:.3}"));
+        let host = |v: Option<f64>| v.map_or("null".to_owned(), |v| format!("{v:.3}"));
+        let sum = |v: Option<f64>| v.map_or("null".to_owned(), |v| format!("{v:.3}"));
+
+        // Sums of the compute stream, each `None` once an event of it was not read back.
+        let mut wait_pages = Some(0f64);
+        let mut idle_ahead = Some(0f64);
+        let mut work = Some(0f64);
+        let mut stream_at = Some(0f32);
+        let (mut host_own, mut host_ahead, mut host_caller) = (0f64, 0f64, 0f64);
+        let mut op_rows = Vec::with_capacity(ops.len());
+        for o in &ops {
+            let span = |a: Option<f32>, b: Option<f32>| Some((b? - a?) as f64);
+            wait_pages = wait_pages.zip(span(stream_at, o.ready)).map(|(s, d)| s + d);
+            idle_ahead = idle_ahead
+                .zip(span(o.ready, o.dispatch))
+                .map(|(s, d)| s + d);
+            work = work.zip(span(o.dispatch, o.ended)).map(|(s, d)| s + d);
+            stream_at = o.ended;
+            if let Some(filled) = o.host_filled {
+                host_own += filled - o.host_in;
+                if let Some(out) = o.host_out {
+                    host_ahead += out - filled;
+                    if let Some(closed) = o.host_closed {
+                        host_caller += closed - out;
+                    }
+                }
+            }
+            op_rows.push(format!(
+                "[{},{},{},{:.3},{},{},{},{},{},{}]",
+                o.block,
+                o.p0,
+                o.p1,
+                o.host_in,
+                host(o.host_filled),
+                host(o.host_out),
+                host(o.host_closed),
+                dev(o.ready),
+                dev(o.dispatch),
+                dev(o.ended)
+            ));
+        }
+        let mut transfer = Some(0f64);
+        let mut copy_waited = Some(0f64);
+        let (mut host_in_copy, mut host_getting) = (0f64, 0f64);
+        let (mut bytes_ahead, mut bytes_late, mut bytes_pinned) = (0usize, 0usize, 0usize);
+        let mut copy_rows = Vec::with_capacity(copies.len());
+        for c in &copies {
+            transfer = transfer
+                .zip(c.began.zip(c.ended))
+                .map(|(s, (b, e))| s + (e - b) as f64);
+            copy_waited = copy_waited
+                .zip(c.began)
+                .map(|(s, b)| s + (b as f64 - c.host_in).max(0.0));
+            host_in_copy += c.host_out - c.host_in;
+            host_getting += c.host_in - c.host_asked;
+            if c.ahead {
+                bytes_ahead += c.bytes;
+            } else {
+                bytes_late += c.bytes;
+            }
+            if c.pinned {
+                bytes_pinned += c.bytes;
+            }
+            copy_rows.push(format!(
+                "[{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{}]",
+                c.during,
+                c.for_op,
+                c.ahead as u8,
+                c.block,
+                c.bytes,
+                c.pinned as u8,
+                c.wait.map_or(-1, |w| w as i64),
+                c.host_asked,
+                c.host_in,
+                c.host_out,
+                dev(c.began),
+                dev(c.ended)
+            ));
+        }
+        let now = dinkster_hal::unpinned_h2d_path_counts();
+        let unpinned: [u64; 5] =
+            std::array::from_fn(|i| now[i].saturating_sub(self.unpinned_before[i]));
+        eprintln!(
+            "weight arena timing: {{\"arena\":{arena},\"pass\":{},\"began_unix_ms\":{},\"followed\":{followed},\"ring_bytes\":{ring_bytes},\"operations\":{},\"copy_calls\":{},\"bytes_ahead\":{bytes_ahead},\"bytes_late\":{bytes_late},\"bytes_pinned\":{bytes_pinned},\"host_all_queued_ms\":{:.3},\"host_ended_ms\":{host_ended:.3},\"compute_wait_pages_ms\":{},\"compute_idle_copy_ahead_ms\":{},\"compute_work_ms\":{},\"copy_transfer_ms\":{},\"copy_waited_ms\":{},\"host_in_copy_ms\":{host_in_copy:.3},\"host_getting_bytes_ms\":{host_getting:.3},\"host_own_pages_ms\":{host_own:.3},\"host_copy_ahead_ms\":{host_ahead:.3},\"host_caller_ms\":{host_caller:.3},\"unpinned_stage_calls\":{},\"unpinned_stage_bytes\":{},\"unpinned_pageable_calls\":{},\"unpinned_pageable_bytes\":{},\"unpinned_stage_waits\":{},\"ops\":[{}],\"copies\":[{}]}}",
+            self.pass,
+            self.began_unix_ms,
+            ops.len(),
+            copies.len(),
+            self.host_all_queued,
+            sum(wait_pages),
+            sum(idle_ahead),
+            sum(work),
+            sum(transfer),
+            sum(copy_waited),
+            unpinned[0],
+            unpinned[1],
+            unpinned[2],
+            unpinned[3],
+            unpinned[4],
+            op_rows.join(","),
+            copy_rows.join(",")
+        );
+        self.last = Some(OpPassReport {
+            ops,
+            copies,
+            followed,
+            unpinned,
+        });
+    }
 }
 
 /// What passes of one shape have measured.
@@ -532,6 +986,7 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
+            op_timing: OpPassTiming::from_env(),
             stage_ceiling: None,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
@@ -1723,6 +2178,7 @@ impl WeightArena {
     /// no ring is behind the tails, and each block's tail is all that its resident part
     /// leaves of it: the caller places again or parks.
     fn apply(&mut self, plan: Plan, avail_bytes: usize) -> std::result::Result<(), Unplaced> {
+        let placing = self.op_timing.is_some().then(std::time::Instant::now);
         let old_res_prefix = self.resident_prefix();
         let old_by_op = self.by_op.is_some();
         let n = self.dev.len();
@@ -1798,6 +2254,16 @@ impl WeightArena {
             self.settle();
             if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
                 self.timing.warmed = false;
+            }
+            if let Some(placing) = placing {
+                // When the placement a pass streamed by operation runs on was done, and how
+                // long it took, so the passes that follow can be set against what ran before.
+                eprintln!(
+                    "weight arena timing: {{\"arena\":{},\"placed_by_operation_ms\":{:.3},\"ended_unix_ms\":{}}}",
+                    self.arena_id,
+                    placing.elapsed().as_secs_f64() * 1e3,
+                    unix_ms()
+                );
             }
             return Ok(());
         }
@@ -2661,6 +3127,7 @@ impl WeightArena {
         op.compute_waited = NONE;
         op.last_compute = NONE;
         op.last_batch = NONE;
+        let pass_abs = op.pass_abs;
         self.pass_open = true;
         let now = std::time::Instant::now();
         self.close_pass_period(now);
@@ -2668,8 +3135,16 @@ impl WeightArena {
         if let Some(t) = &mut self.trace {
             self.backend.sync_all()?;
             *t = std::time::Instant::now();
+            if let Some(timing) = &self.op_timing {
+                timing.borrow_mut().begin(&self.backend, pass_abs);
+            }
         }
         Ok(())
+    }
+
+    /// The timing of the pass under way, when passes streamed by operation are timed.
+    fn op_timed(&self) -> Option<&std::cell::RefCell<OpPassTiming>> {
+        self.op_timing.as_ref().filter(|t| t.borrow().active)
     }
 
     /// Records the completion of the open announcement's work on `compute_stream`.
@@ -2677,6 +3152,10 @@ impl WeightArena {
         if let Some(n) = op.open.take() {
             while op.compute_ev.len() <= n as usize {
                 op.compute_ev.push(GpuEvent::new_on(&self.backend)?);
+            }
+            // Stamped before the event a copy may wait for, so that copy begins after it.
+            if let Some(timing) = self.op_timed() {
+                timing.borrow_mut().closed(&self.backend, compute_stream);
             }
             op.compute_ev[n as usize].record(compute_stream)?;
             op.last_compute = n;
@@ -2757,14 +3236,32 @@ impl WeightArena {
             let from = p * op.small;
             let to = (q * op.small).min(len);
             let mut at = from;
+            let timing = self.op_timed();
+            let run = OpCopyRun {
+                claim,
+                ahead,
+                block: i,
+                wait,
+            };
+            let mut host_asked = timing.map_or(0.0, |t| t.borrow().ms());
             for piece in self.host_slices(i, from, to, None)? {
                 let src = piece.as_slice();
-                self.range.copy_from_host(
-                    self.dev[i].0 + at,
-                    src,
-                    dma_stream,
-                    piece.is_registered(),
-                )?;
+                let pinned = piece.is_registered();
+                let mark = timing.map(|t| {
+                    t.borrow_mut()
+                        .copy_begins(&self.backend, dma_stream, run, host_asked)
+                });
+                self.range
+                    .copy_from_host(self.dev[i].0 + at, src, dma_stream, pinned)?;
+                if let (Some(timing), Some(mark)) = (timing, mark) {
+                    host_asked = timing.borrow_mut().copy_ends(
+                        &self.backend,
+                        dma_stream,
+                        mark,
+                        src.len(),
+                        pinned,
+                    );
+                }
                 at += src.len();
             }
             let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
@@ -2915,12 +3412,19 @@ impl WeightArena {
         }
         op.cur.push(entry);
         op.consumed = op.pass_abs + t as u64;
+        let timing = self.op_timed();
+        if let Some(timing) = timing {
+            timing.borrow_mut().announced(i, p0, p1);
+        }
         let depends = self
             .op_fill(op, i, p0, p1, op.consumed, false)?
             .unwrap_or(NONE);
         if depends != NONE && (op.compute_waited == NONE || depends > op.compute_waited) {
             op.dma_ev[depends as usize].wait_on(compute_stream)?;
             op.compute_waited = depends;
+        }
+        if let Some(timing) = timing {
+            timing.borrow_mut().filled(&self.backend, compute_stream);
         }
         let n = op.anns;
         op.anns += 1;
@@ -2931,13 +3435,22 @@ impl WeightArena {
             }
         }
         op.ahead = op.ahead.max(t + 1);
-        self.op_copy_ahead(op)
+        self.op_copy_ahead(op)?;
+        if let Some(timing) = timing {
+            timing
+                .borrow_mut()
+                .copied_ahead(&self.backend, compute_stream);
+        }
+        Ok(())
     }
 
     /// Ends a pass in which blocks were streamed by operation, once the work that reads the
     /// last block is queued, and starts copying for the next pass.
     fn op_end_pass(&self, op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
         self.op_close(op, compute_stream)?;
+        if let Some(timing) = self.op_timed() {
+            timing.borrow_mut().ending(op.tape_ok);
+        }
         op.pass_abs += op.cur.len() as u64 + 1;
         op.consumed = op.pass_abs;
         op.tape = std::mem::take(&mut op.cur);
@@ -3702,6 +4215,9 @@ impl WeightArena {
             let needed = self.backend.vmm_transient_bytes();
             self.transient = Some(self.transient.map_or(needed, |t| t.max(needed)));
             if let Some(t) = self.trace {
+                if let Some(timing) = self.op_timed() {
+                    timing.borrow_mut().all_queued();
+                }
                 self.backend.sync_all()?;
                 let streamed: usize = self
                     .streamed
@@ -3733,6 +4249,11 @@ impl WeightArena {
                         self.backend.context_growth_bytes()
                     );
                     self.traced_copies = (ahead, late);
+                    if let Some(timing) = self.op_timed() {
+                        timing
+                            .borrow_mut()
+                            .report(self.arena_id, op.ring_pages * op.small);
+                    }
                 }
             }
         }
@@ -4319,5 +4840,269 @@ fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spi
     assert_eq!(spill.1.get(), 1 + SPILL_ROUNDS);
     assert!(!model.arena.is_parked());
     model.run_pass()?;
+    Ok(())
+}
+
+#[cfg(test)]
+impl WeightArena {
+    /// Times passes streamed by operation as `DK_ARENA_PASS_TIMING=1` with
+    /// `DK_ARENA_TRACE=1` does.
+    fn time_op_passes(&mut self) {
+        self.trace = Some(std::time::Instant::now());
+        self.op_timing = Some(std::cell::RefCell::new(OpPassTiming::new()));
+    }
+
+    /// The device times of the last pass streamed by operation, once.
+    fn last_op_pass_report(&self) -> Option<OpPassReport> {
+        self.op_timing.as_ref()?.borrow_mut().last.take()
+    }
+}
+
+/// A timed pass streamed by operation reads back from the device when it began and ended
+/// every copy the pass queued and when each operation's pages were there, when the host had
+/// done copying ahead and when the operation's work was done, without a wait of its own.
+/// On each stream the times follow one another, and nothing ran on the device before the
+/// host queued it. A copy begins after the work it was told to wait for, and an operation's
+/// pages are there after the last copy made for it. The copies carry every byte the
+/// operations read through the ring, each once, whether it was copied when its operation
+/// was announced, ahead of it in the same pass, or as the pass before ended; they are the
+/// bytes the arena counts as copied ahead and late, and those from memory that is not
+/// page-locked are the bytes the device layer counted on its two paths for such memory.
+#[test]
+fn a_timed_pass_by_operation_reads_back_when_the_device_ran_each_copy_and_operation() -> Result<()>
+{
+    // The device runs nothing before the host queues it; the two clocks are set against
+    // each other where the pass begins, to within the time the device takes to run an
+    // event queued on an idle stream.
+    const CLOCKS_AGREE_WITHIN_MS: f64 = 2.0;
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    let mib = 1usize << 20;
+    // Four operations a block and two resident megabytes before them. The ring holds
+    // nearly three operations, so one is copied ahead while another is read.
+    let ops = [
+        (2 * mib, 16 * mib),
+        (16 * mib, 32 * mib),
+        (32 * mib, 48 * mib),
+        (48 * mib, block),
+    ];
+    for i in 0..blocks {
+        let ranges = ops
+            .iter()
+            .map(|&(start, end)| (start, end, false))
+            .collect();
+        model.arena.set_block_ops(i, ranges);
+    }
+    model.arena.resume(block - 1)?;
+    assert!(model.arena.pages_by_op());
+    let small = model.be.vmm_granularity();
+    assert!(ops
+        .iter()
+        .all(|&(start, end)| start % small == 0 && end % small == 0));
+    model.arena.time_op_passes();
+    let wanted_ops: Vec<(usize, usize, usize)> = (0..blocks)
+        .flat_map(|i| ops.iter().map(move |&(start, end)| (i, start, end)))
+        .collect();
+    let count = wanted_ops.len();
+    let stream = model.be.compute_stream();
+
+    // Bytes the pass before copied for each operation of this one.
+    let mut carried = vec![0usize; count];
+    let mut copied_across_blocks = 0usize;
+    for pass in 0..4 {
+        if pass == 2 {
+            // From here on the host may keep what it packs, and pages of a block other
+            // than the one being read can be copied ahead.
+            HostRamPool::global().set_explicit_cap_bytes(None);
+        }
+        let counted = (
+            model.arena.copied_ahead.get(),
+            model.arena.copied_late.get(),
+        );
+        model.arena.begin_pass()?;
+        for i in 0..blocks {
+            let ptr = model.arena.acquire(i, stream)?;
+            for &(start, end) in &ops {
+                model
+                    .arena
+                    .bring_in(ptr.wrapping_byte_add(start), None, stream)?;
+                model.be.sync_compute()?;
+                for at in [start, end - 1] {
+                    let want = if at < block / 2 {
+                        i as u8 + 1
+                    } else {
+                        i as u8 + 0x81
+                    };
+                    let mut back = [0u8; 1];
+                    unsafe {
+                        model
+                            .be
+                            .d2h_copy_sync(&mut back, ptr.wrapping_byte_add(at))?
+                    };
+                    assert_eq!(back, [want], "pass {pass} block {i} at {at}");
+                }
+            }
+            model.arena.done(i, stream)?;
+        }
+        model.arena.end_pass();
+        let report = model
+            .arena
+            .last_op_pass_report()
+            .expect("the pass was timed");
+        assert_eq!(report.followed, pass > 0, "pass {pass}");
+
+        // Every operation in the order announced, with its three times on the compute
+        // stream in order and after the operation before it.
+        let ran: Vec<(usize, usize, usize)> = report
+            .ops
+            .iter()
+            .map(|o| {
+                (
+                    o.block as usize,
+                    o.p0 as usize * small,
+                    o.p1 as usize * small,
+                )
+            })
+            .collect();
+        assert_eq!(ran, wanted_ops, "pass {pass}");
+        let mut stream_at = 0f32;
+        let mut closest = f64::INFINITY;
+        for (n, o) in report.ops.iter().enumerate() {
+            let ready = o.ready.expect("an operation's pages were there");
+            let dispatch = o.dispatch.expect("copying ahead returned");
+            let ended = o.ended.expect("an operation's work ended");
+            assert!(
+                stream_at <= ready && ready <= dispatch && dispatch <= ended,
+                "pass {pass} operation {n}: {stream_at} {ready} {dispatch} {ended}"
+            );
+            stream_at = ended;
+            let filled = o.host_filled.expect("the host queued an operation's pages");
+            let out = o.host_out.expect("the host returned from copying ahead");
+            let closed = o.host_closed.expect("the host queued an operation's work");
+            assert!(
+                o.host_in <= filled && filled <= out && out <= closed,
+                "pass {pass} operation {n}: {} {filled} {out} {closed}",
+                o.host_in
+            );
+            for (device, host) in [(ready, filled), (dispatch, out), (ended, closed)] {
+                closest = closest.min(device as f64 - host);
+                assert!(
+                    device as f64 >= host - CLOCKS_AGREE_WITHIN_MS,
+                    "pass {pass} operation {n}: the device ran at {device} what the host queued at {host}"
+                );
+            }
+        }
+
+        // Every copy began and ended after the copy before it, after the host called for
+        // it and after the work it waited for, and before the operation it was for.
+        let mut copy_at = 0f32;
+        let mut got = std::mem::replace(&mut carried, vec![0usize; count]);
+        let (mut ahead, mut late, mut unpinned) = (0usize, 0usize, 0usize);
+        for (at, c) in report.copies.iter().enumerate() {
+            let (began, ended) = (
+                c.began.expect("a copy began"),
+                c.ended.expect("a copy ended"),
+            );
+            assert!(
+                copy_at <= began && began <= ended,
+                "pass {pass} copy {at}: {copy_at} {began} {ended}"
+            );
+            copy_at = ended;
+            assert!(
+                c.host_asked <= c.host_in && c.host_in <= c.host_out,
+                "pass {pass} copy {at}: {} {} {}",
+                c.host_asked,
+                c.host_in,
+                c.host_out
+            );
+            for (device, host) in [(began, c.host_in), (ended, c.host_out)] {
+                closest = closest.min(device as f64 - host);
+                assert!(
+                    device as f64 >= host - CLOCKS_AGREE_WITHIN_MS,
+                    "pass {pass} copy {at}: the device ran at {device} what the host queued at {host}"
+                );
+            }
+            if let Some(waited) = c.wait {
+                let work_ended = report.ops[waited as usize].ended.unwrap();
+                assert!(
+                    work_ended <= began,
+                    "pass {pass} copy {at}: began at {began}, before operation {waited} ended at {work_ended}"
+                );
+            }
+            assert!(c.during <= count, "pass {pass} copy {at}");
+            let for_op = c.for_op as usize;
+            assert_eq!(c.ahead, for_op != c.during, "pass {pass} copy {at}");
+            if for_op < count {
+                assert!(c.during <= for_op, "pass {pass} copy {at}");
+                assert_eq!(
+                    c.block as usize, wanted_ops[for_op].0,
+                    "pass {pass} copy {at}"
+                );
+                let ready = report.ops[for_op].ready.unwrap();
+                assert!(
+                    ended <= ready,
+                    "pass {pass} copy {at}: ended at {ended}, after operation {for_op} had its pages at {ready}"
+                );
+                got[for_op] += c.bytes;
+            } else {
+                // For the next pass, which counts on from one past this pass's operations.
+                let next = for_op - count - 1;
+                assert_eq!(
+                    c.block as usize, wanted_ops[next].0,
+                    "pass {pass} copy {at}"
+                );
+                carried[next] += c.bytes;
+            }
+            if c.during < count && c.block as usize != wanted_ops[c.during].0 {
+                copied_across_blocks += c.bytes;
+            }
+            if c.ahead {
+                ahead += c.bytes;
+            } else {
+                late += c.bytes;
+            }
+            if !c.pinned {
+                unpinned += c.bytes;
+            }
+        }
+        let wanted_bytes: Vec<usize> = wanted_ops
+            .iter()
+            .map(|&(_, start, end)| end - start)
+            .collect();
+        assert_eq!(got, wanted_bytes, "pass {pass}");
+        assert_eq!(
+            (ahead, late),
+            (
+                model.arena.copied_ahead.get() - counted.0,
+                model.arena.copied_late.get() - counted.1
+            ),
+            "pass {pass}"
+        );
+        // A pass that follows the one before copies each block's later operations ahead.
+        assert_eq!(ahead > 0, pass > 0, "pass {pass}");
+        // The first pass also copies each block's resident pages, which no operation reads.
+        let counted_unpinned = (report.unpinned[1] + report.unpinned[3]) as usize;
+        if pass == 0 {
+            assert!(
+                unpinned <= counted_unpinned,
+                "pass {pass}: {unpinned} {counted_unpinned}"
+            );
+        } else {
+            assert_eq!(unpinned, counted_unpinned, "pass {pass}");
+        }
+        eprintln!(
+            "timed pass {pass}: {} copies, {} MiB ahead, {} MiB late, {} MiB not page-locked, {} MiB for the next pass, {} MiB ahead across blocks so far; the device ran nothing sooner than {closest:.3} ms after the host queued it; device paths {:?}",
+            report.copies.len(),
+            ahead >> 20,
+            late >> 20,
+            unpinned >> 20,
+            carried.iter().sum::<usize>() >> 20,
+            copied_across_blocks >> 20,
+            report.unpinned
+        );
+    }
     Ok(())
 }
