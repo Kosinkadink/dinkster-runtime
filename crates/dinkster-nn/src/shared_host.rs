@@ -2836,16 +2836,20 @@ mod tests {
         let control = load("test.control", usize::MAX);
         let host = control.shared_host_weights().unwrap();
         assert_eq!((base_host.held_host_bytes(), host.held_host_bytes()), (2 * block, 0));
-        drop(reading);
         let staging = Mutex::new(None);
-        let mut uploaded = Vec::new();
-        let rest = host.staged_slices(0, 0, block, &staging, Keep::Streamed, Some(&mut |bytes| {
-            uploaded.extend_from_slice(bytes);
-            Ok(())
-        })).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(uploaded, reference[0]);
-        assert_eq!((base_host.held_host_bytes(), host.held_host_bytes()), (2 * block, 0));
+        let read_through = |i: usize| {
+            let mut uploaded = Vec::new();
+            let rest = host.staged_slices(i, 0, block, &staging, Keep::Streamed, Some(&mut |bytes| {
+                uploaded.extend_from_slice(bytes);
+                Ok(())
+            })).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(uploaded, reference[i]);
+            assert_eq!((base_host.held_host_bytes(), host.held_host_bytes()), (2 * block, 0));
+        };
+        read_through(2);
+        drop(reading);
+        read_through(0);
         // The block is still in the buffer it was read into, and is served from there.
         let staged = host.staged_slices(0, 0, block, &staging, Keep::Streamed, None).unwrap();
         assert_eq!(staged[0].as_slice(), reference[0]);
@@ -3295,6 +3299,102 @@ mod tests {
         assert_eq!(pass(&mut mixed), 0);
         drop((mixed, watch));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A managed load that was to leave device memory free for its workspace leaves it
+    /// once. Weights placed before a workspace is mapped leave it that room. Weights first
+    /// used in a pass on an execution context, which maps its workspace before they are
+    /// placed, take everything beside it, then and when they next come back to the
+    /// device. That first pass reads the checkpoint once.
+    #[test]
+    fn a_managed_load_first_used_in_a_context_pass_takes_the_room_beside_its_workspace() {
+        use std::ffi::c_void;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.require_host_grants();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (mib, blocks) = (1usize << 20, 6usize);
+        let (len, workspace) = (32 * mib, 64 * mib);
+        let ckpt = make_temp_ckpt("context_pass", blocks, len, 0x5c);
+        let mut ctx = crate::ExecutionContext::new_lane(&be).unwrap();
+        let (base, budget) = (be.allocated_vram_bytes(), be.vram_budget_bytes());
+        let weights = blocks * len;
+        let load = |key| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, &ckpt, key, &vec![len; blocks], workspace, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        // Room for the weights and half of what the load is to leave free. Weights placed
+        // before a workspace is mapped leave it all of that.
+        be.set_budget_bytes(base + weights + workspace / 2);
+        let mut early = load("test.context_pass.early");
+        place(&mut early);
+        assert!(early.num_resident() < blocks && be.free_device_bytes() >= workspace);
+        drop(early);
+        // The same and room for the workspace.
+        be.set_budget_bytes(base + weights + workspace + workspace / 2);
+        let mut model = load("test.context_pass");
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        assert_eq!((copied(), model.mapped_vmm_bytes(), model.is_parked()), (0, 0, true));
+        let packed: Vec<u8> = (0..blocks)
+            .flat_map(|i| (0..len).map(move |j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x5c))
+            .collect();
+        let mut back = PinnedHostBuffer::alloc(blocks * len).unwrap();
+        // Runs a pass that reads every block back through the workspace. Returns the
+        // checkpoint bytes read and whether the pass found every block on the device.
+        let mut pass = |model: &BlockStreamer, ctx: &mut crate::ExecutionContext| -> (usize, bool) {
+            let start = copied();
+            let guard = model.enter_context_pass(ctx, workspace).unwrap();
+            let whole = guard.is_parallel_resident();
+            let scratch = ctx.ws.ptr_offset(0);
+            let dst = back.as_mut_slice().as_mut_ptr() as usize;
+            model
+                .run_all_in_context_pass(&guard, ctx, None, |i, ptr, be| {
+                    let stream = be.compute_stream();
+                    unsafe { dinkster_hal::d2d_copy_async(scratch, ptr, len, stream)? };
+                    let copy = unsafe {
+                        (be.hal_vtable().memcpy_d2h_async)(
+                            (dst + i * len) as *mut c_void,
+                            scratch as *const c_void,
+                            len,
+                            stream,
+                        )
+                    };
+                    assert_eq!(copy, 0);
+                    Ok(())
+                })
+                .unwrap();
+            guard.finish_pass(ctx).unwrap();
+            ctx.backend().sync_all().unwrap();
+            assert!(back.as_slice()[..blocks * len] == packed[..], "a block read back wrong");
+            (copied() - start, whole)
+        };
+        let held = |model: &BlockStreamer, ctx: &crate::ExecutionContext| {
+            (model.mapped_vmm_bytes(), ctx.ws.mapped_bytes(), be.allocated_vram_bytes() - base)
+        };
+        assert_eq!(pass(&model, &mut ctx), (weights, false));
+        assert_eq!(held(&model, &ctx), (weights, workspace, weights + workspace));
+        assert_eq!(pass(&model, &mut ctx), (0, true));
+        drop(pass);
+        model.park_to_pinned_host().unwrap();
+        model.resume_from_pinned_host(0).unwrap();
+        assert_eq!(model.num_resident(), blocks);
+        assert_eq!(held(&model, &ctx), (weights, workspace, weights + workspace));
+        drop((model, watch, ctx));
+        be.set_budget_bytes(budget);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
     /// A model that was left in its checkpoint while the device held it whole, and is then
