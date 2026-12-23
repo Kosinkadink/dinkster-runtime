@@ -2124,6 +2124,127 @@ mod tests {
         }
     }
 
+    /// The address of the function called `name`, which ends in a zero byte, in the driver
+    /// library a device backend runs on. `None` where that library is not to be found.
+    /// The tests call the driver themselves for what no backend has a use for.
+    #[cfg(unix)]
+    fn driver_function(name: &[u8]) -> Option<*mut c_void> {
+        use std::os::raw::c_char;
+        extern "C" {
+            fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        const RTLD_NOW: i32 = 2;
+        let lib = unsafe { dlopen(b"libcuda.so.1\0".as_ptr() as *const c_char, RTLD_NOW) };
+        if lib.is_null() {
+            return None;
+        }
+        let at = unsafe { dlsym(lib, name.as_ptr() as *const c_char) };
+        (!at.is_null()).then_some(at)
+    }
+
+    #[cfg(windows)]
+    fn driver_function(name: &[u8]) -> Option<*mut c_void> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        }
+        let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+        if lib.is_null() {
+            return None;
+        }
+        let at = unsafe { GetProcAddress(lib, name.as_ptr()) };
+        (!at.is_null()).then_some(at)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn driver_function(_name: &[u8]) -> Option<*mut c_void> {
+        None
+    }
+
+    /// A test's hold on a device stream: a host function queued on the stream that does
+    /// not return until the test lets it, so that what is queued behind it stays queued.
+    /// Owned by the stream's queue and by the test, whichever lets go last. Dropping it
+    /// lets the stream run on.
+    struct StreamHold(Arc<StreamHoldState>);
+
+    #[derive(Default)]
+    struct StreamHoldState {
+        at: Mutex<StreamHoldAt>,
+        moved: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct StreamHoldAt {
+        reached: bool,
+        released: bool,
+        returned: bool,
+    }
+
+    /// A hold that nothing releases ends by itself, so a test that goes wrong under one
+    /// fails where it would hang. A test that passes never waits this long for anything.
+    const STREAM_HOLD_ENDS_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+    extern "system" fn stream_hold_run(queued: *mut c_void) {
+        let hold = unsafe { Arc::from_raw(queued as *const StreamHoldState) };
+        let mut at = hold.at.lock().unwrap();
+        at.reached = true;
+        hold.moved.notify_all();
+        let (mut at, _) = hold
+            .moved
+            .wait_timeout_while(at, STREAM_HOLD_ENDS_AFTER, |at| !at.released)
+            .unwrap();
+        at.returned = true;
+    }
+
+    impl StreamHold {
+        /// Holds `stream`, one of `be`'s, a backend on a device of the driver's. Returns
+        /// once the stream has run everything queued on it before and stands in the hold.
+        /// `None` when the hold could not be queued or was not reached.
+        fn on(be: &CudaBackend, stream: *mut c_void) -> Option<Self> {
+            type Launch = unsafe extern "system" fn(
+                *mut c_void,
+                extern "system" fn(*mut c_void),
+                *mut c_void,
+            ) -> i32;
+            let launch: Launch =
+                unsafe { std::mem::transmute(driver_function(b"cuLaunchHostFunc\0")?) };
+            // The driver takes the stream to be one of the context this thread is in.
+            be.bind_thread();
+            let state = Arc::new(StreamHoldState::default());
+            let queued = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
+            if unsafe { launch(stream, stream_hold_run, queued) } != 0 {
+                drop(unsafe { Arc::from_raw(queued as *const StreamHoldState) });
+                return None;
+            }
+            let reached = {
+                let at = state.at.lock().unwrap();
+                let (mut at, _) = state
+                    .moved
+                    .wait_timeout_while(at, STREAM_HOLD_ENDS_AFTER, |at| !at.reached)
+                    .unwrap();
+                at.released = !at.reached;
+                at.reached
+            };
+            reached.then_some(Self(state))
+        }
+
+        /// Whether the stream still stands in the hold: nothing queued on it since the
+        /// hold was made has started.
+        fn holds(&self) -> bool {
+            let at = self.0.at.lock().unwrap();
+            at.reached && !at.returned
+        }
+    }
+
+    impl Drop for StreamHold {
+        fn drop(&mut self) {
+            self.0.at.lock().unwrap().released = true;
+            self.0.moved.notify_all();
+        }
+    }
+
     /// What `is_read_again` answers for every checkpoint: whether the tests' checkpoints
     /// count as being on storage confirmed fast. A test that sets it holds the device
     /// guard, as every test that packs checkpoint blocks does.
@@ -3453,8 +3574,7 @@ mod tests {
         // after everything that waits for that stream when it is dropped, so that the
         // stream runs on first however the test ends.
         let second: BlockStreamer;
-        let hold = be
-            .hold_stream_for_test(be.dma_stream())
+        let hold = StreamHold::on(&be, be.dma_stream())
             .expect("the stream that copies weights to the device could not be held");
         assert!(!queued_from_old());
         // The pass ends by queueing the copy of the first block's half for the next one.

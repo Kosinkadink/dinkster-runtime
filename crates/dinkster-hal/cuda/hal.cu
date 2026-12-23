@@ -1920,69 +1920,6 @@ void dk_cuda_reset_peak(DkCudaContext* ctx) {
 
 void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->compute_stream); }
 void* dk_cuda_dma_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->dma_stream); }
-
-// A test's hold on a stream: a host function queued on the stream that does not return
-// until the test lets it, so that what is queued behind it stays queued. Owned by the
-// stream's queue and by the test, whichever lets go last.
-struct DkStreamHold {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool reached = false;
-    bool released = false;
-    bool returned = false;
-};
-
-// A hold that nothing releases ends by itself, so a test that goes wrong under one fails
-// where it would hang. A test that passes never waits this long for anything.
-static constexpr std::chrono::seconds STREAM_HOLD_ENDS_AFTER{120};
-
-static void CUDA_CB stream_hold_run(void* queued) {
-    std::unique_ptr<std::shared_ptr<DkStreamHold>> own(static_cast<std::shared_ptr<DkStreamHold>*>(queued));
-    DkStreamHold& hold = **own;
-    std::unique_lock<std::mutex> lk(hold.mu);
-    hold.reached = true;
-    hold.cv.notify_all();
-    hold.cv.wait_for(lk, STREAM_HOLD_ENDS_AFTER, [&] { return hold.released; });
-    hold.returned = true;
-}
-
-// Holds `stream` of `ctx`. Returns once the stream has run everything queued before the
-// hold and stands in it, or null when the hold could not be queued or was not reached.
-void* dk_cuda_stream_hold(DkCudaContext* ctx, void* stream) {
-    if (!ctx || !stream) return nullptr;
-    bind_ctx(ctx);
-    auto hold = std::make_shared<DkStreamHold>();
-    auto* queued = new std::shared_ptr<DkStreamHold>(hold);
-    if (cudaLaunchHostFunc(reinterpret_cast<cudaStream_t>(stream), stream_hold_run, queued) != cudaSuccess) {
-        (void)cudaGetLastError();
-        delete queued;
-        return nullptr;
-    }
-    std::unique_lock<std::mutex> lk(hold->mu);
-    if (!hold->cv.wait_for(lk, STREAM_HOLD_ENDS_AFTER, [&] { return hold->reached; })) {
-        hold->released = true;
-        return nullptr;
-    }
-    lk.unlock();
-    return new std::shared_ptr<DkStreamHold>(hold);
-}
-
-// Whether the stream still stands in `hold`: nothing queued behind it has started.
-int dk_cuda_stream_hold_holds(void* hold) {
-    DkStreamHold& h = **static_cast<std::shared_ptr<DkStreamHold>*>(hold);
-    std::lock_guard<std::mutex> lk(h.mu);
-    return (h.reached && !h.returned) ? 1 : 0;
-}
-
-void dk_cuda_stream_hold_release(void* hold) {
-    std::unique_ptr<std::shared_ptr<DkStreamHold>> own(static_cast<std::shared_ptr<DkStreamHold>*>(hold));
-    {
-        std::lock_guard<std::mutex> lk((*own)->mu);
-        (*own)->released = true;
-    }
-    (*own)->cv.notify_all();
-}
-
 // Sets the workspace library calls on this context use, `lt_workspace_bytes` long. The
 // caller owns it and keeps it alive until the context is destroyed.
 int dk_cuda_set_lt_workspace(DkCudaContext* ctx, void* ptr) {
