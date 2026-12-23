@@ -86,21 +86,24 @@ struct Plan {
     by_op: bool,
 }
 
-/// Which of the blocks of `caps` bytes stay on the device whole in `room` bytes when
-/// they are taken in `order` and each stays if it still fits.
-fn whole_blocks_in(
+/// The ring pages each block's tail takes when the blocks of `caps` bytes are taken in
+/// `order` and each stays on the device whole while it still fits in `room` bytes: none
+/// for a block that stays, and the block whole in pages of `page` bytes for the others.
+fn tails_of_blocks_without_room(
     caps: &[usize],
+    page: usize,
     order: impl Iterator<Item = usize>,
     mut room: usize,
-) -> Vec<bool> {
-    let mut whole = vec![false; caps.len()];
+) -> Vec<usize> {
+    let mut tail_pages = vec![0; caps.len()];
     for i in order {
         if caps[i] <= room {
             room -= caps[i];
-            whole[i] = true;
+        } else {
+            tail_pages[i] = caps[i].div_ceil(page);
         }
     }
-    whole
+    tail_pages
 }
 
 /// The device memory a model that holds `held` of its `total` bytes takes in all when
@@ -125,10 +128,28 @@ fn grown_bytes(
     (target > held).then_some(target)
 }
 
-/// Whether a placement that keeps `planned` bytes of each block resident leaves every
-/// block at least the `resident` bytes it has.
-fn keeps_what_is_resident(resident: &[usize], planned: &[usize]) -> bool {
-    resident.iter().zip(planned).all(|(&has, &keeps)| keeps >= has)
+/// Whether a reading of `now_unused` free bytes shows less than `pre_unused` free bytes
+/// and a release of `freed` leave. What the process may map is never more than
+/// `budget_left` of its own budget, so a reading that budget bounds is not short.
+pub(crate) fn reading_short_of_release(
+    pre_unused: usize,
+    freed: usize,
+    budget_left: usize,
+    now_unused: usize,
+) -> bool {
+    freed > 0 && now_unused < pre_unused.saturating_add(freed).min(budget_left)
+}
+
+/// Whether a model placed a moment ago grows at once into a placement that keeps
+/// `planned` bytes of each block resident where it has `resident`. Not when the device
+/// `refused` part of the placement: the growth would ask it for that memory again. Not
+/// when a block would keep less than it has: that block would be read again.
+fn grows_at_once(
+    refused: bool,
+    resident: &[usize],
+    planned: impl Iterator<Item = usize>,
+) -> bool {
+    !refused && resident.iter().zip(planned).all(|(&has, keeps)| keeps >= has)
 }
 
 const NONE: u32 = u32::MAX;
@@ -285,6 +306,8 @@ pub(crate) struct WeightArena {
     traced_copies: (usize, usize),
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
+    /// The device refused part of the last placement, which was then made smaller.
+    placed_after_refusal: bool,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
     linear_scratch_shapes: Vec<(u32, u32, u8)>,
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
@@ -578,6 +601,7 @@ impl WeightArena {
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
             stage_ceiling: None,
+            placed_after_refusal: false,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
             static_lora: None,
@@ -871,10 +895,12 @@ impl WeightArena {
                 let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
                     self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
                 });
-                let whole = whole_blocks_in(&self.caps, missing.into_iter().chain(cached), room);
-                let tail_pages = (0..n)
-                    .map(|i| if whole[i] { 0 } else { self.max_tail_pages(i) })
-                    .collect();
+                let tail_pages = tails_of_blocks_without_room(
+                    &self.caps,
+                    self.page,
+                    missing.into_iter().chain(cached),
+                    room,
+                );
                 return Ok(Plan { tail_pages, ring_pages, by_op: false });
             }
         }
@@ -1629,6 +1655,7 @@ impl WeightArena {
             let fail_used = dinkster_hal::pool::take_elastic_fail_used_bytes();
             let unplaced = match moved {
                 Ok(()) => {
+                    self.placed_after_refusal = attempt > 0;
                     if attempt > 0 {
                         // What is resident changed by way of a placement that was refused.
                         self.timing.warmed = false;
@@ -2092,6 +2119,11 @@ impl WeightArena {
         unused: usize,
         keep_free: usize,
     ) -> Option<usize> {
+        self.planned_growth(unused, keep_free).map(|(target, _)| target)
+    }
+
+    /// The memory `growth_target_with_unused` takes and the placement that makes of it.
+    fn planned_growth(&self, unused: usize, keep_free: usize) -> Option<(usize, Plan)> {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
@@ -2121,15 +2153,16 @@ impl WeightArena {
         ((self.by_op.is_some() && !plan.by_op)
             || grows_by_op_ring
             || resident > self.prefix.iter().sum())
-        .then_some(target)
+        .then_some((target, plan))
     }
 
     /// `growth_target_with_unused` for a model that was placed a moment ago from a reading
     /// of free memory that showed less than other holders had just given back, with
     /// `unused` read now that the placement is done. Nothing is credited: only memory the
-    /// device now reports free is taken, so memory another process took stays with it. The
-    /// growth is taken only when every block keeps what it has resident, so that no block
-    /// placed a moment ago is read a second time.
+    /// device now reports free is taken, so memory another process took stays with it. A
+    /// model whose placement the device refused in part stays as it is, as does one that
+    /// streams by operation, and the growth is taken only when every block keeps what it
+    /// has resident, so that no block placed a moment ago is read a second time.
     pub(crate) fn growth_target_after_short_reclaim(
         &self,
         unused: usize,
@@ -2138,12 +2171,10 @@ impl WeightArena {
         if self.by_op.is_some() {
             return None;
         }
-        let target = self.growth_target_with_unused(unused, keep_free)?;
-        let plan = self.plan(target).ok()?;
-        let planned: Vec<usize> = (0..self.dev.len())
-            .map(|i| self.prefix_for(i, plan.tail_pages[i]))
-            .collect();
-        (!plan.by_op && keeps_what_is_resident(&self.prefix, &planned)).then_some(target)
+        let (target, plan) = self.planned_growth(unused, keep_free)?;
+        let planned = (0..self.dev.len()).map(|i| self.prefix_for(i, plan.tail_pages[i]));
+        (!plan.by_op && grows_at_once(self.placed_after_refusal, &self.prefix, planned))
+            .then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
@@ -4400,7 +4431,8 @@ fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spi
 ///
 /// The second reading is all that is taken: when another process holds what was released
 /// no block is gained, a limit a stage set on the model holds, and so does what the stage
-/// keeps free. A placement that would take a resident block off the device is not made.
+/// keeps free. A model the device refused part of stays as it was placed, and a placement
+/// that would take a resident block off the device is not made.
 #[test]
 fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_then_reports() {
     const CAP: usize = 490_733_568;
@@ -4408,58 +4440,74 @@ fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_the
     const PAGE: usize = 33_554_432;
     let caps = vec![CAP; 50];
     let total: usize = caps.iter().sum();
-    let on_device = |target: usize| whole_blocks_in(&caps, 0..caps.len(), target - RING);
-    let count = |whole: &[bool]| whole.iter().filter(|&&w| w).count();
-    let prefixes = |whole: &[bool]| -> Vec<usize> {
-        whole.iter().map(|&w| if w { CAP } else { 0 }).collect()
+    let tails = |target: usize| {
+        tails_of_blocks_without_room(&caps, PAGE, 0..caps.len(), target - RING)
+    };
+    let whole = |tails: &[usize]| tails.iter().filter(|&&pages| pages == 0).count();
+    let resident = |tails: &[usize]| -> Vec<usize> {
+        tails.iter().map(|&pages| CAP.saturating_sub(pages * PAGE)).collect()
     };
 
-    // The stage turn: 1.99 GB held, 15.6 GB free, 6.6 GB given back, 18.0 GB then read.
-    let (held, free_before, gave, read) =
-        (1_988_100_096usize, 15_621_685_248usize, 6_595_543_040usize, 18_014_507_007usize);
+    // The stage turn: 1.99 GB held, 15.6 GB free, 6.6 GB given back, 18.0 GB then read,
+    // with room for 23.5 GB in the process's budget.
+    let (held, free_before, gave, read, budget_left) = (
+        1_988_100_096usize,
+        15_621_685_248usize,
+        6_595_543_040usize,
+        18_014_507_007usize,
+        23_516_938_240usize,
+    );
+    assert!(reading_short_of_release(free_before, gave, budget_left, read));
+    // A reading that shows the release is not short, nor is one the budget bounds, nor
+    // one that shows less when nothing was given back.
+    assert!(!reading_short_of_release(free_before, gave, budget_left, free_before + gave));
+    let bound = free_before + gave - (1 << 30);
+    assert!(!reading_short_of_release(free_before, gave, bound, bound));
+    assert!(!reading_short_of_release(free_before, 0, budget_left, free_before - 1));
+
     let first = grown_bytes(held, read, 0, 2 * PAGE, total, || None).unwrap();
     assert_eq!(first, 20_002_607_103);
-    let placed = on_device(first);
-    assert_eq!(count(&placed), 38);
+    let placed = tails(first);
+    assert_eq!(whole(&placed), 38);
     let held_placed = 38 * CAP + RING;
     let took = held_placed - held;
 
     // The device reports the release in full.
     let free = free_before + gave - took;
     let second = grown_bytes(held_placed, free, 0, 2 * PAGE, total, || None).unwrap();
-    let grown = on_device(second);
-    assert_eq!(count(&grown), 47);
-    assert!(keeps_what_is_resident(&prefixes(&placed), &prefixes(&grown)));
+    let grown = tails(second);
+    assert_eq!(whole(&grown), 47);
+    assert!(grows_at_once(false, &resident(&placed), resident(&grown).into_iter()));
+    // The device refused part of the placement: it is not asked again at once.
+    assert!(!grows_at_once(true, &resident(&placed), resident(&grown).into_iter()));
 
     // Another process holds what was released: the device reports what the first reading
     // left, and no block is gained.
-    let free = read - took;
-    let same = grown_bytes(held_placed, free, 0, 2 * PAGE, total, || None)
-        .map_or(38, |target| count(&on_device(target)));
+    let same = grown_bytes(held_placed, read - took, 0, 2 * PAGE, total, || None)
+        .map_or(38, |target| whole(&tails(target)));
     assert_eq!(same, 38);
     // Less is free than a growth is worth.
     assert_eq!(grown_bytes(held_placed, 2 * PAGE - 1, 0, 2 * PAGE, total, || None), None);
 
     // The stage holds the model to what it has, or keeps free what the device reports.
-    let free = free_before + gave - took;
     assert_eq!(grown_bytes(held_placed, free, 0, 2 * PAGE, total, || Some(held_placed)), None);
     assert_eq!(grown_bytes(held_placed, free, free, 2 * PAGE, total, || None), None);
     // What the stage keeps free comes off the growth: 3 GiB kept leaves room for 40 blocks.
     let kept = grown_bytes(held_placed, free, 3 << 30, 2 * PAGE, total, || None).unwrap();
-    assert_eq!(count(&on_device(kept)), 40);
+    assert_eq!(whole(&tails(kept)), 40);
 
     // Unequal blocks: more room lets an early large block stay, and a later block that
     // was resident no longer fits. That placement would read the later block again.
     let caps = [5usize, 10, 5, 5];
     let resident_in = |room: usize| -> Vec<usize> {
-        whole_blocks_in(&caps, 0..4, room)
+        tails_of_blocks_without_room(&caps, 1, 0..4, room)
             .iter()
             .zip(caps)
-            .map(|(&w, cap)| if w { cap } else { 0 })
+            .map(|(&pages, cap)| cap - pages)
             .collect()
     };
     let (small, large) = (resident_in(10), resident_in(16));
     assert_eq!(small, [5, 0, 5, 0]);
     assert_eq!(large, [5, 10, 0, 0]);
-    assert!(!keeps_what_is_resident(&small, &large));
+    assert!(!grows_at_once(false, &small, large.into_iter()));
 }

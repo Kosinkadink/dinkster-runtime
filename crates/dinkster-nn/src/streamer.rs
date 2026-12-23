@@ -3353,24 +3353,40 @@ impl BlockStreamer {
             }
             prev_freed = freed;
         }
-        let fell_short = be
-            .pool()
-            .reclaim_fell_short(be, first_unused, freed_in_all, unused);
+        let fell_short = Self::reclaim_fell_short(be, first_unused, freed_in_all, unused);
         (
             Self::choose_resume_avail_on(a, unused, headroom_bytes),
             fell_short,
         )
     }
 
+    /// Whether `now_unused`, read on a discrete Windows (WDDM) device after other holders
+    /// gave back `freed` bytes while `pre_unused` were free, shows less than they gave.
+    /// There the reading is the system's, and the system's budget for the process can stay
+    /// lowered for a moment after memory is released. Another process can also have taken
+    /// the memory, and the reading cannot tell the two apart: it stands, and the placement
+    /// sized by it is followed by `grow_after_short_reclaim`. On other devices the reading
+    /// already counts what was given back.
+    fn reclaim_fell_short(
+        be: &CudaBackend,
+        pre_unused: usize,
+        freed: usize,
+        now_unused: usize,
+    ) -> bool {
+        let budget_left = be
+            .vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes());
+        crate::weight_arena::reading_short_of_release(pre_unused, freed, budget_left, now_unused)
+            && be.pool().is_wddm(be)
+    }
+
     /// Lets `a` take the device memory other holders gave back for it that its placement
-    /// could not count on. A reading of free memory taken right after holders release
-    /// memory can show less than they released: the system's budget for the process stays
-    /// lowered for a moment on Windows, and the placement was sized by that reading. The
-    /// placement has taken its time since, so free memory is read once more here, before
-    /// the model runs, and the model grows into what the device reports, leaving
-    /// `keep_free`. Nothing is assumed of the release: memory another process took is not
-    /// free in the new reading either, and the model stays as it was placed. A model that
-    /// runs one pass a stage has no later pass to grow before.
+    /// could not count on, because the reading it was sized by showed less than they gave
+    /// (`reclaim_fell_short`). The placement has taken its time since, so free memory is
+    /// read once more here, before the model runs, and the model grows into what the
+    /// device reports, leaving `keep_free`. Nothing is assumed of the release: memory
+    /// another process took is not free in the new reading either, and the model stays as
+    /// it was placed. A model that runs one pass a stage has no later pass to grow before.
     fn grow_after_short_reclaim(
         &self,
         be: &CudaBackend,
@@ -3380,7 +3396,9 @@ impl BlockStreamer {
         let unused = be.free_device_bytes();
         if let Some(target) = a.growth_target_after_short_reclaim(unused, keep_free) {
             self.backend.sync_all()?;
-            be.sync_all()?;
+            if !std::ptr::eq(Arc::as_ptr(&self.backend), be) {
+                be.sync_all()?;
+            }
             a.grow_to(target)?;
         }
         Ok(())
@@ -3762,12 +3780,8 @@ impl BlockStreamer {
                             let freed = self.backend.reclaim_vram_to_run(short);
                             let before = unused;
                             unused = Self::post_reclaim_unused(&self.backend, before, freed);
-                            fell_short = self.backend.pool().reclaim_fell_short(
-                                &self.backend,
-                                before,
-                                freed,
-                                unused,
-                            );
+                            fell_short =
+                                Self::reclaim_fell_short(&self.backend, before, freed, unused);
                         }
                         if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                             self.backend.sync_all()?;
@@ -4086,12 +4100,8 @@ impl BlockStreamer {
                                 let freed = ctx.backend().reclaim_vram_to_run(short);
                                 let before = unused;
                                 unused = Self::post_reclaim_unused(ctx.backend(), before, freed);
-                                fell_short = ctx.backend().pool().reclaim_fell_short(
-                                    ctx.backend(),
-                                    before,
-                                    freed,
-                                    unused,
-                                );
+                                fell_short =
+                                    Self::reclaim_fell_short(ctx.backend(), before, freed, unused);
                             }
                             if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                                 self.backend.sync_all()?;

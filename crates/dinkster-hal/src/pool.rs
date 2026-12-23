@@ -246,18 +246,6 @@ fn ctx_key(be: &CudaBackend) -> usize {
     be.ledger_key()
 }
 
-/// Whether a reading of `now_unused` free bytes shows less than `pre_unused` free bytes
-/// and a release of `freed` leave. What the process may map is never more than
-/// `budget_left` of its own budget, so a reading that budget bounds is not short.
-fn reading_shows_less_than_released(
-    pre_unused: usize,
-    freed: usize,
-    budget_left: usize,
-    now_unused: usize,
-) -> bool {
-    freed > 0 && now_unused < pre_unused.saturating_add(freed).min(budget_left)
-}
-
 impl PhysicalVmmPool {
     /// The pool of device `device_ordinal` of `kind`, created on first use.
     pub(crate) fn for_device(kind: BackendKind, device_ordinal: usize) -> Arc<Self> {
@@ -376,25 +364,6 @@ impl PhysicalVmmPool {
                 .saturating_sub(be.allocated_vram_bytes());
             now_free.max(pre_unused.saturating_add(freed).min(budget_left))
         }
-    }
-
-    /// Whether `now_unused`, read with `free_bytes_after_reclaim` after other holders gave
-    /// back `freed` bytes while `pre_unused` were free, shows less than they gave. The
-    /// system's budget for the process can stay lowered for a moment after memory is
-    /// released, and another process can have taken the memory: the reading cannot tell
-    /// the two apart, so it stands, and whoever placed weights by it may read once more
-    /// when the placement is done.
-    pub fn reclaim_fell_short(
-        &self,
-        be: &CudaBackend,
-        pre_unused: usize,
-        freed: usize,
-        now_unused: usize,
-    ) -> bool {
-        let budget_left = be
-            .vram_budget_bytes()
-            .saturating_sub(be.allocated_vram_bytes());
-        reading_shows_less_than_released(pre_unused, freed, budget_left, now_unused)
     }
 
     /// Device memory `be` holds or could take without another process giving way.
@@ -1559,26 +1528,6 @@ mod tests {
         fn owed_after_returning(&self, returned: usize) -> usize {
             self.rules_after_returning(0, returned).2
         }
-    }
-
-    /// Holders gave a model 6.6 GB on a Windows device that had 15.6 GB free and a budget
-    /// with room for 23.5 GB, and the reading right after showed 18.0 GB: 4.2 GB short of
-    /// the release. That reading is short. One that shows the release is not, nor is one
-    /// the process's own budget bounds, nor one taken when nothing was given back.
-    #[test]
-    fn a_reading_that_shows_less_than_holders_gave_back_is_short() {
-        let (free_before, gave, budget_left) =
-            (15_621_685_248usize, 6_595_543_040usize, 23_516_938_240usize);
-        let short = |now| reading_shows_less_than_released(free_before, gave, budget_left, now);
-        assert!(short(18_014_507_007));
-        assert!(short(free_before + gave - 1));
-        assert!(!short(free_before + gave));
-        // All that the budget leaves is free, which is less than the release left.
-        let bound = free_before + gave - (1 << 30);
-        assert!(!reading_shows_less_than_released(free_before, gave, bound, bound));
-        assert!(reading_shows_less_than_released(free_before, gave, bound, bound - 1));
-        // Nothing was given back: less free than before is another's doing.
-        assert!(!reading_shows_less_than_released(free_before, 0, budget_left, free_before - 1));
     }
 
     /// Windows goes on counting device memory in the process's local usage after moving it
