@@ -1907,6 +1907,21 @@ impl<'a> CFGGuider<'a> {
             }
 
             lane_trace::write("denoised", step_idx + step_idx_offset, sigma, sigma_next, &den_v, &den_a);
+            // Lane-only: beside this step, the same model at the same sigma and conditioning
+            // on a recorded state, then once more on this run's own state. Neither result is
+            // used by the solver.
+            if let Some((r_v, r_a)) = lane_trace::replay_state(step_idx + step_idx_offset, x_v.len(), x_a.len()) {
+                let at = step_idx + step_idx_offset;
+                let (p_v, p_a) = self.eval_substage_denoised(
+                    model, &r_v, &r_a, sigma, at, positive, negative, geo, diff_vel_thresh,
+                )?;
+                lane_trace::write("replay_in", at, sigma, sigma_next, &r_v, &r_a);
+                lane_trace::write("replay", at, sigma, sigma_next, &p_v, &p_a);
+                let (s_v, s_a) = self.eval_substage_denoised(
+                    model, &x_v, &x_a, sigma, at, positive, negative, geo, diff_vel_thresh,
+                )?;
+                lane_trace::write("repeat", at, sigma, sigma_next, &s_v, &s_a);
+            }
             if step_idx == 0 {
                 step0_v = den_v.clone();
                 step0_a = den_a.clone();
@@ -3735,5 +3750,26 @@ mod lane_trace {
         if let Err(error) = result {
             eprintln!("lane_trace: {error}");
         }
+    }
+
+    /// A recorded state to evaluate beside step `step`:
+    /// `<temp dir>/lane-h3-replay/x-NN.video.f32` and `x-NN.audio.f32`, raw little-endian
+    /// `f32` in the solver's own layout and scale. `None` when either file is absent. A
+    /// file of another length is refused, with a line in `replay-refused.txt`.
+    pub fn replay_state(step: usize, video_len: usize, audio_len: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        let dir = std::env::temp_dir().join("lane-h3-replay");
+        let read = |role: &str, len: usize| -> Option<Vec<f32>> {
+            let bytes = std::fs::read(dir.join(format!("x-{step:02}.{role}.f32"))).ok()?;
+            if bytes.len() != len * 4 {
+                let line = format!("step {step} {role}: {} bytes, expected {}\n", bytes.len(), len * 4);
+                eprint!("lane_trace: replay refused, {line}");
+                if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("replay-refused.txt")) {
+                    let _ = log.write_all(line.as_bytes());
+                }
+                return None;
+            }
+            Some(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        };
+        Some((read("video", video_len)?, read("audio", audio_len)?))
     }
 }
