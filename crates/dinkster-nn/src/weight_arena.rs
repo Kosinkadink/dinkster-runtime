@@ -209,6 +209,9 @@ struct OpPaging {
     pass_abs: u64,
     consumed: u64,
     ahead: usize,
+    /// The announcement at `ahead` was left uncopied because its copy holds the thread that
+    /// queues it: it is copied once the work of the announcement that is open is queued.
+    held_back: bool,
 }
 
 static NEXT_ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -2377,6 +2380,7 @@ impl WeightArena {
             pass_abs: 1,
             consumed: 1,
             ahead: 0,
+            held_back: false,
         });
         Ok(())
     }
@@ -2892,9 +2896,35 @@ impl WeightArena {
         Ok(Some(depends))
     }
 
+    /// Whether copying pages `p0..p1` of block `i` into the ring holds the thread that
+    /// queues the copy until the device has the bytes.
+    ///
+    /// Under host grants that is a copy from host memory that is not page-locked. Pages in
+    /// page-locked memory are copied without their caller, and without host grants the
+    /// device layer stages a copy from other memory.
+    fn op_copy_holds_caller(&self, op: &OpPaging, i: usize, p0: usize, p1: usize) -> bool {
+        self.backend.requires_host_grants()
+            && (p0..p1).any(|p| {
+                !op.kept[i][p]
+                    && op.content[(op.first[i] + p) % op.ring_pages] != Some((i as u32, p as u32))
+            })
+            && !self.host.holds_range_registered(
+                i,
+                p0 * op.small,
+                (p1 * op.small).min(self.dev[i].1),
+            )
+    }
+
     /// Copies ahead the pages of the announcements `tape` says come next, for as long as
     /// the ring has pages no pending announcement needs.
-    fn op_copy_ahead(&self, op: &mut OpPaging) -> Result<()> {
+    ///
+    /// A copy that holds the thread that queues it is made only with `holding`. Made while
+    /// an announcement is open, it would keep that announcement's work from being queued
+    /// until the device has the bytes of later ones, and the device would have nothing to
+    /// run beside the copy. Without `holding` the first such announcement and those after
+    /// it are left, and `op.held_back` says so.
+    fn op_copy_ahead(&self, op: &mut OpPaging, holding: bool) -> Result<()> {
+        op.held_back = false;
         while op.tape_ok && op.ahead < op.tape.len() {
             let (i, p0, p1) = op.tape[op.ahead];
             // A cache hit can overlap the current block without displacing its staging buffer.
@@ -2902,6 +2932,10 @@ impl WeightArena {
                 && op.cur.last().map(|r| r.0) != Some(i)
                 && !self.host.holds_range(i as usize, p0 as usize * op.small, p1 as usize * op.small)
             {
+                break;
+            }
+            if !holding && self.op_copy_holds_caller(op, i as usize, p0 as usize, p1 as usize) {
+                op.held_back = true;
                 break;
             }
             let claim = op.pass_abs + op.ahead as u64;
@@ -3012,6 +3046,12 @@ impl WeightArena {
         if op.tape_ok && op.tape.get(t) != Some(&entry) {
             op.tape_ok = false;
         }
+        if op.held_back {
+            // The work of the announcement before this one is queued and runs beside these
+            // copies. They are the ones that announcement left: its pages and those of this
+            // one are not written over, so no copy waits for work queued a moment ago.
+            self.op_copy_ahead(op, true)?;
+        }
         op.cur.push(entry);
         op.consumed = op.pass_abs + t as u64;
         let depends = self
@@ -3030,7 +3070,7 @@ impl WeightArena {
             }
         }
         op.ahead = op.ahead.max(t + 1);
-        self.op_copy_ahead(op)
+        self.op_copy_ahead(op, false)
     }
 
     /// Ends a pass in which blocks were streamed by operation, once the work that reads the
@@ -3042,7 +3082,8 @@ impl WeightArena {
         op.tape = std::mem::take(&mut op.cur);
         op.tape_ok = true;
         op.ahead = 0;
-        self.op_copy_ahead(op)
+        // The last announcement's work is queued: these copies run beside it.
+        self.op_copy_ahead(op, true)
     }
 
     /// Starts a pass over the blocks and starts loading the first tail.
@@ -4225,6 +4266,151 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     assert!(now > stayed, "{now} blocks are resident after {stayed}");
     two_passes(&mut model)?;
     drop(taken);
+    Ok(())
+}
+
+/// A model under host grants streams its operations from host copies that are not
+/// page-locked, which the device copies while the thread that queues the copy waits. Once a
+/// pass has shown the order, the copies for later operations are made after the caller has
+/// queued the work of the operation it announced, and they leave that operation's pages
+/// alone: when an announcement returns, the pages of the operation announced before it are
+/// still in the ring, so no copy was queued behind work the caller had only just queued.
+/// Nothing is copied after the operation that reads it was announced. Both hold when
+/// operations are read again within a block, and in the pass after one that stopped part
+/// way. Every operation's bytes are its own in every pass, read by work queued behind its
+/// announcement and compared once the pass is over, also while the order is new.
+#[test]
+fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() -> Result<()> {
+    use dinkster_hal::VmmAllocation;
+
+    const OP: usize = SourcedBlocks::BLOCK / 4;
+
+    fn ring_holds(arena: &WeightArena, i: usize, from: usize, to: usize) -> bool {
+        let op = arena.by_op.as_ref().unwrap();
+        (from / op.small..to.div_ceil(op.small))
+            .all(|p| op.content[(op.first[i] + p) % op.ring_pages] == Some((i as u32, p as u32)))
+    }
+
+    /// Announces the operations of each block in `order`, `stop_after` of them when the
+    /// pass is to stop part way, and queues behind each the work that reads all of it.
+    /// Returns how many announcements returned with the pages of the operation announced
+    /// before them in the ring, and how many without.
+    fn pass(
+        model: &mut SourcedBlocks,
+        read: &VmmAllocation,
+        order: &[usize],
+        stop_after: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        let block = SourcedBlocks::BLOCK;
+        let stream = model.be.compute_stream();
+        let mut announced: Vec<(usize, usize)> = Vec::new();
+        let (mut still_there, mut written_over) = (0, 0);
+        read.zero_async(stream)?;
+        model.arena.begin_pass()?;
+        'blocks: for i in 0..model.caps.len() {
+            let ptr = model.arena.acquire(i, stream)?;
+            for &k in order {
+                if stop_after == Some(announced.len()) {
+                    break 'blocks;
+                }
+                let at = ptr.wrapping_byte_add(k * OP);
+                model.arena.bring_in(at, None, stream)?;
+                if let Some(&(j, before)) = announced.last().filter(|&&last| last != (i, k)) {
+                    if ring_holds(&model.arena, j, before * OP, (before + 1) * OP) {
+                        still_there += 1;
+                    } else {
+                        written_over += 1;
+                    }
+                }
+                unsafe {
+                    dinkster_hal::d2d_copy_async(
+                        read.ptr_offset(i * block + k * OP),
+                        at,
+                        OP,
+                        stream,
+                    )?
+                };
+                announced.push((i, k));
+            }
+            model.arena.done(i, stream)?;
+        }
+        model.arena.end_pass();
+        model.be.sync_all()?;
+        let mut back = vec![0u8; OP];
+        for &(i, k) in &announced {
+            unsafe {
+                model
+                    .be
+                    .d2h_copy_sync(&mut back, read.ptr_offset(i * block + k * OP))?
+            };
+            let want = if k < 2 { i as u8 + 1 } else { i as u8 + 0x81 };
+            assert!(
+                back.iter().all(|&b| b == want),
+                "operation {k} of block {i}"
+            );
+        }
+        Ok((still_there, written_over))
+    }
+
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    for i in 0..blocks {
+        let ops = (0..4).map(|k| (k * OP, (k + 1) * OP, false)).collect();
+        model.arena.set_block_ops(i, ops);
+    }
+    // The host keeps what it reads, in memory that is not page-locked.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    let read = VmmAllocation::alloc(&model.be, SourcedBlocks::TOTAL)?;
+    // Room for three operations: a ring that holds the one being read, the one before it
+    // and one more.
+    model.arena.resume(3 * OP)?;
+    assert!(model.arena.pages_by_op());
+    {
+        let op = model.arena.by_op.as_ref().unwrap();
+        assert!(op.ring_pages * op.small >= 2 * OP);
+    }
+    // A pass that follows the order of the one before it: no announcement returns with the
+    // pages of the operation before it written over, and nothing is copied late.
+    let follows = |model: &mut SourcedBlocks, order: &[usize]| -> Result<()> {
+        let late = model.arena.bytes_copied_late();
+        let (still_there, written_over) = pass(model, &read, order, None)?;
+        assert_eq!(written_over, 0, "of {}", still_there + written_over);
+        assert!(still_there > 0);
+        assert_eq!(model.arena.bytes_copied_late(), late);
+        Ok(())
+    };
+
+    let in_order = [0usize, 1, 2, 3];
+    pass(&mut model, &read, &in_order, None)?;
+    pass(&mut model, &read, &in_order, None)?;
+    for i in 0..blocks {
+        assert!(model.arena.host.holds_range(i, 0, block));
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
+    follows(&mut model, &in_order)?;
+    follows(&mut model, &in_order)?;
+
+    // Two operations of each block read in turn, as a layer pair run a tile of rows at a
+    // time reads its weights.
+    let in_turn = [0usize, 1, 2, 3, 2, 3];
+    pass(&mut model, &read, &in_turn, None)?;
+    follows(&mut model, &in_turn)?;
+    follows(&mut model, &in_turn)?;
+
+    // Another order, and the first one again.
+    let other = [2usize, 0, 3, 1];
+    pass(&mut model, &read, &other, None)?;
+    pass(&mut model, &read, &other, None)?;
+    pass(&mut model, &read, &in_order, None)?;
+    follows(&mut model, &in_order)?;
+
+    // A pass that stops in its second block: the next one starts with no order to follow.
+    pass(&mut model, &read, &in_order, Some(6))?;
+    pass(&mut model, &read, &in_order, None)?;
+    follows(&mut model, &in_order)?;
     Ok(())
 }
 
