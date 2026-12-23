@@ -763,6 +763,12 @@ impl SharedHostWeights {
     /// else holds, when `unheld_only`), waits for the stream and drops them. The buffers
     /// are taken before the wait, so a copy queued during it is in what the stream keeps
     /// next. Returns whether every wait succeeded, and the bytes freed.
+    ///
+    /// A wait binds the calling thread to the stream's backend, and a backend that goes
+    /// here, these weights having been the last to hold it, binds the thread once more as
+    /// it goes. The caller may be anyone the pool asks for host memory, in the middle of
+    /// work on a backend of another kind: its thread is handed back bound to the kind it
+    /// came with.
     fn retire_sources(&self, backend: Option<&CudaBackend>, unheld_only: bool) -> (bool, usize) {
         let taken: Vec<StreamSources> = {
             let mut sources = self.sources.lock().unwrap();
@@ -797,6 +803,10 @@ impl SharedHostWeights {
             sources.retain(|s| !s.buffers.is_empty());
             taken
         };
+        if taken.is_empty() {
+            return (true, 0);
+        }
+        let came_bound_to = dinkster_hal::active_thread_backend_kind();
         let (mut all_run, mut freed) = (true, 0usize);
         for on_stream in taken {
             if on_stream.wait() {
@@ -810,6 +820,7 @@ impl SharedHostWeights {
                 self.keep_sources(on_stream);
             }
         }
+        dinkster_hal::bind_thread_backend_kind(came_bound_to);
         (all_run, freed)
     }
 
@@ -2245,6 +2256,20 @@ mod tests {
         }
     }
 
+    /// The driver context this thread is in, as an address, and whether work in it can be
+    /// waited for. `None` where there is no driver to ask.
+    fn driver_context_of_this_thread() -> Option<(usize, bool)> {
+        type Current = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+        type Synchronize = unsafe extern "system" fn() -> i32;
+        let current: Current =
+            unsafe { std::mem::transmute(driver_function(b"cuCtxGetCurrent\0")?) };
+        let synchronize: Synchronize =
+            unsafe { std::mem::transmute(driver_function(b"cuCtxSynchronize\0")?) };
+        let mut context = std::ptr::null_mut();
+        (unsafe { current(&mut context) } == 0)
+            .then(|| (context as usize, unsafe { synchronize() } == 0))
+    }
+
     /// What `is_read_again` answers for every checkpoint: whether the tests' checkpoints
     /// count as being on storage confirmed fast. A test that sets it holds the device
     /// guard, as every test that packs checkpoint blocks does.
@@ -3610,6 +3635,108 @@ mod tests {
         assert!(old.upgrade().is_none(), "the replaced half outlived the handle whose copy read it");
         drop(second);
         let _ = std::fs::remove_file(&ckpt);
+    }
+
+    /// A lane's owner lets go of it while the host still keeps a buffer for a copy queued
+    /// on the lane's stream: the host alone holds the lane from then on, and with it the
+    /// device memory of the lane's workspaces. The pool then takes host memory back, on a
+    /// thread that is in the middle of work on the lane's base backend or on a backend of
+    /// another kind. That call returns. The lane has gone by then and its workspaces are
+    /// the device's again, the copy has run from the bytes the buffer held, and the base
+    /// backend's own workspace is as it was. The thread is bound as before: to the kind
+    /// of backend it was working on and, on the base backend, in the same driver context,
+    /// in which work can still be waited for.
+    #[test]
+    fn a_lane_only_the_host_still_holds_goes_when_the_pool_takes_host_memory_back() {
+        use dinkster_hal::{BackendKind, PoolUse, VmmAllocation};
+        use std::time::Duration;
+        const MIB: usize = 1 << 20;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != BackendKind::Cuda {
+            return;
+        }
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let len = 4 * MIB + 512;
+        let (path, host, block) = weights_over_a_checkpoint("source_last_lane", len);
+        // The threads that pack the block are bound to the device: its copy is page-locked.
+        host.attach_backend(&be);
+        let dst = VmmAllocation::alloc(&be, len).unwrap();
+        let (own_at, _) = be.kernel_workspace(2 * MIB).unwrap();
+        let own = (be.workspace_ptr_and_cap(), be.kernel_workspace_mapped_bytes());
+        let in_workspaces = || be.pool().stats().held_for(PoolUse::Library);
+        let mut back = vec![0u8; len];
+
+        for on_the_device in [true, false] {
+            host.ensure_ranges_in_ram(&[(0, 0, len)]).unwrap();
+            assert!(host.holds_range_registered(0, 0, len), "the block's host copy is not page-locked");
+            let without_lane = in_workspaces();
+            let lane = be.create_lane().unwrap();
+            lane.kernel_workspace(16 * MIB).unwrap();
+            let with_lane = in_workspaces();
+            assert!(with_lane >= without_lane + 16 * MIB);
+
+            // As an arena does for a copy on the stream of the pass it is in.
+            unsafe { be.h2d_copy_sync(dst.as_mut_ptr(), &vec![0u8; len]).unwrap() };
+            let piece = host.host_slices(0, 0, len).unwrap().remove(0);
+            {
+                let _queued = host.queueing_from(&lane, lane.compute_stream(), &piece);
+                dst.copy_from_host_async(0, piece.as_slice(), lane.compute_stream()).unwrap();
+            }
+            drop(piece);
+            let gone = Arc::downgrade(&lane);
+            drop(lane);
+            assert_eq!(gone.strong_count(), 1, "the host does not hold the lane it keeps a buffer for");
+            assert_eq!(in_workspaces(), with_lane);
+
+            let (done, returned) = std::sync::mpsc::channel();
+            let base = Arc::clone(&be);
+            let reclaiming = std::thread::spawn(move || {
+                // In the middle of work on the base backend, or on one of another kind.
+                let working_on = if on_the_device {
+                    base
+                } else {
+                    CudaBackend::open_kind(BackendKind::Cpu, 0, 0).unwrap()
+                };
+                working_on.bind_thread();
+                let bound = || (dinkster_hal::active_thread_backend_kind(), driver_context_of_this_thread());
+                let before = bound();
+                let freed = HostRamPool::global().release(usize::MAX >> 1);
+                let _ = done.send((freed, before, bound()));
+            });
+            let (freed, before, after) = returned
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the pool did not come back from taking host memory when the host alone held a lane");
+            reclaiming.join().unwrap();
+
+            assert!(freed >= len && !host.holds_range(0, 0, len), "the host gave up {freed} bytes");
+            assert!(host.sources.lock().unwrap().is_empty());
+            assert_eq!(gone.strong_count(), 0, "the lane outlived the wait for its stream");
+            assert_eq!(in_workspaces(), without_lane, "the lane's workspaces are still held on the device");
+            assert_eq!((be.workspace_ptr_and_cap(), be.kernel_workspace_mapped_bytes()), own);
+            assert_eq!(after.0, before.0, "the thread came back bound to another kind of backend");
+            if on_the_device {
+                let (in_context, waited) = after.1.expect("the driver could not be asked");
+                assert_eq!(before.1, after.1, "the thread came back in another driver context");
+                assert!(in_context != 0 && waited, "the thread's driver context cannot be waited in");
+            } else {
+                assert_eq!(before.0, BackendKind::Cpu);
+            }
+
+            // The copy read what the buffer held, and the base backend's workspace is
+            // still its own to write and read.
+            unsafe { be.d2h_copy_sync(&mut back, dst.as_ptr()).unwrap() };
+            assert!(back == block, "the copy queued on the lane's stream did not read the block");
+            unsafe { be.h2d_copy_sync(own_at, &block[..2 * MIB]).unwrap() };
+            unsafe { be.d2h_copy_sync(&mut back[..2 * MIB], own_at).unwrap() };
+            assert!(back[..2 * MIB] == block[..2 * MIB]);
+        }
+        drop((dst, host));
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A block's host copy that the system has paged out is given up when the pool looks
