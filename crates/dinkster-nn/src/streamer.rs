@@ -1062,10 +1062,25 @@ impl BlockStreamer {
         // A managed load places nothing, here as when the checkpoint is first laid out
         // (`build_paged_inner`): the first pass places the blocks and reads them once.
         let deferred = backend.requires_host_grants();
-        let mut avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
+        let free = backend.free_device_bytes();
+        let mut avail = free.saturating_sub(headroom_bytes);
+        let trace = crate::weight_arena::placement_trace();
+        if trace {
+            arena.trace_placement(format_args!(
+                "load on a shared checkpoint free={free} headroom={headroom_bytes} in={avail} left_to_first_pass={deferred}"
+            ));
+        }
         if !deferred && arena.total_bytes() > avail {
-            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
-            avail = avail.min(backend.free_device_bytes());
+            let asked = arena.total_bytes() - avail;
+            let gave = backend.reclaim_vram(asked, true);
+            avail += gave;
+            let free_after = backend.free_device_bytes();
+            avail = avail.min(free_after);
+            if trace {
+                arena.trace_placement(format_args!(
+                    "load asked={asked} others_gave={gave} free_before={free} free_after={free_after} in={avail}"
+                ));
+            }
         }
         let placed = if deferred {
             arena.defer_placement(headroom_bytes);
@@ -1533,9 +1548,23 @@ impl BlockStreamer {
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;
+        let placement_trace = crate::weight_arena::placement_trace();
+        if placement_trace {
+            arena.trace_placement(format_args!(
+                "load in={avail} host_only={host_only} managed={managed} left_to_first_pass={deferred}"
+            ));
+        }
         if !host_only && !deferred && arena.total_bytes() > avail {
-            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
-            avail = avail.min(backend.free_device_bytes());
+            let asked = arena.total_bytes() - avail;
+            let gave = backend.reclaim_vram(asked, true);
+            avail += gave;
+            let free_after = backend.free_device_bytes();
+            avail = avail.min(free_after);
+            if placement_trace {
+                arena.trace_placement(format_args!(
+                    "load asked={asked} others_gave={gave} free_after={free_after} in={avail}"
+                ));
+            }
         }
         note("making room on the device");
         let is_wddm = backend.pool().is_wddm(backend);
@@ -3329,6 +3358,15 @@ impl BlockStreamer {
     ) -> (usize, bool) {
         let wanted = a.total_bytes().saturating_add(headroom_bytes);
         let is_wddm = be.pool().is_wddm(be);
+        let trace = crate::weight_arena::placement_trace();
+        if trace {
+            a.trace_placement(format_args!(
+                "to come back wanted={} free={} headroom={}",
+                wanted,
+                unused,
+                headroom_bytes
+            ));
+        }
         let mut prev_freed = 0usize;
         let (first_unused, mut freed_in_all) = (unused, 0usize);
         for iter in 0..8 {
@@ -3346,17 +3384,50 @@ impl BlockStreamer {
                 base_short.saturating_add(prev_freed.max(1 << 30))
             };
             let freed = be.reclaim_vram_to_run(ask);
+            let free_before = unused;
             unused = Self::post_reclaim_unused(be, unused, freed);
             freed_in_all = freed_in_all.saturating_add(freed);
+            if trace {
+                a.trace_placement(format_args!(
+                    "to come back ask={} asked={} others_gave={} free_before={} free_after={}",
+                    iter + 1,
+                    ask,
+                    freed,
+                    free_before,
+                    unused
+                ));
+            }
             if freed == 0 || !is_wddm {
                 break;
             }
             prev_freed = freed;
         }
         let fell_short = Self::reclaim_fell_short(be, first_unused, freed_in_all, unused);
-        (
-            Self::choose_resume_avail_on(a, unused, headroom_bytes),
-            fell_short,
+        let avail = Self::choose_resume_avail_on(a, unused, headroom_bytes);
+        if trace {
+            a.trace_placement(format_args!(
+                "to come back free={} placing_in={} free_at_first={} others_gave_in_all={} short_of_release={} {}",
+                unused,
+                avail,
+                first_unused,
+                freed_in_all,
+                fell_short,
+                Self::trace_system_budget(be)
+            ));
+        }
+        (avail, fell_short)
+    }
+
+    /// For the placement trace: the system's budget for the process and what it counts the
+    /// process as using, and what the device ledger leaves of the process's own budget.
+    fn trace_system_budget(be: &CudaBackend) -> String {
+        let telemetry = be.memory_telemetry();
+        format!(
+            "local_budget={} local_usage={} budget_left={}",
+            telemetry.local_budget_bytes,
+            telemetry.local_usage_bytes,
+            be.vram_budget_bytes()
+                .saturating_sub(be.allocated_vram_bytes())
         )
     }
 
@@ -3394,12 +3465,32 @@ impl BlockStreamer {
         keep_free: usize,
     ) -> Result<()> {
         let unused = be.free_device_bytes();
-        if let Some(target) = a.growth_target_after_short_reclaim(unused, keep_free) {
+        let target = a.growth_target_after_short_reclaim(unused, keep_free);
+        let trace = crate::weight_arena::placement_trace();
+        if trace {
+            a.trace_placement(format_args!(
+                "second look free={} keep_free={} held={} whole_blocks={} target={} {}",
+                unused,
+                keep_free,
+                a.held_bytes(),
+                a.num_resident(),
+                target.map_or(-1, |t| t as i64),
+                Self::trace_system_budget(be)
+            ));
+        }
+        if let Some(target) = target {
             self.backend.sync_all()?;
             if !std::ptr::eq(Arc::as_ptr(&self.backend), be) {
                 be.sync_all()?;
             }
             a.grow_to(target)?;
+            if trace {
+                a.trace_placement(format_args!(
+                    "second look grew held={} whole_blocks={}",
+                    a.held_bytes(),
+                    a.num_resident()
+                ));
+            }
         }
         Ok(())
     }
@@ -3430,6 +3521,14 @@ impl BlockStreamer {
             // memory that load was to leave free.
             let deferred = a.take_deferred_headroom();
             let headroom_bytes = headroom_bytes.max(deferred);
+            if crate::weight_arena::placement_trace() {
+                a.trace_placement(format_args!(
+                    "resume asked free={} headroom={} deferred={}",
+                    unused,
+                    headroom_bytes,
+                    deferred
+                ));
+            }
             let (avail, fell_short) =
                 Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
             if let Err(error) = a.resume(avail) {
@@ -3726,7 +3825,16 @@ impl BlockStreamer {
                 let need_idle = pre_def.max(pre_drv);
                 if need_idle > 0 && pool.reclaimable_idle_bytes(&self.backend) > 0 {
                     self.backend.sync_all()?;
-                    let _ = self.backend.reclaim_vram_to_run(need_idle);
+                    let gave = self.backend.reclaim_vram_to_run(need_idle);
+                    if crate::weight_arena::placement_trace() {
+                        a_arc.0.lock().unwrap().trace_placement(format_args!(
+                            "govern idle holders over={} driver_short={} asked={} gave={}",
+                            pre_def,
+                            pre_drv,
+                            need_idle,
+                            gave
+                        ));
+                    }
                 }
             }
             let deficit = pool.pressure_deficit(&self.backend, headroom_bytes);
@@ -3735,9 +3843,26 @@ impl BlockStreamer {
             if stage_switched {
                 a.reset_stage_ceiling();
             }
+            let trace = crate::weight_arena::placement_trace();
+            if trace {
+                a.trace_placement(format_args!(
+                    "govern over={} headroom={} first_of_turn={stage_switched} held={} parked={}",
+                    deficit,
+                    headroom_bytes,
+                    a.held_bytes(),
+                    a.is_parked()
+                ));
+            }
             if !a.is_parked() && pool.is_wddm_vram_clamped(&self.backend) {
                 self.backend.sync_all()?;
                 let clamp_cap = a.held_bytes().saturating_sub(deficit);
+                if trace {
+                    a.trace_placement(format_args!(
+                        "govern owes on the system's count: give back over={} or leave and come back in at most {}",
+                        deficit,
+                        clamp_cap
+                    ));
+                }
                 // The model gives back what is owed, held over the WDDM budget or moved to
                 // shared memory, and keeps the rest of its blocks where they are. It leaves
                 // the device whole, and comes back into what the device then has, only
@@ -3749,6 +3874,14 @@ impl BlockStreamer {
                         Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
                     if a.can_run_in(avail.min(clamp_cap)) {
                         avail = avail.min(clamp_cap);
+                    }
+                    if trace {
+                        a.trace_placement(format_args!(
+                            "govern left whole free={} cap={} placing_in={}",
+                            unused,
+                            clamp_cap,
+                            avail
+                        ));
                     }
                     a.resume(avail)?;
                 }
@@ -3782,6 +3915,17 @@ impl BlockStreamer {
                             unused = Self::post_reclaim_unused(&self.backend, before, freed);
                             fell_short =
                                 Self::reclaim_fell_short(&self.backend, before, freed, unused);
+                            if trace {
+                                a.trace_placement(format_args!(
+                                    "govern stage turn asked={} others_gave={} free_before={} free_after={} short_of_release={} {}",
+                                    short,
+                                    freed,
+                                    before,
+                                    unused,
+                                    fell_short,
+                                    Self::trace_system_budget(&self.backend)
+                                ));
+                            }
                         }
                         if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                             self.backend.sync_all()?;
@@ -3819,6 +3963,13 @@ impl BlockStreamer {
                 let unused = self.backend.free_device_bytes();
                 let (avail, _) =
                     Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
+                if trace {
+                    a.trace_placement(format_args!(
+                        "govern left whole before a pass free={} placing_in={}",
+                        unused,
+                        avail
+                    ));
+                }
                 a.resume(avail)?;
                 a.latch_stage_ceiling();
             }
@@ -4049,7 +4200,16 @@ impl BlockStreamer {
             if need_idle > 0 && pool.reclaimable_idle_bytes(ctx.backend()) > 0 {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
-                let _ = ctx.backend().reclaim_vram_to_run(need_idle);
+                let gave = ctx.backend().reclaim_vram_to_run(need_idle);
+                if crate::weight_arena::placement_trace() {
+                    a_arc.0.lock().unwrap().trace_placement(format_args!(
+                        "pass idle holders over={} driver_short={} asked={} gave={}",
+                        pre_def,
+                        pre_drv,
+                        need_idle,
+                        gave
+                    ));
+                }
             }
         }
         let ws_ptr = ctx.fit_workspace(ws_bytes)?;
@@ -4064,6 +4224,16 @@ impl BlockStreamer {
             let mut a = a_arc.0.lock().unwrap();
             let mut clamp_cap: Option<usize> = None;
             let was_parked = a.is_parked();
+            let trace = crate::weight_arena::placement_trace();
+            if trace {
+                a.trace_placement(format_args!(
+                    "pass workspace={} over={} headroom={} first_of_turn={stage_switched} held={} parked={was_parked}",
+                    ws_bytes,
+                    deficit,
+                    headroom_bytes,
+                    a.held_bytes()
+                ));
+            }
             // As in `govern_wddm_spillover`: what is owed goes first, and the model leaves
             // the device whole only when memory is still owed after that.
             let mut gave_back_spill = false;
@@ -4071,6 +4241,13 @@ impl BlockStreamer {
                 self.backend.sync_all()?;
                 ctx.backend().sync_all()?;
                 let cap = a.held_bytes().saturating_sub(deficit);
+                if trace {
+                    a.trace_placement(format_args!(
+                        "pass owes on the system's count: give back over={} or leave and come back in at most {}",
+                        deficit,
+                        cap
+                    ));
+                }
                 gave_back_spill = a.give_back_spill(deficit)?;
                 if gave_back_spill {
                     a.latch_stage_ceiling();
@@ -4102,6 +4279,17 @@ impl BlockStreamer {
                                 unused = Self::post_reclaim_unused(ctx.backend(), before, freed);
                                 fell_short =
                                     Self::reclaim_fell_short(ctx.backend(), before, freed, unused);
+                                if trace {
+                                    a.trace_placement(format_args!(
+                                        "pass stage turn asked={} others_gave={} free_before={} free_after={} short_of_release={} {}",
+                                        short,
+                                        freed,
+                                        before,
+                                        unused,
+                                        fell_short,
+                                        Self::trace_system_budget(ctx.backend())
+                                    ));
+                                }
                             }
                             if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
                                 self.backend.sync_all()?;
@@ -4146,6 +4334,14 @@ impl BlockStreamer {
                     if a.can_run_in(avail.min(cap)) {
                         avail = avail.min(cap);
                     }
+                }
+                if trace {
+                    a.trace_placement(format_args!(
+                        "pass comes back free={} cap={} placing_in={}",
+                        unused,
+                        clamp_cap.map_or(-1, |c| c as i64),
+                        avail
+                    ));
                 }
                 a.resume(avail)?;
                 if !was_parked {

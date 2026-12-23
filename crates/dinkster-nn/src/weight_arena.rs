@@ -41,6 +41,60 @@ const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
 const DEFAULT_SLACK_MIB: usize = 0;
 
+pub(crate) use dinkster_hal::pool::{placement_line, placement_trace};
+
+/// What `plan` keeps resident of blocks that take `caps` bytes whole, and its ring of
+/// `ring_unit`-byte pages, for the placement trace. A plan by operation says which pages
+/// stay only when it is placed, so its resident bytes are given as `-1`. Nothing is
+/// indexed and no sum overflows: a plan of another length than `caps` is reported short.
+fn plan_summary(plan: &Plan, caps: &[usize], page: usize, ring_unit: usize) -> String {
+    let resident = if plan.by_op {
+        -1
+    } else {
+        let bytes = plan
+            .tail_pages
+            .iter()
+            .zip(caps)
+            .map(|(&tail, &cap)| cap.saturating_sub(tail.saturating_mul(page)))
+            .fold(0usize, usize::saturating_add);
+        i64::try_from(bytes).unwrap_or(i64::MAX)
+    };
+    let streamed = plan.tail_pages.iter().filter(|&&tail| tail > 0).count();
+    format!(
+        "plan_resident={resident} plan_ring={} plan_streamed_blocks={streamed} of={} by_op={}",
+        plan.ring_pages.saturating_mul(ring_unit),
+        plan.tail_pages.len(),
+        plan.by_op
+    )
+}
+
+/// Runs of consecutive blocks with the same `[prefix, len, cap, tail_pages, host_from]`,
+/// for the placement trace: a model of fifty like layers takes two or three runs.
+fn block_runs(blocks: impl Iterator<Item = [usize; 5]>) -> String {
+    use std::fmt::Write;
+    let mut runs = String::new();
+    let mut run: Option<(usize, usize, [usize; 5])> = None;
+    let mut close = |run: Option<(usize, usize, [usize; 5])>| {
+        if let Some((first, last, [prefix, len, cap, tail_pages, host_from])) = run {
+            let _ = write!(
+                runs,
+                " [{first}-{last} prefix={prefix} len={len} cap={cap} tail_pages={tail_pages} host_from={host_from}]"
+            );
+        }
+    };
+    for (i, block) in blocks.enumerate() {
+        match &mut run {
+            Some((_, last, of)) if *of == block => *last = i,
+            _ => {
+                close(run.take());
+                run = Some((i, i, block));
+            }
+        }
+    }
+    close(run);
+    runs
+}
+
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -770,6 +824,58 @@ impl WeightArena {
     pub(crate) fn latch_stage_ceiling(&mut self) {
         let held = self.held_bytes();
         StageCeiling::latch(&mut self.stage_ceiling, &self.backend, held);
+        if placement_trace() {
+            self.trace_placement(format_args!("ceiling latched held={}", held));
+        }
+    }
+
+    /// One line of the placement trace about this model, which it names by the size of its
+    /// weights. The backend's budget and what it has mapped come from its own ledger.
+    pub(crate) fn trace_placement(&self, what: std::fmt::Arguments<'_>) {
+        placement_line(format_args!(
+            "arena={} {what} | budget={} mapped={}",
+            self.total_bytes(),
+            self.backend.vram_budget_bytes(),
+            self.backend.allocated_vram_bytes()
+        ));
+    }
+
+    /// What `plan` keeps resident and its ring, for the placement trace.
+    fn plan_summary(&self, plan: &Plan) -> String {
+        let ring_unit = if plan.by_op { self.backend.vmm_granularity().max(1) } else { self.page };
+        plan_summary(plan, &self.caps, self.page, ring_unit)
+    }
+
+    /// One trace line of what the device holds of each block once a placement is complete:
+    /// runs of consecutive blocks alike in what is mapped at their start (`prefix`), their
+    /// length as packed, or as reserved until they are packed (`len`), the device memory
+    /// they take whole (`cap`), the ring pages of their tail (`tail_pages`) and where their
+    /// host copy starts, their length when they have none (`host_from`).
+    fn trace_blocks(&self) {
+        let blocks = self
+            .prefix
+            .iter()
+            .zip(&self.dev)
+            .zip(&self.caps)
+            .zip(&self.tail_pages)
+            .enumerate()
+            .map(|(i, (((&prefix, &(_, len)), &cap), &tail_pages))| {
+                [prefix, len, cap, tail_pages, self.host_start(i)]
+            });
+        let runs = block_runs(blocks);
+        let (by_op_ring, by_op_kept) = self.by_op.as_ref().map_or((0, 0), |op| {
+            (op.ring_pages.saturating_mul(op.small), op.kept_spans.len())
+        });
+        self.trace_placement(format_args!(
+            "blocks={} held={} range_mapped={} ring={} page={} by_op={} by_op_ring={by_op_ring} by_op_kept_spans={by_op_kept} parked={}:{runs}",
+            self.dev.len(),
+            self.held_bytes(),
+            self.range.mapped_bytes(),
+            self.ring.as_ref().map_or(0, |r| r.len_bytes()),
+            self.page,
+            self.by_op.is_some(),
+            self.parked
+        ));
     }
 
     pub(crate) fn active_stage_ceiling(&self) -> Option<usize> {
@@ -1377,6 +1483,9 @@ impl WeightArena {
         self.pass_began = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.publish_gpu_resident_prefixes();
+        if placement_trace() {
+            self.trace_blocks();
+        }
     }
 
     /// Decides what stays resident in `avail_bytes`, maps it, and sets up the ring, before
@@ -1391,8 +1500,17 @@ impl WeightArena {
     ) -> Result<Vec<(usize, bool)>> {
         // Before packing there is no data to copy back. Retry the placement
         // using only the bytes actually mapped before a refused page.
+        let trace = placement_trace();
+        let mut attempt = 0usize;
         while let Ok(plan) = self.plan_blocks(avail, self.whole_lookahead, stage_blocks) {
             let beside = self.backend.pool().held_beside(&self.backend, 0);
+            attempt += 1;
+            if trace {
+                self.trace_placement(format_args!(
+                    "load attempt={attempt} in={avail} beside={beside} {} stage_blocks={stage_blocks}",
+                    self.plan_summary(&plan)
+                ));
+            }
             let result = dinkster_hal::pool::with_elastic_refit(|| {
                 for i in 0..self.dev.len() {
                     self.map_prefix(i, self.prefix_for(i, plan.tail_pages[i]))?;
@@ -1402,22 +1520,50 @@ impl WeightArena {
             let used = dinkster_hal::pool::take_elastic_fail_used_bytes();
             let Err(error) = result else {
                 self.parked = false;
+                if trace {
+                    self.trace_placement(format_args!(
+                        "load mapped attempt={attempt} in={avail} held={}",
+                        self.held_bytes()
+                    ));
+                }
                 return Ok((0..self.dev.len())
                     .map(|i| (self.prefix[i], self.tail_pages[i] > 0))
                     .collect());
             };
-            if self.backend.pool().is_wddm(&self.backend) {
+            let is_wddm = self.backend.pool().is_wddm(&self.backend);
+            if trace {
+                self.trace_placement(format_args!(
+                    "load refused attempt={attempt} in={avail} held_at_refusal={} backend_mapped_at_refusal={} beside={beside} wddm={is_wddm} error={error:#}",
+                    self.held_bytes(),
+                    used.map_or(-1, |u| u as i64)
+                ));
+            }
+            if is_wddm {
                 break;
             }
             let Some(next) = used.map(|u| u.saturating_sub(beside)).filter(|&n| n < avail) else {
+                if trace {
+                    self.trace_placement(format_args!("load after attempt={attempt} retry_in=-1"));
+                }
                 return Err(error);
             };
             self.release_all();
-            avail = next.min(self.backend.free_device_bytes());
+            let free = self.backend.free_device_bytes();
+            avail = next.min(free);
+            if trace {
+                self.trace_placement(format_args!(
+                    "load after attempt={attempt} mapped_before_refusal={next} free={free} retry_in={avail}"
+                ));
+            }
         }
         // Operation paging needs packed block metadata. Load parked and let
         // the first pass place the model once that metadata is available.
         self.release_all();
+        if trace {
+            self.trace_placement(format_args!(
+                "load places nothing after attempts={attempt} in={avail}: the first pass places the blocks"
+            ));
+        }
         Ok(vec![(0, true); self.dev.len()])
     }
 
@@ -1427,6 +1573,11 @@ impl WeightArena {
     /// places them first (`take_deferred_headroom`).
     pub(crate) fn defer_placement(&mut self, headroom_bytes: usize) {
         self.deferred_headroom = headroom_bytes;
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "load left to the first pass, to leave free={headroom_bytes}"
+            ));
+        }
     }
 
     pub(crate) fn take_deferred_headroom(&mut self) -> usize {
@@ -1646,6 +1797,17 @@ impl WeightArena {
             let plan = self.plan(cur_avail)?;
             let held_before = self.held_bytes();
             let beside_before = self.backend.pool().held_beside(&self.backend, held_before);
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "place attempt={} in={} held={} beside={} {} yielding={}",
+                    attempt + 1,
+                    cur_avail,
+                    held_before,
+                    beside_before,
+                    self.plan_summary(&plan),
+                    self.yielding
+                ));
+            }
             let moved = if attempt + 1 < max_attempts {
                 dinkster_hal::pool::with_elastic_refit(|| self.apply(plan, cur_avail))
             } else {
@@ -1656,6 +1818,15 @@ impl WeightArena {
             let unplaced = match moved {
                 Ok(()) => {
                     self.placed_after_refusal = attempt > 0;
+                    if placement_trace() {
+                        self.trace_placement(format_args!(
+                            "placed attempt={} in={} held={} resident={}",
+                            attempt + 1,
+                            cur_avail,
+                            self.held_bytes(),
+                            self.prefix.iter().sum::<usize>()
+                        ));
+                    }
                     if attempt > 0 {
                         // What is resident changed by way of a placement that was refused.
                         self.timing.warmed = false;
@@ -1677,6 +1848,28 @@ impl WeightArena {
                 self.parked = true;
                 return Err(err);
             }
+            if placement_trace() {
+                match &unplaced.refused {
+                    Some(refused) => self.trace_placement(format_args!(
+                        "refused attempt={} in={} held_at_refusal={} system_budget={} system_usage={} backend_mapped_at_refusal={} held_now={} error={:#}",
+                        attempt + 1,
+                        cur_avail,
+                        refused.held,
+                        refused.local_budget,
+                        refused.local_usage,
+                        fail_used.map_or(-1, |u| u as i64),
+                        self.held_bytes(),
+                        unplaced.error
+                    )),
+                    None => self.trace_placement(format_args!(
+                        "failed attempt={} in={} held_now={} error={:#}",
+                        attempt + 1,
+                        cur_avail,
+                        self.held_bytes(),
+                        unplaced.error
+                    )),
+                }
+            }
             let next = unplaced
                 .refused
                 .as_ref()
@@ -1691,6 +1884,13 @@ impl WeightArena {
                         is_wddm,
                     )
                 });
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "after attempt={} retry_in={}",
+                    attempt + 1,
+                    next.map_or(-1, |n| n as i64)
+                ));
+            }
             let Some(next) = next else {
                 self.park_unplaced();
                 return Err(unplaced.error);
@@ -1733,6 +1933,16 @@ impl WeightArena {
         // What the arena still holds was not refused, and the rest is whatever is free.
         let room = self.held_bytes() + self.backend.free_device_bytes();
         if !is_wddm {
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "retry sums in={} held_before={} beside_before={} backend_mapped_at_refusal={} room={}",
+                    cur_avail,
+                    held_before,
+                    beside_before,
+                    fail_used.map_or(-1, |u| u as i64),
+                    room
+                ));
+            }
             let next = fail_used?.saturating_sub(beside_before).min(room);
             return (next < cur_avail && self.can_run_in(next)).then_some(next);
         }
@@ -1768,6 +1978,21 @@ impl WeightArena {
             usize::MAX
         };
         let contracted = from_hit.min(from_budget);
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "retry sums wddm in={} held_before={} beside_before={} backend_mapped_at_refusal={} room={} hit={} step={} from_hit={} from_budget={} contracted={}",
+                cur_avail,
+                held_before,
+                beside_before,
+                fail_used.map_or(-1, |u| u as i64),
+                room,
+                hit,
+                step,
+                from_hit,
+                if from_budget == usize::MAX { -1 } else { from_budget as i64 },
+                contracted
+            ));
+        }
         let mut retry_avail = contracted.min(room.saturating_sub(64 << 20));
         if !self.can_run_in(retry_avail) {
             retry_avail = contracted.min(room.saturating_sub(self.page));
@@ -2074,8 +2299,20 @@ impl WeightArena {
     /// Keep the ceiling for actual pressure, not for a first-pass estimate.
     pub(crate) fn shrink_for_pass(&mut self, deficit: usize, driver: usize) -> Result<usize> {
         let pressure = deficit > 0 || self.backend.pool().driver_deficit(&self.backend) > 0;
+        let held = self.held_bytes();
         let freed = self.shrink(deficit)?;
         let total = freed + self.shrink_of_own_accord(driver.saturating_sub(freed))?;
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "before a pass over={} driver_short={} held={} gave={} held_now={} parked={}",
+                deficit,
+                driver,
+                held,
+                total,
+                self.held_bytes(),
+                self.parked
+            ));
+        }
         if pressure && total > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
@@ -2092,9 +2329,23 @@ impl WeightArena {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
+        let headroom = headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend));
         let keep_free = self.stage_floor(headroom_bytes);
         let want_total = self.total_bytes() + keep_free;
-        let have_now = self.held_bytes() + self.backend.free_device_bytes();
+        let free = self.backend.free_device_bytes();
+        let have_now = self.held_bytes() + free;
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "stage turn held={} free={} keep_free={} transient={} slack={} headroom={} short={}",
+                self.held_bytes(),
+                free,
+                keep_free,
+                self.transient.map_or(-1, |t| t as i64),
+                self.slack,
+                headroom,
+                want_total.saturating_sub(have_now)
+            ));
+        }
         Some((want_total.saturating_sub(have_now), keep_free))
     }
 
@@ -2130,17 +2381,41 @@ impl WeightArena {
         // Operation rings map at device granularity. Waiting for two whole arena
         // pages can strand enough memory to overlap the next operation.
         let growth = 2 * self.by_op.as_ref().map_or(self.page, |op| op.small);
+        let ceiling: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
+        let trace = |why: &str, target: Option<usize>| {
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "growth held={} free={} keep_free={} transient={} ceiling={} target={} {why}",
+                    self.held_bytes(),
+                    unused,
+                    keep_free,
+                    self.transient.map_or(-1, |t| t as i64),
+                    ceiling.get().map_or(-1, |c| c as i64),
+                    target.map_or(-1, |t| t as i64)
+                ));
+            }
+        };
         // Worth a refit, which drops captured graphs, only when more weights end up resident
         // or the arena leaves operation-at-a-time paging for whole-block streaming.
-        let target = grown_bytes(
+        let grown = grown_bytes(
             self.held_bytes(),
             unused,
             keep_free,
             growth,
             self.total_bytes(),
-            || self.active_stage_ceiling(),
-        )?;
-        let plan = self.plan(target).ok()?;
+            || {
+                ceiling.set(self.active_stage_ceiling());
+                ceiling.get()
+            },
+        );
+        let Some(target) = grown else {
+            trace("none: nothing to gain beside what is kept free and under the ceiling", None);
+            return None;
+        };
+        let Ok(plan) = self.plan(target) else {
+            trace("none: no placement runs in the target", Some(target));
+            return None;
+        };
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .sum();
@@ -2150,10 +2425,14 @@ impl WeightArena {
             }
             _ => false,
         };
-        ((self.by_op.is_some() && !plan.by_op)
+        let worth = (self.by_op.is_some() && !plan.by_op)
             || grows_by_op_ring
-            || resident > self.prefix.iter().sum())
-        .then_some((target, plan))
+            || resident > self.prefix.iter().sum();
+        trace(
+            if worth { "grows" } else { "none: no more weights would be resident" },
+            Some(target),
+        );
+        worth.then_some((target, plan))
     }
 
     /// `growth_target_with_unused` for a model that was placed a moment ago from a reading
@@ -2173,13 +2452,28 @@ impl WeightArena {
         }
         let (target, plan) = self.planned_growth(unused, keep_free)?;
         let planned = (0..self.dev.len()).map(|i| self.prefix_for(i, plan.tail_pages[i]));
-        (!plan.by_op && grows_at_once(self.placed_after_refusal, &self.prefix, planned))
-            .then_some(target)
+        let grows = !plan.by_op && grows_at_once(self.placed_after_refusal, &self.prefix, planned);
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "after a short reclaim target={} refused_before={} takes_it={}",
+                target,
+                self.placed_after_refusal,
+                grows
+            ));
+        }
+        grows.then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
     /// arena.
     pub(crate) fn grow_to(&mut self, target_bytes: usize) -> Result<()> {
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "growing held={} to={}",
+                self.held_bytes(),
+                target_bytes
+            ));
+        }
         self.refit(target_bytes)?;
         self.backend.sync_dma()
     }
@@ -2216,6 +2510,7 @@ impl WeightArena {
             in_place = (0..self.dev.len()).any(|i| self.host_start(i) != 0);
         }
         self.yielding = true;
+        let held = self.held_bytes();
         let freed = if in_place {
             self.shrink_in_place(bytes)
         } else {
@@ -2223,6 +2518,16 @@ impl WeightArena {
         };
         self.yielding = false;
         drop(hold);
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "asked={} idle={idle} in_place={in_place} held={} gave={} held_now={} parked={}",
+                bytes,
+                held,
+                freed,
+                self.held_bytes(),
+                self.parked
+            ));
+        }
         if in_place && freed == 0 {
             return 0;
         }
@@ -2259,6 +2564,9 @@ impl WeightArena {
         if let Some(ctrl) = self.static_lora.as_mut() {
             freed += ctrl.release_scratch();
         }
+        if placement_trace() {
+            self.trace_placement(format_args!("gave way whole gave={}", freed));
+        }
         HostRamPool::global().settle_idle();
         freed
     }
@@ -2271,7 +2579,22 @@ impl WeightArena {
         }
         let total = self.total_bytes();
         let plan = self.plan(total)?;
+        if placement_trace() {
+            self.trace_placement(format_args!(
+                "hold whole in={total} held={} {}",
+                self.held_bytes(),
+                self.plan_summary(&plan)
+            ));
+        }
         if let Err(unplaced) = self.apply(plan, total) {
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "hold whole failed held_now={} refused={} error={:#}",
+                    self.held_bytes(),
+                    unplaced.refused.is_some(),
+                    unplaced.error
+                ));
+            }
             if let Err(wait) = self.backend.sync_all() {
                 self.parked = true;
                 return Err(wait.context(format!(
@@ -2420,6 +2743,9 @@ impl WeightArena {
         self.save_to_host(|_| 0, SaveReason::Park)?;
         self.backend.sync_dma()?;
         self.release_all();
+        if placement_trace() {
+            self.trace_placement(format_args!("left the device whole gave={}", freed));
+        }
         Ok(freed)
     }
 
@@ -2430,6 +2756,9 @@ impl WeightArena {
         }
         if self.held_bytes() != 0 {
             self.discard_failed_placement()?;
+        }
+        if placement_trace() {
+            self.trace_placement(format_args!("coming back in={}", avail_bytes));
         }
         let result = self.refit(avail_bytes).and_then(|_| self.backend.sync_dma());
         if result.is_err() && !self.parked {
@@ -2550,7 +2879,19 @@ impl WeightArena {
     fn shrink_out_of_spill(&mut self, at_least: usize, spill: &dyn Fn() -> usize) -> Result<bool> {
         let mut spilled = spill();
         let mut ask = at_least.max(spilled);
-        for _ in 0..SPILL_ROUNDS {
+        for round in 0..SPILL_ROUNDS {
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "owed round={} at_least={} owed={} ask={} held={} least={} parked={}",
+                    round + 1,
+                    at_least,
+                    spilled,
+                    ask,
+                    self.held_bytes(),
+                    self.min_bytes(),
+                    self.parked
+                ));
+            }
             if ask == 0 {
                 return Ok(true);
             }
@@ -2567,6 +2908,14 @@ impl WeightArena {
                 return Ok(true);
             }
             let left = spill();
+            if placement_trace() {
+                self.trace_placement(format_args!(
+                    "owed after round={} owed={} held={}",
+                    round + 1,
+                    left,
+                    self.held_bytes()
+                ));
+            }
             if left >= spilled {
                 return Ok(false);
             }

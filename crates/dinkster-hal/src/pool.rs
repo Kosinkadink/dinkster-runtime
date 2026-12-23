@@ -79,6 +79,26 @@ impl PoolStats {
     }
 }
 
+/// Whether `DK_PLACEMENT_TRACE=1` asked for the trace of where weights are placed: each
+/// placement attempt, what it was given to place in, each refusal with the retry worked
+/// out from it, and what holders were asked for and gave. A line holds only numbers the
+/// code had already read for its own decision, or that this process keeps in its own
+/// ledgers. The trace asks the device and the system nothing and waits for nothing, so a
+/// traced run decides from the same readings as an untraced one. Sizes are in bytes.
+pub fn placement_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DK_PLACEMENT_TRACE").as_deref() == Ok("1"))
+}
+
+/// One line of the `DK_PLACEMENT_TRACE=1` trace, with the time of day in seconds so that it
+/// can be set beside what the caller logged.
+pub fn placement_line(what: std::fmt::Arguments<'_>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    eprintln!("dk-place {now:.3} {what}");
+}
+
 /// Placement reached under pressure. A larger grant or released memory lets
 /// the same stage grow again without waiting for a model switch.
 pub struct StageCeiling {
@@ -590,6 +610,15 @@ impl PhysicalVmmPool {
             }
             freed += holder.give_way();
         }
+        if placement_trace() {
+            placement_line(format_args!(
+                "holders asked={} idle={idle} own_backend_only={} holders={} gave={}",
+                bytes,
+                only_be.is_some(),
+                holders.len(),
+                freed
+            ));
+        }
         self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
         freed
     }
@@ -667,6 +696,13 @@ impl PhysicalVmmPool {
         let mut drained = 0usize;
         if self.is_wddm_vram_clamped(be) {
             drained = self.drain_wddm_spilled_idle_holders(be);
+            if placement_trace() {
+                placement_line(format_args!(
+                    "owed on the system's count: idle holders gave={} of asked={}",
+                    drained,
+                    bytes
+                ));
+            }
             if drained >= bytes {
                 return drained;
             }
@@ -687,14 +723,26 @@ impl PhysicalVmmPool {
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
         let mut freed = 0usize;
-        if budget_left >= be.free_hardware_vram_bytes() {
+        let device_free = be.free_hardware_vram_bytes();
+        if budget_left >= device_free {
             let host = self.host_reclaimer.lock().unwrap().clone();
             if let Some(host) = host {
                 freed += host(bytes);
             }
         }
+        let host_gave = freed;
         if freed < bytes {
             freed += self.reclaim_for(be, bytes - freed, true);
+        }
+        if placement_trace() {
+            placement_line(format_args!(
+                "to run asked={} budget_left={} device_free={} host_gave={} holders_gave={}",
+                bytes,
+                budget_left,
+                device_free,
+                host_gave,
+                (freed - host_gave)
+            ));
         }
         freed
     }
@@ -1009,6 +1057,16 @@ impl PhysicalVmmPool {
             } else {
                 0
             };
+            if placement_trace() {
+                placement_line(format_args!(
+                    "mapping refused rc={rc} span={} over={} asked_holders={} gave={} ask={}",
+                    bytes,
+                    wddm_def,
+                    short,
+                    freed,
+                    *asked + 1
+                ));
+            }
             *asked += 1;
             if freed == 0 {
                 let in_elastic = (physical_refusal || (rc == -105 && self.is_wddm(be)))
