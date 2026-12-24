@@ -167,7 +167,9 @@ fn a_decode_is_held_to_what_its_call_declared_for_that_decoder() {
 
 /// A sampling call is held to the control hints its call declared: each hint takes a
 /// declaration of its own for the same patch, with its channels and its video's shape.
-/// A smaller hint may take a larger declaration when its layout fits in it.
+/// A hint for a smaller video may take the declaration of a larger one with the same
+/// channels when its layout fits in it. A hint of 24 channels and one of 49 never take
+/// each other's declaration, whichever the call declared.
 #[test]
 fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
     let _device = dinkster_hal::device_test_guard();
@@ -185,13 +187,43 @@ fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
     // A hint the caller names 24 channels for is the one declared without a number.
     assert_eq!(sampled(vec![hint(&patch, short, Some(24))]), Ok(()));
     assert_eq!(sampled(vec![wide(), narrow()]), Ok(()));
-    // A second narrow hint fits in the wide one's declaration, and a shorter video's in
-    // either.
-    assert_eq!(sampled(vec![narrow(), narrow()]), Ok(()));
+    // A hint for a shorter video fits in the declaration with its channels.
     assert_eq!(sampled(vec![hint(&patch, [3, 30, 52], Some(49))]), Ok(()));
+    assert_eq!(sampled(vec![hint(&patch, [3, 30, 52], None)]), Ok(()));
+    // A second narrow hint does not take the wide one's declaration, nor a second wide
+    // one the narrow one's.
+    for (twice, channels) in [(&narrow as &dyn Fn() -> H3ControlSpec, 24), (&wide, 49)] {
+        let refused = sampled(vec![twice(), twice()]).unwrap_err();
+        assert!(
+            refused.contains("none of which is left to cover this call's")
+                && refused.ends_with(&format!("hint of {channels} channels for a [5, 30, 52] video")),
+            "{refused}"
+        );
+    }
+    // A call that declared the patch for one kind of hint is handed the other: by a
+    // caller that names 24 channels or none where 49 were declared, and by one that
+    // hands 49 where the declaration gave no number or 24, for the same video and for
+    // a shorter one.
+    let mismatched = |stated: Option<usize>, handed: Option<usize>, latent| {
+        let call = declared(vec![h3(&[], vec![hint(&patch, short, stated)], false)]);
+        assert_eq!(call(h3(&[], vec![hint(&patch, short, stated)], false)), Ok(()));
+        let refused = call(h3(&[], vec![hint(&patch, latent, handed)], false)).unwrap_err();
+        let (stated, handed) = (stated.unwrap_or(24), handed.unwrap_or(24));
+        assert!(
+            refused.contains(&format!("for a hint of {stated} channels for a [5, 30, 52] video"))
+                && refused.contains(&format!("this call's hint of {handed} channels")),
+            "{refused}"
+        );
+    };
+    for latent in [short, [3, 30, 52]] {
+        mismatched(Some(49), Some(24), latent);
+        mismatched(Some(49), None, latent);
+        mismatched(None, Some(49), latent);
+        mismatched(Some(24), Some(49), latent);
+    }
 
     // Each declaration covers one hint.
-    for more in [vec![wide(), wide()], vec![narrow(), narrow(), wide()]] {
+    for more in [vec![wide(), wide(), narrow()], vec![narrow(), narrow(), wide()]] {
         let refused = sampled(more).unwrap_err();
         assert!(refused.contains("none of which is left to cover"), "{refused}");
     }

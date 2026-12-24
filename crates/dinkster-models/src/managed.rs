@@ -520,11 +520,13 @@ fn adapters_within(declared: &[PathBuf], used: &[PathBuf]) -> Result<()> {
 }
 
 /// Checks that each control hint a sampling call hands over has a declaration of its own
-/// that it stays within: one for the same patch, with at least its channels and its
-/// video's frames, height and width, whose layout the hint's fits in. A declaration
-/// covers one hint, so a patch applied twice has to be declared twice. Hints handed
-/// exactly as declared take their declarations first. A call that declared context
-/// windows and samples whole keeps no crop of a hint, which is less than it declared.
+/// that it stays within: one for the same patch and the same channels, with at least
+/// its video's frames, height and width, whose layout the hint's fits in. A hint of 24
+/// channels and one of 49 are different inputs of the patch, not sizes of one, so
+/// neither takes the other's declaration. A declaration covers one hint, so a patch
+/// applied twice has to be declared twice. Hints handed exactly as declared take their
+/// declarations first. A call that declared context windows and samples whole keeps no
+/// crop of a hint, which is less than it declared.
 fn controls_within(
     (declared, declared_windowed): (&[H3ControlSpec], bool),
     (used, windowed): (&[H3ControlSpec], bool),
@@ -551,7 +553,7 @@ fn controls_within(
         let mut found = None;
         for (index, stated) in free.iter().enumerate() {
             let within = same_file(&stated.path, &hint.path)
-                && channels(hint) <= channels(stated)
+                && channels(hint) == channels(stated)
                 && hint.latent.iter().zip(stated.latent).all(|(handed, stated)| *handed <= stated);
             if within {
                 let ((used, scratch), (counted, room)) =
