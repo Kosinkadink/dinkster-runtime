@@ -31,6 +31,75 @@ const RESOURCE_DECLARATIONS: &[&str] = &["managed", "managed_mut"];
 /// What an export receives when its call was admitted: the number of the call's grant.
 const ADMISSION_TYPES: &[&str] = &["grant: u64"];
 
+/// How a body answers to the worker's grants, as the source spells it once white space is
+/// removed: it runs under the grant its handle is bound to, or it refuses while a grant
+/// it has no part in governs its device.
+const GRANT_CHECKS: &[&str] = &[
+    "execution.run",
+    "execution.ensure_ungranted",
+    "ensure_ungranted(",
+];
+
+/// Exports that take a handle a managed load returns and answer to no grant, by the
+/// reason each takes no model memory. A name is listed for what its body does today: the
+/// rule reports a name here that is no such export or that does answer to a grant.
+const TAKES_NO_MODEL_MEMORY: &[(&str, &[&str])] = &[
+    (
+        "frees the handle",
+        &[
+            "dk_flux_text_encoder_destroy",
+            "dk_mgpu_diffusion_engine_destroy",
+            "dk_minimax_audio_vae_destroy",
+            "dk_minimax_video_vae_destroy",
+            "dk_qwen3vl_encoder_destroy",
+            "dk_vae_engine_destroy",
+        ],
+    ),
+    (
+        "takes weights and scratch off the device",
+        &[
+            "dk_diffusion_park_rank",
+            "dk_flux_text_encoder_park",
+            "dk_flux_vae_park",
+            "dk_minimax_audio_vae_park_to_host",
+            "dk_minimax_video_vae_park_to_host",
+            "dk_qwen3vl_park_to_host",
+        ],
+    ),
+    (
+        "reads a size, a shape or whether the weights are parked",
+        &[
+            "dk_diffusion_mapped_bytes",
+            "dk_flux_text_encoder_mapped_bytes",
+            "dk_flux_text_rows",
+            "dk_flux_text_width",
+            "dk_flux_vae_image_shape",
+            "dk_flux_vae_mapped_bytes",
+            "dk_minimax_audio_vae_is_parked",
+            "dk_minimax_audio_vae_mapped_vmm_bytes",
+            "dk_minimax_video_vae_is_parked",
+            "dk_minimax_video_vae_mapped_vmm_bytes",
+            "dk_minimax_video_vae_output_shape",
+            "dk_qwen3vl_encoder_hidden_size",
+            "dk_qwen3vl_mapped_vmm_bytes",
+            "dk_vae_z_channels",
+        ],
+    ),
+    (
+        "names the owners of weights already loaded",
+        &[
+            "dk_diffusion_factor_owners",
+            "dk_diffusion_weight_owners",
+            "dk_flux_text_encoder_weight_owners",
+            "dk_flux_vae_weight_owners",
+            "dk_h3_audio_weight_owners",
+            "dk_h3_frame_weight_owners",
+            "dk_qwen3vl_vision_owners",
+            "dk_qwen3vl_weight_owners",
+        ],
+    ),
+];
+
 /// Crates whose files are port code: the models and the exports that load them.
 const PORT_CRATES: &[&str] = &["crates/dinkster-models", "crates/dinkster-ffi"];
 
@@ -492,6 +561,91 @@ fn exports(text: &str) -> Vec<Export> {
     found
 }
 
+/// The body of the function whose name starts at `from`: the offsets of its braces, or
+/// `None` for a declaration without one.
+fn body_of(text: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut j = from;
+    while j < text.len() {
+        match text[j] {
+            b'(' | b'[' => j = matching(text, j),
+            b'{' => return Some((j, matching(text, j))),
+            b';' => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Every function a file defines, exports and methods included: its name and its body.
+fn functions(text: &str) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for at in occurrences(text, "fn") {
+        let name_at = skip_space(bytes, at + 2);
+        let name = ident_at(text, name_at);
+        // A function pointer type has no name.
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((open, close)) = body_of(bytes, name_at + name.len()) {
+            found.push((name, &text[open..close]));
+        }
+    }
+    found
+}
+
+/// The names a body calls as plain functions. A method call is not one: `engine.sample()`
+/// says nothing about a function `sample` of the crate.
+fn called(body: &str) -> BTreeSet<&str> {
+    let bytes = body.as_bytes();
+    let mut names = BTreeSet::new();
+    let mut j = 0;
+    while j < bytes.len() {
+        if !is_ident(bytes[j]) {
+            j += 1;
+            continue;
+        }
+        let name = ident_at(body, j);
+        let after = skip_space(bytes, j + name.len());
+        if bytes.get(after) == Some(&b'(') && (j == 0 || bytes[j - 1] != b'.') {
+            names.insert(name);
+        }
+        j += name.len();
+    }
+    names
+}
+
+/// The names among `functions` whose bodies answer to a grant: by a check of their own,
+/// or by calling a function that does. A name several functions share answers only when
+/// every one of them does, since a call by name does not say which is meant.
+fn answering<'a>(functions: &[(&'a str, &'a str)]) -> BTreeSet<&'a str> {
+    let direct = |body: &str| {
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        GRANT_CHECKS.iter().any(|check| compact.contains(check))
+    };
+    let bodies: Vec<(&str, bool, BTreeSet<&str>)> = functions
+        .iter()
+        .map(|&(name, body)| (name, direct(body), called(body)))
+        .collect();
+    let mut answering = BTreeSet::new();
+    loop {
+        let next: BTreeSet<&str> = bodies
+            .iter()
+            .map(|(name, ..)| *name)
+            .filter(|name| {
+                bodies
+                    .iter()
+                    .filter(|(other, ..)| other == name)
+                    .all(|(_, direct, calls)| *direct || !calls.is_disjoint(&answering))
+            })
+            .collect();
+        if next == answering {
+            return answering;
+        }
+        answering = next;
+    }
+}
+
 /// What the memory crate offers that hands out memory or reports how much is left.
 struct MemoryApi {
     /// `Type::function` pairs that return freshly allocated or reserved memory.
@@ -781,6 +935,121 @@ impl Census {
             .collect()
     }
 
+    /// The handle types managed loads return: what a call under a grant leaves loaded for
+    /// later calls to run on.
+    fn managed_handles(&self) -> BTreeSet<String> {
+        let loads: BTreeSet<String> = self
+            .weight_loading_exports()
+            .into_iter()
+            .filter(|(.., admitted)| *admitted)
+            .map(|(name, ..)| name)
+            .collect();
+        let mut handles = BTreeSet::new();
+        for file in self.managed_files() {
+            for export in exports(&file.text) {
+                if !loads.contains(&export.name) {
+                    continue;
+                }
+                let returned = export.returns.as_str();
+                handles.extend(
+                    occurrences(returned, "mut")
+                        .map(|at| skip_space(returned.as_bytes(), at + 3))
+                        .map(|at| ident_at(returned, at).to_string())
+                        .filter(|name| !name.is_empty()),
+                );
+            }
+        }
+        handles
+    }
+
+    /// Exports that take a managed handle: name, file, line, the handle, and whether the
+    /// export answers to a grant. It does when it takes the number of one, or when its
+    /// body or a function of its crate that the body calls holds a check.
+    fn exports_on_managed_handles(&self) -> Vec<(String, String, usize, String, bool)> {
+        let handles = self.managed_handles();
+        let mut found = Vec::new();
+        for krate in PORT_CRATES {
+            let files: Vec<&SourceFile> = self
+                .managed_files()
+                .filter(|file| file.path.starts_with(&format!("{krate}/")))
+                .collect();
+            let functions: Vec<(&str, &str)> = files
+                .iter()
+                .flat_map(|file| functions(&file.text))
+                .collect();
+            let answering = answering(&functions);
+            for file in &files {
+                for export in exports(&file.text) {
+                    let taken = handles.iter().find(|handle| {
+                        export
+                            .parameters
+                            .iter()
+                            .any(|parameter| occurrences(parameter, handle).next().is_some())
+                    });
+                    let Some(handle) = taken else { continue };
+                    if !export.name.starts_with("dk_") {
+                        continue;
+                    }
+                    let numbered = export
+                        .parameters
+                        .iter()
+                        .any(|parameter| ADMISSION_TYPES.iter().any(|ty| parameter.contains(ty)));
+                    found.push((
+                        export.name.clone(),
+                        file.path.clone(),
+                        line_of(&file.text, export.at),
+                        handle.clone(),
+                        numbered || answering.contains(export.name.as_str()),
+                    ));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Exports on a managed handle that answer to no grant and are not named in
+    /// `no_memory`, and the names in `no_memory` that are no such export.
+    fn ungoverned_exports(&self, no_memory: &[(&str, &[&str])]) -> Vec<Finding> {
+        let exports = self.exports_on_managed_handles();
+        let named: BTreeSet<&str> = no_memory
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        let mut findings = Vec::new();
+        for (name, file, line, handle, answers) in &exports {
+            let what = match (answers, named.contains(name.as_str())) {
+                (true, false) | (false, true) => continue,
+                (false, false) => format!(
+                    "{name} takes a {handle}, answers to no grant and is not named as \
+                     taking no model memory"
+                ),
+                (true, true) => {
+                    format!("{name} is named as taking no model memory and answers to a grant")
+                }
+            };
+            findings.push(Finding {
+                file: file.clone(),
+                line: *line,
+                what,
+            });
+        }
+        for name in named {
+            if !exports.iter().any(|(export, ..)| export == name) {
+                findings.push(Finding {
+                    file: String::new(),
+                    line: 0,
+                    what: format!(
+                        "{name} is named as taking no model memory and is no export on a \
+                         managed handle"
+                    ),
+                });
+            }
+        }
+        findings.sort();
+        findings
+    }
+
     /// Managed files that name an unmanaged module, and managed ports named as unmanaged.
     fn reached_unmanaged_code(&self) -> Vec<Finding> {
         let mut findings = Vec::new();
@@ -1063,6 +1332,56 @@ fn an_export_the_acceptance_tests_do_not_name_is_reported() {
     assert_eq!(uncalled(&exports, acceptance), ["a.rs:9: dk_called"]);
 }
 
+/// A handle a managed load returns outlives the call that loaded it, so every later
+/// export on it either answers to the worker's grants or is named, with the reason, as
+/// taking no model memory. What a body spells is only how it is sorted here; whether it
+/// refuses is seen by calling it, in `managed_acceptance.rs`.
+#[test]
+fn every_export_on_a_managed_handle_answers_to_a_grant_or_is_named_as_taking_no_model_memory() {
+    let findings = census().ungoverned_exports(TAKES_NO_MODEL_MEMORY);
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn the_census_reads_the_handles_managed_loads_return_and_the_exports_that_take_them() {
+    let census = census();
+    let handles = census.managed_handles();
+    for handle in ["DkDiffusionHandle", "DkVaeEngineHandle"] {
+        assert!(
+            handles.contains(handle),
+            "{handle} is not among {handles:?}"
+        );
+    }
+    // The backend a load is given is not what it leaves loaded.
+    assert!(!handles.contains("DkBackendHandle"), "{handles:?}");
+    let exports = census.exports_on_managed_handles();
+    let answers = |name: &str| {
+        exports
+            .iter()
+            .find(|(export, ..)| export == name)
+            .unwrap_or_else(|| panic!("{name} was not found on a managed handle"))
+            .4
+    };
+    // By a check in its own body, through a function of the crate, through another
+    // export, by refusing beside grants, and by the number it takes.
+    assert!(answers("dk_flux_vae_decode_f32"));
+    assert!(answers("dk_flux_sample_f32_v2"));
+    assert!(answers("dk_minimax_video_vae_encode_frame_f32"));
+    assert!(answers("dk_vae_encode_host_f32"));
+    assert!(answers("dk_managed_diffusion_add_replica"));
+    assert!(!answers("dk_vae_engine_destroy"));
+    let unanswering = exports.iter().filter(|(.., answers)| !answers).count();
+    let named: usize = TAKES_NO_MODEL_MEMORY
+        .iter()
+        .map(|(_, names)| names.len())
+        .sum();
+    assert_eq!(
+        (exports.len(), unanswering, named),
+        (62, 34, 34),
+        "exports on managed handles, those that answer to no grant, and those named"
+    );
+}
+
 #[test]
 fn managed_code_does_not_reach_unmanaged_modules() {
     let findings = census().reached_unmanaged_code();
@@ -1322,4 +1641,174 @@ fn an_unmanaged_module_is_exempt_only_while_managed_code_cannot_reach_it() {
         .census(&[legacy, "crates/dinkster-models/src/gone.rs"])
         .reached_unmanaged_code();
     assert_eq!(reached.len(), 2, "{}", report(&reached));
+}
+
+const EXPORTS_ON_A_MANAGED_HANDLE: &str = r#"
+    pub struct DkNewFamilyHandle { engine: Engine, execution: Execution }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_managed_new_family_create(
+        grant: u64,
+        backend: &DkBackendHandle,
+        checkpoint: *const c_char,
+    ) -> *mut DkNewFamilyHandle { todo!() }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_legacy_create(
+        backend: &DkBackendHandle,
+        checkpoint: *const c_char,
+    ) -> *mut DkLegacyHandle { todo!() }
+
+    // Runs under the grant its handle is bound to.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_sample(h: &mut DkNewFamilyHandle) -> i32 {
+        h.execution.run(|| h.engine.sample())
+    }
+    // Through a function of the crate, which spells the check over several lines.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_sample_v2(
+        h: *mut DkNewFamilyHandle,
+        cancelled: Option<extern "C" fn() -> bool>,
+    ) -> i32 { sample(h) }
+    unsafe fn sample(h: *mut DkNewFamilyHandle) -> i32 {
+        (*h)
+            .execution
+            .run_with(|| 0)
+    }
+    // Through another export.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_sample_v3(h: *mut DkNewFamilyHandle) -> i32 {
+        dk_new_family_sample_v2(h, None)
+    }
+    // Takes the number of the grant.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_managed_new_family_bind(grant: u64, h: &mut DkNewFamilyHandle) -> i32 { 0 }
+    // Refuses while a grant it has no part in governs its device.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_encode(h: &mut DkNewFamilyHandle) -> i32 {
+        h.execution.ensure_ungranted_for(&h.backend)?;
+        h.engine.encode()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_destroy(h: *mut DkNewFamilyHandle) { drop(Box::from_raw(h)) }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_decode(h: &mut DkNewFamilyHandle) -> i32 { h.engine.decode() }
+    // Names the check in a comment and a message, and calls a method named like `sample`.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_preview(h: &mut DkNewFamilyHandle) -> i32 {
+        // h.execution.run(|| ...) is still to come.
+        let message = "execution.run";
+        h.engine.sample()
+    }
+    // Through a function of the crate that holds no check.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_upscale(h: &mut DkNewFamilyHandle) -> i32 { upscale(h) }
+    fn upscale(h: &mut DkNewFamilyHandle) -> i32 { h.engine.upscale() }
+    // Through a name two functions share, of which one holds no check.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_tile(h: &mut DkNewFamilyHandle) -> i32 { tile(h) }
+    fn tile(h: &mut DkNewFamilyHandle) -> i32 { h.execution.run(|| 0) }
+    mod preview { fn tile(h: &mut DkNewFamilyHandle) -> i32 { h.engine.tile() } }
+
+    // A handle no managed load returns is judged by the rules for loads, not by this one.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_legacy_run(h: &mut DkLegacyHandle) -> i32 { 0 }
+"#;
+
+#[test]
+fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_named() {
+    let tree = Tree::new("handles");
+    tree.write("crates/dinkster-models/src/lib.rs", "");
+    tree.write("crates/dinkster-ffi/src/lib.rs", "mod new_family;\n");
+    let file = "crates/dinkster-ffi/src/new_family.rs";
+    tree.write(file, EXPORTS_ON_A_MANAGED_HANDLE);
+    let census = tree.census(&[]);
+    assert_eq!(
+        census.managed_handles().into_iter().collect::<Vec<_>>(),
+        ["DkNewFamilyHandle"]
+    );
+    let exports = census.exports_on_managed_handles();
+    let of_kind = |answers: bool| -> Vec<&str> {
+        exports
+            .iter()
+            .filter(|(.., answer)| *answer == answers)
+            .map(|(name, ..)| name.as_str())
+            .collect()
+    };
+    assert_eq!(
+        of_kind(true),
+        [
+            "dk_managed_new_family_bind",
+            "dk_new_family_encode",
+            "dk_new_family_sample",
+            "dk_new_family_sample_v2",
+            "dk_new_family_sample_v3",
+        ]
+    );
+    assert_eq!(
+        of_kind(false),
+        [
+            "dk_new_family_decode",
+            "dk_new_family_destroy",
+            "dk_new_family_preview",
+            "dk_new_family_tile",
+            "dk_new_family_upscale",
+        ]
+    );
+    let whats = |no_memory: &[(&str, &[&str])]| -> Vec<(String, usize, String)> {
+        census
+            .ungoverned_exports(no_memory)
+            .into_iter()
+            .map(|f| (f.file, f.line, f.what))
+            .collect()
+    };
+    let unanswered = |name: &str, line: usize| {
+        (
+            file.to_string(),
+            line,
+            format!(
+                "{name} takes a DkNewFamilyHandle, answers to no grant and is not named as \
+                 taking no model memory"
+            ),
+        )
+    };
+    assert_eq!(
+        whats(&[("frees the handle", &["dk_new_family_destroy"])]),
+        [
+            unanswered("dk_new_family_decode", 49),
+            unanswered("dk_new_family_preview", 52),
+            unanswered("dk_new_family_upscale", 59),
+            unanswered("dk_new_family_tile", 63),
+        ]
+    );
+    // Nothing is exempt by its name: an export that frees the handle is reported until
+    // it is listed, and a list cannot name what is gone or what runs under a grant.
+    assert_eq!(
+        whats(&[(
+            "reads a size",
+            &[
+                "dk_new_family_decode",
+                "dk_new_family_gone",
+                "dk_new_family_sample"
+            ]
+        )]),
+        [
+            (
+                String::new(),
+                0,
+                "dk_new_family_gone is named as taking no model memory and is no export on a \
+                 managed handle"
+                    .to_string()
+            ),
+            (
+                file.to_string(),
+                17,
+                "dk_new_family_sample is named as taking no model memory and answers to a grant"
+                    .to_string()
+            ),
+            unanswered("dk_new_family_destroy", 46),
+            unanswered("dk_new_family_preview", 52),
+            unanswered("dk_new_family_upscale", 59),
+            unanswered("dk_new_family_tile", 63),
+        ]
+    );
 }
