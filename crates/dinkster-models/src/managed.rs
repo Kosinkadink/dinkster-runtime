@@ -543,7 +543,8 @@ pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration
 /// Loads the diffusion checkpoint the call running as `grant` declared onto devices it
 /// was assigned, with the adapters it declared. Nothing is read beyond the checkpoint's
 /// header before the grant has authorized the load and the family has stated what it
-/// holds, and a model that does not hold what its family stated is dropped.
+/// holds. A model that does not hold what its family stated is dropped, and so is one
+/// whose ranks do not all hold the same host weights.
 pub fn spawn_diffusion(
     grant: &Running,
     backends: Vec<Arc<CudaBackend>>,
@@ -565,6 +566,8 @@ pub fn spawn_diffusion(
     let mut engine =
         UniversalMultiGpuEngine::spawn_on_backends(backends, path)?.with_static_loras(adapters)?;
     engine.check_models(|model| verify_declarations(model, &declaration))?;
+    // The grant's admission counted the checkpoint's host weights once.
+    engine.ensure_one_backing()?;
     Ok(engine)
 }
 

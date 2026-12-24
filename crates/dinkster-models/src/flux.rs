@@ -665,6 +665,7 @@ impl PassWorkspace {
 
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
+    source: crate::DiskSourceStamp,
     stem_head: BlockStreamer,
     parked: bool,
     in_channels: usize,
@@ -1432,6 +1433,7 @@ impl FluxEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
+            source: crate::DiskSourceStamp::capture(st.path())?,
             stem_head,
             parked: false,
             in_channels,
@@ -1662,6 +1664,21 @@ impl FluxEngine {
 
     pub fn total_blocks(&self) -> usize {
         self.depth_double + self.depth_single
+    }
+
+    /// The checkpoint, while a fresh load of it on another device would predict what
+    /// this engine does: nothing attached since loading changes its output.
+    pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        let slots = self.control_double_slots.iter().chain(&self.control_single_slots);
+        let ops = self.modulated_double_ops.iter().chain(&self.modulated_single_ops);
+        let plain = self.hook_rt.is_none()
+            && self.window_layers.is_empty()
+            && self.pv_skip_eps.is_none()
+            && self.uso_post_txt_prefix.is_none()
+            && self.kontext_refs.is_empty()
+            && slots.into_iter().all(Option::is_none)
+            && ops.into_iter().all(Vec::is_empty);
+        plain.then_some(&self.source)
     }
 
     /// The host copies of the checkpoint this engine reads its weights from.
