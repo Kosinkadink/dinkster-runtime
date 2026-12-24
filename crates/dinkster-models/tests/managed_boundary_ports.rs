@@ -1249,6 +1249,12 @@ fn bad_port_run_after_its_grant_ended_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// A port whose type states its resources and whose loaded model does not bear that out:
+/// it names no owner for the host weights it holds. What a type states is known before
+/// a weight is read, and what a model holds only once it is built, so this refusal may
+/// come after the load. It then has to leave nothing behind. A type that states nothing
+/// is the other case, refused before memory is taken
+/// (`bad_port_that_declares_nothing_is_refused_before_its_weights_are_read`).
 #[test]
 fn bad_port_that_states_no_weight_owners_is_refused() {
     let _device = dinkster_hal::device_test_guard();
@@ -2948,6 +2954,9 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
     Ok(())
 }
 
+/// A port type that states nothing of the memory it holds. Nothing has to be built to
+/// know that, so the refusal comes before a weight is read: the host and device peaks
+/// during the call stay where they were, and a load that is undone afterwards fails.
 #[test]
 fn bad_port_that_declares_nothing_is_refused_before_its_weights_are_read() {
     let _device = dinkster_hal::device_test_guard();
