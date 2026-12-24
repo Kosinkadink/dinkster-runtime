@@ -977,6 +977,8 @@ mod tests {
 
     #[test]
     fn admission_protects_only_live_adapter_storage() -> Result<()> {
+        // The factors count in the process's host pool, which other tests cap and measure.
+        let _device = dinkster_hal::device_test_guard();
         let buf = PinnedHostBuffer::alloc_huge_unpinned(8192)?;
         let bytes = buf.host_mapped_bytes();
         let owner: Arc<dyn dinkster_hal::HostWeightOwner> = HostFactors::new(buf);

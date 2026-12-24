@@ -1002,6 +1002,8 @@ fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
 
 #[test]
 fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<()> {
+    // Each run's conditioning is counted in the process's host pool, which other tests measure.
+    let _device = dinkster_hal::device_test_guard();
     let mut group = engine(4)?;
     group.family_kind = DiffusionFamilyKind::MiniMaxH3;
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
