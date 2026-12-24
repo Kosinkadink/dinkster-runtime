@@ -157,8 +157,13 @@ mod managed {
 
     /// The owners that answer for the host weights of a group of ranks, or the refusal of
     /// a group one of whose ranks holds host weights no owner in the list answers for.
-    /// The runtime has no function for a group: its engine takes the first rank's list
-    /// for the whole group when it starts one, and this applies that rule.
+    ///
+    /// A probe, not the runtime's own answer. The runtime builds a group only inside its
+    /// engine, from a checkpoint of a family it knows, and has no public function that
+    /// takes ranks. This applies the rule of an engine that takes the first rank's list
+    /// for the whole group, so the control below shows what that rule leaves out. What
+    /// the engine itself lists and refuses is checked beside it, in
+    /// `unified/multigpu/tests.rs`.
     pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Result<Vec<Arc<dyn HostWeightOwner>>> {
         Ok(ranks[0].host_weight_owners())
     }
@@ -2369,9 +2374,9 @@ fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
             assert_eq!(
                 named,
                 held_by_group,
-                "silent undercount: the group's owners answer for {named} of the \
-                 {held_by_group} host bytes its ranks hold, and {} bytes on the second rank \
-                 have no owner in the list",
+                "probe of the first rank's list, not of the engine: it answers for {named} of \
+                 the {held_by_group} host bytes the ranks hold, and {} bytes on the second \
+                 rank have no owner in it",
                 held_by_group - named
             );
         }
