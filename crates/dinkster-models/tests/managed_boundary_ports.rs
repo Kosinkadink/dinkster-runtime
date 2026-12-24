@@ -147,10 +147,9 @@ mod managed {
         let reason = chosen.reason();
         Ok(Selection {
             mode: chosen.mode,
-            ranks: chosen.ranks,
-            // The runtime returns a count: its ranks are the offered devices from the
-            // first, in the order they were offered.
-            devices: (0..chosen.ranks).collect(),
+            ranks: chosen.ranks(),
+            // The runtime names the offered devices that run the sample, rank zero first.
+            devices: chosen.devices,
             reason: (!reason.is_empty()).then_some(reason),
         })
     }
