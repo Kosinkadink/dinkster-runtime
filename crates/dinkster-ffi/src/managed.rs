@@ -551,3 +551,50 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_bind(
 pub(crate) fn ensure_ungranted(handle: &DkDiffusionHandle) -> Result<()> {
     handle.execution.ensure_ungranted()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn declared_flux(path: &str) -> Arc<ManagedGrant> {
+        Arc::new(ManagedGrant::new(vec![WeightSpec::Flux1Diffusion { path: path.into() }], 1))
+    }
+
+    /// A model loaded under a grant runs only while a grant that covers it is live: its
+    /// calls are refused once the loading call's grant has closed, and run again under
+    /// the grant of a later call that declares the same checkpoint on the same device.
+    #[test]
+    fn a_managed_handle_runs_only_under_a_live_grant_that_declares_it() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(64 << 20).unwrap();
+        let first = declared_flux("flux.safetensors");
+        first.assign_device(&backend).unwrap();
+        let loaded = |role| Loaded { role, path: "flux.safetensors".into(), kind: is_flux1_diffusion as Kind };
+        let mut handle =
+            Execution::managed(&first, vec![backend.clone()], vec![loaded("Flux.1 diffusion weights")]);
+        assert!(handle.grant().unwrap().is_some());
+
+        first.close();
+        let stale = handle.grant().map(drop).unwrap_err();
+        assert!(stale.to_string().contains("the grant bound to it has closed"), "{stale}");
+
+        // A later call for another checkpoint does not cover this model.
+        let unrelated = declared_flux("other.safetensors");
+        unrelated.assign_device(&backend).unwrap();
+        assert!(handle.bind(&unrelated).is_err());
+        assert!(handle.grant().is_err());
+        unrelated.close();
+
+        // Nor does a call that declares it and was assigned no device yet.
+        let next = declared_flux("flux.safetensors");
+        assert!(handle.bind(&next).is_err());
+        next.assign_device(&backend).unwrap();
+        handle.bind(&next).unwrap();
+        assert!(Arc::ptr_eq(&handle.grant().unwrap().unwrap(), &next));
+
+        // A handle the ungranted API loaded needs no grant and cannot take one.
+        let mut ungranted = Execution::default();
+        assert!(ungranted.grant().unwrap().is_none());
+        assert!(ungranted.bind(&next).is_err());
+    }
+}
