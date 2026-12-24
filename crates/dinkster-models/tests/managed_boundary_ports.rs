@@ -314,6 +314,17 @@ mod managed {
         Ok(model)
     }
 
+    /// Loads the diffusion checkpoint at `path` on `backend` for the call `grant`
+    /// admitted, through the runtime's own load of a checkpoint by the family its header
+    /// names, and unloads it. That load takes no grant today.
+    pub fn load_checkpoint(
+        _grant: &Grant,
+        backend: &Arc<CudaBackend>,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        dinkster_models::unified::load_any_diffusion_model(backend, path).map(drop)
+    }
+
     /// Loads a port on `backend` through the entry that asks for no grant, for callers
     /// that manage their own device.
     pub fn load_ungranted(
@@ -383,6 +394,16 @@ struct Checkpoint {
 
 impl Checkpoint {
     fn write(name: &str, block_bytes: &[usize]) -> Self {
+        let tensors: Vec<(String, usize)> = block_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| (format!("blk.{i}.raw"), len))
+            .collect();
+        Self::write_tensors(name, &tensors)
+    }
+
+    /// A checkpoint whose header names `tensors`, each of raw bytes of the given length.
+    fn write_tensors(name: &str, tensors: &[(String, usize)]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "managed-boundary-{}-{name}-{}",
@@ -393,10 +414,10 @@ impl Checkpoint {
         let salt = name
             .bytes()
             .fold(0u64, |sum, b| sum.wrapping_mul(131).wrapping_add(b as u64));
-        let blocks: Vec<Vec<u8>> = block_bytes
+        let blocks: Vec<Vec<u8>> = tensors
             .iter()
             .enumerate()
-            .map(|(i, &len)| {
+            .map(|(i, &(_, len))| {
                 let mut state = (0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1) ^ salt) | 1;
                 (0..len)
                     .map(|_| {
@@ -410,13 +431,13 @@ impl Checkpoint {
             .collect();
         let mut header = String::from("{");
         let mut offset = 0;
-        for (i, block) in blocks.iter().enumerate() {
+        for (i, (block, (tensor, _))) in blocks.iter().zip(tensors).enumerate() {
             if i > 0 {
                 header.push(',');
             }
             let end = offset + block.len();
             header.push_str(&format!(
-                "\"blk.{i}.raw\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
+                "\"{tensor}\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
                 block.len()
             ));
             offset = end;
@@ -2938,6 +2959,110 @@ fn bad_port_that_declares_nothing_is_refused_before_its_weights_are_read() {
         outcome,
     );
     grant.end();
+}
+
+/// Whether a load was refused for what the checkpoint's family states of its memory, or
+/// for having no family the runtime knows, and not for anything it found while loading.
+fn refused_for_its_family(error: &str) -> bool {
+    ["declared", "ported", "detect"]
+        .iter()
+        .any(|word| error.contains(word))
+}
+
+/// The control above puts a port type that declares nothing through an entry this file
+/// composes, because the runtime loads only checkpoints of families it knows and no port
+/// defined here can go through that load. This one goes through that load itself. A call
+/// declares a checkpoint whose header names a family that states nothing, or no family
+/// at all. It is refused from the header: no weight is read and no memory is taken, even
+/// for a moment. A load that fails further on, for want of a tensor, is not that refusal.
+#[test]
+fn a_checkpoint_of_a_family_that_states_nothing_is_refused_from_its_header() {
+    let _device = dinkster_hal::device_test_guard();
+    // Tensor names by which the runtime tells each family from a header.
+    let families: [(&str, &[&str]); 7] = [
+        (
+            "wan",
+            &["patch_embedding.weight", "blocks.0.self_attn.q.weight"],
+        ),
+        (
+            "hunyuan-video",
+            &[
+                "img_in.proj.weight",
+                "txt_in.input_embedder.weight",
+                "double_blocks.0.img_attn.qkv.weight",
+            ],
+        ),
+        ("flux2", &["double_blocks.0.img_attn.qkv.weight"]),
+        (
+            "chroma",
+            &[
+                "double_blocks.0.img_attn.qkv.weight",
+                "distilled_guidance_layer.in_proj.weight",
+            ],
+        ),
+        (
+            "ltx2",
+            &["patchify_proj.weight", "audio_patchify_proj.weight"],
+        ),
+        ("conv-unet", &["input_blocks.0.0.weight"]),
+        ("no-family", &["blk.0.raw"]),
+    ];
+    let named = |tensors: &[&str]| -> Vec<(String, usize)> {
+        tensors
+            .iter()
+            .map(|tensor| (tensor.to_string(), 4096))
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (family, tensors) in families {
+        let checkpoint = Checkpoint::write_tensors(family, &named(tensors));
+        let backend = cpu(64 * MIB);
+        let empty = held(&backend);
+        let mut grant = managed::admit_weights(&backend, &[&checkpoint.path]);
+        let before = watch(&backend);
+        match managed::load_checkpoint(&grant, &backend, &checkpoint.path) {
+            Ok(_) => wrong.push(format!("{family}: loaded")),
+            Err(error) => {
+                let error = format!("{error:#}");
+                if !untouched(&backend, before) {
+                    wrong.push(format!(
+                        "{family}: refused only after memory was taken: {error}"
+                    ));
+                } else if !refused_for_its_family(&error) {
+                    wrong.push(format!(
+                        "{family}: not refused for what its family states; the load went on \
+                         and failed with: {error}"
+                    ));
+                }
+            }
+        }
+        grant.end();
+        assert_eq!(held(&backend), empty, "{family} left memory behind");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // A family that states what it holds is let through to its load. This file has no
+    // weights for one, so the load fails for want of them, which is another failure
+    // than the refusal above, and leaves nothing behind.
+    let checkpoint = Checkpoint::write_tensors(
+        "flux1",
+        &named(&[
+            "double_blocks.0.img_attn.qkv.weight",
+            "double_blocks.0.img_mod.lin.weight",
+        ]),
+    );
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let mut grant = managed::admit_weights(&backend, &[&checkpoint.path]);
+    if let Err(error) = managed::load_checkpoint(&grant, &backend, &checkpoint.path) {
+        let error = format!("{error:#}");
+        assert!(
+            !refused_for_its_family(&error),
+            "a family that states what it holds was refused for it: {error}"
+        );
+    }
+    grant.end();
+    assert_eq!(held(&backend), before);
 }
 
 #[test]
