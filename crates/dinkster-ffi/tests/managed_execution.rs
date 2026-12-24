@@ -7,7 +7,10 @@ use dinkster_ffi::*;
 use dinkster_hal::HostRamPool;
 use std::ffi::{c_char, CStr, CString};
 
-const MIB: usize = 1 << 20;
+/// A backend's budget with room for a device's own context, and the smaller budget a
+/// grant gives it, so the tests also run on a CUDA device.
+const BUDGET: usize = 2 << 30;
+const GRANTED: usize = 1 << 30;
 
 fn last_error() -> String {
     unsafe { CStr::from_ptr(dk_last_error_message()) }.to_string_lossy().into_owned()
@@ -56,7 +59,7 @@ fn a_grant_that_is_not_live_loads_nothing_and_takes_no_device() {
     let _device = dinkster_hal::device_test_guard();
     let path = CString::new("weights.safetensors").unwrap();
     unsafe {
-        let backend = dk_backend_create(64 * MIB);
+        let backend = dk_backend_create(BUDGET);
         assert!(!backend.is_null(), "{}", last_error());
         let device = &(*backend).backend;
         let (held, host) = (device.pool().stats().held_bytes(), HostRamPool::global().held_bytes());
@@ -69,7 +72,7 @@ fn a_grant_that_is_not_live_loads_nothing_and_takes_no_device() {
                 assert!(!loaded, "{name} loaded under grant {grant}");
                 assert!(error.contains("is not live"), "{name}: {error}");
             }
-            assert_eq!(dk_managed_grant_assign_device(grant, backend, 32 * MIB), 0);
+            assert_eq!(dk_managed_grant_assign_device(grant, backend, GRANTED), 0);
             assert!(last_error().contains("is not live"), "{}", last_error());
             assert_eq!(dk_managed_grant_loaded(grant, std::ptr::null(), 0), usize::MAX);
         }
@@ -85,10 +88,10 @@ fn a_live_grant_loads_only_what_its_call_declared() {
     let _device = dinkster_hal::device_test_guard();
     let path = CString::new("undeclared.safetensors").unwrap();
     unsafe {
-        let backend = dk_backend_create(64 * MIB);
+        let backend = dk_backend_create(BUDGET);
         let device = &(*backend).backend;
         let grant = open("[]");
-        assert_ne!(dk_managed_grant_assign_device(grant, backend, 32 * MIB), 0, "{}", last_error());
+        assert_ne!(dk_managed_grant_assign_device(grant, backend, GRANTED), 0, "{}", last_error());
         assert!(device.has_live_grant());
         let held = device.pool().stats().held_bytes();
         for (name, loaded, error) in managed_loads(grant, backend, path.as_ptr()) {
@@ -125,16 +128,16 @@ fn a_load_without_a_grant_is_refused_on_a_device_under_managed_execution() {
         refused
     }
     unsafe {
-        let backend = dk_backend_create(64 * MIB);
+        let backend = dk_backend_create(BUDGET);
         // On a backend of its own, an ungranted load gets as far as its checkpoint.
         assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| !refused));
 
         let grant = open("[]");
-        assert_ne!(dk_managed_grant_assign_device(grant, backend, 32 * MIB), 0, "{}", last_error());
+        assert_ne!(dk_managed_grant_assign_device(grant, backend, GRANTED), 0, "{}", last_error());
         // Not while a grant is live on the device, and not after it has closed.
         assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| refused));
         // A caller outside managed execution keeps loading on a backend it opened itself.
-        let own = dk_backend_create(64 * MIB);
+        let own = dk_backend_create(BUDGET);
         assert!(refused_for_the_device(own, path.as_ptr()).iter().all(|&refused| !refused));
         dk_backend_destroy(own);
         dk_managed_grant_close(grant);

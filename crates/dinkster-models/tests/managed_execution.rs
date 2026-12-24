@@ -20,7 +20,8 @@ use std::sync::Arc;
 const MIB: usize = 1 << 20;
 
 fn backend() -> Arc<CudaBackend> {
-    CudaBackend::new(64 * MIB).unwrap()
+    // Room for a device's own context, so the tests also open a CUDA device.
+    CudaBackend::new(2048 * MIB).unwrap()
 }
 
 fn flux(path: &str) -> WeightSpec {

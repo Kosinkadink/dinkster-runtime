@@ -569,6 +569,9 @@ pub(crate) fn ensure_ungranted(handle: &DkDiffusionHandle) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Room for a device's own context, so the tests also open a CUDA device.
+    const BUDGET: usize = 2 << 30;
+
     fn declared_flux(path: &str) -> Arc<ManagedGrant> {
         Arc::new(ManagedGrant::new(vec![WeightSpec::Flux1Diffusion { path: path.into() }], 1))
     }
@@ -579,7 +582,7 @@ mod tests {
     #[test]
     fn a_managed_handle_runs_only_under_a_live_grant_that_declares_it() {
         let _device = dinkster_hal::device_test_guard();
-        let backend = CudaBackend::new(64 << 20).unwrap();
+        let backend = CudaBackend::new(BUDGET).unwrap();
         let first = declared_flux("flux.safetensors");
         first.assign_device(&backend).unwrap();
         let loaded = |role| Loaded { role, path: "flux.safetensors".into(), kind: is_flux1_diffusion as Kind };
@@ -607,7 +610,7 @@ mod tests {
 
         // A model loaded on two devices runs for a call that was assigned the first, on
         // that device alone.
-        let second = CudaBackend::new(64 << 20).unwrap();
+        let second = CudaBackend::new(BUDGET).unwrap();
         let mut wide = Execution::managed(
             &next,
             vec![backend.clone(), second],
@@ -631,7 +634,7 @@ mod tests {
     #[test]
     fn a_part_only_some_calls_use_needs_a_grant_that_declares_it() {
         let _device = dinkster_hal::device_test_guard();
-        let backend = CudaBackend::new(64 << 20).unwrap();
+        let backend = CudaBackend::new(BUDGET).unwrap();
         let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into() };
         let grant = |weights| {
             let grant = Arc::new(ManagedGrant::new(weights, 1));
