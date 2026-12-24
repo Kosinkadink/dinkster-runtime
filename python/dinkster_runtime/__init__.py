@@ -40,6 +40,7 @@ from .patcher import (
     DinksterVaeEngine,
     DinksterWanEngine,
     DinksterWanVaeEngine,
+    ManagedGrant,
     apply_dinkster_spatial_tiling,
     create_dinkster_lora_hook,
     cuda_visible_device_count,
@@ -48,6 +49,7 @@ from .patcher import (
     host_demand,
     host_weight_bytes_by_model,
     load_dinkster_model,
+    managed_grant,
     patch_dinkster_model,
 )
 
@@ -86,6 +88,7 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "ManagedGrant",
     "WireTensor",
     "__version__",
     "admit_host",
@@ -99,6 +102,7 @@ __all__ = [
     "find_dinkster_cli_binary",
     "flux_route_supports",
     "load_dinkster_model",
+    "managed_grant",
     "patch_dinkster_model",
     "spawn_dinkster_daemon",
 ]
