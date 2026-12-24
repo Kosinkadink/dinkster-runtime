@@ -1897,6 +1897,24 @@ impl H3FunLoadedSlot {
     }
 }
 
+/// A prompt's refined text as a pass holds it: the caller's own, or what the model
+/// refined and the prompt keeps, which stays counted for as long as the pass holds it.
+enum RefinedText {
+    Given(Arc<Vec<u8>>),
+    Kept(Arc<DerivedBytes>),
+}
+
+impl std::ops::Deref for RefinedText {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Given(bytes) => bytes,
+            Self::Kept(bytes) => bytes,
+        }
+    }
+}
+
 /// The conditioning of a prompt that carries none.
 fn no_h3_conditioning() -> &'static H3Conditioning {
     static NONE: std::sync::OnceLock<H3Conditioning> = std::sync::OnceLock::new();
@@ -1943,7 +1961,7 @@ impl UnifiedMiniMaxH3Model {
     fn resolve_refined_text_and_tags<'c>(
         &mut self,
         cond: &'c DiffusionConditioning,
-    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, &'c H3Conditioning, AttentionConfig)> {
+    ) -> Result<(RefinedText, Arc<Vec<i64>>, &'c H3Conditioning, AttentionConfig)> {
         let (ext_refined, ext_tags, h3_cond, attn) = if let Some(ref ext) = cond.h3_ext {
             (
                 ext.refined_text_bf16.clone(),
@@ -1965,7 +1983,7 @@ impl UnifiedMiniMaxH3Model {
         // these adapters' alone: another model, or this one after its adapters changed,
         // refines the prompt again.
         let refined = if let Some(r) = ext_refined {
-            r
+            RefinedText::Given(r)
         } else {
             let pre_refined = cond.txt_dim == 5376 && !cond.context_f32.is_empty();
             if !pre_refined && (cond.s_txt == 0 || cond.context_f32.is_empty()) {
@@ -1973,7 +1991,7 @@ impl UnifiedMiniMaxH3Model {
             }
             let (model, adapters) = self.refiner;
             let state = [adapters, cond.s_txt as u64, cond.txt_dim as u64];
-            cond.context_f32.derived(model, state, || {
+            RefinedText::Kept(cond.context_f32.derived(model, state, || {
                 if pre_refined {
                     // `[s_txt, 5376]` passed as F32 is only converted to BF16 bytes.
                     let bf: Vec<bf16> = cond.context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
@@ -1983,7 +2001,7 @@ impl UnifiedMiniMaxH3Model {
                 } else {
                     self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)
                 }
-            })?
+            })?)
         };
 
         let s_tok = (refined.len() / (5376 * 2)).max(cond.s_txt);
