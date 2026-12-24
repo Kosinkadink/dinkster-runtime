@@ -114,6 +114,18 @@ pub mod vulkan;
 #[cfg(dk_has_metal_hal)]
 pub mod metal;
 
+/// Alignment and size rounding of the Vulkan driver's pinned host allocations, a
+/// multiple of every Vulkan implementation's `minImportedHostPointerAlignment`.
+pub(crate) const VULKAN_PINNED_ALIGN: usize = 64 << 10;
+
+/// Bytes the Vulkan driver's `host_alloc_huge_unpinned(bytes)` allocates: whole multiples
+/// of the alignment it imports host memory at. The rule is kept outside the driver so
+/// that a binary built without it counts a buffer as a driver loaded from a library
+/// allocates it.
+pub(crate) fn vulkan_host_huge_mapped_bytes(bytes: usize) -> usize {
+    bytes.max(4096).div_ceil(VULKAN_PINNED_ALIGN) * VULKAN_PINNED_ALIGN
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
     F32,
@@ -2743,11 +2755,10 @@ impl PinnedHostBuffer {
     /// Nothing is mapped, no device is asked and the calling thread is bound to nothing
     /// to find out.
     ///
-    /// The CPU device and the Vulkan driver built into this binary answer by the rule
-    /// their allocators share with this. Every other hardware driver maps whole 2 MiB
-    /// pages, and a Vulkan driver loaded from a library is counted as one of those, which
-    /// is an estimate above what it maps. The figure is exact for a process whose drivers
-    /// map alike: one with the CPU device alone, and any on Linux without Vulkan.
+    /// The CPU device and the Vulkan driver answer by the rule their allocators share
+    /// with this, a Vulkan driver loaded from a library included. Every other hardware
+    /// driver maps whole 2 MiB pages. The figure is exact for a process whose drivers map
+    /// alike: one with the CPU device alone, and any on Linux without Vulkan.
     pub fn huge_unpinned_bytes(bytes: usize) -> usize {
         let bytes = bytes.max(4096);
         let mut most = cpu::host_huge_mapped_bytes(bytes);
@@ -2761,12 +2772,10 @@ impl PinnedHostBuffer {
             if !has_compiled_hal_driver(kind) {
                 continue;
             }
-            #[cfg(feature = "vulkan")]
-            if kind == BackendKind::Vulkan {
-                most = most.max(vulkan::host_huge_mapped_bytes(bytes));
-                continue;
-            }
-            most = most.max(bytes.next_multiple_of(2 << 20));
+            most = most.max(match kind {
+                BackendKind::Vulkan => vulkan_host_huge_mapped_bytes(bytes),
+                _ => bytes.next_multiple_of(2 << 20),
+            });
         }
         most
     }

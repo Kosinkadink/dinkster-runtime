@@ -19,7 +19,8 @@ use dinkster_models::{
     },
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
     unified::{
-        DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, UniversalMultiGpuEngine,
+        ConditioningBuffer, DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape,
+        UniversalMultiGpuEngine,
     },
 };
 use dinkster_hal::CudaBackend;
@@ -87,6 +88,12 @@ pub struct DkFluxPrompt {
     pooled: *const f32,
     pooled_len: usize,
     guidance: f32,
+}
+
+/// Host bytes `conditioning` holds for a prompt with `text` values of T5 states: its copy
+/// of the states and its copy of the pooled vector.
+pub(crate) fn prompt_host_bytes(text: usize) -> usize {
+    ConditioningBuffer::host_bytes(text) + ConditioningBuffer::host_bytes(FLUX1_POOLED_DIM)
 }
 
 unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionConditioning> {
@@ -450,4 +457,41 @@ pub unsafe extern "C" fn dk_flux_vae_park(h: *mut DkVaeEngineHandle) -> usize {
         set_err(&e);
         usize::MAX
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes counted for a prompt are the bytes the host pool holds once the prompt
+    /// is imported, for one row of text and for many.
+    #[test]
+    fn a_prompt_is_counted_at_what_its_import_holds_in_the_host_pool() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        const WIDTH: usize = 4096;
+        for rows in [1, 3, 77] {
+            let (text, pooled) = (vec![0.5f32; rows * WIDTH], vec![0.25f32; FLUX1_POOLED_DIM]);
+            let prompt = DkFluxPrompt {
+                text: text.as_ptr(),
+                text_len: text.len(),
+                pooled: pooled.as_ptr(),
+                pooled_len: pooled.len(),
+                guidance: 3.5,
+            };
+            let before = pool.held_bytes();
+            let imported = unsafe { conditioning(&prompt, WIDTH) }.unwrap();
+            let held = pool.held_bytes() - before;
+            assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
+            assert_eq!(held, 4 * (rows * WIDTH + FLUX1_POOLED_DIM));
+            // The buffers the admission is told of are all of them.
+            let told: usize = imported
+                .host_buffers()
+                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
+                .sum();
+            assert_eq!(told, held);
+            drop(imported);
+            assert_eq!(pool.held_bytes(), before);
+        }
+    }
 }

@@ -82,6 +82,13 @@ pub struct DkH3Prompt {
     audio_count: usize,
 }
 
+/// Host bytes `conditioning` holds in the host pool for a prompt with `text` values of
+/// text rows: its copy of the rows. A prompt's tags, reference latents and frame guides
+/// are copied into plain vectors, which the pool does not count.
+pub(crate) fn prompt_host_bytes(text: usize) -> usize {
+    ConditioningBuffer::host_bytes(text)
+}
+
 unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<DiffusionConditioning> {
     let DkH3Prompt {
         data: ptr,
@@ -513,6 +520,58 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         Err(e) => {
             set_err(&e);
             -1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes counted for a prompt are the bytes the host pool holds once the prompt
+    /// is imported, with and without tags, a picture and an audio clip to go with it.
+    #[test]
+    fn a_prompt_is_counted_at_what_its_import_holds_in_the_host_pool() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        const WIDTH: usize = 8;
+        let picture = vec![0.5f32; 24 * 2 * 3];
+        let images = [DkH3Image {
+            data: picture.as_ptr(),
+            len: picture.len(),
+            height: 2,
+            width: 3,
+            ticks: 1,
+            prune_ratio: 0.0,
+        }];
+        let clip = vec![0.5f32; 64 * 5];
+        let audio = [DkH3Audio { data: clip.as_ptr(), len: clip.len() }];
+        for (rows, with_references) in [(1, false), (3, false), (77, true)] {
+            let (text, tags) = (vec![0.5f32; rows * WIDTH], vec![1u8; rows]);
+            let none = std::ptr::null::<u8>();
+            let prompt = DkH3Prompt {
+                data: text.as_ptr(),
+                len: text.len(),
+                tags: if with_references { tags.as_ptr() } else { none.cast() },
+                tag_count: if with_references { rows } else { 0 },
+                images: if with_references { images.as_ptr() } else { none.cast() },
+                image_count: usize::from(with_references),
+                audio: if with_references { audio.as_ptr() } else { none.cast() },
+                audio_count: usize::from(with_references),
+            };
+            let before = pool.held_bytes();
+            let imported = unsafe { conditioning(&prompt, WIDTH, 7) }.unwrap();
+            let held = pool.held_bytes() - before;
+            assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
+            assert_eq!(held, 4 * rows * WIDTH);
+            // The buffers the admission is told of are all of them.
+            let told: usize = imported
+                .host_buffers()
+                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
+                .sum();
+            assert_eq!(told, held);
+            drop(imported);
+            assert_eq!(pool.held_bytes(), before);
         }
     }
 }
