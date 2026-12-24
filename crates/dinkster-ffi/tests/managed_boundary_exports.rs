@@ -517,6 +517,116 @@ fn unadmitted(runtime: &Runtime, bridge: &Bridge) -> Vec<String> {
         .collect()
 }
 
+/// What a managed call loads in place of an export that opens weights with no grant, as
+/// `crates/dinkster-ffi/tests/support/ungranted.rs` lists it.
+#[derive(Debug, PartialEq, Eq)]
+enum Form {
+    /// The named export loads the same stage under the call's grant.
+    Managed(String),
+    /// An older way into a family whose stages a managed call loads otherwise, or a
+    /// family no managed call loads.
+    Legacy,
+}
+
+/// The list of `ungranted.rs`, read as text: each export that opens weights with no grant.
+fn loads_without_a_grant(list: &str) -> BTreeMap<String, Form> {
+    let start = list
+        .find("const LOADS_WITHOUT_A_GRANT")
+        .expect("the list of loads without a grant");
+    let table = &list[start..];
+    let table = &table[..table.find("];").expect("the list ends")];
+    // Each quoted `dk_` name opens an entry, except one inside `Export(..)`, which is the
+    // managed form of the entry before it.
+    let mut forms: Vec<(String, Option<Form>)> = Vec::new();
+    let mut rest = table;
+    while let Some(at) = rest.find("\"dk_") {
+        let name = &rest[at + 1..];
+        let name = &name[..name.find('"').expect("a name ends")];
+        let between = &rest[..at];
+        if between.trim_end().ends_with("Export(") {
+            let entry = forms.last_mut().expect("a managed form follows its entry");
+            entry.1 = Some(Form::Managed(name.to_string()));
+        } else {
+            if let Some((earlier, form)) = forms.last_mut() {
+                if form.is_none() {
+                    assert!(
+                        between.contains("NewerStages") || between.contains("Unported"),
+                        "{earlier} is listed as neither managed nor legacy"
+                    );
+                    *form = Some(Form::Legacy);
+                }
+            }
+            forms.push((name.to_string(), None));
+        }
+        rest = &rest[at + 1 + name.len()..];
+    }
+    if let Some((last, form)) = forms.last_mut() {
+        if form.is_none() {
+            assert!(
+                rest.contains("NewerStages") || rest.contains("Unported"),
+                "{last} is listed as neither managed nor legacy"
+            );
+            *form = Some(Form::Legacy);
+        }
+    }
+    forms
+        .into_iter()
+        .map(|(name, form)| (name, form.expect("every entry was sorted")))
+        .collect()
+}
+
+/// Whether Python binds `managed`, the managed form of `direct`. It does when it writes
+/// the name out. A name it builds, written here with `*` for the part it fills in, binds
+/// `managed` only when the two exports differ by the word alone, so that the part filled
+/// in for one is the part filled in for the other: `dk_<stage>_create` beside
+/// `dk_managed_<stage>_create`.
+fn binds_the_managed_form(bound: &BTreeSet<String>, direct: &str, managed: &str) -> bool {
+    if bound.contains(managed) {
+        return true;
+    }
+    let same_stage = direct
+        .strip_prefix("dk_")
+        .is_some_and(|stage| managed.strip_prefix("dk_managed_") == Some(stage));
+    same_stage
+        && bound.iter().any(|name| {
+            name.split_once('*').is_some_and(|(head, tail)| {
+                head.starts_with("dk_managed_")
+                    && managed.len() > head.len() + tail.len()
+                    && managed.starts_with(head)
+                    && managed.ends_with(tail)
+            })
+        })
+}
+
+/// What is wrong with the exports Python binds that open weights with no grant. `bound`
+/// is every name Python binds, and `unadmitted` those among them that the signatures show
+/// to open weights without an admission. One the list does not name is judged by nothing.
+/// One whose stage a managed call loads has to be bound beside its managed form, or a
+/// managed call could only load that stage without a grant.
+fn unpaired(
+    forms: &BTreeMap<String, Form>,
+    bound: &BTreeSet<String>,
+    unadmitted: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut wrong: Vec<String> = unadmitted
+        .iter()
+        .filter(|name| !forms.contains_key(*name))
+        .map(|name| format!("{name} opens weights with no grant and the list does not name it"))
+        .collect();
+    for name in bound {
+        if let Some(Form::Managed(managed)) = forms.get(name) {
+            if !binds_the_managed_form(bound, name, managed) {
+                wrong.push(format!(
+                    "{name} is bound and {managed}, which loads the same stage under a \
+                     grant, is not"
+                ));
+            }
+        }
+    }
+    wrong.sort();
+    wrong
+}
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -581,6 +691,114 @@ fn python_describes_as_many_arguments_as_each_export_takes() {
 fn python_opens_weights_only_through_exports_that_carry_the_calls_admission() {
     let findings = unadmitted(&runtime(&workspace()), &bridge(&workspace()));
     assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+/// The diagnostic above counts every binding that opens weights with no grant. This is
+/// the rule a managed worker depends on: each such binding is named in the list the
+/// runtime's own tests call one by one, and where a managed call loads the same stage,
+/// Python binds the managed export as well. Bindings of older entries and of families
+/// that are not ported are legacy and are not failures here.
+#[test]
+fn python_binds_the_managed_form_of_every_stage_it_can_load_without_a_grant() {
+    let root = workspace();
+    let list = root.join("crates/dinkster-ffi/tests/support/ungranted.rs");
+    let forms = loads_without_a_grant(
+        &fs::read_to_string(&list)
+            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", list.display())),
+    );
+    let (runtime, bridge) = (runtime(&root), bridge(&root));
+    let bound: BTreeSet<String> = bridge.bindings.iter().map(|b| b.name.clone()).collect();
+    let unadmitted: BTreeSet<String> = bound
+        .iter()
+        .filter(|name| {
+            runtime
+                .exports
+                .get(*name)
+                .is_some_and(|export| export.opens_weights() && !export.carries_admission())
+        })
+        .cloned()
+        .collect();
+    // The list and the bridge were read: Python binds stages of both kinds.
+    let of_kind = |managed: bool| {
+        bound
+            .iter()
+            .filter(|name| {
+                forms
+                    .get(*name)
+                    .is_some_and(|form| matches!(form, Form::Managed(_)) == managed)
+            })
+            .count()
+    };
+    assert!(of_kind(true) > 0 && of_kind(false) > 0, "{forms:?}");
+    let findings = unpaired(&forms, &bound, &unadmitted);
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+#[test]
+fn a_binding_without_its_managed_form_or_outside_the_list_is_reported() {
+    let forms = loads_without_a_grant(
+        r#"
+pub const LOADS_WITHOUT_A_GRANT: &[(&str, ManagedForm)] = &[
+    ("dk_stage_create", Export("dk_managed_stage_create")),
+    (
+        "dk_other_stage_create",
+        Export("dk_managed_other_stage_create"),
+    ),
+    ("dk_old_entry_create", NewerStages),
+    ("dk_old_family_create", Unported),
+];
+pub const AFTER: &[&str] = &["dk_not_in_the_list"];
+"#,
+    );
+    assert_eq!(forms.len(), 4, "{forms:?}");
+    assert_eq!(
+        forms["dk_other_stage_create"],
+        Form::Managed("dk_managed_other_stage_create".into())
+    );
+    assert_eq!(forms["dk_old_entry_create"], Form::Legacy);
+    let names = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    // Both forms written out, and legacy entries bound alone.
+    let direct = names(&[
+        "dk_stage_create",
+        "dk_old_entry_create",
+        "dk_old_family_create",
+    ]);
+    let mut bound = direct.clone();
+    bound.insert("dk_managed_stage_create".to_string());
+    assert_eq!(unpaired(&forms, &bound, &direct), Vec::<String>::new());
+    // A stage bound without its managed form, and a load the list does not name.
+    let bound = names(&["dk_other_stage_create", "dk_new_family_create"]);
+    let wrong = [
+        "dk_new_family_create opens weights with no grant and the list does not name it",
+        "dk_other_stage_create is bound and dk_managed_other_stage_create, which loads \
+         the same stage under a grant, is not",
+    ];
+    assert_eq!(unpaired(&forms, &bound, &bound), wrong);
+    // A name Python builds binds the managed form of the same stage, and of no other.
+    let built = |pattern: &str| {
+        let mut with_pattern = bound.clone();
+        with_pattern.insert(pattern.to_string());
+        unpaired(&forms, &with_pattern, &bound)
+    };
+    assert_eq!(built("dk_managed_*_create"), wrong[..1]);
+    assert_eq!(built("dk_*_create"), wrong);
+    let renamed = loads_without_a_grant(
+        r#"const LOADS_WITHOUT_A_GRANT: &[(&str, ManagedForm)] = &[
+    ("dk_other_stage_create", Export("dk_managed_sampler_create")),
+    ("dk_new_family_create", Unported),
+];"#,
+    );
+    let mut with_pattern = bound.clone();
+    with_pattern.insert("dk_managed_*_create".to_string());
+    assert_eq!(
+        unpaired(&renamed, &with_pattern, &bound),
+        [
+            "dk_other_stage_create is bound and dk_managed_sampler_create, which loads the \
+          same stage under a grant, is not"
+        ]
+    );
 }
 
 #[test]

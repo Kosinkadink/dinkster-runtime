@@ -40,6 +40,18 @@ const GRANT_CHECKS: &[&str] = &[
     "ensure_ungranted(",
 ];
 
+/// How a body asks whether a managed call is open before it starts work on a model that
+/// was loaded without a grant: by a check a managed handle shares with it, or by asking
+/// the process.
+const OPEN_CALL_CHECKS: &[&str] = &[
+    "execution.run",
+    "execution.ensure_ungranted",
+    "ensure_ungranted(",
+    "ensure_no_managed_call(",
+    "managed_call_open(",
+    "ungranted_backend(",
+];
+
 /// Exports that take a handle a managed load returns and answer to no grant, by what
 /// each does. A name is listed for what its body does today: the rule reports a name here
 /// that is no such export or that does answer to a grant. Being listed says an export
@@ -100,6 +112,112 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
             "dk_h3_frame_weight_owners",
             "dk_qwen3vl_vision_owners",
             "dk_qwen3vl_weight_owners",
+        ],
+    ),
+];
+
+/// Exports that take an engine only loads without a grant return and do not ask whether
+/// a managed call is open, by what each does. As with `NEEDS_NO_GRANT`, a name is listed
+/// for what its body does today, and being listed says the export starts no work on the
+/// model as the source stands, not that it takes no memory.
+const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
+    (
+        "frees the engine",
+        &[
+            "dk_block_graph_destroy",
+            "dk_clip_text_engine_destroy",
+            "dk_flux_engine_destroy",
+            "dk_h3_engine_destroy",
+            "dk_llm_engine_destroy",
+            "dk_ltx2_engine_destroy",
+            "dk_mgpu_flux_engine_destroy",
+            "dk_mgpu_llm_engine_destroy",
+            "dk_mgpu_wan_engine_destroy",
+            "dk_nextdit_engine_destroy",
+            "dk_qwen_image_engine_destroy",
+            "dk_t5_encoder_destroy",
+            "dk_unet_engine_destroy",
+            "dk_wan_engine_destroy",
+            "dk_wan_vae_engine_destroy",
+        ],
+    ),
+    (
+        "gives device memory back; a store that is not paged builds a host mirror for \
+         it, which no grant covers",
+        &[
+            "dk_block_graph_park",
+            "dk_clip_text_park_to_host",
+            "dk_flux_park_to_host",
+            "dk_h3_park_to_host",
+            "dk_ltx2_park_to_host",
+            "dk_nextdit_park_to_host",
+            "dk_qwen_image_park_to_host",
+            "dk_t5_encoder_park_to_host",
+            "dk_unet_park_to_host",
+            "dk_wan_park_to_host",
+            "dk_wan_vae_park_to_host",
+        ],
+    ),
+    (
+        "reads a size, a shape or a state",
+        &[
+            "dk_block_graph_num_resident",
+            "dk_clip_text_has_projection",
+            "dk_clip_text_hidden_size",
+            "dk_flux_engine_num_resident",
+            "dk_flux_is_parked",
+            "dk_flux_mapped_vmm_bytes",
+            "dk_flux_read_pv_skip_stats",
+            "dk_h3_engine_num_resident",
+            "dk_h3_is_parked",
+            "dk_h3_mapped_vmm_bytes",
+            "dk_llm_engine_resident_ram_bytes",
+            "dk_ltx2_engine_num_resident",
+            "dk_ltx2_is_parked",
+            "dk_ltx2_mapped_vmm_bytes",
+            "dk_t5_encoder_hidden_size",
+            "dk_t5_encoder_is_umt5",
+            "dk_unet_is_parked",
+            "dk_unet_mapped_vmm_bytes",
+            "dk_wan_engine_num_resident",
+            "dk_wan_is_parked",
+            "dk_wan_mapped_vmm_bytes",
+            "dk_wan_read_pv_skip_stats",
+            "dk_wan_vae_patch_size",
+            "dk_wan_vae_z_dim",
+        ],
+    ),
+    (
+        "sets or clears how later passes run, and reads no file",
+        &[
+            "dk_flux_clear_adapter_hooks",
+            "dk_flux_clear_window_plan",
+            "dk_flux_reset_hook_schedules",
+            "dk_flux_set_explicit_hook_strengths",
+            "dk_flux_set_pv_skip_eps",
+            "dk_flux_set_window_plan",
+            "dk_flux_update_hook_step_scales",
+            "dk_h3_clear_adapter_hooks",
+            "dk_h3_reset_hook_schedules",
+            "dk_h3_set_explicit_hook_strengths",
+            "dk_h3_update_hook_step_scales",
+            "dk_mgpu_flux_set_window_plan",
+            "dk_mgpu_wan_set_window_plan",
+            "dk_unet_clear_adapter_hooks",
+            "dk_unet_clear_window_plan",
+            "dk_unet_detach_animatediff",
+            "dk_unet_reset_hook_schedules",
+            "dk_unet_reset_step_state",
+            "dk_unet_set_explicit_hook_strengths",
+            "dk_unet_set_window_plan",
+            "dk_unet_update_hook_step_scales",
+            "dk_wan_clear_adapter_hooks",
+            "dk_wan_clear_window_plan",
+            "dk_wan_reset_hook_schedules",
+            "dk_wan_set_explicit_hook_strengths",
+            "dk_wan_set_pv_skip_eps",
+            "dk_wan_set_window_plan",
+            "dk_wan_update_hook_step_scales",
         ],
     ),
 ];
@@ -725,10 +843,10 @@ fn called(body: &str) -> BTreeSet<&str> {
 /// The names among `functions` whose bodies answer to a grant: by a check of their own,
 /// or by calling a function that does. A name several functions share answers only when
 /// every one of them does, since a call by name does not say which is meant.
-fn answering<'a>(functions: &[(&'a str, &'a str)]) -> BTreeSet<&'a str> {
+fn answering<'a>(functions: &[(&'a str, &'a str)], checks: &[&str]) -> BTreeSet<&'a str> {
     let direct = |body: &str| {
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-        GRANT_CHECKS.iter().any(|check| compact.contains(check))
+        checks.iter().any(|check| compact.contains(check))
     };
     let bodies: Vec<(&str, bool, BTreeSet<&str>)> = functions
         .iter()
@@ -1071,10 +1189,47 @@ impl Census {
         handles
     }
 
+    /// The handle types that only loads without a grant return: engines of families and
+    /// of older entries that no managed call loads.
+    fn ungranted_handles(&self) -> BTreeSet<String> {
+        let loads: BTreeSet<String> = self
+            .weight_loading_exports()
+            .into_iter()
+            .filter(|(.., admitted)| !*admitted)
+            .map(|(name, ..)| name)
+            .collect();
+        let managed = self.managed_handles();
+        let mut handles = BTreeSet::new();
+        for file in self.managed_files() {
+            for export in exports(&file.text) {
+                if !loads.contains(&export.name) {
+                    continue;
+                }
+                let returned = export.returns.as_str();
+                handles.extend(
+                    occurrences(returned, "mut")
+                        .map(|at| skip_space(returned.as_bytes(), at + 3))
+                        .map(|at| ident_at(returned, at).to_string())
+                        .filter(|name| !name.is_empty() && !managed.contains(name)),
+                );
+            }
+        }
+        handles
+    }
+
     /// Exports that take one of `handles`: name, file, line, the handle, and whether the
     /// export answers to a grant. It does when it takes the number of one, or when its
     /// body or a function of its crate that the body calls holds a check.
     fn exports_on(&self, handles: &BTreeSet<String>) -> Vec<(String, String, usize, String, bool)> {
+        self.exports_checking(handles, GRANT_CHECKS)
+    }
+
+    /// `exports_on`, with `checks` as the spellings that count as a check.
+    fn exports_checking(
+        &self,
+        handles: &BTreeSet<String>,
+        checks: &[&str],
+    ) -> Vec<(String, String, usize, String, bool)> {
         let mut found = Vec::new();
         for krate in PORT_CRATES {
             let files: Vec<&SourceFile> = self
@@ -1085,7 +1240,7 @@ impl Census {
                 .iter()
                 .flat_map(|file| functions(&file.text))
                 .collect();
-            let answering = answering(&functions);
+            let answering = answering(&functions, checks);
             for file in &files {
                 for export in exports(&file.text) {
                     let taken = handles.iter().find(|handle| {
@@ -1123,22 +1278,52 @@ impl Census {
         handles: &BTreeSet<String>,
         no_grant: &[(&str, &[&str])],
     ) -> Vec<Finding> {
-        let exports = self.exports_on(handles);
-        let named: BTreeSet<&str> = no_grant
+        Self::unlisted(
+            &self.exports_on(handles),
+            no_grant,
+            [
+                "answers to no grant and is not listed as needing none",
+                "is listed as needing no grant and answers to one",
+                "is listed as needing no grant and is no export on a managed handle",
+            ],
+        )
+    }
+
+    /// Exports on an engine only loads without a grant return that do not ask whether a
+    /// managed call is open and are not listed in `no_check`, and the names in `no_check`
+    /// that are no such export.
+    fn exports_that_do_not_ask(&self, no_check: &[(&str, &[&str])]) -> Vec<Finding> {
+        Self::unlisted(
+            &self.exports_checking(&self.ungranted_handles(), OPEN_CALL_CHECKS),
+            no_check,
+            [
+                "does not ask whether a managed call is open and is not listed as needing \
+                 no check",
+                "is listed as needing no check and asks whether a managed call is open",
+                "is listed as needing no check and is no export on an engine loaded without \
+                 a grant",
+            ],
+        )
+    }
+
+    /// `exports` judged against `listed`. `says` words the three findings: an export
+    /// that holds no check and is not listed, one that is listed and holds a check, and a
+    /// listed name that is no such export.
+    fn unlisted(
+        exports: &[(String, String, usize, String, bool)],
+        listed: &[(&str, &[&str])],
+        says: [&str; 3],
+    ) -> Vec<Finding> {
+        let named: BTreeSet<&str> = listed
             .iter()
             .flat_map(|(_, names)| names.iter().copied())
             .collect();
         let mut findings = Vec::new();
-        for (name, file, line, handle, answers) in &exports {
+        for (name, file, line, handle, answers) in exports {
             let what = match (answers, named.contains(name.as_str())) {
                 (true, false) | (false, true) => continue,
-                (false, false) => format!(
-                    "{name} takes a {handle}, answers to no grant and is not listed as \
-                     needing none"
-                ),
-                (true, true) => {
-                    format!("{name} is listed as needing no grant and answers to one")
-                }
+                (false, false) => format!("{name} takes a {handle}, {}", says[0]),
+                (true, true) => format!("{name} {}", says[1]),
             };
             findings.push(Finding {
                 file: file.clone(),
@@ -1151,10 +1336,7 @@ impl Census {
                 findings.push(Finding {
                     file: String::new(),
                     line: 0,
-                    what: format!(
-                        "{name} is listed as needing no grant and is no export on a \
-                 managed handle"
-                    ),
+                    what: format!("{name} {}", says[2]),
                 });
             }
         }
@@ -1414,6 +1596,43 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
     );
 }
 
+/// The managed execution tests keep a list of every export that opens weights with no
+/// grant and call each one by name (`tests/support/ungranted.rs`). The census finds the
+/// same exports from their signatures, so an export added to the source is in neither
+/// until it is listed, and one listed there is called there.
+#[test]
+fn the_exports_that_open_weights_with_no_grant_are_the_ones_the_shared_list_names() {
+    let path = workspace().join("crates/dinkster-ffi/tests/support/ungranted.rs");
+    let list = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+    let start = list
+        .find("const LOADS_WITHOUT_A_GRANT")
+        .expect("the list of loads without a grant");
+    let table = &list[start..];
+    let table = &table[..table.find("];").expect("the list ends")];
+    // A name inside `Export(..)` is the managed form of the entry before it.
+    let mut listed = BTreeSet::new();
+    let mut rest = table;
+    while let Some(at) = rest.find("\"dk_") {
+        let name = &rest[at + 1..];
+        let name = &name[..name.find('"').expect("a name ends")];
+        if !rest[..at].trim_end().ends_with("Export(") {
+            listed.insert(name.to_string());
+        }
+        rest = &rest[at + 1 + name.len()..];
+    }
+    let found: BTreeSet<String> = census()
+        .weight_loading_exports()
+        .into_iter()
+        .filter(|(.., admitted)| !admitted)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        found, listed,
+        "exports the census finds, against those the list names"
+    );
+}
+
 #[test]
 fn a_table_of_the_acceptance_tests_is_read_to_its_end_and_no_further() {
     let acceptance = r#"
@@ -1541,6 +1760,50 @@ fn the_census_reads_the_handles_managed_loads_return_and_the_exports_that_take_t
         (62, 34, 34),
         "exports on managed handles, those that answer to no grant, and those named"
     );
+}
+
+/// A model loaded without a grant belongs to a direct caller. While a managed call is
+/// open in the process, new work on it takes memory no grant counted, so every export
+/// that takes such an engine either asks whether a call is open before it starts, or is
+/// listed, with what it does, as needing no check. A diagnostic: it sorts exports by what
+/// their bodies spell, and whether one refuses is seen by calling it.
+#[test]
+fn every_export_on_an_engine_loaded_without_a_grant_asks_about_an_open_call_or_is_listed() {
+    let findings = census().exports_that_do_not_ask(NEEDS_NO_OPEN_CALL_CHECK);
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn the_census_reads_the_engines_only_loads_without_a_grant_return() {
+    let census = census();
+    let handles = census.ungranted_handles();
+    for handle in [
+        "DkUnetEngineHandle",
+        "DkWanEngineHandle",
+        "DkH3EngineHandle",
+    ] {
+        assert!(
+            handles.contains(handle),
+            "{handle} is not among {handles:?}"
+        );
+    }
+    // A handle a managed load returns as well is judged by the rule for managed handles.
+    assert!(
+        handles.is_disjoint(&census.managed_handles()),
+        "{handles:?}"
+    );
+    let exports = census.exports_checking(&handles, OPEN_CALL_CHECKS);
+    let asks = |name: &str| {
+        exports
+            .iter()
+            .find(|(export, ..)| export == name)
+            .unwrap_or_else(|| panic!("{name} was not found on an engine loaded without a grant"))
+            .4
+    };
+    // An export a macro defines, and one written out.
+    assert!(asks("dk_wan_attach_adapter_hooks"));
+    assert!(asks("dk_unet_attach_animatediff"));
+    assert!(!asks("dk_unet_engine_destroy"));
 }
 
 #[test]
@@ -1874,6 +2137,105 @@ const EXPORTS_ON_A_MANAGED_HANDLE: &str = r#"
     #[no_mangle]
     pub unsafe extern "C" fn dk_legacy_run(h: &mut DkLegacyHandle) -> i32 { 0 }
 "#;
+
+const EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT: &str = r#"
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_engine_create(
+        backend: *const DkBackendHandle,
+        ckpt_path: *const c_char,
+    ) -> *mut DkOldEngineHandle { load(backend, ckpt_path) }
+    // Asks the process before it reads anything.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_attach_adapter_hooks(h: *mut DkOldEngineHandle, hooks_json: *const c_char) -> i32 {
+        ensure_no_managed_call()?;
+        (*h).engine.attach(hooks_json)
+    }
+    // Asks through a function of the crate.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_encode(h: *mut DkOldEngineHandle) -> i32 { started(h) }
+    unsafe fn started(h: *mut DkOldEngineHandle) -> i32 {
+        if dinkster_hal::managed_call_open() { return -1; }
+        (*h).engine.encode()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_forward(h: *mut DkOldEngineHandle) -> i32 { (*h).engine.forward() }
+    // Reads the checkpoint again, and takes no path that would say so.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_clear_merge(h: *mut DkOldEngineHandle) -> i32 { (*h).engine.clear_merge() }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_engine_destroy(h: *mut DkOldEngineHandle) { drop(Box::from_raw(h)) }
+
+    // An engine a managed load returns as well is judged by the rule for managed handles.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_managed_new_create(
+        grant: u64,
+        backend: *const DkBackendHandle,
+        ckpt_path: *const c_char,
+    ) -> *mut DkNewHandle { load(grant, backend, ckpt_path) }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_create(
+        backend: *const DkBackendHandle,
+        ckpt_path: *const c_char,
+    ) -> *mut DkNewHandle { load(0, backend, ckpt_path) }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_decode(h: *mut DkNewHandle) -> i32 { (*h).engine.decode() }
+"#;
+
+#[test]
+fn an_export_on_an_engine_loaded_without_a_grant_is_reported_unless_it_asks_or_is_listed() {
+    let tree = Tree::new("ungranted-handles");
+    tree.write("crates/dinkster-models/src/lib.rs", "");
+    tree.write("crates/dinkster-ffi/src/lib.rs", "mod old_family;\n");
+    let file = "crates/dinkster-ffi/src/old_family.rs";
+    tree.write(file, EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT);
+    let census = tree.census(&[]);
+    let handles = census.ungranted_handles();
+    assert_eq!(handles.iter().collect::<Vec<_>>(), ["DkOldEngineHandle"]);
+    let whats = |no_check: &[(&str, &[&str])]| -> Vec<(usize, String)> {
+        census
+            .exports_that_do_not_ask(no_check)
+            .into_iter()
+            .map(|f| (f.line, f.what))
+            .collect()
+    };
+    let unasked = |name: &str, line: usize| {
+        (
+            line,
+            format!(
+                "{name} takes a DkOldEngineHandle, does not ask whether a managed call is \
+                 open and is not listed as needing no check"
+            ),
+        )
+    };
+    assert_eq!(
+        whats(&[("frees the engine", &["dk_old_engine_destroy"])]),
+        [
+            unasked("dk_old_forward", 21),
+            unasked("dk_old_clear_merge", 24)
+        ]
+    );
+    // Nothing is exempt by its name, and a list cannot name what asks or what is gone.
+    assert_eq!(
+        whats(&[("reads a size", &["dk_old_encode", "dk_old_gone"])]),
+        [
+            (
+                0,
+                "dk_old_gone is listed as needing no check and is no export on an engine \
+                 loaded without a grant"
+                    .to_string()
+            ),
+            (
+                15,
+                "dk_old_encode is listed as needing no check and asks whether a managed call \
+                 is open"
+                    .to_string()
+            ),
+            unasked("dk_old_forward", 21),
+            unasked("dk_old_clear_merge", 24),
+            unasked("dk_old_engine_destroy", 26),
+        ]
+    );
+}
 
 #[test]
 fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_listed() {
