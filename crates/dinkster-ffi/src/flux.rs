@@ -120,7 +120,7 @@ unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionC
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    granted: Result<Vec<usize>>,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -140,7 +140,8 @@ unsafe fn sample(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
-            let running = h.execution.run_on_ranks(granted)?;
+            let granted = granted?;
+            let running = h.execution.run_on_ranks(&granted)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
@@ -196,7 +197,7 @@ unsafe fn sample(
                     .pop()
                     .context("Missing seeded noise")?;
             let out = h.engine.sample_f32(
-                granted,
+                &granted,
                 mode,
                 &guider,
                 noise,
@@ -224,13 +225,15 @@ unsafe fn sample(
 }
 
 /// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
-/// schedule, as KSampler runs it, on up to `granted` of the handle's ranks. `strategy`
-/// is the requested split. `latent` receives the result in the VAE's own space.
-/// The cancellation probe may run on any sampling rank until the call returns.
+/// schedule, as KSampler runs it, on the `rank_count` ranks of the handle that `ranks`
+/// names, the first of them as its rank zero, or on the first of those that its split
+/// uses. `strategy` is the requested split. `latent` receives the result in the VAE's
+/// own space. The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_sample_f32_v2(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    ranks: *const usize,
+    rank_count: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -249,6 +252,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32_v2(
     let Ok(strategy) = cstr_to_str(strategy).map_err(|e| crate::set_err(&e)) else {
         return -1;
     };
+    let granted = crate::sampling::granted_ranks(ranks, rank_count);
     sample(
         handle, granted, seed, steps, cfg, sampler, strategy, positive, negative, height,
         width, latent, latent_len, cancelled, progress, dispatch,
@@ -273,8 +277,8 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
 ) -> i32 {
     sample(
-        handle, 1, seed, steps, cfg, sampler, "auto", positive, negative, height, width,
-        latent, latent_len, cancelled, progress, None,
+        handle, Ok(vec![0]), seed, steps, cfg, sampler, "auto", positive, negative, height,
+        width, latent, latent_len, cancelled, progress, None,
     )
 }
 

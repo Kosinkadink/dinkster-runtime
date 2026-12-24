@@ -849,11 +849,14 @@ def _get_ffi() -> ctypes.CDLL:
         windows.restype = ctypes.c_int32
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
-    lib.dk_diffusion_sampling_ranks.argtypes = [ctypes.c_char_p, _DISPATCH]
-    lib.dk_diffusion_sampling_ranks.restype = ctypes.c_size_t
+    lib.dk_diffusion_sampling_devices.argtypes = [
+        ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), _DISPATCH
+    ]
+    lib.dk_diffusion_sampling_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
     lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+        ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
         ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
@@ -5456,41 +5459,51 @@ def host_demand(weights: Sequence[dict[str, Any]]) -> dict[str, int]:
 
 
 class RankPlan(NamedTuple):
-    """The devices a sample runs on, counted in rank order, and its split. `reason` says
-    why the requested split or some offered devices are not used, and is empty when
-    they all are."""
+    """The devices a sample runs on and its split. `devices` are their places among the
+    devices the sample was offered, in rank order, and `ranks` how many there are.
+    `reason` says why the requested split or some offered devices are not used, and is
+    empty when they all are."""
 
     ranks: int
     split: str
     reason: str
+    devices: tuple[int, ...]
 
 
 def sampling_ranks(
     weights: Sequence[dict[str, Any]], budgets: Sequence[int], steps: int, cfg: float,
     shapes: Sequence[Sequence[int]], *,
     windows: dict[str, Any] | None = None, strategy: str = "auto",
+    ordinals: Sequence[int] | None = None,
 ) -> RankPlan:
     """Choose a sample's split and devices before opening a backend or reading sample data.
 
     `weights` names what the call runs, as for `host_demand`; `budgets` are the bytes each
-    offered device may map, in rank order; `shapes` are the latent stream shapes in the
-    model's order, the sampled latent first. The sampler makes the same choice from the
-    devices it is granted.
+    offered device may map; `shapes` are the latent stream shapes in the model's order,
+    the sampled latent first. `ordinals` are the CUDA ordinals of the offered devices
+    when they are not their places in `budgets`; the reason names devices by them.
+
+    The devices chosen are the same whatever order they are offered in: those that are
+    granted enough for the whole model, or, when none is, as much as the one granted
+    the most. The sampler takes the devices it is granted in their order.
     """
     lib = _get_ffi()
-    chosen: list[RankPlan] = []
+    chosen: list[tuple[int, str, str]] = []
 
     def report(ranks: int, split: bytes, reason: bytes) -> bool:
-        chosen.append(RankPlan(ranks, split.decode(), reason.decode()))
+        chosen.append((ranks, split.decode(), reason.decode()))
         return True
 
     spec = _host_spec(
         weights, budgets=list(budgets), steps=steps, cfg=cfg,
         shapes=[list(shape) for shape in shapes], windows=windows or {}, strategy=strategy,
+        ordinals=list(ordinals or ()),
     )
-    if not lib.dk_diffusion_sampling_ranks(spec, _DISPATCH(report)):
-        _raise_last_err(lib, "dk_diffusion_sampling_ranks")
-    return chosen[0]
+    devices = (ctypes.c_size_t * len(budgets))()
+    count = lib.dk_diffusion_sampling_devices(spec, devices, _DISPATCH(report))
+    if not count:
+        _raise_last_err(lib, "dk_diffusion_sampling_devices")
+    return RankPlan(*chosen[0], tuple(devices[:count]))
 
 
 class _SampleEvents:
@@ -5523,9 +5536,10 @@ class _SampleEvents:
         self.progress = _STEP_PROGRESS() if progress is None else _STEP_PROGRESS(
             lambda step, total: report(lambda: progress(step, total))
         )
+        # A sampler takes the first of the devices it is granted.
         self.dispatch = _DISPATCH() if dispatch is None else _DISPATCH(
             lambda ranks, split, reason: report(
-                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode()))
+                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode(), tuple(range(ranks))))
             )
         )
 
@@ -5564,14 +5578,16 @@ class _DiffusionRanks:
             _bind(self._lib, "diffusion", grant, self._handle)
 
     def ensure_backends(
-        self, backends: tuple[DinksterBackend, ...], grant: ManagedGrant | None = None
+        self, backends: Sequence[DinksterBackend], grant: ManagedGrant | None = None
     ) -> None:
-        """Keep existing ranks and load only newly admitted replicas, under `grant` for
-        a sampler that was loaded with one."""
+        """Load a replica on each of `backends` the sampler has no rank on, under `grant`
+        for a sampler that was loaded with one. Existing ranks keep their places."""
         with self._lock:
-            if not self._handle or any(a is not b for a, b in zip(self.backends, backends)):
-                raise ValueError("Resident diffusion ranks require the original backends")
-            for backend in backends[len(self.backends):]:
+            if not self._handle:
+                raise ValueError("The sampler is closed")
+            for backend in backends:
+                if any(loaded is backend for loaded in self.backends):
+                    continue
                 if grant is not None:
                     name = "dk_managed_diffusion_add_replica"
                     failed = getattr(self._lib, name)(grant.number, self._handle, backend._handle)
@@ -5581,10 +5597,27 @@ class _DiffusionRanks:
                 if failed != 0:
                     _raise_last_err(self._lib, name)
                 self.backends += (backend,)
-            self._ranks_added()
+                self._ranks_added()
 
     def _ranks_added(self) -> None:
         pass
+
+    def _granted_ranks(
+        self, granted_devices: int | None, backends: Sequence[DinksterBackend] | None
+    ) -> Any:
+        """The ranks a sample may run on, as the runtime reads them: the ranks loaded on
+        `backends`, in that order, or else the first `granted_devices` ranks, or all."""
+        if backends is None:
+            count = len(self.backends) if granted_devices is None else granted_devices
+            ranks = list(range(count))
+        elif granted_devices is not None:
+            raise ValueError("Name the sampling devices by their backends or by a count")
+        else:
+            loaded = {id(backend): rank for rank, backend in enumerate(self.backends)}
+            if any(id(backend) not in loaded for backend in backends):
+                raise ValueError("The sampler has no rank on one of the sampling backends")
+            ranks = [loaded[id(backend)] for backend in backends]
+        return (ctypes.c_size_t * len(ranks))(*ranks)
 
 
 def _weight_groups(models: Sequence[object], vision: bool) -> list[int]:
@@ -5800,6 +5833,7 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
         granted_devices: int | None = None,
+        backends: Sequence[DinksterBackend] | None = None,
         attention: str | None = None,
         strategy: str = "auto",
         windows: dict[str, Any] | None = None,
@@ -5816,8 +5850,10 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule.
 
-        The runtime chooses the split and the ranks from `strategy` and the first
-        `granted_devices` backends, and reports its choice to `dispatch`.
+        The sample may run on the ranks loaded on `backends`, the first of them as its
+        rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
+        split from `strategy`, takes the first of those ranks the split uses, and
+        reports its choice to `dispatch`.
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
@@ -5890,8 +5926,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
             ap = (ctypes.c_float * (a.nbytes // 4)).from_buffer_copy(a)
         events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
+            ranks = self._granted_ranks(granted_devices, backends)
             rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(
-                self._handle, self.num_gpus if granted_devices is None else granted_devices,
+                self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
                 pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
