@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_models::{
-    host_demand::WeightSpec,
+    host_demand::{SamplingTraits, WeightSpec},
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
@@ -42,7 +42,10 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     handle: &mut DkDiffusionHandle,
     backend: &DkBackendHandle,
 ) -> i32 {
-    match handle.engine.add_replica(backend.backend.clone()) {
+    let added = crate::managed::ensure_ungranted(handle)
+        .and_then(|()| crate::ungranted_backend(backend))
+        .and_then(|backend| handle.engine.add_replica(backend.clone()));
+    match added {
         Ok(()) => 0,
         Err(e) => {
             set_err(&e);
@@ -166,6 +169,12 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
     Ok(cond)
 }
 
+/// Whether a sampler runs the negative conditioning at `cfg`, and so copies it: it does
+/// whenever CFG differs from one.
+pub(crate) fn runs_negative(cfg: f32) -> bool {
+    cfg != 1.0
+}
+
 /// Called with the ranks a sample runs on, its split, and why the requested split or
 /// some offered ranks are not used (empty when they all are).
 pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
@@ -203,15 +212,59 @@ struct RankSpec {
     budgets: Vec<usize>,
 }
 
+/// What choosing the ranks of a sample reads of it before a backend is opened.
+struct PlannedSample<'a> {
+    traits: SamplingTraits,
+    shape: DiffusionTensorShape,
+    /// Length of the secondary latent stream, or zero without one.
+    secondary: usize,
+    windows: crate::FfiWindowPlanSpec,
+    strategy: &'a str,
+    steps: usize,
+    cfg: f32,
+    offered: usize,
+    budgets: Option<RankBudgets<'a>>,
+}
+
+/// The selection of a planned sample, and whether it runs context windows.
+fn plan_ranks(sample: PlannedSample) -> Result<(RankSelection, bool)> {
+    let PlannedSample { traits, steps, cfg, .. } = sample;
+    ensure!((1..=1000).contains(&steps) && cfg.is_finite(), "Invalid steps or CFG");
+    let layers = crate::window_layers(sample.windows)?;
+    let plan = (!layers.is_empty())
+        .then(|| {
+            let shape = sample.shape.to_canonical_5d(traits.family);
+            CompositeWindowPlan::compile(traits.media, shape, sample.secondary, layers)
+        })
+        .transpose()?;
+    let request = RankRequest {
+        requested: MultiGpuDiffusionMode::parse(sample.strategy)?,
+        sequence_heads: traits.family.sequence_heads(),
+        steps,
+        cfg,
+        has_negative: runs_negative(cfg),
+        windows: plan.as_ref(),
+        controlled: traits.controlled,
+    };
+    let selection = dinkster_models::unified::select_ranks(
+        &request,
+        sample.offered,
+        sample.budgets,
+        dinkster_hal::CudaBackend::can_access_peer,
+    )?;
+    Ok((selection, plan.is_some()))
+}
+
 fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
-    ensure!((1..=1000).contains(&spec.steps) && spec.cfg.is_finite(), "Invalid steps or CFG");
     let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
     let (Some(traits), None) = (sampled.next(), sampled.next()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
+    // What a rank maps does not depend on the schedule: rows computed for one stay on
+    // the host.
     let mut whole = 0;
     for weights in &spec.weights {
-        let demand = weights.demand()?;
+        let demand = weights.demand(None)?;
         whole += demand.streamed + demand.factors;
     }
     let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
@@ -224,27 +277,17 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
         Some(stream) => *stream.last().filter(|_| positive(&stream)).context("Invalid secondary latent shape")?,
         None => 0,
     };
-    let layers = crate::window_layers(spec.windows)?;
-    let plan = (!layers.is_empty())
-        .then(|| CompositeWindowPlan::compile(traits.media, shape.to_canonical_5d(traits.family), secondary, layers))
-        .transpose()?;
-    let request = RankRequest {
-        requested: MultiGpuDiffusionMode::parse(&spec.strategy)?,
-        sequence_heads: traits.family.sequence_heads(),
+    plan_ranks(PlannedSample {
+        traits,
+        shape,
+        secondary,
+        windows: spec.windows,
+        strategy: &spec.strategy,
         steps: spec.steps,
         cfg: spec.cfg,
-        // Native requests supply negative conditioning whenever CFG differs from one.
-        has_negative: spec.cfg != 1.0,
-        windows: plan.as_ref(),
-        controlled: traits.controlled,
-    };
-    let selection = dinkster_models::unified::select_ranks(
-        &request,
-        spec.budgets.len(),
-        Some(RankBudgets { granted: &spec.budgets, whole }),
-        dinkster_hal::CudaBackend::can_access_peer,
-    )?;
-    Ok((selection, plan.is_some()))
+        offered: spec.budgets.len(),
+        budgets: Some(RankBudgets { granted: &spec.budgets, whole }),
+    })
 }
 
 /// Chooses the split and the ranks for a sample before any backend is opened or sample
@@ -271,6 +314,44 @@ pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
     })
 }
 
+/// `dk_diffusion_sampling_ranks` for MiniMax-H3 by its latent sizes and without budgets:
+/// every one of the `available` devices is taken to hold the model as the first does,
+/// and the decision is not reported.
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
+    available: usize,
+    steps: usize,
+    cfg: f32,
+    strategy: *const c_char,
+    controlled: bool,
+    windows: *const c_char,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+) -> usize {
+    let result = parse_window_spec(windows).and_then(|windows| {
+        let family = DiffusionFamilyKind::MiniMaxH3;
+        let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
+        let (selection, _) = plan_ranks(PlannedSample {
+            traits: SamplingTraits { family, media, controlled },
+            shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
+            secondary: audio_frames,
+            windows,
+            strategy: cstr_to_str(strategy)?,
+            steps,
+            cfg,
+            offered: available,
+            budgets: None,
+        })?;
+        Ok(selection.ranks)
+    });
+    result.unwrap_or_else(|e| {
+        set_err(&e);
+        0
+    })
+}
+
 /// Each guide points to one normalized [24, height, width] frame at the target resolution.
 #[repr(C)]
 pub struct DkFrameGuide {
@@ -290,10 +371,8 @@ pub struct DkH3Control {
     end: f32,
 }
 
-/// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
-/// The cancellation probe may run on any sampling rank until the call returns.
-#[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_conditioned_av(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,
@@ -323,10 +402,11 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
-    dispatch: Option<DkDispatch>,
+    dispatch: impl FnOnce(usize, &str, &str) -> Result<()>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
+        let running = h.execution.run_on_ranks(granted)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
@@ -386,8 +466,12 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
                         && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
                     "Invalid MiniMax control hint"
                 );
+                let patch = cstr_to_str(control.checkpoint)?;
+                if let Some(grant) = &running {
+                    grant.authorize_attached(patch.as_ref())?;
+                }
                 let mut slot = ControlSlotSpec {
-                    ckpt_path: Some(cstr_to_str(control.checkpoint)?.into()),
+                    ckpt_path: Some(patch.into()),
                     hint_shape: shape,
                     hint_f32: Some(ConditioningBuffer::shared(
                         std::slice::from_raw_parts(control.data, control.len).to_vec(),
@@ -429,7 +513,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
             h3.keyframes = keyframes;
             h3.seed = seed;
         }
-        let mut neg = if negative.is_null() && cfg == 1.0 {
+        let mut neg = if negative.is_null() && !runs_negative(cfg) {
             None
         } else {
             Some(conditioning(
@@ -515,7 +599,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
             neg.as_ref(),
             &layers,
             &slots,
-            |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+            dispatch,
         )?;
         ensure!(
             out.final_video_latent.len() == video_len && out.final_audio_latent.len() == audio_len,
@@ -530,6 +614,192 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
         Err(e) => {
             set_err(&e);
             -1
+        }
+    }
+}
+
+/// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
+/// The cancellation probe may run on any sampling rank until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
+    handle: *mut DkDiffusionHandle,
+    granted: usize,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    attention: *const c_char,
+    strategy: *const c_char,
+    windows: *const c_char,
+    positive: &DkH3Prompt,
+    negative: *const DkH3Prompt,
+    guides: *const DkFrameGuide,
+    guide_count: usize,
+    controls: *const DkH3Control,
+    control_count: usize,
+    video_prefix: *const f32,
+    video_prefix_len: usize,
+    audio_prefix: *const f32,
+    audio_prefix_len: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+    video: *mut f32,
+    video_len: usize,
+    audio: *mut f32,
+    audio_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
+) -> i32 {
+    sample_conditioned_av(
+        handle,
+        granted,
+        seed,
+        steps,
+        cfg,
+        sampler,
+        attention,
+        strategy,
+        windows,
+        positive,
+        negative,
+        guides,
+        guide_count,
+        controls,
+        control_count,
+        video_prefix,
+        video_prefix_len,
+        audio_prefix,
+        audio_prefix_len,
+        frames,
+        height,
+        width,
+        audio_frames,
+        video,
+        video_len,
+        audio,
+        audio_len,
+        cancelled,
+        progress,
+        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+    )
+}
+
+/// `dk_sample_conditioned_av_f32_with_events_v11` for a caller whose `dispatch` takes
+/// the ranks and the split without the reason.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
+    handle: *mut DkDiffusionHandle,
+    granted: usize,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    attention: *const c_char,
+    strategy: *const c_char,
+    windows: *const c_char,
+    positive: &DkH3Prompt,
+    negative: *const DkH3Prompt,
+    guides: *const DkFrameGuide,
+    guide_count: usize,
+    controls: *const DkH3Control,
+    control_count: usize,
+    video_prefix: *const f32,
+    video_prefix_len: usize,
+    audio_prefix: *const f32,
+    audio_prefix_len: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+    video: *mut f32,
+    video_len: usize,
+    audio: *mut f32,
+    audio_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
+) -> i32 {
+    sample_conditioned_av(
+        handle,
+        granted,
+        seed,
+        steps,
+        cfg,
+        sampler,
+        attention,
+        strategy,
+        windows,
+        positive,
+        negative,
+        guides,
+        guide_count,
+        controls,
+        control_count,
+        video_prefix,
+        video_prefix_len,
+        audio_prefix,
+        audio_prefix_len,
+        frames,
+        height,
+        width,
+        audio_frames,
+        video,
+        video_len,
+        audio,
+        audio_len,
+        cancelled,
+        progress,
+        |ranks, split, _| {
+            if let Some(callback) = dispatch {
+                let split = std::ffi::CString::new(split)?;
+                ensure!(callback(ranks, split.as_ptr()), "Sampling dispatch callback failed");
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// The count `dk_h3_sampling_ranks_v2` returns for a 33-frame clip.
+    fn h3_ranks(available: usize, steps: usize, cfg: f32, strategy: &str, controlled: bool, windows: &str) -> usize {
+        let (strategy, windows) = (CString::new(strategy).unwrap(), CString::new(windows).unwrap());
+        unsafe {
+            dk_h3_sampling_ranks_v2(
+                available, steps, cfg, strategy.as_ptr(), controlled, windows.as_ptr(), 33, 8, 8, 40,
+            )
+        }
+    }
+
+    /// The export that plans MiniMax-H3 from its latent sizes chooses as the shared
+    /// selection does when every offered device holds the model.
+    #[test]
+    fn the_h3_planning_export_without_budgets_follows_the_shared_selection() {
+        assert_eq!(h3_ranks(1, 20, 4.0, "auto", false, ""), 1);
+        assert_eq!(h3_ranks(2, 20, 4.0, "auto", false, ""), 2);
+        assert_eq!(h3_ranks(4, 20, 4.0, "auto", false, ""), 2, "CFG has two predictions");
+        assert_eq!(h3_ranks(4, 20, 1.0, "auto", false, ""), 1, "one prediction needs one device");
+        // A sequence split does not run with controls, and CFG keeps the second device.
+        assert_eq!(h3_ranks(4, 20, 4.0, "sequence", true, ""), 2);
+        assert_eq!(h3_ranks(4, 20, 1.0, "ring", true, ""), 1);
+
+        // 33 frames in windows of 9 that overlap by 3 are five windows a step.
+        let windows = r#"{"temporal": {"schedule": "standard_static", "fuse_method": "pyramid",
+            "context_length": 9, "context_overlap": 3}}"#;
+        assert_eq!(h3_ranks(8, 20, 1.0, "auto", false, windows), 5);
+        assert_eq!(h3_ranks(3, 20, 4.0, "auto", false, windows), 3);
+        assert_eq!(h3_ranks(3, 20, 4.0, "guidance", false, windows), 3, "windows come first");
+
+        for (available, steps, cfg, strategy) in
+            [(0, 20, 4.0, "auto"), (2, 0, 4.0, "auto"), (2, 20, f32::NAN, "auto"), (2, 20, 4.0, "rows")]
+        {
+            assert_eq!(h3_ranks(available, steps, cfg, strategy, false, ""), 0);
         }
     }
 }

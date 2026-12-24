@@ -6,8 +6,8 @@
 
 use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, set_err, DkBackendHandle, DkDiffusionHandle,
-    DkVaeEngineHandle, DkWeightOwners,
+    assigned_backends, cstr_to_str, diffusion_handle, into_handle, managed::Execution, set_err,
+    ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle, DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
@@ -20,6 +20,7 @@ use dinkster_models::{
         DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, UniversalMultiGpuEngine,
     },
 };
+use dinkster_hal::CudaBackend;
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_samplers::{
     multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
@@ -106,19 +107,15 @@ unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionC
     .with_guidance(prompt.guidance))
 }
 
-/// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
-/// schedule, as KSampler runs it, on up to `granted` of the handle's ranks. `strategy`
-/// is the requested split. `latent` receives the result in the VAE's own space.
-/// The cancellation probe may run on any sampling rank until the call returns.
-#[no_mangle]
-pub unsafe extern "C" fn dk_flux_sample_f32_v2(
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
-    strategy: *const c_char,
+    strategy: &str,
     positive: &DkFluxPrompt,
     negative: *const DkFluxPrompt,
     height: usize,
@@ -133,11 +130,12 @@ pub unsafe extern "C" fn dk_flux_sample_f32_v2(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
+            let _running = h.execution.run_on_ranks(granted)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
-            let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+            let mode = MultiGpuDiffusionMode::parse(strategy)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
             let name = cstr_to_str(sampler)?;
             ensure!(
@@ -171,7 +169,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32_v2(
             );
             let dim = h.engine.context_dim();
             let pos = conditioning(positive, dim)?;
-            let neg = if cfg == 1.0 {
+            let neg = if !crate::sampling::runs_negative(cfg) {
                 None
             } else {
                 Some(conditioning(
@@ -211,11 +209,67 @@ pub unsafe extern "C" fn dk_flux_sample_f32_v2(
     ))
 }
 
+/// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
+/// schedule, as KSampler runs it, on up to `granted` of the handle's ranks. `strategy`
+/// is the requested split. `latent` receives the result in the VAE's own space.
+/// The cancellation probe may run on any sampling rank until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sample_f32_v2(
+    handle: *mut DkDiffusionHandle,
+    granted: usize,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    strategy: *const c_char,
+    positive: &DkFluxPrompt,
+    negative: *const DkFluxPrompt,
+    height: usize,
+    width: usize,
+    latent: *mut f32,
+    latent_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
+) -> i32 {
+    let Ok(strategy) = cstr_to_str(strategy).map_err(|e| crate::set_err(&e)) else {
+        return -1;
+    };
+    sample(
+        handle, granted, seed, steps, cfg, sampler, strategy, positive, negative, height,
+        width, latent, latent_len, cancelled, progress, dispatch,
+    )
+}
+
+/// `dk_flux_sample_f32_v2` on the handle's first rank, with nothing reported.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sample_f32(
+    handle: *mut DkDiffusionHandle,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    positive: &DkFluxPrompt,
+    negative: *const DkFluxPrompt,
+    height: usize,
+    width: usize,
+    latent: *mut f32,
+    latent_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+) -> i32 {
+    sample(
+        handle, 1, seed, steps, cfg, sampler, "auto", positive, negative, height, width,
+        latent, latent_len, cancelled, progress, None,
+    )
+}
+
 pub struct DkFluxTextEncoderHandle {
     clip: ClipTextEngine,
     clip_tokenizer: ClipTokenizer,
     t5: T5EncoderEngine,
     t5_tokenizer: T5FastTokenizer,
+    pub(crate) execution: Execution,
 }
 
 /// Opens the CLIP-L and T5-XXL encoders a Flux.1 prompt is encoded with.
@@ -225,31 +279,32 @@ pub unsafe extern "C" fn dk_flux_text_encoder_create(
     clip_checkpoint: *const c_char,
     t5_checkpoint: *const c_char,
 ) -> *mut DkFluxTextEncoderHandle {
-    let result = (|| -> Result<DkFluxTextEncoderHandle> {
-        let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
-        let clip = ClipTextEngine::load(backend, cstr_to_str(clip_checkpoint)?)?;
-        ensure!(
-            clip.hidden_size() == FLUX1_POOLED_DIM,
-            "Expected a CLIP-L text encoder"
-        );
-        let t5 = T5EncoderEngine::open(backend, cstr_to_str(t5_checkpoint)?)?;
-        if t5.is_umt5() {
-            bail!("Expected a T5-XXL text encoder");
-        }
-        Ok(DkFluxTextEncoderHandle {
-            clip,
-            clip_tokenizer: ClipTokenizer::auto_discover()?,
-            t5,
-            t5_tokenizer: T5FastTokenizer::auto_discover()?,
-        })
-    })();
-    match result {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
-            std::ptr::null_mut()
-        }
+    into_handle(ungranted_backend(backend).and_then(|backend| {
+        load_text_encoder(backend, cstr_to_str(clip_checkpoint)?, cstr_to_str(t5_checkpoint)?)
+    }))
+}
+
+pub(crate) fn load_text_encoder(
+    backend: &Arc<CudaBackend>,
+    clip_checkpoint: &str,
+    t5_checkpoint: &str,
+) -> Result<DkFluxTextEncoderHandle> {
+    let clip = ClipTextEngine::load(backend, clip_checkpoint)?;
+    ensure!(
+        clip.hidden_size() == FLUX1_POOLED_DIM,
+        "Expected a CLIP-L text encoder"
+    );
+    let t5 = T5EncoderEngine::open(backend, t5_checkpoint)?;
+    if t5.is_umt5() {
+        bail!("Expected a T5-XXL text encoder");
     }
+    Ok(DkFluxTextEncoderHandle {
+        clip,
+        clip_tokenizer: ClipTokenizer::auto_discover()?,
+        t5,
+        t5_tokenizer: T5FastTokenizer::auto_discover()?,
+        execution: Execution::default(),
+    })
 }
 
 #[no_mangle]
@@ -292,6 +347,7 @@ pub unsafe extern "C" fn dk_flux_text_encode(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
+        let _running = h.execution.run()?;
         ensure!(
             !text.is_null() && !pooled.is_null(),
             "Null text output buffer"
@@ -388,6 +444,7 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
+        let _running = h.execution.run()?;
         let latent_len = [n, h.engine.z_channels(), height, width]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)

@@ -61,6 +61,7 @@ use dinkster_nn::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer,
     },
 };
+use crate::managed::{Declaration, Declared, ManagedResources};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
     multigpu::{MultiGpuDiffusionMode, MultiGpuRankEvaluator, PersistentDiffusionWorkgroup},
@@ -295,9 +296,15 @@ pub struct ConditioningBuffer {
 }
 
 impl ConditioningBuffer {
+    /// Host bytes of a buffer of `elements` values. Each is held as an `f32`, whatever
+    /// type the caller stores it in.
+    pub fn host_bytes(elements: usize) -> usize {
+        elements * size_of::<f32>()
+    }
+
     pub fn shared(values: Vec<f32>) -> Arc<Self> {
         let pool = dinkster_hal::HostRamPool::global();
-        let bytes = values.capacity() * size_of::<f32>();
+        let bytes = Self::host_bytes(values.capacity());
         if bytes != 0 {
             pool.ensure_host_ram_budget(bytes, usize::MAX);
             pool.note_alloc(bytes);
@@ -325,7 +332,7 @@ impl std::ops::Deref for ConditioningBuffer {
 
 impl Drop for ConditioningBuffer {
     fn drop(&mut self) {
-        dinkster_hal::HostRamPool::global().note_free(self.values.capacity() * size_of::<f32>());
+        dinkster_hal::HostRamPool::global().note_free(Self::host_bytes(self.values.capacity()));
     }
 }
 
@@ -1089,12 +1096,33 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         bail!("This model does not support static LoRAs")
     }
 
-    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+    /// The resources this family declares for managed execution. A family that has not
+    /// been ported returns `None`: it runs through the ungranted API and is refused under
+    /// a grant.
+    fn managed(&self) -> Option<&dyn ManagedResources> {
         None
     }
 
+    /// `managed` for the calls that change the model. A port returns itself from both.
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        None
+    }
+
+    /// The adapter factors this rank declares. A port states them in `ManagedResources`.
+    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        match self.managed()?.adapter_factors() {
+            Declared::Present(owner) => owner,
+            Declared::Absent(_) => None,
+        }
+    }
+
+    /// The host weight owners this model declares. A port states them in
+    /// `ManagedResources`.
     fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        Vec::new()
+        match self.managed().map(ManagedResources::host_weights) {
+            Some(Declared::Present(owners)) => owners,
+            Some(Declared::Absent(_)) | None => Vec::new(),
+        }
     }
 
     fn sequence_velocity<'a>(
@@ -1135,8 +1163,13 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         1.0
     }
     fn set_active_sample_sigmas(&mut self, _sigmas: &[f32], _substeps: &[f32]) {}
-    /// Scratch can give way to other nodes once all sampling ranks have joined.
-    fn leave_workspace_idle(&mut self) {}
+    /// Scratch can give way to other nodes once all sampling ranks have joined. A port
+    /// states how in `ManagedResources`.
+    fn leave_workspace_idle(&mut self) {
+        if let Some(resources) = self.managed_mut() {
+            resources.leave_workspace_idle();
+        }
+    }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize>;
     fn clear_adapter_hooks(&mut self);

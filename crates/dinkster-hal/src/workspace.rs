@@ -724,6 +724,80 @@ mod tests {
         assert_eq!(kept, 32 * MIB);
     }
 
+    /// The CPU device, whose memory only its budget limits, passes a layout the budget has
+    /// no room for on to the next one as every device does: nothing of the layout given up
+    /// stays held and no refusal is counted while a layout is left. The refusal of the only
+    /// layout is the call's error and is counted. A failure that is not about room is the
+    /// call's error whatever layouts are left: of device work queued against the
+    /// workspace, and of a mapping the system refuses within the budget.
+    #[test]
+    fn a_layout_past_the_cpu_budget_gives_way_to_the_next_and_other_failures_do_not() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let be = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        // A workspace in use: `could_fit` counts it as memory that can give way, and it
+        // gives nothing while its work runs, so the larger layout is asked of the device.
+        let running = ManagedWorkspace::with_bytes(&be, 40 * MIB).unwrap();
+        let mut ws = ManagedWorkspace::new(&be);
+        let larger = WorkspaceLayout {
+            device_bytes: 48 * MIB,
+            host_bytes: 0,
+        };
+        let layouts = [
+            larger,
+            WorkspaceLayout {
+                device_bytes: 16 * MIB,
+                host_bytes: 2 * MIB,
+            },
+        ];
+        assert!(ws.could_fit(larger.device_bytes));
+        let pool = HostRamPool::global();
+        let _room = HostRoom::of(2 * MIB);
+        let refused = be.pool().stats().refused;
+        let (held, required) = (pool.held_bytes(), pool.required_bytes());
+
+        let placement = ws.place(&layouts).unwrap();
+        assert_eq!(placement.layout, 1);
+        assert_eq!(ws.mapped_bytes(), 16 * MIB);
+        assert_eq!(be.allocated_vram_bytes(), 56 * MIB);
+        assert_eq!(be.pool().stats().refused, refused);
+        assert_eq!(pool.held_bytes(), held + 2 * MIB);
+        drop(placement);
+        assert_eq!((pool.held_bytes(), pool.required_bytes()), (held, required));
+
+        // Queued work that failed is not answered with the smaller layout.
+        QUEUED_WORK_FAILS.set(true);
+        let Err(failed) = ws.place(&layouts) else {
+            panic!("a placement that waited for failed work returned a layout");
+        };
+        assert!(!failed.is::<DeviceMemoryRefused>(), "{failed:#}");
+        assert_eq!(ws.mapped_bytes(), 16 * MIB);
+        assert_eq!(be.pool().stats().refused, refused);
+
+        // The only layout has no other to give way to.
+        let Err(no_room) = ws.place(&[larger]) else {
+            panic!("a workspace was placed past the budget");
+        };
+        assert!(no_room.is::<DeviceMemoryRefused>(), "{no_room:#}");
+        assert_eq!(be.pool().stats().refused, refused + 1);
+        assert_eq!(ws.mapped_bytes(), 0);
+        assert_eq!(be.allocated_vram_bytes(), 40 * MIB);
+
+        // The budget has room for this one and no system can map it.
+        be.set_budget_bytes(usize::MAX);
+        let Err(unmapped) = ws.place(&[WorkspaceLayout {
+            device_bytes: 1 << 60,
+            host_bytes: 0,
+        }]) else {
+            panic!("the system mapped an exbibyte");
+        };
+        assert!(!unmapped.is::<DeviceMemoryRefused>(), "{unmapped:#}");
+        assert_eq!(be.allocated_vram_bytes(), 40 * MIB);
+        assert_eq!((pool.held_bytes(), pool.required_bytes()), (held, required));
+        drop(running);
+        assert_eq!(be.allocated_vram_bytes(), 0);
+    }
+
     /// Puts the host pool's own measure back when a test that set it ends.
     struct HostRoom;
 

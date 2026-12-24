@@ -475,10 +475,15 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, _bytes: usize) {
         dk_host_free_pinned(ptr);
     }
+    /// Bytes `dk_host_alloc_huge_unpinned(bytes)` reports as mapped: the request, with
+    /// no rounding to pages.
+    pub fn host_huge_mapped_bytes(bytes: usize) -> usize {
+        bytes.max(64)
+    }
     pub unsafe fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32 {
         let rc = dk_host_alloc_pinned(bytes, out_ptr);
         if rc == 0 && !out_mapped.is_null() {
-            *out_mapped = bytes.max(64);
+            *out_mapped = host_huge_mapped_bytes(bytes);
         }
         rc
     }
@@ -525,6 +530,8 @@ pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
     host_grants: Arc<AtomicBool>,
+    /// See `open_managed_grant`. Shared by the lanes of one backend.
+    grant_gate: Arc<GrantGate>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -544,6 +551,28 @@ pub struct CudaBackend {
     row_tile_scratch: std::sync::atomic::AtomicUsize,
     /// See `supports_command_graph`.
     command_graphs: std::sync::OnceLock<bool>,
+}
+
+/// Who a backend's models load for, and how many managed grants are live on it. A backend
+/// is claimed once, by the first load without a grant or by its first grant, and keeps that
+/// claim: models loaded without a grant and models that run under grants never share one.
+#[derive(Default)]
+struct GrantGate {
+    claim: std::sync::atomic::AtomicU8,
+    live: AtomicUsize,
+}
+
+impl GrantGate {
+    const UNCLAIMED: u8 = 0;
+    const UNGRANTED: u8 = 1;
+    const MANAGED: u8 = 2;
+
+    /// Claims the backend for `claim`, and says whether it is now claimed that way.
+    fn claim(&self, claim: u8) -> bool {
+        self.claim
+            .compare_exchange(Self::UNCLAIMED, claim, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|held| held == claim, |_| true)
+    }
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -763,6 +792,7 @@ impl CudaBackend {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
             host_grants: Arc::new(AtomicBool::new(false)),
+            grant_gate: Arc::default(),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -814,6 +844,7 @@ impl CudaBackend {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
                 host_grants: self.host_grants.clone(),
+                grant_gate: self.grant_gate.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -1115,6 +1146,50 @@ impl CudaBackend {
 
     pub fn requires_host_grants(&self) -> bool {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Gives the backend to managed execution for the life of one grant, and says whether
+    /// it could be: a backend that has loaded a model without a grant is refused. From its
+    /// first grant on the backend is managed. The pool then refuses it weight and workspace
+    /// memory while no grant is live, which stops a model when every grant has closed; it
+    /// does not tell one grant's model from another's, so each call is checked against its
+    /// own grant where it enters. Every lane of the backend shares this state.
+    pub fn open_managed_grant(&self) -> bool {
+        let managed = self.grant_gate.claim(GrantGate::MANAGED);
+        if managed {
+            self.grant_gate.live.fetch_add(1, Ordering::AcqRel);
+        }
+        managed
+    }
+
+    /// Claims the backend for a load that carries no grant, and says whether it could be:
+    /// a backend under managed execution is refused.
+    pub fn claim_ungranted(&self) -> bool {
+        self.grant_gate.claim(GrantGate::UNGRANTED)
+    }
+
+    /// Ends one grant opened with `open_managed_grant`.
+    pub fn close_managed_grant(&self) {
+        let closed = self
+            .grant_gate
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_sub(1));
+        debug_assert!(closed.is_ok(), "closed a managed grant that was not open");
+    }
+
+    /// Whether a managed grant has ever been given this backend.
+    pub fn is_managed(&self) -> bool {
+        self.grant_gate.claim.load(Ordering::Acquire) == GrantGate::MANAGED
+    }
+
+    /// Whether a managed backend may take device memory for a model now.
+    pub fn has_live_grant(&self) -> bool {
+        self.grant_gate.live.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether `other` is this backend or one of its lanes.
+    pub fn shares_grants_with(&self, other: &CudaBackend) -> bool {
+        Arc::ptr_eq(&self.grant_gate, &other.grant_gate)
     }
 
     #[inline]
@@ -2631,6 +2706,41 @@ impl PinnedHostBuffer {
                 });
             }
         });
+    }
+
+    /// Host bytes to count for a buffer before `alloc_huge_unpinned(bytes)` maps it: the
+    /// most any driver in this process maps for it. A buffer is mapped by the driver its
+    /// thread is bound to when it is made, which is not known when a load is planned, so
+    /// the figure is the same on every thread and never less than the buffer comes to.
+    /// Nothing is mapped, no device is asked and the calling thread is bound to nothing
+    /// to find out.
+    ///
+    /// The CPU device and the Vulkan driver built into this binary answer by the rule
+    /// their allocators share with this. Every other hardware driver maps whole 2 MiB
+    /// pages, and a Vulkan driver loaded from a library is counted as one of those, which
+    /// is an estimate above what it maps. The figure is exact for a process whose drivers
+    /// map alike: one with the CPU device alone, and any on Linux without Vulkan.
+    pub fn huge_unpinned_bytes(bytes: usize) -> usize {
+        let bytes = bytes.max(4096);
+        let mut most = cpu::host_huge_mapped_bytes(bytes);
+        for kind in [
+            BackendKind::Cuda,
+            BackendKind::Rocm,
+            BackendKind::Metal,
+            BackendKind::Xpu,
+            BackendKind::Vulkan,
+        ] {
+            if !has_compiled_hal_driver(kind) {
+                continue;
+            }
+            #[cfg(feature = "vulkan")]
+            if kind == BackendKind::Vulkan {
+                most = most.max(vulkan::host_huge_mapped_bytes(bytes));
+                continue;
+            }
+            most = most.max(bytes.next_multiple_of(2 << 20));
+        }
+        most
     }
 
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,

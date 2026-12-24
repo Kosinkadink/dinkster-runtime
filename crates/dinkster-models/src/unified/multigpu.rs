@@ -493,6 +493,25 @@ pub struct UniversalMultiGpuEngine {
     patch_size: usize,
 }
 
+type HostWeights = Vec<Arc<dyn dinkster_hal::HostWeightOwner>>;
+
+/// Whether a rank holds exactly the host weights `admitted` names, and so adds nothing
+/// to what an admission that counted those once has to count.
+fn same_backing(admitted: &HostWeights, rank: &HostWeights) -> bool {
+    admitted.len() == rank.len() && admitted.iter().zip(rank).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// The host weights the ranks hold between them, each owner once, in rank order.
+fn distinct_backing(ranks: &[&mut UniversalDiffusionRank]) -> HostWeights {
+    let mut owners = HostWeights::new();
+    for owner in ranks.iter().flat_map(|rank| rank.model.host_weight_owners()) {
+        if !owners.iter().any(|held| Arc::ptr_eq(held, &owner)) {
+            owners.push(owner);
+        }
+    }
+    owners
+}
+
 impl UniversalMultiGpuEngine {
     pub fn spawn(
         num_gpus: usize,
@@ -541,7 +560,7 @@ impl UniversalMultiGpuEngine {
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
-        let workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
+        let mut workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
             let t0 = Instant::now();
             let be = backend(rank)?;
             be.bind_thread();
@@ -554,7 +573,6 @@ impl UniversalMultiGpuEngine {
                     (model.secondary_channels(), model.secondary_spatial_per_t()),
                     model.context_dim(),
                     model.patch_size(),
-                    model.host_weight_owners(),
                 ));
             }
             Ok(UniversalDiffusionRank::new(
@@ -562,10 +580,11 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size, host_weights) =
+        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
             meta_rx
                 .recv()
                 .context("Failed to receive Rank 0 model metadata")?;
+        let host_weights = workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
 
         Ok(Self {
             workgroup,
@@ -620,7 +639,7 @@ impl UniversalMultiGpuEngine {
 
     /// Replicate the checkpoint and its file-backed adapters without replacing the primary.
     pub fn add_replica(&mut self, backend: Arc<CudaBackend>) -> Result<()> {
-        let source = self.workgroup.with_ranks(|ranks| {
+        let (source, owners) = self.workgroup.with_ranks(|ranks| {
             let source = ranks[0].model.replica_source()
                 .context("Cannot replicate the current model state from a checkpoint")?;
             let mut devices = vec![backend.clone()];
@@ -635,9 +654,9 @@ impl UniversalMultiGpuEngine {
             }) {
                 bail!("Adding a replica requires distinct GPUs with shared paged weights");
             }
-            Ok(source.clone())
+            // A replica shares the first rank's host weights, which are counted once.
+            Ok((source.clone(), ranks[0].model.host_weight_owners()))
         })?;
-        let owners = self.host_weights.clone();
         let adapters = self.adapters.clone();
         self.workgroup.add_rank(move |_| {
             let start = Instant::now();
@@ -645,17 +664,36 @@ impl UniversalMultiGpuEngine {
             source.verify()?;
             let mut model = load_any_diffusion_model(&backend, &source.canonical_path)?;
             Self::load_adapters(&mut *model, &adapters)?;
-            let replica = model.host_weight_owners();
-            if owners.is_empty() || replica.len() != owners.len()
-                || !owners.iter().zip(&replica).all(|(a, b)| Arc::ptr_eq(a, b))
-            {
+            if owners.is_empty() || !same_backing(&owners, &model.host_weight_owners()) {
                 bail!("Replica did not reuse the admitted checkpoint backing");
             }
             Ok(UniversalDiffusionRank::new(model, start.elapsed().as_secs_f64()))
         })
     }
 
-    /// Replicas share checkpoint backing. Rank zero describes it once.
+    /// Refuses a group in which a rank holds host weights that rank zero does not. An
+    /// admission made before the load counts a checkpoint's host weights once for all
+    /// of its ranks, so a rank with a copy of its own holds bytes it did not count.
+    pub fn ensure_one_backing(&mut self) -> Result<()> {
+        self.workgroup.with_ranks(|ranks| {
+            let admitted = ranks[0].model.host_weight_owners();
+            for (index, rank) in ranks.iter().enumerate() {
+                if !same_backing(&admitted, &rank.model.host_weight_owners()) {
+                    bail!("Rank {index} did not reuse the admitted checkpoint backing");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `check` on each rank's model in rank order and stops at the first error.
+    pub fn check_models(&mut self, check: impl Fn(&dyn DiffusionModel) -> Result<()>) -> Result<()> {
+        self.workgroup
+            .with_ranks(|ranks| ranks.iter().try_for_each(|rank| check(&*rank.model)))
+    }
+
+    /// The host weights of every rank, each owner once. Ranks that share checkpoint
+    /// backing name the same owners; a rank that loaded with a copy of its own adds its.
     pub fn host_weight_owners(&self) -> &[Arc<dyn dinkster_hal::HostWeightOwner>] {
         &self.host_weights
     }
