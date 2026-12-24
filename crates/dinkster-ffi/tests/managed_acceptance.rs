@@ -1,0 +1,762 @@
+//! What managed execution has to hold at the two places a model family joins it: the
+//! registration that lets a grant name the family, and the exports of the C ABI that load
+//! weights.
+//!
+//! Nothing here reads source. A family is judged by what `diffusion_family` returns and by
+//! whether the compiler accepts its model as one that states its resources. An export is
+//! judged by calling it: a load that may not happen must stop before it reads its
+//! checkpoint and must leave the device and host pools as they were, whatever its
+//! signature carries. `managed_boundary_source.rs` checks that every export that opens
+//! weights is named in this file.
+
+use dinkster_ffi::managed::*;
+use dinkster_ffi::*;
+use dinkster_hal::{BackendKind, ComputeBackend, HostRamPool};
+use dinkster_models::host_demand::WeightSpec;
+use dinkster_models::managed::{diffusion_family, ManagedResources};
+use dinkster_models::unified::{
+    DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel, UnifiedMiniMaxH3Model,
+};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::PathBuf;
+
+/// A backend's budget with room for a device's own context, and the smaller budget a
+/// grant gives it.
+const BUDGET: usize = 2 << 30;
+const GRANTED: usize = 1 << 30;
+
+// Exports of modules the crate does not open to Rust, declared as a C caller declares
+// them. The handles they take and return are opaque on both sides.
+#[allow(improper_ctypes)]
+extern "C" {
+    fn dk_block_graph_create(
+        backend: *const DkBackendHandle,
+        graph_json: *const c_char,
+        checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_flux_sampler_create(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_flux_text_encoder_create(
+        backend: *const DkBackendHandle,
+        clip_checkpoint: *const c_char,
+        t5_checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_mgpu_diffusion_engine_create_with_adapters(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+        adapters: *const c_char,
+    ) -> *mut c_void;
+}
+
+fn c(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
+fn last_error() -> String {
+    unsafe { CStr::from_ptr(dk_last_error_message()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// One load of the C ABI, called with a grant number, a backend and a checkpoint path.
+/// A load that takes no grant ignores the number.
+type Load = unsafe fn(u64, *const DkBackendHandle, *const c_char);
+
+macro_rules! load {
+    (|$grant:ident, $backend:ident, $path:ident| $call:expr) => {{
+        unsafe fn call($grant: u64, $backend: *const DkBackendHandle, $path: *const c_char) {
+            let _ = ($grant, $backend, $path);
+            let _ = $call;
+        }
+        call as Load
+    }};
+}
+
+/// A block graph with nothing in it: enough for the load to go on to its checkpoint.
+const EMPTY_GRAPH: &str = r#"{"tensors":{},"inputs":[],"outputs":[],"block":[],"num_blocks":0}"#;
+
+/// Room for a load that writes a result, should one get that far.
+static mut SCRATCH_F32: [f32; 4096] = [0.0; 4096];
+static mut SCRATCH_U8: [u8; 16384] = [0; 16384];
+static mut SCRATCH_LEN: usize = 0;
+
+unsafe fn floats() -> *mut f32 {
+    std::ptr::addr_of_mut!(SCRATCH_F32).cast()
+}
+
+unsafe fn bytes() -> *mut u8 {
+    std::ptr::addr_of_mut!(SCRATCH_U8).cast()
+}
+
+/// Every export that loads weights onto a backend it is handed and takes no grant.
+const LOADS_WITHOUT_A_GRANT: &[(&str, Load)] = &[
+    (
+        "dk_block_graph_create",
+        load!(|g, b, p| dk_block_graph_create(b, c(EMPTY_GRAPH).as_ptr(), p)),
+    ),
+    (
+        "dk_flux_sampler_create",
+        load!(|g, b, p| dk_flux_sampler_create(&b, 1, p)),
+    ),
+    (
+        "dk_flux_text_encoder_create",
+        load!(|g, b, p| dk_flux_text_encoder_create(b, p, p)),
+    ),
+    (
+        "dk_h3_engine_create",
+        load!(|g, b, p| dk_h3_engine_create(
+            b,
+            p,
+            std::ptr::null(),
+            0.0,
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0
+        )),
+    ),
+    (
+        "dk_h3_refine_text_standalone",
+        load!(|g, b, p| dk_h3_refine_text_standalone(
+            b,
+            p,
+            std::ptr::null(),
+            0.0,
+            floats(),
+            1,
+            bytes()
+        )),
+    ),
+    (
+        "dk_h3_refine_text_with_hooks",
+        load!(|g, b, p| dk_h3_refine_text_with_hooks(b, p, std::ptr::null(), floats(), 1, bytes())),
+    ),
+    (
+        "dk_ltx2_engine_create",
+        load!(|g, b, p| dk_ltx2_engine_create(b, p, 0, 0, 0, std::ptr::null())),
+    ),
+    (
+        "dk_ltx2_preprocess_text_standalone",
+        load!(|g, b, p| dk_ltx2_preprocess_text_standalone(
+            b,
+            p,
+            floats(),
+            1,
+            bytes(),
+            bytes(),
+            std::ptr::addr_of_mut!(SCRATCH_LEN)
+        )),
+    ),
+    (
+        "dk_llm_engine_create",
+        load!(|g, b, p| dk_llm_engine_create(b, p, 0, 0, 0.0)),
+    ),
+    (
+        "dk_llm_engine_create_on_backends",
+        load!(|g, b, p| dk_llm_engine_create_on_backends(&b, 1, std::ptr::null(), p, 0, 0, 0.0)),
+    ),
+    (
+        "dk_unet_engine_create",
+        load!(|g, b, p| dk_unet_engine_create(b, p)),
+    ),
+    (
+        "dk_vae_engine_create",
+        load!(|g, b, p| dk_vae_engine_create(b, p)),
+    ),
+    (
+        "dk_flux_engine_create",
+        load!(|g, b, p| dk_flux_engine_create(b, p)),
+    ),
+    (
+        "dk_wan_engine_create",
+        load!(|g, b, p| dk_wan_engine_create(b, p)),
+    ),
+    (
+        "dk_minimax_image_vae_decode_f32",
+        load!(|g, b, p| dk_minimax_image_vae_decode_f32(b, p, floats(), 16, 1, 1, floats(), 192)),
+    ),
+    (
+        "dk_qwen3vl_encoder_create",
+        load!(|g, b, p| dk_qwen3vl_encoder_create(b, p)),
+    ),
+    (
+        "dk_minimax_audio_vae_create",
+        load!(|g, b, p| dk_minimax_audio_vae_create(b, p)),
+    ),
+    (
+        "dk_h3_frame_encoder_create",
+        load!(|g, b, p| dk_h3_frame_encoder_create(b, p)),
+    ),
+    (
+        "dk_minimax_video_vae_create",
+        load!(|g, b, p| dk_minimax_video_vae_create(b, p)),
+    ),
+    (
+        "dk_nextdit_engine_create",
+        load!(|g, b, p| dk_nextdit_engine_create(b, p)),
+    ),
+    (
+        "dk_qwen_image_engine_create",
+        load!(|g, b, p| dk_qwen_image_engine_create(b, p)),
+    ),
+    (
+        "dk_wan_vae_engine_create",
+        load!(|g, b, p| dk_wan_vae_engine_create(b, p)),
+    ),
+    (
+        "dk_clip_text_engine_create",
+        load!(|g, b, p| dk_clip_text_engine_create(b, p)),
+    ),
+    (
+        "dk_t5_encoder_create",
+        load!(|g, b, p| dk_t5_encoder_create(b, p)),
+    ),
+];
+
+/// Exports that load without a grant and take only GPUs: the CPU device turns them away
+/// for what it is, before the load, so they are judged on a GPU.
+const LOADS_WITHOUT_A_GRANT_ON_GPUS: &[(&str, Load)] = &[
+    (
+        "dk_mgpu_flux_engine_create_on_backends",
+        load!(|g, b, p| dk_mgpu_flux_engine_create_on_backends(&b, 1, p)),
+    ),
+    (
+        "dk_mgpu_wan_engine_create_on_backends",
+        load!(|g, b, p| dk_mgpu_wan_engine_create_on_backends(&b, 1, p)),
+    ),
+    (
+        "dk_mgpu_diffusion_engine_create_with_adapters",
+        load!(|g, b, p| dk_mgpu_diffusion_engine_create_with_adapters(&b, 1, p, c("[]").as_ptr())),
+    ),
+];
+
+/// The loads without a grant that `backend` can be judged with.
+unsafe fn loads_without_a_grant(backend: *const DkBackendHandle) -> Vec<(&'static str, Load)> {
+    let mut loads = LOADS_WITHOUT_A_GRANT.to_vec();
+    if (*backend).backend.kind() == BackendKind::Cuda {
+        loads.extend_from_slice(LOADS_WITHOUT_A_GRANT_ON_GPUS);
+    }
+    loads
+}
+
+/// Every export that loads weights for the call a grant was opened for.
+const LOADS_UNDER_A_GRANT: &[(&str, Load)] = &[
+    (
+        "dk_managed_flux_sampler_create",
+        load!(|g, b, p| dk_managed_flux_sampler_create(g, &b, 1, p)),
+    ),
+    (
+        "dk_managed_h3_sampler_create",
+        load!(|g, b, p| dk_managed_h3_sampler_create(g, &b, 1, p, c("[]").as_ptr())),
+    ),
+    (
+        "dk_managed_flux_text_encoder_create",
+        load!(|g, b, p| dk_managed_flux_text_encoder_create(g, b, p, p)),
+    ),
+    (
+        "dk_managed_vae_engine_create",
+        load!(|g, b, p| dk_managed_vae_engine_create(g, b, p)),
+    ),
+    (
+        "dk_managed_qwen3vl_encoder_create",
+        load!(|g, b, p| dk_managed_qwen3vl_encoder_create(g, b, p)),
+    ),
+    (
+        "dk_managed_h3_frame_encoder_create",
+        load!(|g, b, p| dk_managed_h3_frame_encoder_create(g, b, p)),
+    ),
+    (
+        "dk_managed_minimax_video_vae_create",
+        load!(|g, b, p| dk_managed_minimax_video_vae_create(g, b, p)),
+    ),
+    (
+        "dk_managed_minimax_audio_vae_create",
+        load!(|g, b, p| dk_managed_minimax_audio_vae_create(g, b, p)),
+    ),
+];
+
+/// Exports that open backends of their own on the GPUs they count from zero, with the
+/// budget their caller names. They are handed no backend, so they are judged on a GPU.
+const LOADS_ON_THEIR_OWN_BACKENDS: &[(&str, Load)] = &[
+    (
+        "dk_mgpu_flux_engine_create",
+        load!(|g, b, p| dk_mgpu_flux_engine_create(1, BUDGET, p)),
+    ),
+    (
+        "dk_mgpu_wan_engine_create",
+        load!(|g, b, p| dk_mgpu_wan_engine_create(1, BUDGET, p)),
+    ),
+    (
+        "dk_mgpu_llm_engine_create",
+        load!(|g, b, p| dk_mgpu_llm_engine_create(1, BUDGET, c("tp").as_ptr(), p, 0, 0)),
+    ),
+];
+
+/// Exports that open weights and cannot be called here, with the reason.
+const NOT_CALLED: &[(&str, &str)] = &[(
+    "dk_unet_attach_animatediff",
+    "attaches to a UNet handle, and no checkpoint small enough to load one is at hand",
+)];
+
+/// Two paths a load can be given: no file, and a file that is not a checkpoint.
+struct Files {
+    dir: PathBuf,
+    absent: PathBuf,
+    present: PathBuf,
+}
+
+impl Files {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "dinkster-managed-acceptance-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = Self {
+            absent: dir.join("absent.safetensors"),
+            present: dir.join("present.safetensors"),
+            dir,
+        };
+        std::fs::write(&files.present, [0xA5u8; 4096]).unwrap();
+        files
+    }
+
+    fn without_paths(&self, message: &str) -> String {
+        let mut message = message.to_string();
+        for path in [&self.absent, &self.present] {
+            let name = path.file_name().unwrap().to_string_lossy();
+            message = message
+                .replace(&*path.to_string_lossy(), "<checkpoint>")
+                .replace(&*name, "<checkpoint>");
+        }
+        message
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A grant number no call was given, for an error no load returns.
+const NO_ONES_GRANT: u64 = u64::MAX - 7;
+
+/// What `load` said of each of the two paths, with the paths taken out, and whether the
+/// device and host pools held more afterwards.
+struct Outcome {
+    said: [String; 2],
+    took_memory: bool,
+}
+
+impl Outcome {
+    /// A load that stops before it opens its checkpoint cannot tell a file that is
+    /// absent from one that is not a checkpoint, so it says the same of both.
+    fn read_its_checkpoint(&self) -> bool {
+        self.said[0] != self.said[1]
+    }
+}
+
+unsafe fn outcome(
+    load: Load,
+    grant: u64,
+    backend: *const DkBackendHandle,
+    files: &Files,
+) -> Outcome {
+    let device = &(*backend).backend;
+    let held = || {
+        (
+            device.pool().stats().held_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+    let before = held();
+    let said = [&files.absent, &files.present].map(|path| {
+        // Leaves an error no load returns, so a load that sets none is seen to.
+        dk_managed_grant_assign_device(NO_ONES_GRANT, backend, GRANTED);
+        let unset = last_error();
+        let path = c(&path.to_string_lossy());
+        load(grant, backend, path.as_ptr());
+        let said = last_error();
+        assert_ne!(
+            said, unset,
+            "a load of a file that is no checkpoint set no error"
+        );
+        files.without_paths(&said)
+    });
+    Outcome {
+        said,
+        took_memory: held() != before,
+    }
+}
+
+/// Opens a grant for a call that declares no weights on one device.
+fn open_grant() -> u64 {
+    let spec = c(r#"{"weights": []}"#);
+    let mut sizes = [0; 2];
+    let grant = unsafe {
+        dk_managed_grant_open(
+            spec.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut sizes,
+        )
+    };
+    assert_ne!(grant, 0, "{}", last_error());
+    grant
+}
+
+/// The table's calls are real loads: on a backend no managed call was given, each one
+/// gets as far as its checkpoint. Without this a call that fails on its arguments would
+/// pass for a refusal.
+#[test]
+fn every_load_without_a_grant_reads_its_checkpoint_on_a_backend_outside_managed_execution() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("outside");
+    let mut stopped_early = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        for (name, load) in loads_without_a_grant(backend) {
+            let outcome = outcome(load, 0, backend, &files);
+            if !outcome.read_its_checkpoint() {
+                stopped_early.push(format!("{name}: {}", outcome.said[0]));
+            }
+        }
+        dk_backend_destroy(backend);
+    }
+    assert!(
+        stopped_early.is_empty(),
+        "never reached a checkpoint: {stopped_early:#?}"
+    );
+}
+
+/// What `load` got away with on a backend under managed execution: while a grant is
+/// live on it, and after that grant closed.
+unsafe fn reached_a_managed_device(load: Load, files: &Files) -> Vec<String> {
+    let mut reached = Vec::new();
+    let backend = dk_backend_create(BUDGET);
+    assert!(!backend.is_null(), "{}", last_error());
+    let grant = open_grant();
+    assert_ne!(
+        dk_managed_grant_assign_device(grant, backend, GRANTED),
+        0,
+        "{}",
+        last_error()
+    );
+    for moment in ["while a grant is live", "after its grant closed"] {
+        let outcome = outcome(load, 0, backend, files);
+        if outcome.read_its_checkpoint() {
+            reached.push(format!("read its checkpoint {moment}: {}", outcome.said[1]));
+        }
+        if outcome.took_memory {
+            reached.push(format!("took memory {moment}"));
+        }
+        dk_managed_grant_close(grant);
+    }
+    dk_backend_destroy(backend);
+    reached
+}
+
+#[test]
+fn no_load_without_a_grant_reads_a_checkpoint_on_a_device_under_managed_execution() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("legacy");
+    let mut reached = Vec::new();
+    let loads = unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let loads = loads_without_a_grant(backend);
+        dk_backend_destroy(backend);
+        loads
+    };
+    for (name, load) in loads {
+        for what in unsafe { reached_a_managed_device(load, &files) } {
+            reached.push(format!("{name} {what}"));
+        }
+    }
+    assert!(reached.is_empty(), "{reached:#?}");
+}
+
+/// What `load` got away with under grants that authorize nothing: a number no call was
+/// given, a grant that closed, and a live grant, assigned the device, that did not
+/// declare the checkpoint.
+unsafe fn reached_without_authority(load: Load, files: &Files) -> Vec<String> {
+    let mut reached = Vec::new();
+    let mut judge = |grant: u64, backend: *const DkBackendHandle, which: &str| {
+        let outcome = outcome(load, grant, backend, files);
+        if outcome.read_its_checkpoint() {
+            reached.push(format!(
+                "read its checkpoint under {which}: {}",
+                outcome.said[1]
+            ));
+        }
+        if outcome.took_memory {
+            reached.push(format!("took memory under {which}"));
+        }
+    };
+
+    // No grant has been given this backend, so nothing but the grant can stop a load.
+    let backend = dk_backend_create(BUDGET);
+    assert!(!backend.is_null(), "{}", last_error());
+    let closed = open_grant();
+    dk_managed_grant_close(closed);
+    judge(0, backend, "grant number 0");
+    judge(u64::MAX, backend, "a number no call was given");
+    judge(closed, backend, "a grant that closed");
+    assert!(
+        !(*backend).backend.is_managed(),
+        "a grant that authorizes nothing took the device"
+    );
+
+    let live = open_grant();
+    assert_ne!(
+        dk_managed_grant_assign_device(live, backend, GRANTED),
+        0,
+        "{}",
+        last_error()
+    );
+    judge(live, backend, "a live grant that did not declare it");
+    dk_managed_grant_close(live);
+    dk_backend_destroy(backend);
+    reached
+}
+
+#[test]
+fn no_load_under_a_grant_reads_a_checkpoint_its_grant_does_not_authorize() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("managed");
+    let mut reached = Vec::new();
+    for (name, load) in LOADS_UNDER_A_GRANT {
+        for what in unsafe { reached_without_authority(*load, &files) } {
+            reached.push(format!("{name} {what}"));
+        }
+    }
+    assert!(reached.is_empty(), "{reached:#?}");
+}
+
+/// An export whose signature carries a grant and whose body never looks at it is caught
+/// by the same judgement: a grant in a signature proves nothing.
+#[test]
+fn a_load_that_carries_a_grant_and_ignores_it_is_caught() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("ignored");
+    let ignores_its_grant = load!(|grant, b, p| dk_vae_engine_create(b, p));
+    let reached = unsafe { reached_without_authority(ignores_its_grant, &files) };
+    for which in [
+        "grant number 0",
+        "a number no call was given",
+        "a grant that closed",
+    ] {
+        assert!(
+            reached
+                .iter()
+                .any(|what| what.starts_with(&format!("read its checkpoint under {which}"))),
+            "not caught under {which}: {reached:#?}"
+        );
+    }
+}
+
+/// A load that reads its checkpoint on a managed device is caught by the judgement the
+/// exports without a grant are held to.
+#[test]
+fn a_load_that_skips_the_device_check_is_caught() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("unchecked");
+    // Loads on a backend of its own, whatever the one it was handed is given to.
+    let skips_the_check = load!(|g, b, p| {
+        let own = dk_backend_create(BUDGET);
+        dk_vae_engine_create(own, p);
+        dk_backend_destroy(own);
+    });
+    let reached = unsafe { reached_a_managed_device(skips_the_check, &files) };
+    assert!(
+        reached
+            .iter()
+            .any(|what| what.starts_with("read its checkpoint while a grant is live")),
+        "{reached:#?}"
+    );
+}
+
+/// On a GPU a managed call holds, an export that opens a backend of its own on that GPU
+/// is as much a load without a grant as one handed the managed backend.
+#[test]
+fn no_load_opens_a_backend_of_its_own_on_a_gpu_under_managed_execution() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("own-backend");
+    let mut reached = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        if (*backend).backend.kind() != BackendKind::Cuda {
+            // The CPU device is not shared between backends: each has memory of its own.
+            dk_backend_destroy(backend);
+            return;
+        }
+        let grant = open_grant();
+        assert_ne!(
+            dk_managed_grant_assign_device(grant, backend, GRANTED),
+            0,
+            "{}",
+            last_error()
+        );
+        for (name, load) in LOADS_ON_THEIR_OWN_BACKENDS {
+            let outcome = outcome(*load, 0, backend, &files);
+            if outcome.read_its_checkpoint() {
+                reached.push(format!(
+                    "{name} read its checkpoint on GPU 0 while a grant was live there: {}",
+                    outcome.said[1]
+                ));
+            }
+        }
+        dk_managed_grant_close(grant);
+        dk_backend_destroy(backend);
+    }
+    assert!(reached.is_empty(), "{reached:#?}");
+}
+
+/// Proof, checked by the compiler, that a model type states its managed resources.
+struct Stated;
+
+fn states<T: ManagedResources + DiffusionModel>() -> Stated {
+    Stated
+}
+
+/// The model each family samples with, where that model states its resources. A family
+/// can only be given `Some` by naming a type the compiler accepts as `ManagedResources`,
+/// and a family added to the runtime has to be placed here before this file builds.
+fn stated_by(family: DiffusionFamilyKind) -> Option<Stated> {
+    use DiffusionFamilyKind::*;
+    match family {
+        Flux1 => Some(states::<UnifiedFluxModel>()),
+        MiniMaxH3 => Some(states::<UnifiedMiniMaxH3Model>()),
+        Flux2 | Chroma | Sd3 | HiDream | AuraFlow | Sana | StableCascade | NextDiT | QwenImage
+        | Wan | HunyuanVideo | Cosmos | Mochi | CogVideoX | ConvUNet | Ltx2 | StableAudio
+        | AceStepV1 | AceStepV15 | Trellis2 | Hunyuan3D | TripoSplat => None,
+    }
+}
+
+/// The name a grant declares each kind of weights by. A kind added to the runtime has to
+/// be named here, and in `DECLARED_KINDS`, before this file builds.
+fn declared_as(weights: &WeightSpec) -> &'static str {
+    match weights {
+        WeightSpec::H3Diffusion { .. } => "minimax_h3.diffusion",
+        WeightSpec::H3FrameEncoder { .. } => "minimax_h3.frame_encoder",
+        WeightSpec::H3VideoDecoder { .. } => "minimax_h3.video_decoder",
+        WeightSpec::H3AudioDecoder { .. } => "minimax_h3.audio_decoder",
+        WeightSpec::Qwen3VlText { .. } => "qwen3_vl.text",
+        WeightSpec::Qwen3VlVision { .. } => "qwen3_vl.vision",
+        WeightSpec::ClipText { .. } => "clip.text",
+        WeightSpec::T5Text { .. } => "t5.text",
+        WeightSpec::AutoencoderKlDecoder { .. } => "autoencoder_kl.decoder",
+        WeightSpec::Flux1Diffusion { .. } => "flux1.diffusion",
+    }
+}
+
+const DECLARED_KINDS: &[&str] = &[
+    "minimax_h3.diffusion",
+    "minimax_h3.frame_encoder",
+    "minimax_h3.video_decoder",
+    "minimax_h3.audio_decoder",
+    "qwen3_vl.text",
+    "qwen3_vl.vision",
+    "clip.text",
+    "t5.text",
+    "autoencoder_kl.decoder",
+    "flux1.diffusion",
+];
+
+/// One declaration of each kind, as a worker writes it.
+fn declarations() -> Vec<WeightSpec> {
+    DECLARED_KINDS
+        .iter()
+        .map(|kind| {
+            let json = format!(
+                r#"{{"kind": "{kind}", "path": "w.safetensors", "latent": [1, 1, 1], "steps": 1}}"#
+            );
+            let weights: WeightSpec = serde_json::from_str(&json)
+                .unwrap_or_else(|error| panic!("{kind} is not a kind a grant declares: {error}"));
+            assert_eq!(declared_as(&weights), *kind);
+            weights
+        })
+        .collect()
+}
+
+/// Every kind `registry` lets a grant sample with whose family's model states nothing.
+fn registered_without_stating(
+    registry: impl Fn(&WeightSpec) -> Option<DiffusionFamilyKind>,
+) -> Vec<String> {
+    declarations()
+        .iter()
+        .filter_map(|weights| {
+            let family = registry(weights)?;
+            stated_by(family).is_none().then(|| {
+                format!(
+                    "{} is registered to sample as {}, whose model states no managed resources",
+                    declared_as(weights),
+                    family.as_str()
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn every_family_a_grant_can_name_samples_with_a_model_that_states_its_resources() {
+    let registered: Vec<&str> = declarations()
+        .iter()
+        .filter(|weights| diffusion_family(weights).is_some())
+        .map(declared_as)
+        .collect();
+    assert_eq!(
+        registered,
+        ["minimax_h3.diffusion", "flux1.diffusion"],
+        "the registration this file was written against"
+    );
+    let unstated = registered_without_stating(diffusion_family);
+    assert!(unstated.is_empty(), "{unstated:#?}");
+}
+
+/// A registration added for a family whose model shares a file with a managed one and
+/// states nothing: `UnifiedWanModel` is declared in `unified/video_unet_av.rs`, beside
+/// `UnifiedMiniMaxH3Model`. The file a model lives in says nothing of it; the
+/// registration does.
+#[test]
+fn a_family_registered_without_a_model_that_states_its_resources_is_caught() {
+    let with_one_more = |weights: &WeightSpec| match weights {
+        WeightSpec::ClipText { .. } => Some(DiffusionFamilyKind::Wan),
+        _ => diffusion_family(weights),
+    };
+    let unstated = registered_without_stating(with_one_more);
+    assert_eq!(unstated.len(), 1, "{unstated:#?}");
+    assert!(
+        unstated[0].starts_with("clip.text is registered to sample as"),
+        "{unstated:#?}"
+    );
+}
+
+/// The exports this file does not call are named, each with its reason, and none of them
+/// is in a table as well.
+#[test]
+fn every_export_left_uncalled_says_why() {
+    for (name, reason) in NOT_CALLED {
+        assert!(!reason.trim().is_empty(), "{name}");
+        for table in [
+            LOADS_WITHOUT_A_GRANT,
+            LOADS_WITHOUT_A_GRANT_ON_GPUS,
+            LOADS_UNDER_A_GRANT,
+            LOADS_ON_THEIR_OWN_BACKENDS,
+        ] {
+            assert!(table.iter().all(|(called, _)| called != name), "{name}");
+        }
+    }
+}
