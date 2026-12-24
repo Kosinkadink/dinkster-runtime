@@ -16,7 +16,7 @@ use dinkster_hal::{
     BackendKind, ComputeBackend, CudaBackend, DType, DeviceMemoryRefused, HostRamPool,
     HostWeightOwner, ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
 };
-use dinkster_models::managed::{Declared, ManagedResources};
+use dinkster_models::managed::{Declaration, Declared, ManagedResources};
 use dinkster_models::unified::{
     ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind, DiffusionModel,
     DiffusionTensorShape,
@@ -40,32 +40,30 @@ mod managed {
     use anyhow::Context;
     use dinkster_hal::{HostRamReclaimer, RequiredHostBytes};
     use dinkster_models::host_demand::WeightSpec;
-    use dinkster_models::managed::{verify_declarations, ManagedGrant};
+    use dinkster_models::managed::{verify_declarations, ManagedGrant, Running};
     use dinkster_nn::computed_store::ComputedStore;
     use dinkster_samplers::SamplerKind;
 
     /// What a call was admitted with.
     pub struct Grant {
         host: Option<RequiredHostBytes>,
-        managed: ManagedGrant,
+        managed: Arc<ManagedGrant>,
         backend: Arc<CudaBackend>,
     }
 
-    fn grant(backend: &Arc<CudaBackend>, weights: Vec<WeightSpec>, bytes: usize) -> Grant {
-        let managed = ManagedGrant::new(weights, 1);
-        managed
-            .assign_device(backend)
-            .expect("a new grant is assigned its device");
-        Grant {
+    fn grant(backend: &Arc<CudaBackend>, weights: Vec<WeightSpec>, bytes: usize) -> Result<Grant> {
+        let managed = Arc::new(ManagedGrant::new(weights, 1));
+        managed.assign_device(backend)?;
+        Ok(Grant {
             host: Some(HostRamPool::global().admit_required(bytes)),
             managed,
             backend: Arc::clone(backend),
-        }
+        })
     }
 
     /// Admits a call that runs weights of `weight_bytes` on `backend`.
     pub fn admit(backend: &Arc<CudaBackend>, weight_bytes: usize) -> Grant {
-        grant(backend, Vec::new(), weight_bytes)
+        grant(backend, Vec::new(), weight_bytes).expect("a new grant is assigned its device")
     }
 
     impl Grant {
@@ -75,10 +73,13 @@ mod managed {
             self.managed.close();
         }
 
-        /// What a managed load or call checks of its grant before it touches `backend`.
-        fn live_on(&self, backend: &Arc<CudaBackend>) -> Result<()> {
-            ensure!(self.managed.is_live(), "The managed grant has been closed");
-            self.managed.ensure_assigned(std::slice::from_ref(backend))
+        /// Starts a load or a pass under the grant, as each managed call starts from its
+        /// own grant, on a device the grant was assigned. The call holds the result
+        /// until it returns.
+        fn live_on(&self, backend: &Arc<CudaBackend>) -> Result<Running> {
+            let running = self.managed.run()?;
+            running.ensure_assigned(std::slice::from_ref(backend))?;
+            Ok(running)
         }
     }
 
@@ -238,6 +239,15 @@ mod managed {
 
     /// Admits a call that runs the weights in `checkpoints` on `backend`, and no others.
     pub fn admit_weights(backend: &Arc<CudaBackend>, checkpoints: &[&std::path::Path]) -> Grant {
+        try_admit_weights(backend, checkpoints).expect("a new grant is assigned its device")
+    }
+
+    /// `admit_weights` for a device that already holds a model loaded without a grant,
+    /// which a runtime may decline to give to a managed call.
+    pub fn try_admit_weights(
+        backend: &Arc<CudaBackend>,
+        checkpoints: &[&std::path::Path],
+    ) -> Result<Grant> {
         let bytes = checkpoints
             .iter()
             .map(|path| std::fs::metadata(path).map_or(0, |file| file.len() as usize))
@@ -249,15 +259,6 @@ mod managed {
             })
             .collect();
         grant(backend, weights, bytes)
-    }
-
-    /// `admit_weights` for a device that already holds a model loaded without a grant,
-    /// which a runtime may decline to give to a managed call.
-    pub fn try_admit_weights(
-        backend: &Arc<CudaBackend>,
-        checkpoints: &[&std::path::Path],
-    ) -> Result<Grant> {
-        Ok(admit_weights(backend, checkpoints))
     }
 
     /// What a port type says of the memory it holds, as a managed entry knows it of a
@@ -281,13 +282,20 @@ mod managed {
     /// Loads a port of a type that declares `declares` for the call `grant` admitted.
     pub fn load_as(
         grant: Option<&Grant>,
-        _declares: Declares,
+        declares: Declares,
         build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
     ) -> Result<Box<dyn DiffusionModel>> {
         let grant = grant.context("A managed load carries the grant of its call")?;
-        grant.live_on(&grant.backend)?;
+        let _running = grant.live_on(&grant.backend)?;
+        // The order `spawn_diffusion` keeps: what the family states is asked for before a
+        // weight is read (`family_declaration`), and the loaded model is held to it.
+        let declaration = match declares {
+            Declares::Resources => Some(SyntheticPort::declaration()),
+            Declares::Nothing => None,
+        }
+        .context("The family states what it holds")?;
         let model = build()?;
-        verify_declarations(&*model)?;
+        verify_declarations(&*model, &declaration)?;
         Ok(model)
     }
 
@@ -300,7 +308,7 @@ mod managed {
         // What `ungranted_backend` checks for each export of the C ABI that loads
         // without a grant.
         ensure!(
-            !backend.is_managed(),
+            backend.claim_ungranted(),
             "Device {} is under managed execution: this load carries no grant",
             backend.device_ordinal()
         );
@@ -332,7 +340,7 @@ mod managed {
         shape: DiffusionTensorShape,
         sigmas: &[f32],
     ) -> Result<Vec<f32>> {
-        grant
+        let _running = grant
             .context("A managed call carries its grant")?
             .live_on(model.backend())?;
         let cond = DiffusionConditioning::default();
@@ -893,6 +901,13 @@ impl ManagedResources for SyntheticPort {
     fn leave_workspace_idle(&mut self) -> Declared<()> {
         self.scratch.leave_idle();
         Declared::Present(())
+    }
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent("the synthetic port takes no adapter hooks"),
+            idle_workspace: Declared::Present(()),
+        }
     }
 }
 
