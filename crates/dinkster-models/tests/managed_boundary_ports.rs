@@ -14,7 +14,8 @@
 use anyhow::{bail, ensure, Result};
 use dinkster_hal::{
     BackendKind, ComputeBackend, CudaBackend, DType, DeviceMemoryRefused, HostRamPool,
-    HostWeightOwner, ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
+    HostWeightOwner, ManagedWorkspace, PinnedHostBuffer, PoolStats, PoolUse, VmmAllocation,
+    WorkspaceLayout,
 };
 use dinkster_models::managed::{Declaration, Declared, ManagedResources};
 use dinkster_models::unified::{
@@ -1098,11 +1099,59 @@ fn valid_port_of_uneven_blocks_is_accepted_and_accounts_for_every_byte() -> Resu
     Ok(())
 }
 
+/// What each driver this process has maps on the host for one block of `bytes`: a
+/// mapping made by that driver and measured, on a thread bound to it for the purpose.
+/// A driver's host allocator needs no device, so every driver the binary has is asked.
+fn mapped_by_each_driver(bytes: usize) -> Vec<(BackendKind, usize)> {
+    [
+        BackendKind::Cpu,
+        BackendKind::Cuda,
+        BackendKind::Rocm,
+        BackendKind::Metal,
+        BackendKind::Xpu,
+        BackendKind::Vulkan,
+    ]
+    .into_iter()
+    .filter(|&kind| dinkster_hal::has_compiled_hal_driver(kind))
+    .map(|kind| {
+        let mapped = std::thread::spawn(move || {
+            dinkster_hal::bind_thread_backend_kind(kind);
+            PinnedHostBuffer::alloc_huge_unpinned(bytes).map(|buffer| buffer.host_mapped_bytes())
+        })
+        .join()
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{kind:?} mapped no block of {bytes} bytes: {error}"));
+        (kind, mapped)
+    })
+    .collect()
+}
+
+/// The runtime's figure for a layout is the most any driver of the process maps for each
+/// block, the same on every thread. A load on the CPU device holds what the CPU device
+/// maps, which the figure covers, and holds exactly the figure wherever the drivers of
+/// the process map alike. The mappings are measured here, apart from the figure and
+/// before the load, by making one with each driver.
 #[test]
 fn valid_port_demand_is_known_from_its_layout_before_it_loads() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
     let checkpoint = Checkpoint::write("demand", &UNEVEN);
     let backend = cpu(64 * MIB);
+    let mappings: Vec<_> = UNEVEN
+        .iter()
+        .map(|&bytes| mapped_by_each_driver(bytes))
+        .collect();
+    let of_cpu = |block: &Vec<(BackendKind, usize)>| {
+        let (_, mapped) = block
+            .iter()
+            .find(|(kind, _)| *kind == BackendKind::Cpu)
+            .unwrap();
+        *mapped
+    };
+    let on_cpu: usize = mappings.iter().map(of_cpu).sum();
+    let most: usize = mappings
+        .iter()
+        .map(|block| block.iter().map(|&(_, mapped)| mapped).max().unwrap())
+        .sum();
     let before = held(&backend);
     let predicted = managed::predicted_host_weight_bytes(&backend, &UNEVEN);
     // Whoever admits a call asks on a thread of its own, which has bound no device.
@@ -1132,9 +1181,29 @@ fn valid_port_demand_is_known_from_its_layout_before_it_loads() -> Result<()> {
     assert!(observed >= checkpoint.weight_bytes());
     assert_eq!(
         predicted,
-        Some(observed),
-        "the runtime held {observed} host bytes for blocks of {UNEVEN:?} and could not say so beforehand"
+        Some(most),
+        "the figure for blocks of {UNEVEN:?} is not the most a driver of this process maps for \
+         each: {mappings:?}"
     );
+    assert_eq!(
+        observed, on_cpu,
+        "the load on the CPU device holds other than the CPU device maps for blocks of \
+         {UNEVEN:?}: {mappings:?}"
+    );
+    assert!(
+        predicted >= Some(observed),
+        "the runtime held {observed} host bytes for blocks of {UNEVEN:?} and said {predicted:?} \
+         beforehand"
+    );
+    if most == on_cpu {
+        // The drivers of this process map alike: the figure is what the load holds.
+        assert_eq!(
+            predicted,
+            Some(observed),
+            "the runtime held {observed} host bytes for blocks of {UNEVEN:?} and could not say \
+             so beforehand"
+        );
+    }
     Ok(())
 }
 
