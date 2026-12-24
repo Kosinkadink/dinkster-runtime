@@ -952,6 +952,9 @@ fn upload_can_start_before_the_next_tensor_is_filled() -> Result<()> {
 fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -> Result<()> {
     use std::cell::Cell;
 
+    // A pack of part of a blob counts its scratch in the process's host pool, which other
+    // tests measure.
+    let _device = dinkster_hal::device_test_guard();
     let bytes = |len: usize, salt: u8| -> Vec<u8> {
         (0..len).map(|j| ((j * 7 + j / 251) as u8 ^ salt) | 1).collect()
     };
