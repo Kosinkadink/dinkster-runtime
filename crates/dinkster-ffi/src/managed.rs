@@ -15,6 +15,11 @@
 //! a grant cannot close under a call or be replaced under one. Destroying, parking and
 //! reading the sizes of a model need no grant.
 //!
+//! Managed execution covers the process and every backend it creates: from the moment
+//! a grant is opened until it has closed, the exports that load without a grant refuse,
+//! on any backend and on the ones they would open for themselves. Between calls they load
+//! as before on backends that were never given to a grant.
+//!
 //! A grant is named by a number that is never used again, so a number kept past its
 //! grant is refused and reaches no memory.
 

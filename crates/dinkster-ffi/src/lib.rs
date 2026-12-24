@@ -11,7 +11,7 @@ mod host_admission;
 pub mod managed;
 mod sampling;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
@@ -84,18 +84,32 @@ pub struct DkBackendHandle {
 }
 
 /// The backend behind a handle, for a load that carries no grant. The load claims the
-/// backend: managed execution cannot be given it afterwards, and a backend managed
-/// execution already has refuses the load, which has to run under the call's grant
-/// (`managed`) or on a backend opened for it.
+/// backend: managed execution cannot be given it afterwards. It is refused on a backend
+/// managed execution already has, and on every backend while a managed call is open in
+/// the process: the load then has to run under the call's grant (`managed`).
 unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Arc<CudaBackend>> {
     let backend = &handle.as_ref().context("Null DkBackendHandle")?.backend;
     if !backend.claim_ungranted() {
-        bail!(
-            "Device {} is under managed execution: this load carries no grant",
-            backend.device_ordinal()
-        );
+        if backend.is_managed() {
+            bail!(
+                "Device {} is under managed execution: this load carries no grant",
+                backend.device_ordinal()
+            );
+        }
+        bail!("{NO_GRANT_IN_A_MANAGED_CALL}");
     }
     Ok(backend)
+}
+
+const NO_GRANT_IN_A_MANAGED_CALL: &str =
+    "This process is under managed execution while a managed call is open: this load carries no grant";
+
+/// Refuses a load that opens backends of its own while a managed call is open in the
+/// process. Such a load is handed no backend to claim, so it asks here before it opens one
+/// or reads its checkpoint.
+fn ensure_no_managed_call() -> Result<()> {
+    ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_IN_A_MANAGED_CALL}");
+    Ok(())
 }
 
 unsafe fn backends_of(
@@ -2221,6 +2235,8 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
         }
+        // The motion module loads onto the UNet's backend without a grant.
+        ensure_no_managed_call()?;
         let mm = cstr_to_str(mm_path)?;
         let context_options = if context_length > 0 {
             let sched_s = if schedule_str.is_null() {
@@ -3084,6 +3100,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
     max_prefill_len: usize,
 ) -> *mut DkMgpuLlmHandle {
     let res = (|| -> Result<DkMgpuLlmHandle> {
+        ensure_no_managed_call()?;
         let mode_s = if mode_cstr.is_null() {
             "tp"
         } else {
@@ -3183,8 +3200,8 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    flux_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path)
+    flux_handle(ensure_no_managed_call().and_then(|()| {
+        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 
@@ -3338,8 +3355,8 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    wan_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path)
+    wan_handle(ensure_no_managed_call().and_then(|()| {
+        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 

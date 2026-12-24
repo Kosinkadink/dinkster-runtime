@@ -1,7 +1,9 @@
 //! The C ABI refuses a managed load that has no live grant, names a checkpoint its grant
 //! did not declare, or carries no grant onto a device under managed execution, and takes
-//! no memory before it refuses. It also refuses to give a call a backend that has loaded
-//! models without a grant.
+//! no memory before it refuses. It refuses to give a call a backend that has loaded
+//! models without a grant, and refuses every load without a grant while a managed call is
+//! open in the process. A real decoder loaded under a grant runs only under the live
+//! grant its own caller bound.
 
 use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
@@ -107,32 +109,60 @@ fn a_live_grant_loads_only_what_its_call_declared() {
     }
 }
 
+/// What each load without a grant that is handed `backend` says of a checkpoint that is
+/// not there.
+unsafe fn loads_without_a_grant(backend: *const DkBackendHandle, path: *const c_char) -> Vec<String> {
+    let mut said = Vec::new();
+    let mut note = |loaded: bool| {
+        assert!(!loaded);
+        said.push(last_error());
+    };
+    note(!dk_vae_engine_create(backend, path).is_null());
+    note(!dk_qwen3vl_encoder_create(backend, path).is_null());
+    note(!dk_minimax_audio_vae_create(backend, path).is_null());
+    note(!dk_minimax_video_vae_create(backend, path).is_null());
+    note(!dk_h3_frame_encoder_create(backend, path).is_null());
+    note(!dk_clip_text_engine_create(backend, path).is_null());
+    note(!dk_t5_encoder_create(backend, path).is_null());
+    note(!dk_flux_engine_create(backend, path).is_null());
+    note(!dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null());
+    said
+}
+
+/// What each load that opens backends of its own says of a checkpoint that is not there.
+unsafe fn loads_on_their_own_backends(path: *const c_char) -> Vec<String> {
+    let mode = CString::new("tp").unwrap();
+    let mut said = Vec::new();
+    let mut note = |loaded: bool| {
+        assert!(!loaded);
+        said.push(last_error());
+    };
+    note(!dk_mgpu_flux_engine_create(1, BUDGET, path).is_null());
+    note(!dk_mgpu_wan_engine_create(1, BUDGET, path).is_null());
+    note(!dk_mgpu_llm_engine_create(1, BUDGET, mode.as_ptr(), path, 0, 0).is_null());
+    said
+}
+
+const MANAGED_DEVICE: &str = "under managed execution: this load carries no grant";
+const MANAGED_CALL_OPEN: &str = "while a managed call is open: this load carries no grant";
+
+fn all(said: &[String], refusal: &str) -> bool {
+    said.iter().all(|said| said.contains(refusal))
+}
+
+fn none(said: &[String]) -> bool {
+    !said.iter().any(|said| said.contains("this load carries no grant"))
+}
+
 #[test]
 fn a_backend_serves_loads_without_a_grant_or_managed_calls_never_both() {
     let _device = dinkster_hal::device_test_guard();
     let path = CString::new("missing.safetensors").unwrap();
-    /// Every ungranted load reachable from here, with whether it was refused for the device.
-    unsafe fn refused_for_the_device(backend: *const DkBackendHandle, path: *const c_char) -> Vec<bool> {
-        let mut refused = Vec::new();
-        let mut note = |loaded: bool| {
-            assert!(!loaded);
-            refused.push(last_error().contains("under managed execution: this load carries no grant"));
-        };
-        note(!dk_vae_engine_create(backend, path).is_null());
-        note(!dk_qwen3vl_encoder_create(backend, path).is_null());
-        note(!dk_minimax_audio_vae_create(backend, path).is_null());
-        note(!dk_minimax_video_vae_create(backend, path).is_null());
-        note(!dk_h3_frame_encoder_create(backend, path).is_null());
-        note(!dk_clip_text_engine_create(backend, path).is_null());
-        note(!dk_t5_encoder_create(backend, path).is_null());
-        note(!dk_flux_engine_create(backend, path).is_null());
-        note(!dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null());
-        refused
-    }
+    let path = path.as_ptr();
     unsafe {
-        // On a backend of its own, an ungranted load gets as far as its checkpoint.
+        // On a backend of its own, a load without a grant gets as far as its checkpoint.
         let own = dk_backend_create(BUDGET);
-        assert!(refused_for_the_device(own, path.as_ptr()).iter().all(|&refused| !refused));
+        assert!(none(&loads_without_a_grant(own, path)));
 
         // That backend may hold models no grant covers, so no call is given it: a model
         // loaded without a grant never sits on a backend where a later grant is live.
@@ -142,20 +172,208 @@ fn a_backend_serves_loads_without_a_grant_or_managed_calls_never_both() {
         assert!(last_error().contains("without a grant"), "{}", last_error());
         assert!(!(*own).backend.is_managed() && !(*own).backend.has_live_grant());
         assert_eq!((*own).backend.vram_budget_bytes(), budget, "a refused call resized the device");
-        for (name, loaded, error) in managed_loads(grant, own, path.as_ptr()) {
+        for (name, loaded, error) in managed_loads(grant, own, path) {
             assert!(!loaded, "{name} loaded on a device its call was refused: {error}");
         }
 
         let backend = dk_backend_create(BUDGET);
         let limit = dk_managed_grant_assign_device(grant, backend, GRANTED);
         assert!((1..=GRANTED).contains(&limit), "{}", last_error());
-        // No ungranted load while a grant is live on the device, and none after it closed.
-        assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| refused));
+        // No load without a grant on the call's device, while its grant is live and after
+        // it has closed.
+        assert!(all(&loads_without_a_grant(backend, path), MANAGED_DEVICE));
         dk_managed_grant_close(grant);
-        assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| refused));
+        assert!(all(&loads_without_a_grant(backend, path), MANAGED_DEVICE));
         // A caller outside managed execution keeps loading on the backend it opened.
-        assert!(refused_for_the_device(own, path.as_ptr()).iter().all(|&refused| !refused));
+        assert!(none(&loads_without_a_grant(own, path)));
         dk_backend_destroy(own);
         dk_backend_destroy(backend);
     }
+}
+
+#[test]
+fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = CString::new("missing.safetensors").unwrap();
+    let path = path.as_ptr();
+    unsafe {
+        let (own, fresh) = (dk_backend_create(BUDGET), dk_backend_create(BUDGET));
+        assert!(none(&loads_without_a_grant(own, path)));
+        assert!(none(&loads_on_their_own_backends(path)));
+        let held = ((*fresh).backend.pool().stats().held_bytes(), HostRamPool::global().held_bytes());
+
+        // The call is open from its admission, before it is given any device. It covers
+        // the backend that already serves loads without a grant, one nothing has used,
+        // and the backends a load would open for itself.
+        let grant = open("[]");
+        assert!(all(&loads_without_a_grant(own, path), MANAGED_CALL_OPEN));
+        assert!(all(&loads_without_a_grant(fresh, path), MANAGED_CALL_OPEN));
+        assert!(all(&loads_on_their_own_backends(path), MANAGED_CALL_OPEN));
+        assert!(!(*fresh).backend.is_managed());
+        assert_eq!(
+            ((*fresh).backend.pool().stats().held_bytes(), HostRamPool::global().held_bytes()),
+            held
+        );
+
+        // Between calls, code that was never ported loads as before.
+        dk_managed_grant_close(grant);
+        assert!(none(&loads_without_a_grant(own, path)));
+        assert!(none(&loads_without_a_grant(fresh, path)));
+        assert!(none(&loads_on_their_own_backends(path)));
+        dk_backend_destroy(own);
+        dk_backend_destroy(fresh);
+    }
+}
+
+mod support;
+
+// An export of a module the crate does not open to Rust, declared as a C caller declares
+// it.
+#[allow(improper_ctypes)]
+extern "C" {
+    fn dk_flux_vae_decode_f32(
+        vae: *mut DkVaeEngineHandle,
+        latent: *const f32,
+        n: usize,
+        height: usize,
+        width: usize,
+        image: *mut f32,
+        image_len: usize,
+    ) -> i32;
+}
+
+/// A loaded decoder, for a test to call from more than one thread.
+#[derive(Clone, Copy)]
+struct Decoder(*mut DkVaeEngineHandle);
+unsafe impl Send for Decoder {}
+unsafe impl Sync for Decoder {}
+
+impl Decoder {
+    const SIDE: usize = 8;
+
+    /// Decodes the tiny latent, or returns the error the export left.
+    fn decode(self) -> Result<Vec<f32>, String> {
+        let latent = support::tiny_latent(Self::SIDE);
+        let mut pixels = vec![0.0f32; 3 * Self::SIDE * Self::SIDE];
+        let status = unsafe {
+            dk_flux_vae_decode_f32(
+                self.0,
+                latent.as_ptr(),
+                1,
+                Self::SIDE,
+                Self::SIDE,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+            )
+        };
+        if status == 0 {
+            Ok(pixels)
+        } else {
+            Err(last_error())
+        }
+    }
+
+    fn bind(self, grant: u64) -> Result<(), String> {
+        match unsafe { dk_managed_vae_engine_bind(grant, self.0) } {
+            0 => Ok(()),
+            _ => Err(last_error()),
+        }
+    }
+}
+
+/// The weights a call that decodes the tiny latent with `path` declares.
+fn decoder_call(path: &std::path::Path) -> String {
+    format!(
+        r#"[{{"kind": "autoencoder_kl.decoder", "path": {:?}, "latent": [1, {side}, {side}]}}]"#,
+        path.to_str().unwrap(),
+        side = Decoder::SIDE
+    )
+}
+
+/// Opens a grant for a call that declares `weights` and gives it `backend`.
+unsafe fn open_on(weights: &str, backend: *const DkBackendHandle) -> u64 {
+    let grant = open(weights);
+    let limit = dk_managed_grant_assign_device(grant, backend, GRANTED);
+    assert!((1..=GRANTED).contains(&limit), "{}", last_error());
+    grant
+}
+
+/// A real decoder, loaded and run through the exports a worker calls. Two calls hold
+/// grants on one device. The decoder the first loaded stops when that call's grant
+/// closes, although the second call's grant is live on the device, and runs for a caller
+/// only under a grant that caller bound itself and that declared the decoder.
+#[test]
+fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("callers");
+    let checkpoint = CString::new(path.to_str().unwrap()).unwrap();
+    let declared = decoder_call(&path);
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        let device = &(*backend).backend;
+        let unloaded = device.pool().stats().held_bytes();
+
+        let first = open_on(&declared, backend);
+        let vae = Decoder(dk_managed_vae_engine_create(first, backend, checkpoint.as_ptr()));
+        assert!(!vae.0.is_null(), "{}", last_error());
+        let pixels = vae.decode().unwrap();
+        assert!(pixels.iter().all(|v| v.is_finite()) && pixels.iter().any(|&v| v != pixels[0]));
+
+        // A second call declares the same decoder and one more declares nothing. Both
+        // hold the device while the first call's grant closes.
+        let second = open_on(&declared, backend);
+        let other = open_on("[]", backend);
+        dk_managed_grant_close(first);
+        assert!(device.has_live_grant());
+        let stale = vae.decode().unwrap_err();
+        assert!(stale.contains("the grant bound to it has closed"), "{stale}");
+        // A number kept past its grant binds nothing, and neither does a live grant
+        // that did not declare the decoder.
+        assert!(vae.bind(first).unwrap_err().contains("is not live"));
+        assert!(vae.bind(other).unwrap_err().contains("did not declare"));
+        assert!(vae.decode().is_err());
+
+        // The second call binds its own grant and gets the same pixels, nothing reloaded.
+        let loaded = device.pool().stats().held_bytes();
+        vae.bind(second).unwrap();
+        assert_eq!(vae.decode().unwrap(), pixels);
+        assert_eq!(device.pool().stats().held_bytes(), loaded);
+
+        // That grant is this caller's. A caller on another thread that bound none is
+        // refused while it is live, and one that binds its own grant runs under that.
+        std::thread::scope(|scope| {
+            let unbound = scope.spawn(move || vae.decode()).join().unwrap().unwrap_err();
+            assert!(unbound.contains("no grant was bound to it"), "{unbound}");
+            let third = open_on(&declared, backend);
+            let theirs = scope
+                .spawn(move || vae.bind(third).and_then(|()| vae.decode()))
+                .join()
+                .unwrap();
+            assert_eq!(theirs.unwrap(), pixels);
+            dk_managed_grant_close(third);
+        });
+        assert_eq!(vae.decode().unwrap(), pixels);
+
+        // With every grant closed nothing runs, and the decoder still unloads.
+        dk_managed_grant_close(second);
+        dk_managed_grant_close(other);
+        assert!(vae.decode().unwrap_err().contains("the grant bound to it has closed"));
+        dk_vae_engine_destroy(vae.0);
+        assert_eq!(device.pool().stats().held_bytes(), unloaded);
+
+        // The same file loads without a grant on a backend of its own and decodes the
+        // same, so the direct exports are as they were.
+        let own = dk_backend_create(BUDGET);
+        let direct = Decoder(dk_vae_engine_create(own, checkpoint.as_ptr()));
+        assert!(!direct.0.is_null(), "{}", last_error());
+        assert_eq!(direct.decode().unwrap(), pixels);
+        // It cannot be bound to a grant.
+        let later = open(&declared);
+        assert!(direct.bind(later).unwrap_err().contains("loaded without a grant"));
+        dk_managed_grant_close(later);
+        dk_vae_engine_destroy(direct.0);
+        dk_backend_destroy(own);
+        dk_backend_destroy(backend);
+    }
+    support::remove(&path);
 }

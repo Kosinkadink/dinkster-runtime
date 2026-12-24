@@ -8,6 +8,12 @@
 //! weight is read: the checkpoint has to be one the call declared, on devices the call
 //! was assigned, while the grant is live.
 //!
+//! Managed execution covers the process and every backend it creates. From the moment a
+//! grant is opened until it has closed, no load starts without a grant anywhere in the
+//! process: not on a backend the call was given, not on another, and not on one the load
+//! would open for itself. Between calls, code that has not been ported loads as before on
+//! backends that were never given to a grant.
+//!
 //! A live grant on a device is not what authorizes a call: several grants can be live on
 //! one device, and a model loaded for one of them must not run on another's. Each call
 //! therefore starts from its own grant (`ManagedGrant::run`) and holds it until it
@@ -24,7 +30,7 @@ use crate::unified::{
     UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
 };
 use anyhow::{ensure, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner};
+use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
 use dinkster_safetensors::SafetensorsFile;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -138,6 +144,8 @@ struct State {
     /// Calls running under the grant now.
     running: usize,
     devices: Vec<Arc<CudaBackend>>,
+    /// Keeps loads without a grant out of the whole process until the grant has closed.
+    call: Option<ManagedCall>,
 }
 
 /// One call running under a grant. The grant stays open, with its devices, until every
@@ -172,7 +180,12 @@ impl ManagedGrant {
         Self {
             weights,
             ranks,
-            state: Mutex::new(State { live: true, running: 0, devices: Vec::new() }),
+            state: Mutex::new(State {
+                live: true,
+                running: 0,
+                devices: Vec::new(),
+                call: Some(ManagedCall::open()),
+            }),
             returned: Condvar::new(),
         }
     }
@@ -242,6 +255,7 @@ impl ManagedGrant {
         for backend in state.devices.drain(..) {
             backend.close_managed_grant();
         }
+        state.call = None;
     }
 
     /// Checks that every one of `backends` is a device the call was assigned.

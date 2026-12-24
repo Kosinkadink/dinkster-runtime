@@ -575,6 +575,33 @@ impl GrantGate {
     }
 }
 
+/// Managed calls open in the process now.
+static MANAGED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// One managed call, from its admission until it ends. Managed execution covers the
+/// process and every backend it creates: while a call is open no load starts without a
+/// grant, on a backend the call was given, on any other, or on one the load would open
+/// for itself. A load that started before the call opened is not stopped.
+pub struct ManagedCall(());
+
+impl ManagedCall {
+    pub fn open() -> Self {
+        MANAGED_CALLS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for ManagedCall {
+    fn drop(&mut self) {
+        MANAGED_CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a managed call is open in the process.
+pub fn managed_call_open() -> bool {
+    MANAGED_CALLS.load(Ordering::Acquire) > 0
+}
+
 /// Frees about the given bytes of device memory held by the application the backend shares
 /// the device with, and returns the bytes freed.
 pub type HostReclaimer = Arc<dyn Fn(usize) -> usize + Send + Sync>;
@@ -1162,10 +1189,11 @@ impl CudaBackend {
         managed
     }
 
-    /// Claims the backend for a load that carries no grant, and says whether it could be:
-    /// a backend under managed execution is refused.
+    /// Claims the backend for a load that carries no grant, and says whether it could be.
+    /// A backend under managed execution is refused, and so is every backend while a
+    /// managed call is open in the process (`ManagedCall`).
     pub fn claim_ungranted(&self) -> bool {
-        self.grant_gate.claim(GrantGate::UNGRANTED)
+        !managed_call_open() && self.grant_gate.claim(GrantGate::UNGRANTED)
     }
 
     /// Ends one grant opened with `open_managed_grant`.
