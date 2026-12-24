@@ -16,6 +16,7 @@ use dinkster_hal::{
     BackendKind, ComputeBackend, CudaBackend, DType, DeviceMemoryRefused, HostRamPool,
     HostWeightOwner, ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
 };
+use dinkster_models::managed::{Declared, ManagedResources};
 use dinkster_models::unified::{
     ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind, DiffusionModel,
     DiffusionTensorShape,
@@ -36,25 +37,48 @@ const MIB: usize = 1 << 20;
 mod managed {
     //! The managed entry, as the runtime offers it today.
     use super::*;
-    use dinkster_hal::RequiredHostBytes;
+    use anyhow::Context;
+    use dinkster_hal::{HostRamReclaimer, RequiredHostBytes};
+    use dinkster_models::host_demand::WeightSpec;
+    use dinkster_models::managed::{verify_declarations, ManagedGrant};
+    use dinkster_nn::computed_store::ComputedStore;
     use dinkster_samplers::SamplerKind;
 
     /// What a call was admitted with.
     pub struct Grant {
         host: Option<RequiredHostBytes>,
+        managed: ManagedGrant,
+        backend: Arc<CudaBackend>,
+    }
+
+    fn grant(backend: &Arc<CudaBackend>, weights: Vec<WeightSpec>, bytes: usize) -> Grant {
+        let managed = ManagedGrant::new(weights, 1);
+        managed
+            .assign_device(backend)
+            .expect("a new grant is assigned its device");
+        Grant {
+            host: Some(HostRamPool::global().admit_required(bytes)),
+            managed,
+            backend: Arc::clone(backend),
+        }
     }
 
     /// Admits a call that runs weights of `weight_bytes` on `backend`.
-    pub fn admit(_backend: &Arc<CudaBackend>, weight_bytes: usize) -> Grant {
-        Grant {
-            host: Some(HostRamPool::global().admit_required(weight_bytes)),
-        }
+    pub fn admit(backend: &Arc<CudaBackend>, weight_bytes: usize) -> Grant {
+        grant(backend, Vec::new(), weight_bytes)
     }
 
     impl Grant {
         /// The call is over. Nothing may be loaded or run on this grant afterwards.
         pub fn end(&mut self) {
             self.host = None;
+            self.managed.close();
+        }
+
+        /// What a managed load or call checks of its grant before it touches `backend`.
+        fn live_on(&self, backend: &Arc<CudaBackend>) -> Result<()> {
+            ensure!(self.managed.is_live(), "The managed grant has been closed");
+            self.managed.ensure_assigned(std::slice::from_ref(backend))
         }
     }
 
@@ -85,9 +109,64 @@ mod managed {
     pub fn row_store(
         _backend: &Arc<CudaBackend>,
         _grant: &Grant,
-        _checkpoint: &std::path::Path,
+        checkpoint: &std::path::Path,
     ) -> Option<Box<dyn RowStore>> {
-        None
+        Some(Box::new(Computed {
+            checkpoint: checkpoint.to_path_buf(),
+            streams: [None, None],
+        }))
+    }
+
+    /// The runtime's shared stores of computed rows behind `RowStore`. A store holds rows
+    /// of one length, so each stream of a port, named in the high half of a key, has its
+    /// own, made when the stream's first row gives the length.
+    struct Computed {
+        checkpoint: std::path::PathBuf,
+        streams: [Option<Arc<ComputedStore>>; 2],
+    }
+
+    const ROW_KINDS: [&str; 2] = [
+        "managed boundary test video rows",
+        "managed boundary test audio rows",
+    ];
+
+    impl RowStore for Computed {
+        fn offer(&mut self, key: u64, row: &[f32]) -> Result<bool> {
+            let stream = (key >> 32) as usize;
+            if self.streams[stream].is_none() {
+                self.streams[stream] = Some(ComputedStore::shared(
+                    ROW_KINDS[stream],
+                    &self.checkpoint,
+                    row.len(),
+                    0,
+                )?);
+            }
+            let store = self.streams[stream].as_ref().unwrap();
+            let before = store.held_host_bytes();
+            store.rows(&[key], |_, rows| {
+                rows[0].copy_from_slice(row);
+                Ok(())
+            })?;
+            Ok(store.held_host_bytes() > before)
+        }
+
+        fn get(&mut self, key: u64) -> Result<Option<Vec<f32>>> {
+            let Some(store) = &self.streams[(key >> 32) as usize] else {
+                return Ok(None);
+            };
+            // The store computes a row it lacks. A fill that fails leaves it as it was,
+            // which is how a caller learns the row is not kept.
+            let kept = store.rows(&[key], |_, _| anyhow::bail!("the row is not kept"));
+            Ok(kept.ok().map(|rows| rows[0].to_vec()))
+        }
+
+        fn retained_bytes(&self) -> usize {
+            self.streams
+                .iter()
+                .flatten()
+                .map(|store| store.held_host_bytes())
+                .sum()
+        }
     }
 
     /// What a call asks of the devices it may run on. Nothing in it names a model family.
@@ -163,7 +242,13 @@ mod managed {
             .iter()
             .map(|path| std::fs::metadata(path).map_or(0, |file| file.len() as usize))
             .sum();
-        admit(backend, bytes)
+        let weights = checkpoints
+            .iter()
+            .map(|path| WeightSpec::Flux1Diffusion {
+                path: path.to_path_buf(),
+            })
+            .collect();
+        grant(backend, weights, bytes)
     }
 
     /// What a port type says of the memory it holds, as a managed entry knows it of a
@@ -186,19 +271,30 @@ mod managed {
 
     /// Loads a port of a type that declares `declares` for the call `grant` admitted.
     pub fn load_as(
-        _grant: Option<&Grant>,
+        grant: Option<&Grant>,
         _declares: Declares,
         build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
     ) -> Result<Box<dyn DiffusionModel>> {
-        build()
+        let grant = grant.context("A managed load carries the grant of its call")?;
+        grant.live_on(&grant.backend)?;
+        let model = build()?;
+        verify_declarations(&*model)?;
+        Ok(model)
     }
 
     /// Loads a port on `backend` through the entry that asks for no grant, for callers
     /// that manage their own device.
     pub fn load_ungranted(
-        _backend: &Arc<CudaBackend>,
+        backend: &Arc<CudaBackend>,
         build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
     ) -> Result<Box<dyn DiffusionModel>> {
+        // What `ungranted_backend` checks for each export of the C ABI that loads
+        // without a grant.
+        ensure!(
+            !backend.is_managed(),
+            "Device {} is under managed execution: this load carries no grant",
+            backend.device_ordinal()
+        );
         build()
     }
 
@@ -206,21 +302,30 @@ mod managed {
     /// have named those weights. Nothing ties a loaded model to a grant today, so there
     /// is nothing to do.
     pub fn rebind(
-        _grant: &Grant,
-        _model: &mut dyn DiffusionModel,
-        _checkpoint: &std::path::Path,
+        grant: &Grant,
+        model: &mut dyn DiffusionModel,
+        checkpoint: &std::path::Path,
     ) -> Result<()> {
+        grant.managed.authorize(
+            "diffusion weights",
+            checkpoint,
+            std::slice::from_ref(model.backend()),
+            |weights| matches!(weights, WeightSpec::Flux1Diffusion { .. }),
+        )?;
         Ok(())
     }
 
     /// Samples `latent` on a loaded port for the call `grant` admitted.
     pub fn sample(
-        _grant: Option<&Grant>,
+        grant: Option<&Grant>,
         model: &mut dyn DiffusionModel,
         latent: &[f32],
         shape: DiffusionTensorShape,
         sigmas: &[f32],
     ) -> Result<Vec<f32>> {
+        grant
+            .context("A managed call carries its grant")?
+            .live_on(model.backend())?;
         let cond = DiffusionConditioning::default();
         let result = dinkster_models::unified::sample_diffusion_model_f32(
             model,
@@ -766,15 +871,28 @@ macro_rules! synthetic_model_contract {
     };
 }
 
-impl DiffusionModel for SyntheticPort {
-    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+impl ManagedResources for SyntheticPort {
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>> {
         match self.fault {
-            Fault::DeniesOwnership => Vec::new(),
-            _ => self.owners(),
+            Fault::DeniesOwnership => Declared::Absent("this port keeps no weights on the host"),
+            _ => Declared::Present(self.owners()),
         }
     }
-    fn leave_workspace_idle(&mut self) {
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn HostWeightOwner>>> {
+        Declared::Absent("the synthetic port takes no adapter hooks")
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
         self.scratch.leave_idle();
+        Declared::Present(())
+    }
+}
+
+impl DiffusionModel for SyntheticPort {
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
+    }
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
     }
     synthetic_model_contract!();
 }

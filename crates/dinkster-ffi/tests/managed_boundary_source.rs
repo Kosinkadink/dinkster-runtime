@@ -18,10 +18,10 @@ const MANAGED_MODEL_TRAITS: &[&str] = &["DiffusionModel"];
 
 /// What an implementor says about its own memory. A managed implementor states each one
 /// itself; an inherited default cannot tell "holds nothing" from "forgot to say".
-const RESOURCE_DECLARATIONS: &[&str] = &["host_weight_owners", "leave_workspace_idle"];
+const RESOURCE_DECLARATIONS: &[&str] = &["managed", "managed_mut"];
 
-/// The type an export receives when its call was admitted.
-const ADMISSION_TYPES: &[&str] = &["DkHostAdmission"];
+/// What an export receives when its call was admitted: the number of the call's grant.
+const ADMISSION_TYPES: &[&str] = &["grant: u64"];
 
 /// Crates whose files are port code: the models and the exports that load them.
 const PORT_CRATES: &[&str] = &["crates/dinkster-models", "crates/dinkster-ffi"];
@@ -996,8 +996,8 @@ const CONFORMING_PORT: &str = r#"
     use dinkster_hal::ManagedWorkspace;
     pub struct NewModel { scratch: ManagedWorkspace }
     impl DiffusionModel for NewModel {
-        fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> { Vec::new() }
-        fn leave_workspace_idle(&mut self) { self.scratch.leave_idle() }
+        fn managed(&self) -> Option<&dyn ManagedResources> { Some(self) }
+        fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> { Some(self) }
         fn forward(&mut self, bytes: usize) -> Result<()> {
             // VmmAllocation::alloc(&be, 64 << 20) would bypass the pool's accounting.
             let message = "backend.vram_budget_bytes() / 3 and 1280 << 20";
@@ -1032,7 +1032,7 @@ fn a_conforming_port_in_a_new_file_passes_every_rule() {
         r#"
         #[no_mangle]
         pub unsafe extern "C" fn dk_new_family_create(
-            admission: &DkHostAdmission,
+            grant: u64,
             backend: &DkBackendHandle,
             checkpoint: *const c_char,
         ) -> *mut DkNewFamilyHandle { todo!() }
@@ -1101,7 +1101,7 @@ fn a_new_file_that_bypasses_the_shared_runtime_is_reported_rule_by_rule() {
         [(
             file.to_string(),
             4,
-            "NewModel inherits host_weight_owners and leave_workspace_idle instead of stating it"
+            "NewModel inherits managed and managed_mut instead of stating it"
                 .to_string()
         )]
     );

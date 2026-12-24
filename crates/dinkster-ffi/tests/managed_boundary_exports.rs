@@ -16,7 +16,7 @@ const BRIDGE: &str = "python/dinkster_runtime";
 /// Where the runtime's crates are, from the workspace root.
 const CRATES: &str = "crates";
 /// The types an export takes when it carries the call's admission.
-const ADMISSION_TYPES: &[&str] = &["DkHostAdmission"];
+const ADMISSION_TYPES: &[&str] = &["grant: u64"];
 /// What a parameter that names a weight file is called.
 const PATH_NAMES: &[&str] = &[
     "ckpt",
@@ -620,7 +620,7 @@ const NEW_EXPORTS: &str = r#"
     /// dk_new_family_in_a_comment is exported by nothing.
     #[no_mangle]
     pub unsafe extern "C" fn dk_new_family_create(
-        admission: *const DkHostAdmission,
+        grant: u64,
         backends: *const *mut DkBackendHandle,
         count: usize,
         checkpoint: *const c_char,
