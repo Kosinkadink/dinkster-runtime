@@ -1897,45 +1897,6 @@ impl H3FunLoadedSlot {
     }
 }
 
-/// A prompt's `H3Conditioning` as one forward pass sees it. The spatial tile view and the
-/// two conditioning noise levels are the pass's own to set; the keyframes, references and
-/// masks are the prompt's vectors, read in place.
-struct PassH3<'a> {
-    /// A bitwise copy of the prompt's conditioning, whose vectors point into the
-    /// prompt's allocations. It is never dropped and is lent out by shared reference only.
-    view: std::mem::ManuallyDrop<H3Conditioning>,
-    prompt: std::marker::PhantomData<&'a H3Conditioning>,
-}
-
-impl<'a> PassH3<'a> {
-    fn of(prompt: &'a H3Conditioning) -> Self {
-        // SAFETY: `prompt` is valid for reads and stays borrowed for `'a`, so its vectors
-        // outlive the copy and do not change under it. The copy frees nothing, because it
-        // is never dropped, and nothing can write, grow or free a vector through it,
-        // because it is reachable only as `&H3Conditioning`. The setters write `Copy`
-        // fields that live in the copy itself.
-        let view = unsafe { std::ptr::read(prompt) };
-        Self { view: std::mem::ManuallyDrop::new(view), prompt: std::marker::PhantomData }
-    }
-
-    fn set_spatial_tile_view(&mut self, offset: (usize, usize), full: (usize, usize)) {
-        self.view.spatial_tile_view = Some((offset, full));
-    }
-
-    fn set_cond_noise_aug(&mut self, visual: f32, audio: f32) {
-        self.view.visual_cond_noise_aug = visual;
-        self.view.audio_cond_noise_aug = audio;
-    }
-}
-
-impl std::ops::Deref for PassH3<'_> {
-    type Target = H3Conditioning;
-
-    fn deref(&self) -> &H3Conditioning {
-        &self.view
-    }
-}
-
 /// The conditioning of a prompt that carries none.
 fn no_h3_conditioning() -> &'static H3Conditioning {
     static NONE: std::sync::OnceLock<H3Conditioning> = std::sync::OnceLock::new();
@@ -1980,19 +1941,19 @@ impl UnifiedMiniMaxH3Model {
     fn resolve_refined_text_and_tags<'c>(
         &mut self,
         cond: &'c DiffusionConditioning,
-    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, PassH3<'c>, AttentionConfig)> {
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, &'c H3Conditioning, AttentionConfig)> {
         let (ext_refined, ext_tags, h3_cond, attn) = if let Some(ref ext) = cond.h3_ext {
             (
                 ext.refined_text_bf16.clone(),
                 ext.token_tags.clone(),
-                PassH3::of(&ext.h3_cond),
+                &ext.h3_cond,
                 ext.attn.clone(),
             )
         } else {
             (
                 None,
                 None,
-                PassH3::of(no_h3_conditioning()),
+                no_h3_conditioning(),
                 AttentionConfig::default(),
             )
         };
@@ -2207,7 +2168,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                     cfg,
                     tags.len(),
                     [shape.f, shape.h, shape.w, aud_t],
-                    &h3,
+                    h3,
                 ));
             }
             Ok(capacity)
@@ -2234,7 +2195,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 shape.w,
                 aud_t,
                 sigma,
-                &h3,
+                h3,
                 &attn,
             )
         }))
@@ -2451,20 +2412,23 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 .step_state
                 .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
         }
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // The tile view and noise levels of this pass are set on a view of the prompt's
+        // conditioning, which is read in place.
+        let mut h3_cond = H3CondView::from(h3_cond);
         if let Some((fh, fw)) = full_spatial_hw {
             if fh > shape.h || fw > shape.w {
-                h3_cond.set_spatial_tile_view(
+                h3_cond.spatial_tile_view = Some((
                     (
                         tile_yx_patch_offset.0.round().max(0.0) as usize,
                         tile_yx_patch_offset.1.round().max(0.0) as usize,
                     ),
                     (fh, fw),
-                );
+                ));
             }
         }
         self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
-        self.engine.forward_raw_velocity_device(
+        self.engine.forward_raw_velocity_device_view(
             &refined,
             &tags,
             x_dev,
@@ -2478,7 +2442,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             shape.w,
             0,
             sigma,
-            &h3_cond,
+            h3_cond,
             &attn,
             self.backend.compute_stream(),
         )
@@ -2535,30 +2499,32 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         } else {
             x_secondary_f32.len() / 64
         };
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // The tile view and noise levels of this pass are set on a view of the prompt's
+        // conditioning, which is read in place.
+        let mut h3_cond = H3CondView::from(h3_cond);
         if let Some((fh, fw)) = full_spatial_hw {
             if fh > shape.h || fw > shape.w {
-                h3_cond.set_spatial_tile_view(
+                h3_cond.spatial_tile_view = Some((
                     (
                         tile_yx_patch_offset.0.round().max(0.0) as usize,
                         tile_yx_patch_offset.1.round().max(0.0) as usize,
                     ),
                     (fh, fw),
-                );
+                ));
             }
         }
         // Apply optional `Geiru` scheduled `context_noise_aug_range` from active temporal window layer:
         for wl in &self.window_layers {
             if let WindowPlanLayer::Temporal { warmup, .. } = wl {
-                let percent = self.step_state.percent;
-                h3_cond.set_cond_noise_aug(
-                    warmup.eval_context_noise_aug(percent, h3_cond.visual_cond_noise_aug),
-                    warmup.eval_context_noise_aug(percent, h3_cond.audio_cond_noise_aug),
-                );
+                h3_cond.visual_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.visual_cond_noise_aug);
+                h3_cond.audio_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.audio_cond_noise_aug);
             }
         }
         self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
-        self.engine.forward_raw_velocity(
+        self.engine.forward_raw_velocity_view(
             &refined,
             &tags,
             x_primary_f32,
@@ -2568,7 +2534,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             shape.w,
             eff_aud_t,
             sigma,
-            &h3_cond,
+            h3_cond,
             &attn,
         )
     }
@@ -2604,17 +2570,18 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         } else {
             x_secondary_f32.len() / 64
         };
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let mut h3_cond = H3CondView::from(h3_cond);
         let pct = family_sigma_to_percent(
             DiffusionFamilyKind::MiniMaxH3,
             sigma,
             self.step_state.max_sigma.max(1.0),
         );
-        h3_cond.set_cond_noise_aug(
-            warmup.eval_context_noise_aug(pct, h3_cond.visual_cond_noise_aug),
-            warmup.eval_context_noise_aug(pct, h3_cond.audio_cond_noise_aug),
-        );
-        let res = self.engine.forward_windowed_velocity(
+        h3_cond.visual_cond_noise_aug =
+            warmup.eval_context_noise_aug(pct, h3_cond.visual_cond_noise_aug);
+        h3_cond.audio_cond_noise_aug =
+            warmup.eval_context_noise_aug(pct, h3_cond.audio_cond_noise_aug);
+        let res = self.engine.forward_windowed_velocity_view(
             &refined,
             &tags,
             x_primary_f32,
@@ -2625,7 +2592,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             eff_aud_t,
             sigma,
             step_idx,
-            &h3_cond,
+            h3_cond,
             &cw_cfg,
             &attn,
         )?;
@@ -3750,79 +3717,5 @@ impl DiffusionModel for UnifiedCogVideoXModel {
             .zip(v_pred.iter())
             .map(|(&xv, &vp)| xv * wx + vp * c_in)
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::minimax_h3::{H3Keyframe, H3RefBlock};
-
-    /// A forward pass reads a prompt's keyframes, references and masks where the prompt
-    /// holds them and sets its tile view and noise levels in a place of its own: two
-    /// passes over one prompt do not see each other's, and the prompt is as it was when
-    /// they are gone.
-    #[test]
-    fn a_pass_reads_the_prompts_vectors_in_place_and_keeps_its_scalars_to_itself() {
-        let prompt = H3Conditioning {
-            keyframes: vec![H3Keyframe {
-                resolved_frame_index: 0.0,
-                video_latent: Some(vec![0.5; 96]),
-                vt: 1,
-                lat_h: 2,
-                lat_w: 2,
-                audio_latent: Some(vec![0.25; 64]),
-                rt: 1,
-            }],
-            refs: vec![H3RefBlock {
-                video_latent: Some(vec![0.75; 192]),
-                audio_latent: Some(vec![0.125; 128]),
-                keep_token_indices: Some(vec![0, 1]),
-                ..Default::default()
-            }],
-            denoise_mask: Some(vec![1.0; 4]),
-            audio_denoise_mask: Some(vec![1.0; 8]),
-            ..Default::default()
-        };
-        let whole = prompt.clone();
-        let places = |cond: &H3Conditioning| {
-            let at = |values: &Option<Vec<f32>>| values.as_ref().map(|values| values.as_ptr());
-            (
-                cond.keyframes.as_ptr(),
-                cond.refs.as_ptr(),
-                at(&cond.keyframes[0].video_latent),
-                at(&cond.keyframes[0].audio_latent),
-                at(&cond.refs[0].video_latent),
-                at(&cond.refs[0].audio_latent),
-                cond.refs[0].keep_token_indices.as_ref().map(|kept| kept.as_ptr()),
-                at(&cond.denoise_mask),
-                at(&cond.audio_denoise_mask),
-            )
-        };
-        {
-            let mut tiled = PassH3::of(&prompt);
-            let mut noised = PassH3::of(&prompt);
-            tiled.set_spatial_tile_view((1, 2), (8, 6));
-            noised.set_cond_noise_aug(0.5, 0.25);
-            assert_eq!(places(&tiled), places(&prompt));
-            assert_eq!(places(&noised), places(&prompt));
-            assert_eq!(tiled.spatial_tile_view, Some(((1, 2), (8, 6))));
-            assert_eq!(
-                (tiled.visual_cond_noise_aug, tiled.audio_cond_noise_aug),
-                (prompt.visual_cond_noise_aug, prompt.audio_cond_noise_aug)
-            );
-            assert_eq!(noised.spatial_tile_view, None);
-            assert_eq!((noised.visual_cond_noise_aug, noised.audio_cond_noise_aug), (0.5, 0.25));
-            assert_eq!(noised.refs[0].video_latent, whole.refs[0].video_latent);
-        }
-        assert_eq!(places(&prompt), places(&PassH3::of(&prompt)));
-        assert_eq!(prompt.spatial_tile_view, None);
-        assert_eq!(
-            (prompt.visual_cond_noise_aug, prompt.audio_cond_noise_aug),
-            (whole.visual_cond_noise_aug, whole.audio_cond_noise_aug)
-        );
-        assert_eq!(prompt.keyframes[0].video_latent, whole.keyframes[0].video_latent);
-        assert_eq!(prompt.refs[0].audio_latent, whole.refs[0].audio_latent);
-        assert_eq!(prompt.denoise_mask, whole.denoise_mask);
     }
 }
