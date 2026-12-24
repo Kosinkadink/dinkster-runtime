@@ -1,16 +1,18 @@
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, managed::conditioning_copied,
+    assigned_backends, cstr_to_str, diffusion_handle,
+    managed::{conditioning_copied, hints_copied},
     parse_window_spec, set_err, window_layers, DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_models::{
+    dit_control::MiniMaxH3FunControlEngine,
     host_demand::{H3ControlSpec, SamplingTraits, WeightSpec},
     managed::SampledLatent,
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
-        DiffusionTensorShape, H3UnifiedCondExt, RankBudgets, RankRequest, RankSelection,
-        UniversalMultiGpuEngine,
+        DiffusionTensorShape, H3UnifiedCondExt, HostCopy, RankBudgets, RankRequest,
+        RankSelection, UniversalMultiGpuEngine,
     },
 };
 use dinkster_nn::window_plan::CompositeWindowPlan;
@@ -20,6 +22,7 @@ use dinkster_samplers::{
     CFGGuider, FixedPrefix, SamplerKind,
 };
 use std::ffi::c_char;
+use std::sync::Arc;
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_with_adapters(
@@ -460,6 +463,68 @@ pub struct DkH3Control {
     end: f32,
 }
 
+/// The controls a call applies, of the `count` at `controls`, each with its patch: those
+/// whose strength is not zero. A control of zero strength changes nothing, so its hint is
+/// not read. An applied hint has 24 or 49 channels for a video of `latent` frames, height
+/// and width.
+unsafe fn applied_controls<'c>(
+    controls: *const DkH3Control,
+    count: usize,
+    latent: [usize; 3],
+) -> Result<Vec<(&'c str, &'c DkH3Control)>> {
+    let mut applied = Vec::new();
+    if count != 0 {
+        ensure!(!controls.is_null(), "Missing MiniMax control slots");
+        for control in std::slice::from_raw_parts(controls, count) {
+            ensure!(
+                control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
+                    && (0.0..=control.end).contains(&control.start),
+                "Invalid MiniMax control schedule"
+            );
+            if control.strength == 0.0 {
+                continue;
+            }
+            let values = MiniMaxH3FunControlEngine::hint_values(control.channels, latent);
+            ensure!(
+                !control.data.is_null() && values.ok() == Some(control.len),
+                "Invalid MiniMax control hint"
+            );
+            applied.push((cstr_to_str(control.checkpoint)?, control));
+        }
+    }
+    Ok(applied)
+}
+
+/// The slot of each applied control, with the sampler's copy of its hint: one buffer in
+/// the host pool that every rank reads.
+unsafe fn control_slots(
+    applied: &[(&str, &DkH3Control)],
+    [frames, height, width]: [usize; 3],
+) -> Vec<ControlSlotSpec> {
+    let slot = |&(patch, control): &(&str, &DkH3Control)| {
+        let mut slot = ControlSlotSpec {
+            ckpt_path: Some(patch.into()),
+            hint_shape: vec![control.channels, frames, height, width],
+            hint_f32: Some(ConditioningBuffer::shared(
+                std::slice::from_raw_parts(control.data, control.len).to_vec(),
+            )),
+            ..Default::default()
+        };
+        slot.envelope.strength = control.strength;
+        slot.envelope.start_percent = control.start;
+        slot.envelope.end_percent = control.end;
+        slot
+    };
+    applied.iter().map(slot).collect()
+}
+
+/// The sampler's copies of the hints of `slots`, as an admission is told of them. What a
+/// rank makes of a hint, its patch rows and window crops, is no copy of the sampler's
+/// and stays counted with the rank.
+fn hint_copies(slots: &[ControlSlotSpec]) -> Vec<Arc<dyn HostCopy>> {
+    slots.iter().filter_map(|slot| slot.hint_f32.clone()).map(|hint| hint as Arc<dyn HostCopy>).collect()
+}
+
 /// The ranks a sample was granted: the `count` rank indices at `ranks`.
 pub(crate) unsafe fn granted_ranks(ranks: *const usize, count: usize) -> Result<Vec<usize>> {
     ensure!(!ranks.is_null() && count > 0, "Expected the ranks the sample was granted");
@@ -552,27 +617,7 @@ unsafe fn sample_conditioned_av(
                 "Invalid AV output buffer"
             );
         }
-        let mut applied = Vec::new();
-        if control_count != 0 {
-            ensure!(!controls.is_null(), "Missing MiniMax control slots");
-            for control in std::slice::from_raw_parts(controls, control_count) {
-                ensure!(
-                    control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
-                        && (0.0..=control.end).contains(&control.start),
-                    "Invalid MiniMax control schedule"
-                );
-                if control.strength == 0.0 {
-                    continue;
-                }
-                let shape = [control.channels, frames, height, width];
-                ensure!(
-                    matches!(control.channels, 24 | 49) && !control.data.is_null()
-                        && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
-                    "Invalid MiniMax control hint"
-                );
-                applied.push((cstr_to_str(control.checkpoint)?, control));
-            }
-        }
+        let applied = applied_controls(controls, control_count, [frames, height, width])?;
         // The grant has to declare this way of sampling and every hint the call applies,
         // for this video, before a hint is copied.
         h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
@@ -588,21 +633,10 @@ unsafe fn sample_conditioned_av(
                 .collect(),
             windowed: !layers.is_empty(),
         })?;
-        let mut slots = Vec::with_capacity(applied.len());
-        for (patch, control) in applied {
-            let mut slot = ControlSlotSpec {
-                ckpt_path: Some(patch.into()),
-                hint_shape: vec![control.channels, frames, height, width],
-                hint_f32: Some(ConditioningBuffer::shared(
-                    std::slice::from_raw_parts(control.data, control.len).to_vec(),
-                )),
-                ..Default::default()
-            };
-            slot.envelope.strength = control.strength;
-            slot.envelope.start_percent = control.start;
-            slot.envelope.end_percent = control.end;
-            slots.push(slot);
-        }
+        // The grant's admission counts the copy of each hint until it is made, and again
+        // once this call lets it go.
+        let slots = control_slots(&applied, [frames, height, width]);
+        let _hints = hints_copied(running.as_ref(), &hint_copies(&slots));
         let dim = h.engine.context_dim();
         let guides = if guide_count == 0 {
             &[][..]
@@ -794,6 +828,56 @@ mod conditioning_tests {
             (true, true, 1.000_001, true),
         ] {
             assert_eq!(copies_negative(managed, given, cfg), copied, "{managed} {given} {cfg}");
+        }
+    }
+
+    /// The sampler makes one copy of the hint of each control it applies, at the hint's
+    /// size, which every rank reads. A control of zero strength is skipped unread, and a
+    /// hint of another channel count or length is refused before anything is copied.
+    #[test]
+    fn the_sampler_copies_one_hint_for_each_control_it_applies() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        // A latent of 2 frames, 3 high and 4 wide.
+        let latent = [2, 3, 4];
+        let control = |data: &[f32], channels: usize, strength: f32| DkH3Control {
+            checkpoint: c"patch.safetensors".as_ptr(),
+            data: data.as_ptr(),
+            len: data.len(),
+            channels,
+            strength,
+            start: 0.0,
+            end: 1.0,
+        };
+        let (narrow, wide) = (vec![0.5f32; 24 * 24], vec![0.25f32; 49 * 24]);
+        let unread = DkH3Control { data: std::ptr::null(), ..control(&[0.0; 5], 7, 0.0) };
+        let controls = [control(&narrow, 24, 0.8), control(&wide, 49, 0.0), unread, control(&wide, 49, 1.0)];
+        unsafe {
+            let applied = applied_controls(controls.as_ptr(), controls.len(), latent).unwrap();
+            let channels: Vec<usize> = applied.iter().map(|(_, control)| control.channels).collect();
+            assert_eq!(channels, [24, 49]);
+
+            let before = pool.held_bytes();
+            let slots = control_slots(&applied, latent);
+            let copies = hint_copies(&slots);
+            let sizes: Vec<usize> = copies.iter().map(|copy| copy.counted_bytes()).collect();
+            assert_eq!(sizes, [4 * 24 * 24, 4 * 49 * 24]);
+            assert_eq!(pool.held_bytes() - before, 4 * (24 + 49) * 24);
+            // A second rank is handed the slots and reads the same two buffers.
+            let second_rank = slots.clone();
+            let address = |copy: &Arc<dyn HostCopy>| Arc::as_ptr(copy) as *const ();
+            let named: Vec<_> = hint_copies(&second_rank).iter().map(address).collect();
+            assert_eq!(named, copies.iter().map(address).collect::<Vec<_>>());
+            assert_eq!(pool.held_bytes() - before, 4 * (24 + 49) * 24);
+            drop((slots, second_rank, copies));
+            assert_eq!(pool.held_bytes(), before);
+
+            for (channels, values) in [(25, 25 * 24), (1, 24), (48, 48 * 24), (24, 24 * 24 - 1), (49, 24 * 24)] {
+                let hint = vec![0.0f32; values];
+                let refused = applied_controls(&control(&hint, channels, 1.0), 1, latent);
+                assert!(refused.is_err(), "{channels} channels in {values} values");
+            }
+            assert_eq!(pool.held_bytes(), before);
         }
     }
 

@@ -14,7 +14,7 @@ use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use crate::unified::DiffusionFamilyKind;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dinkster_nn::shared_host::DiskSourceStamp;
 use dinkster_nn::window_plan::FamilyMediaDescriptor;
 use serde::Deserialize;
@@ -60,23 +60,30 @@ pub struct HostDemand {
     pub factors: usize,
     /// Host bytes one call uses and returns.
     pub transient: usize,
+    /// Host bytes of the control hints the call's sampler copies from the caller for the
+    /// weights: one copy of each hint for all ranks, made when the call samples and let
+    /// go when it returns. No part of `total`: no weight copy stands in for a hint.
+    pub hints: usize,
     /// Rows the weights compute for the call beside all of the above.
     pub computed: Vec<ComputedDemand>,
 }
 
 impl HostDemand {
     /// Weights that run in one call: their sizes add, and they pack one block at a time.
-    pub fn beside(mut self, other: Self) -> Self {
+    /// Sizes a caller states, such as a hint's, can add up to no size at all.
+    pub fn beside(mut self, other: Self) -> Result<Self> {
         self.computed.extend(other.computed);
-        Self {
-            total: self.total + other.total,
-            streamed: self.streamed + other.streamed,
+        let sum = |a: usize, b: usize| a.checked_add(b).context("The weights of a call add up to no size");
+        Ok(Self {
+            total: sum(self.total, other.total)?,
+            streamed: sum(self.streamed, other.streamed)?,
             largest: self.largest.max(other.largest),
-            per_rank: self.per_rank + other.per_rank,
-            factors: self.factors + other.factors,
-            transient: self.transient + other.transient,
+            per_rank: sum(self.per_rank, other.per_rank)?,
+            factors: sum(self.factors, other.factors)?,
+            transient: sum(self.transient, other.transient)?,
+            hints: sum(self.hints, other.hints)?,
             computed: self.computed,
-        }
+        })
     }
 
     /// Checkpoint bytes read once to compute rows no store has: all of them, and the
@@ -121,8 +128,8 @@ impl HostDemand {
 pub struct H3ControlSpec {
     pub path: PathBuf,
     pub latent: [usize; 3],
-    /// Channels of the hint the caller keeps for the patch, for a hint that carries more
-    /// than the control latent.
+    /// Channels of the hint the call hands the patch: 24, the control latent alone, unless
+    /// this names 49, the control latent with its visibility mask and the masked video.
     pub channels: Option<usize>,
 }
 
@@ -168,8 +175,9 @@ impl WeightSpec {
         Ok(match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
                 let mut demand = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
-                // A rank keeps the rows of every control, and one buffer that the largest
-                // hint crop or modulation fits in.
+                // The sampler copies the hint of every control once. A rank keeps the rows
+                // of every control, and one buffer that the largest hint crop or
+                // modulation fits in.
                 let mut buffer = 0;
                 for control in controls {
                     let (weights, scratch) = MiniMaxH3FunControlEngine::host_demand(
@@ -178,10 +186,11 @@ impl WeightSpec {
                         control.channels,
                         *windowed,
                     )?;
-                    demand = demand.beside(weights);
+                    demand = demand.beside(weights)?;
                     buffer = buffer.max(scratch);
                 }
-                demand.per_rank += buffer;
+                demand.per_rank =
+                    demand.per_rank.checked_add(buffer).context("Invalid control hint size")?;
                 demand
             }
             Self::H3FrameEncoder { path } => {
@@ -267,6 +276,8 @@ mod tests {
             per_rank: 5,
             factors: 4,
             transient: 7,
+            // A hint is no part of what the weights keep or the ranks must allocate for them.
+            hints: 1000,
             computed: Vec::new(),
         };
         // Two ranks keep 118 bytes in all, 38 of them outside the blocks.
@@ -295,9 +306,14 @@ mod tests {
             transient: 3,
             ..Default::default()
         };
-        let both = encoder.beside(vae);
+        let hinted = || HostDemand { per_rank: 2, hints: 11, ..Default::default() };
+        let both = encoder.beside(vae).unwrap().beside(hinted()).unwrap().beside(hinted()).unwrap();
         assert_eq!((both.total, both.streamed, both.largest, both.transient), (130, 110, 40, 3));
-        assert_eq!(both.required(1, 0, 0, 0), (20 + 40 + 3, false));
+        assert_eq!((both.per_rank, both.hints), (4, 22));
+        assert_eq!(both.required(1, 0, 0, 0), (20 + 4 + 40 + 3, false));
+        // Sizes a caller states can add up to more than any size.
+        let huge = || HostDemand { hints: usize::MAX / 2 + 1, ..Default::default() };
+        assert!(huge().beside(huge()).is_err());
     }
 
     #[test]

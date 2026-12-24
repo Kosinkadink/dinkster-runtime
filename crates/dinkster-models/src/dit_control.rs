@@ -3365,10 +3365,31 @@ impl MiniMaxH3FunControlEngine {
         vid_t * lat_h.div_ceil(2) * lat_w.div_ceil(2)
     }
 
+    /// Values of the hint a sampler takes for a video of `latent` frames, height and
+    /// width: `channels` values for each latent position, where a hint carries the control
+    /// latent alone, in 24 channels, or with its visibility mask and the masked video, in
+    /// 49. An error for any other channel count, an empty video, or a hint no buffer holds.
+    pub fn hint_values(channels: usize, latent: [usize; 3]) -> Result<usize> {
+        anyhow::ensure!(
+            matches!(channels, H3_CONTROL_CHANNELS | H3_HINT_CHANNELS),
+            "A MiniMax control hint has {H3_CONTROL_CHANNELS} or {H3_HINT_CHANNELS} channels, not {channels}"
+        );
+        anyhow::ensure!(latent.iter().all(|&side| side > 0), "Invalid control latent shape");
+        latent
+            .iter()
+            .try_fold(channels, |values, &side| values.checked_mul(side))
+            .filter(|&values| values <= isize::MAX as usize / size_of::<f32>())
+            .context("Invalid control hint size")
+    }
+
     /// The host layout of the control checkpoint at `path`, applied to a sampled video of
     /// `latent` frames, height and width from a hint of `channels` channels (the control
     /// latent's when the caller names none), and the bytes of the one buffer a rank needs
     /// for it: the modulation, or the hint crop of a call sampled in context windows.
+    ///
+    /// The layout's `hints` are the bytes of the hint as the sampler copies it from the
+    /// caller, once for every rank. They are no part of the patch's weights, and neither
+    /// are the patch rows each rank makes of the hint, which are its `per_rank` bytes.
     pub fn host_demand(
         path: &Path,
         [frames, height, width]: [usize; 3],
@@ -3376,8 +3397,7 @@ impl MiniMaxH3FunControlEngine {
         windowed: bool,
     ) -> Result<(crate::host_demand::HostDemand, usize)> {
         let channels = channels.unwrap_or(H3_CONTROL_CHANNELS);
-        anyhow::ensure!(frames > 0 && height > 0 && width > 0, "Invalid control latent shape");
-        anyhow::ensure!((1..=H3_HINT_CHANNELS).contains(&channels), "Invalid control hint channels");
+        let hint = Self::hint_values(channels, [frames, height, width])? * size_of::<f32>();
         let st = SafetensorsFile::open(path)?;
         let (count, curves) = H3ControlCurves::layout(&st);
         let caps = Self::block_capacities(&st, count)?;
@@ -3388,14 +3408,17 @@ impl MiniMaxH3FunControlEngine {
         // Native AV uses video/audio timesteps and their two conditioning
         // floors. Each parallel block also has one raw projection row.
         let modulation = (count * 18 * H3_HIDDEN * (4 + 1) + 4 * 8) * size_of::<f32>();
-        // The caller keeps the hint, and each rank its patch rows.
-        let hint = channels * frames * height * width * size_of::<f32>();
-        let rows = Self::patch_rows(frames, height, width) * H3_PATCH_DIM * size_of::<f32>();
+        // Each rank keeps its patch rows of the hint: no more of them than the hint has
+        // latent positions, which is a size.
+        let rows = Self::patch_rows(frames, height, width)
+            .checked_mul(H3_PATCH_DIM * size_of::<f32>())
+            .context("Invalid control hint size")?;
         let demand = crate::host_demand::HostDemand {
-            total: fixed + blocks + hint,
+            total: fixed + blocks,
             streamed: blocks,
             largest: crate::host_layout::mapped_blocks(&[*largest]),
             per_rank: rows,
+            hints: hint,
             ..Default::default()
         };
         Ok((demand, modulation.max(if windowed { hint } else { 0 })))

@@ -26,7 +26,7 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
-use crate::host_admission::{admit, live_owners, AdmissionSpec, CopiedConditioning, DkHostAdmission};
+use crate::host_admission::{admit, live_owners, AdmissionSpec, CopiedInputs, DkHostAdmission};
 use crate::{
     cstr_to_str, into_handle, load_audio_vae, load_qwen3vl, load_vae, load_video_vae,
     resize_budget, set_err, DkBackendHandle, DkDiffusionHandle, DkMiniMaxAudioVaeHandle,
@@ -40,7 +40,7 @@ use dinkster_models::managed::{
     add_replica, spawn_diffusion, DeclaredLatent, DeclaredSample, ManagedGrant, Running,
     SampledLatent,
 };
-use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
+use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind, HostCopy};
 use dinkster_nn::BlockStreamer;
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -414,14 +414,30 @@ pub extern "C" fn dk_managed_grant_close(grant: u64) {
 pub(crate) fn conditioning_copied(
     running: Option<&Running>,
     stream: &DiffusionConditioning,
-) -> Option<CopiedConditioning> {
-    let running = running?;
-    let grants = grants().lock().unwrap();
-    let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
-    let held = grant.admission.conditioning_copied(&stream.host_copies());
+) -> Option<CopiedInputs> {
+    let held = admission_of(running?)?.admission.conditioning_copied(&stream.host_copies());
     // What a model makes of the stream on its first pass is held from the moment it is made.
     stream.report_host_copies_to(held.listener());
     Some(held)
+}
+
+/// Says that the sampler of a call holds `hints`: its one copy of each control hint the
+/// call handed over and the sampler applies, whatever number of ranks read it. The
+/// admission stops counting those bytes as ones the call has yet to allocate until the
+/// result is dropped, as `DkHostAdmission::hints_copied` has it. A call on a handle the
+/// ungranted API loaded has no admission to tell and gets `None`.
+pub(crate) fn hints_copied(
+    running: Option<&Running>,
+    hints: &[Arc<dyn HostCopy>],
+) -> Option<CopiedInputs> {
+    Some(admission_of(running?)?.admission.hints_copied(hints))
+}
+
+/// The grant `running` runs under, with its admission. It is found for as long as the
+/// call runs, also while the grant is being closed.
+fn admission_of(running: &Running) -> Option<Arc<Grant>> {
+    let grants = grants().lock().unwrap();
+    grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant())).cloned()
 }
 
 unsafe fn granted_backends(
@@ -753,6 +769,8 @@ pub(crate) fn ensure_ungranted(handle: &DkDiffusionHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_admission::admit_demand;
+    use dinkster_models::host_demand::HostDemand;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -994,6 +1012,46 @@ mod tests {
         next.close();
         assert!(handle.run().is_err());
         assert!(!backend.has_live_grant());
+    }
+
+    /// A sampling call under a grant takes its copy of each control hint off the grant's
+    /// admission while it holds it, and the grant has its room again for the next sample.
+    /// A call on a handle the ungranted API loaded has no admission to tell.
+    #[test]
+    fn a_managed_sampling_call_takes_its_hint_copies_off_the_grants_admission() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        let before = (pool.held_bytes(), pool.required_bytes());
+        let counted = || (pool.held_bytes() - before.0, pool.required_bytes() - before.1);
+        // A grant whose weights take a hint of 96 bytes and one of 196, beside 7 bytes
+        // of the caller's own.
+        let demand = HostDemand { hints: 96 + 196, ..Default::default() };
+        let (admission, _) = admit_demand(&demand, 1, 7, Vec::new(), Vec::new()).unwrap();
+        let core = Arc::new(ManagedGrant::new(Vec::new(), 1));
+        let number = u64::MAX - 2374;
+        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission }));
+        assert_eq!(counted(), (0, 7 + 292));
+        let hint = |values: usize| -> Arc<dyn HostCopy> {
+            dinkster_models::unified::ConditioningBuffer::shared(vec![0.0; values])
+        };
+
+        let call = run(number).unwrap();
+        let (narrow, wide) = (hint(24), hint(49));
+        assert_eq!(counted(), (292, 7 + 292), "the copies are counted twice until the admission is told");
+        let held = hints_copied(Some(&call), &[narrow.clone(), wide.clone()]).expect("the grant has an admission");
+        assert_eq!(counted(), (292, 7));
+        assert!(hints_copied(None, &[narrow.clone()]).is_none());
+        drop((held, narrow, wide, call));
+        assert_eq!(counted(), (0, 7 + 292));
+
+        // The next sample applies one control and skips the other.
+        let call = run(number).unwrap();
+        let narrow = hint(24);
+        let held = hints_copied(Some(&call), std::slice::from_ref(&narrow));
+        assert_eq!(counted(), (96, 7 + 196));
+        drop((held, narrow, call));
+        dk_managed_grant_close(number);
+        assert_eq!(counted(), (0, 0));
     }
 
     /// A sampling call under a grant takes each text copy off the grant's admission as

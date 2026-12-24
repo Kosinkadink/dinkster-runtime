@@ -166,13 +166,16 @@ pub struct DkHostAdmission {
     computed: Vec<(ComputedDemand, ComputedReservation)>,
     required: Arc<RequiredHostBytes>,
     kept: Mutex<Kept>,
-    conditioning: Arc<ConditioningCount>,
+    /// The sampler's copies of the call's conditioning.
+    conditioning: Arc<CopyCount>,
+    /// Its copies of the control hints the call hands its weights.
+    hints: Arc<CopyCount>,
 }
 
-/// What an admission counted for the sampler's copies of the call's conditioning, and
-/// what the copies that are held now have taken off that count.
+/// What an admission counted for one kind of copy the call's sampler makes of what the
+/// call hands it, and what the copies that are held now have taken off that count.
 #[derive(Default)]
-struct ConditioningCount {
+struct CopyCount {
     /// Bytes the admission counted for the copies.
     reserved: usize,
     held: Mutex<HeldCopies>,
@@ -186,14 +189,14 @@ struct HeldCopies {
     copies: HashMap<usize, (usize, usize)>,
 }
 
-/// A sampler's copies of a call's conditioning, held. The pool counts a copy as held
-/// from the moment it is made, so for as long as this lives the admission does not count
-/// its bytes as ones the call has yet to allocate. When it is dropped the copies are let
-/// go and the admission counts their bytes again: the next sample under the same
-/// admission makes its copies anew and finds its room kept.
-pub(crate) struct CopiedConditioning(Arc<HeldConditioning>);
+/// A sampler's copies of a call's conditioning, or of its control hints, held. The pool
+/// counts a copy as held from the moment it is made, so for as long as this lives the
+/// admission does not count its bytes as ones the call has yet to allocate. When it is
+/// dropped the copies are let go and the admission counts their bytes again: the next
+/// sample under the same admission makes its copies anew and finds its room kept.
+pub(crate) struct CopiedInputs(Arc<HeldInputs>);
 
-impl CopiedConditioning {
+impl CopiedInputs {
     /// What to tell of a copy a model makes of the conditioning after this was made, such
     /// as text it refines on its first pass: the copy is held with the others from then on.
     pub(crate) fn listener(&self) -> Weak<dyn HostCopyListener> {
@@ -202,17 +205,17 @@ impl CopiedConditioning {
     }
 }
 
-struct HeldConditioning {
-    count: Arc<ConditioningCount>,
+struct HeldInputs {
+    count: Arc<CopyCount>,
     required: Weak<RequiredHostBytes>,
     copies: Mutex<Vec<Arc<dyn HostCopy>>>,
 }
 
-impl HostCopyListener for HeldConditioning {
+impl HostCopyListener for HeldInputs {
     /// Holds `copy`. Its bytes stop counting as ones the call has yet to allocate, as far
-    /// as the admission counted bytes for conditioning that no held copy has taken off. A
-    /// copy that is held already, by another rank or a call made again, takes nothing off
-    /// a second time.
+    /// as the admission counted bytes for copies of its kind that no held copy has taken
+    /// off. A copy that is held already, by another rank or a call made again, takes
+    /// nothing off a second time.
     fn copied(&self, copy: &Arc<dyn HostCopy>) {
         let count = &self.count;
         let mut held = count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -232,7 +235,7 @@ impl HostCopyListener for HeldConditioning {
     }
 }
 
-impl Drop for HeldConditioning {
+impl Drop for HeldInputs {
     fn drop(&mut self) {
         let mut held = self.count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut returned = 0;
@@ -312,16 +315,33 @@ impl DkHostAdmission {
     /// copy larger than was declared, or one of a stream the admission did not count,
     /// stays counted by the pool alone. A copy that is named again while it is held, by
     /// another rank or a call made again, takes nothing off a second time.
-    pub(crate) fn conditioning_copied(&self, copies: &[Arc<dyn HostCopy>]) -> CopiedConditioning {
-        let held = HeldConditioning {
-            count: Arc::clone(&self.conditioning),
+    pub(crate) fn conditioning_copied(&self, copies: &[Arc<dyn HostCopy>]) -> CopiedInputs {
+        self.copied(&self.conditioning, copies)
+    }
+
+    /// Says that the sampler holds `copies` of the control hints the call handed its
+    /// weights: one buffer for each hint it applies, shared by every rank. Their bytes
+    /// stop counting as ones the call has yet to allocate until the result is dropped.
+    ///
+    /// No more is taken off than the admission counted for hints, each copy once however
+    /// often it is named. What the admission counts for the weights of a control, for the
+    /// patch rows, hint crops and modulation of each rank and for conditioning is never
+    /// touched, so nothing a rank makes of a hint is named here, and a control the
+    /// sampler skips has no copy to name.
+    pub(crate) fn hints_copied(&self, copies: &[Arc<dyn HostCopy>]) -> CopiedInputs {
+        self.copied(&self.hints, copies)
+    }
+
+    fn copied(&self, count: &Arc<CopyCount>, copies: &[Arc<dyn HostCopy>]) -> CopiedInputs {
+        let held = HeldInputs {
+            count: Arc::clone(count),
             required: Arc::downgrade(&self.required),
             copies: Mutex::default(),
         };
         for copy in copies {
             held.copied(copy);
         }
-        CopiedConditioning(Arc::new(held))
+        CopiedInputs(Arc::new(held))
     }
 }
 
@@ -335,12 +355,15 @@ pub(crate) fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Re
     let conditioning = spec.conditioning_bytes()?;
     let copied = spec.extra.checked_add(conditioning).context("Invalid size of the caller's data")?;
     let (mut admission, sizes) = admit_demand(&demand_of(spec)?, spec.ranks, copied, owners, factors)?;
-    admission.conditioning = Arc::new(ConditioningCount { reserved: conditioning, ..Default::default() });
+    admission.conditioning = Arc::new(CopyCount { reserved: conditioning, ..Default::default() });
     Ok((admission, sizes))
 }
 
 /// Admits `ranks` running weights of `demand` beside `extra` bytes of the caller's data.
-fn admit_demand(
+/// The control hints of `demand` are counted beside both: they are copies the call makes
+/// when it samples, not weights, so no weight copy the host has stands in for them and
+/// no weight that is loaded later takes them off.
+pub(crate) fn admit_demand(
     demand: &HostDemand,
     ranks: usize,
     extra: usize,
@@ -383,10 +406,20 @@ fn admit_demand(
         computed.push((wanted.clone(), reservation));
     }
 
+    // Each rank's share is a size the caller's hints are part of.
+    demand
+        .per_rank
+        .checked_add(demand.factors)
+        .and_then(|each| each.checked_mul(ranks))
+        .and_then(|all| all.checked_add(demand.total))
+        .context("The weights of a call add up to no size")?;
     let (needed, counts_on_copies) = demand.required(ranks, held, held_factors, rows);
     // Copies the figure does not count on may give way to it. The rows stay reserved.
     let weight_hold = counts_on_copies.then_some(weight_hold);
-    let required = needed + staged + extra;
+    let required = [staged, extra, demand.hints]
+        .into_iter()
+        .try_fold(needed, usize::checked_add)
+        .context("Invalid size of the caller's data")?;
     let packing = if counts_on_copies { 0 } else { ranks * demand.largest };
     let admitted = Arc::new(HostRamPool::global().admit_required(required));
     for (_, reservation) in &computed {
@@ -399,6 +432,7 @@ fn admit_demand(
         required: admitted,
         kept: Mutex::new(Kept { uncounted: needed - demand.transient - packing - rows, seen }),
         conditioning: Arc::default(),
+        hints: Arc::new(CopyCount { reserved: demand.hints, ..Default::default() }),
     };
     Ok((admission, [required, demand.persistent(ranks)]))
 }
@@ -408,7 +442,7 @@ fn demand_of(spec: &AdmissionSpec) -> Result<HostDemand> {
     let schedule = schedule.map(|named| SampleSchedule { steps: named.steps, sampler: &named.sampler });
     let mut demand = HostDemand::default();
     for weights in &spec.weights {
-        demand = demand.beside(weights.demand(schedule)?);
+        demand = demand.beside(weights.demand(schedule)?)?;
     }
     Ok(demand)
 }
@@ -437,12 +471,16 @@ pub(crate) unsafe fn live_owners(groups: *const *const DkWeightOwners, count: us
 /// frame guide. The bytes of the copies the sampler among `weights` makes of the streams
 /// it runs are counted here and are no part of `extra`: for Flux.1 a stream's copy of its
 /// pooled vector is counted with its text, and for MiniMax H3 the text each device's
-/// model refines from the stream, 10,752 bytes for each 5,120 values of text.
+/// model refines from the stream, 10,752 bytes for each 5,120 values of text. The copy
+/// the sampler makes of the hint of each control among `weights` is counted here too, at
+/// the control's `latent` and its `channels`, 24 unless it names 49, and is no part of
+/// `extra` either.
 /// `owners` are the weights of the models that are already loaded and `factors` their
 /// ranks' adapter factors.
 ///
 /// Writes `[required, persistent]` to `out`: the host bytes the call must be able to
-/// allocate, and the bytes its weights occupy with nothing on a device. Copies the first
+/// allocate, and the bytes its weights occupy with nothing on a device, which no copy
+/// of conditioning or of a hint is part of. Copies the first
 /// figure counts on, and the computed rows the call will ask for, are kept until
 /// `dk_host_admission_release`, and no optional host copy is made into the room the
 /// admission was given.
@@ -818,6 +856,87 @@ mod tests {
         Ok(())
     }
 
+    /// The hints of a call's controls are counted beside its weights and are no part of
+    /// what the weights keep. They stop counting while the sampler holds its copy of
+    /// each, once however many ranks read it, and count again when the sample returns,
+    /// also one that failed with a hint copied. Nothing else takes them off: not weights
+    /// that load, and not a copy of conditioning.
+    #[test]
+    fn an_admission_counts_control_hints_apart_from_weights_until_the_sampler_holds_them() -> Result<()> {
+        let pool = PlentifulPool::take();
+        let before = (pool.0.held_bytes(), pool.0.required_bytes());
+        let required = || pool.0.required_bytes() - before.1;
+        let copy = |values: usize| -> Arc<dyn HostCopy> {
+            dinkster_models::unified::ConditioningBuffer::shared(vec![0.0; values])
+        };
+        // Two controls of a [2, 3, 4] video on two ranks: a hint of 24 channels and one of
+        // 49, patches of 4 MiB in all, and 1000 bytes of rows and scratch for each rank.
+        let (narrow, wide) = (4 * 24 * 24, 4 * 49 * 24);
+        let patches = SharedHostWeights::new(&[4 * MIB]);
+        let demand =
+            HostDemand { total: 4 * MIB, per_rank: 1000, hints: narrow + wide, ..Default::default() };
+        // 7 bytes of the caller's own and a text of 24 are counted beside them.
+        let (mut admission, sizes) = admit_demand(&demand, 2, 7 + 24, vec![patches.clone()], Vec::new())?;
+        admission.conditioning = Arc::new(CopyCount { reserved: 24, ..Default::default() });
+        let idle = 4 * MIB + 2 * 1000 + 7 + 24 + narrow + wide;
+        assert_eq!(sizes, [idle, 4 * MIB + 2 * 1000], "a hint is not kept with the weights");
+        assert_eq!(required(), idle);
+
+        // The first hint is copied and the call fails before the second is: only the
+        // copy made is taken off, and the failed call leaves the admission as it was.
+        let first = copy(24 * 24);
+        let partial = admission.hints_copied(&[first.clone()]);
+        assert_eq!(required(), idle - narrow);
+        drop((partial, first));
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (0, idle));
+
+        // Both are copied. A second rank that names them takes nothing more off, and
+        // neither does anything a rank makes of a hint, were it named.
+        let (first, second) = (copy(24 * 24), copy(49 * 24));
+        let held = admission.hints_copied(&[first.clone(), second.clone()]);
+        assert_eq!(required(), idle - narrow - wide);
+        let second_rank = admission.hints_copied(&[first.clone(), second.clone()]);
+        let rows = copy(196 * 12);
+        let made_of_a_hint = admission.hints_copied(&[rows.clone()]);
+        assert_eq!(required(), idle - narrow - wide);
+        // The text comes off its own count, and no further than that.
+        let text = copy(100);
+        let prompt = admission.conditioning_copied(&[text.clone()]);
+        assert_eq!(required(), idle - narrow - wide - 24);
+        drop((held, made_of_a_hint, rows, prompt, text));
+        assert_eq!(required(), idle - narrow - wide, "the second rank still holds both hints");
+        drop((second_rank, first, second));
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (0, idle));
+
+        // A hint larger than its control declared comes off no further than hints were
+        // counted, so the text and the weights keep their room.
+        let oversized = copy(2 * 49 * 24 + 24 * 24);
+        let held = admission.hints_copied(&[oversized.clone()]);
+        assert_eq!(required(), idle - narrow - wide);
+        drop((held, oversized));
+
+        // The patches load, and another model loads more than was left for weights: the
+        // hints stay counted until they are copied.
+        load(&patches, 0);
+        let late = SharedHostWeights::new(&[4 * MIB]);
+        load(&late, 0);
+        let owners: Owners = vec![patches.clone(), late.clone()];
+        assert_eq!(admission.loaded(&owners), 7 + 24 + narrow + wide);
+        let first = copy(24 * 24);
+        let held = admission.hints_copied(&[first.clone()]);
+        assert_eq!(required(), 7 + 24 + wide);
+        drop((held, first, admission, owners, patches, late));
+        assert_eq!((pool.0.held_bytes(), pool.0.required_bytes()), before);
+
+        // Hints no size holds are refused, as is a rank count that makes the rows none.
+        let huge = HostDemand { hints: usize::MAX, ..Default::default() };
+        assert!(admit_demand(&huge, 1, 1, Vec::new(), Vec::new()).is_err());
+        let rows = HostDemand { per_rank: usize::MAX / 2 + 1, ..Default::default() };
+        assert!(admit_demand(&rows, 2, 0, Vec::new(), Vec::new()).is_err());
+        assert_eq!((pool.0.held_bytes(), pool.0.required_bytes()), before);
+        Ok(())
+    }
+
     #[test]
     fn host_admission_stops_counting_what_its_weights_have_come_to_hold() {
         let _device = dinkster_hal::device_test_guard();
@@ -837,6 +956,7 @@ mod tests {
                 seen: vec![(Arc::downgrade(&owners[0]), 4 * MIB)],
             }),
             conditioning: Arc::default(),
+            hints: Arc::default(),
         };
         assert_eq!(admission.loaded(&owners), 10 * MIB, "a copy the admission counted on was taken off it");
 
