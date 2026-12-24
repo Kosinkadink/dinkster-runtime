@@ -22,8 +22,8 @@ fn chosen(
     budgets: Option<&[usize]>,
     access: impl Fn(usize, usize) -> bool,
 ) -> (&'static str, usize, String) {
-    let layout = WeightLayout { resident: 100, block: 10 };
-    let selection = select_ranks(request, offered, budgets.map(|b| (b, layout)), access).unwrap();
+    let budgets = budgets.map(|granted| RankBudgets { granted, whole: 100 });
+    let selection = select_ranks(request, offered, budgets, access).unwrap();
     (selection.split(request.windows.is_some()), selection.ranks, selection.reason())
 }
 
@@ -135,40 +135,46 @@ fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg(
 }
 
 #[test]
-fn a_rank_whose_budget_would_slow_the_split_is_left_out_with_the_ranks_after_it() {
+fn a_rank_granted_less_than_rank_zero_and_less_than_the_model_is_left_out_with_those_after_it() {
     let all = |_, _| true;
-    // With all blocks at 100 bytes and the largest at 10: 100 keeps everything on the
-    // device, 50 whole blocks, 5 part of a block.
+    // The whole model is 100 bytes on a device.
     let cfg = request("auto", H3_HEADS, 2.0);
     let ring = request("ring", H3_HEADS, 2.0);
-    let small = "GPU 1's memory grant keeps too little of the model on it";
-    assert_eq!(chosen(&cfg, 2, Some(&[100, 50]), all), ("guidance", 2, String::new()));
-    assert_eq!(chosen(&cfg, 2, Some(&[50, 100]), all), ("guidance", 2, String::new()));
-    assert_eq!(chosen(&cfg, 2, Some(&[100, 5]), all), ("single", 1, small.into()));
-    assert_eq!(chosen(&cfg, 2, Some(&[5, 5]), all), ("guidance", 2, String::new()));
-    assert_eq!(chosen(&cfg, 2, Some(&[100, 0]), all), ("single", 1, small.into()));
-    assert_eq!(chosen(&cfg, 2, Some(&[5, 0]), all), ("single", 1, small.into()));
+    let ulysses = request("sequence", H3_HEADS, 2.0);
+    let small = |rank| format!("GPU {rank}'s memory grant keeps too little of the model on it");
+    for split in [&cfg, &ring] {
+        let name = if split.requested.is_sequence() { "ring" } else { "guidance" };
+        assert_eq!(chosen(split, 2, Some(&[400, 100]), all), (name, 2, String::new()));
+        assert_eq!(chosen(split, 2, Some(&[50, 50]), all), (name, 2, String::new()));
+        assert_eq!(chosen(split, 2, Some(&[50, 400]), all), (name, 2, String::new()));
+        assert_eq!(chosen(split, 2, Some(&[400, 99]), all), ("single", 1, small(1)));
+        assert_eq!(chosen(split, 2, Some(&[50, 49]), all), ("single", 1, small(1)));
+        assert_eq!(chosen(split, 2, Some(&[400, 0]), all), ("single", 1, small(1)));
+        assert_eq!(chosen(split, 2, Some(&[0, 0]), all), ("single", 1, small(1)));
+    }
+    assert_eq!(chosen(&ring, 3, Some(&[100, 100, 50]), all), ("ring", 2, small(2)));
+    // The ranks after one that is left out go with it, whatever they are granted.
+    assert_eq!(
+        chosen(&request("ring", H3_HEADS, 1.0), 3, Some(&[100, 50, 100]), all),
+        ("single", 1, format!("{}; each step needs one prediction", small(1)))
+    );
     // Work that would not use the rank is not blamed on its budget.
     assert_eq!(
         chosen(&request("auto", H3_HEADS, 1.0), 2, Some(&[100, 5]), all),
         ("single", 1, "each step needs one prediction".into())
     );
 
-    // Every rank of a sequence split takes part in every attention call.
-    assert_eq!(chosen(&ring, 2, Some(&[100, 100]), all), ("ring", 2, String::new()));
-    assert_eq!(chosen(&ring, 2, Some(&[50, 100]), all), ("ring", 2, String::new()));
-    assert_eq!(chosen(&ring, 2, Some(&[100, 50]), all), ("guidance", 2, small.into()));
-    assert_eq!(
-        chosen(&ring, 3, Some(&[100, 100, 50]), all),
-        ("ring", 2, "GPU 2's memory grant keeps too little of the model on it".into())
-    );
-    assert_eq!(
-        chosen(&request("ring", H3_HEADS, 1.0), 3, Some(&[100, 50, 100]), all),
-        ("single", 1, format!("{small}; each step needs one prediction"))
-    );
+    // Ulysses also needs the whole model on every rank it uses, rank zero included,
+    // and gives its second GPU back to CFG without it.
+    assert_eq!(chosen(&ulysses, 2, Some(&[100, 400]), all), ("sequence", 2, String::new()));
+    assert_eq!(chosen(&ulysses, 2, Some(&[50, 50]), all), ("guidance", 2, small(0)));
+    assert_eq!(chosen(&ulysses, 2, Some(&[99, 400]), all), ("guidance", 2, small(0)));
+    assert_eq!(chosen(&ulysses, 2, Some(&[400, 99]), all), ("single", 1, small(1)));
+    assert_eq!(chosen(&ulysses, 3, Some(&[100, 100, 99]), all), ("sequence", 2, small(2)));
+    assert_eq!(chosen(&ulysses, 4, Some(&[100, 100, 99, 100]), all), ("sequence", 2, small(2)));
 
-    let layout = WeightLayout { resident: 100, block: 10 };
-    assert!(select_ranks(&cfg, 2, Some((&[100], layout)), all).is_err());
+    let short = RankBudgets { granted: &[100], whole: 100 };
+    assert!(select_ranks(&cfg, 2, Some(short), all).is_err());
     assert!(select_ranks(&cfg, 0, None, all).is_err());
 }
 

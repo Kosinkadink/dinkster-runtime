@@ -8,8 +8,8 @@ use dinkster_models::{
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
-        DiffusionTensorShape, H3UnifiedCondExt, RankRequest, RankSelection,
-        UniversalMultiGpuEngine, WeightLayout,
+        DiffusionTensorShape, H3UnifiedCondExt, RankBudgets, RankRequest, RankSelection,
+        UniversalMultiGpuEngine,
     },
 };
 use dinkster_nn::window_plan::CompositeWindowPlan;
@@ -209,17 +209,10 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
     let (Some(traits), None) = (sampled.next(), sampled.next()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
-    // Devices with one budget hold the model alike whatever its layout, so the
-    // checkpoints are read only to compare budgets that differ.
-    let mut layout = None;
-    if spec.budgets.iter().any(|&budget| budget == 0 || budget != spec.budgets[0]) {
-        let mut sizes = WeightLayout::default();
-        for weights in &spec.weights {
-            let demand = weights.demand()?;
-            sizes.resident += demand.streamed;
-            sizes.block = sizes.block.max(demand.largest);
-        }
-        layout = Some(sizes);
+    let mut whole = 0;
+    for weights in &spec.weights {
+        let demand = weights.demand()?;
+        whole += demand.streamed + demand.factors;
     }
     let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
     let shape = match spec.shapes.first().filter(positive).map(Vec::as_slice) {
@@ -248,7 +241,7 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
     let selection = dinkster_models::unified::select_ranks(
         &request,
         spec.budgets.len(),
-        layout.map(|layout| (spec.budgets.as_slice(), layout)),
+        Some(RankBudgets { granted: &spec.budgets, whole }),
         dinkster_hal::CudaBackend::can_access_peer,
     )?;
     Ok((selection, plan.is_some()))

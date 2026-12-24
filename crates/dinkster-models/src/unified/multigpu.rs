@@ -62,32 +62,14 @@ fn split_guidance<T>(
     }
 }
 
-/// Device bytes that decide how much of a model a rank keeps mapped: all of the
-/// blocks it streams, and the largest of them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WeightLayout {
-    pub resident: usize,
-    pub block: usize,
-}
-
-/// How often a rank reads weights again within a step, from most often to never.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Residency {
-    Nothing,
-    PartOfABlock,
-    WholeBlocks,
-    Everything,
-}
-
-impl WeightLayout {
-    fn residency(self, budget: usize) -> Residency {
-        match budget {
-            0 => Residency::Nothing,
-            b if b < self.block => Residency::PartOfABlock,
-            b if b < self.resident => Residency::WholeBlocks,
-            _ => Residency::Everything,
-        }
-    }
+/// What the offered devices may map.
+#[derive(Clone, Copy, Debug)]
+pub struct RankBudgets<'a> {
+    /// The bytes each offered device may map, in rank order.
+    pub granted: &'a [usize],
+    /// The bytes a rank maps to keep the whole model on its device: every block it
+    /// would otherwise read again each step, and its own adapter factors.
+    pub whole: usize,
 }
 
 /// What a sample asks of the ranks it is offered.
@@ -175,7 +157,9 @@ impl RankSelection {
 
     /// Empty when the requested split runs on every offered rank.
     pub fn reason(&self) -> String {
-        let parts: Vec<_> = self.declined.iter().chain(&self.limit).map(|r| r.to_string()).collect();
+        // One cause can both decline the request and limit what runs in its place.
+        let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
+        let parts: Vec<_> = self.declined.iter().chain(&limit).map(|r| r.to_string()).collect();
         parts.join("; ")
     }
 }
@@ -184,31 +168,28 @@ impl RankSelection {
 struct Offer<'a, A> {
     /// The offered devices that one workgroup can hold.
     group: usize,
-    /// The bytes each device may map and the model's layout. Without them every device
-    /// is taken to hold the model as rank zero does.
-    budgets: Option<(&'a [usize], WeightLayout)>,
+    /// Without budgets every device is taken to hold the model as rank zero does.
+    budgets: Option<RankBudgets<'a>>,
     access: A,
 }
 
 impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
-    /// Ranks are a prefix of the offered devices, so the first device that cannot take
-    /// part ends the group. `fits` compares a rank's residency with rank zero's.
-    fn fitting(&self, fits: impl Fn(Residency, Residency) -> bool) -> usize {
-        let Some((budgets, layout)) = self.budgets else {
+    /// The ranks that have room for the work rank zero does. Ranks are a prefix of the
+    /// offered devices, so the first device without room ends the group.
+    ///
+    /// A rank has room when it is granted as much as rank zero, or enough to hold the
+    /// whole model. The selection knows the model's size but not the working memory of
+    /// the sample, so it cannot tell what a smaller grant can run: on two 96 GiB cards a
+    /// second rank granted a quarter of MiniMax-H3 ran split CFG as fast as a whole one,
+    /// was refused memory under Ring attention, and at a tenth could not load.
+    fn roomy(&self) -> usize {
+        let Some(budgets) = self.budgets else {
             return self.group;
         };
-        let first = layout.residency(budgets[0]);
+        let enough = budgets.granted[0].min(budgets.whole);
         (1..self.group)
-            .find(|&rank| !fits(layout.residency(budgets[rank]), first))
+            .find(|&rank| budgets.granted[rank] == 0 || budgets.granted[rank] < enough)
             .unwrap_or(self.group)
-    }
-
-    /// Parallel lanes finish a step when the slowest does. A rank that must read
-    /// weights again inside every block is left out unless rank zero does the same.
-    fn lanes(&self) -> usize {
-        self.fitting(|rank, first| {
-            rank != Residency::Nothing && rank >= first.min(Residency::WholeBlocks)
-        })
     }
 
     /// Why the ranks from `fit` on are left out of work that could use them.
@@ -238,9 +219,14 @@ impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
         if offered == 1 {
             return Err(Reason::OneDevice);
         }
-        // Every rank takes part in every attention call, so one that holds less of the
-        // model than rank zero sets the pace of all of them.
-        let fit = self.fitting(|rank, first| rank != Residency::Nothing && rank >= first);
+        let ring = matches!(request.requested, MultiGpuDiffusionMode::Ring { .. });
+        // Ulysses saves less of a step than Ring and loses that to a rank that reads
+        // weights again: with one it measured slower than a single device. The ranks
+        // with room hold as much as rank zero, so its grant decides for all of them.
+        if !ring && self.budgets.is_some_and(|b| b.granted[0] < b.whole) {
+            return Err(Reason::Budget { rank: 0 });
+        }
+        let fit = self.roomy();
         // Sequence splitting needs a direct link in both directions between every pair.
         let linked = (1..self.group)
             .find(|&next| {
@@ -254,7 +240,7 @@ impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
             self.outside(fit)
         };
         // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
-        let ranks = if matches!(request.requested, MultiGpuDiffusionMode::Ring { .. }) {
+        let ranks = if ring {
             Some(group).filter(|&n| n >= 2)
         } else {
             (2..=group).rev().find(|&n| heads.is_multiple_of(n))
@@ -271,9 +257,9 @@ impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
 /// Choose the split and the ranks for one sample. Every caller that plans or runs a
 /// sample uses this, before devices are reserved and again when they are granted.
 ///
-/// `offered` devices are in rank order. `budgets` are the bytes each may map and the
-/// model's layout; without them every offered device is taken to hold the model as
-/// rank zero does. `access` says whether one device can read another's memory directly.
+/// `offered` devices are in rank order. `budgets` say what each may map; without them
+/// every offered device is taken to hold the model as rank zero does. `access` says
+/// whether one device can read another's memory directly.
 ///
 /// Sequence splits run only on request. Otherwise active windows are shared out first,
 /// then the two predictions of CFG. A request that cannot run falls back to that order
@@ -281,11 +267,11 @@ impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
 pub fn select_ranks(
     request: &RankRequest<'_>,
     offered: usize,
-    budgets: Option<(&[usize], WeightLayout)>,
+    budgets: Option<RankBudgets<'_>>,
     access: impl Fn(usize, usize) -> bool,
 ) -> Result<RankSelection> {
     use RankReason as Reason;
-    if offered == 0 || budgets.is_some_and(|(b, _)| b.len() != offered) {
+    if offered == 0 || budgets.is_some_and(|b| b.granted.len() != offered) {
         bail!("Expected at least one device and one budget for each");
     }
     let offer = Offer {
@@ -323,7 +309,8 @@ pub fn select_ranks(
         }
         None => (1, Reason::OnePrediction),
     };
-    let lanes = offer.lanes();
+    // Parallel lanes finish a step when the slowest does.
+    let lanes = offer.roomy();
     let ranks = wanted.min(lanes);
     let limit = (ranks < offered).then_some(if wanted <= lanes { cause } else { offer.outside(lanes) });
     Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, ranks, declined, limit })
