@@ -1910,7 +1910,9 @@ pub struct UnifiedMiniMaxH3Model {
     window_layers: Vec<WindowPlanLayer>,
     fun_slots: Vec<Box<H3FunLoadedSlot>>,
     refiner_hooks: Vec<AdapterHookSpec>,
-    refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
+    /// Names this model, and the adapters its text refiner runs with, among everything
+    /// that keeps refined text with a prompt.
+    refiner: (u64, u64),
     host_io: ReusableHostIo,
 }
 
@@ -1925,7 +1927,7 @@ impl UnifiedMiniMaxH3Model {
             window_layers: Vec::new(),
             fun_slots: Vec::new(),
             refiner_hooks: Vec::new(),
-            refined_cache: Vec::new(),
+            refiner: (next_derivation_id(), next_derivation_id()),
             host_io: ReusableHostIo::default(),
         }
     }
@@ -1958,54 +1960,30 @@ impl UnifiedMiniMaxH3Model {
             )
         };
 
+        // Text a caller did not refine is refined once for each prompt and kept with the
+        // prompt, so it lasts exactly as long as the prompt does. It is this model's and
+        // these adapters' alone: another model, or this one after its adapters changed,
+        // refines the prompt again.
         let refined = if let Some(r) = ext_refined {
             r
-        } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
-            // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
-            let fp = cond.context_f32.fingerprint();
-            if let Some((_, _, cached)) = self
-                .refined_cache
-                .iter()
-                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
-            {
-                Arc::clone(cached)
-            } else {
-                let mut bf = Vec::with_capacity(cond.context_f32.len());
-                for &v in cond.context_f32.iter() {
-                    bf.push(bf16::from_f32(v));
-                }
-                let bytes = Arc::new(bytemuck::cast_slice(&bf).to_vec());
-                if self.refined_cache.len() >= 16 {
-                    self.refined_cache.remove(0);
-                }
-                self.refined_cache
-                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
-                bytes
-            }
         } else {
-            if cond.s_txt == 0 || cond.context_f32.is_empty() {
+            let pre_refined = cond.txt_dim == 5376 && !cond.context_f32.is_empty();
+            if !pre_refined && (cond.s_txt == 0 || cond.context_f32.is_empty()) {
                 bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
             }
-            let fp = cond.context_f32.fingerprint();
-            if let Some((_, _, cached)) = self
-                .refined_cache
-                .iter()
-                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
-            {
-                Arc::clone(cached)
-            } else {
-                let bytes = Arc::new(if self.refiner_hooks.is_empty() {
-                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)?
+            let (model, adapters) = self.refiner;
+            let state = [adapters, cond.s_txt as u64, cond.txt_dim as u64];
+            cond.context_f32.derived(model, state, || {
+                if pre_refined {
+                    // `[s_txt, 5376]` passed as F32 is only converted to BF16 bytes.
+                    let bf: Vec<bf16> = cond.context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+                    Ok(bytemuck::cast_slice(&bf).to_vec())
+                } else if self.refiner_hooks.is_empty() {
+                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)
                 } else {
-                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)?
-                });
-                if self.refined_cache.len() >= 16 {
-                    self.refined_cache.remove(0);
+                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)
                 }
-                self.refined_cache
-                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
-                bytes
-            }
+            })?
         };
 
         let s_tok = (refined.len() / (5376 * 2)).max(cond.s_txt);
@@ -2122,7 +2100,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             hook.force_bypass = true;
         }
         self.refiner_hooks = hooks;
-        self.refined_cache.clear();
+        self.refiner.1 = next_derivation_id();
         Ok(())
     }
 
