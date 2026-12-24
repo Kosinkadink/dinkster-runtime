@@ -79,10 +79,14 @@ mod managed {
         fn retained_bytes(&self) -> usize;
     }
 
-    /// A store for the rows of a port loaded for the call `grant` admitted. `None`: the
-    /// runtime has no store to give, and a port that keeps rows decides for itself what
-    /// stays on the host.
-    pub fn row_store(_backend: &Arc<CudaBackend>, _grant: &Grant) -> Option<Box<dyn RowStore>> {
+    /// A store for the rows a port computes from `checkpoint`, loaded for the call `grant`
+    /// admitted. `None`: the runtime has no store to give, and a port that keeps rows
+    /// decides for itself what stays on the host.
+    pub fn row_store(
+        _backend: &Arc<CudaBackend>,
+        _grant: &Grant,
+        _checkpoint: &std::path::Path,
+    ) -> Option<Box<dyn RowStore>> {
         None
     }
 
@@ -1987,7 +1991,7 @@ fn valid_port_with_row_caches_keeps_rows_only_in_optional_room_and_runs_the_same
     for room in [2 * all_rows, all_rows / 2, 0] {
         let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
         let (weights, steps) = load_steps(&backend, &checkpoint, "valid.streams")?;
-        let rows = managed::row_store(&backend, &grant).expect(
+        let rows = managed::row_store(&backend, &grant, &checkpoint.path).expect(
             "the runtime has no store for rows a port may keep between calls, so a port \
              with audio and video row caches decides for itself what stays on the host",
         );
