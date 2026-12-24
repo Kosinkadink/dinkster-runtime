@@ -387,6 +387,11 @@ fn ensure_within(declared: &WeightSpec, used: &WeightSpec) -> Result<()> {
             WeightSpec::H3Diffusion { adapters: stated_adapters, controls: stated, windowed: stated_windowed, .. },
             WeightSpec::H3Diffusion { adapters, controls, windowed, .. },
         ) => {
+            ensure!(
+                *stated_windowed || !*windowed,
+                "The call declared {} sampled whole and this call samples in context windows",
+                checkpoint(declared).display()
+            );
             adapters_within(stated_adapters, adapters)?;
             controls_within((stated, *stated_windowed), (controls, *windowed))
         }
@@ -422,7 +427,8 @@ fn adapters_within(declared: &[PathBuf], used: &[PathBuf]) -> Result<()> {
 /// that it stays within: one for the same patch, with at least its channels and its
 /// video's frames, height and width, whose layout the hint's fits in. A declaration
 /// covers one hint, so a patch applied twice has to be declared twice. Hints handed
-/// exactly as declared take their declarations first.
+/// exactly as declared take their declarations first. A call that declared context
+/// windows and samples whole keeps no crop of a hint, which is less than it declared.
 fn controls_within(
     (declared, declared_windowed): (&[H3ControlSpec], bool),
     (used, windowed): (&[H3ControlSpec], bool),

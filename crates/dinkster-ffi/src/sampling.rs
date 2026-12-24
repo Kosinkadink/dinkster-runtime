@@ -326,10 +326,9 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 "Invalid AV output buffer"
             );
         }
-        let mut slots = Vec::new();
+        let mut applied = Vec::new();
         if control_count != 0 {
             ensure!(!controls.is_null(), "Missing MiniMax control slots");
-            let mut applied = Vec::new();
             for control in std::slice::from_raw_parts(controls, control_count) {
                 ensure!(
                     control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
@@ -347,35 +346,36 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 );
                 applied.push((cstr_to_str(control.checkpoint)?, control));
             }
-            // A hint is copied only once the grant has been found to declare every one
-            // the call applies, for this video and this way of sampling it.
-            h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
-                path,
-                adapters: Vec::new(),
-                controls: applied
-                    .iter()
-                    .map(|(patch, control)| H3ControlSpec {
-                        path: patch.into(),
-                        latent: [frames, height, width],
-                        channels: Some(control.channels),
-                    })
-                    .collect(),
-                windowed: !layers.is_empty(),
-            })?;
-            for (patch, control) in applied {
-                let mut slot = ControlSlotSpec {
-                    ckpt_path: Some(patch.into()),
-                    hint_shape: vec![control.channels, frames, height, width],
-                    hint_f32: Some(ConditioningBuffer::shared(
-                        std::slice::from_raw_parts(control.data, control.len).to_vec(),
-                    )),
-                    ..Default::default()
-                };
-                slot.envelope.strength = control.strength;
-                slot.envelope.start_percent = control.start;
-                slot.envelope.end_percent = control.end;
-                slots.push(slot);
-            }
+        }
+        // The grant has to declare this way of sampling and every hint the call applies,
+        // for this video, before a hint is copied.
+        h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
+            path,
+            adapters: Vec::new(),
+            controls: applied
+                .iter()
+                .map(|(patch, control)| H3ControlSpec {
+                    path: patch.into(),
+                    latent: [frames, height, width],
+                    channels: Some(control.channels),
+                })
+                .collect(),
+            windowed: !layers.is_empty(),
+        })?;
+        let mut slots = Vec::with_capacity(applied.len());
+        for (patch, control) in applied {
+            let mut slot = ControlSlotSpec {
+                ckpt_path: Some(patch.into()),
+                hint_shape: vec![control.channels, frames, height, width],
+                hint_f32: Some(ConditioningBuffer::shared(
+                    std::slice::from_raw_parts(control.data, control.len).to_vec(),
+                )),
+                ..Default::default()
+            };
+            slot.envelope.strength = control.strength;
+            slot.envelope.start_percent = control.start;
+            slot.envelope.end_percent = control.end;
+            slots.push(slot);
         }
         let dim = h.engine.context_dim();
         // The grant's admission counts each text copy until it is made, and again once

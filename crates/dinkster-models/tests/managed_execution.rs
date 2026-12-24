@@ -220,15 +220,22 @@ fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
     assert!(call(elsewhere).unwrap_err().contains("did not declare other-h3.safetensors"));
 
     // A call sampled in context windows keeps a crop of each hint for every rank. A
-    // call that declared none is handed one only when the crop fits in what it counted.
+    // call that declared no windows samples in none, with a hint or without, and one
+    // that declared them may sample whole.
     let whole = declared(vec![h3(&[], vec![hint(&patch, long, Some(49))], false)]);
     assert_eq!(whole(h3(&[], vec![hint(&patch, long, Some(49))], false)), Ok(()));
-    assert_eq!(whole(h3(&[], vec![hint(&patch, [1, 30, 52], Some(49))], true)), Ok(()));
-    let cropped = whole(h3(&[], vec![hint(&patch, long, Some(49))], true)).unwrap_err();
-    assert!(cropped.ends_with("video sampled in context windows"), "{cropped}");
+    for controls in [vec![hint(&patch, long, Some(49))], vec![hint(&patch, [1, 30, 52], None)], vec![]] {
+        let refused = whole(h3(&[], controls, true)).unwrap_err();
+        assert!(
+            refused.contains("declared h3.safetensors sampled whole")
+                && refused.ends_with("samples in context windows"),
+            "{refused}"
+        );
+    }
     let windowed = declared(vec![h3(&[], vec![hint(&patch, long, Some(49))], true)]);
     assert_eq!(windowed(h3(&[], vec![hint(&patch, long, Some(49))], true)), Ok(()));
     assert_eq!(windowed(h3(&[], vec![hint(&patch, long, Some(49))], false)), Ok(()));
+    assert_eq!(windowed(h3(&[], vec![], true)), Ok(()));
     std::fs::remove_file(&patch).unwrap();
 }
 
