@@ -46,6 +46,22 @@ const NUM_SUFFIX_TOKENS: usize = NUM_REGISTER_TOKENS + 1; // 5
 const EPS: f32 = 1e-5;
 const PH3_IMAGE_FRAME_POSITION: f32 = 2.0 * (0.5 / 7.0) - 1.0;
 
+/// How a decoder shapes what it decodes, kept apart from the decoder so that asking for
+/// a shape needs no decoder.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedShape {
+    single_frame: bool,
+}
+
+impl DecodedShape {
+    /// Shape of the decode of a latent `[1, 24, t_lat, h_lat, w_lat]`:
+    /// `[1, frames, height, width, 3]`.
+    pub fn of(self, t_lat: usize, h_lat: usize, w_lat: usize) -> [usize; 5] {
+        let frames = if self.single_frame { 1 } else { decode_output_frames(t_lat) };
+        [1, frames, h_lat * VAE_RATIO, w_lat * VAE_RATIO, OUT_CHANNELS]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MiniMaxVaeKind {
     Video3D,
@@ -711,12 +727,12 @@ impl MiniMaxVideoVaeDecoder {
     /// Shape of what `decode` returns for a latent `[1, 24, t_lat, h_lat, w_lat]`:
     /// `[1, frames, height, width, 3]`.
     pub fn output_shape(&self, t_lat: usize, h_lat: usize, w_lat: usize) -> [usize; 5] {
-        let frames = if self.arch.patch_size_t == 1 {
-            1
-        } else {
-            decode_output_frames(t_lat)
-        };
-        [1, frames, h_lat * VAE_RATIO, w_lat * VAE_RATIO, OUT_CHANNELS]
+        self.decoded_shape().of(t_lat, h_lat, w_lat)
+    }
+
+    /// How the decoder shapes what it decodes.
+    pub fn decoded_shape(&self) -> DecodedShape {
+        DecodedShape { single_frame: self.arch.patch_size_t == 1 }
     }
 
     /// Device memory the decoder holds now.

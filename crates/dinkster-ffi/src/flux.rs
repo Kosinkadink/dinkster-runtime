@@ -8,14 +8,14 @@ use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, into_handle,
     host_admission::ConditioningStream,
-    managed::{conditioning_copied, ensure_declared_conditioning, Execution},
-    set_err, ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle,
-    DkWeightOwners,
+    managed::{conditioning_copied, ensure_declared_conditioning, Execution, Keep},
+    set_err, ungranted_backend, weight_owners, DkBackendHandle, DkDiffusionHandle,
+    DkVaeEngineHandle, DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
     host_demand::WeightSpec,
-    managed::SampledLatent,
+    managed::{AtRest, SampledLatent},
     flux::{
         is_guidance_distilled_flux1, simple_sample_schedule, FLUX1_LATENT_SCALE,
         FLUX1_LATENT_SHIFT, FLUX1_POOLED_DIM,
@@ -26,7 +26,7 @@ use dinkster_models::{
         UniversalMultiGpuEngine,
     },
 };
-use dinkster_hal::CudaBackend;
+use dinkster_hal::{CudaBackend, HostWeightOwner};
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_samplers::{
     multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
@@ -298,12 +298,38 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     )
 }
 
-pub struct DkFluxTextEncoderHandle {
+/// The two encoders a Flux.1 prompt is encoded with.
+pub(crate) struct FluxTextEncoders {
     clip: ClipTextEngine,
-    clip_tokenizer: ClipTokenizer,
     t5: T5EncoderEngine,
+}
+
+impl AtRest for FluxTextEncoders {
+    fn mapped_bytes(&self) -> usize {
+        self.clip.mapped_vmm_bytes() + self.t5.mapped_vmm_bytes()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        let mut owners = self.clip.host_weight_owners();
+        owners.extend(self.t5.host_weight_owners());
+        owners
+    }
+
+    fn is_parked(&self) -> bool {
+        self.clip.is_parked() && self.t5.is_parked()
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        Ok(self.clip.park_to_host()? + self.t5.park_to_host()?)
+    }
+}
+
+pub struct DkFluxTextEncoderHandle {
+    clip_tokenizer: ClipTokenizer,
     t5_tokenizer: T5FastTokenizer,
-    pub(crate) execution: Execution,
+    /// Width of one T5 row.
+    text_width: usize,
+    pub(crate) execution: Execution<FluxTextEncoders>,
 }
 
 /// Opens the CLIP-L and T5-XXL encoders a Flux.1 prompt is encoded with.
@@ -314,7 +340,8 @@ pub unsafe extern "C" fn dk_flux_text_encoder_create(
     t5_checkpoint: *const c_char,
 ) -> *mut DkFluxTextEncoderHandle {
     into_handle(ungranted_backend(backend).and_then(|backend| {
-        load_text_encoder(backend, cstr_to_str(clip_checkpoint)?, cstr_to_str(t5_checkpoint)?)
+        let (clip, t5) = (cstr_to_str(clip_checkpoint)?, cstr_to_str(t5_checkpoint)?);
+        load_text_encoder(backend, clip, t5, Keep::Ungranted)
     }))
 }
 
@@ -322,6 +349,7 @@ pub(crate) fn load_text_encoder(
     backend: &Arc<CudaBackend>,
     clip_checkpoint: &str,
     t5_checkpoint: &str,
+    keep: Keep,
 ) -> Result<DkFluxTextEncoderHandle> {
     let clip = ClipTextEngine::load(backend, clip_checkpoint)?;
     ensure!(
@@ -333,11 +361,10 @@ pub(crate) fn load_text_encoder(
         bail!("Expected a T5-XXL text encoder");
     }
     Ok(DkFluxTextEncoderHandle {
-        clip,
         clip_tokenizer: ClipTokenizer::auto_discover()?,
-        t5,
         t5_tokenizer: T5FastTokenizer::auto_discover()?,
-        execution: Execution::default(),
+        text_width: t5.hidden_size(),
+        execution: keep.hold(FluxTextEncoders { clip, t5 }),
     })
 }
 
@@ -351,7 +378,7 @@ pub unsafe extern "C" fn dk_flux_text_encoder_destroy(h: *mut DkFluxTextEncoderH
 /// Width of one T5 row.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_text_width(h: &DkFluxTextEncoderHandle) -> usize {
-    h.t5.hidden_size()
+    h.text_width
 }
 
 /// Number of T5 rows `prompt` encodes to, or 0 after an error.
@@ -381,22 +408,23 @@ pub unsafe extern "C" fn dk_flux_text_encode(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
-        let _running = h.execution.run()?;
+        let (_running, encoders) = h.execution.run()?;
         ensure!(
             !text.is_null() && !pooled.is_null(),
             "Null text output buffer"
         );
         let prompt = cstr_to_str(prompt)?;
         let (tokens, _) = h.t5_tokenizer.tokenize_comfy(prompt, T5_MIN_TOKENS)?;
-        let states =
-            h.t5.encode_weighted_tokens(&tokens, 1, tokens.len(), None, false)?
-                .hidden_states_f32;
+        let states = encoders
+            .t5
+            .encode_weighted_tokens(&tokens, 1, tokens.len(), None, false)?
+            .hidden_states_f32;
         ensure!(
             states.len() == text_len,
             "Expected a text buffer of {} values",
             states.len()
         );
-        let clip = h.clip.encode_prompt(&h.clip_tokenizer, prompt, true)?;
+        let clip = encoders.clip.encode_prompt(&h.clip_tokenizer, prompt, true)?;
         ensure!(
             clip.pooled_f32.len() == pooled_len,
             "Expected a pooled buffer of {} values",
@@ -411,7 +439,7 @@ pub unsafe extern "C" fn dk_flux_text_encode(
 /// Device bytes both encoders hold.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_text_encoder_mapped_bytes(h: &DkFluxTextEncoderHandle) -> usize {
-    h.clip.mapped_vmm_bytes() + h.t5.mapped_vmm_bytes()
+    h.execution.at_rest().mapped_bytes()
 }
 
 /// The host copies of both encoders' weights, for `dk_host_weight_bytes_by_group`.
@@ -419,14 +447,7 @@ pub unsafe extern "C" fn dk_flux_text_encoder_mapped_bytes(h: &DkFluxTextEncoder
 pub unsafe extern "C" fn dk_flux_text_encoder_weight_owners(
     h: &DkFluxTextEncoderHandle,
 ) -> *mut DkWeightOwners {
-    let owners = h
-        .clip
-        .host_weight_owners()
-        .into_iter()
-        .chain(h.t5.host_weight_owners());
-    Box::into_raw(Box::new(DkWeightOwners(
-        owners.map(|o| Arc::downgrade(&o)).collect(),
-    )))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 /// Moves both encoders' weights off the device. Returns the device bytes freed, or
@@ -435,7 +456,7 @@ pub unsafe extern "C" fn dk_flux_text_encoder_weight_owners(
 pub unsafe extern "C" fn dk_flux_text_encoder_park(h: *mut DkFluxTextEncoderHandle) -> usize {
     let freed = (|| -> Result<usize> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
-        Ok(h.clip.park_to_host()? + h.t5.park_to_host()?)
+        h.execution.at_rest_mut().park()
     })();
     freed.unwrap_or_else(|e| {
         set_err(&e);
@@ -453,13 +474,10 @@ pub unsafe extern "C" fn dk_flux_vae_image_shape(
     shape: &mut [usize; 4],
 ) -> i32 {
     status((|| -> Result<()> {
-        let engine = &h.as_ref().context("Null VAE handle")?.engine;
-        ensure!(
-            !engine.has_patchified_bn(),
-            "Expected a VAE with unpatchified latents"
-        );
-        let scale = engine.external_spatial_scale();
-        *shape = [n, engine.out_channels(), height * scale, width * scale];
+        let kl = &h.as_ref().context("Null VAE handle")?.shape;
+        ensure!(!kl.patchified_latents, "Expected a VAE with unpatchified latents");
+        let scale = kl.spatial_scale;
+        *shape = [n, kl.out_channels, height * scale, width * scale];
         Ok(())
     })())
 }
@@ -478,11 +496,12 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
-        let _running = h.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
-            path,
-            latent: [n, height, width],
-        })?;
-        let latent_len = [n, h.engine.z_channels(), height, width]
+        let (_running, engine) =
+            h.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
+                path,
+                latent: [n, height, width],
+            })?;
+        let latent_len = [n, engine.z_channels(), height, width]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
             .filter(|&len| len > 0)
@@ -491,7 +510,7 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
             !latent.is_null() && !image.is_null(),
             "Null VAE decode buffer"
         );
-        let pixels = h.engine.decode_nchw_f32(
+        let pixels = engine.decode_nchw_f32(
             std::slice::from_raw_parts(latent, latent_len),
             n,
             height,
@@ -510,16 +529,13 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 /// Device bytes the VAE holds.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_vae_mapped_bytes(h: &DkVaeEngineHandle) -> usize {
-    h.engine.mapped_vmm_bytes()
+    h.execution.at_rest().mapped_bytes()
 }
 
 /// The host copies of the VAE's weights, for `dk_host_weight_bytes_by_group`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_vae_weight_owners(h: &DkVaeEngineHandle) -> *mut DkWeightOwners {
-    let owners = h.engine.host_weight_owners();
-    Box::into_raw(Box::new(DkWeightOwners(
-        owners.iter().map(Arc::downgrade).collect(),
-    )))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 /// Moves the VAE's weights off the device. Returns the device bytes freed, or `usize::MAX`
@@ -529,7 +545,7 @@ pub unsafe extern "C" fn dk_flux_vae_park(h: *mut DkVaeEngineHandle) -> usize {
     let freed = h
         .as_mut()
         .context("Null VAE handle")
-        .and_then(|h| h.engine.park_to_host());
+        .and_then(|h| h.execution.at_rest_mut().park());
     freed.unwrap_or_else(|e| {
         set_err(&e);
         usize::MAX
