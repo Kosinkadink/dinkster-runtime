@@ -149,7 +149,8 @@ impl ManagedGrant {
         }
     }
 
-    fn ensure_assigned(&self, backends: &[Arc<CudaBackend>]) -> Result<()> {
+    /// Checks that every one of `backends` is a device the call was assigned.
+    pub fn ensure_assigned(&self, backends: &[Arc<CudaBackend>]) -> Result<()> {
         ensure!(!backends.is_empty(), "A managed load needs at least one device");
         let devices = self.devices.lock().unwrap();
         for backend in backends {

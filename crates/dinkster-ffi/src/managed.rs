@@ -88,15 +88,30 @@ impl Execution {
         Ok(())
     }
 
+    /// `grant` for a call that samples on the first `ranks` devices of a managed handle,
+    /// each of which the bound grant has to be assigned.
+    pub(crate) fn grant_on_ranks(&self, ranks: usize) -> Result<Option<Arc<ManagedGrant>>> {
+        let grant = self.grant()?;
+        if let (Some(grant), Some(bound)) = (&grant, &self.0) {
+            let devices = bound
+                .backends
+                .get(..ranks)
+                .context("The call samples on more devices than the model is loaded on")?;
+            grant.ensure_assigned(devices)?;
+        }
+        Ok(grant)
+    }
+
     /// Binds a later call's grant, which has to declare every checkpoint the handle
-    /// was created from and be assigned its devices.
+    /// was created from and be assigned its first device. A call may sample on fewer
+    /// devices than the model is loaded on, so the rest are checked when it samples.
     fn bind(&mut self, grant: &Arc<ManagedGrant>) -> Result<()> {
         let bound = self
             .0
             .as_mut()
             .context("This model was loaded without a grant and cannot run under one")?;
         for loaded in &bound.loaded {
-            grant.authorize(loaded.role, &loaded.path, &bound.backends, loaded.kind)?;
+            grant.authorize(loaded.role, &loaded.path, &bound.backends[..1], loaded.kind)?;
         }
         bound.grant = Arc::downgrade(grant);
         Ok(())
@@ -589,6 +604,20 @@ mod tests {
         next.assign_device(&backend).unwrap();
         handle.bind(&next).unwrap();
         assert!(Arc::ptr_eq(&handle.grant().unwrap().unwrap(), &next));
+
+        // A model loaded on two devices runs for a call that was assigned the first, on
+        // that device alone.
+        let second = CudaBackend::new(64 << 20).unwrap();
+        let mut wide = Execution::managed(
+            &next,
+            vec![backend.clone(), second],
+            vec![loaded("Flux.1 diffusion weights")],
+        );
+        wide.bind(&next).unwrap();
+        assert!(wide.grant_on_ranks(1).unwrap().is_some());
+        let unassigned = wide.grant_on_ranks(2).map(drop).unwrap_err();
+        assert!(unassigned.to_string().contains("was not assigned to this call"), "{unassigned}");
+        assert!(wide.grant_on_ranks(3).is_err());
 
         // A handle the ungranted API loaded needs no grant and cannot take one.
         let mut ungranted = Execution::default();

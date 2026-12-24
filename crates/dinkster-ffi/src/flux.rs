@@ -129,7 +129,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
-            h.execution.grant()?;
+            h.execution.grant_on_ranks(1)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"

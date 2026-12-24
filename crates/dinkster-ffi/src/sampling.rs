@@ -270,7 +270,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
-        let grant = h.execution.grant()?;
+        let grant = h.execution.grant_on_ranks(granted)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"

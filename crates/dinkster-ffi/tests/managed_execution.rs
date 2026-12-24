@@ -133,6 +133,10 @@ fn a_load_without_a_grant_is_refused_on_a_device_under_managed_execution() {
         assert_ne!(dk_managed_grant_assign_device(grant, backend, 32 * MIB), 0, "{}", last_error());
         // Not while a grant is live on the device, and not after it has closed.
         assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| refused));
+        // A caller outside managed execution keeps loading on a backend it opened itself.
+        let own = dk_backend_create(64 * MIB);
+        assert!(refused_for_the_device(own, path.as_ptr()).iter().all(|&refused| !refused));
+        dk_backend_destroy(own);
         dk_managed_grant_close(grant);
         assert!(refused_for_the_device(backend, path.as_ptr()).iter().all(|&refused| refused));
         dk_backend_destroy(backend);
