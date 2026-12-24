@@ -251,6 +251,15 @@ mod managed {
         grant(backend, weights, bytes)
     }
 
+    /// `admit_weights` for a device that already holds a model loaded without a grant,
+    /// which a runtime may decline to give to a managed call.
+    pub fn try_admit_weights(
+        backend: &Arc<CudaBackend>,
+        checkpoints: &[&std::path::Path],
+    ) -> Result<Grant> {
+        Ok(admit_weights(backend, checkpoints))
+    }
+
     /// What a port type says of the memory it holds, as a managed entry knows it of a
     /// family before it reads a weight.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2687,8 +2696,28 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
     );
     ungranted.leave_workspace_idle();
 
-    // The device is then given to a managed call, for other weights.
-    let mut live = managed::admit_weights(&backend, &[&new.path]);
+    // The device is then given to a managed call, for other weights. A runtime that
+    // declines, because a model loaded without a grant lives on the device, keeps the two
+    // apart at that door instead: the refusal takes nothing, and the handle goes on
+    // running for the caller that loaded it.
+    let asked = watch(&backend);
+    let mut live = match managed::try_admit_weights(&backend, &[&new.path]) {
+        Ok(live) => live,
+        Err(error) => {
+            assert!(
+                untouched(&backend, asked),
+                "the device was refused to a managed call only after memory was taken: {error:#}"
+            );
+            assert_eq!(
+                pass_outside_any_call(&mut *ungranted)?,
+                expected_forward(&old.blocks, &[], &x, 0.75)
+            );
+            ungranted.leave_workspace_idle();
+            drop(ungranted);
+            assert_eq!(held(&backend), before);
+            return Ok(());
+        }
+    };
     let mut ours = managed::load(Some(&live), || plain_port(&backend, &new, "valid.granted"))?;
     let sampled = managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?;
     ours.leave_workspace_idle();
