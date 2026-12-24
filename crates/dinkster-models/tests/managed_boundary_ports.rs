@@ -41,7 +41,9 @@ mod managed {
     use anyhow::Context;
     use dinkster_hal::{HostRamReclaimer, RequiredHostBytes};
     use dinkster_models::host_demand::WeightSpec;
-    use dinkster_models::managed::{verify_declarations, ManagedGrant, Running};
+    use dinkster_models::managed::{
+        verify_declarations, LoadedFrom, Managed, ManagedGrant, Running,
+    };
     use dinkster_nn::computed_store::ComputedStore;
     use dinkster_samplers::SamplerKind;
 
@@ -389,6 +391,15 @@ mod managed {
         let _running = grant
             .context("A managed call carries its grant")?
             .live_on(model.backend())?;
+        euler(model, latent, shape, sigmas)
+    }
+
+    fn euler(
+        model: &mut dyn DiffusionModel,
+        latent: &[f32],
+        shape: DiffusionTensorShape,
+        sigmas: &[f32],
+    ) -> Result<Vec<f32>> {
         let cond = DiffusionConditioning::default();
         let result = dinkster_models::unified::sample_diffusion_model_f32(
             model,
@@ -402,6 +413,53 @@ mod managed {
             &[],
         )?;
         Ok(result.final_video_latent)
+    }
+
+    /// A port where the runtime keeps a model it loaded for a managed call: its holder
+    /// reaches the port only through a call running under a grant.
+    pub type Kept = Managed<Box<dyn DiffusionModel>>;
+
+    /// Loads a port from `checkpoint` on the grant's device for the call `grant`
+    /// admitted, through the runtime's own `Managed::load`, which decides whether the
+    /// grant is live, holds the device and named the checkpoint before `build` runs.
+    pub fn load_kept(
+        grant: &Grant,
+        checkpoint: &std::path::Path,
+        build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
+    ) -> Result<Kept> {
+        let running = grant.managed.run()?;
+        let from = LoadedFrom::new("diffusion weights", checkpoint, |weights| {
+            matches!(weights, WeightSpec::Flux1Diffusion { .. })
+        });
+        Managed::load(
+            &running,
+            vec![from],
+            vec![Arc::clone(&grant.backend)],
+            || {
+                let declaration = SyntheticPort::declaration();
+                dinkster_models::managed::verify_declaration("synthetic port", Some(&declaration))?;
+                let model = build()?;
+                verify_declarations(&*model, &declaration)?;
+                Ok(model)
+            },
+        )
+    }
+
+    /// Samples `latent` on a kept port for the call `grant` admitted, through the
+    /// runtime's own `Managed::run`, which decides whether that call may have the port,
+    /// and leaves the port's workspace idle as an engine does when its ranks have joined.
+    pub fn sample_kept(
+        grant: &Grant,
+        model: &mut Kept,
+        latent: &[f32],
+        shape: DiffusionTensorShape,
+        sigmas: &[f32],
+    ) -> Result<Vec<f32>> {
+        let running = grant.managed.run()?;
+        let model = model.run(&running)?;
+        let sampled = euler(&mut **model, latent, shape, sigmas)?;
+        model.leave_workspace_idle();
+        Ok(sampled)
     }
 }
 
@@ -2911,6 +2969,18 @@ fn pass_outside_any_call(model: &mut dyn DiffusionModel) -> Result<Vec<f32>> {
     model.forward_raw_host_f32(&latent(), SHAPE, &[0.75], &cond, (0.0, 0.0), None)
 }
 
+/// A model loaded for a managed call is run by a call whose grant named its checkpoint,
+/// and by no other. The ports here are kept where the runtime keeps a managed model
+/// (`Managed`), so every refusal is the runtime's own. That one grant is live on a
+/// device says nothing of who is asking: beside it, the call whose grant has closed is
+/// refused on its own port, the live call is refused that port, and neither grant
+/// loads those weights again, the closed one because it is closed and the live one
+/// because it never named them. Each refusal leaves memory as it was and builds
+/// nothing. The port is not lost with its grant: a later call that names its checkpoint
+/// runs it and gets what the first call got.
+///
+/// A holder with no call cannot be written here: `Managed` hands its model to nothing
+/// but a running call, which the source census holds it to.
 #[test]
 fn bad_port_on_an_expired_grant_is_refused_while_another_grant_is_live_on_its_device() -> Result<()>
 {
@@ -2922,63 +2992,72 @@ fn bad_port_on_an_expired_grant_is_refused_while_another_grant_is_live_on_its_de
     let backend = cpu(128 * MIB);
     let before = held(&backend);
     let (x, mut accepted) = (latent(), Vec::new());
+    let built = AtomicUsize::new(0);
+    let build = |checkpoint: &Checkpoint, key: &str| {
+        built.fetch_add(1, Ordering::SeqCst);
+        plain_port(&backend, checkpoint, key)
+    };
 
     // Two calls are admitted on one device, each for its own weights, and both run.
     let mut expired = managed::admit_weights(&backend, &[&first.path]);
-    let mut theirs = managed::load(Some(&expired), || {
-        plain_port(&backend, &first, "bad.expired")
-    })?;
+    let mut theirs = managed::load_kept(&expired, &first.path, || build(&first, "bad.expired"))?;
     let live = managed::admit_weights(&backend, &[&second.path]);
-    let mut ours = managed::load(Some(&live), || plain_port(&backend, &second, "valid.live"))?;
-    managed::sample(Some(&expired), &mut *theirs, &x, SHAPE, &SIGMAS)?;
-    let sampled = managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?;
-    theirs.leave_workspace_idle();
-    ours.leave_workspace_idle();
+    let mut ours = managed::load_kept(&live, &second.path, || build(&second, "valid.live"))?;
+    let first_sampled = managed::sample_kept(&expired, &mut theirs, &x, SHAPE, &SIGMAS)?;
+    let sampled = managed::sample_kept(&live, &mut ours, &x, SHAPE, &SIGMAS)?;
+    assert_eq!(built.load(Ordering::SeqCst), 2);
 
     // The first call ends. One grant is still live on the device, and it is not the one
-    // the first call's handle was loaded for: that a grant is live says nothing of who
-    // is asking.
+    // the first call's port was loaded for.
     expired.end();
     challenge(
         &backend,
         &mut accepted,
-        "a call on the expired grant, with its own handle",
-        || managed::sample(Some(&expired), &mut *theirs, &x, SHAPE, &SIGMAS),
+        "a call on the expired grant, with its own port",
+        || managed::sample_kept(&expired, &mut theirs, &x, SHAPE, &SIGMAS),
     );
     challenge(
         &backend,
         &mut accepted,
-        "a pass on the expired grant's handle, through no managed entry",
-        || pass_outside_any_call(&mut *theirs),
-    );
-    challenge(
-        &backend,
-        &mut accepted,
-        "a call on the live grant with the expired grant's handle, which was not handed over",
-        || managed::sample(Some(&live), &mut *theirs, &x, SHAPE, &SIGMAS),
+        "a call on the live grant with the expired grant's port, whose weights it never named",
+        || managed::sample_kept(&live, &mut theirs, &x, SHAPE, &SIGMAS),
     );
     challenge(
         &backend,
         &mut accepted,
         "a load on the expired grant",
-        || {
-            managed::load(Some(&expired), || {
-                plain_port(&backend, &first, "bad.expired-again")
-            })
-        },
+        || managed::load_kept(&expired, &first.path, || build(&first, "bad.expired-again")),
     );
-    // The live call is not disturbed by any of it.
-    assert_eq!(
-        managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?,
-        sampled
+    challenge(
+        &backend,
+        &mut accepted,
+        "a load on the live grant of the weights only the expired grant named",
+        || managed::load_kept(&live, &first.path, || build(&first, "bad.unnamed")),
     );
     assert!(
         accepted.is_empty(),
         "accepted while another grant was live on the device: {accepted:#?}"
     );
+    assert_eq!(
+        built.load(Ordering::SeqCst),
+        2,
+        "a refused load built its port"
+    );
+    // The live call is not disturbed by any of it.
+    assert_eq!(
+        managed::sample_kept(&live, &mut ours, &x, SHAPE, &SIGMAS)?,
+        sampled
+    );
 
-    // What the expired call left goes with its handle, and the rest with the live one.
-    ours.leave_workspace_idle();
+    // A later call that names the first port's checkpoint runs it, beside the live one.
+    let mut later = managed::admit_weights(&backend, &[&first.path]);
+    assert_eq!(
+        managed::sample_kept(&later, &mut theirs, &x, SHAPE, &SIGMAS)?,
+        first_sampled
+    );
+    later.end();
+
+    // What each call left goes with its port.
     drop((theirs, ours, live));
     assert_eq!(held(&backend), before);
     Ok(())

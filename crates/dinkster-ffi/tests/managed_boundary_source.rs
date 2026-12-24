@@ -1834,6 +1834,142 @@ fn every_store_that_parks_asks_whether_its_host_copy_would_be_uncounted() {
     assert!(silent.is_empty(), "{silent:#?}");
 }
 
+/// Where the runtime keeps a model it loaded for a managed call, by file and type.
+const KEEPER_OF_MANAGED_MODELS: (&str, &str) = ("crates/dinkster-models/src/managed.rs", "Managed");
+
+/// What a call holds while it runs under a grant, as a method takes it.
+const A_RUNNING_CALL: &str = "&Running";
+
+/// How `text` hands out the model kept in the type `keeper`: the methods that give it
+/// to a running call, and the ways it reaches a holder with no call. A way is a public
+/// field, a conversion to a reference, or a method of the type that returns the model
+/// or a new keeper and takes no running call.
+fn handed_out_by(text: &str, keeper: &str) -> (Vec<String>, Vec<String>) {
+    let bytes = text.as_bytes();
+    let (mut lent, mut ways) = (Vec::new(), Vec::new());
+    for at in occurrences(text, keeper) {
+        let Some((open, close)) = body_of(bytes, at) else {
+            continue;
+        };
+        if text[..at].trim_end().ends_with("struct") {
+            if occurrences(&text[open..close], "pub").next().is_some() {
+                ways.push(format!("a field of `{keeper}` is public"));
+            }
+            continue;
+        }
+        let Some(start) = occurrences(&text[..at], "impl").last() else {
+            continue;
+        };
+        let header = text[start + 4..at].trim();
+        // Only the header of an implementation is read: no statement lies between.
+        if header.contains([';', '{', '}']) {
+            continue;
+        }
+        if occurrences(header, "for").next().is_some() {
+            for lends in ["Deref", "DerefMut", "AsRef", "AsMut", "Borrow", "BorrowMut"] {
+                if occurrences(header, lends).next().is_some() {
+                    ways.push(format!("`{keeper}` implements `{lends}`"));
+                }
+            }
+            continue;
+        }
+        let kept = text[at + keeper.len()..open]
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        let block = &text[open..close];
+        for at in occurrences(block, "fn") {
+            let name = ident_at(block, skip_space(block.as_bytes(), at + 2));
+            let Some(paren) = block[at..].find('(').map(|i| at + i) else {
+                continue;
+            };
+            let end = matching(block.as_bytes(), paren);
+            let Some((body, _)) = body_of(block.as_bytes(), end) else {
+                continue;
+            };
+            let returned = &block[end..body];
+            let gives = occurrences(returned, "Self").next().is_some()
+                || (!kept.is_empty() && occurrences(returned, kept).next().is_some());
+            if !gives {
+                continue;
+            }
+            let takes: String = block[paren..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if takes.contains(A_RUNNING_CALL) {
+                lent.push(name.to_string());
+            } else {
+                ways.push(format!(
+                    "`{keeper}<{kept}>::{name}` returns the model or a keeper of it and takes \
+                     no `{A_RUNNING_CALL}`"
+                ));
+            }
+        }
+    }
+    (lent, ways)
+}
+
+/// A model loaded for a managed call is kept in `Managed`, which lends it to a running
+/// call and to nothing else, so a holder whose grant has closed has nothing to run. The
+/// ports control `bad_port_on_an_expired_grant_is_refused_while_another_grant_is_live_on_its_device`
+/// sees what a call is refused; a holder with no call cannot be compiled, so this
+/// diagnostic reads that the type still offers no way around a call.
+#[test]
+fn a_kept_model_is_handed_to_a_running_call_and_to_nothing_else() {
+    let (file, keeper) = KEEPER_OF_MANAGED_MODELS;
+    let path = workspace().join(file);
+    let source = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+    let (lent, ways) = handed_out_by(&production_text(&source), keeper);
+    for method in ["load", "run"] {
+        assert!(
+            lent.iter().any(|name| name == method),
+            "`{keeper}::{method}` was not read as lending the model to a running call: {lent:?}"
+        );
+    }
+    assert!(ways.is_empty(), "{ways:#?}");
+}
+
+const A_KEEPER_WITH_WAYS_PAST_A_CALL: &str = r#"
+    pub struct Kept<T> { pub model: T, from: Vec<LoadedFrom> }
+    impl<T> Kept<T> {
+        pub fn load(call: &Running, load: impl FnOnce() -> Result<T>) -> Result<Self> {
+            Ok(Self { model: load()?, from: Vec::new() })
+        }
+        pub fn run(&mut self, call: &Running) -> Result<&mut T> { Ok(&mut self.model) }
+        pub fn loaded_from(&self) -> &[LoadedFrom] { &self.from }
+        pub fn peek(&self) -> &T { &self.model }
+        pub fn adopt(model: T) -> Self { Self { model, from: Vec::new() } }
+    }
+    impl Kept<Engine> {
+        pub fn resting(&mut self) -> Resting<'_> { Resting(&mut self.model) }
+        pub fn engine(&mut self) -> &mut Engine { &mut self.model }
+    }
+    impl<T> std::ops::Deref for Kept<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.model }
+    }
+    pub fn spawn(call: &Running) -> Result<Kept<Engine>> { Kept::load(call, build) }
+"#;
+
+#[test]
+fn a_way_to_a_kept_model_past_a_running_call_is_reported() {
+    let (lent, ways) = handed_out_by(&production_text(A_KEEPER_WITH_WAYS_PAST_A_CALL), "Kept");
+    assert_eq!(lent, ["load", "run"]);
+    assert_eq!(
+        ways,
+        [
+            "a field of `Kept` is public",
+            "`Kept<T>::peek` returns the model or a keeper of it and takes no `&Running`",
+            "`Kept<T>::adopt` returns the model or a keeper of it and takes no `&Running`",
+            "`Kept<Engine>::engine` returns the model or a keeper of it and takes no `&Running`",
+            "`Kept` implements `Deref`",
+        ]
+    );
+}
+
 #[test]
 fn the_census_reads_the_engines_only_loads_without_a_grant_return() {
     let census = census();
