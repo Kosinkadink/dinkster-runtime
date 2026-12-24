@@ -691,7 +691,7 @@ impl UniversalMultiGpuEngine {
 
     /// `add_replica` for a group whose ranks each passed `check` when they were loaded:
     /// the replica has to pass it too, with the group's adapters loaded, before it joins.
-    pub fn add_replica_checked(
+    pub(crate) fn add_replica_checked(
         &mut self,
         backend: Arc<CudaBackend>,
         check: impl Fn(&dyn DiffusionModel) -> Result<()> + Send + Sync + 'static,
