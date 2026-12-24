@@ -105,9 +105,9 @@ unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Ar
 const NO_GRANT_IN_A_MANAGED_CALL: &str =
     "This process is under managed execution while a managed call is open: this load carries no grant";
 
-/// Refuses a load that opens backends of its own while a managed call is open in the
-/// process. Such a load is handed no backend to claim, so it asks here before it opens one
-/// or reads its checkpoint.
+/// Refuses a load that is handed no backend to claim while a managed call is open in the
+/// process: one that opens backends of its own, or one that adds weights to an engine
+/// already loaded without a grant. It asks here before it opens a backend or reads a file.
 fn ensure_no_managed_call() -> Result<()> {
     ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_IN_A_MANAGED_CALL}");
     Ok(())
@@ -2233,11 +2233,11 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
     closed_loop: i32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        // The motion module loads onto the UNet's backend without a grant.
+        ensure_no_managed_call()?;
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
         }
-        // The motion module loads onto the UNet's backend without a grant.
-        ensure_no_managed_call()?;
         let mm = cstr_to_str(mm_path)?;
         let context_options = if context_length > 0 {
             let sched_s = if schedule_str.is_null() {
@@ -2729,6 +2729,8 @@ macro_rules! impl_common_hooks_and_park_ffi {
             out_matched_sites: *mut usize,
         ) -> i32 {
             let res = (|| -> Result<()> {
+                // The adapters load onto the engine's backend without a grant.
+                ensure_no_managed_call()?;
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
@@ -2954,6 +2956,8 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
     out_matched_sites: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        // The adapters load onto the engine's backend without a grant.
+        ensure_no_managed_call()?;
         if h.is_null() {
             bail!("Null engine handle");
         }

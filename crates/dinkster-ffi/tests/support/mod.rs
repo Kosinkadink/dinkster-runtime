@@ -4,6 +4,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+pub mod ungranted;
+
 /// Channels of every layer of the tiny decoder: the fewest its group norms divide.
 const WIDTH: usize = 32;
 /// Latent channels of the tiny decoder.
