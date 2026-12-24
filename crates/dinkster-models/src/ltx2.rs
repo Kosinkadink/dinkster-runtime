@@ -4070,9 +4070,6 @@ impl ParkableStage for Ltx2AvModel {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         self.prewarmed_shapes.clear();
         self.warmed_graph_sigs.clear();

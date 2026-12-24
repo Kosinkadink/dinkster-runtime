@@ -7966,9 +7966,6 @@ impl ParkableStage for MiniMaxH3Model {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         self.prewarmed_s_lens.clear();
         self.cached_rope_uploaded_key = None;

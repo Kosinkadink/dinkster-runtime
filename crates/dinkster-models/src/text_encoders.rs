@@ -1220,9 +1220,6 @@ impl ParkableStage for ClipTextEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         freed += self.scratch.release()?;
@@ -2624,9 +2621,6 @@ impl ParkableStage for T5EncoderEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         freed += self.scratch.release()?;

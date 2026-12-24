@@ -3042,9 +3042,6 @@ impl ParkableStage for Qwen3VlEncoder {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         freed += self.ws.release()?;
         freed += self.streamer.park_to_pinned_host()?;

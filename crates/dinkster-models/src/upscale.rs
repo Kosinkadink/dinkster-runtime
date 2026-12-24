@@ -4580,9 +4580,6 @@ impl ParkableStage for SeedVr2RestorerEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_all()?;
         let mut freed = 0usize;
         if let Some(mut w) = self.ws_vmm.take() {
