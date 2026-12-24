@@ -1155,10 +1155,12 @@ impl PhysicalVmmPool {
             rc = unsafe {
                 (be.hal.vmm_alloc)(be.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
             };
-            if (rc == 0 && !ptr.is_null())
-                || attempt == 1
-                || self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) == 0
-            {
+            if (rc == 0 && !ptr.is_null()) || attempt == 1 {
+                break;
+            }
+            // A budget refusal is answered only by this backend's own holders.
+            let only_be = (rc == -100).then_some(be);
+            if self.reclaim(bytes + 2 * be.vmm_granularity(), false, only_be) == 0 {
                 break;
             }
         }
@@ -1827,6 +1829,44 @@ mod tests {
             (a.allocated_vram_bytes(), b.allocated_vram_bytes()),
             (a0, b0)
         );
+    }
+
+    /// On a device that allocates in one piece, a request past one backend's budget asks
+    /// that backend's holders for memory and no other's: what a second backend on the
+    /// device holds is counted against a budget of its own and frees no room in the
+    /// first's. A request the system cannot map says nothing of a budget, and every
+    /// holder on the device is asked as before.
+    #[test]
+    fn a_budget_refusal_of_a_whole_allocation_asks_only_its_own_backends_holders() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let a = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        let b = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        assert!(Arc::ptr_eq(a.pool(), b.pool()) && !a.pool().maps_pages(&a));
+        let idle = |be: &Arc<CudaBackend>| {
+            let mut workspace = crate::ManagedWorkspace::with_bytes(be, 32 * MIB).unwrap();
+            workspace.leave_idle();
+            workspace
+        };
+        let (_own, _other) = (idle(&a), idle(&b));
+        let held = || (a.allocated_vram_bytes() / MIB, b.allocated_vram_bytes() / MIB);
+        assert_eq!(held(), (32, 32));
+
+        // Room the backend's own idle workspace makes: the other's stays.
+        let fits = VmmAllocation::alloc(&a, 48 * MIB).unwrap();
+        assert_eq!(held(), (48, 32));
+        drop(fits);
+
+        // No room whatever gives way: refused, and the other's still stays.
+        let refused = VmmAllocation::alloc(&a, 128 * MIB).err().expect("past the budget");
+        assert!(refused.is::<DeviceMemoryRefused>(), "{refused:#}");
+        assert_eq!(held(), (0, 32));
+
+        // Within the budget, and more than a system maps: every holder is asked.
+        a.set_budget_bytes(usize::MAX);
+        let unmapped = VmmAllocation::alloc(&a, 1 << 60).err().expect("an exbibyte");
+        assert!(!unmapped.is::<DeviceMemoryRefused>(), "{unmapped:#}");
+        assert_eq!(held(), (0, 0));
     }
 
     /// Cloned execution lanes share one device budget ledger and pool without duplicating
