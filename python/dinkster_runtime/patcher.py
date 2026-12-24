@@ -2243,11 +2243,12 @@ class DinksterLtx2Engine:
         if self._handle is not None and self._pending_sigmas:
             arr_t = ctypes.c_float * len(self._pending_sigmas)
             s_arr = arr_t(*self._pending_sigmas)
-            self._lib.dk_ltx2_prehoist_sigmas(
+            if self._lib.dk_ltx2_prehoist_sigmas(
                 self._handle,
                 ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_float)),
                 len(self._pending_sigmas),
-            )
+            ):
+                _raise_last_err(self._lib, "dk_ltx2_prehoist_sigmas")
             self._pending_sigmas = None
 
     def _ensure_loaded(self, req_v_tok: int = 0, req_a_tok: int = 0, req_ctx_tok: int = 0) -> None:
@@ -5671,8 +5672,10 @@ def admit_host(
     copies to the host; `schedule` is the sampler's steps and name when it samples.
     `conditioning` describes what a sampling call is given: its `cfg` and its `positive`
     and `negative` streams, each by the `storage_bytes` it is stored in or the `shape`
-    of its tensor, and the `dtype` of its elements (`F32` unless given). The runtime
-    works out the copies its sampler makes of them, so they are no part of `extra`.
+    of its tensor, and the `dtype` of its elements (`F32` unless given); and, for a
+    MiniMax H3 stream, the rows it passes `tags` for and the values of each of the
+    `latents` (frame guides and references) it passes. The runtime works out the copies
+    its sampler makes of them, so they are no part of `extra`.
 
     The runtime works out the admission's figures. Copies the required figure counts on
     stay until the context closes, and no optional host copy takes the admitted room. A
@@ -5754,6 +5757,10 @@ def managed_grant(
     """Open a call's grant for as long as the context is open. The arguments are those
     of `admit_host`, which the grant's admission is made with; `weights` is also what the
     call may load, and `ranks` how many devices it may be assigned.
+
+    A caller that plans for a grant describes each stream the sampler runs exactly, by
+    the `shape` and `dtype` of its text as the caller holds it, never by stored bytes.
+    Copies Python makes of a stream before the runtime reads it go in `extra`.
 
     A call that samples names the sample it draws, and its grant lets it draw no other:
     `schedule`, and `latent`, the shape of the latent it starts from. That is the shape
