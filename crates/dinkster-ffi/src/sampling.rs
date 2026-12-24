@@ -168,6 +168,12 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
     Ok(cond)
 }
 
+/// Whether a sampler runs the negative conditioning at `cfg`, and so copies it: it does
+/// whenever CFG differs from one.
+pub(crate) fn runs_negative(cfg: f32) -> bool {
+    cfg != 1.0
+}
+
 /// Native AV requests supply negative conditioning whenever CFG differs from one.
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
@@ -377,7 +383,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             h3.keyframes = keyframes;
             h3.seed = seed;
         }
-        let mut neg = if negative.is_null() && cfg == 1.0 {
+        let mut neg = if negative.is_null() && !runs_negative(cfg) {
             None
         } else {
             Some(conditioning(
