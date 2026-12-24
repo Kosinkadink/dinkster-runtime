@@ -37,7 +37,8 @@ use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::managed::{
-    add_replica, spawn_diffusion, DeclaredSample, ManagedGrant, Running, SampledLatent,
+    add_replica, spawn_diffusion, DeclaredLatent, DeclaredSample, ManagedGrant, Running,
+    SampledLatent,
 };
 use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
 use dinkster_nn::BlockStreamer;
@@ -294,6 +295,15 @@ fn is_h3_audio_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3AudioDecoder { .. })
 }
 
+/// A managed call's spec, read once: everything its admission reads, and the latent the
+/// call starts its sample from, which only its grant reads.
+#[derive(serde::Deserialize)]
+struct GrantSpec {
+    #[serde(flatten)]
+    admission: AdmissionSpec,
+    latent: Option<DeclaredLatent>,
+}
+
 /// Opens a grant for a call and returns its number, or `0` with the error set. `spec`,
 /// `owners` and `factors` are read as `dk_host_admit` reads them, and `out` receives the
 /// same `[required, persistent]` figures: the grant holds that admission until it is
@@ -315,13 +325,9 @@ pub unsafe extern "C" fn dk_managed_grant_open(
 ) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let opened = (|| -> Result<(u64, [usize; 2])> {
-        let text = cstr_to_str(spec)?;
-        let spec: AdmissionSpec = serde_json::from_str(text)?;
+        let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
         // The schedule the admission reserves rows for is also what the call may sample.
-        let sample: DeclaredSample = serde_json::from_str(text).context(
-            "A call names its sample by a schedule of steps and a sampler and by the shape of \
-             its latent, or of each stream of it by role",
-        )?;
+        let sample = DeclaredSample { schedule: spec.schedule.clone(), latent };
         let (admission, sizes) =
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
         let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
@@ -412,7 +418,10 @@ pub(crate) fn conditioning_copied(
     let running = running?;
     let grants = grants().lock().unwrap();
     let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
-    Some(grant.admission.conditioning_copied(&stream.host_copies()))
+    let held = grant.admission.conditioning_copied(&stream.host_copies());
+    // What a model makes of the stream on its first pass is held from the moment it is made.
+    stream.report_host_copies_to(held.listener());
+    Some(held)
 }
 
 unsafe fn granted_backends(
@@ -1047,6 +1056,21 @@ mod tests {
         let held = conditioning_copied(Some(&call), &tagged);
         assert_eq!(counted(), (40, 115 - 40));
         drop((held, tagged, call));
+        assert_eq!(counted(), (0, 115));
+
+        // What a model makes of a stream after the sampler took its own copy, as a
+        // MiniMax H3 model does the refined text on its first pass, comes off when it is
+        // made, once, and counts again when the sample returns.
+        let call = run(guided).unwrap();
+        let positive = stream(6);
+        let held = conditioning_copied(Some(&call), &positive);
+        let model = dinkster_models::unified::next_derivation_id();
+        let refined = positive.context_f32.derived(model, [0, 1, 6], || Ok(vec![0; 50])).unwrap();
+        assert_eq!(counted(), (24 + 50, 115 - 24 - 50));
+        // A window's conditioning shares the prompt's text and reads what the prompt keeps.
+        let again = positive.clone().context_f32.derived(model, [0, 1, 6], || unreachable!()).unwrap();
+        assert_eq!(counted(), (24 + 50, 115 - 24 - 50));
+        drop((held, positive, refined, again, call));
         assert_eq!(counted(), (0, 115));
 
         // The call is made again and copies both. What stays counted is the caller's own.

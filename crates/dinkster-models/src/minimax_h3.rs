@@ -8354,6 +8354,12 @@ pub fn sample_minimax_h3_with_options(
     Ok(res)
 }
 
+/// Host bytes of the refined text of a prompt whose text is `text_values` values: a
+/// `[rows, 5376]` row of BF16 for each `[rows, 5120]` row of text.
+pub fn refined_text_host_bytes(text_values: usize) -> Option<usize> {
+    text_values.div_ceil(TEXT_DIM).checked_mul(HIDDEN_SIZE * size_of::<bf16>())
+}
+
 /// Standalone `condition_proj + token_refiner` execution that runs before resident DiT blocks are loaded,
 /// allowing 8 GiB VRAM workflows to evaluate `token_refiner` (~1.1 GiB temporary VMM) and immediately reclaim
 /// 100% of that VRAM before `BlockStreamer` packs resident DiT blocks!

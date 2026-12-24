@@ -348,22 +348,51 @@ pub struct ConditioningBuffer {
     fingerprint: std::sync::OnceLock<u64>,
     /// What models computed from the values and read again on every pass.
     derived: std::sync::Mutex<Vec<Derived>>,
+    /// Who is told of each copy a model makes of the buffer from now on.
+    listeners: std::sync::Mutex<Vec<std::sync::Weak<dyn HostCopyListener>>>,
 }
 
-/// Bytes one model computed from a buffer's values, such as a prompt's refined text. The
-/// buffer keeps them, counted in the host pool, until it is dropped or the model computes
-/// them again in another state.
+/// What one model computed from a buffer's values in one state of the model. The buffer
+/// keeps it until it is dropped or the model computes it again in another state.
 #[derive(Debug)]
 struct Derived {
     model: u64,
     state: [u64; 3],
-    bytes: Arc<Vec<u8>>,
-    _counted: Arc<OwnedHostCopies>,
+    bytes: Arc<DerivedBytes>,
+}
+
+/// Bytes a model computed from a prompt, such as its refined text. The host pool counts
+/// them for exactly as long as anything holds them: the count is part of what is held,
+/// so a pass that still reads them after their prompt let them go keeps them counted.
+#[derive(Debug)]
+pub struct DerivedBytes {
+    bytes: Vec<u8>,
+    counted: Arc<OwnedHostCopies>,
+}
+
+impl std::ops::Deref for DerivedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl HostCopy for DerivedBytes {
+    fn counted_bytes(&self) -> usize {
+        self.counted.counted_bytes()
+    }
+}
+
+/// Told of each host copy a model makes of a call's conditioning after the call imported
+/// it, such as the text a model refines on its first pass.
+pub trait HostCopyListener: Send + Sync {
+    fn copied(&self, copy: &Arc<dyn HostCopy>);
 }
 
 /// A number no other call returned, for a model to name itself or a state of itself in
 /// `ConditioningBuffer::derived`.
-pub(crate) fn next_derivation_id() -> u64 {
+pub fn next_derivation_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -386,6 +415,7 @@ impl ConditioningBuffer {
             values,
             fingerprint: std::sync::OnceLock::new(),
             derived: Default::default(),
+            listeners: Default::default(),
         })
     }
 
@@ -394,23 +424,37 @@ impl ConditioningBuffer {
     /// of anything the model computed in another state. They are counted in the host
     /// pool from then until they are let go, and are let go with the buffer at the
     /// latest, so nothing computed from a prompt outlives the prompt.
-    pub(crate) fn derived(
+    pub fn derived(
         &self,
         model: u64,
         state: [u64; 3],
         make: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<Arc<Vec<u8>>> {
+    ) -> Result<Arc<DerivedBytes>> {
         let derived = || self.derived.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(kept) = derived().iter().find(|kept| (kept.model, kept.state) == (model, state)) {
             return Ok(kept.bytes.clone());
         }
         // Models on other devices compute from the same buffer meanwhile.
-        let bytes = Arc::new(make()?);
+        let bytes = make()?;
         let counted = OwnedHostCopies::counted(bytes.capacity());
-        let mut derived = derived();
-        derived.retain(|kept| kept.model != model);
-        derived.push(Derived { model, state, bytes: bytes.clone(), _counted: counted });
+        let bytes = Arc::new(DerivedBytes { bytes, counted });
+        {
+            let mut derived = derived();
+            derived.retain(|kept| kept.model != model);
+            derived.push(Derived { model, state, bytes: bytes.clone() });
+        }
+        let made: Arc<dyn HostCopy> = bytes.clone();
+        for listener in self.listeners() {
+            listener.copied(&made);
+        }
         Ok(bytes)
+    }
+
+    /// Those told of copies made of the buffer who are still listening.
+    fn listeners(&self) -> Vec<Arc<dyn HostCopyListener>> {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     fn fingerprint(&self) -> u64 {
@@ -497,12 +541,25 @@ impl DiffusionConditioning {
             self.vace_context_f32.as_ref(),
         ];
         let owned = self.h3_ext.as_ref().and_then(|ext| ext.counted.clone());
+        let derived = self.context_f32.derived.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         buffers
             .into_iter()
             .flatten()
             .map(|buffer| Arc::clone(buffer) as Arc<dyn HostCopy>)
             .chain(owned.map(|owned| owned as Arc<dyn HostCopy>))
+            .chain(derived.iter().map(|kept| kept.bytes.clone() as Arc<dyn HostCopy>))
             .collect()
+    }
+
+    /// Has `listener` told of each copy a model makes of the conditioning from now on,
+    /// for as long as the listener lives. The copies there are already are those of
+    /// `host_copies`.
+    pub fn report_host_copies_to(&self, listener: std::sync::Weak<dyn HostCopyListener>) {
+        let listeners = &self.context_f32.listeners;
+        let mut listeners = listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A prompt sampled many times is not left a listener for each sample.
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(listener);
     }
 
     /// Counts in the host pool the vectors the conditioning's extension owns, such as
@@ -2438,7 +2495,7 @@ mod tests {
     /// The pool's counts of what `prompt` keeps.
     fn counted(prompt: &ConditioningBuffer) -> Vec<usize> {
         let derived = prompt.derived.lock().unwrap();
-        derived.iter().map(|kept| kept._counted.counted_bytes()).collect()
+        derived.iter().map(|kept| kept.bytes.counted_bytes()).collect()
     }
 
     /// What a model computes from a prompt is computed once for that prompt and that
@@ -2489,11 +2546,71 @@ mod tests {
 
         let (bytes, count) = {
             let kept = prompt.derived(model, state, || Ok(vec![7; 100])).unwrap();
-            let count = Arc::downgrade(&prompt.derived.lock().unwrap()[0]._counted);
+            let count = Arc::downgrade(&kept.counted);
             (Arc::downgrade(&kept), count)
         };
         assert!(bytes.upgrade().is_some() && count.upgrade().is_some());
         drop(prompt);
         assert!(bytes.upgrade().is_none() && count.upgrade().is_none());
+    }
+
+    /// A pass that still reads bytes the prompt has let go, because the model's state
+    /// changed under it, keeps them counted until it lets them go itself.
+    #[test]
+    fn bytes_a_pass_still_holds_stay_counted_after_the_prompt_let_them_go() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let prompt = ConditioningBuffer::shared(vec![1.0; 64]);
+        let model = next_derivation_id();
+        let read = prompt.derived(model, [next_derivation_id(), 4, 16], || Ok(vec![1; 100])).unwrap();
+        let count = Arc::downgrade(&read.counted);
+
+        prompt.derived(model, [next_derivation_id(), 4, 16], || Ok(vec![2; 70])).unwrap();
+        assert_eq!(counted(&prompt), [70]);
+        assert_eq!((read[0], read.counted_bytes()), (1, 100));
+        assert!(count.upgrade().is_some());
+        drop(prompt);
+        assert!(count.upgrade().is_some());
+        drop(read);
+        assert!(count.upgrade().is_none());
+    }
+
+    /// Whoever asked is told of each copy a model makes of a conditioning from then on,
+    /// while it listens; the copies made before are among the conditioning's own.
+    #[test]
+    fn a_listener_is_told_of_each_copy_made_of_a_conditioning_after_it_asked() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        #[derive(Default)]
+        struct Heard(std::sync::Mutex<Vec<usize>>);
+        impl HostCopyListener for Heard {
+            fn copied(&self, copy: &Arc<dyn HostCopy>) {
+                self.0.lock().unwrap().push(copy.counted_bytes());
+            }
+        }
+        let prompt = DiffusionConditioning::new(vec![1.0; 64], 1, 4, 16);
+        let text = &prompt.context_f32;
+        let (model, other) = (next_derivation_id(), next_derivation_id());
+        let state = [next_derivation_id(), 4, 16];
+        let sizes = |copies: Vec<Arc<dyn HostCopy>>| -> Vec<usize> {
+            copies.iter().map(|copy| copy.counted_bytes()).collect()
+        };
+        assert_eq!(sizes(prompt.host_copies()), [256]);
+
+        text.derived(model, state, || Ok(vec![1; 100])).unwrap();
+        assert_eq!(sizes(prompt.host_copies()), [256, 100]);
+        let heard = Arc::new(Heard::default());
+        let listener: Arc<dyn HostCopyListener> = heard.clone();
+        prompt.report_host_copies_to(Arc::downgrade(&listener));
+        text.derived(model, state, unasked).unwrap();
+        text.derived(other, state, || Ok(vec![2; 30])).unwrap();
+        // A window's conditioning shares the prompt's text.
+        prompt.clone().context_f32.derived(model, [state[0], 2, 32], || Ok(vec![3; 70])).unwrap();
+        assert_eq!(*heard.0.lock().unwrap(), [30, 70]);
+
+        drop(listener);
+        drop(heard);
+        text.derived(other, [state[0], 2, 32], || Ok(vec![4; 50])).unwrap();
+        assert!(text.listeners().is_empty());
     }
 }
