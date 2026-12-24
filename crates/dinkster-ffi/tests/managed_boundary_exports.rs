@@ -1,0 +1,716 @@
+//! The Python bridge, read against the functions the runtime exports to it.
+//!
+//! Python reaches the runtime through `dk_*` functions it binds by name and describes by
+//! hand. These rules read every Python file of the bridge and every Rust file of the
+//! runtime's crates, so a file is covered from the commit that adds it: a binding names
+//! a function the runtime has, describes as many arguments as the function takes, opens
+//! weights only through a function that carries the call's admission, and fixes no size
+//! of native memory on the Python side.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Where the bridge's Python files are, from the workspace root.
+const BRIDGE: &str = "python/dinkster_runtime";
+/// Where the runtime's crates are, from the workspace root.
+const CRATES: &str = "crates";
+/// The types an export takes when it carries the call's admission.
+const ADMISSION_TYPES: &[&str] = &["DkHostAdmission"];
+/// What a parameter that names a weight file is called.
+const PATH_NAMES: &[&str] = &[
+    "ckpt",
+    "checkpoint",
+    "path",
+    "file",
+    "weights",
+    "adapter",
+    "lora",
+    "model",
+];
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Rust source with comments and the contents of string literals blanked, byte for byte.
+fn rust_code(source: &str) -> String {
+    let src = source.as_bytes();
+    let mut out = src.to_vec();
+    let mut i = 0;
+    while i < src.len() {
+        let rest = &src[i..];
+        let end = if rest.starts_with(b"//") {
+            src[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |n| i + n)
+        } else if rest.starts_with(b"/*") {
+            let mut depth = 1;
+            let mut j = i + 2;
+            while j < src.len() && depth > 0 {
+                if src[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if src[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            j
+        } else if src[i] == b'"' {
+            // A raw string closes at its quote and as many hashes as opened it.
+            let hashes = src[..i].iter().rev().take_while(|&&b| b == b'#').count();
+            let raw = i > hashes && src[i - hashes - 1] == b'r';
+            let mut j = i + 1;
+            while j < src.len() {
+                if !raw && src[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if src[j] == b'"' && (!raw || src[j + 1..].iter().take(hashes).all(|&b| b == b'#'))
+                {
+                    break;
+                }
+                j += 1;
+            }
+            for b in &mut out[i + 1..j.min(src.len())] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            i = j + 1;
+            continue;
+        } else if src[i] == b'\'' && i + 2 < src.len() {
+            // A character literal, as against a lifetime.
+            let close = if src[i + 1] == b'\\' { i + 3 } else { i + 2 };
+            i = if src.get(close) == Some(&b'\'') {
+                close + 1
+            } else {
+                i + 1
+            };
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+        for b in &mut out[i..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        i = end;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Python source with comments and triple-quoted text blanked, byte for byte. One-line
+/// strings stay: bindings are written in them.
+fn python_code(source: &str) -> String {
+    let src = source.as_bytes();
+    let mut out = src.to_vec();
+    let mut i = 0;
+    while i < src.len() {
+        let rest = &src[i..];
+        let blank_to = if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
+            let quote = &src[i..i + 3];
+            let mut j = i + 3;
+            while j < src.len() && !src[j..].starts_with(quote) {
+                j += 1;
+            }
+            (j + 3).min(src.len())
+        } else if src[i] == b'#' {
+            rest.iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |n| i + n)
+        } else if src[i] == b'"' || src[i] == b'\'' {
+            let mut j = i + 1;
+            while j < src.len() && src[j] != src[i] && src[j] != b'\n' {
+                j += if src[j] == b'\\' { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+        for b in &mut out[i..blank_to] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        i = blank_to;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn skip_space(text: &[u8], mut at: usize) -> usize {
+    while at < text.len() && text[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+/// The files under `dir` with extension `extension`, tests and build output left out.
+fn files(dir: &Path, extension: &str, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !matches!(
+                name.as_str(),
+                "tests" | "benches" | "target" | "__pycache__"
+            ) {
+                files(&path, extension, found);
+            }
+        } else if path.extension().is_some_and(|e| e == extension) {
+            found.push(path);
+        }
+    }
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The position after the bracket that closes the one at `open`, and the items between
+/// them, split at commas outside any inner bracket.
+fn bracketed(text: &str, open: usize) -> (Vec<&str>, usize) {
+    let bytes = text.as_bytes();
+    let (mut depth, mut start, mut items) = (0i32, open + 1, Vec::new());
+    for at in open..bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    items.push(text[start..at].trim());
+                    items.retain(|item| !item.is_empty());
+                    return (items, at + 1);
+                }
+            }
+            b',' if depth == 1 => {
+                items.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    (items, bytes.len())
+}
+
+/// A function the runtime exports, as its source declares it.
+struct Export {
+    parameters: Vec<String>,
+    returns: String,
+    file: String,
+    line: usize,
+}
+
+/// What the runtime's crates say of the functions they export.
+struct Runtime {
+    /// Every `dk_*` name the crates' code spells. A name Python binds that is not among
+    /// them is exported by nothing.
+    names: BTreeSet<String>,
+    /// The exports declared in full, by name. One a macro declares is not among them.
+    exports: BTreeMap<String, Export>,
+}
+
+fn runtime(root: &Path) -> Runtime {
+    let mut sources = Vec::new();
+    files(&root.join(CRATES), "rs", &mut sources);
+    let (mut names, mut exports) = (BTreeSet::new(), BTreeMap::new());
+    for path in sources {
+        let text = rust_code(&fs::read_to_string(&path).unwrap_or_default());
+        let bytes = text.as_bytes();
+        for (at, _) in text.match_indices("dk_") {
+            if at > 0 && is_ident(bytes[at - 1]) {
+                continue;
+            }
+            let end = (at..bytes.len())
+                .find(|&k| !is_ident(bytes[k]))
+                .unwrap_or(bytes.len());
+            let name = &text[at..end];
+            names.insert(name.to_string());
+            // Declared in full: `extern "C" fn name(parameters) -> returns`, whose
+            // string was blanked to its quotes.
+            let declared = text[..at]
+                .trim_end()
+                .strip_suffix("fn")
+                .and_then(|head| head.trim_end().strip_suffix('"'))
+                .and_then(|head| head.rfind('"').map(|quote| head[..quote].trim_end()))
+                .is_some_and(|head| head.ends_with("extern"));
+            let open = skip_space(bytes, end);
+            if !declared || bytes.get(open) != Some(&b'(') {
+                continue;
+            }
+            let (parameters, close) = bracketed(&text, open);
+            let body = (close..bytes.len())
+                .find(|&k| bytes[k] == b'{' || bytes[k] == b';')
+                .unwrap_or(close);
+            exports.insert(
+                name.to_string(),
+                Export {
+                    parameters: parameters
+                        .iter()
+                        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .collect(),
+                    returns: text[close..body].split_whitespace().collect(),
+                    file: relative(root, &path),
+                    line: line_of(&text, at),
+                },
+            );
+        }
+    }
+    Runtime { names, exports }
+}
+
+impl Export {
+    /// Whether the export can load a weight file: it takes the file's path, and either
+    /// returns a handle or is given one to load on.
+    fn opens_weights(&self) -> bool {
+        let takes_path = self.parameters.iter().any(|parameter| {
+            let (name, ty) = parameter.split_once(':').unwrap_or((parameter, ""));
+            ty.contains("c_char") && PATH_NAMES.iter().any(|word| name.contains(word))
+        });
+        takes_path
+            && (self.returns.contains("*mut")
+                || self.parameters.iter().any(|p| p.contains("Handle")))
+    }
+
+    fn carries_admission(&self) -> bool {
+        self.parameters
+            .iter()
+            .any(|p| ADMISSION_TYPES.iter().any(|ty| p.contains(ty)))
+    }
+}
+
+/// A place where Python names a runtime function.
+struct Binding {
+    /// The name as written, with `*` where Python fills part of it in.
+    name: String,
+    file: String,
+    line: usize,
+    /// How many arguments Python says the function takes, where it says so in a list
+    /// written out in full.
+    arguments: Option<usize>,
+}
+
+/// A size of native memory fixed in Python.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FixedSize {
+    file: String,
+    line: usize,
+    text: String,
+}
+
+struct Bridge {
+    bindings: Vec<Binding>,
+    sizes: Vec<FixedSize>,
+}
+
+/// The number of items in the list that opens at `open`, unless the list is built from
+/// other lists.
+fn listed(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&b'[') {
+        return None;
+    }
+    let (items, close) = bracketed(text, open);
+    let next = (close..bytes.len())
+        .find(|&k| bytes[k] == b'\n' || !bytes[k].is_ascii_whitespace())
+        .map(|k| bytes[k]);
+    let built = matches!(next, Some(b'+' | b'*')) || items.iter().any(|item| item.starts_with('*'));
+    (!built).then_some(items.len())
+}
+
+/// Whether a line fixes a size in mebibytes or gibibytes: a whole number shifted by 20
+/// or 30, or multiplied by 1024 twice or by a power of it.
+fn fixes_a_size(line: &str) -> bool {
+    let mut tokens: Vec<&str> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        if is_ident(bytes[at]) || bytes[at] == b'.' {
+            while at < bytes.len() && (is_ident(bytes[at]) || bytes[at] == b'.') {
+                at += 1;
+            }
+        } else if line[at..].starts_with("<<") || line[at..].starts_with("**") {
+            at += 2;
+        } else {
+            at += 1;
+        }
+        let token = line[start..at].trim();
+        if !token.is_empty() && token != "(" {
+            tokens.push(token);
+        }
+    }
+    let whole =
+        |token: &str| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+    tokens.windows(3).enumerate().any(|(at, w)| {
+        let after = tokens.get(at + 3..).unwrap_or(&[]);
+        whole(w[0])
+            && match (w[1], w[2]) {
+                ("<<", "20" | "30") => true,
+                ("*", "1024") => matches!(after, ["*", "1024", ..] | ["**", "2" | "3", ..]),
+                _ => false,
+            }
+    })
+}
+
+fn bridge(root: &Path) -> Bridge {
+    let mut sources = Vec::new();
+    files(&root.join(BRIDGE), "py", &mut sources);
+    let (mut bindings, mut sizes) = (Vec::new(), Vec::new());
+    for path in sources {
+        let text = python_code(&fs::read_to_string(&path).unwrap_or_default());
+        let bytes = text.as_bytes();
+        let file = relative(root, &path);
+        for (at, _) in text.match_indices("dk_") {
+            if at > 0 && is_ident(bytes[at - 1]) {
+                continue;
+            }
+            // A part Python fills in is written `{...}` inside the name.
+            let (mut end, mut name) = (at, String::new());
+            while end < bytes.len() {
+                if is_ident(bytes[end]) {
+                    name.push(bytes[end] as char);
+                    end += 1;
+                } else if bytes[end] == b'{' {
+                    let Some(close) = text[end..].find('}') else {
+                        break;
+                    };
+                    name.push('*');
+                    end += close + 1;
+                } else {
+                    break;
+                }
+            }
+            if name.ends_with('_') || name.ends_with('*') {
+                // The start of a name that is finished elsewhere says nothing to check.
+                continue;
+            }
+            let arguments = if text[end..].starts_with(".argtypes") {
+                let equals = skip_space(bytes, end + ".argtypes".len());
+                (bytes.get(equals) == Some(&b'='))
+                    .then(|| listed(&text, skip_space(bytes, equals + 1)))
+                    .flatten()
+            } else if matches!(bytes.get(end), Some(b'"' | b'\'')) {
+                // A table entry: `"name": ([argument types], result type)`.
+                let colon = skip_space(bytes, end + 1);
+                let open = skip_space(bytes, colon + 1);
+                (bytes.get(colon) == Some(&b':') && bytes.get(open) == Some(&b'('))
+                    .then(|| listed(&text, skip_space(bytes, open + 1)))
+                    .flatten()
+            } else {
+                None
+            };
+            bindings.push(Binding {
+                name,
+                file: file.clone(),
+                line: line_of(&text, at),
+                arguments,
+            });
+        }
+        for (number, line) in text.lines().enumerate() {
+            // A buffer Python allocates for itself is not native memory.
+            let pythons_own = line.contains("bytearray(") || line.contains(".read(");
+            if fixes_a_size(line) && !pythons_own {
+                sizes.push(FixedSize {
+                    file: file.clone(),
+                    line: number + 1,
+                    text: line.trim().to_string(),
+                });
+            }
+        }
+    }
+    Bridge { bindings, sizes }
+}
+
+/// Whether `name`, which may hold `*`, is a name the runtime spells.
+fn exported(runtime: &Runtime, name: &str) -> bool {
+    match name.split_once('*') {
+        None => runtime.names.contains(name),
+        Some((head, tail)) => runtime.names.iter().any(|known| {
+            known.len() > head.len() + tail.len()
+                && known.starts_with(head)
+                && known.ends_with(tail)
+        }),
+    }
+}
+
+/// Names Python binds that no crate of the runtime spells.
+fn unexported(runtime: &Runtime, bridge: &Bridge) -> Vec<String> {
+    let mut missing: Vec<String> = bridge
+        .bindings
+        .iter()
+        .filter(|binding| !exported(runtime, &binding.name))
+        .map(|b| {
+            format!(
+                "{}:{} binds {}, which the runtime does not export",
+                b.file, b.line, b.name
+            )
+        })
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// Bindings that describe another number of arguments than the export takes.
+fn miscounted(runtime: &Runtime, bridge: &Bridge) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for binding in &bridge.bindings {
+        let (Some(said), Some(export)) = (binding.arguments, runtime.exports.get(&binding.name))
+        else {
+            continue;
+        };
+        if said != export.parameters.len() {
+            wrong.push(format!(
+                "{}:{} gives {} {said} arguments; {}:{} takes {}",
+                binding.file,
+                binding.line,
+                binding.name,
+                export.file,
+                export.line,
+                export.parameters.len()
+            ));
+        }
+    }
+    wrong.sort();
+    wrong
+}
+
+/// Exports Python binds that open weights without the call's admission.
+fn unadmitted(runtime: &Runtime, bridge: &Bridge) -> Vec<String> {
+    let mut open: BTreeMap<&str, &Binding> = BTreeMap::new();
+    for binding in &bridge.bindings {
+        open.entry(&binding.name).or_insert(binding);
+    }
+    open.into_iter()
+        .filter_map(|(name, binding)| {
+            let export = runtime.exports.get(name)?;
+            (export.opens_weights() && !export.carries_admission()).then(|| {
+                format!(
+                    "{}:{} binds {name}, which opens weights at {}:{} without an admission",
+                    binding.file, binding.line, export.file, export.line
+                )
+            })
+        })
+        .collect()
+}
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn listing(findings: &[String]) -> String {
+    format!("{} found:\n{}", findings.len(), findings.join("\n"))
+}
+
+#[test]
+fn the_census_reads_the_bridge_and_the_exports_it_judges_it_by() {
+    let (runtime, bridge) = (runtime(&workspace()), bridge(&workspace()));
+    // Exports declared in full, declared by a macro, and bound in each of Python's ways.
+    for name in [
+        "dk_host_admit",
+        "dk_backend_create",
+        "dk_flux_sampler_create",
+    ] {
+        assert!(
+            runtime.exports.contains_key(name),
+            "{name} is not read as an export"
+        );
+        assert!(
+            bridge
+                .bindings
+                .iter()
+                .any(|b| b.name == name && b.arguments.is_some()),
+            "no binding of {name} with its arguments is read"
+        );
+    }
+    assert_eq!(runtime.exports["dk_backend_create"].parameters.len(), 1);
+    assert!(!runtime.exports["dk_backend_create"].opens_weights());
+    assert!(runtime.exports["dk_flux_sampler_create"].opens_weights());
+    assert!(bridge.bindings.iter().any(|b| b.name.contains('*')));
+    let described = bridge
+        .bindings
+        .iter()
+        .filter(|b| b.arguments.is_some())
+        .count();
+    assert!(
+        runtime.exports.len() > 100 && described > 100,
+        "{} exports and {described} described bindings read",
+        runtime.exports.len()
+    );
+}
+
+#[test]
+fn python_binds_only_functions_the_runtime_exports() {
+    let findings = unexported(&runtime(&workspace()), &bridge(&workspace()));
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+#[test]
+fn python_describes_as_many_arguments_as_each_export_takes() {
+    let findings = miscounted(&runtime(&workspace()), &bridge(&workspace()));
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+#[test]
+fn python_opens_weights_only_through_exports_that_carry_the_calls_admission() {
+    let findings = unadmitted(&runtime(&workspace()), &bridge(&workspace()));
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+#[test]
+fn python_fixes_no_size_of_native_memory() {
+    let findings: Vec<String> = bridge(&workspace())
+        .sizes
+        .iter()
+        .map(|size| format!("{}:{} {}", size.file, size.line, size.text))
+        .collect();
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+/// A workspace of its own under the system's temporary directory, removed when dropped.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str, python: &str, rust: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "managed-boundary-exports-{}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join(BRIDGE)).unwrap();
+        fs::create_dir_all(root.join(CRATES).join("new-family/src")).unwrap();
+        fs::write(root.join(BRIDGE).join("new_family.py"), python).unwrap();
+        fs::write(root.join(CRATES).join("new-family/src/lib.rs"), rust).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const NEW_EXPORTS: &str = r#"
+    /// dk_new_family_in_a_comment is exported by nothing.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_create(
+        admission: *const DkHostAdmission,
+        backends: *const *mut DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+    ) -> *mut DkNewFamilyHandle {
+        std::ptr::null_mut()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_open(be: *mut DkBackendHandle, ckpt_path: *const c_char) -> *mut DkNewFamilyHandle {
+        std::ptr::null_mut()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_rows(h: *const DkNewFamilyHandle) -> usize { 0 }
+    impl_park_ffi!(DkNewFamilyHandle, dk_new_family_park);
+"#;
+
+#[test]
+fn a_conforming_binding_in_a_new_file_passes_every_rule() {
+    let tree = Tree::new(
+        "conforming",
+        r#"
+def bind(lib, handle, path, size):
+    """Binds dk_new_family_in_a_docstring, which is no function."""
+    lib.dk_new_family_create.argtypes = [
+        handle,
+        ctypes.POINTER(handle),
+        size,
+        path,  # dk_new_family_in_a_comment
+    ]
+    table = {"dk_new_family_rows": ([handle], size)}
+    park = getattr(lib, f"dk_new_{family}_park")
+    megabytes = lib.dk_new_family_rows(h) / 2**20
+    budget_bytes = int(budget_gib * (1024**3))
+"#,
+        NEW_EXPORTS,
+    );
+    let (runtime, bridge) = (runtime(&tree.0), bridge(&tree.0));
+    assert_eq!(runtime.exports.len(), 3);
+    assert_eq!(bridge.bindings.len(), 4);
+    assert_eq!(
+        bridge
+            .bindings
+            .iter()
+            .map(|b| b.arguments)
+            .collect::<Vec<_>>(),
+        [Some(4), Some(1), None, None]
+    );
+    assert_eq!(unexported(&runtime, &bridge), [""; 0]);
+    assert_eq!(miscounted(&runtime, &bridge), [""; 0]);
+    assert_eq!(unadmitted(&runtime, &bridge), [""; 0]);
+    assert_eq!(bridge.sizes, []);
+}
+
+#[test]
+fn a_new_file_that_binds_past_the_rules_is_reported_rule_by_rule() {
+    let tree = Tree::new(
+        "bypassing",
+        r#"
+def bind(lib, handle, path, size):
+    lib.dk_new_family_create.argtypes = [handle, path]
+    lib.dk_new_family_open.argtypes = [handle, path]
+    lib.dk_new_family_reserve.argtypes = [handle, size]
+    gone = getattr(lib, f"dk_new_{family}_unpark")
+    headroom = 256 << 20
+    floor = max(need * 2, 2 * 1024 * 1024)
+    cap = 4 * 1024**3
+"#,
+        NEW_EXPORTS,
+    );
+    let (runtime, bridge) = (runtime(&tree.0), bridge(&tree.0));
+    assert_eq!(
+        unexported(&runtime, &bridge),
+        [
+            "python/dinkster_runtime/new_family.py:5 binds dk_new_family_reserve, which the runtime does not export",
+            "python/dinkster_runtime/new_family.py:6 binds dk_new_*_unpark, which the runtime does not export",
+        ]
+    );
+    assert_eq!(
+        miscounted(&runtime, &bridge),
+        ["python/dinkster_runtime/new_family.py:3 gives dk_new_family_create 2 arguments; crates/new-family/src/lib.rs:4 takes 4"]
+    );
+    assert_eq!(
+        unadmitted(&runtime, &bridge),
+        ["python/dinkster_runtime/new_family.py:4 binds dk_new_family_open, which opens weights at crates/new-family/src/lib.rs:13 without an admission"]
+    );
+    assert_eq!(
+        bridge
+            .sizes
+            .iter()
+            .map(|size| size.line)
+            .collect::<Vec<_>>(),
+        [7, 8, 9]
+    );
+}
