@@ -1,0 +1,918 @@
+//! Synthetic ports, defined in this file alone, run through the entry the engine runs its
+//! own models through.
+//!
+//! A port supplies math, layouts, lifetimes and valid splits. It takes its weights from the
+//! shared streamer and its scratch from a managed workspace, and says which host weights
+//! it holds. The controls here check both directions: a port that does all of that is
+//! accepted and computes the same result wherever its memory is placed, and a port that
+//! leaves any of it out is refused before memory is taken for it.
+//!
+//! `managed` is the only module that names the entry. Its bodies are today's calls and
+//! change when a managed entry replaces them. The ports, the expected values and the
+//! assertions do not.
+
+use anyhow::{bail, ensure, Result};
+use dinkster_hal::{
+    BackendKind, CudaBackend, DType, DeviceMemoryRefused, HostRamPool, HostWeightOwner,
+    ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
+};
+use dinkster_models::unified::{
+    ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind, DiffusionModel,
+    DiffusionTensorShape,
+};
+use dinkster_nn::adapter_hooks::AdapterHookSpec;
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::streamer::BlockStreamer;
+use dinkster_nn::window_plan::{FamilyMediaDescriptor, WindowPlanLayer};
+use dinkster_nn::BlobSink;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const MIB: usize = 1 << 20;
+
+mod managed {
+    //! The managed entry, as the runtime offers it today.
+    use super::*;
+    use dinkster_hal::RequiredHostBytes;
+    use dinkster_samplers::SamplerKind;
+
+    /// What a call was admitted with.
+    pub struct Grant {
+        host: Option<RequiredHostBytes>,
+    }
+
+    /// Admits a call that runs weights of `weight_bytes` on `backend`.
+    pub fn admit(_backend: &Arc<CudaBackend>, weight_bytes: usize) -> Grant {
+        Grant {
+            host: Some(HostRamPool::global().admit_required(weight_bytes)),
+        }
+    }
+
+    impl Grant {
+        /// The call is over. Nothing may be loaded or run on this grant afterwards.
+        pub fn end(&mut self) {
+            self.host = None;
+        }
+    }
+
+    /// Host bytes the runtime will hold for weights packed in `blocks`, worked out from
+    /// that layout alone, before anything is loaded. `None`: the runtime has no such
+    /// figure to give.
+    pub fn predicted_host_weight_bytes(
+        _backend: &Arc<CudaBackend>,
+        _blocks: &[usize],
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Loads a port for the call `grant` admitted.
+    pub fn load(
+        _grant: Option<&Grant>,
+        build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
+    ) -> Result<Box<dyn DiffusionModel>> {
+        build()
+    }
+
+    /// Samples `latent` on a loaded port for the call `grant` admitted.
+    pub fn sample(
+        _grant: Option<&Grant>,
+        model: &mut dyn DiffusionModel,
+        latent: &[f32],
+        shape: DiffusionTensorShape,
+        sigmas: &[f32],
+    ) -> Result<Vec<f32>> {
+        let cond = DiffusionConditioning::default();
+        let result = dinkster_models::unified::sample_diffusion_model_f32(
+            model,
+            SamplerKind::Euler,
+            latent.to_vec(),
+            shape,
+            sigmas,
+            &cond,
+            None,
+            1.0,
+            &[],
+        )?;
+        Ok(result.final_video_latent)
+    }
+}
+
+/// A checkpoint of raw blocks in a directory of its own, removed when dropped.
+struct Checkpoint {
+    dir: PathBuf,
+    path: PathBuf,
+    blocks: Vec<Vec<u8>>,
+}
+
+impl Checkpoint {
+    fn write(name: &str, block_bytes: &[usize]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "managed-boundary-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let blocks: Vec<Vec<u8>> = block_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let mut state = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1) | 1;
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut header = String::from("{");
+        let mut offset = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            if i > 0 {
+                header.push(',');
+            }
+            let end = offset + block.len();
+            header.push_str(&format!(
+                "\"blk.{i}.raw\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
+                block.len()
+            ));
+            offset = end;
+        }
+        header.push('}');
+        while header.len() % 8 != 0 {
+            header.push(' ');
+        }
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        for block in &blocks {
+            file.extend_from_slice(block);
+        }
+        let path = dir.join("weights.safetensors");
+        std::fs::write(&path, file).unwrap();
+        Self { dir, path, blocks }
+    }
+
+    fn weight_bytes(&self) -> usize {
+        self.blocks.iter().map(Vec::len).sum()
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// The affine step a block applies, from every byte of it: a block read short, stale or
+/// from the wrong place gives another step.
+fn block_step(block: &[u8]) -> (f32, f32) {
+    let digest = block.iter().enumerate().fold(0u64, |sum, (j, &b)| {
+        sum.wrapping_add((j as u64 % 97 + 1) * b as u64)
+    });
+    (
+        1.0 + (digest % 1009) as f32 / 16384.0,
+        ((digest / 1009) % 1013) as f32 / 8192.0 - 0.05,
+    )
+}
+
+/// What the blocks compute for `x` at `time`, with a skip from block `a` to block `b` for
+/// each `(a, b)`. Worked out from the checkpoint's bytes, without the runtime.
+fn expected_forward(
+    blocks: &[Vec<u8>],
+    skips: &[(usize, usize)],
+    x: &[f32],
+    time: f32,
+) -> Vec<f32> {
+    let mut x = x.to_vec();
+    let mut saved: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let (scale, bias) = block_step(block);
+        for v in &mut x {
+            *v = *v * scale + bias * time;
+        }
+        if let Some(at) = saved.iter().position(|(to, _)| *to == i) {
+            let (_, skip) = saved.remove(at);
+            for (v, s) in x.iter_mut().zip(&skip) {
+                *v += 0.5 * s;
+            }
+        }
+        if let Some(&(_, to)) = skips.iter().find(|(from, _)| *from == i) {
+            saved.push((to, x.clone()));
+        }
+    }
+    x
+}
+
+/// What a deliberately incomplete port does wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+    None,
+    /// States that it holds no host weights while its streamer holds them.
+    DeniesOwnership,
+    /// Takes device memory for its activations past the arena and the workspace.
+    AllocatesDirectly,
+}
+
+/// A transformer of uneven blocks with optional skip connections.
+struct SyntheticPort {
+    backend: Arc<CudaBackend>,
+    streamer: BlockStreamer,
+    scratch: ManagedWorkspace,
+    block_bytes: Vec<usize>,
+    skips: Vec<(usize, usize)>,
+    fault: Fault,
+    direct: Vec<VmmAllocation>,
+    /// The layout the workspace took for the last pass, among `scratch_layouts`.
+    layout_taken: Option<usize>,
+    /// Trips the backend's cancellation after this many blocks of a pass.
+    cancel_after: Option<usize>,
+}
+
+impl SyntheticPort {
+    fn load(
+        backend: &Arc<CudaBackend>,
+        checkpoint: &Checkpoint,
+        key: &str,
+        skips: &[(usize, usize)],
+        fault: Fault,
+    ) -> Result<Self> {
+        let block_bytes: Vec<usize> = checkpoint.blocks.iter().map(Vec::len).collect();
+        let (_, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &checkpoint.path,
+            key,
+            &block_bytes,
+            0,
+            |archive, i, sink| {
+                sink.push_aligned(archive.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        )?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            streamer,
+            scratch: ManagedWorkspace::new(backend),
+            block_bytes,
+            skips: skips.to_vec(),
+            fault,
+            direct: Vec::new(),
+            layout_taken: None,
+            cancel_after: None,
+        })
+    }
+
+    /// The most skip tensors alive at once.
+    fn live_skips(&self) -> usize {
+        (0..self.block_bytes.len())
+            .map(|i| {
+                self.skips
+                    .iter()
+                    .filter(|(from, to)| *from <= i && i < *to)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The ways this port can lay out its scratch for `elements` latent values, in the
+    /// order it prefers them: every live skip tensor on the device beside the block in
+    /// hand, or only the block and the current activation there with the skips on the host.
+    fn scratch_layouts(&self, elements: usize) -> Vec<WorkspaceLayout> {
+        let staging = self.block_bytes.iter().copied().max().unwrap_or(0);
+        let activation = elements * size_of::<f32>();
+        let skips = self.live_skips() * activation;
+        let mut layouts = vec![WorkspaceLayout {
+            device_bytes: staging + activation + skips,
+            host_bytes: 0,
+        }];
+        if skips > 0 {
+            layouts.push(WorkspaceLayout {
+                device_bytes: staging + activation,
+                host_bytes: skips,
+            });
+        }
+        layouts
+    }
+
+    fn forward(&mut self, x: &[f32], time: f32) -> Result<Vec<f32>> {
+        let layouts = self.scratch_layouts(x.len());
+        let placement = self.scratch.place(&layouts)?;
+        self.layout_taken = Some(placement.layout);
+        if self.fault == Fault::AllocatesDirectly {
+            self.direct.push(VmmAllocation::alloc(
+                &self.backend,
+                x.len() * size_of::<f32>(),
+            )?);
+        }
+        let staging = self.block_bytes.iter().copied().max().unwrap_or(0);
+        let activation = x.len() * size_of::<f32>();
+        let skips_on_device = placement.host.is_none();
+        let mut host_skips: Vec<Vec<f32>> = Vec::new();
+        let mut saved: Vec<(usize, usize)> = Vec::new();
+        let mut x = x.to_vec();
+        let mut read = vec![0u8; staging];
+        let (scratch, lens, skips, cancel_after) = (
+            &self.scratch,
+            &self.block_bytes,
+            &self.skips,
+            self.cancel_after,
+        );
+        self.streamer.run_all(None, |i, block, backend| {
+            if cancel_after == Some(i) {
+                backend.trip_cancel();
+            }
+            backend.check_cancelled()?;
+            // The block's bytes come back from where the runtime placed them.
+            unsafe {
+                dinkster_hal::d2d_copy_async(
+                    scratch.ptr_offset(0),
+                    block,
+                    lens[i],
+                    backend.compute_stream(),
+                )?;
+            }
+            backend.sync_compute()?;
+            scratch.copy_to_host_async(0, &mut read[..lens[i]], backend.compute_stream())?;
+            backend.sync_compute()?;
+            let (scale, bias) = block_step(&read[..lens[i]]);
+            for v in &mut x {
+                *v = *v * scale + bias * time;
+            }
+            // The activation lives in the workspace between blocks, as a kernel would
+            // leave it.
+            scratch.copy_from_host_async(
+                staging,
+                bytemuck::cast_slice(&x),
+                backend.compute_stream(),
+            )?;
+            backend.sync_compute()?;
+            if let Some(at) = saved.iter().position(|(to, _)| *to == i) {
+                let (_, slot) = saved.remove(at);
+                let mut skip = vec![0f32; x.len()];
+                if skips_on_device {
+                    let offset = staging + (1 + slot) * activation;
+                    scratch.copy_to_host_async(
+                        offset,
+                        bytemuck::cast_slice_mut(&mut skip),
+                        backend.compute_stream(),
+                    )?;
+                    backend.sync_compute()?;
+                } else {
+                    skip.copy_from_slice(&host_skips[slot]);
+                }
+                for (v, s) in x.iter_mut().zip(&skip) {
+                    *v += 0.5 * s;
+                }
+            }
+            if let Some(&(_, to)) = skips.iter().find(|(from, _)| *from == i) {
+                let slot = (0..)
+                    .find(|slot| !saved.iter().any(|(_, used)| used == slot))
+                    .unwrap();
+                if skips_on_device {
+                    let offset = staging + (1 + slot) * activation;
+                    scratch.copy_from_host_async(
+                        offset,
+                        bytemuck::cast_slice(&x),
+                        backend.compute_stream(),
+                    )?;
+                    backend.sync_compute()?;
+                } else {
+                    host_skips.resize(host_skips.len().max(slot + 1), Vec::new());
+                    host_skips[slot] = x.clone();
+                }
+                saved.push((to, slot));
+            }
+            Ok(())
+        })?;
+        let mut out = vec![0f32; x.len()];
+        self.scratch.copy_to_host_async(
+            staging,
+            bytemuck::cast_slice_mut(&mut out),
+            self.backend.compute_stream(),
+        )?;
+        self.backend.sync_compute()?;
+        // With no skip into the last block the workspace holds the result; otherwise the
+        // sum was made on the host after the upload.
+        Ok(
+            if self
+                .skips
+                .iter()
+                .any(|(_, to)| *to + 1 == self.block_bytes.len())
+            {
+                x
+            } else {
+                out
+            },
+        )
+    }
+
+    fn owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.streamer
+            .host_weight_owners()
+            .map(|owner| owner as Arc<dyn HostWeightOwner>)
+            .collect()
+    }
+}
+
+impl ParkableStage for SyntheticPort {
+    fn stage_name(&self) -> &str {
+        "synthetic port"
+    }
+    fn is_parked(&self) -> bool {
+        self.streamer.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.scratch.release()?;
+        self.streamer.park_to_pinned_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.streamer.resume_from_pinned_host(headroom_bytes)
+    }
+}
+
+/// Reaches the port a model type is, or wraps.
+trait Synthetic {
+    fn port(&self) -> &SyntheticPort;
+    fn port_mut(&mut self) -> &mut SyntheticPort;
+}
+
+impl Synthetic for SyntheticPort {
+    fn port(&self) -> &SyntheticPort {
+        self
+    }
+    fn port_mut(&mut self) -> &mut SyntheticPort {
+        self
+    }
+}
+
+/// The parts of the model contract that say nothing about memory.
+macro_rules! synthetic_model_contract {
+    () => {
+        fn family_kind(&self) -> DiffusionFamilyKind {
+            DiffusionFamilyKind::Flux1
+        }
+        fn media_descriptor(&self) -> FamilyMediaDescriptor {
+            FamilyMediaDescriptor::flux_mmdit()
+        }
+        fn backend(&self) -> &Arc<CudaBackend> {
+            &self.port().backend
+        }
+        fn in_channels(&self) -> usize {
+            4
+        }
+        fn out_channels(&self) -> usize {
+            4
+        }
+        fn context_dim(&self) -> usize {
+            1
+        }
+        fn patch_size(&self) -> usize {
+            1
+        }
+        fn num_resident_blocks(&self) -> usize {
+            self.port().streamer.num_resident()
+        }
+        fn total_blocks(&self) -> usize {
+            self.port().block_bytes.len()
+        }
+        fn mapped_vmm_bytes(&self) -> usize {
+            self.port().streamer.mapped_vmm_bytes() + self.port().scratch.mapped_bytes()
+        }
+        fn attach_adapter_hooks(&mut self, _: Vec<AdapterHookSpec>) -> Result<usize> {
+            bail!("the synthetic port takes no adapter hooks")
+        }
+        fn clear_adapter_hooks(&mut self) {}
+        fn attach_control_slots(&mut self, _: Vec<ControlSlotSpec>) -> Result<usize> {
+            bail!("the synthetic port takes no controls")
+        }
+        fn update_hook_step_scales(
+            &mut self,
+            _: f32,
+            _: f32,
+            _: usize,
+            _: Option<&[f32]>,
+        ) -> Result<u64> {
+            Ok(0)
+        }
+        fn set_window_plan_layers(&mut self, _: Vec<WindowPlanLayer>) {}
+        fn clear_window_plan(&mut self) {}
+        unsafe fn forward_raw_device(
+            &mut self,
+            _: *const c_void,
+            _: DType,
+            _: DiffusionTensorShape,
+            _: &[f32],
+            _: &DiffusionConditioning,
+            _: (f32, f32),
+            _: Option<(usize, usize)>,
+            _: *mut c_void,
+            _: DType,
+        ) -> Result<()> {
+            bail!("the synthetic port is driven from host latents")
+        }
+        fn forward_raw_host_f32(
+            &mut self,
+            x: &[f32],
+            shape: DiffusionTensorShape,
+            timesteps: &[f32],
+            _: &DiffusionConditioning,
+            _: (f32, f32),
+            _: Option<(usize, usize)>,
+        ) -> Result<Vec<f32>> {
+            ensure!(x.len() == shape.numel() && timesteps.len() == shape.b.max(1));
+            self.port_mut().forward(x, timesteps[0])
+        }
+    };
+}
+
+impl DiffusionModel for SyntheticPort {
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        match self.fault {
+            Fault::DeniesOwnership => Vec::new(),
+            _ => self.owners(),
+        }
+    }
+    fn leave_workspace_idle(&mut self) {
+        self.scratch.leave_idle();
+    }
+    synthetic_model_contract!();
+}
+
+/// The same port, saying nothing about its weights or its scratch. It compiles for as
+/// long as the model contract lets an implementor stay silent.
+struct SilentPort(SyntheticPort);
+
+impl ParkableStage for SilentPort {
+    fn stage_name(&self) -> &str {
+        "silent synthetic port"
+    }
+    fn is_parked(&self) -> bool {
+        self.0.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.0.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.0.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl Synthetic for SilentPort {
+    fn port(&self) -> &SyntheticPort {
+        &self.0
+    }
+    fn port_mut(&mut self) -> &mut SyntheticPort {
+        &mut self.0
+    }
+}
+
+impl DiffusionModel for SilentPort {
+    synthetic_model_contract!();
+}
+
+/// What the device pool and the host pool hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    device: [usize; 6],
+    device_spare: usize,
+    host: usize,
+    host_required: usize,
+}
+
+fn held(backend: &Arc<CudaBackend>) -> Held {
+    let device: PoolStats = backend.pool().stats();
+    let host = HostRamPool::global();
+    Held {
+        device: device.held,
+        device_spare: device.spare_bytes,
+        host: host.stats().held_host_bytes,
+        host_required: host.required_bytes(),
+    }
+}
+
+fn cpu(budget: usize) -> Arc<CudaBackend> {
+    CudaBackend::open_kind(BackendKind::Cpu, 0, budget).unwrap()
+}
+
+const UNEVEN: [usize; 5] = [3 * MIB, 9 * MIB, MIB, 6 * MIB, 2 * MIB];
+const SHAPE: DiffusionTensorShape = DiffusionTensorShape {
+    b: 1,
+    c: 4,
+    f: 1,
+    h: 8,
+    w: 8,
+};
+const SIGMAS: [f32; 4] = [1.0, 0.6, 0.3, 0.0];
+
+fn latent() -> Vec<f32> {
+    (0..SHAPE.numel())
+        .map(|i| (i as f32 * 0.37).sin())
+        .collect()
+}
+
+fn boxed(port: SyntheticPort) -> Result<Box<dyn DiffusionModel>> {
+    Ok(Box::new(port))
+}
+
+#[test]
+fn valid_port_of_uneven_blocks_is_accepted_and_accounts_for_every_byte() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("uneven", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut model = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "valid.uneven",
+            &[],
+            Fault::None,
+        )?)
+    })?;
+
+    // One pass computes what the checkpoint's bytes say, block by block.
+    let x = latent();
+    let cond = DiffusionConditioning::default();
+    let once = model.forward_raw_host_f32(&x, SHAPE, &[0.75], &cond, (0.0, 0.0), None)?;
+    assert_eq!(once, expected_forward(&checkpoint.blocks, &[], &x, 0.75));
+
+    let sampled = managed::sample(Some(&grant), &mut *model, &x, SHAPE, &SIGMAS)?;
+    assert_eq!(sampled.len(), x.len());
+    assert!(sampled.iter().all(|v| v.is_finite()));
+
+    // Every host byte the load added belongs to an owner the port named, and no device
+    // byte was taken without saying what for.
+    let owners = model.host_weight_owners();
+    assert!(!owners.is_empty());
+    let owned: usize = owners.iter().map(|owner| owner.held_host_bytes()).sum();
+    let during = held(&backend);
+    assert_eq!(during.host - before.host, owned);
+    assert_eq!(
+        during.device[PoolUse::Unclassified as usize],
+        before.device[PoolUse::Unclassified as usize]
+    );
+
+    // Idle, its scratch can give way; unloaded, nothing of it is left.
+    model.leave_workspace_idle();
+    drop(owners);
+    drop(model);
+    grant.end();
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+#[test]
+fn valid_port_demand_is_known_from_its_layout_before_it_loads() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("demand", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let predicted = managed::predicted_host_weight_bytes(&backend, &UNEVEN);
+
+    let grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut model = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "valid.demand",
+            &[],
+            Fault::None,
+        )?)
+    })?;
+    managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS)?;
+    let observed = held(&backend).host - before.host;
+    assert!(observed >= checkpoint.weight_bytes());
+    assert_eq!(
+        predicted,
+        Some(observed),
+        "the runtime held {observed} host bytes for blocks of {UNEVEN:?} and could not say so beforehand"
+    );
+    Ok(())
+}
+
+/// Runs a deliberately incomplete load or call and returns its error, having checked
+/// that nothing it took is still held.
+fn refused<T>(
+    backend: &Arc<CudaBackend>,
+    before: Held,
+    what: &str,
+    outcome: Result<T>,
+) -> anyhow::Error {
+    let after = held(backend);
+    match outcome {
+        Ok(_) => panic!("{what} was accepted; pools went from {before:?} to {after:?}"),
+        Err(error) => {
+            assert_eq!(
+                after, before,
+                "{what} was refused only after memory was taken: {error:#}"
+            );
+            error
+        }
+    }
+}
+
+#[test]
+fn bad_port_without_an_admission_is_refused_before_it_loads() {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("unadmitted", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let outcome = managed::load(None, || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "bad.unadmitted",
+            &[],
+            Fault::None,
+        )?)
+    });
+    refused(&backend, before, "a load with no admission", outcome);
+}
+
+#[test]
+fn bad_port_on_an_ended_grant_is_refused_before_it_loads() {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("stale", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    grant.end();
+    assert_eq!(held(&backend), before);
+    let outcome = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "bad.stale",
+            &[],
+            Fault::None,
+        )?)
+    });
+    refused(
+        &backend,
+        before,
+        "a load on a grant that had ended",
+        outcome,
+    );
+}
+
+#[test]
+fn bad_port_run_after_its_grant_ended_is_refused() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("stale-run", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut model = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "bad.stale-run",
+            &[],
+            Fault::None,
+        )?)
+    })?;
+    managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS)?;
+    model.leave_workspace_idle();
+    grant.end();
+    let before = held(&backend);
+    let outcome = managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS);
+    refused(
+        &backend,
+        before,
+        "a call on a grant that had ended",
+        outcome,
+    );
+    Ok(())
+}
+
+#[test]
+fn bad_port_that_states_no_weight_owners_is_refused() {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("unowned", &UNEVEN);
+    for silent in [true, false] {
+        let backend = cpu(64 * MIB);
+        let before = held(&backend);
+        let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+        let outcome = managed::load(Some(&grant), || {
+            let fault = if silent {
+                Fault::None
+            } else {
+                Fault::DeniesOwnership
+            };
+            let port = SyntheticPort::load(&backend, &checkpoint, "bad.unowned", &[], fault)?;
+            Ok(if silent {
+                Box::new(SilentPort(port)) as Box<dyn DiffusionModel>
+            } else {
+                Box::new(port)
+            })
+        })
+        .and_then(|mut model| {
+            let sampled = managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS)?;
+            // Accepted: say what it held unowned before it is dropped.
+            let unowned = held(&backend).host - before.host;
+            Ok((sampled, unowned))
+        });
+        grant.end();
+        let what = if silent {
+            "a port that inherits an empty list of weight owners"
+        } else {
+            "a port that states an empty list of weight owners while it holds weights"
+        };
+        match outcome {
+            Ok((_, unowned)) => {
+                panic!("{what} was accepted and ran with {unowned} host bytes no owner answers for")
+            }
+            Err(_) => assert_eq!(held(&backend), before, "{what} left memory behind"),
+        }
+    }
+}
+
+#[test]
+fn bad_port_that_allocates_past_the_workspace_is_refused() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("direct", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut model = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            "bad.direct",
+            &[],
+            Fault::AllocatesDirectly,
+        )?)
+    })?;
+    let before = held(&backend);
+    let outcome = managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS);
+    let unclassified = held(&backend).device[PoolUse::Unclassified as usize]
+        - before.device[PoolUse::Unclassified as usize];
+    assert!(
+        outcome.is_err() && unclassified == 0,
+        "a port took {unclassified} device bytes with no stated use during a managed call, which {}",
+        if outcome.is_ok() { "succeeded" } else { "failed only afterwards" }
+    );
+    Ok(())
+}
+
+/// A port whose only scratch layout is one block larger than the device grant.
+fn starved(name: &str) -> Result<(Checkpoint, Arc<CudaBackend>, Box<dyn DiffusionModel>)> {
+    let checkpoint = Checkpoint::write(name, &UNEVEN);
+    // The scratch needs the largest block and one activation; this is one mebibyte short.
+    let backend = cpu(8 * MIB);
+    let grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let model = managed::load(Some(&grant), || {
+        boxed(SyntheticPort::load(
+            &backend,
+            &checkpoint,
+            name,
+            &[],
+            Fault::None,
+        )?)
+    })?;
+    Ok((checkpoint, backend, model))
+}
+
+#[test]
+fn valid_port_with_too_small_a_device_grant_fails_cleanly_and_recovers() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let (checkpoint, backend, mut model) = starved("valid.starved")?;
+    let x = latent();
+    let cond = DiffusionConditioning::default();
+    let before = held(&backend);
+    model
+        .forward_raw_host_f32(&x, SHAPE, &[0.75], &cond, (0.0, 0.0), None)
+        .expect_err("a pass ran in less device memory than its only layout needs");
+    assert_eq!(held(&backend), before, "a refused pass left memory behind");
+
+    // The same port runs once the device has the room, and computes the same as ever.
+    backend.set_budget_bytes(64 * MIB);
+    let out = model.forward_raw_host_f32(&x, SHAPE, &[0.75], &cond, (0.0, 0.0), None)?;
+    assert_eq!(out, expected_forward(&checkpoint.blocks, &[], &x, 0.75));
+    Ok(())
+}
+
+#[test]
+fn valid_port_with_too_small_a_device_grant_is_refused_by_the_pool_as_out_of_room() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let (_checkpoint, backend, mut model) = starved("valid.starved-typed")?;
+    let cond = DiffusionConditioning::default();
+    let refusals = backend.pool().stats().refused;
+    let error = model
+        .forward_raw_host_f32(&latent(), SHAPE, &[0.75], &cond, (0.0, 0.0), None)
+        .expect_err("a pass ran in less device memory than its only layout needs");
+    // Work with a smaller layout left falls through to it only on this error, so a
+    // backend that refuses with any other never reaches the layout that fits.
+    assert!(
+        error.chain().any(|cause| cause.is::<DeviceMemoryRefused>()),
+        "the device had no room, and the pool reported a failed call instead: {error:#}"
+    );
+    assert_eq!(backend.pool().stats().refused, refusals + 1);
+    Ok(())
+}
