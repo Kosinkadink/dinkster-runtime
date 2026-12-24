@@ -110,49 +110,168 @@ fn a_live_grant_loads_only_what_its_call_declared() {
     }
 }
 
-/// What each load without a grant that is handed `backend` says of a checkpoint that is
-/// not there.
-unsafe fn loads_without_a_grant(backend: *const DkBackendHandle, path: *const c_char) -> Vec<String> {
+// Loads of modules the crate does not open to Rust, declared as a C caller declares
+// them.
+#[allow(improper_ctypes)]
+extern "C" {
+    fn dk_flux_sampler_create(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+    ) -> *mut DkDiffusionHandle;
+    fn dk_flux_text_encoder_create(
+        backend: *const DkBackendHandle,
+        clip_checkpoint: *const c_char,
+        t5_checkpoint: *const c_char,
+    ) -> *mut std::ffi::c_void;
+    fn dk_mgpu_diffusion_engine_create_with_adapters(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+        adapters: *const c_char,
+    ) -> *mut DkDiffusionHandle;
+    fn dk_block_graph_create(
+        backend: *const DkBackendHandle,
+        graph: *const c_char,
+        checkpoint: *const c_char,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// What each export that opens weights without a grant on a backend it is handed says
+/// of a checkpoint that is not there, by export name: the forms without a grant of the
+/// stages a call can run under one, the older entry points of Flux.1 and MiniMax H3, and
+/// the families that have no managed form.
+unsafe fn loads_without_a_grant(
+    backend: *const DkBackendHandle,
+    path: *const c_char,
+) -> Vec<(&'static str, String)> {
+    let (empty, mode) = (CString::new("[]").unwrap(), CString::new("tp").unwrap());
+    let null = std::ptr::null();
+    let text = [0.0f32; 1];
+    let (mut bytes, mut pixels, mut rows) = ([0u8; 1], [0.0f32; 1], 0usize);
     let mut said = Vec::new();
-    let mut note = |loaded: bool| {
-        assert!(!loaded);
-        said.push(last_error());
+    let mut note = |name: &'static str, loaded: bool| {
+        assert!(!loaded, "{name} loaded a checkpoint that is not there");
+        said.push((name, last_error()));
     };
-    note(!dk_vae_engine_create(backend, path).is_null());
-    note(!dk_qwen3vl_encoder_create(backend, path).is_null());
-    note(!dk_minimax_audio_vae_create(backend, path).is_null());
-    note(!dk_minimax_video_vae_create(backend, path).is_null());
-    note(!dk_h3_frame_encoder_create(backend, path).is_null());
-    note(!dk_clip_text_engine_create(backend, path).is_null());
-    note(!dk_t5_encoder_create(backend, path).is_null());
-    note(!dk_flux_engine_create(backend, path).is_null());
-    note(!dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null());
+    // The forms without a grant of what a managed call loads.
+    note("dk_vae_engine_create", !dk_vae_engine_create(backend, path).is_null());
+    note("dk_qwen3vl_encoder_create", !dk_qwen3vl_encoder_create(backend, path).is_null());
+    note("dk_minimax_audio_vae_create", !dk_minimax_audio_vae_create(backend, path).is_null());
+    note("dk_minimax_video_vae_create", !dk_minimax_video_vae_create(backend, path).is_null());
+    note("dk_h3_frame_encoder_create", !dk_h3_frame_encoder_create(backend, path).is_null());
+    note("dk_flux_sampler_create", !dk_flux_sampler_create(&backend, 1, path).is_null());
+    note("dk_flux_text_encoder_create", !dk_flux_text_encoder_create(backend, path, path).is_null());
+    note(
+        "dk_mgpu_diffusion_engine_create_with_adapters",
+        !dk_mgpu_diffusion_engine_create_with_adapters(&backend, 1, path, empty.as_ptr()).is_null(),
+    );
+    // The older entry points of Flux.1 and MiniMax H3.
+    note("dk_flux_engine_create", !dk_flux_engine_create(backend, path).is_null());
+    note(
+        "dk_mgpu_flux_engine_create_on_backends",
+        !dk_mgpu_flux_engine_create_on_backends(&backend, 1, path).is_null(),
+    );
+    note("dk_clip_text_engine_create", !dk_clip_text_engine_create(backend, path).is_null());
+    note("dk_t5_encoder_create", !dk_t5_encoder_create(backend, path).is_null());
+    note(
+        "dk_h3_engine_create",
+        !dk_h3_engine_create(backend, path, null, 0.0, 0, 0, 0, null, std::ptr::null(), 0, 0).is_null(),
+    );
+    note(
+        "dk_h3_refine_text_standalone",
+        dk_h3_refine_text_standalone(backend, path, null, 0.0, text.as_ptr(), 0, bytes.as_mut_ptr()) == 0,
+    );
+    note(
+        "dk_h3_refine_text_with_hooks",
+        dk_h3_refine_text_with_hooks(backend, path, null, text.as_ptr(), 0, bytes.as_mut_ptr()) == 0,
+    );
+    note(
+        "dk_minimax_image_vae_decode_f32",
+        dk_minimax_image_vae_decode_f32(backend, path, text.as_ptr(), 0, 0, 0, pixels.as_mut_ptr(), 0) == 0,
+    );
+    // Families that have no managed form.
+    note("dk_block_graph_create", !dk_block_graph_create(backend, empty.as_ptr(), path).is_null());
+    note("dk_unet_engine_create", !dk_unet_engine_create(backend, path).is_null());
+    note("dk_wan_engine_create", !dk_wan_engine_create(backend, path).is_null());
+    note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
+    note(
+        "dk_mgpu_wan_engine_create_on_backends",
+        !dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null(),
+    );
+    note("dk_ltx2_engine_create", !dk_ltx2_engine_create(backend, path, 0, 0, 0, null).is_null());
+    note(
+        "dk_ltx2_preprocess_text_standalone",
+        dk_ltx2_preprocess_text_standalone(
+            backend,
+            path,
+            text.as_ptr(),
+            0,
+            bytes.as_mut_ptr(),
+            bytes.as_mut_ptr(),
+            &mut rows,
+        ) == 0,
+    );
+    note("dk_llm_engine_create", !dk_llm_engine_create(backend, path, 0, 0, 0.0).is_null());
+    note(
+        "dk_llm_engine_create_on_backends",
+        !dk_llm_engine_create_on_backends(&backend, 1, mode.as_ptr(), path, 0, 0, 0.0).is_null(),
+    );
+    note("dk_nextdit_engine_create", !dk_nextdit_engine_create(backend, path).is_null());
+    note("dk_qwen_image_engine_create", !dk_qwen_image_engine_create(backend, path).is_null());
     said
 }
 
-/// What each load that opens backends of its own says of a checkpoint that is not there.
-unsafe fn loads_on_their_own_backends(path: *const c_char) -> Vec<String> {
-    let mode = CString::new("tp").unwrap();
+/// What each load that is handed no backend says: the ones that open backends of their
+/// own, of a checkpoint that is not there, and the ones that add weights to an engine
+/// loaded without a grant, of an engine that is not there.
+unsafe fn loads_on_their_own_backends(path: *const c_char) -> Vec<(&'static str, String)> {
+    let (empty, mode) = (CString::new("[]").unwrap(), CString::new("tp").unwrap());
+    let (null, matched) = (std::ptr::null(), std::ptr::null_mut());
     let mut said = Vec::new();
-    let mut note = |loaded: bool| {
-        assert!(!loaded);
-        said.push(last_error());
+    let mut note = |name: &'static str, loaded: bool| {
+        assert!(!loaded, "{name} loaded what is not there");
+        said.push((name, last_error()));
     };
-    note(!dk_mgpu_flux_engine_create(1, BUDGET, path).is_null());
-    note(!dk_mgpu_wan_engine_create(1, BUDGET, path).is_null());
-    note(!dk_mgpu_llm_engine_create(1, BUDGET, mode.as_ptr(), path, 0, 0).is_null());
+    note("dk_mgpu_flux_engine_create", !dk_mgpu_flux_engine_create(1, BUDGET, path).is_null());
+    note("dk_mgpu_wan_engine_create", !dk_mgpu_wan_engine_create(1, BUDGET, path).is_null());
+    note(
+        "dk_mgpu_llm_engine_create",
+        !dk_mgpu_llm_engine_create(1, BUDGET, mode.as_ptr(), path, 0, 0).is_null(),
+    );
+    use std::ptr::null_mut as none;
+    note(
+        "dk_unet_attach_animatediff",
+        dk_unet_attach_animatediff(none(), path, 8, 1.0, 1.0, 0, 0, 0, null, null, 0) == 0,
+    );
+    note("dk_h3_attach_adapter_hooks", dk_h3_attach_adapter_hooks(none(), empty.as_ptr(), matched) == 0);
+    note("dk_unet_attach_adapter_hooks", dk_unet_attach_adapter_hooks(none(), empty.as_ptr(), matched) == 0);
+    note("dk_flux_attach_adapter_hooks", dk_flux_attach_adapter_hooks(none(), empty.as_ptr(), matched) == 0);
+    note("dk_wan_attach_adapter_hooks", dk_wan_attach_adapter_hooks(none(), empty.as_ptr(), matched) == 0);
+    note(
+        "dk_h3_set_static_lora_merge",
+        dk_h3_set_static_lora_merge(none(), mode.as_ptr(), empty.as_ptr(), matched) == 0,
+    );
     said
 }
 
 const MANAGED_DEVICE: &str = "under managed execution: this load carries no grant";
 const MANAGED_CALL_OPEN: &str = "while a managed call is open: this load carries no grant";
 
-fn all(said: &[String], refusal: &str) -> bool {
-    said.iter().all(|said| said.contains(refusal))
+/// Fails unless every load was refused with `refusal`, naming the ones that were not.
+#[track_caller]
+fn all(said: &[(&'static str, String)], refusal: &str) -> bool {
+    let others: Vec<_> = said.iter().filter(|(_, said)| !said.contains(refusal)).collect();
+    assert!(others.is_empty(), "not refused with {refusal:?}: {others:#?}");
+    true
 }
 
-fn none(said: &[String]) -> bool {
-    !said.iter().any(|said| said.contains("this load carries no grant"))
+/// Fails if a load was refused for want of a grant, naming the ones that were.
+#[track_caller]
+fn none(said: &[(&'static str, String)]) -> bool {
+    let refused: Vec<_> = said.iter().filter(|(_, said)| said.contains("grant")).collect();
+    assert!(refused.is_empty(), "refused for want of a grant: {refused:#?}");
+    true
 }
 
 #[test]
@@ -207,6 +326,29 @@ fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() 
         // the backend that already serves loads without a grant, one nothing has used,
         // and the backends a load would open for itself.
         let grant = open("[]");
+        // These are all the loads without a grant, and the managed loads are all that
+        // stand in their place.
+        let name = |(name, _): &(&'static str, String)| *name;
+        let mut called: Vec<_> = loads_without_a_grant(own, path).iter().map(name).collect();
+        called.extend(loads_on_their_own_backends(path).iter().map(name));
+        called.sort_unstable();
+        let mut listed: Vec<_> = LOADS_WITHOUT_A_GRANT.iter().map(|(name, _)| *name).collect();
+        listed.sort_unstable();
+        assert_eq!(called, listed);
+        let mut managed: Vec<_> = managed_loads(grant, own, path)
+            .iter()
+            .map(|(stage, ..)| format!("dk_managed_{stage}_create"))
+            .collect();
+        managed.sort_unstable();
+        let mut in_their_place: Vec<_> = LOADS_WITHOUT_A_GRANT
+            .iter()
+            .filter_map(|(_, form)| match form {
+                ManagedForm::Export(name) => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
+        in_their_place.sort_unstable();
+        assert_eq!(managed, in_their_place);
         assert!(all(&loads_without_a_grant(own, path), MANAGED_CALL_OPEN));
         assert!(all(&loads_without_a_grant(fresh, path), MANAGED_CALL_OPEN));
         assert!(all(&loads_on_their_own_backends(path), MANAGED_CALL_OPEN));
@@ -227,6 +369,7 @@ fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() 
 }
 
 mod support;
+use support::ungranted::{ManagedForm, LOADS_WITHOUT_A_GRANT};
 
 // An export of a module the crate does not open to Rust, declared as a C caller declares
 // it.
