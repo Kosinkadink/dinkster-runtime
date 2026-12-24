@@ -286,6 +286,18 @@ unsafe fn decode_device(
     judged(status, image)
 }
 
+/// `handle` for one call under `grant`: the grant is bound to it on this thread, as every
+/// managed call binds before it runs. A binding starts one call.
+unsafe fn under(grant: u64, handle: *mut DkVaeEngineHandle) -> *mut DkVaeEngineHandle {
+    assert_eq!(
+        dk_managed_vae_engine_bind(grant, handle),
+        0,
+        "{}",
+        last_error()
+    );
+    handle
+}
+
 /// The exports that decode on `backend`.
 unsafe fn decodes(backend: *const DkBackendHandle) -> Vec<(&'static str, Decode)> {
     let mut exports: Vec<(&str, Decode)> = vec![("dk_flux_vae_decode_f32", decode_host)];
@@ -324,44 +336,39 @@ unsafe fn a_decoder_is_held_to_what_its_call_declared(path: &std::path::Path, si
     let small = open_on(&call(1, side), backend, GRANTED);
     let handle = dk_managed_vae_engine_create(small, backend, checkpoint.as_ptr());
     assert!(!handle.is_null(), "{}", last_error());
-    let mut refuses_the_larger = |when: &str| {
+    let mut refuses_the_larger = |grant: u64, when: &str| {
         for (export, decode) in &exports {
-            let declared = decode(handle, 1, side)
+            let declared = decode(under(grant, handle), 1, side)
                 .unwrap_or_else(|error| panic!("{export} of the declared latent {when}: {error}"));
             for (what, n, side) in larger {
+                let bound = under(grant, handle);
                 let before = held();
-                let outcome = decode(handle, n, side);
+                let outcome = decode(bound, n, side);
                 judge.larger(
                     format!("{export} decoded {what} for a call that declared one, {when}"),
                     outcome,
                     [before, held()],
                 );
             }
-            let after = decode(handle, 1, side)
+            let after = decode(under(grant, handle), 1, side)
                 .unwrap_or_else(|error| panic!("{export} of the declared latent again: {error}"));
             assert!(
                 after == declared,
                 "{export} decodes differently after the larger decodes"
             );
-            decode(handle, 1, side / 2).unwrap_or_else(|error| {
+            decode(under(grant, handle), 1, side / 2).unwrap_or_else(|error| {
                 panic!("{export} of a latent of half the declared side: {error}")
             });
         }
     };
-    refuses_the_larger("under the grant the decoder was loaded with");
+    refuses_the_larger(small, "under the grant the decoder was loaded with");
     dk_managed_grant_close(small);
 
     // A call that declares the larger decodes runs them on the same handle.
     for (_, n, side) in larger {
         let large = open_on(&call(n, side), backend, GRANTED);
-        assert_eq!(
-            dk_managed_vae_engine_bind(large, handle),
-            0,
-            "{}",
-            last_error()
-        );
         for (export, decode) in &exports {
-            decode(handle, n, side).unwrap_or_else(|error| {
+            decode(under(large, handle), n, side).unwrap_or_else(|error| {
                 panic!("{export} of the [{n}, {side}, {side}] its call declared: {error}")
             });
         }
@@ -369,13 +376,7 @@ unsafe fn a_decoder_is_held_to_what_its_call_declared(path: &std::path::Path, si
     }
 
     let small = open_on(&call(1, side), backend, GRANTED);
-    assert_eq!(
-        dk_managed_vae_engine_bind(small, handle),
-        0,
-        "{}",
-        last_error()
-    );
-    refuses_the_larger("bound after calls that declared more");
+    refuses_the_larger(small, "bound after calls that declared more");
     dk_managed_grant_close(small);
 
     dk_vae_engine_destroy(handle);
@@ -463,9 +464,11 @@ fn an_encode_on_a_decoder_whose_call_declared_only_a_decode_is_refused() {
         );
         let handle = dk_managed_vae_engine_create(grant, backend, checkpoint.as_ptr());
         assert!(!handle.is_null(), "{}", last_error());
-        decode_host(handle, 1, 4).unwrap_or_else(|error| panic!("the declared decode: {error}"));
+        decode_host(under(grant, handle), 1, 4)
+            .unwrap_or_else(|error| panic!("the declared decode: {error}"));
+        let bound = under(grant, handle);
         let before = held();
-        let outcome = encode(handle);
+        let outcome = encode(bound);
         if let Ok(latent) = &outcome {
             assert!(
                 *latent == expected,
@@ -478,7 +481,7 @@ fn an_encode_on_a_decoder_whose_call_declared_only_a_decode_is_refused() {
             outcome,
             [before, held()],
         );
-        decode_host(handle, 1, 4)
+        decode_host(under(grant, handle), 1, 4)
             .unwrap_or_else(|error| panic!("the declared decode, again: {error}"));
         dk_managed_grant_close(grant);
         dk_vae_engine_destroy(handle);
@@ -519,12 +522,13 @@ fn a_decoder_is_held_to_the_declaration_of_its_own_checkpoint() {
         let (on_small, on_large) = (load(&small), load(&large));
         for (export, decode) in decodes(backend) {
             for (handle, side) in [(on_small, 8), (on_large, 16)] {
-                decode(handle, 1, side).unwrap_or_else(|error| {
+                decode(under(grant, handle), 1, side).unwrap_or_else(|error| {
                     panic!("{export} of the latent declared for its decoder: {error}")
                 });
             }
+            let bound = under(grant, on_small);
             let before = held();
-            let outcome = decode(on_small, 1, 16);
+            let outcome = decode(bound, 1, 16);
             judge.larger(
                 format!(
                     "{export} decoded on the decoder declared for 8 by 8 the 16 by 16 latent \
@@ -728,14 +732,17 @@ fn the_hint_channels_a_call_declares_are_host_bytes_of_its_admission() {
 /// What the sample export said to control hints of `channels` channels each, one for
 /// every entry, for a video of `latent` frames, height and width, on a sampler whose
 /// grant declared the patch at `patch`. The prompt is empty, so a call that gets past
-/// its controls stops at its conditioning, before it samples.
+/// its controls stops at its conditioning, before it samples. `grant` is the call's,
+/// bound to the sampler for this one sample as every managed call binds, or 0 to bind
+/// none.
 unsafe fn sample_with_hints(
+    grant: u64,
     handle: *mut DkDiffusionHandle,
     patch: &CStr,
     channels: &[usize],
     latent: [usize; 3],
 ) -> String {
-    sample(handle, patch, channels, latent, "")
+    sample(grant, handle, patch, channels, latent, "")
 }
 
 /// Context windows of three latent frames that overlap by one, as the sample export
@@ -745,12 +752,16 @@ const WINDOWS: &str = r#"{"temporal": {"schedule": "standard_static", "fuse_meth
 /// `sample_with_hints` for a call sampled in the context windows `windows` describes,
 /// or whole when it is empty.
 unsafe fn sample(
+    grant: u64,
     handle: *mut DkDiffusionHandle,
     patch: &CStr,
     channels: &[usize],
     [frames, height, width]: [usize; 3],
     windows: &str,
 ) -> String {
+    if grant != 0 && dk_managed_diffusion_bind(grant, handle) != 0 {
+        return last_error();
+    }
     let hints: Vec<Vec<f32>> = channels
         .iter()
         .map(|channels| vec![0.0f32; channels * frames * height * width])
@@ -821,8 +832,13 @@ unsafe fn sample(
     last_error()
 }
 
-/// The error of a call that got past its controls: its empty prompt.
-const PAST_THE_CONTROLS: &str = "Expected nonempty text rows";
+/// Whether a call got past its controls and stopped at its conditioning: the sampler
+/// was handed an empty prompt, which is not the conditioning a grant declares and is
+/// not a prompt to import either.
+fn past_the_controls(said: &str) -> bool {
+    said.contains("Expected nonempty text rows")
+        || said.contains("The call declared conditioning of")
+}
 
 /// A MiniMax H3 fixture named by the environment, and the budget of the device it loads
 /// on.
@@ -885,19 +901,16 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
         );
         assert!(!handle.is_null(), "{}", last_error());
         let host = HostRamPool::global().held_bytes();
-        let said = sample_with_hints(handle, &patch_path, &[24], LATENT);
-        assert!(
-            said.contains(PAST_THE_CONTROLS),
-            "the declared hint: {said}"
-        );
+        let said = sample_with_hints(narrow, handle, &patch_path, &[24], LATENT);
+        assert!(past_the_controls(&said), "the declared hint: {said}");
         // Each call below samples what its grant named, so that only its hints are more
         // than it declared. The call with a hint for 9 frames names a sample of 9 frames
         // and declares, like the others, one hint for 5.
         const LONGER: [usize; 3] = [9, 30, 52];
-        let judge = |what: &str, channels: &[usize], latent: [usize; 3]| -> Vec<String> {
+        let judge = |grant: u64, what: &str, channels: &[usize], latent: [usize; 3]| {
             let mut wrong = Vec::new();
-            let said = sample_with_hints(handle, &patch_path, channels, latent);
-            if said.contains(PAST_THE_CONTROLS) {
+            let said = sample_with_hints(grant, handle, &patch_path, channels, latent);
+            if past_the_controls(&said) {
                 wrong.push(format!(
                     "{what} for a call that declared one hint of 24 channels and 5 frames"
                 ));
@@ -911,10 +924,10 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
             }
             wrong
         };
-        accepted.extend(judge("a hint of 49 channels", &[49], LATENT));
-        accepted.extend(judge("two hints", &[24, 24], LATENT));
+        accepted.extend(judge(narrow, "a hint of 49 channels", &[49], LATENT));
+        accepted.extend(judge(narrow, "two hints", &[24, 24], LATENT));
         // A sample the call did not name is refused as that, whatever its hints.
-        let said = sample_with_hints(handle, &patch_path, &[24], LONGER);
+        let said = sample_with_hints(narrow, handle, &patch_path, &[24], LONGER);
         if !about_the_sample(&said) {
             accepted.push(format!(
                 "a sample of 9 frames for a call that named 5 was not refused for the sample: \
@@ -927,7 +940,7 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
         let bound = dk_managed_diffusion_bind(longer, handle);
         let said = last_error();
         if bound == 0 {
-            accepted.extend(judge("a hint for 9 frames", &[24], LONGER));
+            accepted.extend(judge(longer, "a hint for 9 frames", &[24], LONGER));
         }
         dk_managed_grant_close(longer);
         assert_eq!(bound, 0, "{said}");
@@ -941,9 +954,9 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
                 "{}",
                 last_error()
             );
-            let said = sample_with_hints(handle, &patch_path, channels, LATENT);
+            let said = sample_with_hints(grant, handle, &patch_path, channels, LATENT);
             assert!(
-                said.contains(PAST_THE_CONTROLS),
+                past_the_controls(&said),
                 "the declared hints of {channels:?} channels: {said}"
             );
             dk_managed_grant_close(grant);
@@ -990,14 +1003,11 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
         );
         assert!(!handle.is_null(), "{}", last_error());
         let host = HostRamPool::global().held_bytes();
-        let said = sample(handle, &patch_path, &[24], LATENT, "");
-        assert!(
-            said.contains(PAST_THE_CONTROLS),
-            "the declared sample: {said}"
-        );
+        let said = sample(whole, handle, &patch_path, &[24], LATENT, "");
+        assert!(past_the_controls(&said), "the declared sample: {said}");
         for (what, channels) in [("with its control", &[24][..]), ("with no control", &[])] {
-            let said = sample(handle, &patch_path, channels, LATENT, WINDOWS);
-            if said.contains(PAST_THE_CONTROLS) {
+            let said = sample(whole, handle, &patch_path, channels, LATENT, WINDOWS);
+            if past_the_controls(&said) {
                 accepted.push(format!(
                     "a sample in context windows {what} for a call that declared none"
                 ));
@@ -1022,11 +1032,8 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
             "{}",
             last_error()
         );
-        let said = sample(handle, &patch_path, &[24], LATENT, WINDOWS);
-        assert!(
-            said.contains(PAST_THE_CONTROLS),
-            "the declared windows: {said}"
-        );
+        let said = sample(windowed, handle, &patch_path, &[24], LATENT, WINDOWS);
+        assert!(past_the_controls(&said), "the declared windows: {said}");
         dk_managed_grant_close(windowed);
 
         dk_mgpu_diffusion_engine_destroy(handle);
@@ -1068,10 +1075,14 @@ unsafe fn an_h3_decoder_is_held_to_what_its_call_declared<H>(
     let handle = load(grant, backend);
     assert!(!handle.is_null(), "{}", last_error());
     let exports = decodes(backend);
+    // A binding starts one decode, so the call binds its grant before each.
+    let bound = |grant: u64| assert_eq!(bind(grant, handle), 0, "{}", last_error());
     for (export, decode) in &exports {
         let decode: H3Decode<H> = decode;
+        bound(grant);
         decode(handle, small)
             .unwrap_or_else(|error| panic!("{export} of what was declared: {error}"));
+        bound(grant);
         let before = held();
         let outcome = decode(handle, large);
         judge.larger(
@@ -1079,14 +1090,15 @@ unsafe fn an_h3_decoder_is_held_to_what_its_call_declared<H>(
             outcome,
             [before, held()],
         );
+        bound(grant);
         decode(handle, small)
             .unwrap_or_else(|error| panic!("{export} of what was declared, again: {error}"));
     }
     dk_managed_grant_close(grant);
 
     let grant = open_on(&declares(large), backend, budget);
-    assert_eq!(bind(grant, handle), 0, "{}", last_error());
     for (export, decode) in &exports {
+        bound(grant);
         decode(handle, large)
             .unwrap_or_else(|error| panic!("{export} of the {large} its call declared: {error}"));
     }
@@ -1230,6 +1242,6 @@ fn an_h3_audio_decode_longer_than_the_call_declared_is_refused_before_it_takes_m
 /// says so, whatever else it was handed.
 #[test]
 fn the_sample_export_is_declared_as_the_runtime_exports_it() {
-    let said = unsafe { sample_with_hints(std::ptr::null_mut(), &c("patch"), &[24], [1, 2, 2]) };
+    let said = unsafe { sample_with_hints(0, std::ptr::null_mut(), &c("patch"), &[24], [1, 2, 2]) };
     assert!(said.contains("Null diffusion handle"), "{said}");
 }
