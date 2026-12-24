@@ -153,12 +153,54 @@ mod managed {
         ranks[0].host_weight_owners()
     }
 
+    /// Admits a call that runs the weights in `checkpoints` on `backend`, and no others.
+    pub fn admit_weights(backend: &Arc<CudaBackend>, checkpoints: &[&std::path::Path]) -> Grant {
+        let bytes = checkpoints
+            .iter()
+            .map(|path| std::fs::metadata(path).map_or(0, |file| file.len() as usize))
+            .sum();
+        admit(backend, bytes)
+    }
+
+    /// What a port type says of the memory it holds, as a managed entry knows it of a
+    /// family before it reads a weight.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Declares {
+        /// States its host weight owners and its idle scratch.
+        Resources,
+        /// States neither.
+        Nothing,
+    }
+
     /// Loads a port for the call `grant` admitted.
     pub fn load(
+        grant: Option<&Grant>,
+        build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
+    ) -> Result<Box<dyn DiffusionModel>> {
+        load_as(grant, Declares::Resources, build)
+    }
+
+    /// Loads a port of a type that declares `declares` for the call `grant` admitted.
+    pub fn load_as(
         _grant: Option<&Grant>,
+        _declares: Declares,
         build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
     ) -> Result<Box<dyn DiffusionModel>> {
         build()
+    }
+
+    /// Loads a port through the entry that asks for no grant, for callers that manage
+    /// their own device.
+    pub fn load_ungranted(
+        build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
+    ) -> Result<Box<dyn DiffusionModel>> {
+        build()
+    }
+
+    /// Hands a loaded port to the call `grant` admitted, which must have named its
+    /// weights. Nothing ties a loaded model to a grant today, so there is nothing to do.
+    pub fn rebind(_grant: &Grant, _model: &mut dyn DiffusionModel) -> Result<()> {
+        Ok(())
     }
 
     /// Samples `latent` on a loaded port for the call `grant` admitted.
@@ -881,8 +923,24 @@ fn valid_port_demand_is_known_from_its_layout_before_it_loads() -> Result<()> {
     Ok(())
 }
 
-/// Runs a deliberately incomplete load or call and returns its error, having checked
-/// that nothing it took is still held.
+/// What the pools hold before a call that must be refused, with their peaks set to it, so
+/// that memory taken and given back during the call shows afterwards.
+fn watch(backend: &Arc<CudaBackend>) -> Held {
+    HostRamPool::global().reset_stats();
+    backend.reset_peak_stats();
+    held(backend)
+}
+
+/// Whether the call that ran since `watch` returned `before` took no memory at all, on
+/// the device or on the host, even for a moment.
+fn untouched(backend: &Arc<CudaBackend>, before: Held) -> bool {
+    held(backend) == before
+        && backend.peak_vram_bytes() == backend.allocated_vram_bytes()
+        && HostRamPool::global().stats().peak_held_host_bytes == before.host
+}
+
+/// Takes the outcome of a deliberately incomplete load or call made since `watch`
+/// returned `before`, and returns its error, having checked that it took nothing.
 fn refused<T>(
     backend: &Arc<CudaBackend>,
     before: Held,
@@ -893,12 +951,32 @@ fn refused<T>(
     match outcome {
         Ok(_) => panic!("{what} was accepted; pools went from {before:?} to {after:?}"),
         Err(error) => {
-            assert_eq!(
-                after, before,
-                "{what} was refused only after memory was taken: {error:#}"
+            assert!(
+                untouched(backend, before),
+                "{what} was refused only after memory was taken: {error:#}; pools went from \
+                 {before:?} to {after:?}, with a host peak of {} bytes",
+                HostRamPool::global().stats().peak_held_host_bytes
             );
             error
         }
+    }
+}
+
+/// Puts a call that must be refused to the runtime: one that is accepted is added to
+/// `accepted`, and one that is refused must have taken nothing.
+fn challenge<T>(
+    backend: &Arc<CudaBackend>,
+    accepted: &mut Vec<&'static str>,
+    what: &'static str,
+    call: impl FnOnce() -> Result<T>,
+) {
+    let before = watch(backend);
+    match call() {
+        Ok(_) => accepted.push(what),
+        Err(error) => assert!(
+            untouched(backend, before),
+            "{what} was refused only after memory was taken: {error:#}"
+        ),
     }
 }
 
@@ -907,7 +985,7 @@ fn bad_port_without_an_admission_is_refused_before_it_loads() {
     let _device = dinkster_hal::device_test_guard();
     let checkpoint = Checkpoint::write("unadmitted", &UNEVEN);
     let backend = cpu(64 * MIB);
-    let before = held(&backend);
+    let before = watch(&backend);
     let outcome = managed::load(None, || {
         boxed(SyntheticPort::load(
             &backend,
@@ -929,6 +1007,7 @@ fn bad_port_on_an_ended_grant_is_refused_before_it_loads() {
     let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
     grant.end();
     assert_eq!(held(&backend), before);
+    let before = watch(&backend);
     let outcome = managed::load(Some(&grant), || {
         boxed(SyntheticPort::load(
             &backend,
@@ -964,7 +1043,7 @@ fn bad_port_run_after_its_grant_ended_is_refused() -> Result<()> {
     managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS)?;
     model.leave_workspace_idle();
     grant.end();
-    let before = held(&backend);
+    let before = watch(&backend);
     let outcome = managed::sample(Some(&grant), &mut *model, &latent(), SHAPE, &SIGMAS);
     refused(
         &backend,
@@ -2355,5 +2434,230 @@ fn valid_port_computes_the_same_wherever_the_device_places_its_weights() -> Resu
         after.device[PoolUse::Unclassified as usize],
         before.device[PoolUse::Unclassified as usize]
     );
+    Ok(())
+}
+
+/// A valid port of uneven blocks from `checkpoint`.
+fn plain_port(
+    backend: &Arc<CudaBackend>,
+    checkpoint: &Checkpoint,
+    key: &str,
+) -> Result<Box<dyn DiffusionModel>> {
+    boxed(SyntheticPort::load(
+        backend,
+        checkpoint,
+        key,
+        &[],
+        Fault::None,
+    )?)
+}
+
+/// One pass of `model`, asked for by a caller that goes through no managed entry.
+fn pass_outside_any_call(model: &mut dyn DiffusionModel) -> Result<Vec<f32>> {
+    let cond = DiffusionConditioning::default();
+    model.forward_raw_host_f32(&latent(), SHAPE, &[0.75], &cond, (0.0, 0.0), None)
+}
+
+#[test]
+fn bad_port_on_an_expired_grant_is_refused_while_another_grant_is_live_on_its_device() -> Result<()>
+{
+    let _device = dinkster_hal::device_test_guard();
+    let (first, second) = (
+        Checkpoint::write("expired", &UNEVEN),
+        Checkpoint::write("live", &UNEVEN),
+    );
+    let backend = cpu(128 * MIB);
+    let before = held(&backend);
+    let (x, mut accepted) = (latent(), Vec::new());
+
+    // Two calls are admitted on one device, each for its own weights, and both run.
+    let mut expired = managed::admit_weights(&backend, &[&first.path]);
+    let mut theirs = managed::load(Some(&expired), || {
+        plain_port(&backend, &first, "bad.expired")
+    })?;
+    let live = managed::admit_weights(&backend, &[&second.path]);
+    let mut ours = managed::load(Some(&live), || plain_port(&backend, &second, "valid.live"))?;
+    managed::sample(Some(&expired), &mut *theirs, &x, SHAPE, &SIGMAS)?;
+    let sampled = managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?;
+    theirs.leave_workspace_idle();
+    ours.leave_workspace_idle();
+
+    // The first call ends. One grant is still live on the device, and it is not the one
+    // the first call's handle was loaded for: that a grant is live says nothing of who
+    // is asking.
+    expired.end();
+    challenge(
+        &backend,
+        &mut accepted,
+        "a call on the expired grant, with its own handle",
+        || managed::sample(Some(&expired), &mut *theirs, &x, SHAPE, &SIGMAS),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "a pass on the expired grant's handle, through no managed entry",
+        || pass_outside_any_call(&mut *theirs),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "a call on the live grant with the expired grant's handle, which was not handed over",
+        || managed::sample(Some(&live), &mut *theirs, &x, SHAPE, &SIGMAS),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "a load on the expired grant",
+        || {
+            managed::load(Some(&expired), || {
+                plain_port(&backend, &first, "bad.expired-again")
+            })
+        },
+    );
+    // The live call is not disturbed by any of it.
+    assert_eq!(
+        managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?,
+        sampled
+    );
+    assert!(
+        accepted.is_empty(),
+        "accepted while another grant was live on the device: {accepted:#?}"
+    );
+
+    // What the expired call left goes with its handle, and the rest with the live one.
+    ours.leave_workspace_idle();
+    drop((theirs, ours, live));
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+#[test]
+fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let (old, new) = (
+        Checkpoint::write("ungranted", &UNEVEN),
+        Checkpoint::write("granted", &UNEVEN),
+    );
+    let backend = cpu(128 * MIB);
+    let before = held(&backend);
+    let (x, mut accepted) = (latent(), Vec::new());
+
+    // A caller that manages its own device loads and runs without a grant.
+    let mut ungranted = managed::load_ungranted(|| plain_port(&backend, &old, "bad.ungranted"))?;
+    assert_eq!(
+        pass_outside_any_call(&mut *ungranted)?,
+        expected_forward(&old.blocks, &[], &x, 0.75)
+    );
+    ungranted.leave_workspace_idle();
+
+    // The device is then given to a managed call, for other weights.
+    let mut live = managed::admit_weights(&backend, &[&new.path]);
+    let mut ours = managed::load(Some(&live), || plain_port(&backend, &new, "valid.granted"))?;
+    let sampled = managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?;
+    ours.leave_workspace_idle();
+
+    // The handle from before holds no grant, and the live one was not admitted for its
+    // weights.
+    challenge(
+        &backend,
+        &mut accepted,
+        "a pass on the handle loaded without a grant, through no managed entry",
+        || pass_outside_any_call(&mut *ungranted),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "a call on the live grant with the handle loaded without a grant",
+        || managed::sample(Some(&live), &mut *ungranted, &x, SHAPE, &SIGMAS),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "handing the live grant a handle whose weights it was not admitted for",
+        || managed::rebind(&live, &mut *ungranted),
+    );
+    challenge(
+        &backend,
+        &mut accepted,
+        "a load without a grant on the managed device",
+        || managed::load_ungranted(|| plain_port(&backend, &old, "bad.ungranted-again")),
+    );
+    assert_eq!(
+        managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?,
+        sampled
+    );
+    assert!(
+        accepted.is_empty(),
+        "accepted on a device a managed call holds: {accepted:#?}"
+    );
+
+    ours.leave_workspace_idle();
+    drop((ungranted, ours));
+    live.end();
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+#[test]
+fn bad_port_that_declares_nothing_is_refused_before_its_weights_are_read() {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("undeclared", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let mut grant = managed::admit_weights(&backend, &[&checkpoint.path]);
+    let before = watch(&backend);
+    let outcome = managed::load_as(Some(&grant), managed::Declares::Nothing, || {
+        let port = SyntheticPort::load(&backend, &checkpoint, "bad.undeclared", &[], Fault::None)?;
+        Ok(Box::new(SilentPort(port)) as Box<dyn DiffusionModel>)
+    });
+    refused(
+        &backend,
+        before,
+        "a load of a port type that declares nothing of the memory it holds",
+        outcome,
+    );
+    grant.end();
+}
+
+#[test]
+fn valid_port_handed_to_a_later_grant_runs_again_and_leaves_nothing_behind() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("handed-over", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let x = latent();
+
+    let mut first = managed::admit_weights(&backend, &[&checkpoint.path]);
+    let mut model = managed::load(Some(&first), || {
+        plain_port(&backend, &checkpoint, "valid.handed-over")
+    })?;
+    let sampled = managed::sample(Some(&first), &mut *model, &x, SHAPE, &SIGMAS)?;
+    model.leave_workspace_idle();
+    first.end();
+    let kept = held(&backend);
+
+    // A later call admitted for the same weights takes the handle over: nothing is
+    // loaded again, and it computes what it computed before.
+    for _ in 0..2 {
+        let mut later = managed::admit_weights(&backend, &[&checkpoint.path]);
+        managed::rebind(&later, &mut *model)?;
+        assert_eq!(held(&backend).host, kept.host);
+        assert_eq!(
+            managed::sample(Some(&later), &mut *model, &x, SHAPE, &SIGMAS)?,
+            sampled
+        );
+        model.leave_workspace_idle();
+        later.end();
+    }
+
+    // With every grant ended the handle still answers for its weights, and unloading it
+    // leaves nothing.
+    let owned: usize = model
+        .host_weight_owners()
+        .iter()
+        .map(|owner| owner.held_host_bytes())
+        .sum();
+    assert_eq!(held(&backend).host - before.host, owned);
+    drop(model);
+    assert_eq!(held(&backend), before);
     Ok(())
 }
