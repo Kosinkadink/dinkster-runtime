@@ -119,7 +119,9 @@ pub(crate) enum Ungranted {
 /// Refuses `starts` while a managed call is open in the process: what it would take, no
 /// grant counted. An export asks here before it opens a backend, reads a file or touches
 /// its engine. Work that was running when the managed call opened goes on, and freeing
-/// an engine, parking it and reading its sizes are never refused.
+/// an engine and reading its sizes are never refused. Parking an engine is not asked
+/// about here: it only gives memory back, and where it would copy weights to the host
+/// the weights themselves refuse (`dinkster_nn::UncountedHostCopy`).
 pub(crate) fn ensure_no_managed_call(starts: Ungranted) -> Result<()> {
     let refusal = match starts {
         Ungranted::Load => NO_GRANT_IN_A_MANAGED_CALL,
@@ -1890,9 +1892,9 @@ unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode>
 pub struct DkWeightOwners(Vec<std::sync::Weak<dyn dinkster_hal::HostWeightOwner>>);
 
 #[no_mangle]
-pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *mut DkWeightOwners {
+pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &mut DkDiffusionHandle) -> *mut DkWeightOwners {
     Box::into_raw(Box::new(DkWeightOwners(
-        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+        h.execution.resting().host_weight_owners().iter().map(Arc::downgrade).collect(),
     )))
 }
 
@@ -1902,10 +1904,11 @@ pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
     bytes: *mut usize,
     count: usize,
 ) -> i32 {
-    if bytes.is_null() || count != h.engine.world_size() {
+    let mut engine = h.execution.resting();
+    if bytes.is_null() || count != engine.world_size() {
         return -1;
     }
-    match h.engine.mapped_bytes_by_rank(std::slice::from_raw_parts_mut(bytes, count)) {
+    match engine.mapped_bytes_by_rank(std::slice::from_raw_parts_mut(bytes, count)) {
         Ok(()) => 0,
         Err(error) => {
             set_err(&error);
@@ -1916,7 +1919,7 @@ pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank: usize) -> usize {
-    h.engine.park_rank(rank).unwrap_or_else(|error| {
+    h.execution.resting().park_rank(rank).unwrap_or_else(|error| {
         set_err(&error);
         usize::MAX
     })
@@ -1929,7 +1932,7 @@ pub unsafe extern "C" fn dk_qwen3vl_mapped_vmm_bytes(h: &DkQwen3VlEncoderHandle)
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
-    match h.engine.factor_owner(rank) {
+    match h.execution.resting().factor_owner(rank) {
         Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
             owner.iter().map(Arc::downgrade).collect(),
         ))),
@@ -3106,10 +3109,11 @@ pub struct DkMgpuFluxHandle {
     pub window_layers: Vec<WindowPlanLayer>,
 }
 
+/// A diffusion engine and the window plan of its next forward. The engine is kept in
+/// `execution`, which lends it to a call the handle's kind allows and to no other.
 pub struct DkDiffusionHandle {
-    pub engine: UniversalMultiGpuEngine,
     pub window_layers: Vec<WindowPlanLayer>,
-    pub(crate) execution: managed::Execution,
+    pub(crate) execution: managed::Execution<UniversalMultiGpuEngine>,
 }
 
 pub type DkMgpuWanHandle = DkDiffusionHandle;
@@ -3439,9 +3443,8 @@ fn diffusion_handle(
             bail!("Expected a {family:?} checkpoint");
         }
         Ok(DkDiffusionHandle {
-            engine,
             window_layers: Vec::new(),
-            execution: managed::Execution::default(),
+            execution: managed::Execution::ungranted(engine),
         })
     });
     match res {
@@ -3520,7 +3523,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let engine = &(*h).engine;
+        let engine = &*(*h).execution.run_ungranted()?;
         let mode = MultiGpuDiffusionMode::parse(mode_s)?;
         // Keep each prompt's BF16 projection shapes stable. Combining rows changes
         // rounding through the transformer, even with identical text in both lanes.

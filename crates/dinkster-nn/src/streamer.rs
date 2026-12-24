@@ -531,6 +531,34 @@ impl std::fmt::Display for ManagedBackingUnavailable {
 
 impl std::error::Error for ManagedBackingUnavailable {}
 
+/// Refusal to take a model that was loaded without a grant off its device while a managed
+/// call is open in the process, where that would copy `bytes` of it to the host. No
+/// admission counted the copy. Nothing has left the device or reached the host when this
+/// is returned; the model leaves once the call has closed.
+#[derive(Debug)]
+pub struct UncountedHostCopy {
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for UncountedHostCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "A managed call is open: taking this model, which was loaded without a grant, \
+             off its device would copy {} bytes to the host that no grant counted",
+            self.bytes
+        )
+    }
+}
+
+impl std::error::Error for UncountedHostCopy {}
+
+/// Whether a copy to the host of weights on `backend` would be counted by no admission:
+/// its models were loaded without a grant and a managed call is open in the process.
+pub(crate) fn host_copy_is_uncounted(backend: &CudaBackend) -> bool {
+    !backend.is_managed() && dinkster_hal::managed_call_open()
+}
+
 impl BlockStreamer {
     pub fn uses_weight_arena(backend: &Arc<CudaBackend>) -> bool {
         #[cfg(test)]
@@ -3093,10 +3121,30 @@ impl BlockStreamer {
         lens
     }
 
+    /// What `park_to_pinned_host` would have to copy to the host now, for the blocks and
+    /// their stem: the bytes of a weight arena that the checkpoint cannot give back, and
+    /// the mirror the first park makes of blocks held outside an arena.
+    fn park_copy_bytes(&self) -> usize {
+        let stem = self.stem.as_ref().map_or(0, |stem| stem.park_copy_bytes());
+        let own = match &self.resident_storage {
+            ResidentStorage::Host(_) => 0,
+            ResidentStorage::Paged(arena) => arena.0.lock().unwrap().park_copy_bytes(),
+            _ if self.parked_mirror.is_some() => 0,
+            _ => self.block_caps_bytes().iter().map(|len| (len + 255) & !255).sum(),
+        };
+        stem + own
+    }
+
     /// Parks 100% of GPU VMM blocks & staging slots (`cuMemUnmap` + `cuMemRelease` -> `0` bytes fragmentation)
     /// into a persistent 2 MiB `MADV_HUGEPAGE` + `cudaHostRegister` host mirror.
     /// Subsequent calls after the first park require `0` D2H PCIe copies (`< 0.2 ms` pure VMM unmap).
     pub fn park_to_pinned_host(&mut self) -> Result<usize> {
+        if host_copy_is_uncounted(&self.backend) {
+            let bytes = self.park_copy_bytes();
+            if bytes > 0 {
+                return Err(UncountedHostCopy { bytes }.into());
+            }
+        }
         let stem_freed = match &mut self.stem {
             Some(s) => s.park_to_pinned_host()?,
             None => 0,
@@ -5356,6 +5404,99 @@ mod tests {
         let direct = CudaBackend::new(2 << 30)?;
         let (_, mut model) = load_four_blocks(&direct, &base, block)?;
         check_four_blocks(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        drop(model);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A model loaded without a grant that is taken off its device while a managed call
+    /// is open in the process takes no host memory, at the end or on the way: no
+    /// admission would count it. Blocks only the device holds are copied to the host by
+    /// a park between calls; beside an open call they are left to the checkpoint, parked
+    /// by the caller or asked for room by the pool, and the next pass reads them again.
+    /// Blocks held outside a weight arena have no checkpoint to go back to: their first
+    /// park, which makes a host mirror of them, is refused with nothing changed, and
+    /// goes through once the call has closed.
+    #[test]
+    fn a_model_loaded_without_a_grant_leaves_its_device_beside_a_managed_call_at_no_host_cost(
+    ) -> Result<()> {
+        use dinkster_hal::HostRamReclaimer;
+        use std::sync::atomic::Ordering;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_direct_park_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let values = [1.0, 2.0, 3.0, 4.0];
+        let (base, block) = write_four_blocks(&dir, values);
+        let pool = dinkster_hal::HostRamPool::global();
+        let (_, mut model) = load_four_blocks(&be, &base, block)?;
+        let host = model.shared_host_weights().unwrap();
+        // Runs a pass and leaves the model on the device and nowhere else in memory.
+        // Returns what the pool holds then.
+        let on_device_alone = |model: &mut BlockStreamer| -> Result<usize> {
+            check_four_blocks(model, values)?;
+            host.evict_host_to_disk(usize::MAX);
+            assert_eq!(host.held_host_bytes(), 0);
+            assert!(model.mapped_vmm_bytes() >= 4 * block);
+            pool.reset_stats();
+            Ok(pool.held_bytes())
+        };
+
+        let held = on_device_alone(&mut model)?;
+        assert!(model.park_to_pinned_host()? >= 4 * block);
+        assert!(pool.held_bytes() > held, "a park between calls copies what the host lacks");
+
+        let held = on_device_alone(&mut model)?;
+        let call = dinkster_hal::ManagedCall::open();
+        assert!(model.park_to_pinned_host()? >= 4 * block);
+        let left_at_no_host_cost = |model: &BlockStreamer| {
+            assert_eq!(model.mapped_vmm_bytes(), 0);
+            let stats = pool.stats();
+            assert!(stats.held_host_bytes <= held, "the host holds more for a model that left");
+            assert_eq!(stats.peak_held_host_bytes, held, "the model was copied on its way out");
+        };
+        left_at_no_host_cost(&model);
+        drop(call);
+
+        assert_eq!(on_device_alone(&mut model)?, held);
+        let call = dinkster_hal::ManagedCall::open();
+        assert!(be.reclaim_vram(usize::MAX, true) >= 4 * block);
+        left_at_no_host_cost(&model);
+        drop(call);
+        check_four_blocks(&mut model, values)?;
+        drop(model);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_WEIGHT_ARENA.store(false, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore;
+        NO_WEIGHT_ARENA.store(true, Ordering::Relaxed);
+        let (_, mut model) = load_four_blocks(&be, &base, block)?;
+        check_four_blocks(&mut model, values)?;
+        pool.reset_stats();
+        let held = (pool.held_bytes(), be.allocated_vram_bytes());
+        let call = dinkster_hal::ManagedCall::open();
+        let refused = model.park_to_pinned_host().unwrap_err();
+        let copy = refused.downcast_ref::<UncountedHostCopy>().expect("the refusal of a copy");
+        assert!(copy.bytes >= 4 * block, "{refused:#}");
+        assert_eq!((pool.held_bytes(), be.allocated_vram_bytes()), held);
+        assert_eq!(pool.stats().peak_held_host_bytes, held.0, "a refused park took host memory");
+        drop(call);
+        assert!(model.park_to_pinned_host()? >= 4 * block);
+        assert!(pool.held_bytes() > held.0);
+        model.resume_from_pinned_host(0)?;
+        check_four_blocks(&mut model, values)?;
+
         drop(model);
         std::fs::remove_dir_all(dir)?;
         Ok(())

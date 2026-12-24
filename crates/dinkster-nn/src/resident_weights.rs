@@ -69,6 +69,9 @@ impl Shared {
         }
         self.backend.sync_all()?;
         if st.host.is_none() {
+            if host_copy_is_uncounted(&self.backend) {
+                return Err(UncountedHostCopy { bytes: self.len }.into());
+            }
             let mut buf = AccountedHostBuffer::owned(PinnedHostBuffer::alloc_huge_unpinned(
                 self.len.max(4096),
             )?);

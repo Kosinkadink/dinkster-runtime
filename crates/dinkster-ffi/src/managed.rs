@@ -6,14 +6,22 @@
 //! that load a model take the grant and refuse, before a weight is read, a checkpoint the
 //! call did not declare, a device it was not assigned and a grant that is closed or was
 //! never opened. A handle loaded this way belongs to managed execution: each call on it
-//! needs a live grant that the calling thread bound to the handle (`dk_managed_*_bind`).
+//! needs a live grant that the calling thread bound to the handle for that call
+//! (`dk_managed_*_bind`).
 //!
-//! A call is authorized by the grant its own thread bound to its handle, never by
-//! another grant that happens to be live on the device or that another thread bound for
-//! its own call. The call holds that grant from the moment it is checked until it
-//! returns, and `dk_managed_grant_close` waits for the calls running under the grant, so
-//! a grant cannot close under a call or be replaced under one. Destroying, parking and
-//! reading the sizes of a model need no grant.
+//! A call is authorized by the grant its own thread bound for it, never by another
+//! grant that happens to be live on the device, that another thread bound for its own
+//! call, or that the same thread bound for an earlier call. A binding names one call:
+//! the call takes it, a load leaves none, and the next call on the handle needs its
+//! own. So calls that share a handle and take turns on one thread each run under their
+//! own grant, in whatever order they bind and call. The call holds its grant from the
+//! moment it is checked until it returns, and `dk_managed_grant_close` waits for the
+//! calls running under the grant, so a grant cannot close under a call or be replaced
+//! under one. Destroying, parking and reading the sizes of a model need no grant.
+//!
+//! A diffusion handle keeps its engine where only a call it has started reaches it
+//! (`dinkster_models::managed::Managed`), so an export that starts no call on a managed
+//! handle has no engine to run.
 //!
 //! Managed execution covers the process and every backend it creates: from the moment
 //! a grant is opened until it has closed, the exports that load without a grant refuse,
@@ -26,7 +34,9 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
-use crate::host_admission::{admit, live_owners, AdmissionSpec, CopiedInputs, DkHostAdmission};
+use crate::host_admission::{
+    admit, live_owners, AdmissionSpec, ConditioningStream, CopiedInputs, DkHostAdmission,
+};
 use crate::{
     cstr_to_str, into_handle, load_audio_vae, load_qwen3vl, load_vae, load_video_vae,
     resize_budget, set_err, DkBackendHandle, DkDiffusionHandle, DkMiniMaxAudioVaeHandle,
@@ -37,10 +47,13 @@ use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::managed::{
-    add_replica, spawn_diffusion, DeclaredLatent, DeclaredSample, ManagedGrant, Running,
-    SampledLatent,
+    spawn_diffusion, DeclaredLatent, DeclaredSample, LoadedFrom, Managed, ManagedGrant, Resting,
+    Running, SampledLatent,
 };
-use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind, HostCopy};
+use dinkster_models::unified::{
+    DiffusionConditioning, DiffusionFamilyKind, UniversalMultiGpuEngine,
+};
+use dinkster_models::unified::HostCopy;
 use dinkster_nn::BlockStreamer;
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -53,6 +66,9 @@ use std::thread::{self, ThreadId};
 struct Grant {
     core: Arc<ManagedGrant>,
     admission: DkHostAdmission,
+    /// The conditioning streams the admission counted, in the order a sampler copies
+    /// them.
+    streams: Vec<ConditioningStream>,
 }
 
 fn grants() -> &'static Mutex<HashMap<u64, Arc<Grant>>> {
@@ -81,52 +97,94 @@ pub(crate) const NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL: &str =
 /// The kind of weights a managed load expects its grant to have declared.
 type Kind = fn(&WeightSpec) -> bool;
 
-/// One checkpoint a managed handle was loaded from, as its grant declared it.
-struct Loaded {
-    role: &'static str,
-    path: PathBuf,
-    kind: Kind,
-}
-
 /// How a handle came to hold its model: through the ungranted API (the default), or
-/// under a grant, which its calls then require.
-#[derive(Default)]
-pub struct Execution(Option<Bound>);
+/// under a grant, which its calls then require. A diffusion handle keeps its engine
+/// here, as `T`, where an export reaches it only through a call it has started. The
+/// other handles keep their model beside this, and `T` is `()`.
+pub struct Execution<T = ()>(Kept<T>);
 
-struct Bound {
-    loaded: Vec<Loaded>,
-    backends: Vec<Arc<CudaBackend>>,
-    /// The grant each calling thread bound for its call. A call runs under the grant
-    /// its own thread bound, and reads it once, when it starts: a grant bound on another
-    /// thread, or bound later, changes nothing for it.
-    grants: Mutex<HashMap<ThreadId, Weak<ManagedGrant>>>,
+enum Kept<T> {
+    Ungranted(T),
+    Managed(Bound<T>),
 }
 
-impl Execution {
-    fn managed(grant: &Arc<ManagedGrant>, backends: Vec<Arc<CudaBackend>>, loaded: Vec<Loaded>) -> Self {
-        let grants = HashMap::from([(thread::current().id(), Arc::downgrade(grant))]);
-        Self(Some(Bound { loaded, backends, grants: Mutex::new(grants) }))
-    }
+struct Bound<T> {
+    held: Managed<T>,
+    /// The grant each thread bound for the call it makes next. A call takes what its
+    /// own thread left here, so the binding names one call and no later one: a thread
+    /// that bound a grant earlier and binds none for this call is refused, whatever is
+    /// live.
+    bound: Mutex<HashMap<ThreadId, Weak<ManagedGrant>>>,
+}
 
-    /// Starts a call on the handle. A managed handle runs under the grant the calling
-    /// thread bound to it, which the call holds until it returns. The call is refused
-    /// when its thread bound none or the one it bound has closed, whatever other grants
-    /// are live on the device or bound to the handle by other threads. A handle the
-    /// ungranted API loaded gets `None`: its backend was never given to managed
-    /// execution. Its call starts only while no managed call is open (`direct`).
-    pub(crate) fn run(&self) -> Result<Option<Running>> {
-        let Some(bound) = &self.0 else {
-            Self::direct()?;
-            return Ok(None);
-        };
-        let grant = bound.grants.lock().unwrap().get(&thread::current().id()).cloned().context(
+impl Default for Execution {
+    fn default() -> Self {
+        Self(Kept::Ungranted(()))
+    }
+}
+
+/// A sampling call on a handle that keeps its engine in `Execution`: the engine for as
+/// long as the call runs, and the grant the call runs under.
+pub(crate) struct Sampling<'a, T> {
+    pub(crate) running: Option<Running>,
+    pub(crate) engine: &'a mut T,
+    weights: Option<(&'static str, PathBuf)>,
+}
+
+impl<T> Sampling<'_, T> {
+    /// `Execution::ensure_within` for this call.
+    pub(crate) fn ensure_within(&self, used: impl FnOnce(PathBuf) -> WeightSpec) -> Result<()> {
+        if let (Some(running), Some((role, path))) = (&self.running, &self.weights) {
+            running.authorize_use(role, &used(path.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+impl<T> Bound<T> {
+    /// Starts the call the calling thread bound a grant for, under that grant. The call
+    /// takes the binding and holds the grant until it returns: the next call needs a
+    /// binding of its own. It is refused when its thread bound none and when the grant
+    /// it bound has closed, whatever other grants are live on the device or bound by
+    /// other threads.
+    fn begin(&self) -> Result<Running> {
+        let grant = self.bound.lock().unwrap().remove(&thread::current().id()).context(
             "This model runs under managed execution: no grant was bound to it for a call on \
              this thread",
         )?;
-        let running = grant.upgrade().and_then(|grant| grant.run().ok()).context(
+        grant.upgrade().and_then(|grant| grant.run().ok()).context(
             "This model runs under managed execution and the grant bound to it has closed",
-        )?;
-        Ok(Some(running))
+        )
+    }
+}
+
+impl<T> Execution<T> {
+    /// A handle on a model the ungranted API loaded.
+    pub(crate) fn ungranted(model: T) -> Self {
+        Self(Kept::Ungranted(model))
+    }
+
+    fn managed(held: Managed<T>) -> Self {
+        Self(Kept::Managed(Bound { held, bound: Mutex::default() }))
+    }
+
+    /// Starts a call on the handle. A managed handle runs it under the grant the calling
+    /// thread bound for it (`Bound::begin`), which has to cover every device the
+    /// handle's model is loaded on. A handle the ungranted API loaded gets `None`: its
+    /// backend was never given to managed execution, and its call starts only while no
+    /// managed call is open (`direct`).
+    pub(crate) fn run(&self) -> Result<Option<Running>> {
+        match &self.0 {
+            Kept::Ungranted(_) => {
+                Self::direct()?;
+                Ok(None)
+            }
+            Kept::Managed(bound) => {
+                let running = bound.begin()?;
+                bound.held.share(&running)?;
+                Ok(Some(running))
+            }
+        }
     }
 
     /// Starts a call on a handle the ungranted API loaded. It is refused while a managed
@@ -139,16 +197,12 @@ impl Execution {
         Ok(())
     }
 
-    fn ensure_ungranted(&self) -> Result<()> {
-        self.ensure_ungranted_for("This model runs under managed execution: the call carries no grant")
-    }
-
     /// Starts a use that no declaration can cover: one a managed handle refuses with
     /// `refusal`, which says what the handle's weights were declared as and what they do
     /// not do, and a handle the ungranted API loaded starts as it starts any call
     /// (`direct`).
     pub(crate) fn ensure_ungranted_for(&self, refusal: &str) -> Result<()> {
-        ensure!(self.0.is_none(), "{refusal}");
+        ensure!(matches!(self.0, Kept::Ungranted(_)), "{refusal}");
         Self::direct()
     }
 
@@ -162,8 +216,8 @@ impl Execution {
         running: Option<&Running>,
         used: impl FnOnce(PathBuf) -> WeightSpec,
     ) -> Result<()> {
-        if let (Some(running), Some(bound)) = (running, &self.0) {
-            let loaded = &bound.loaded[0];
+        if let (Some(running), Kept::Managed(bound)) = (running, &self.0) {
+            let loaded = &bound.held.loaded_from()[0];
             running.authorize_use(loaded.role, &used(loaded.path.clone()))?;
         }
         Ok(())
@@ -180,61 +234,49 @@ impl Execution {
         Ok(running)
     }
 
-    /// `run_on_ranks` for a call that draws a sample of `steps` steps of `sampler` from
-    /// `latent`, which the bound grant has to have declared
-    /// (`ManagedGrant::authorize_sample`). The check comes before a hint or a prompt is
-    /// copied for the call. A handle the ungranted API loaded samples what it is asked.
+    /// Starts a call that draws a sample of `steps` steps of `sampler` from `latent` on
+    /// the `ranks` of the handle's model, and lends it the model. On a managed handle the
+    /// bound grant has to be assigned the device of each of those ranks, whichever the
+    /// others are, and to have declared the sample (`ManagedGrant::authorize_sample`).
+    /// Both are checked before a hint or a prompt is copied for the call. A handle the
+    /// ungranted API loaded samples what it is asked.
     pub(crate) fn run_sample(
-        &self,
+        &mut self,
         ranks: &[usize],
         steps: usize,
         sampler: &str,
         latent: SampledLatent,
-    ) -> Result<Option<Running>> {
-        let running = self.run_on_ranks(ranks)?;
-        if let Some(running) = &running {
-            running.authorize_sample(steps, sampler, latent)?;
+    ) -> Result<Sampling<'_, T>> {
+        match &mut self.0 {
+            Kept::Ungranted(engine) => {
+                Self::direct()?;
+                Ok(Sampling { running: None, engine, weights: None })
+            }
+            Kept::Managed(bound) => {
+                let running = bound.begin()?;
+                let loaded = bound.held.loaded_from().first();
+                let weights = loaded.map(|loaded| (loaded.role, loaded.path.clone()));
+                let engine = bound.held.run_on_ranks(&running, ranks)?;
+                running.authorize_sample(steps, sampler, latent)?;
+                Ok(Sampling { running: Some(running), engine, weights })
+            }
         }
-        Ok(running)
     }
 
-    /// `run` for a call that samples on the `ranks` of a managed handle, each of whose
-    /// devices the bound grant has to be assigned.
-    fn run_on_ranks(&self, ranks: &[usize]) -> Result<Option<Running>> {
-        let running = self.run()?;
-        if let (Some(running), Some(bound)) = (&running, &self.0) {
-            let device = |&rank: &usize| bound.backends.get(rank).cloned();
-            let devices: Vec<_> = ranks
-                .iter()
-                .map(device)
-                .collect::<Option<_>>()
-                .context("The call samples on a rank the model is not loaded on")?;
-            running.ensure_assigned(&devices)?;
-        }
-        Ok(running)
-    }
-
-    /// Binds a later call's grant for the calls the binding thread makes. The grant has
-    /// to declare every checkpoint the handle was created from and be assigned one of
-    /// its devices. A call may sample on some of the devices the model is loaded on,
-    /// whichever they are, so each is checked when it samples. A call already running
-    /// on the handle keeps the grant it started under.
+    /// Binds a call's grant for the call the binding thread makes next on the handle.
+    /// The grant has to be live, declare every checkpoint the handle was created from
+    /// and be assigned one of its devices. A call may sample on some of the devices the
+    /// model is loaded on, whichever they are, so each is checked when it samples. A
+    /// call already running on the handle keeps the grant it started under.
     fn bind(&self, grant: &Arc<ManagedGrant>) -> Result<()> {
-        let bound = self
-            .0
-            .as_ref()
-            .context("This model was loaded without a grant and cannot run under one")?;
-        let is_assigned = |backend: &&Arc<CudaBackend>| {
-            grant.ensure_assigned(std::slice::from_ref(*backend)).is_ok()
+        let Kept::Managed(bound) = &self.0 else {
+            bail!("This model was loaded without a grant and cannot run under one");
         };
-        let device = bound.backends.iter().find(is_assigned).unwrap_or(&bound.backends[0]);
-        for loaded in &bound.loaded {
-            let device = std::slice::from_ref(device);
-            grant.authorize(loaded.role, &loaded.path, device, loaded.kind)?;
-        }
-        let mut grants = bound.grants.lock().unwrap();
-        grants.retain(|_, held| held.upgrade().is_some_and(|held| held.is_live()));
-        grants.insert(thread::current().id(), Arc::downgrade(grant));
+        ensure!(grant.is_live(), "The managed grant has been closed");
+        bound.held.ensure_covered_by(grant)?;
+        let mut named = bound.bound.lock().unwrap();
+        named.retain(|_, held| held.upgrade().is_some_and(|held| held.is_live()));
+        named.insert(thread::current().id(), Arc::downgrade(grant));
         Ok(())
     }
 
@@ -261,6 +303,31 @@ impl Execution {
 
     pub(crate) fn run_frame_encoder(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<Option<Running>> {
         self.run_part("a MiniMax H3 frame encoder", path, backend, is_h3_frame_encoder)
+    }
+}
+
+impl Execution<UniversalMultiGpuEngine> {
+    /// Starts a call that carries no grant and lends it the engine, which only a handle
+    /// the ungranted API loaded does (`direct`). A managed handle refuses: its engine
+    /// runs only for a call that bound a grant.
+    pub(crate) fn run_ungranted(&mut self) -> Result<&mut UniversalMultiGpuEngine> {
+        match &mut self.0 {
+            Kept::Ungranted(engine) => {
+                Self::direct()?;
+                Ok(engine)
+            }
+            Kept::Managed(_) => {
+                bail!("This model runs under managed execution: the call carries no grant")
+            }
+        }
+    }
+
+    /// The engine between calls, for what needs no grant.
+    pub(crate) fn resting(&mut self) -> Resting<'_> {
+        match &mut self.0 {
+            Kept::Ungranted(engine) => Resting::of(engine),
+            Kept::Managed(bound) => bound.held.resting(),
+        }
     }
 }
 
@@ -313,7 +380,10 @@ struct GrantSpec {
 /// draw no other: its `schedule`, which the admission reads as well, and `latent`, the
 /// shape of the latent it starts from. That is the shape of the tensor for an image
 /// (`[1, channels, height, width]`) or the shape of each stream by role for MiniMax H3
-/// (`{"video": [1, 24, frames, height, width], "audio": [1, 32, 2, steps]}`).
+/// (`{"video": [1, 24, frames, height, width], "audio": [1, 32, 2, steps]}`). The
+/// prompts it hands its sampler have to be the `conditioning` the admission counted:
+/// the values of each stream's text, the rows it passes a tag for and the values of each
+/// latent passed with it, for the positive and, when the CFG is not one, the negative.
 #[no_mangle]
 pub unsafe extern "C" fn dk_managed_grant_open(
     spec: *const c_char,
@@ -328,11 +398,12 @@ pub unsafe extern "C" fn dk_managed_grant_open(
         let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
         // The schedule the admission reserves rows for is also what the call may sample.
         let sample = DeclaredSample { schedule: spec.schedule.clone(), latent };
+        let streams = spec.declared_streams()?;
         let (admission, sizes) =
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
         let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission }));
+        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission, streams }));
         Ok((number, sizes))
     })();
     match opened {
@@ -415,7 +486,8 @@ pub(crate) fn conditioning_copied(
     running: Option<&Running>,
     stream: &DiffusionConditioning,
 ) -> Option<CopiedInputs> {
-    let held = admission_of(running?)?.admission.conditioning_copied(&stream.host_copies());
+    let grant = granted(running?)?;
+    let held = grant.admission.conditioning_copied(&stream.host_copies());
     // What a model makes of the stream on its first pass is held from the moment it is made.
     stream.report_host_copies_to(held.listener());
     Some(held)
@@ -430,14 +502,35 @@ pub(crate) fn hints_copied(
     running: Option<&Running>,
     hints: &[Arc<dyn HostCopy>],
 ) -> Option<CopiedInputs> {
-    Some(admission_of(running?)?.admission.hints_copied(hints))
+    Some(granted(running?)?.admission.hints_copied(hints))
 }
 
-/// The grant `running` runs under, with its admission. It is found for as long as the
-/// call runs, also while the grant is being closed.
-fn admission_of(running: &Running) -> Option<Arc<Grant>> {
+/// The grant a call runs under, with its admission. It is found for as long as the call
+/// runs, also while the grant is being closed.
+fn granted(running: &Running) -> Option<Arc<Grant>> {
     let grants = grants().lock().unwrap();
     grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant())).cloned()
+}
+
+/// Checks that the prompts a sampling call hands its sampler are the conditioning its
+/// grant declared: `handed` is what the sampler would copy of the positive, then of the
+/// negative when it runs one. The grant's admission counted the declared streams and
+/// nothing else, so a prompt with more or less text, other tags or other latents is
+/// refused here, before any of it is copied, and so is any prompt under a grant whose
+/// call declared no conditioning. A call on a handle the ungranted API loaded has no
+/// declaration to keep to.
+pub(crate) fn ensure_declared_conditioning(
+    running: Option<&Running>,
+    handed: &[ConditioningStream],
+) -> Result<()> {
+    let Some(running) = running else { return Ok(()) };
+    let grant = granted(running).context("The call's grant has no admission")?;
+    ensure!(
+        grant.streams == handed,
+        "The call declared conditioning of {:?} and hands its sampler {handed:?}",
+        grant.streams
+    );
+    Ok(())
 }
 
 unsafe fn granted_backends(
@@ -475,17 +568,9 @@ fn diffusion(
     running.authorize(role, path, &backends, kind)?;
     ensure_backing(&backends)?;
     accepts(path)?;
-    let engine = spawn_diffusion(&running, backends.clone(), path, adapters)?;
-    ensure!(engine.family_kind() == family, "Expected a {family:?} checkpoint");
-    Ok(DkDiffusionHandle {
-        engine,
-        window_layers: Vec::new(),
-        execution: Execution::managed(
-            running.grant(),
-            backends,
-            vec![Loaded { role, path: path.into(), kind }],
-        ),
-    })
+    let mut engine = spawn_diffusion(&running, backends, path, adapters)?;
+    ensure!(engine.resting().family_kind() == family, "Expected a {family:?} checkpoint");
+    Ok(DkDiffusionHandle { window_layers: Vec::new(), execution: Execution::managed(engine) })
 }
 
 /// `dk_flux_sampler_create` under a grant that declared `checkpoint` as
@@ -554,13 +639,12 @@ pub unsafe extern "C" fn dk_managed_diffusion_add_replica(
         let running = run(grant)?;
         let handle = handle.as_mut().context("Null diffusion handle")?;
         let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
-        let Execution(Some(bound)) = &mut handle.execution else {
+        let Execution(Kept::Managed(bound)) = &mut handle.execution else {
             bail!("This model was loaded without a grant and cannot run under one");
         };
+        running.ensure_assigned(std::slice::from_ref(backend))?;
         ensure_backing(std::slice::from_ref(backend))?;
-        add_replica(&running, &mut handle.engine, Arc::clone(backend))?;
-        bound.backends.push(Arc::clone(backend));
-        Ok(())
+        bound.held.add_replica(&running, Arc::clone(backend))
     })())
 }
 
@@ -586,16 +670,21 @@ unsafe fn stage<T>(
         let running = run(grant)?;
         let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
         let mut paths = Vec::with_capacity(loaded.len());
-        let mut declared = Vec::with_capacity(loaded.len());
+        let mut from = Vec::with_capacity(loaded.len());
         for (role, path, kind) in loaded {
             let path = cstr_to_str(path)?;
-            running.authorize(role, path.as_ref(), std::slice::from_ref(backend), kind)?;
             paths.push(path);
-            declared.push(Loaded { role, path: path.into(), kind });
+            from.push(LoadedFrom::new(role, path, kind));
         }
-        ensure_backing(std::slice::from_ref(backend))?;
-        let mut handle = load(backend, &paths)?;
-        *execution(&mut handle) = Execution::managed(running.grant(), vec![Arc::clone(backend)], declared);
+        // The handle keeps its model beside what the grant authorized.
+        let mut handle = None;
+        let held = Managed::load(&running, from, vec![Arc::clone(backend)], || {
+            ensure_backing(std::slice::from_ref(backend))?;
+            handle = Some(load(backend, &paths)?);
+            Ok(())
+        })?;
+        let mut handle = handle.context("The stage loads once its grant has authorized it")?;
+        *execution(&mut handle) = Execution::managed(held);
         Ok(handle)
     })())
 }
@@ -707,18 +796,20 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_create(
     )
 }
 
-unsafe fn bind(grant: u64, execution: Option<&Execution>) -> i32 {
+unsafe fn bind<T>(grant: u64, execution: Option<&Execution<T>>) -> i32 {
     status((|| {
         let grant = live(grant)?;
         execution.context("Null model handle")?.bind(&grant.core)
     })())
 }
 
-/// Binds `grant` to a managed handle for the calls the calling thread makes next. The
-/// grant has to declare the handle's checkpoints and be assigned its first device. A
-/// call already running on the handle keeps the grant it started under, and calls made
-/// from other threads keep the grants those threads bound. Each handle type has its own
-/// export.
+/// Binds `grant` to a managed handle for the call the calling thread makes next on it.
+/// That call takes the binding, so every call on a managed handle is preceded by a
+/// binding of its own, and a binding left unused is replaced by the thread's next. The
+/// grant has to be live, declare the handle's checkpoints and be assigned one of its
+/// devices. A call already running on the handle keeps the grant it started under, and
+/// calls made from other threads take the bindings those threads made. Each handle type
+/// has its own export.
 #[no_mangle]
 pub unsafe extern "C" fn dk_managed_diffusion_bind(grant: u64, handle: *mut DkDiffusionHandle) -> i32 {
     bind(grant, handle.as_ref().map(|handle| &handle.execution))
@@ -761,11 +852,6 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_bind(
     bind(grant, handle.as_ref().map(|handle| &handle.execution))
 }
 
-/// Refuses the ungranted `dk_diffusion_add_replica` on a managed handle.
-pub(crate) fn ensure_ungranted(handle: &DkDiffusionHandle) -> Result<()> {
-    handle.execution.ensure_ungranted()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,33 +867,56 @@ mod tests {
         Arc::new(ManagedGrant::new(vec![WeightSpec::Flux1Diffusion { path: path.into() }], 1))
     }
 
-    fn flux_weights() -> Loaded {
-        Loaded {
-            role: "Flux.1 diffusion weights",
-            path: "flux.safetensors".into(),
-            kind: is_flux1_diffusion as Kind,
-        }
+    fn flux_weights() -> LoadedFrom {
+        LoadedFrom::new("Flux.1 diffusion weights", "flux.safetensors", is_flux1_diffusion)
+    }
+
+    /// A handle on a stage the call running under `grant` loaded from `from` on
+    /// `backends`. The stage keeps its model beside the handle, as most handles do.
+    fn stage(
+        grant: &Arc<ManagedGrant>,
+        backends: Vec<Arc<CudaBackend>>,
+        from: Vec<LoadedFrom>,
+    ) -> Execution {
+        Execution::managed(Managed::load(&grant.run().unwrap(), from, backends, || Ok(())).unwrap())
+    }
+
+    /// Binds `grant` and starts the call it was bound for.
+    fn run_under(handle: &Execution, grant: &Arc<ManagedGrant>) -> Result<Option<Running>> {
+        handle.bind(grant)?;
+        handle.run()
     }
 
     fn refusal(run: Result<Option<Running>>) -> String {
         run.map(drop).unwrap_err().to_string()
     }
 
-    /// A model loaded under a grant runs only while a grant that covers it is live: its
-    /// calls are refused once the loading call's grant has closed, and run again under
-    /// the grant of a later call that declares the same checkpoint on the same device.
+    /// A model loaded under a grant runs a call only under the grant that was bound for
+    /// that call: one binding starts one call, the load binds none, and a grant bound
+    /// earlier on the thread starts nothing later. A grant that has closed starts
+    /// nothing and cannot be bound, and the grant of a later call can be bound once it
+    /// declares the checkpoint and is assigned the device.
     #[test]
-    fn a_managed_handle_runs_only_under_a_live_grant_that_declares_it() {
+    fn a_managed_handle_runs_one_call_for_each_grant_bound_to_it() {
         let _device = dinkster_hal::device_test_guard();
         let backend = CudaBackend::new(BUDGET).unwrap();
         let first = declared_flux("flux.safetensors");
         first.assign_device(&backend).unwrap();
-        let handle = Execution::managed(&first, vec![backend.clone()], vec![flux_weights()]);
-        assert!(handle.run().unwrap().is_some());
+        let handle = stage(&first, vec![backend.clone()], vec![flux_weights()]);
+        let unbound = refusal(handle.run());
+        assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
 
+        assert!(run_under(&handle, &first).unwrap().is_some());
+        // The call took its binding: the grant is live, and the thread bound it, yet
+        // the next call starts only with a binding of its own.
+        let spent = refusal(handle.run());
+        assert!(spent.contains("no grant was bound to it for a call on this thread"), "{spent}");
+
+        handle.bind(&first).unwrap();
         first.close();
         let stale = refusal(handle.run());
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
+        assert!(handle.bind(&first).is_err());
 
         // A later call for another checkpoint does not cover this model.
         let unrelated = declared_flux("other.safetensors");
@@ -820,46 +929,52 @@ mod tests {
         let next = declared_flux("flux.safetensors");
         assert!(handle.bind(&next).is_err());
         next.assign_device(&backend).unwrap();
-        handle.bind(&next).unwrap();
-        assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &next));
-
-        // A model loaded on two devices runs for a call that was assigned the first, on
-        // that device alone.
-        let second = CudaBackend::new(BUDGET).unwrap();
-        let both = vec![backend.clone(), second.clone()];
-        let wide = Execution::managed(&next, both, vec![flux_weights()]);
-        wide.bind(&next).unwrap();
-        assert!(wide.run_on_ranks(&[0]).unwrap().is_some());
-        for ranks in [&[0, 1][..], &[1], &[1, 0]] {
-            let unassigned = refusal(wide.run_on_ranks(ranks));
-            assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
-        }
-        assert!(wide.run_on_ranks(&[0, 2]).is_err());
-
-        // A call that was assigned the second runs it there alone, and one that was
-        // assigned neither cannot be bound to it.
-        let other = declared_flux("flux.safetensors");
-        assert!(wide.bind(&other).is_err());
-        other.assign_device(&second).unwrap();
-        wide.bind(&other).unwrap();
-        assert!(wide.run_on_ranks(&[1]).unwrap().is_some());
-        let unassigned = refusal(wide.run_on_ranks(&[0]));
-        assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
+        assert!(Arc::ptr_eq(run_under(&handle, &next).unwrap().unwrap().grant(), &next));
 
         // A handle the ungranted API loaded cannot take a grant. No call starts on it
         // while a managed call is open, and between calls it needs no grant.
         let ungranted = Execution::default();
         assert!(ungranted.bind(&next).is_err());
-        for run in [ungranted.run(), ungranted.run_on_ranks(&[0])] {
-            let open = refusal(run);
-            assert!(open.contains("while a managed call is open"), "{open}");
-        }
-        let open = ungranted.ensure_ungranted().unwrap_err().to_string();
+        let open = refusal(ungranted.run());
+        assert!(open.contains("while a managed call is open"), "{open}");
+        let open = ungranted.ensure_ungranted_for("refused").unwrap_err().to_string();
         assert!(open.contains("while a managed call is open"), "{open}");
         next.close();
-        other.close();
         assert!(ungranted.run().unwrap().is_none());
-        ungranted.ensure_ungranted().unwrap();
+        ungranted.ensure_ungranted_for("refused").unwrap();
+    }
+
+    /// Two calls share a model and take turns on one thread. Each call runs under the
+    /// grant bound for it, in whatever order the two bind and call: the thread they
+    /// share says nothing of which call is asking.
+    #[test]
+    fn calls_that_take_turns_on_one_thread_each_run_under_their_own_grant() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(BUDGET).unwrap();
+        let (a, b) = (declared_flux("flux.safetensors"), declared_flux("flux.safetensors"));
+        a.assign_device(&backend).unwrap();
+        b.assign_device(&backend).unwrap();
+        let handle = stage(&a, vec![backend.clone()], vec![flux_weights()]);
+
+        for turn in [&a, &b, &b, &a, &b, &a, &a] {
+            let running = run_under(&handle, turn).unwrap().unwrap();
+            assert!(Arc::ptr_eq(running.grant(), turn));
+        }
+        // A call that binds while another's call is still running takes nothing from it.
+        let first = run_under(&handle, &a).unwrap().unwrap();
+        let nested = run_under(&handle, &b).unwrap().unwrap();
+        assert!(Arc::ptr_eq(first.grant(), &a) && Arc::ptr_eq(nested.grant(), &b));
+        drop((first, nested));
+        // Both grants are live and both were bound on this thread. Neither starts a call
+        // that bound nothing.
+        assert!(handle.run().is_err());
+
+        // One call's grant closes while the other's stays live on the device. The model
+        // goes on running for the other, and for the other alone.
+        a.close();
+        assert!(handle.bind(&a).is_err());
+        assert!(Arc::ptr_eq(run_under(&handle, &b).unwrap().unwrap().grant(), &b));
+        b.close();
     }
 
     /// Two calls hold grants on one device. The model one of them loaded stops running
@@ -873,11 +988,12 @@ mod tests {
         let (first, other) = (declared_flux("flux.safetensors"), declared_flux("other.safetensors"));
         first.assign_device(&backend).unwrap();
         other.assign_device(&backend).unwrap();
-        let handle = Execution::managed(&first, vec![backend.clone()], vec![flux_weights()]);
+        let handle = stage(&first, vec![backend.clone()], vec![flux_weights()]);
 
+        handle.bind(&first).unwrap();
         first.close();
         assert!(backend.has_live_grant(), "the other call's grant is still live");
-        let stale = refusal(handle.run_on_ranks(&[0]));
+        let stale = refusal(handle.run());
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
         // The live grant did not declare the model, so it cannot be bound to it either.
         let undeclared = handle.bind(&other).unwrap_err().to_string();
@@ -887,13 +1003,14 @@ mod tests {
         // A call that did declare it runs it, under its own grant.
         let same = declared_flux("flux.safetensors");
         same.assign_device(&backend).unwrap();
-        handle.bind(&same).unwrap();
-        assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &same));
+        assert!(Arc::ptr_eq(run_under(&handle, &same).unwrap().unwrap().grant(), &same));
 
-        // That grant is this caller's. A caller on another thread that bound nothing
-        // does not run the model on it, although it is live and bound to the handle.
+        // A binding is its thread's. A caller on another thread that bound nothing does
+        // not run the model on it, and leaves it for the call it was made for.
+        handle.bind(&same).unwrap();
         let unbound = thread::scope(|scope| scope.spawn(|| refusal(handle.run())).join().unwrap());
         assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
+        assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &same));
     }
 
     /// A managed sampler draws the sample its call named when its grant was opened:
@@ -912,36 +1029,43 @@ mod tests {
             assert_ne!(number, 0);
             let grant = Arc::clone(&live(number).unwrap().core);
             grant.assign_device(&backend).unwrap();
-            (number, Execution::managed(&grant, vec![backend.clone()], Vec::new()))
+            (number, (Arc::clone(&grant), stage(&grant, vec![backend.clone()], Vec::new())))
         };
         let image = |height, width| SampledLatent::Image { height, width };
+        // Each sample is a call of its own, with its grant bound for it.
+        let draw = |(grant, handle): &mut (Arc<ManagedGrant>, Execution), steps, sampler, latent| {
+            handle.bind(grant)?;
+            handle.run_sample(&[0], steps, sampler, latent).map(|call| call.running)
+        };
 
-        let (number, flux) =
+        let (number, mut flux) =
             sampler(r#", "schedule": {"steps": 20, "sampler": "euler"}, "latent": [1, 16, 96, 128]"#);
-        assert!(flux.run_sample(&[0], 20, "euler", image(96, 128)).unwrap().is_some());
-        let longer = refusal(flux.run_sample(&[0], 30, "euler", image(96, 128)));
+        assert!(draw(&mut flux, 20, "euler", image(96, 128)).unwrap().is_some());
+        let longer = refusal(draw(&mut flux, 30, "euler", image(96, 128)));
         assert!(longer.contains("declared 20 steps of euler and samples 30 steps of euler"), "{longer}");
-        let turned = refusal(flux.run_sample(&[0], 20, "euler", image(128, 96)));
+        let turned = refusal(draw(&mut flux, 20, "euler", image(128, 96)));
         assert!(turned.contains("declared a sample from Tensor([1, 16, 96, 128])"), "{turned}");
         dk_managed_grant_close(number);
 
         let av = SampledLatent::VideoAudio { video: [7, 30, 52], audio_steps: 11 };
-        let (number, h3) = sampler(
+        let (number, mut h3) = sampler(
             r#", "schedule": {"steps": 8, "sampler": "heun"},
                 "latent": {"video": [1, 24, 7, 30, 52], "audio": [1, 32, 2, 11]}"#,
         );
-        assert!(h3.run_sample(&[0], 8, "heun", av).unwrap().is_some());
-        assert!(h3.run_sample(&[0], 8, "heun", image(30, 52)).is_err());
+        assert!(draw(&mut h3, 8, "heun", av).unwrap().is_some());
+        assert!(draw(&mut h3, 8, "heun", image(30, 52)).is_err());
         dk_managed_grant_close(number);
 
         // A call that named no sample draws none, whatever it is asked for.
-        let (number, silent) = sampler("");
-        let unnamed = refusal(silent.run_sample(&[0], 20, "euler", image(96, 128)));
+        let (number, mut silent) = sampler("");
+        let unnamed = refusal(draw(&mut silent, 20, "euler", image(96, 128)));
         assert!(unnamed.contains("declared no sampling schedule"), "{unnamed}");
-        assert!(silent.run().unwrap().is_some(), "the grant still runs what is no sample");
+        let (grant, handle) = &silent;
+        assert!(run_under(handle, grant).unwrap().is_some(), "the grant still runs what is no sample");
         dk_managed_grant_close(number);
 
-        assert!(Execution::default().run_sample(&[0], 30, "heun", image(1, 1)).unwrap().is_none());
+        let mut ungranted = Execution::default();
+        assert!(ungranted.run_sample(&[0], 30, "heun", image(1, 1)).unwrap().running.is_none());
     }
 
     /// Two callers share a model, each with its own grant. Whichever binds last, each
@@ -953,8 +1077,9 @@ mod tests {
         let (mine, theirs) = (declared_flux("flux.safetensors"), declared_flux("flux.safetensors"));
         mine.assign_device(&backend).unwrap();
         theirs.assign_device(&backend).unwrap();
-        let handle = Execution::managed(&mine, vec![backend.clone()], vec![flux_weights()]);
+        let handle = stage(&mine, vec![backend.clone()], vec![flux_weights()]);
 
+        handle.bind(&mine).unwrap();
         thread::scope(|scope| {
             let other = scope.spawn(|| {
                 handle.bind(&theirs).unwrap();
@@ -964,6 +1089,7 @@ mod tests {
         });
         assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &mine));
 
+        handle.bind(&mine).unwrap();
         mine.close();
         assert!(backend.has_live_grant());
         let stale = refusal(handle.run());
@@ -980,9 +1106,9 @@ mod tests {
         let (first, next) = (declared_flux("flux.safetensors"), declared_flux("flux.safetensors"));
         first.assign_device(&backend).unwrap();
         next.assign_device(&backend).unwrap();
-        let handle = Execution::managed(&first, vec![backend.clone()], vec![flux_weights()]);
+        let handle = stage(&first, vec![backend.clone()], vec![flux_weights()]);
 
-        let running = handle.run().unwrap().unwrap();
+        let running = run_under(&handle, &first).unwrap().unwrap();
         handle.bind(&next).unwrap();
         assert!(Arc::ptr_eq(running.grant(), &first));
 
@@ -1009,6 +1135,7 @@ mod tests {
         waiting.recv_timeout(Duration::from_secs(10)).expect("the grant closes once its call returned");
         closing.join().unwrap();
         assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &next));
+        handle.bind(&next).unwrap();
         next.close();
         assert!(handle.run().is_err());
         assert!(!backend.has_live_grant());
@@ -1029,7 +1156,8 @@ mod tests {
         let (admission, _) = admit_demand(&demand, 1, 7, Vec::new(), Vec::new()).unwrap();
         let core = Arc::new(ManagedGrant::new(Vec::new(), 1));
         let number = u64::MAX - 2374;
-        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission }));
+        let grant = Grant { core, admission, streams: Vec::new() };
+        grants().lock().unwrap().insert(number, Arc::new(grant));
         assert_eq!(counted(), (0, 7 + 292));
         let hint = |values: usize| -> Arc<dyn HostCopy> {
             dinkster_models::unified::ConditioningBuffer::shared(vec![0.0; values])
@@ -1161,6 +1289,75 @@ mod tests {
         assert_eq!(counted(), (0, 0));
     }
 
+    /// A managed sampling call hands its sampler the conditioning its call declared:
+    /// the same text, tags and latents for the positive, and for the negative when the
+    /// CFG runs one. More and less of any of them are refused, as are a negative the
+    /// call did not declare, a missing one it did, and any prompt for a call that
+    /// declared no conditioning. A call on a handle the ungranted API loaded hands over
+    /// what it likes.
+    #[test]
+    fn a_managed_sampling_call_hands_over_the_conditioning_its_call_declared() {
+        let _turn = dinkster_hal::device_test_guard();
+        let open = |conditioning: &str| {
+            let spec = format!(r#"{{"weights": []{conditioning}}}"#);
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            number
+        };
+        let stream = |text, tags, latents: &[usize]| ConditioningStream::new(text, tags, latents.to_vec());
+        let handed = |grant: u64, streams: &[ConditioningStream]| {
+            let call = run(grant).unwrap();
+            ensure_declared_conditioning(Some(&call), streams).map_err(|error| error.to_string())
+        };
+        let (positive, negative) = (stream(6, 2, &[8, 4]), stream(21, 0, &[]));
+
+        let guided = open(
+            r#", "conditioning": {"cfg": 3.5,
+                "positive": {"shape": [2, 3], "tags": 2, "latents": [8, 4]},
+                "negative": {"shape": [1, 21]}}"#,
+        );
+        handed(guided, &[positive.clone(), negative.clone()]).unwrap();
+        // The latents are the same ones in whatever order the prompt carries them.
+        handed(guided, &[stream(6, 2, &[4, 8]), negative.clone()]).unwrap();
+        for other in [
+            stream(9, 2, &[8, 4]),
+            stream(3, 2, &[8, 4]),
+            stream(6, 0, &[8, 4]),
+            stream(6, 2, &[8]),
+            stream(6, 2, &[8, 4, 4]),
+            stream(6, 2, &[8, 5]),
+        ] {
+            let said = handed(guided, &[other.clone(), negative.clone()]).unwrap_err();
+            assert!(
+                said.contains(&format!("{positive:?}")) && said.contains(&format!("{other:?}")),
+                "{said}"
+            );
+        }
+        assert!(handed(guided, &[positive.clone(), stream(22, 0, &[])]).is_err());
+        assert!(handed(guided, std::slice::from_ref(&positive)).is_err());
+        assert!(handed(guided, &[negative.clone(), positive.clone()]).is_err());
+        dk_managed_grant_close(guided);
+
+        // At a CFG of one the call declared the positive alone.
+        let unguided = open(
+            r#", "conditioning": {"cfg": 1.0,
+                "positive": {"shape": [2, 3], "tags": 2, "latents": [8, 4]},
+                "negative": {"shape": [1, 21]}}"#,
+        );
+        handed(unguided, std::slice::from_ref(&positive)).unwrap();
+        assert!(handed(unguided, &[positive.clone(), negative.clone()]).is_err());
+        dk_managed_grant_close(unguided);
+
+        let silent = open("");
+        let undeclared = handed(silent, std::slice::from_ref(&positive)).unwrap_err();
+        assert!(undeclared.contains("declared conditioning of []"), "{undeclared}");
+        dk_managed_grant_close(silent);
+
+        ensure_declared_conditioning(None, &[stream(1, 1, &[1])]).unwrap();
+    }
+
     /// An encoder's vision tower is a part only prompts with images use. A call that
     /// declared the text weights alone binds the encoder and is refused the tower, even
     /// after an earlier call loaded it; a call that declared both gets both.
@@ -1176,17 +1373,15 @@ mod tests {
         };
         let with_images =
             grant(vec![text(), WeightSpec::Qwen3VlVision { path: "qwen.safetensors".into() }]);
-        let encoder = Loaded {
-            role: "a Qwen3-VL text encoder",
-            path: "qwen.safetensors".into(),
-            kind: is_qwen3vl_text as Kind,
-        };
-        let handle = Execution::managed(&with_images, vec![backend.clone()], vec![encoder]);
+        let encoder =
+            LoadedFrom::new("a Qwen3-VL text encoder", "qwen.safetensors", is_qwen3vl_text);
+        let handle = stage(&with_images, vec![backend.clone()], vec![encoder]);
+        handle.bind(&with_images).unwrap();
         assert!(handle.run_vision_tower("qwen.safetensors", &backend).unwrap().is_some());
 
         let text_only = grant(vec![text()]);
+        assert!(run_under(&handle, &text_only).unwrap().is_some());
         handle.bind(&text_only).unwrap();
-        assert!(handle.run().unwrap().is_some());
         let refused = refusal(handle.run_vision_tower("qwen.safetensors", &backend));
         assert!(refused.contains("vision tower"), "{refused}");
 

@@ -498,6 +498,27 @@ impl Decoder {
             _ => Err(last_error()),
         }
     }
+
+    /// The decoder as the call that holds `grant` uses it.
+    fn under(self, grant: u64) -> Call {
+        Call(self, grant)
+    }
+}
+
+/// One call's use of a decoder loaded under a grant: each decode binds the call's grant
+/// first, as every managed call does.
+#[derive(Clone, Copy)]
+struct Call(Decoder, u64);
+
+impl Call {
+    fn decode(self) -> Result<Vec<f32>, String> {
+        self.decode_latents(1, Decoder::SIDE)
+    }
+
+    fn decode_latents(self, count: usize, side: usize) -> Result<Vec<f32>, String> {
+        self.0.bind(self.1)?;
+        self.0.decode_latents(count, side)
+    }
 }
 
 /// The weights a call that decodes the tiny latent with `path` declares.
@@ -522,12 +543,14 @@ unsafe fn open_on(weights: &str, backend: *const DkBackendHandle) -> u64 {
     grant
 }
 
-/// A real decoder, loaded and run through the exports a worker calls. Two calls hold
+/// A real decoder, loaded and run through the exports a worker calls. Each decode runs
+/// under the grant its caller bound for it and takes the binding with it: the load binds
+/// none, and a grant bound for an earlier decode starts no later one. Two calls hold
 /// grants on one device. The decoder the first loaded stops when that call's grant
 /// closes, although the second call's grant is live on the device, and runs for a caller
 /// only under a grant that caller bound itself and that declared the decoder.
 #[test]
-fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
+fn a_loaded_model_runs_each_call_only_under_the_live_grant_bound_for_it() {
     let _device = dinkster_hal::device_test_guard();
     let path = support::write_tiny_autoencoder_kl("callers");
     let checkpoint = CString::new(path.to_str().unwrap()).unwrap();
@@ -540,13 +563,19 @@ fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
         let first = open_on(&declared, backend);
         let vae = Decoder(dk_managed_vae_engine_create(first, backend, checkpoint.as_ptr()));
         assert!(!vae.0.is_null(), "{}", last_error());
-        let pixels = vae.decode().unwrap();
+        let unbound = vae.decode().unwrap_err();
+        assert!(unbound.contains("no grant was bound to it"), "{unbound}");
+        let pixels = vae.under(first).decode().unwrap();
         assert!(pixels.iter().all(|v| v.is_finite()) && pixels.iter().any(|&v| v != pixels[0]));
+        // The grant is live and this thread bound it, for the decode that has returned.
+        let spent = vae.decode().unwrap_err();
+        assert!(spent.contains("no grant was bound to it"), "{spent}");
 
         // A second call declares the same decoder and one more declares nothing. Both
         // hold the device while the first call's grant closes.
         let second = open_on(&declared, backend);
         let other = open_on("[]", backend);
+        vae.bind(first).unwrap();
         dk_managed_grant_close(first);
         assert!(device.has_live_grant());
         let stale = vae.decode().unwrap_err();
@@ -559,26 +588,25 @@ fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
 
         // The second call binds its own grant and gets the same pixels, nothing reloaded.
         let loaded = device.pool().stats().held_bytes();
-        vae.bind(second).unwrap();
-        assert_eq!(vae.decode().unwrap(), pixels);
+        assert_eq!(vae.under(second).decode().unwrap(), pixels);
         assert_eq!(device.pool().stats().held_bytes(), loaded);
 
-        // That grant is this caller's. A caller on another thread that bound none is
-        // refused while it is live, and one that binds its own grant runs under that.
+        // A binding is its thread's. A caller on another thread that bound none is
+        // refused while the grant is live, and one that binds its own grant runs under
+        // that. Neither takes the binding this thread made for its next decode.
+        vae.bind(second).unwrap();
         std::thread::scope(|scope| {
             let unbound = scope.spawn(move || vae.decode()).join().unwrap().unwrap_err();
             assert!(unbound.contains("no grant was bound to it"), "{unbound}");
             let third = open_on(&declared, backend);
-            let theirs = scope
-                .spawn(move || vae.bind(third).and_then(|()| vae.decode()))
-                .join()
-                .unwrap();
+            let theirs = scope.spawn(move || vae.under(third).decode()).join().unwrap();
             assert_eq!(theirs.unwrap(), pixels);
             dk_managed_grant_close(third);
         });
         assert_eq!(vae.decode().unwrap(), pixels);
 
         // With every grant closed nothing runs, and the decoder still unloads.
+        vae.bind(second).unwrap();
         dk_managed_grant_close(second);
         dk_managed_grant_close(other);
         assert!(vae.decode().unwrap_err().contains("the grant bound to it has closed"));
@@ -604,8 +632,9 @@ fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
 
 /// A decoder runs what the grant bound to it declared for it, and less when the layout
 /// of the smaller decode fits in the declared one. More in any dimension is refused
-/// before anything is taken, whatever the handle decoded under an earlier grant. A VAE
-/// declared as a decoder does not encode for a managed call.
+/// before anything is taken, whatever the handle decoded under an earlier grant or for
+/// another call that shares it on the same thread. A VAE declared as a decoder does not
+/// encode for a managed call.
 #[test]
 fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
     let _device = dinkster_hal::device_test_guard();
@@ -615,7 +644,7 @@ fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
         let backend = dk_backend_create(BUDGET);
         let device = &(*backend).backend;
         let held = || (device.pool().stats().held_bytes(), HostRamPool::global().held_bytes());
-        let refused = |vae: Decoder, count, side, declared: &str| {
+        let refused = |vae: Call, count, side, declared: &str| {
             let loaded = held();
             let said = vae.decode_latents(count, side).unwrap_err();
             assert!(
@@ -626,8 +655,9 @@ fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
         };
 
         let large = open_on(&format!("[{}]", decoder(&path, 1, 16)), backend);
-        let vae = Decoder(dk_managed_vae_engine_create(large, backend, checkpoint.as_ptr()));
-        assert!(!vae.0.is_null(), "{}", last_error());
+        let loaded = Decoder(dk_managed_vae_engine_create(large, backend, checkpoint.as_ptr()));
+        assert!(!loaded.0.is_null(), "{}", last_error());
+        let vae = loaded.under(large);
         vae.decode_latents(1, 16).unwrap();
         // One smaller latent fits in the declared one. Four of them are as many pixels
         // and more latents than the call declared.
@@ -637,27 +667,40 @@ fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
 
         let mut latent = [0.0f32; 4];
         let image = [0.0f32; 3 * 8 * 8];
-        assert_ne!(dk_vae_encode_host_f32(vae.0, image.as_ptr(), 1, 8, 8, latent.as_mut_ptr()), 0);
+        assert_ne!(dk_vae_encode_host_f32(loaded.0, image.as_ptr(), 1, 8, 8, latent.as_mut_ptr()), 0);
         assert!(last_error().contains("declared as a decoder"), "{}", last_error());
-        dk_managed_grant_close(large);
 
-        // The next call declared less, and the handle is held to that.
+        // A second call declared less and shares the decoder. The two take turns on this
+        // thread, and each decode is held to the declaration of the call that makes it,
+        // whichever call decoded before it.
         let small = open_on(&decoder_call(&path), backend);
-        vae.bind(small).unwrap();
-        refused(vae, 1, 16, "[1, 8, 8]");
-        assert_eq!(vae.decode_latents(1, 8).unwrap(), pixels);
+        let lesser = loaded.under(small);
+        for turn in [small, large, large, small, large, small, small] {
+            if turn == small {
+                refused(lesser, 1, 16, "[1, 8, 8]");
+                assert_eq!(lesser.decode_latents(1, 8).unwrap(), pixels);
+            } else {
+                vae.decode_latents(1, 16).unwrap();
+                refused(vae, 1, 17, "[1, 16, 16]");
+            }
+        }
+        // A decode that binds nothing is neither call's, with both grants live.
+        let unbound = loaded.decode().unwrap_err();
+        assert!(unbound.contains("no grant was bound to it"), "{unbound}");
+        dk_managed_grant_close(large);
+        refused(lesser, 1, 16, "[1, 8, 8]");
         dk_managed_grant_close(small);
 
         // A call that declared two decodes with the decoder runs either.
         let both = format!("[{}, {}]", decoder(&path, 1, 8), decoder(&path, 2, 4));
         let both = open_on(&both, backend);
-        vae.bind(both).unwrap();
+        let vae = loaded.under(both);
         assert_eq!(vae.decode_latents(1, 8).unwrap(), pixels);
         vae.decode_latents(2, 4).unwrap();
         refused(vae, 2, 8, "[1, 8, 8]");
         dk_managed_grant_close(both);
 
-        dk_vae_engine_destroy(vae.0);
+        dk_vae_engine_destroy(loaded.0);
         dk_backend_destroy(backend);
     }
     support::remove(&path);
