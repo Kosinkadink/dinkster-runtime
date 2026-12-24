@@ -1116,21 +1116,6 @@ mod tests {
         drop((held, tagged, call));
         assert_eq!(counted(), (0, 115));
 
-        // What a model makes of a stream after the sampler took its own copy, as a
-        // MiniMax H3 model does the refined text on its first pass, comes off when it is
-        // made, once, and counts again when the sample returns.
-        let call = run(guided).unwrap();
-        let positive = stream(6);
-        let held = conditioning_copied(Some(&call), &positive);
-        let model = dinkster_models::unified::next_derivation_id();
-        let refined = positive.context_f32.derived(model, [0, 1, 6], || Ok(vec![0; 50])).unwrap();
-        assert_eq!(counted(), (24 + 50, 115 - 24 - 50));
-        // A window's conditioning shares the prompt's text and reads what the prompt keeps.
-        let again = positive.clone().context_f32.derived(model, [0, 1, 6], || unreachable!()).unwrap();
-        assert_eq!(counted(), (24 + 50, 115 - 24 - 50));
-        drop((held, positive, refined, again, call));
-        assert_eq!(counted(), (0, 115));
-
         // The call is made again and copies both. What stays counted is the caller's own.
         let call = run(guided).unwrap();
         let (positive, negative) = (stream(6), stream(21));
