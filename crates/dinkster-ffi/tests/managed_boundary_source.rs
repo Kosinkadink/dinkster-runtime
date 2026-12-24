@@ -40,10 +40,13 @@ const GRANT_CHECKS: &[&str] = &[
     "ensure_ungranted(",
 ];
 
-/// Exports that take a handle a managed load returns and answer to no grant, by the
-/// reason each takes no model memory. A name is listed for what its body does today: the
-/// rule reports a name here that is no such export or that does answer to a grant.
-const TAKES_NO_MODEL_MEMORY: &[(&str, &[&str])] = &[
+/// Exports that take a handle a managed load returns and answer to no grant, by what
+/// each does. A name is listed for what its body does today: the rule reports a name here
+/// that is no such export or that does answer to a grant. Being listed says an export
+/// needs no grant as the source stands, not that it takes no memory: a park takes host
+/// memory when its store is not paged, and whether a managed load can reach such a store
+/// is judged where the exports are called.
+const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
     (
         "frees the handle",
         &[
@@ -56,7 +59,8 @@ const TAKES_NO_MODEL_MEMORY: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "takes weights and scratch off the device",
+        "gives device memory back; a store that is not paged builds a host mirror for it \
+         under a required host admission, which no grant covers",
         &[
             "dk_diffusion_park_rank",
             "dk_flux_text_encoder_park",
@@ -1007,15 +1011,15 @@ impl Census {
         found
     }
 
-    /// Exports on one of `handles` that answer to no grant and are not named in
-    /// `no_memory`, and the names in `no_memory` that are no such export.
+    /// Exports on one of `handles` that answer to no grant and are not listed in
+    /// `no_grant`, and the names in `no_grant` that are no such export.
     fn ungoverned_exports(
         &self,
         handles: &BTreeSet<String>,
-        no_memory: &[(&str, &[&str])],
+        no_grant: &[(&str, &[&str])],
     ) -> Vec<Finding> {
         let exports = self.exports_on(handles);
-        let named: BTreeSet<&str> = no_memory
+        let named: BTreeSet<&str> = no_grant
             .iter()
             .flat_map(|(_, names)| names.iter().copied())
             .collect();
@@ -1024,11 +1028,11 @@ impl Census {
             let what = match (answers, named.contains(name.as_str())) {
                 (true, false) | (false, true) => continue,
                 (false, false) => format!(
-                    "{name} takes a {handle}, answers to no grant and is not named as \
-                     taking no model memory"
+                    "{name} takes a {handle}, answers to no grant and is not listed as \
+                     needing none"
                 ),
                 (true, true) => {
-                    format!("{name} is named as taking no model memory and answers to a grant")
+                    format!("{name} is listed as needing no grant and answers to one")
                 }
             };
             findings.push(Finding {
@@ -1043,8 +1047,8 @@ impl Census {
                     file: String::new(),
                     line: 0,
                     what: format!(
-                        "{name} is named as taking no model memory and is no export on a \
-                         managed handle"
+                        "{name} is listed as needing no grant and is no export on a \
+                 managed handle"
                     ),
                 });
             }
@@ -1336,13 +1340,13 @@ fn an_export_the_acceptance_tests_do_not_name_is_reported() {
 }
 
 /// A handle a managed load returns outlives the call that loaded it, so every later
-/// export on it either answers to the worker's grants or is named, with the reason, as
-/// taking no model memory. What a body spells is only how it is sorted here; whether it
+/// export on it either answers to the worker's grants or is listed, with what it does, as
+/// needing none. What a body spells is only how it is sorted here; whether it
 /// refuses is seen by calling it, in `managed_acceptance.rs`.
 #[test]
-fn every_export_on_a_managed_handle_answers_to_a_grant_or_is_named_as_taking_no_model_memory() {
+fn every_export_on_a_managed_handle_answers_to_a_grant_or_is_listed_as_needing_none() {
     let census = census();
-    let findings = census.ungoverned_exports(&census.managed_handles(), TAKES_NO_MODEL_MEMORY);
+    let findings = census.ungoverned_exports(&census.managed_handles(), NEEDS_NO_GRANT);
     assert!(findings.is_empty(), "{}", report(&findings));
 }
 
@@ -1375,10 +1379,7 @@ fn the_census_reads_the_handles_managed_loads_return_and_the_exports_that_take_t
     assert!(answers("dk_managed_diffusion_add_replica"));
     assert!(!answers("dk_vae_engine_destroy"));
     let unanswering = exports.iter().filter(|(.., answers)| !answers).count();
-    let named: usize = TAKES_NO_MODEL_MEMORY
-        .iter()
-        .map(|(_, names)| names.len())
-        .sum();
+    let named: usize = NEEDS_NO_GRANT.iter().map(|(_, names)| names.len()).sum();
     assert_eq!(
         (exports.len(), unanswering, named),
         (62, 34, 34),
@@ -1719,7 +1720,7 @@ const EXPORTS_ON_A_MANAGED_HANDLE: &str = r#"
 "#;
 
 #[test]
-fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_named() {
+fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_listed() {
     let tree = Tree::new("handles");
     tree.write("crates/dinkster-models/src/lib.rs", "");
     tree.write("crates/dinkster-ffi/src/lib.rs", "mod new_family;\n");
@@ -1756,9 +1757,9 @@ fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_
             "dk_new_family_upscale",
         ]
     );
-    let whats = |no_memory: &[(&str, &[&str])]| -> Vec<(String, usize, String)> {
+    let whats = |no_grant: &[(&str, &[&str])]| -> Vec<(String, usize, String)> {
         census
-            .ungoverned_exports(&handles, no_memory)
+            .ungoverned_exports(&handles, no_grant)
             .into_iter()
             .map(|f| (f.file, f.line, f.what))
             .collect()
@@ -1768,8 +1769,8 @@ fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_
             file.to_string(),
             line,
             format!(
-                "{name} takes a DkNewFamilyHandle, answers to no grant and is not named as \
-                 taking no model memory"
+                "{name} takes a DkNewFamilyHandle, answers to no grant and is not listed as \
+                     needing none"
             ),
         )
     };
@@ -1797,15 +1798,14 @@ fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_
             (
                 String::new(),
                 0,
-                "dk_new_family_gone is named as taking no model memory and is no export on a \
+                "dk_new_family_gone is listed as needing no grant and is no export on a \
                  managed handle"
                     .to_string()
             ),
             (
                 file.to_string(),
                 17,
-                "dk_new_family_sample is named as taking no model memory and answers to a grant"
-                    .to_string()
+                "dk_new_family_sample is listed as needing no grant and answers to one".to_string()
             ),
             unanswered("dk_new_family_destroy", 46),
             unanswered("dk_new_family_preview", 52),
