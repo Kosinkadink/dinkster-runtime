@@ -686,6 +686,17 @@ pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration
     Ok(())
 }
 
+/// `verify_declarations` against what `family` states, for each rank of a managed engine
+/// of that family. A family that states nothing is refused here, before a rank is built.
+pub(crate) fn holds_as_stated(
+    family: DiffusionFamilyKind,
+) -> Result<impl Fn(&dyn DiffusionModel) -> Result<()> + Send + Sync + 'static> {
+    let declaration = family_declaration(family);
+    verify_declaration(family.as_str(), declaration.as_ref())?;
+    let declaration = declaration.context("The family states what it holds")?;
+    Ok(move |model: &dyn DiffusionModel| verify_declarations(model, &declaration))
+}
+
 /// One checkpoint a managed model was loaded from: the file, and the kind of weights its
 /// call declared the file as. `role` names the kind in the error a caller reads.
 pub struct LoadedFrom {
@@ -798,10 +809,13 @@ impl<T> Managed<T> {
 impl Managed<UniversalMultiGpuEngine> {
     /// `UniversalMultiGpuEngine::add_replica` for the call running as `call`, whose
     /// grant has to have declared the engine's checkpoint and been assigned `backend`.
+    /// The replica joins only if, with the engine's adapters loaded, it holds what the
+    /// family stated, as each rank did when `spawn_diffusion` loaded the engine.
     pub fn add_replica(&mut self, call: &Running, backend: Arc<CudaBackend>) -> Result<()> {
         self.ensure_declared_by(call)?;
         call.ensure_assigned(std::slice::from_ref(&backend))?;
-        self.model.add_replica(Arc::clone(&backend))?;
+        let holds_as_stated = holds_as_stated(self.model.family_kind())?;
+        self.model.add_replica_checked(Arc::clone(&backend), holds_as_stated)?;
         self.backends.push(backend);
         Ok(())
     }
@@ -871,13 +885,14 @@ pub fn spawn_diffusion(
         WeightSpec::H3Diffusion { adapters, .. } => adapters_within(adapters, &attached)?,
         _ => adapters_within(&[], &attached)?,
     }
-    let declaration = family_declaration(found).context("The family states what it holds")?;
     // The layout the admission counted, from the same headers: what the family states
     // absent has to be absent from it.
-    verify_declaration_for(found.as_str(), Some(&declaration), &declared.demand(None)?)?;
+    let stated = family_declaration(found);
+    verify_declaration_for(found.as_str(), stated.as_ref(), &declared.demand(None)?)?;
+    let holds_as_stated = holds_as_stated(found)?;
     let mut engine = UniversalMultiGpuEngine::spawn_on_backends(backends.clone(), path)?
         .with_static_loras(adapters)?;
-    engine.check_models(|model| verify_declarations(model, &declaration))?;
+    engine.check_models(holds_as_stated)?;
     // The grant's admission counted the checkpoint's host weights once.
     engine.ensure_one_backing()?;
     let from = LoadedFrom::new("diffusion weights", path, move |weights| {
