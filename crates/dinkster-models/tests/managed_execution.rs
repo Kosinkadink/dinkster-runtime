@@ -2,7 +2,7 @@
 //! under one.
 
 use anyhow::Result;
-use dinkster_hal::pool::ManagedGrantRequired;
+use dinkster_hal::pool::{ManagedGrantRequired, ManagedUseUnstated, PoolUse};
 use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
 use dinkster_models::host_demand::{H3ControlSpec, WeightSpec};
 use dinkster_models::managed::{
@@ -17,7 +17,7 @@ use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_nn::shared_host::SharedHostWeights;
 use dinkster_nn::window_plan::{FamilyMediaDescriptor, WindowPlanLayer};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -26,6 +26,11 @@ const MIB: usize = 1 << 20;
 fn backend() -> Arc<CudaBackend> {
     // Room for a device's own context, so the tests also open a CUDA device.
     CudaBackend::new(2048 * MIB).unwrap()
+}
+
+/// A model's scratch memory on `backend`, as a workspace takes it.
+fn scratch(backend: &Arc<CudaBackend>) -> Result<VmmAllocation> {
+    VmmAllocation::alloc_for(backend, MIB, PoolUse::Workspace)
 }
 
 fn flux(path: &str) -> WeightSpec {
@@ -71,10 +76,167 @@ fn a_load_is_authorized_only_for_a_checkpoint_the_call_declared_as_that_kind() {
     assert!(other_file.to_string().contains("did not declare other.safetensors"), "{other_file}");
     // The file is declared, but as diffusion weights: a text encoder load is another kind.
     assert!(authorize("flux.safetensors", is_clip).is_err());
+}
 
-    assert!(grant.authorize_attached(Path::new("turbo.safetensors")).is_ok());
-    assert!(grant.authorize_attached(Path::new("fun.safetensors")).is_ok());
-    assert!(grant.authorize_attached(Path::new("undeclared-lora.safetensors")).is_err());
+/// Writes a MiniMax H3 control patch of one block whose layers are two by two: enough
+/// for the runtime to lay it out, which reads no weight.
+fn write_tiny_control_patch(name: &str) -> PathBuf {
+    let layers = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2", "after_proj"];
+    let names = std::iter::once("control_proj_in".to_string())
+        .chain(layers.iter().map(|layer| format!("control_blocks.0.{layer}")));
+    let (mut header, mut end) = (Vec::new(), 0);
+    for name in names {
+        header.push(format!(
+            r#""{name}.weight":{{"dtype":"F32","shape":[2,2],"data_offsets":[{end},{}]}}"#,
+            end + 16
+        ));
+        end += 16;
+    }
+    let mut header = format!("{{{}}}", header.join(","));
+    while header.len() % 8 != 0 {
+        header.push(' ');
+    }
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header.as_bytes());
+    file.resize(file.len() + end, 0);
+    let path = std::env::temp_dir()
+        .join(format!("dinkster-{name}-{}.safetensors", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+fn hint(patch: &Path, latent: [usize; 3], channels: Option<usize>) -> H3ControlSpec {
+    H3ControlSpec { path: patch.into(), latent, channels }
+}
+
+/// MiniMax H3 weights as a call declares them, or as a sampling call uses them.
+fn h3(adapters: &[&str], controls: Vec<H3ControlSpec>, windowed: bool) -> WeightSpec {
+    WeightSpec::H3Diffusion {
+        path: "h3.safetensors".into(),
+        adapters: adapters.iter().map(PathBuf::from).collect(),
+        controls,
+        windowed,
+    }
+}
+
+/// A call that declared `weights`, and what it says to a use of them.
+fn declared(weights: Vec<WeightSpec>) -> impl Fn(WeightSpec) -> Result<(), String> {
+    let grant = ManagedGrant::new(weights, 1);
+    move |used| grant.authorize_use("weights", &used).map_err(|refusal| refusal.to_string())
+}
+
+/// A decode is held to the latent or the steps its call declared for that checkpoint,
+/// whatever other decoders the call declared, and the refusal names the declaration.
+#[test]
+fn a_decode_is_held_to_what_its_call_declared_for_that_decoder() {
+    // A live grant keeps loads without one out of the process.
+    let _device = dinkster_hal::device_test_guard();
+    let kl = |path: &str, latent| WeightSpec::AutoencoderKlDecoder { path: path.into(), latent };
+    let video = |latent| WeightSpec::H3VideoDecoder { path: "video.safetensors".into(), latent };
+    let audio = |steps| WeightSpec::H3AudioDecoder { path: "audio.safetensors".into(), steps };
+    let call = declared(vec![
+        kl("vae.safetensors", [1, 8, 8]),
+        kl("large.safetensors", [4, 64, 64]),
+        video([17, 48, 84]),
+        audio(93),
+    ]);
+
+    assert_eq!(call(kl("vae.safetensors", [1, 8, 8])), Ok(()));
+    // The larger declaration is another decoder's.
+    for larger in [[1, 16, 16], [4, 8, 8], [1, 8, 9]] {
+        let refused = call(kl("vae.safetensors", larger)).unwrap_err();
+        assert!(
+            refused.contains("declared vae.safetensors") && refused.contains("[1, 8, 8]"),
+            "{refused}"
+        );
+    }
+    let undeclared = call(kl("other.safetensors", [1, 8, 8])).unwrap_err();
+    assert!(undeclared.contains("did not declare other.safetensors"), "{undeclared}");
+
+    assert_eq!(call(video([17, 48, 84])), Ok(()));
+    for larger in [[18, 48, 84], [17, 49, 84], [17, 48, 85]] {
+        let refused = call(video(larger)).unwrap_err();
+        assert!(refused.contains("[17, 48, 84]"), "{refused}");
+    }
+    assert_eq!(call(audio(93)), Ok(()));
+    let refused = call(audio(94)).unwrap_err();
+    assert!(refused.contains("audio steps of [93] and was handed [94]"), "{refused}");
+    // A checkpoint declared as one kind is not declared as another.
+    assert!(call(WeightSpec::H3AudioDecoder { path: "video.safetensors".into(), steps: 1 }).is_err());
+}
+
+/// A sampling call is held to the control hints its call declared: each hint takes a
+/// declaration of its own for the same patch, with its channels and its video's shape.
+/// A smaller hint may take a larger declaration when its layout fits in it.
+#[test]
+fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
+    let _device = dinkster_hal::device_test_guard();
+    let patch = write_tiny_control_patch("declared-hints");
+    let (short, long) = ([5, 30, 52], [9, 30, 52]);
+    let narrow = || hint(&patch, short, None);
+    let wide = || hint(&patch, short, Some(49));
+    let call = declared(vec![
+        flux("flux.safetensors"),
+        h3(&["turbo.safetensors"], vec![narrow(), wide()], false),
+    ]);
+    let sampled = |controls| call(h3(&[], controls, false));
+
+    assert_eq!(sampled(vec![]), Ok(()));
+    // A hint the caller names 24 channels for is the one declared without a number.
+    assert_eq!(sampled(vec![hint(&patch, short, Some(24))]), Ok(()));
+    assert_eq!(sampled(vec![wide(), narrow()]), Ok(()));
+    // A second narrow hint fits in the wide one's declaration, and a shorter video's in
+    // either.
+    assert_eq!(sampled(vec![narrow(), narrow()]), Ok(()));
+    assert_eq!(sampled(vec![hint(&patch, [3, 30, 52], Some(49))]), Ok(()));
+
+    // Each declaration covers one hint.
+    for more in [vec![wide(), wide()], vec![narrow(), narrow(), wide()]] {
+        let refused = sampled(more).unwrap_err();
+        assert!(refused.contains("none of which is left to cover"), "{refused}");
+    }
+    let longer = sampled(vec![hint(&patch, long, None)]).unwrap_err();
+    assert!(
+        longer.contains("a hint of 24 channels for a [5, 30, 52] video")
+            && longer.contains("hint of 24 channels for a [9, 30, 52] video"),
+        "{longer}"
+    );
+    let other = sampled(vec![hint(Path::new("other.safetensors"), short, None)]).unwrap_err();
+    assert!(other.contains("did not declare other.safetensors as a control patch"), "{other}");
+    // The adapter the call declared is not a control patch, nor the patch an adapter.
+    assert!(sampled(vec![hint(Path::new("turbo.safetensors"), short, None)]).is_err());
+    assert_eq!(call(h3(&["turbo.safetensors"], vec![], false)), Ok(()));
+    for attached in [vec!["turbo.safetensors", "turbo.safetensors"], vec![patch.to_str().unwrap()]] {
+        let refused = call(h3(&attached, vec![], false)).unwrap_err();
+        assert!(refused.contains("as an adapter of its weights"), "{refused}");
+    }
+    // Hints are declared beside one checkpoint, and cover no other.
+    let elsewhere = WeightSpec::H3Diffusion {
+        path: "other-h3.safetensors".into(),
+        adapters: Vec::new(),
+        controls: vec![narrow()],
+        windowed: false,
+    };
+    assert!(call(elsewhere).unwrap_err().contains("did not declare other-h3.safetensors"));
+
+    // A call sampled in context windows keeps a crop of each hint for every rank. A
+    // call that declared no windows samples in none, with a hint or without, and one
+    // that declared them may sample whole.
+    let whole = declared(vec![h3(&[], vec![hint(&patch, long, Some(49))], false)]);
+    assert_eq!(whole(h3(&[], vec![hint(&patch, long, Some(49))], false)), Ok(()));
+    for controls in [vec![hint(&patch, long, Some(49))], vec![hint(&patch, [1, 30, 52], None)], vec![]] {
+        let refused = whole(h3(&[], controls, true)).unwrap_err();
+        assert!(
+            refused.contains("declared h3.safetensors sampled whole")
+                && refused.ends_with("samples in context windows"),
+            "{refused}"
+        );
+    }
+    let windowed = declared(vec![h3(&[], vec![hint(&patch, long, Some(49))], true)]);
+    assert_eq!(windowed(h3(&[], vec![hint(&patch, long, Some(49))], true)), Ok(()));
+    assert_eq!(windowed(h3(&[], vec![hint(&patch, long, Some(49))], false)), Ok(()));
+    assert_eq!(windowed(h3(&[], vec![], true)), Ok(()));
+    std::fs::remove_file(&patch).unwrap();
 }
 
 #[test]
@@ -142,7 +304,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     let (managed, ungranted) = (backend(), backend());
     let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     grant.assign_device(&managed).unwrap();
-    let kept = VmmAllocation::alloc(&managed, MIB).unwrap();
+    let kept = scratch(&managed).unwrap();
 
     grant.close();
     let devices = std::slice::from_ref(&managed);
@@ -152,10 +314,10 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
         .unwrap_err();
     assert!(stale.to_string().contains("has been closed"), "{stale}");
     assert!(grant.assign_device(&managed).is_err());
-    assert!(grant.authorize_attached(Path::new("flux.safetensors")).is_err());
+    assert!(grant.authorize_use("weights", &flux("flux.safetensors")).is_err());
 
     let held = managed.pool().stats().held_bytes();
-    let refused = VmmAllocation::alloc(&managed, MIB).map(drop).unwrap_err();
+    let refused = scratch(&managed).map(drop).unwrap_err();
     assert!(refused.downcast_ref::<ManagedGrantRequired>().is_some(), "{refused}");
     assert_eq!(managed.pool().stats().held_bytes(), held);
     // Giving memory back needs no grant.
@@ -167,7 +329,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     // The next call's grant opens the device again.
     let next = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     next.assign_device(&managed).unwrap();
-    drop(VmmAllocation::alloc(&managed, MIB).unwrap());
+    drop(scratch(&managed).unwrap());
 }
 
 #[test]
@@ -222,13 +384,13 @@ fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
     // The call that was already running keeps its device until it returns.
     assert!(waited.recv_timeout(Duration::from_millis(50)).is_err());
     assert!(device.has_live_grant());
-    drop(VmmAllocation::alloc(&device, MIB).unwrap());
+    drop(scratch(&device).unwrap());
 
     drop(running);
     waited.recv_timeout(Duration::from_secs(30)).unwrap();
     closing.join().unwrap();
     assert!(!device.has_live_grant());
-    assert!(VmmAllocation::alloc(&device, MIB).is_err());
+    assert!(scratch(&device).is_err());
 }
 
 #[test]
@@ -252,6 +414,71 @@ fn a_backend_serves_loads_without_a_grant_or_managed_execution_and_never_both() 
     assert!(!managed.claim_ungranted());
     grant.close();
     assert!(!managed.claim_ungranted());
+}
+
+#[test]
+fn no_load_without_a_grant_starts_anywhere_in_the_process_while_a_managed_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    // Before any call, a load without a grant claims the backend it was handed.
+    let own = backend();
+    assert!(own.claim_ungranted());
+
+    // An open call covers every backend of the process: the one that already serves
+    // loads without a grant, and one nothing has used yet. The call was given neither.
+    let fresh = backend();
+    let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    assert!(dinkster_hal::managed_call_open());
+    assert!(!own.claim_ungranted());
+    assert!(!fresh.claim_ungranted());
+    assert!(!fresh.is_managed(), "a refused load claimed the backend");
+
+    // A second call keeps the process covered after the first has closed, and a call
+    // that is closed while one of its own is still running covers it until that returns.
+    let second = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    grant.close();
+    assert!(!fresh.claim_ungranted());
+    let running = second.run().unwrap();
+    let closing = {
+        let second = Arc::clone(&second);
+        std::thread::spawn(move || second.close())
+    };
+    while second.is_live() {
+        std::thread::yield_now();
+    }
+    assert!(!fresh.claim_ungranted());
+    drop(running);
+    closing.join().unwrap();
+
+    // Between calls, code that was never ported loads as before.
+    assert!(!dinkster_hal::managed_call_open());
+    assert!(own.claim_ungranted());
+    assert!(fresh.claim_ungranted());
+}
+
+#[test]
+fn memory_that_states_no_use_is_refused_on_a_managed_device() {
+    let _device = dinkster_hal::device_test_guard();
+    let (managed, ungranted) = (backend(), backend());
+    let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
+    grant.assign_device(&managed).unwrap();
+    let held = managed.pool().stats();
+
+    // A managed call takes weights through an arena and scratch through a workspace.
+    // An allocation that says neither is one no plan counted, also while a grant is live.
+    let refused = VmmAllocation::alloc(&managed, 12_288).map(drop).unwrap_err();
+    assert!(refused.downcast_ref::<ManagedUseUnstated>().is_some(), "{refused}");
+    assert!(refused.to_string().contains("state no use"), "{refused}");
+    assert_eq!(managed.pool().stats(), held);
+    let stated = scratch(&managed).unwrap();
+    assert!(managed.pool().stats().held_for(PoolUse::Workspace) >= MIB);
+    drop(stated);
+
+    // It stays refused after the grant has closed, and is not taken for a missing grant.
+    grant.close();
+    let refused = VmmAllocation::alloc(&managed, 12_288).map(drop).unwrap_err();
+    assert!(refused.downcast_ref::<ManagedUseUnstated>().is_some(), "{refused}");
+    // Code that was never ported keeps allocating this way on a backend of its own.
+    drop(VmmAllocation::alloc(&ungranted, 12_288).unwrap());
 }
 
 /// A diffusion model that runs nothing, with whatever a port chose to declare.

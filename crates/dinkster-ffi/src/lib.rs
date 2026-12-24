@@ -11,11 +11,12 @@ mod host_admission;
 pub mod managed;
 mod sampling;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
+    host_demand::WeightSpec,
     llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
@@ -84,18 +85,32 @@ pub struct DkBackendHandle {
 }
 
 /// The backend behind a handle, for a load that carries no grant. The load claims the
-/// backend: managed execution cannot be given it afterwards, and a backend managed
-/// execution already has refuses the load, which has to run under the call's grant
-/// (`managed`) or on a backend opened for it.
+/// backend: managed execution cannot be given it afterwards. It is refused on a backend
+/// managed execution already has, and on every backend while a managed call is open in
+/// the process: the load then has to run under the call's grant (`managed`).
 unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Arc<CudaBackend>> {
     let backend = &handle.as_ref().context("Null DkBackendHandle")?.backend;
     if !backend.claim_ungranted() {
-        bail!(
-            "Device {} is under managed execution: this load carries no grant",
-            backend.device_ordinal()
-        );
+        if backend.is_managed() {
+            bail!(
+                "Device {} is under managed execution: this load carries no grant",
+                backend.device_ordinal()
+            );
+        }
+        bail!("{NO_GRANT_IN_A_MANAGED_CALL}");
     }
     Ok(backend)
+}
+
+const NO_GRANT_IN_A_MANAGED_CALL: &str =
+    "This process is under managed execution while a managed call is open: this load carries no grant";
+
+/// Refuses a load that opens backends of its own while a managed call is open in the
+/// process. Such a load is handed no backend to claim, so it asks here before it opens one
+/// or reads its checkpoint.
+fn ensure_no_managed_call() -> Result<()> {
+    ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_IN_A_MANAGED_CALL}");
+    Ok(())
 }
 
 unsafe fn backends_of(
@@ -2221,6 +2236,8 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
         }
+        // The motion module loads onto the UNet's backend without a grant.
+        ensure_no_managed_call()?;
         let mm = cstr_to_str(mm_path)?;
         let context_options = if context_length > 0 {
             let sched_s = if schedule_str.is_null() {
@@ -2409,7 +2426,10 @@ pub unsafe extern "C" fn dk_vae_decode_device(
         let z_dt = dtype_from_ffi_code(z_dtype_code)?;
         let out_dt = dtype_from_ffi_code(out_dtype_code)?;
         let handle = &mut *h;
-        let _running = handle.execution.run()?;
+        let _running = handle.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
+            path,
+            latent: [n, h_lat, w_lat],
+        })?;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
         handle
@@ -2440,8 +2460,10 @@ pub unsafe extern "C" fn dk_vae_encode_host_f32(
         if h.is_null() || img_nchw_ptr.is_null() || out_lat_ptr.is_null() {
             bail!("Null pointer passed to dk_vae_encode_host_f32");
         }
+        (*h).execution.ensure_ungranted_for(
+            "This VAE was declared as a decoder, which a managed call cannot encode with",
+        )?;
         let img = std::slice::from_raw_parts(img_nchw_ptr, n * 3 * h_img * w_img);
-        let _running = (*h).execution.run()?;
         let lat = (*h).engine.encode_nchw_f32(img, n, h_img, w_img)?;
         std::ptr::copy_nonoverlapping(lat.as_ptr(), out_lat_ptr, lat.len());
         Ok(())
@@ -3084,6 +3106,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
     max_prefill_len: usize,
 ) -> *mut DkMgpuLlmHandle {
     let res = (|| -> Result<DkMgpuLlmHandle> {
+        ensure_no_managed_call()?;
         let mode_s = if mode_cstr.is_null() {
             "tp"
         } else {
@@ -3183,8 +3206,8 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    flux_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path)
+    flux_handle(ensure_no_managed_call().and_then(|()| {
+        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 
@@ -3338,8 +3361,8 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    wan_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path)
+    wan_handle(ensure_no_managed_call().and_then(|()| {
+        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 
@@ -4020,7 +4043,9 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
             bail!("dk_minimax_audio_vae_decode_f32 latent len {latent_len} != 64 * {t_aud}");
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
-        let _running = (*h).execution.run()?;
+        let _running = (*h)
+            .execution
+            .run_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
         let dec = (*h).decoder.decode(latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
@@ -4183,7 +4208,10 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        let _running = (*h).execution.run()?;
+        let _running = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
+            path,
+            latent: [t_lat, h_lat, w_lat],
+        })?;
         (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
@@ -5654,7 +5682,9 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let _running = (*h).execution.run()?;
+        let _running = (*h)
+            .execution
+            .run_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
         let dec = (*h).decoder.decode_with_context(&mut ctx, latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
@@ -5697,7 +5727,10 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let _running = (*h).execution.run()?;
+        let _running = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
+            path,
+            latent: [t_lat, h_lat, w_lat],
+        })?;
         (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())

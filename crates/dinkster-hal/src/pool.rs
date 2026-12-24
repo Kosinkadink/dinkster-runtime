@@ -225,6 +225,27 @@ impl std::fmt::Display for ManagedGrantRequired {
 
 impl std::error::Error for ManagedGrantRequired {}
 
+/// The error of a request for device memory on a managed backend that does not say what
+/// the memory is for. A managed call takes weights through a weight arena and scratch
+/// through a workspace, so memory with no stated use is memory no plan counted.
+#[derive(Debug)]
+pub struct ManagedUseUnstated {
+    pub device_ordinal: usize,
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for ManagedUseUnstated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution: refused {} bytes that state no use",
+            self.device_ordinal, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ManagedUseUnstated {}
+
 /// The error of a request that returned `rc`: `DeviceMemoryRefused` when `rc` says the
 /// budget (-100), the device (-102) or the display driver's share of it (-105) has no room,
 /// and a plain error for a reservation, mapping or access call that failed.
@@ -928,14 +949,21 @@ impl PhysicalVmmPool {
         let _ = unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, bytes) };
     }
 
-    /// Refuses memory for a model on a managed backend while none of its grants is live.
-    /// This only stops a model once every grant on the backend has closed. It cannot tell
-    /// which grant a request is made for, so it is not what authorizes one: each call is
-    /// checked against its own grant where it enters, and holds that grant until it
+    /// Refuses memory for a model on a managed backend while none of its grants is live,
+    /// and memory that states no use on a managed backend at any time.
+    /// The first only stops a model once every grant on the backend has closed. It cannot
+    /// tell which grant a request is made for, so it is not what authorizes one: each call
+    /// is checked against its own grant where it enters, and holds that grant until it
     /// returns. Freeing, parking and reclaiming memory are never refused, and neither is
     /// the backend's own library workspace, which is not a model's memory.
     fn require_grant(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<()> {
-        if usage != PoolUse::Library && be.is_managed() && !be.has_live_grant() {
+        if !be.is_managed() {
+            return Ok(());
+        }
+        if usage == PoolUse::Unclassified {
+            return Err(ManagedUseUnstated { device_ordinal: self.device_ordinal, bytes }.into());
+        }
+        if usage != PoolUse::Library && !be.has_live_grant() {
             return Err(ManagedGrantRequired {
                 device_ordinal: self.device_ordinal,
                 usage,
