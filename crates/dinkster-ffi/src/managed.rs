@@ -318,7 +318,8 @@ pub(crate) fn conditioning_copied(
     let running = running?;
     let grants = grants().lock().unwrap();
     let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
-    Some(grant.admission.conditioning_copied(std::slice::from_ref(&stream.context_f32)))
+    let copies: Vec<_> = stream.host_buffers().cloned().collect();
+    Some(grant.admission.conditioning_copied(&copies))
 }
 
 unsafe fn granted_backends(
@@ -849,6 +850,16 @@ mod tests {
         let held = conditioning_copied(Some(&call), &positive).expect("the call's grant has an admission");
         assert_eq!(counted(), (24, 115 - 24));
         drop((held, positive, call));
+        assert_eq!(counted(), (0, 115));
+
+        // A stream's pooled vector is a copy the sampler holds as well, and comes off
+        // with its text as far as the admission counted them.
+        let call = run(guided).unwrap();
+        let pooled = stream(6).with_pooled(vec![0.0; 3]);
+        assert_eq!(counted(), (36, 115));
+        let held = conditioning_copied(Some(&call), &pooled);
+        assert_eq!(counted(), (36, 115 - 36));
+        drop((held, pooled, call));
         assert_eq!(counted(), (0, 115));
 
         // The call is made again and copies both. What stays counted is the caller's own.

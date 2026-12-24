@@ -374,6 +374,19 @@ impl DiffusionConditioning {
         }
     }
 
+    /// The buffers that hold the conditioning's values, each counted in the host pool
+    /// from the moment it was made.
+    pub fn host_buffers(&self) -> impl Iterator<Item = &Arc<ConditioningBuffer>> {
+        [
+            Some(&self.context_f32),
+            self.pooled_f32.as_ref(),
+            self.clip_fea_f32.as_ref(),
+            self.vace_context_f32.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub fn with_pooled(mut self, pooled_f32: Vec<f32>) -> Self {
         self.pooled_f32 = Some(ConditioningBuffer::shared(pooled_f32));
         self

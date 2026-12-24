@@ -4,7 +4,8 @@ use crate::{cstr_to_str, set_err, DkWeightOwners};
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{HostRamPool, HostWeightHold, HostWeightOwner, RequiredHostBytes};
 use dinkster_models::host_demand::{ComputedDemand, HostDemand, SampleSchedule, WeightSpec};
-use dinkster_models::unified::ConditioningBuffer;
+use dinkster_models::managed::diffusion_family;
+use dinkster_models::unified::{ConditioningBuffer, DiffusionFamilyKind};
 use dinkster_nn::computed_store::{ComputedReservation, ComputedStore};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -38,8 +39,8 @@ struct StreamSpec {
 }
 
 impl StreamSpec {
-    /// Host bytes of the copy a sampler makes of the stream.
-    fn copied_bytes(&self) -> Result<usize> {
+    /// Values of the stream's text.
+    fn elements(&self) -> Result<usize> {
         let stored = match self.dtype.as_str() {
             "F64" => 8,
             "F32" => 4,
@@ -56,7 +57,17 @@ impl StreamSpec {
         };
         // No buffer holds more than this many values.
         ensure!(elements <= isize::MAX as usize / size_of::<f32>(), "Invalid conditioning size");
-        Ok(ConditioningBuffer::host_bytes(elements))
+        Ok(elements)
+    }
+}
+
+/// Host bytes a sampling call of `family` holds for one stream with `text` values of
+/// text, as the function that imports the stream has it. A call that declares no
+/// sampler is counted for its copy of the text.
+fn imported_bytes(family: Option<DiffusionFamilyKind>, text: usize) -> usize {
+    match family {
+        Some(DiffusionFamilyKind::Flux1) => crate::flux::prompt_host_bytes(text),
+        _ => crate::sampling::prompt_host_bytes(text),
     }
 }
 
@@ -69,13 +80,15 @@ struct ConditioningSpec {
 }
 
 impl ConditioningSpec {
-    /// Host bytes of the copies the sampler makes: one of each stream it runs, shared by
-    /// every device.
-    fn copied_bytes(&self) -> Result<usize> {
-        let mut bytes = self.positive.copied_bytes()?;
+    /// Host bytes of the copies a sampler of `family` makes: those of each stream it
+    /// runs, once, shared by every device.
+    fn copied_bytes(&self, family: Option<DiffusionFamilyKind>) -> Result<usize> {
+        let mut bytes = imported_bytes(family, self.positive.elements()?);
         if crate::sampling::runs_negative(self.cfg) {
             let negative = self.negative.as_ref().context("CFG requires negative conditioning")?;
-            bytes += negative.copied_bytes()?;
+            bytes = bytes
+                .checked_add(imported_bytes(family, negative.elements()?))
+                .context("Invalid conditioning size")?;
         }
         Ok(bytes)
     }
@@ -95,6 +108,24 @@ pub(crate) struct AdmissionSpec {
     /// The sampling schedule, for weights that compute rows from their checkpoint for a
     /// schedule they have not run.
     schedule: Option<ScheduleSpec>,
+}
+
+impl AdmissionSpec {
+    /// Host bytes of the copies the call's sampler makes of its conditioning. The sampler
+    /// is the diffusion family among the call's weights; a call that declares several is
+    /// counted at the most any of them copies.
+    fn conditioning_bytes(&self) -> Result<usize> {
+        let Some(conditioning) = &self.conditioning else {
+            return Ok(0);
+        };
+        let mut families: Vec<_> = self.weights.iter().filter_map(diffusion_family).map(Some).collect();
+        if families.is_empty() {
+            families.push(None);
+        }
+        families
+            .into_iter()
+            .try_fold(0, |most: usize, family| Ok(most.max(conditioning.copied_bytes(family)?)))
+    }
 }
 
 /// What a call was admitted with. Until it is released, the copies the admission counted
@@ -246,10 +277,7 @@ pub(crate) fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Re
         (1..=dinkster_hal::multigpu::MAX_WORKGROUP_RANKS).contains(&spec.ranks),
         "invalid rank count for host admission"
     );
-    let conditioning = match &spec.conditioning {
-        Some(conditioning) => conditioning.copied_bytes()?,
-        None => 0,
-    };
+    let conditioning = spec.conditioning_bytes()?;
     let copied = spec.extra.checked_add(conditioning).context("Invalid size of the caller's data")?;
     let (mut admission, sizes) = admit_demand(&demand_of(spec)?, spec.ranks, copied, owners, factors)?;
     admission.conditioning = Arc::new(ConditioningCount { reserved: conditioning, ..Default::default() });
@@ -348,9 +376,10 @@ pub(crate) unsafe fn live_owners(groups: *const *const DkWeightOwners, count: us
 /// object with the sampler's `steps` and `sampler` name when the call samples; and
 /// `conditioning`, an object with the call's `cfg` and its `positive` and `negative`
 /// streams. A stream is an object with the `storage_bytes` it is stored in, or the
-/// `shape` of its tensor, and the `dtype` of its elements (`F32` unless given). The bytes
-/// of the copies the sampler makes of the streams it runs are counted here and are no
-/// part of `extra`.
+/// `shape` of its tensor, and the `dtype` of its elements (`F32` unless given), and
+/// describes the stream's text. The bytes of the copies the sampler among `weights` makes
+/// of the streams it runs are counted here and are no part of `extra`: for Flux.1 a
+/// stream's copy of its pooled vector is counted with its text.
 /// `owners` are the weights of the models that are already loaded and `factors` their
 /// ranks' adapter factors.
 ///
@@ -548,6 +577,28 @@ mod tests {
         let held = dinkster_models::unified::DiffusionConditioning::new(vec![0.0; 5], 1, 1, 5);
         assert_eq!(pool.0.held_bytes() - before.0, 20);
         drop(held);
+
+        // The sampler is the diffusion family among the call's weights. A Flux.1 sampler
+        // also copies the pooled vector of each stream it runs; one that is given the
+        // text alone, or a call that samples nothing, copies the text.
+        let streams = r#""positive": {"storage_bytes": 24}, "negative": {"shape": [3, 7], "dtype": "BF16"}"#;
+        let counted = |weights: &str, cfg: f32| -> Result<usize> {
+            let spec: AdmissionSpec = serde_json::from_str(&format!(
+                r#"{{"weights": [{weights}], "conditioning": {{"cfg": {cfg:?}, {streams}}}}}"#
+            ))?;
+            spec.conditioning_bytes()
+        };
+        let pooled = 4 * dinkster_models::flux::FLUX1_POOLED_DIM;
+        let flux = r#"{"kind": "flux1.diffusion", "path": "flux.safetensors"}"#;
+        let h3 = r#"{"kind": "minimax_h3.diffusion", "path": "h3.safetensors"}"#;
+        let encoder = r#"{"kind": "t5.text", "path": "t5.safetensors"}"#;
+        assert_eq!(counted(flux, 1.0)?, 24 + pooled);
+        assert_eq!(counted(flux, 3.5)?, 24 + 84 + 2 * pooled);
+        assert_eq!(counted(h3, 3.5)?, 24 + 84);
+        assert_eq!(counted(encoder, 3.5)?, 24 + 84);
+        // A call that declares more than one sampler is counted for the one that copies most.
+        assert_eq!(counted(&format!("{encoder}, {h3}, {flux}"), 3.5)?, 24 + 84 + 2 * pooled);
+        assert_eq!(counted(&format!("{flux}, {h3}"), 1.0)?, 24 + pooled);
 
         // At a CFG of one the negative is not run, and is not counted when it is named.
         let both = r#""positive": {"storage_bytes": 24}, "negative": {"shape": [3, 7], "dtype": "BF16"}"#;
