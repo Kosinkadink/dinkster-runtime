@@ -89,7 +89,7 @@ impl Execution {
     }
 
     /// Binds a later call's grant, which has to declare every checkpoint the handle
-    /// loaded and be assigned its devices.
+    /// was created from and be assigned its devices.
     fn bind(&mut self, grant: &Arc<ManagedGrant>) -> Result<()> {
         let bound = self
             .0
@@ -102,22 +102,20 @@ impl Execution {
         Ok(())
     }
 
-    /// Checks a load a managed handle makes on first use against its bound grant, and
-    /// remembers it for later grants. An ungranted handle loads freely.
-    fn grant_late(&mut self, role: &'static str, path: &str, backend: &Arc<CudaBackend>, kind: Kind) -> Result<()> {
+    /// Checks a part of a managed handle that only some calls use, and that loads with
+    /// the first of them, against the bound grant. A grant that leaves the part out can
+    /// still be bound for the calls that do not use it. An ungranted handle passes.
+    fn grant_part(&self, role: &'static str, path: &str, backend: &Arc<CudaBackend>, kind: Kind) -> Result<()> {
         let Some(grant) = self.grant()? else { return Ok(()) };
-        grant.authorize(role, path.as_ref(), std::slice::from_ref(backend), kind)?;
-        let bound = self.0.as_mut().expect("a granted handle is bound");
-        bound.loaded.push(Loaded { role, path: path.into(), kind });
-        Ok(())
+        grant.authorize(role, path.as_ref(), std::slice::from_ref(backend), kind).map(drop)
     }
 
-    pub(crate) fn grant_vision_tower(&mut self, path: &str, backend: &Arc<CudaBackend>) -> Result<()> {
-        self.grant_late("a Qwen3-VL vision tower", path, backend, is_qwen3vl_vision)
+    pub(crate) fn grant_vision_tower(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<()> {
+        self.grant_part("a Qwen3-VL vision tower", path, backend, is_qwen3vl_vision)
     }
 
-    pub(crate) fn grant_frame_encoder(&mut self, path: &str, backend: &Arc<CudaBackend>) -> Result<()> {
-        self.grant_late("a MiniMax H3 frame encoder", path, backend, is_h3_frame_encoder)
+    pub(crate) fn grant_frame_encoder(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<()> {
+        self.grant_part("a MiniMax H3 frame encoder", path, backend, is_h3_frame_encoder)
     }
 }
 
@@ -596,5 +594,38 @@ mod tests {
         let mut ungranted = Execution::default();
         assert!(ungranted.grant().unwrap().is_none());
         assert!(ungranted.bind(&next).is_err());
+    }
+
+    /// An encoder's vision tower is a part only prompts with images use. A call that
+    /// declared the text weights alone binds the encoder and is refused the tower, even
+    /// after an earlier call loaded it; a call that declared both gets both.
+    #[test]
+    fn a_part_only_some_calls_use_needs_a_grant_that_declares_it() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(64 << 20).unwrap();
+        let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into() };
+        let grant = |weights| {
+            let grant = Arc::new(ManagedGrant::new(weights, 1));
+            grant.assign_device(&backend).unwrap();
+            grant
+        };
+        let with_images =
+            grant(vec![text(), WeightSpec::Qwen3VlVision { path: "qwen.safetensors".into() }]);
+        let encoder = Loaded {
+            role: "a Qwen3-VL text encoder",
+            path: "qwen.safetensors".into(),
+            kind: is_qwen3vl_text as Kind,
+        };
+        let mut handle = Execution::managed(&with_images, vec![backend.clone()], vec![encoder]);
+        handle.grant_vision_tower("qwen.safetensors", &backend).unwrap();
+
+        let text_only = grant(vec![text()]);
+        handle.bind(&text_only).unwrap();
+        assert!(handle.grant().unwrap().is_some());
+        let refused = handle.grant_vision_tower("qwen.safetensors", &backend).unwrap_err();
+        assert!(refused.to_string().contains("vision tower"), "{refused}");
+
+        // The ungranted API keeps loading the tower on first use.
+        Execution::default().grant_vision_tower("qwen.safetensors", &backend).unwrap();
     }
 }

@@ -3779,7 +3779,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
             bail!("Null pointer in dk_qwen3vl_encoder_encode_images");
         }
         let handle = &mut *h;
-        handle.execution.grant()?;
+        handle.execution.grant_vision_tower(&handle.ckpt, &handle.backend)?;
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let index = std::slice::from_raw_parts(image_index_ptr, num_images);
@@ -3787,7 +3787,6 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
         let grid_w = std::slice::from_raw_parts(grid_w_ptr, num_images);
         let patches = std::slice::from_raw_parts(patches_ptr, patches_len);
         if handle.vision.is_none() {
-            handle.execution.grant_vision_tower(&handle.ckpt, &handle.backend)?;
             handle.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
         }
         let Some(tower) = handle.vision.as_mut() else {
@@ -4237,9 +4236,8 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
             bail!("Null pointer in dk_minimax_video_vae_encode_f32");
         }
         let handle = &mut *h;
-        handle.execution.grant()?;
+        handle.execution.grant_frame_encoder(&handle.ckpt, &handle.backend)?;
         if handle.encoder.is_none() {
-            handle.execution.grant_frame_encoder(&handle.ckpt, &handle.backend)?;
             handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
         }
         let encoder = handle.encoder.as_mut().unwrap();
