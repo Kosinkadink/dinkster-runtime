@@ -826,18 +826,34 @@ mod tests {
         assert_eq!(be.allocated_vram_bytes(), 0);
     }
 
-    /// A host buffer for weights maps the bytes the device said beforehand that it would,
-    /// on every system: a load's demand is worked out from that figure.
+    /// The host bytes counted for a weight buffer before it exists are the most a driver
+    /// in this process maps for it: the same whatever the asking thread is bound to, never
+    /// less than the buffer comes to on the driver that maps it, and reached by one of
+    /// them. A driver's allocator needs no device, so each one this binary has is tried,
+    /// and the stand-in for each it lacks.
     #[test]
-    fn a_host_buffer_maps_the_bytes_the_cpu_device_said_it_would() {
+    fn a_host_buffer_is_counted_at_the_most_a_driver_of_the_process_maps_for_it() {
         const MIB: usize = 1 << 20;
         let _device = crate::device_test_guard();
-        let _be = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
-        for bytes in [1, 4096, 4097, 2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 9 * MIB] {
-            let said = PinnedHostBuffer::huge_unpinned_bytes(bytes);
-            let buf = PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap();
-            assert_eq!(buf.host_mapped_bytes(), said, "for {bytes} bytes");
-            assert!(said >= bytes);
+        let _as_it_was = crate::ThreadBinding::keep();
+        for bytes in [1, 4096, 4097, 65537, 2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 9 * MIB + 3] {
+            let counted = PinnedHostBuffer::huge_unpinned_bytes(bytes);
+            let mut most = 0;
+            for kind in [
+                BackendKind::Cpu,
+                BackendKind::Cuda,
+                BackendKind::Rocm,
+                BackendKind::Metal,
+                BackendKind::Xpu,
+                BackendKind::Vulkan,
+            ] {
+                crate::bind_thread_backend_kind(kind);
+                assert_eq!(PinnedHostBuffer::huge_unpinned_bytes(bytes), counted, "asked on {kind:?}");
+                let mapped = PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap().host_mapped_bytes();
+                assert!(mapped <= counted, "{kind:?} mapped {mapped} for {bytes} counted at {counted}");
+                most = most.max(mapped);
+            }
+            assert_eq!(most, counted, "for {bytes} bytes");
         }
     }
 
