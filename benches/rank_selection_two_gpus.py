@@ -303,8 +303,8 @@ def _encode_flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
 
 
 class Small:
-    """A short sample of one family on the backends it is given, for checks that
-    compare outputs and do not time."""
+    """A short sample of one family on the backends it is given, under the grant of its
+    call when it has one, for checks that compare outputs and do not time."""
 
     def __init__(self, name: str, sampler: Any, path: Path, weights: list[dict[str, Any]],
                  schedule: tuple[int, str], conditioning: dict[str, Any], latent: Any,
@@ -321,19 +321,19 @@ def small_samples(args: argparse.Namespace) -> list[Small]:
     text = memoryview(np.fromfile(given / "plain.raw", "f").reshape(-1, 5120))
     positive, negative = flux_prompts(args)
 
-    def minimax(engine: Any, backends: Any, timed: Timed) -> Any:
+    def minimax(engine: Any, backends: Any, timed: Timed, grant: Any = None) -> Any:
         video, _ = engine.sample_av(
             text, text, frames=5, height=24, width=40, audio_frames=31, seed=7,
             steps=4, cfg=3.0, sampler="res_multistep", backends=backends,
-            dispatch=timed.dispatch, progress=timed.progress,
+            dispatch=timed.dispatch, progress=timed.progress, grant=grant,
         )
         return video
 
-    def flux1(engine: Any, backends: Any, timed: Timed) -> Any:
+    def flux1(engine: Any, backends: Any, timed: Timed, grant: Any = None) -> Any:
         return engine.sample(
             (*positive, 3.5), (*negative, 3.5), height=64, width=64, seed=7, steps=4,
             cfg=3.5, sampler="euler", backends=backends,
-            dispatch=timed.dispatch, progress=timed.progress,
+            dispatch=timed.dispatch, progress=timed.progress, grant=grant,
         )
 
     def given_text(cfg: float, positive: memoryview, negative: memoryview) -> dict[str, Any]:
@@ -394,7 +394,7 @@ def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
     with a grant of its own that is assigned the devices the call may use: both, the
     first alone, both, the second alone, and both with the second as rank zero. A call
     that is assigned one device is refused the other, and once the last grant has
-    closed the resident engine samples for no one, also when that grant is bound again.
+    closed the resident engine samples for no one, with that grant or with none.
 
     Run this part in a process of its own: a device that has served a grant refuses
     loads that carry none.
@@ -419,29 +419,26 @@ def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
                         grant.assign(backend, capacity)
                     if engine is None:
                         engine = small.sampler(small.path, backends=assigned[:1], grant=grant)
-                    engine.bind(grant)
                     engine.ensure_backends(assigned, grant)
                     grant.loaded(engine)
                     timed = Timed()
-                    outputs.append(np.asarray(small.sample(engine, assigned, timed)).copy())
+                    outputs.append(np.asarray(small.sample(engine, assigned, timed, grant)).copy())
                     run = {**timed.record(),
                            "assigned": [backend.device_ordinal for backend in assigned],
                            "sha256": digest(outputs[-1]), "host_required": grant.required,
                            "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()}
                     if len(assigned) == 1:
                         try:
-                            small.sample(engine, (first, second), Timed())
+                            small.sample(engine, (first, second), Timed(), grant)
                             run["other_device"] = "sampled without being assigned"
                         except RuntimeError as exc:
                             run["other_device"] = f"refused: {exc}"[:300]
                     record["runs"].append(run)
             stale = {}
-            for label, rebind in (("as_bound", False), ("bound_again", True)):
+            for label, passed in (("with_the_closed_grant", grant), ("with_no_grant", None)):
                 try:
-                    if rebind:
-                        engine.bind(grant)
-                    small.sample(engine, (first, second), Timed())
-                    stale[label] = "sampled under a closed grant"
+                    small.sample(engine, (first, second), Timed(), passed)
+                    stale[label] = "sampled after the grant closed"
                 except RuntimeError as exc:
                     stale[label] = f"refused: {exc}"[:300]
             record["after_the_grant_closed"] = stale
