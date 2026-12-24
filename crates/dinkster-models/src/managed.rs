@@ -227,8 +227,8 @@ struct State {
 
 impl State {
     /// Ends a closed grant once no call runs under it: its devices stop taking model
-    /// memory for it. Returns what its opener asked to run then, for the caller to run
-    /// with the state unlocked.
+    /// memory for it. Returns what `when_closed` was given, for the caller to run with
+    /// the state unlocked.
     fn end(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
         if self.live || !self.running.is_empty() {
             return None;

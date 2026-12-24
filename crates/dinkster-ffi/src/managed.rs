@@ -405,8 +405,6 @@ pub unsafe extern "C" fn dk_managed_grant_open(
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
         let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        // The calls that run under the grant find its admission here until they return.
-        core.when_closed(move || drop(grants().lock().unwrap().remove(&number)));
         grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission, streams }));
         Ok((number, sizes))
     })();
@@ -480,6 +478,8 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
 pub extern "C" fn dk_managed_grant_close(grant: u64) {
     let closing = grants().lock().unwrap().get(&grant).cloned();
     if let Some(closing) = closing {
+        // The calls running under it find its admission here until they have returned.
+        closing.core.when_closed(move || drop(grants().lock().unwrap().remove(&grant)));
         closing.core.close();
     }
 }
