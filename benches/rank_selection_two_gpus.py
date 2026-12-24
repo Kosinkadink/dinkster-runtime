@@ -259,38 +259,74 @@ def minimax(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
         on_devices(known, pair, results, run)
 
 
+def flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
+    """A positive and a negative Flux.1 prompt, encoded on the first device."""
+    models = Path(args.models)
+    backend = runtime.DinksterBackend(
+        device_ordinal=0, budget_gib=runtime.cuda_device_capacity(0) / GIB
+    )
+    encoder = DinksterFluxTextEncoder(backend, models / args.clip_l, models / args.t5xxl)
+    try:
+        return (
+            encoder.encode("a lighthouse on a cliff at dusk, waves breaking below"),
+            encoder.encode("blurry, low quality"),
+        )
+    finally:
+        encoder.close()
+        backend.close()
+
+
 def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
-    """One resident MiniMax-H3 engine sampled on one device, then two, then one again."""
+    """A resident engine of each family, loaded on one device, sampled on one device,
+    then two, then one again."""
     models, given = Path(args.models), Path(args.conditioning)
     text = memoryview(np.fromfile(given / "plain.raw", "f").reshape(-1, 5120))
+    positive, negative = flux_prompts(args)
     capacity = runtime.cuda_device_capacity(0) / GIB
-    first = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity)
-    second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity)
-    engine = runtime.DinksterDiffusionSampler(models / args.minimax_model, backends=(first,))
-    record: dict[str, Any] = {"model": "minimax_h3", "case": "changing_devices", "runs": []}
-    outputs = []
-    try:
-        for granted in (1, 2, 1):
-            if granted == 2:
-                engine.ensure_backends((first, second))
-            elif outputs:
-                record["parked_bytes"] = engine.park_rank(1)
-            timed = Timed()
-            video, _ = engine.sample_av(
-                text, text, frames=5, height=24, width=40, audio_frames=31, seed=7,
-                steps=4, cfg=3.0, sampler="res_multistep", granted_devices=granted,
-                dispatch=timed.dispatch, progress=timed.progress,
-            )
-            outputs.append(np.asarray(video).copy())
-            record["runs"].append({**timed.record(), "granted": granted,
-                                   "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()})
-        record["one_device_repeats_exactly"] = bool(np.array_equal(outputs[0], outputs[2]))
-        record["two_against_one"] = closeness(outputs[1], outputs[0])
-    finally:
-        engine.close()
-        first.close()
-        second.close()
-    results.append(emit(record))
+
+    def minimax(engine: Any, granted: int, timed: Timed) -> Any:
+        video, _ = engine.sample_av(
+            text, text, frames=5, height=24, width=40, audio_frames=31, seed=7,
+            steps=4, cfg=3.0, sampler="res_multistep", granted_devices=granted,
+            dispatch=timed.dispatch, progress=timed.progress,
+        )
+        return video
+
+    def flux1(engine: Any, granted: int, timed: Timed) -> Any:
+        return engine.sample(
+            (*positive, 3.5), (*negative, 3.5), height=64, width=64, seed=7, steps=4,
+            cfg=3.5, sampler="euler", granted_devices=granted,
+            dispatch=timed.dispatch, progress=timed.progress,
+        )
+
+    for name, sampler, path, sample in (
+        ("minimax_h3", runtime.DinksterDiffusionSampler, args.minimax_model, minimax),
+        ("flux1", DinksterFluxSampler, args.flux_model, flux1),
+    ):
+        first = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity)
+        second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity)
+        engine = sampler(models / path, backends=(first,))
+        record: dict[str, Any] = {"model": name, "case": "changing_devices", "runs": []}
+        outputs = []
+        try:
+            for granted in (1, 2, 1):
+                if granted == 2:
+                    engine.ensure_backends((first, second))
+                elif outputs:
+                    record["parked_bytes"] = engine.park_rank(1)
+                timed = Timed()
+                outputs.append(np.asarray(sample(engine, granted, timed)).copy())
+                record["runs"].append({**timed.record(), "granted": granted,
+                                       "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()})
+            record["one_device_repeats_exactly"] = bool(np.array_equal(outputs[0], outputs[2]))
+            record["two_against_one"] = closeness(outputs[1], outputs[0])
+        except RuntimeError as exc:
+            record["error"] = f"{type(exc).__name__}: {exc}"[:400]
+        finally:
+            engine.close()
+            first.close()
+            second.close()
+        results.append(emit(record))
 
 
 def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
@@ -298,13 +334,7 @@ def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     model = models / args.flux_model
     weights = [{"kind": "flux1.diffusion", "path": str(model)}]
     side = args.flux_side // 8
-    capacity = runtime.cuda_device_capacity(0)
-    backend = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity / GIB)
-    encoder = DinksterFluxTextEncoder(backend, models / args.clip_l, models / args.t5xxl)
-    positive = encoder.encode("a lighthouse on a cliff at dusk, waves breaking below")
-    negative = encoder.encode("blurry, low quality")
-    encoder.close()
-    backend.close()
+    positive, negative = flux_prompts(args)
     cases: list[dict[str, Any]] = [
         {"label": "cfg", "cfg": 3.5, "steps": args.flux_steps},
         {"label": "ring", "cfg": 3.5, "steps": args.flux_steps, "strategy": "ring"},

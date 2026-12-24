@@ -187,6 +187,12 @@ impl DiffusionModel for UnifiedFluxModel {
     fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
         self.engine.host_weight_owners()
     }
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.control_slots.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
+    }
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {
