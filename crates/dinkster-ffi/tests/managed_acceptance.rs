@@ -1246,6 +1246,120 @@ fn a_real_decoder_loaded_without_a_grant_is_not_used_anew_while_a_call_is_open()
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A direct decode that was already running when a managed call opened is left to finish.
+/// The decoder is a Flux autoencoder, whose decode lasts long enough to open a call
+/// beside it. Each try decodes on a handle that has not run, whose first decode puts its
+/// weights on the device: the call opens once the device holds more than it did, so the
+/// decode started first. It ends with the image the caller's other handle gave alone. A
+/// decode that starts on that other handle while the first still runs is refused, so
+/// the call was open in the process while the first decode ran beside it, and once the
+/// call has closed both handles decode as before.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint"]
+fn a_direct_decode_already_running_when_a_call_opens_is_left_to_finish() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    let checkpoint = c(&path);
+    let mut wrong = Vec::new();
+    unsafe {
+        let (own, call) = (dk_backend_create(4 << 30), dk_backend_create(4 << 30));
+        assert!(!own.is_null() && !call.is_null(), "{}", last_error());
+        let spare = dk_vae_engine_create(own, checkpoint.as_ptr());
+        assert!(!spare.is_null(), "a direct caller: {}", last_error());
+        let alone = decode(spare).unwrap_or_else(|error| panic!("a direct caller: {error}"));
+        let device = &(*own).backend;
+
+        // A try shows nothing when the decode ends before the call has opened and a new
+        // decode has been asked for beside it, so it is made again on another handle.
+        let mut handles = vec![spare];
+        let mut shown = None;
+        for _ in 0..4 {
+            let direct = dk_vae_engine_create(own, checkpoint.as_ptr());
+            assert!(!direct.is_null(), "a direct caller: {}", last_error());
+            handles.push(direct);
+            let idle = device.allocated_vram_bytes();
+            let lent = Lent(direct);
+            let (beside, limit, new, image) = std::thread::scope(|scope| {
+                let running = scope.spawn(move || {
+                    let lent = lent;
+                    decode(lent.0)
+                });
+                while device.allocated_vram_bytes() <= idle && !running.is_finished() {
+                    std::thread::yield_now();
+                }
+                let grant = open_grant();
+                let limit = dk_managed_grant_assign_device(grant, call, GRANTED);
+                let opened_beside = !running.is_finished();
+                let new = decode(spare);
+                let beside = opened_beside && !running.is_finished();
+                let image = running.join().unwrap();
+                dk_managed_grant_close(grant);
+                (beside, limit, new, image)
+            });
+            if limit == 0 || limit == usize::MAX {
+                wrong.push("the call was not given its device".to_string());
+            }
+            if beside {
+                shown = Some((new, image));
+                break;
+            }
+        }
+        match shown {
+            None => wrong.push(
+                "nothing was shown: in four tries the decode ended before a call had opened \
+                 beside it"
+                    .to_string(),
+            ),
+            Some((new, image)) => {
+                match image {
+                    Ok(image) if image == alone => {}
+                    Ok(_) => wrong.push(
+                        "the decode that was running when the call opened gave another image"
+                            .to_string(),
+                    ),
+                    Err(said) => wrong.push(format!(
+                        "the decode that was running when the call opened was stopped: {said}"
+                    )),
+                }
+                match new {
+                    Ok(_) => wrong.push(
+                        "a decode started on another handle loaded without a grant while the \
+                         call was open"
+                            .to_string(),
+                    ),
+                    Err(said) if !said.contains("grant") => wrong.push(format!(
+                        "the decode started beside the open call failed otherwise: {said}"
+                    )),
+                    Err(_) => {}
+                }
+            }
+        }
+        for (handle, which) in [
+            (handles[handles.len() - 1], "the first"),
+            (spare, "the other"),
+        ] {
+            match decode(handle) {
+                Ok(after) if after == alone => {}
+                Ok(_) => wrong.push(format!(
+                    "after the call closed {which} handle decoded otherwise"
+                )),
+                Err(said) => wrong.push(format!(
+                    "after the call closed {which} handle was refused: {said}"
+                )),
+            }
+        }
+        if device.is_managed() {
+            wrong.push("the direct caller's backend came under managed execution".to_string());
+        }
+        for handle in handles {
+            dk_vae_engine_destroy(handle);
+        }
+        dk_backend_destroy(own);
+        dk_backend_destroy(call);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Names a checkpoint for the direct caller below, in the process started for it.
 const DIRECT_CALLER: &str = "DINKSTER_ACCEPTANCE_DIRECT_CALLER";
 
