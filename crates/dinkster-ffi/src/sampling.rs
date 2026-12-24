@@ -93,6 +93,13 @@ pub(crate) fn prompt_host_bytes(text: usize, tags: usize, latents: &[usize]) -> 
         .checked_add(tags.checked_mul(size_of::<i64>())?)
 }
 
+/// Whether a call copies its negative prompt. A call under a grant copies it when the
+/// sampler runs it, which the grant's admission counted. A call without one copies any
+/// negative it is given, and one it needs for its CFG.
+fn copies_negative(managed: bool, given: bool, cfg: f32) -> bool {
+    runs_negative(cfg) || (given && !managed)
+}
+
 /// One prompt of a call with the frame guides that go with it, as the sampler holds it:
 /// the text rows in a host buffer, and the tags, reference latents and guides in vectors
 /// of the conditioning's own that the host pool counts with it.
@@ -441,17 +448,13 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         let latent = [frames, height, width];
         let mut pos = imported(positive, guides, dim, seed, latent)?;
         let _positive = conditioning_copied(running.as_ref(), &pos);
-        let mut neg = if negative.is_null() && !runs_negative(cfg) {
-            None
-        } else {
+        let mut neg = if copies_negative(running.is_some(), !negative.is_null(), cfg) {
             let negative = negative.as_ref().context("Missing negative prompt")?;
             Some(imported(negative, &[], dim, seed, latent)?)
+        } else {
+            None
         };
-        // The admission counted the negative only when the sampler runs it.
-        let _negative = neg
-            .as_ref()
-            .filter(|_| runs_negative(cfg))
-            .and_then(|neg| conditioning_copied(running.as_ref(), neg));
+        let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
             seed,
@@ -617,5 +620,175 @@ mod tests {
         }
         assert_eq!(prompt_host_bytes(usize::MAX / 4, 0, &[1]), None);
         assert_eq!(prompt_host_bytes(1, usize::MAX / 8 + 1, &[]), None);
+    }
+
+    /// A call under a grant copies its negative prompt only when the sampler runs it. A
+    /// call without a grant copies any negative it is given, as it did before grants.
+    #[test]
+    fn a_managed_call_copies_no_negative_its_sampler_does_not_run() {
+        for (managed, given, cfg, copied) in [
+            (true, true, 1.0, false),
+            (true, false, 1.0, false),
+            (true, true, 3.5, true),
+            // The import then fails for the missing prompt, as CFG requires one.
+            (true, false, 3.5, true),
+            (false, true, 1.0, true),
+            (false, false, 1.0, false),
+            (false, true, 3.5, true),
+            (false, false, 3.5, true),
+            (true, true, 0.0, true),
+            (true, true, 1.000_001, true),
+        ] {
+            assert_eq!(copies_negative(managed, given, cfg), copied, "{managed} {given} {cfg}");
+        }
+    }
+
+    static HELD_WHILE_SAMPLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn note_held(_step: usize, _steps: usize) -> bool {
+        let held = dinkster_hal::HostRamPool::global().held_bytes();
+        HELD_WHILE_SAMPLING.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// One two-step sample of a small clip. Returns the video and audio latents, and the
+    /// most the host pool held when a step was reported.
+    unsafe fn sample(
+        handle: *mut DkDiffusionHandle,
+        cfg: f32,
+        positive: &[f32],
+        negative: Option<&[f32]>,
+    ) -> std::result::Result<(Vec<f32>, Vec<f32>, usize), String> {
+        let [frames, height, width, audio_frames] = [2, 4, 4, 4];
+        let prompt = |text: &[f32]| DkH3Prompt {
+            data: text.as_ptr(),
+            len: text.len(),
+            tags: std::ptr::null(),
+            tag_count: 0,
+            images: std::ptr::null(),
+            image_count: 0,
+            audio: std::ptr::null(),
+            audio_count: 0,
+        };
+        let negative = negative.map(prompt);
+        let mut video = vec![0f32; 24 * frames * height * width];
+        let mut audio = vec![0f32; 32 * 2 * audio_frames];
+        HELD_WHILE_SAMPLING.store(0, std::sync::atomic::Ordering::Relaxed);
+        let rc = dk_sample_conditioned_av_f32_with_events_v10(
+            handle,
+            1,
+            2374,
+            2,
+            cfg,
+            c"euler".as_ptr(),
+            std::ptr::null(),
+            c"auto".as_ptr(),
+            c"{}".as_ptr(),
+            &prompt(positive),
+            negative.as_ref().map_or(std::ptr::null(), |negative| negative),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            frames,
+            height,
+            width,
+            audio_frames,
+            video.as_mut_ptr(),
+            video.len(),
+            audio.as_mut_ptr(),
+            audio.len(),
+            None,
+            Some(note_held),
+            None,
+        );
+        if rc != 0 {
+            return Err(std::ffi::CStr::from_ptr(crate::dk_last_error_message()).to_string_lossy().into_owned());
+        }
+        Ok((video, audio, HELD_WHILE_SAMPLING.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// With a real checkpoint, through the exports a worker calls. At a CFG of one a call
+    /// under a grant gives the same latents with a negative prompt as without one and
+    /// holds no copy of it, while a call without a grant still copies the negative it is
+    /// given and gives those latents too. At any other CFG the negative is copied and
+    /// changes the result, under a grant as without one, and a call that has none fails.
+    #[test]
+    #[ignore = "needs a GPU and DINKSTER_H3_DIFFUSION, a MiniMax H3 diffusion checkpoint"]
+    fn a_negative_the_sampler_does_not_run_changes_no_latent() {
+        let _turn = dinkster_hal::device_test_guard();
+        let path = std::env::var("DINKSTER_H3_DIFFUSION").expect("DINKSTER_H3_DIFFUSION");
+        let checkpoint = std::ffi::CString::new(path.as_str()).unwrap();
+        let said = || unsafe { std::ffi::CStr::from_ptr(crate::dk_last_error_message()) }.to_string_lossy().into_owned();
+        // The device budget of each backend, in MiB.
+        let budget = std::env::var("DINKSTER_H3_DEVICE_MIB").map_or(12 << 10, |mib| mib.parse::<usize>().unwrap()) << 20;
+        unsafe {
+            // Without a grant.
+            let backend = crate::dk_backend_create(budget);
+            assert!(!backend.is_null(), "{}", said());
+            let direct = dk_mgpu_diffusion_engine_create_with_adapters(
+                &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
+            );
+            assert!(!direct.is_null(), "{}", said());
+            let dim = (*direct).engine.context_dim();
+            let text = |rows: usize, scale: f32| -> Vec<f32> {
+                (0..rows * dim).map(|i| scale * ((i % 97) as f32 / 97.0 - 0.5)).collect()
+            };
+            let (positive, negative) = (text(3, 1.0), text(5, -0.7));
+            let copy = 4 * negative.len();
+            // The first sample leaves the rows it computed behind for the others.
+            sample(direct, 1.0, &positive, None).unwrap();
+            let alone = sample(direct, 1.0, &positive, None).unwrap();
+            let beside = sample(direct, 1.0, &positive, Some(&negative)).unwrap();
+            assert_eq!((&alone.0, &alone.1), (&beside.0, &beside.1));
+            assert_eq!(beside.2 - alone.2, copy, "a call without a grant copies the negative it is given");
+            let guided = sample(direct, 3.5, &positive, Some(&negative)).unwrap();
+            assert_ne!(guided.0, alone.0);
+            assert!(sample(direct, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            crate::dk_mgpu_diffusion_engine_destroy(direct);
+            crate::dk_backend_destroy(backend);
+
+            // Under a grant that counted the negative for a CFG of 3.5 and not for one.
+            let backend = crate::dk_backend_create(budget);
+            let open = |cfg: f32| {
+                let spec = format!(
+                    r#"{{"weights": [{{"kind": "minimax_h3.diffusion", "path": {path:?}}}],
+                        "schedule": {{"steps": 2, "sampler": "euler"}},
+                        "conditioning": {{"cfg": {cfg:?}, "positive": {{"shape": [3, {dim}]}},
+                            "negative": {{"shape": [5, {dim}]}}}}}}"#
+                );
+                let spec = std::ffi::CString::new(spec).unwrap();
+                let none = std::ptr::null();
+                let grant = crate::managed::dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
+                assert_ne!(grant, 0, "{}", said());
+                assert_ne!(crate::managed::dk_managed_grant_assign_device(grant, backend, budget), 0, "{}", said());
+                grant
+            };
+            let unguided = open(1.0);
+            let managed = crate::managed::dk_managed_h3_sampler_create(
+                unguided, &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
+            );
+            assert!(!managed.is_null(), "{}", said());
+            sample(managed, 1.0, &positive, None).unwrap();
+            let managed_alone = sample(managed, 1.0, &positive, None).unwrap();
+            let managed_beside = sample(managed, 1.0, &positive, Some(&negative)).unwrap();
+            assert_eq!((&managed_alone.0, &managed_alone.1), (&alone.0, &alone.1));
+            assert_eq!((&managed_beside.0, &managed_beside.1), (&alone.0, &alone.1));
+            assert_eq!(managed_beside.2, managed_alone.2, "a call under a grant copies no negative it does not run");
+            crate::managed::dk_managed_grant_close(unguided);
+
+            let grant = open(3.5);
+            assert_eq!(crate::managed::dk_managed_diffusion_bind(grant, managed), 0, "{}", said());
+            let managed_guided = sample(managed, 3.5, &positive, Some(&negative)).unwrap();
+            assert_eq!((&managed_guided.0, &managed_guided.1), (&guided.0, &guided.1));
+            assert!(sample(managed, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            crate::managed::dk_managed_grant_close(grant);
+            crate::dk_mgpu_diffusion_engine_destroy(managed);
+            crate::dk_backend_destroy(backend);
+        }
     }
 }
