@@ -5805,7 +5805,13 @@ def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, handle: int 
     """Bind `grant` to a handle for the native call the calling thread makes next on it.
     A handle that was loaded under a grant runs each call under the grant bound for that
     call, and the call takes the binding, so this comes immediately before every native
-    call that runs the model. A caller without a grant binds nothing."""
+    call that runs the model. A caller without a grant binds nothing.
+
+    The runtime cannot tell one call from another: a binding the thread does not use
+    stays for the next native call it makes on the handle while the grant is live. A
+    caller whose call fails after this and before it reaches the runtime therefore
+    closes the grant, as leaving `managed_grant` does, or binds again before it calls
+    the handle on that thread."""
     if grant is None:
         return
     name = f"dk_managed_{stage}_bind"

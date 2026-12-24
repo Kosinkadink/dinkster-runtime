@@ -17,6 +17,7 @@ use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
     host_demand::WeightSpec,
+    managed::AtRest,
     llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
@@ -24,7 +25,7 @@ use dinkster_models::{
         H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3Model,
     },
     minimax_audio_vae::MiniMaxAudioVaeDecoder,
-    minimax_video_vae::{decode_minimax_image_vae, MiniMaxVideoVaeDecoder},
+    minimax_video_vae::{decode_minimax_image_vae, DecodedShape, MiniMaxVideoVaeDecoder},
     minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder,
     nextdit::NextDiTEngine,
     qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache, VisionSpan},
@@ -55,6 +56,7 @@ use dinkster_nn::{
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
 use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
+use managed::Keep;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
@@ -172,12 +174,21 @@ pub struct DkUnetEngineHandle {
     pub ext_out_ev: GpuEvent,
 }
 
+/// What a loaded AutoencoderKL says of its shapes, read once when it loads so that
+/// asking needs no call on it.
+pub(crate) struct KlShape {
+    pub(crate) z_channels: usize,
+    pub(crate) out_channels: usize,
+    pub(crate) spatial_scale: usize,
+    pub(crate) patchified_latents: bool,
+}
+
 pub struct DkVaeEngineHandle {
     pub backend: Arc<CudaBackend>,
-    pub engine: AutoencoderKlEngine,
     pub ext_in_ev: GpuEvent,
     pub ext_out_ev: GpuEvent,
-    pub(crate) execution: managed::Execution,
+    pub(crate) shape: KlShape,
+    pub(crate) execution: managed::Execution<AutoencoderKlEngine>,
 }
 
 pub struct DkFluxEngineHandle {
@@ -1892,6 +1903,11 @@ unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode>
 // Capture weak references at construction so planning never borrows a running engine.
 pub struct DkWeightOwners(Vec<std::sync::Weak<dyn dinkster_hal::HostWeightOwner>>);
 
+/// Weak references to `owners`, for the caller to keep.
+fn weight_owners(owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &mut DkDiffusionHandle) -> *mut DkWeightOwners {
     Box::into_raw(Box::new(DkWeightOwners(
@@ -1928,7 +1944,7 @@ pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank:
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_mapped_vmm_bytes(h: &DkQwen3VlEncoderHandle) -> usize {
-    h.engine.mapped_vmm_bytes() + h.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+    h.execution.at_rest().mapped_bytes()
 }
 
 #[no_mangle]
@@ -1946,17 +1962,12 @@ pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, r
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
-    Box::into_raw(Box::new(DkWeightOwners(
-        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
-    )))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_vision_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
-    let Some(tower) = &h.vision else { return std::ptr::null_mut() };
-    Box::into_raw(Box::new(DkWeightOwners(
-        tower.host_weight_owners().iter().map(Arc::downgrade).collect(),
-    )))
+    h.execution.at_rest().part_weight_owners().map_or(std::ptr::null_mut(), weight_owners)
 }
 
 #[no_mangle]
@@ -2408,17 +2419,23 @@ pub unsafe extern "C" fn dk_vae_engine_create(
 ) -> *mut DkVaeEngineHandle {
     into_handle(
         ungranted_backend(backend_h)
-            .and_then(|backend| load_vae(backend, cstr_to_str(ckpt_path)?)),
+            .and_then(|backend| load_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
     )
 }
 
-fn load_vae(backend: &Arc<CudaBackend>, ckpt: &str) -> Result<DkVaeEngineHandle> {
+fn load_vae(backend: &Arc<CudaBackend>, ckpt: &str, keep: Keep) -> Result<DkVaeEngineHandle> {
+    let engine = AutoencoderKlEngine::load(backend, ckpt)?;
     Ok(DkVaeEngineHandle {
         backend: Arc::clone(backend),
-        engine: AutoencoderKlEngine::load(backend, ckpt)?,
         ext_in_ev: GpuEvent::new()?,
         ext_out_ev: GpuEvent::new()?,
-        execution: managed::Execution::default(),
+        shape: KlShape {
+            z_channels: engine.z_channels(),
+            out_channels: engine.out_channels(),
+            spatial_scale: engine.external_spatial_scale(),
+            patchified_latents: engine.has_patchified_bn(),
+        },
+        execution: keep.hold(engine),
     })
 }
 
@@ -2445,7 +2462,7 @@ pub unsafe extern "C" fn dk_vae_z_channels(h: *const DkVaeEngineHandle) -> usize
     if h.is_null() {
         return 0;
     }
-    (*h).engine.z_channels()
+    (*h).shape.z_channels
 }
 
 #[no_mangle]
@@ -2468,15 +2485,14 @@ pub unsafe extern "C" fn dk_vae_decode_device(
         let z_dt = dtype_from_ffi_code(z_dtype_code)?;
         let out_dt = dtype_from_ffi_code(out_dtype_code)?;
         let handle = &mut *h;
-        let _running = handle.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
-            path,
-            latent: [n, h_lat, w_lat],
-        })?;
+        let (_running, engine) =
+            handle.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
+                path,
+                latent: [n, h_lat, w_lat],
+            })?;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
-        handle
-            .engine
-            .decode_device(z_dev_ptr, z_dt, out_dev_ptr, out_dt, n, h_lat, w_lat)?;
+        engine.decode_device(z_dev_ptr, z_dt, out_dev_ptr, out_dt, n, h_lat, w_lat)?;
         sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
@@ -2502,11 +2518,11 @@ pub unsafe extern "C" fn dk_vae_encode_host_f32(
         if h.is_null() || img_nchw_ptr.is_null() || out_lat_ptr.is_null() {
             bail!("Null pointer passed to dk_vae_encode_host_f32");
         }
-        (*h).execution.ensure_ungranted_for(
+        let engine = (*h).execution.run_ungranted_for(
             "This VAE was declared as a decoder, which a managed call cannot encode with",
         )?;
         let img = std::slice::from_raw_parts(img_nchw_ptr, n * 3 * h_img * w_img);
-        let lat = (*h).engine.encode_nchw_f32(img, n, h_img, w_img)?;
+        let lat = engine.encode_nchw_f32(img, n, h_img, w_img)?;
         std::ptr::copy_nonoverlapping(lat.as_ptr(), out_lat_ptr, lat.len());
         Ok(())
     })();
@@ -3745,13 +3761,45 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
     }
 }
 
-pub struct DkQwen3VlEncoderHandle {
-    pub engine: Qwen3VlEncoder,
-    backend: Arc<CudaBackend>,
-    ckpt: String,
+/// A Qwen3-VL encoder with its vision tower.
+pub(crate) struct Qwen3Vl {
+    engine: Qwen3VlEncoder,
     /// Loaded by the first prompt with images.
     vision: Option<Qwen3VlVisionTower>,
-    pub(crate) execution: managed::Execution,
+}
+
+impl AtRest for Qwen3Vl {
+    fn mapped_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+            + self.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.host_weight_owners()
+    }
+
+    fn part_weight_owners(&self) -> Option<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        self.vision.as_ref().map(Qwen3VlVisionTower::host_weight_owners)
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked() && self.vision.as_ref().map_or(true, ParkableStage::is_parked)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        let mut freed = self.engine.park_to_host()?;
+        if let Some(tower) = &mut self.vision {
+            freed += tower.park_to_host()?;
+        }
+        Ok(freed)
+    }
+}
+
+pub struct DkQwen3VlEncoderHandle {
+    backend: Arc<CudaBackend>,
+    ckpt: String,
+    hidden_size: usize,
+    pub(crate) execution: managed::Execution<Qwen3Vl>,
 }
 
 pub struct DkQwen3VlPrefixHandle {
@@ -3765,17 +3813,21 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
 ) -> *mut DkQwen3VlEncoderHandle {
     into_handle(
         ungranted_backend(backend_h)
-            .and_then(|backend| load_qwen3vl(backend, cstr_to_str(ckpt_path)?)),
+            .and_then(|backend| load_qwen3vl(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
     )
 }
 
-fn load_qwen3vl(backend: &Arc<CudaBackend>, ckpt: &str) -> Result<DkQwen3VlEncoderHandle> {
+fn load_qwen3vl(
+    backend: &Arc<CudaBackend>,
+    ckpt: &str,
+    keep: Keep,
+) -> Result<DkQwen3VlEncoderHandle> {
+    let engine = Qwen3VlEncoder::load(backend, ckpt)?;
     Ok(DkQwen3VlEncoderHandle {
-        engine: Qwen3VlEncoder::load(backend, ckpt)?,
         backend: Arc::clone(backend),
         ckpt: ckpt.to_string(),
-        vision: None,
-        execution: managed::Execution::default(),
+        hidden_size: engine.arch().hidden_size,
+        execution: keep.hold(Qwen3Vl { engine, vision: None }),
     })
 }
 
@@ -3791,7 +3843,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_hidden_size(h: *const DkQwen3VlEncod
     if h.is_null() {
         return 0;
     }
-    (*h).engine.arch().hidden_size
+    (*h).hidden_size
 }
 
 #[no_mangle]
@@ -3813,8 +3865,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
         }
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
-        let _running = (*h).execution.run()?;
-        let enc = (*h).engine.encode(ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let enc = model.engine.encode(ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode output len {} != expected {out_len}",
@@ -3865,17 +3917,18 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
             bail!("Null pointer in dk_qwen3vl_encoder_encode_images");
         }
         let handle = &mut *h;
-        let _running = handle.execution.run_vision_tower(&handle.ckpt, &handle.backend)?;
+        let (_running, model) =
+            handle.execution.run_vision_tower(&handle.ckpt, &handle.backend)?;
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let index = std::slice::from_raw_parts(image_index_ptr, num_images);
         let grid_h = std::slice::from_raw_parts(grid_h_ptr, num_images);
         let grid_w = std::slice::from_raw_parts(grid_w_ptr, num_images);
         let patches = std::slice::from_raw_parts(patches_ptr, patches_len);
-        if handle.vision.is_none() {
-            handle.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
+        if model.vision.is_none() {
+            model.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
         }
-        let Some(tower) = handle.vision.as_mut() else {
+        let Some(tower) = model.vision.as_mut() else {
             bail!("{} has no vision tower, so it cannot encode a prompt with images", handle.ckpt);
         };
         let mut spans = Vec::with_capacity(num_images);
@@ -3898,7 +3951,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
         if at != patches.len() {
             bail!("dk_qwen3vl_encoder_encode_images was given more patch values than its grids need");
         }
-        let enc = handle.engine.encode_with_vision(ids, tags, &spans)?;
+        let enc = model.engine.encode_with_vision(ids, tags, &spans)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_images output len {} != expected {out_len}",
@@ -3930,8 +3983,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
         }
         let ids = std::slice::from_raw_parts(prefix_ids_ptr, prefix_len);
         let tags = std::slice::from_raw_parts(prefix_tags_ptr, prefix_len);
-        let _running = (*h).execution.run()?;
-        let cache = (*h).engine.cache_prefix(ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let cache = model.engine.cache_prefix(ids, tags)?;
         Ok(DkQwen3VlPrefixHandle { cache })
     })();
     match res {
@@ -3971,10 +4024,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
         }
         let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
         let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
-        let _running = (*h).execution.run()?;
-        let enc = (*h)
-            .engine
-            .encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let enc = model.engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_prefix output len {} != expected {out_len}",
@@ -4002,10 +4053,7 @@ pub unsafe extern "C" fn dk_qwen3vl_park_to_host(
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
         }
-        let mut freed = (*h).engine.park_to_host()?;
-        if let Some(tower) = (*h).vision.as_mut() {
-            freed += tower.park_to_host()?;
-        }
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -4031,8 +4079,8 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
             bail!("Null DkQwen3VlEncoderHandle");
         }
         // Returning weights to the device takes model memory, so it needs the grant.
-        let _running = (*h).execution.run()?;
-        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        let (_running, model) = (*h).execution.run()?;
+        let mapped = model.engine.resume_on_gpu(headroom_bytes)?;
         if !out_mapped_bytes.is_null() {
             *out_mapped_bytes = mapped;
         }
@@ -4052,14 +4100,12 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
 // ============================================================================
 
 pub struct DkMiniMaxAudioVaeHandle {
-    pub decoder: MiniMaxAudioVaeDecoder,
-    pub(crate) execution: managed::Execution,
+    pub(crate) execution: managed::Execution<MiniMaxAudioVaeDecoder>,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_audio_weight_owners(h: &DkMiniMaxAudioVaeHandle) -> *mut DkWeightOwners {
-    let owners = h.decoder.host_weight_owners();
-    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
@@ -4069,15 +4115,17 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_create(
 ) -> *mut DkMiniMaxAudioVaeHandle {
     into_handle(
         ungranted_backend(backend_h)
-            .and_then(|backend| load_audio_vae(backend, cstr_to_str(ckpt_path)?)),
+            .and_then(|backend| load_audio_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
     )
 }
 
-fn load_audio_vae(backend: &Arc<CudaBackend>, ckpt: &str) -> Result<DkMiniMaxAudioVaeHandle> {
-    Ok(DkMiniMaxAudioVaeHandle {
-        decoder: MiniMaxAudioVaeDecoder::load(backend, ckpt)?,
-        execution: managed::Execution::default(),
-    })
+fn load_audio_vae(
+    backend: &Arc<CudaBackend>,
+    ckpt: &str,
+    keep: Keep,
+) -> Result<DkMiniMaxAudioVaeHandle> {
+    let decoder = MiniMaxAudioVaeDecoder::load(backend, ckpt)?;
+    Ok(DkMiniMaxAudioVaeHandle { execution: keep.hold(decoder) })
 }
 
 #[no_mangle]
@@ -4105,10 +4153,10 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
             bail!("dk_minimax_audio_vae_decode_f32 latent len {latent_len} != 64 * {t_aud}");
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
-        let _running = (*h)
+        let (_running, decoder) = (*h)
             .execution
             .run_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
-        let dec = (*h).decoder.decode(latent, t_aud)?;
+        let dec = decoder.decode(latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
                 "dk_minimax_audio_vae_decode_f32 output len {} != expected {out_len}",
@@ -4132,7 +4180,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.mapped_vmm_bytes()
+    (*h).execution.at_rest().mapped_bytes()
 }
 
 #[no_mangle]
@@ -4140,7 +4188,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_is_parked(h: *const DkMiniMaxAudio
     if h.is_null() {
         return 0;
     }
-    i32::from((*h).decoder.is_parked())
+    i32::from((*h).execution.at_rest().is_parked())
 }
 
 #[no_mangle]
@@ -4152,7 +4200,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxAudioVaeHandle");
         }
-        let freed = (*h).decoder.park_to_host()?;
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -4171,19 +4219,54 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
 // MiniMax-H3 video VAE decoder C-ABI
 // ============================================================================
 
-pub struct DkMiniMaxVideoVaeHandle {
+/// The decoder and the frame encoder of one MiniMax H3 video VAE checkpoint: the one
+/// its load asked for, and the frame encoder once a call has encoded with it.
+pub(crate) struct H3VideoVae {
     decoder: Option<MiniMaxVideoVaeDecoder>,
+    encoder: Option<MiniMaxVideoVaeFrameEncoder>,
+}
+
+impl AtRest for H3VideoVae {
+    fn mapped_bytes(&self) -> usize {
+        self.decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
+            + self.encoder.as_ref().map_or(0, MiniMaxVideoVaeFrameEncoder::mapped_vmm_bytes)
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let encoder = self.encoder.iter().flat_map(|encoder| encoder.host_weight_owners());
+        encoder
+            .chain(self.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()))
+            .collect()
+    }
+
+    fn is_parked(&self) -> bool {
+        self.decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
+            && self.encoder.as_ref().map_or(true, MiniMaxVideoVaeFrameEncoder::is_parked)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        let mut freed = 0;
+        if let Some(decoder) = &mut self.decoder {
+            freed += decoder.park_to_host()?;
+        }
+        if let Some(encoder) = &mut self.encoder {
+            freed += encoder.park_to_host()?;
+        }
+        Ok(freed)
+    }
+}
+
+pub struct DkMiniMaxVideoVaeHandle {
     backend: Arc<CudaBackend>,
     ckpt: String,
-    encoder: Option<MiniMaxVideoVaeFrameEncoder>,
-    pub(crate) execution: managed::Execution,
+    /// How the decoder shapes what it decodes, on a handle that has one.
+    decoded: Option<DecodedShape>,
+    pub(crate) execution: managed::Execution<H3VideoVae>,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_frame_weight_owners(h: &DkMiniMaxVideoVaeHandle) -> *mut DkWeightOwners {
-    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners())
-        .chain(h.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()));
-    Box::into_raw(Box::new(DkWeightOwners(owners.map(|owner| Arc::downgrade(&owner)).collect())))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
@@ -4209,7 +4292,9 @@ unsafe fn video_vae_handle(
 ) -> *mut DkMiniMaxVideoVaeHandle {
     into_handle(
         ungranted_backend(backend_h)
-            .and_then(|backend| load_video_vae(backend, cstr_to_str(ckpt_path)?, encode_only)),
+            .and_then(|backend| {
+                load_video_vae(backend, cstr_to_str(ckpt_path)?, encode_only, Keep::Ungranted)
+            }),
     )
 }
 
@@ -4217,13 +4302,17 @@ fn load_video_vae(
     backend: &Arc<CudaBackend>,
     ckpt: &str,
     encode_only: bool,
+    keep: Keep,
 ) -> Result<DkMiniMaxVideoVaeHandle> {
+    let decoder =
+        (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?;
+    let encoder =
+        encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?;
     Ok(DkMiniMaxVideoVaeHandle {
-        decoder: (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?,
         backend: Arc::clone(backend),
         ckpt: ckpt.to_string(),
-        encoder: encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?,
-        execution: managed::Execution::default(),
+        decoded: decoder.as_ref().map(MiniMaxVideoVaeDecoder::decoded_shape),
+        execution: keep.hold(H3VideoVae { decoder, encoder }),
     })
 }
 
@@ -4247,8 +4336,8 @@ pub unsafe extern "C" fn dk_minimax_video_vae_output_shape(
     if h.is_null() || out_shape5.is_null() {
         return -1;
     }
-    let Some(decoder) = (*h).decoder.as_ref() else { return -1 };
-    let shape = decoder.output_shape(t_lat, h_lat, w_lat);
+    let Some(decoded) = (*h).decoded else { return -1 };
+    let shape = decoded.of(t_lat, h_lat, w_lat);
     std::ptr::copy_nonoverlapping(shape.as_ptr(), out_shape5, 5);
     0
 }
@@ -4270,11 +4359,11 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        let _running = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
+        let (_running, model) = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
             path,
             latent: [t_lat, h_lat, w_lat],
         })?;
-        (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
+        model.decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();
@@ -4292,11 +4381,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
-        + (*h)
-            .encoder
-            .as_ref()
-            .map_or(0, MiniMaxVideoVaeFrameEncoder::mapped_vmm_bytes)
+    (*h).execution.at_rest().mapped_bytes()
 }
 
 /// Encodes one frame `[3, height, width]` with values in `[-1, 1]` to its normalized latent
@@ -4329,11 +4414,13 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
             bail!("Null pointer in dk_minimax_video_vae_encode_f32");
         }
         let handle = &mut *h;
-        let _running = handle.execution.run_frame_encoder(&handle.ckpt, &handle.backend)?;
-        if handle.encoder.is_none() {
-            handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
+        let (_running, model) =
+            handle.execution.run_frame_encoder(&handle.ckpt, &handle.backend)?;
+        if model.encoder.is_none() {
+            model.encoder =
+                Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
         }
-        let encoder = handle.encoder.as_mut().unwrap();
+        let encoder = model.encoder.as_mut().unwrap();
         let len = frames.checked_mul(3).and_then(|n| n.checked_mul(height))
             .and_then(|n| n.checked_mul(width)).filter(|&n| n <= isize::MAX as usize / 4)
             .context("Invalid MiniMax video dimensions")?;
@@ -4362,13 +4449,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideo
     if h.is_null() {
         return 0;
     }
-    i32::from(
-        (*h).decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
-            && (*h)
-                .encoder
-                .as_ref()
-                .map_or(true, MiniMaxVideoVaeFrameEncoder::is_parked),
-    )
+    i32::from((*h).execution.at_rest().is_parked())
 }
 
 #[no_mangle]
@@ -4380,13 +4461,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
         }
-        let mut freed = 0;
-        if let Some(decoder) = (*h).decoder.as_mut() {
-            freed += decoder.park_to_host()?;
-        }
-        if let Some(encoder) = (*h).encoder.as_mut() {
-            freed += encoder.park_to_host()?;
-        }
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -5541,8 +5616,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let _running = (*h).execution.run()?;
-        let enc = (*h).engine.encode_with_context(&mut ctx, ids, tags)?;
+        let (_running, model) = (*h).execution.share()?;
+        let enc = model.engine.encode_with_context(&mut ctx, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_ctx output len {} != expected {out_len}",
@@ -5757,10 +5832,10 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let _running = (*h)
+        let (_running, decoder) = (*h)
             .execution
-            .run_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
-        let dec = (*h).decoder.decode_with_context(&mut ctx, latent, t_aud)?;
+            .share_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
+        let dec = decoder.decode_with_context(&mut ctx, latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
                 "dk_minimax_audio_vae_decode_f32_with_ctx output len {} != expected {out_len}",
@@ -5802,11 +5877,11 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let _running = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
+        let (_running, model) = (*h).execution.share_within(|path| WeightSpec::H3VideoDecoder {
             path,
             latent: [t_lat, h_lat, w_lat],
         })?;
-        (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
+        model.decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();

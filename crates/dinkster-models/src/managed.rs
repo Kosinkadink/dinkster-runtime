@@ -42,14 +42,17 @@
 //! its unified model. A family that has done none of these cannot be named in a grant,
 //! and one that is named but states nothing is refused before a weight is read.
 
+use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::{MiniMaxH3FunControlEngine, H3_CONTROL_CHANNELS};
 use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
+use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
     UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
+use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
 use serde::Deserialize;
@@ -816,11 +819,100 @@ impl LoadedFrom {
 /// checkpoint the model was loaded from on the devices it runs on. A call names itself
 /// each time, so two calls that share a model on one thread each run under their own
 /// grant, in whatever order they take turns. A holder with no such call can drop the
-/// model and read what was loaded, and nothing else.
+/// model, read what it was loaded from, and measure and park it (`AtRest`), and
+/// nothing else.
 pub struct Managed<T> {
     model: T,
     from: Vec<LoadedFrom>,
     backends: Vec<Arc<CudaBackend>>,
+}
+
+/// A load a managed call was authorized to make and has not made yet: the checkpoints its
+/// grant declared, on devices the grant was assigned. The model read from them is kept
+/// under the grant by handing it over (`hold`).
+pub struct GrantedLoad {
+    from: Vec<LoadedFrom>,
+    backends: Vec<Arc<CudaBackend>>,
+}
+
+impl GrantedLoad {
+    /// Authorizes the call running as `call` to load every checkpoint in `from` on
+    /// `backends`. Nothing has been read when this refuses.
+    pub fn authorize(
+        call: &Running,
+        from: Vec<LoadedFrom>,
+        backends: Vec<Arc<CudaBackend>>,
+    ) -> Result<Self> {
+        call.ensure_live()?;
+        call.ensure_assigned(&backends)?;
+        for loaded in &from {
+            call.authorize(loaded.role, &loaded.path, &backends, &loaded.kind)?;
+        }
+        Ok(Self { from, backends })
+    }
+
+    /// Keeps `model`, which the load read, where only a managed call reaches it.
+    pub fn hold<T>(self, model: T) -> Managed<T> {
+        Managed { model, from: self.from, backends: self.backends }
+    }
+}
+
+/// What the holder of a model does with it between calls, under no grant: it reads what
+/// the model holds and gives device memory back. Nothing here starts work on the model
+/// or takes memory for it.
+pub trait AtRest {
+    /// Device bytes the model holds now.
+    fn mapped_bytes(&self) -> usize;
+
+    /// The host copies of the weights every call on the model uses.
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>>;
+
+    /// The host copies of the weights of a part only some calls use, once it has loaded.
+    fn part_weight_owners(&self) -> Option<Vec<Arc<dyn HostWeightOwner>>> {
+        None
+    }
+
+    /// Whether every part of the model that has loaded is parked.
+    fn is_parked(&self) -> bool;
+
+    /// Moves the model's weights off its device. Returns the device bytes freed.
+    fn park(&mut self) -> Result<usize>;
+}
+
+impl AtRest for AutoencoderKlEngine {
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_vmm_bytes()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.host_weight_owners()
+    }
+
+    fn is_parked(&self) -> bool {
+        ParkableStage::is_parked(self)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        self.park_to_host()
+    }
+}
+
+impl AtRest for MiniMaxAudioVaeDecoder {
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_vmm_bytes()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.host_weight_owners()
+    }
+
+    fn is_parked(&self) -> bool {
+        self.is_parked()
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        self.park_to_host()
+    }
 }
 
 impl<T> Managed<T> {
@@ -833,12 +925,8 @@ impl<T> Managed<T> {
         backends: Vec<Arc<CudaBackend>>,
         load: impl FnOnce() -> Result<T>,
     ) -> Result<Self> {
-        call.ensure_live()?;
-        call.ensure_assigned(&backends)?;
-        for loaded in &from {
-            call.authorize(loaded.role, &loaded.path, &backends, &loaded.kind)?;
-        }
-        Ok(Self { model: load()?, from, backends })
+        let granted = GrantedLoad::authorize(call, from, backends)?;
+        Ok(granted.hold(load()?))
     }
 
     /// The checkpoints the model was loaded from.
@@ -897,6 +985,18 @@ impl<T> Managed<T> {
             .context("The call samples on a rank the model is not loaded on")?;
         call.ensure_assigned(&devices)?;
         Ok(&mut self.model)
+    }
+}
+
+impl<T: AtRest> Managed<T> {
+    /// The model between calls.
+    pub fn at_rest(&self) -> &dyn AtRest {
+        &self.model
+    }
+
+    /// The model between calls, to give its device memory back.
+    pub fn at_rest_mut(&mut self) -> &mut dyn AtRest {
+        &mut self.model
     }
 }
 
