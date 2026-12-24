@@ -566,13 +566,15 @@ fn a_load_that_carries_a_grant_and_ignores_it_is_caught() {
     }
 }
 
-/// A load that reads its checkpoint on a managed device is caught by the judgement the
-/// exports without a grant are held to.
+/// A load that reads its checkpoint on a backend of its own, whatever the one it was
+/// handed is given to, is caught by the judgement the exports without a grant are held
+/// to: it reads once the grant has closed, where a load on the handed device may not.
+/// While the grant is live it gets nowhere, on the CPU device as on a GPU: managed
+/// execution covers every backend the process creates until the grant has closed.
 #[test]
-fn a_load_that_skips_the_device_check_is_caught() {
+fn a_load_that_skips_the_device_check_is_caught_and_is_refused_while_a_grant_is_live() {
     let _device = dinkster_hal::device_test_guard();
     let files = Files::new("unchecked");
-    // Loads on a backend of its own, whatever the one it was handed is given to.
     let skips_the_check = load!(|g, b, p| {
         let own = dk_backend_create(BUDGET);
         dk_vae_engine_create(own, p);
@@ -582,9 +584,14 @@ fn a_load_that_skips_the_device_check_is_caught() {
     assert!(
         reached
             .iter()
-            .any(|what| what.starts_with("read its checkpoint while a grant is live")),
-        "{reached:#?}"
+            .any(|what| what.starts_with("read its checkpoint after its grant closed")),
+        "not caught: {reached:#?}"
     );
+    let beside_the_call: Vec<_> = reached
+        .iter()
+        .filter(|what| what.contains("while a grant is live"))
+        .collect();
+    assert!(beside_the_call.is_empty(), "{beside_the_call:#?}");
 }
 
 /// Managed execution covers the worker process and every backend it creates. In a
