@@ -119,7 +119,43 @@ fn last_error() -> String {
 
 /// Opens a grant for a call that declares `weights` and gives it `backend`.
 unsafe fn open_on(weights: &str, backend: *const DkBackendHandle, budget: usize) -> u64 {
-    let spec = c(&format!(r#"{{"weights": {weights}}}"#));
+    open_spec(&format!(r#"{{"weights": {weights}}}"#), backend, budget)
+}
+
+/// `open_on` for a call that also names the sample `sample` below draws: one step of
+/// `euler` from a video latent of `video` frames, height and width with one step of
+/// audio. A managed sampler draws no other sample, so a call that hands it something
+/// else it did not declare is judged for that thing alone.
+unsafe fn open_sampling_on(
+    weights: &str,
+    [frames, height, width]: [usize; 3],
+    backend: *const DkBackendHandle,
+    budget: usize,
+) -> u64 {
+    open_spec(
+        &format!(
+            r#"{{"weights": {weights}, "schedule": {{"steps": 1, "sampler": "euler"}}, "latent": {{"video": [1, 24, {frames}, {height}, {width}], "audio": [1, 32, 2, 1]}}}}"#
+        ),
+        backend,
+        budget,
+    )
+}
+
+/// Whether a refusal is about the sample a call named, its schedule or its latent, and
+/// not about what else the call handed its sampler.
+fn about_the_sample(said: &str) -> bool {
+    [
+        "steps of",
+        "and samples from",
+        "no sampling schedule",
+        "no latent to sample from",
+    ]
+    .iter()
+    .any(|phrase| said.contains(phrase))
+}
+
+unsafe fn open_spec(spec: &str, backend: *const DkBackendHandle, budget: usize) -> u64 {
+    let spec = c(spec);
     let mut sizes = [0; 2];
     let grant = dk_managed_grant_open(
         spec.as_ptr(),
@@ -839,7 +875,7 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
 
         // The call that loads the sampler declares one hint of the control latent's
         // channels.
-        let narrow = open_on(&call(&[None]), backend, budget);
+        let narrow = open_sampling_on(&call(&[None]), LATENT, backend, budget);
         let handle = dk_managed_h3_sampler_create(
             narrow,
             &(backend as *const DkBackendHandle),
@@ -854,30 +890,51 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
             said.contains(PAST_THE_CONTROLS),
             "the declared hint: {said}"
         );
-        for (what, channels, latent) in [
-            ("a hint of 49 channels", &[49][..], LATENT),
-            ("a hint for 9 frames", &[24], [9, 30, 52]),
-            ("two hints", &[24, 24], LATENT),
-        ] {
+        // Each call below samples what its grant named, so that only its hints are more
+        // than it declared. The call with a hint for 9 frames names a sample of 9 frames
+        // and declares, like the others, one hint for 5.
+        const LONGER: [usize; 3] = [9, 30, 52];
+        let judge = |what: &str, channels: &[usize], latent: [usize; 3]| -> Vec<String> {
+            let mut wrong = Vec::new();
             let said = sample_with_hints(handle, &patch_path, channels, latent);
             if said.contains(PAST_THE_CONTROLS) {
-                accepted.push(format!(
+                wrong.push(format!(
                     "{what} for a call that declared one hint of 24 channels and 5 frames"
                 ));
-            } else {
-                assert!(said.contains("declare"), "{what} failed otherwise: {said}");
+            } else if about_the_sample(&said) || !said.contains("hint") {
+                wrong.push(format!(
+                    "{what} failed otherwise than for its hints: {said}"
+                ));
             }
-            assert_eq!(
-                HostRamPool::global().held_bytes(),
-                host,
-                "{what} left host memory held"
-            );
+            if HostRamPool::global().held_bytes() != host {
+                wrong.push(format!("{what} left host memory held"));
+            }
+            wrong
+        };
+        accepted.extend(judge("a hint of 49 channels", &[49], LATENT));
+        accepted.extend(judge("two hints", &[24, 24], LATENT));
+        // A sample the call did not name is refused as that, whatever its hints.
+        let said = sample_with_hints(handle, &patch_path, &[24], LONGER);
+        if !about_the_sample(&said) {
+            accepted.push(format!(
+                "a sample of 9 frames for a call that named 5 was not refused for the sample: \
+                 {said}"
+            ));
         }
         dk_managed_grant_close(narrow);
 
+        let longer = open_sampling_on(&call(&[None]), LONGER, backend, budget);
+        let bound = dk_managed_diffusion_bind(longer, handle);
+        let said = last_error();
+        if bound == 0 {
+            accepted.extend(judge("a hint for 9 frames", &[24], LONGER));
+        }
+        dk_managed_grant_close(longer);
+        assert_eq!(bound, 0, "{said}");
+
         // A call that declares the 49 channels, or the two hints, hands them over.
         for (declared, channels) in [(&[Some(49)][..], &[49][..]), (&[None, None], &[24, 24])] {
-            let grant = open_on(&call(declared), backend, budget);
+            let grant = open_sampling_on(&call(declared), LATENT, backend, budget);
             assert_eq!(
                 dk_managed_diffusion_bind(grant, handle),
                 0,
@@ -923,7 +980,7 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
     unsafe {
         let backend = dk_backend_create(budget);
         assert!(!backend.is_null(), "{}", last_error());
-        let whole = open_on(&call(false), backend, budget);
+        let whole = open_sampling_on(&call(false), LATENT, backend, budget);
         let handle = dk_managed_h3_sampler_create(
             whole,
             &(backend as *const DkBackendHandle),
@@ -946,8 +1003,8 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
                 ));
             } else {
                 assert!(
-                    said.contains("declare"),
-                    "a windowed sample {what} failed otherwise: {said}"
+                    said.contains("context windows") && !about_the_sample(&said),
+                    "a windowed sample {what} failed otherwise than for its windows: {said}"
                 );
             }
             assert_eq!(
@@ -958,7 +1015,7 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
         }
         dk_managed_grant_close(whole);
 
-        let windowed = open_on(&call(true), backend, budget);
+        let windowed = open_sampling_on(&call(true), LATENT, backend, budget);
         assert_eq!(
             dk_managed_diffusion_bind(windowed, handle),
             0,
