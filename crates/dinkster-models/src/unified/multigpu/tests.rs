@@ -199,6 +199,7 @@ struct Rank {
     start: usize,
     active: bool,
     mesh: Option<(usize, usize, bool)>,
+    backing: HostWeights,
 }
 
 impl ParkableStage for Rank {
@@ -264,6 +265,9 @@ impl DiffusionModel for Rank {
         }))
     }
 
+    fn host_weight_owners(&self) -> HostWeights {
+        self.backing.clone()
+    }
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::MiniMaxH3
     }
@@ -408,6 +412,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
             start: 0,
             active: false,
             mesh: None,
+            backing: Vec::new(),
         };
         Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
     })?;
@@ -423,6 +428,42 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         context_dim: 1,
         patch_size: 1,
     })
+}
+
+/// An admission counts a checkpoint's host weights through the owners the group names.
+/// Ranks that share them are counted once. A rank that loaded with a copy of its own is
+/// counted too, and is refused where the admission was made before the load.
+#[test]
+fn a_group_names_each_host_copy_its_ranks_hold_once_and_tells_a_second_copy_apart() -> Result<()> {
+    let copy = || -> Arc<dyn dinkster_hal::HostWeightOwner> {
+        dinkster_nn::shared_host::SharedHostWeights::new(&[64])
+    };
+    let (shared, own) = (copy(), copy());
+    let named = |backing: [&HostWeights; 3]| -> Result<(usize, bool)> {
+        let mut group = engine(3)?;
+        group.workgroup.with_ranks(|ranks| {
+            for (rank, owners) in ranks.iter_mut().zip(backing) {
+                let model: &mut dyn std::any::Any = &mut *rank.model;
+                model.downcast_mut::<Rank>().unwrap().backing = owners.clone();
+            }
+            Ok(())
+        })?;
+        let owners = group.workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
+        Ok((owners.len(), group.ensure_one_backing().is_ok()))
+    };
+    let (one, two) = (vec![shared.clone()], vec![shared.clone(), own.clone()]);
+    assert_eq!(named([&one, &one, &one])?, (1, true));
+    assert_eq!(named([&two, &two, &two])?, (2, true));
+    // The last rank holds a copy the others do not, beside or instead of the shared one.
+    assert_eq!(named([&one, &one, &vec![own.clone()]])?, (2, false));
+    assert_eq!(named([&one, &one, &two])?, (2, false));
+    assert_eq!(named([&two, &two, &one])?, (2, false));
+    // A family that names no host weights has none to tell apart.
+    assert_eq!(named([&vec![], &vec![], &vec![]])?, (0, true));
+
+    assert!(same_backing(&two, &two.clone()));
+    assert!(!same_backing(&two, &vec![own, shared]), "owners are compared in their order");
+    Ok(())
 }
 
 #[test]
@@ -542,6 +583,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         start: 0,
         active: false,
         mesh: None,
+        backing: Vec::new(),
     };
     let (mut reference, mut first, mut second) = (rank(), rank(), rank());
     let guider = CFGGuider {
@@ -752,6 +794,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         start: 0,
         active: false,
         mesh: None,
+        backing: Vec::new(),
     };
     let shape = DiffusionTensorShape {
         b: 1,

@@ -261,7 +261,8 @@ mod pages {
     }
 }
 
-/// Zeroed memory of `req_bytes` rounded up to whole pages, refused past the budget.
+/// Zeroed memory of `req_bytes` rounded up to whole pages. Past the budget it is refused
+/// with `-100`, as every device says its budget has no room.
 pub(crate) unsafe fn vmm_alloc(
     raw: *mut RawCudaCtx,
     req_bytes: usize,
@@ -278,7 +279,7 @@ pub(crate) unsafe fn vmm_alloc(
     let taken = c.allocated.fetch_add(bytes, Ordering::Relaxed) + bytes;
     if taken > c.budget.load(Ordering::Relaxed) {
         c.allocated.fetch_sub(bytes, Ordering::Relaxed);
-        return -1;
+        return -100;
     }
     #[cfg(target_os = "linux")]
     let ptr = pages::map(bytes, false) as *mut u8;
@@ -449,8 +450,7 @@ pub(crate) unsafe fn host_alloc_huge_unpinned(
 ) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        const HUGE_PAGE: usize = 2 << 20;
-        let mapped = bytes.max(1).div_ceil(HUGE_PAGE) * HUGE_PAGE;
+        let mapped = host_huge_mapped_bytes(bytes);
         let p = pages::map(mapped, true);
         if p.is_null() {
             return -1;
@@ -464,6 +464,20 @@ pub(crate) unsafe fn host_alloc_huge_unpinned(
     #[cfg(not(target_os = "linux"))]
     {
         crate::cpu_stubs::dk_host_alloc_huge_unpinned(bytes, out_ptr, out_mapped)
+    }
+}
+
+/// Bytes `host_alloc_huge_unpinned(bytes)` maps: whole huge pages on Linux, and elsewhere
+/// what the stand-in buffer holds.
+pub(crate) fn host_huge_mapped_bytes(bytes: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        bytes.max(1).div_ceil(HUGE_PAGE) * HUGE_PAGE
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::cpu_stubs::host_huge_mapped_bytes(bytes)
     }
 }
 
@@ -741,7 +755,7 @@ pub(crate) unsafe fn gemm_float(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ComputeBackend, CudaBackend, DType, GpuEvent, VmmAllocation};
+    use crate::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 
     fn reference(
         a: &[f32],
@@ -804,12 +818,43 @@ mod tests {
         unsafe { be.d2h_copy_sync(&mut back, mem.as_ptr()).unwrap() };
         assert_eq!(back, src);
 
-        assert!(
-            VmmAllocation::alloc(&be, 128 << 20).is_err(),
-            "an allocation past the budget was granted"
-        );
+        let refused = VmmAllocation::alloc(&be, 128 << 20)
+            .err()
+            .expect("an allocation past the budget was granted");
+        assert!(refused.is::<crate::DeviceMemoryRefused>(), "{refused:#}");
         drop(mem);
         assert_eq!(be.allocated_vram_bytes(), 0);
+    }
+
+    /// The host bytes counted for a weight buffer before it exists are the most a driver
+    /// in this process maps for it: the same whatever the asking thread is bound to, never
+    /// less than the buffer comes to on the driver that maps it, and reached by one of
+    /// them. A driver's allocator needs no device, so each one this binary has is tried,
+    /// and the stand-in for each it lacks.
+    #[test]
+    fn a_host_buffer_is_counted_at_the_most_a_driver_of_the_process_maps_for_it() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let _as_it_was = crate::ThreadBinding::keep();
+        for bytes in [1, 4096, 4097, 65537, 2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 9 * MIB + 3] {
+            let counted = PinnedHostBuffer::huge_unpinned_bytes(bytes);
+            let mut most = 0;
+            for kind in [
+                BackendKind::Cpu,
+                BackendKind::Cuda,
+                BackendKind::Rocm,
+                BackendKind::Metal,
+                BackendKind::Xpu,
+                BackendKind::Vulkan,
+            ] {
+                crate::bind_thread_backend_kind(kind);
+                assert_eq!(PinnedHostBuffer::huge_unpinned_bytes(bytes), counted, "asked on {kind:?}");
+                let mapped = PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap().host_mapped_bytes();
+                assert!(mapped <= counted, "{kind:?} mapped {mapped} for {bytes} counted at {counted}");
+                most = most.max(mapped);
+            }
+            assert_eq!(most, counted, "for {bytes} bytes");
+        }
     }
 
     /// `gemm_float` gives the same product as a plain triple loop for each element type,

@@ -1,0 +1,407 @@
+//! Managed execution: what one call was granted, and what a model family declares before
+//! it may run under a grant.
+//!
+//! A worker that manages memory admits each call before it runs. The admission names the
+//! weights the call runs (`WeightSpec`) and the number of devices, and the worker then
+//! assigns the devices it was given. A `ManagedGrant` keeps those three together for the
+//! life of the call, and every load made for the call is checked against it before a
+//! weight is read: the checkpoint has to be one the call declared, on devices the call
+//! was assigned, while the grant is live.
+//!
+//! A live grant on a device is not what authorizes a call: several grants can be live on
+//! one device, and a model loaded for one of them must not run on another's. Each call
+//! therefore starts from its own grant (`ManagedGrant::run`) and holds it until it
+//! returns, and a grant closes only once the calls running under it have returned.
+//!
+//! A diffusion family takes part by naming its admitted kind in `diffusion_family`,
+//! stating what it holds in `family_declaration` and implementing `ManagedResources` on
+//! its unified model. A family that has done none of these cannot be named in a grant,
+//! and one that is named but states nothing is refused before a weight is read.
+
+use crate::host_demand::WeightSpec;
+use crate::unified::{
+    detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
+    UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
+};
+use anyhow::{ensure, Context, Result};
+use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner};
+use dinkster_safetensors::SafetensorsFile;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// What a managed port states about one class of resource: what it holds, or why it
+/// holds none. An inherited default cannot stand in for either.
+pub enum Declared<T> {
+    Present(T),
+    Absent(&'static str),
+}
+
+impl<T> Declared<T> {
+    /// The same statement without what is held.
+    fn stated(&self) -> Declared<()> {
+        match self {
+            Declared::Present(_) => Declared::Present(()),
+            Declared::Absent(reason) => Declared::Absent(reason),
+        }
+    }
+}
+
+/// What a family states it holds under managed execution, without a model. A load is
+/// checked against it before a weight is read, and the loaded model against it after.
+pub struct Declaration {
+    pub host_weights: Declared<()>,
+    pub adapter_factors: Declared<()>,
+    pub idle_workspace: Declared<()>,
+}
+
+/// The resources a diffusion family accounts for under managed execution. Every method
+/// is required, so a port cannot leave one unstated.
+pub trait ManagedResources {
+    /// What the family holds, stated for `family_declaration`.
+    fn declaration() -> Declaration
+    where
+        Self: Sized;
+
+    /// Host copies of the checkpoint's weights. Ranks of one checkpoint share them, and
+    /// an admission counts and holds them through these owners.
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>>;
+
+    /// This rank's own adapter factors: their owner once adapters are loaded.
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn HostWeightOwner>>>;
+
+    /// Returns the scratch the model keeps between calls to the device pool, once every
+    /// sampling rank has joined.
+    fn leave_workspace_idle(&mut self) -> Declared<()>;
+}
+
+/// The diffusion family a declared kind samples with. This is where a family is
+/// registered for managed execution: a kind that maps to no family cannot be loaded as a
+/// diffusion model under a grant.
+pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
+    match weights {
+        WeightSpec::H3Diffusion { .. } => Some(DiffusionFamilyKind::MiniMaxH3),
+        WeightSpec::Flux1Diffusion { .. } => Some(DiffusionFamilyKind::Flux1),
+        WeightSpec::H3FrameEncoder { .. }
+        | WeightSpec::H3VideoDecoder { .. }
+        | WeightSpec::H3AudioDecoder { .. }
+        | WeightSpec::Qwen3VlText { .. }
+        | WeightSpec::Qwen3VlVision { .. }
+        | WeightSpec::ClipText { .. }
+        | WeightSpec::T5Text { .. }
+        | WeightSpec::AutoencoderKlDecoder { .. } => None,
+    }
+}
+
+/// What a family registered in `diffusion_family` states it holds. A family that states
+/// nothing has not been ported and cannot load under a grant.
+pub fn family_declaration(family: DiffusionFamilyKind) -> Option<Declaration> {
+    match family {
+        DiffusionFamilyKind::MiniMaxH3 => Some(UnifiedMiniMaxH3Model::declaration()),
+        DiffusionFamilyKind::Flux1 => Some(UnifiedFluxModel::declaration()),
+        _ => None,
+    }
+}
+
+fn checkpoint(weights: &WeightSpec) -> &Path {
+    match weights {
+        WeightSpec::H3Diffusion { path, .. }
+        | WeightSpec::H3FrameEncoder { path }
+        | WeightSpec::H3VideoDecoder { path, .. }
+        | WeightSpec::H3AudioDecoder { path, .. }
+        | WeightSpec::Qwen3VlText { path }
+        | WeightSpec::Qwen3VlVision { path }
+        | WeightSpec::ClipText { path }
+        | WeightSpec::T5Text { path }
+        | WeightSpec::AutoencoderKlDecoder { path, .. }
+        | WeightSpec::Flux1Diffusion { path } => path,
+    }
+}
+
+/// Whether two paths name one file. A path that cannot be resolved names only itself.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// What one call was admitted with: the weights it declared, the number of devices it
+/// was admitted for and the devices it has been assigned since.
+pub struct ManagedGrant {
+    weights: Vec<WeightSpec>,
+    ranks: usize,
+    state: Mutex<State>,
+    /// Signalled when a call running under the grant returns.
+    returned: Condvar,
+}
+
+struct State {
+    live: bool,
+    /// Calls running under the grant now.
+    running: usize,
+    devices: Vec<Arc<CudaBackend>>,
+}
+
+/// One call running under a grant. The grant stays open, with its devices, until every
+/// call running under it has returned.
+pub struct Running(Arc<ManagedGrant>);
+
+impl Deref for Running {
+    type Target = ManagedGrant;
+
+    fn deref(&self) -> &ManagedGrant {
+        &self.0
+    }
+}
+
+impl Running {
+    /// The grant the call runs under.
+    pub fn grant(&self) -> &Arc<ManagedGrant> {
+        &self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().running -= 1;
+        self.0.returned.notify_all();
+    }
+}
+
+impl ManagedGrant {
+    /// A grant for a call admitted to run `weights` on `ranks` devices.
+    pub fn new(weights: Vec<WeightSpec>, ranks: usize) -> Self {
+        Self {
+            weights,
+            ranks,
+            state: Mutex::new(State { live: true, running: 0, devices: Vec::new() }),
+            returned: Condvar::new(),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.state.lock().unwrap().live
+    }
+
+    fn ensure_live(&self) -> Result<()> {
+        ensure!(self.is_live(), "The managed grant has been closed");
+        Ok(())
+    }
+
+    /// Starts a call under the grant, which a closed grant refuses. The call holds the
+    /// result until it returns.
+    pub fn run(self: &Arc<Self>) -> Result<Running> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(state.live, "The managed grant has been closed");
+        state.running += 1;
+        Ok(Running(Arc::clone(self)))
+    }
+
+    /// Gives the call `backend`, which takes model memory from then until the grant
+    /// closes. A call is given at most the devices it was admitted for, each once, and
+    /// never a backend that has loaded a model without a grant.
+    pub fn assign_device(&self, backend: &Arc<CudaBackend>) -> Result<()> {
+        // Checked under the lock `close` takes, so a closed grant never opens a device.
+        let mut state = self.state.lock().unwrap();
+        ensure!(state.live, "The managed grant has been closed");
+        if state.devices.iter().any(|held| held.shares_grants_with(backend)) {
+            return Ok(());
+        }
+        ensure!(
+            state.devices.len() < self.ranks,
+            "The call was admitted for {} device(s) and has them all",
+            self.ranks
+        );
+        ensure!(
+            state.devices.iter().all(|held| {
+                held.kind() != backend.kind() || held.device_ordinal() != backend.device_ordinal()
+            }),
+            "Device {} is already assigned to this call through another backend",
+            backend.device_ordinal()
+        );
+        ensure!(
+            backend.open_managed_grant(),
+            "Device {} has models loaded without a grant on this backend, which cannot be \
+             given to managed execution",
+            backend.device_ordinal()
+        );
+        state.devices.push(Arc::clone(backend));
+        Ok(())
+    }
+
+    /// Ends the grant. Nothing is authorized by it from now on. Calls already running
+    /// under it finish first, and this waits for them before the devices stop taking
+    /// model memory for it, so it must not be called from inside such a call.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.live {
+            return;
+        }
+        state.live = false;
+        while state.running > 0 {
+            state = self.returned.wait(state).unwrap();
+        }
+        for backend in state.devices.drain(..) {
+            backend.close_managed_grant();
+        }
+    }
+
+    /// Checks that every one of `backends` is a device the call was assigned.
+    pub fn ensure_assigned(&self, backends: &[Arc<CudaBackend>]) -> Result<()> {
+        ensure!(!backends.is_empty(), "A managed load needs at least one device");
+        let state = self.state.lock().unwrap();
+        for backend in backends {
+            ensure!(
+                state.devices.iter().any(|held| held.shares_grants_with(backend)),
+                "Device {} was not assigned to this call",
+                backend.device_ordinal()
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that the live grant declared `path` as weights of the kind `is_kind`
+    /// accepts, and that `backends` are devices it was assigned. Returns the declaration.
+    /// `role` names the kind in the error a caller reads.
+    pub fn authorize(
+        &self,
+        role: &str,
+        path: &Path,
+        backends: &[Arc<CudaBackend>],
+        is_kind: impl Fn(&WeightSpec) -> bool,
+    ) -> Result<&WeightSpec> {
+        self.ensure_live()?;
+        let declared = self
+            .weights
+            .iter()
+            .find(|weights| is_kind(weights) && same_file(checkpoint(weights), path))
+            .with_context(|| format!("The call did not declare {} as {role}", path.display()))?;
+        self.ensure_assigned(backends)?;
+        Ok(declared)
+    }
+
+    /// Checks that `file` is an adapter or control patch the live grant declared beside
+    /// its MiniMax H3 diffusion weights.
+    pub fn authorize_attached(&self, file: &Path) -> Result<()> {
+        self.ensure_live()?;
+        let declared = self.weights.iter().any(|weights| match weights {
+            WeightSpec::H3Diffusion { adapters, controls, .. } => adapters
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(controls.iter().map(|control| control.path.as_path()))
+                .any(|listed| same_file(listed, file)),
+            _ => false,
+        });
+        ensure!(declared, "The call did not declare {} beside its weights", file.display());
+        Ok(())
+    }
+
+    /// `authorize` for diffusion weights whose checkpoint header says they are `found`.
+    /// The header has to be the family the declared kind is registered for.
+    pub fn authorize_diffusion(
+        &self,
+        path: &Path,
+        found: DiffusionFamilyKind,
+        backends: &[Arc<CudaBackend>],
+    ) -> Result<&WeightSpec> {
+        let declared = self.authorize("diffusion weights", path, backends, |weights| {
+            diffusion_family(weights).is_some()
+        })?;
+        ensure!(
+            diffusion_family(declared) == Some(found),
+            "{} holds {} weights, which is not the family the call declared",
+            path.display(),
+            found.as_str()
+        );
+        verify_declaration(found.as_str(), family_declaration(found).as_ref())?;
+        Ok(declared)
+    }
+}
+
+impl Drop for ManagedGrant {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Refuses a family that does not state what it holds under managed execution. This
+/// reads no model, so a load is refused before a weight is read.
+pub fn verify_declaration(family: &str, declaration: Option<&Declaration>) -> Result<()> {
+    let declaration = declaration
+        .with_context(|| format!("{family} has not been ported to managed execution"))?;
+    for (resource, stated) in [
+        ("host weights", &declaration.host_weights),
+        ("adapter factors", &declaration.adapter_factors),
+        ("idle workspace", &declaration.idle_workspace),
+    ] {
+        if let Declared::Absent(reason) = stated {
+            ensure!(
+                !reason.trim().is_empty(),
+                "{family} declares no {resource} without saying why"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a loaded model that does not hold what its family stated in `declaration`:
+/// it has to be a port, name an owner for the host weights the family holds, and hold
+/// nothing the family said it does not.
+pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration) -> Result<()> {
+    let family = model.family_name();
+    let resources = model
+        .managed()
+        .with_context(|| format!("{family} has not been ported to managed execution"))?;
+    let host_weights = resources.host_weights();
+    if let Declared::Present(owners) = &host_weights {
+        ensure!(!owners.is_empty(), "{family} declares host weights and names no owner");
+    }
+    for (resource, stated, held) in [
+        ("host weights", &declaration.host_weights, host_weights.stated()),
+        ("adapter factors", &declaration.adapter_factors, resources.adapter_factors().stated()),
+    ] {
+        ensure!(
+            matches!(stated, Declared::Present(())) == matches!(held, Declared::Present(())),
+            "{family} does not hold the {resource} it declared"
+        );
+    }
+    Ok(())
+}
+
+/// Loads the diffusion checkpoint the call running as `grant` declared onto devices it
+/// was assigned, with the adapters it declared. Nothing is read beyond the checkpoint's
+/// header before the grant has authorized the load and the family has stated what it
+/// holds. A model that does not hold what its family stated is dropped, and so is one
+/// whose ranks do not all hold the same host weights.
+pub fn spawn_diffusion(
+    grant: &Running,
+    backends: Vec<Arc<CudaBackend>>,
+    path: &Path,
+    adapters: Vec<(PathBuf, f32)>,
+) -> Result<UniversalMultiGpuEngine> {
+    let found = {
+        let header = SafetensorsFile::open(path)
+            .with_context(|| format!("Failed to inspect {}", path.display()))?;
+        detect_diffusion_family(&header)?
+    };
+    grant.authorize_diffusion(path, found, &backends)?;
+    for (file, _) in &adapters {
+        grant.authorize_attached(file)?;
+    }
+    let declaration = family_declaration(found).context("The family states what it holds")?;
+    let mut engine =
+        UniversalMultiGpuEngine::spawn_on_backends(backends, path)?.with_static_loras(adapters)?;
+    engine.check_models(|model| verify_declarations(model, &declaration))?;
+    // The grant's admission counted the checkpoint's host weights once.
+    engine.ensure_one_backing()?;
+    Ok(engine)
+}
+
+/// `UniversalMultiGpuEngine::add_replica` on a device the call running as `grant` was
+/// assigned.
+pub fn add_replica(
+    grant: &Running,
+    engine: &mut UniversalMultiGpuEngine,
+    backend: Arc<CudaBackend>,
+) -> Result<()> {
+    grant.ensure_assigned(std::slice::from_ref(&backend))?;
+    engine.add_replica(backend)
+}

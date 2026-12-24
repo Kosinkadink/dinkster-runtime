@@ -11,6 +11,7 @@ pub mod image_backbones_ext;
 pub mod llm;
 pub mod ltx2;
 pub mod ltx_media;
+pub mod managed;
 pub mod minimax_audio_vae;
 pub mod minimax_h3;
 pub mod minimax_video_vae;

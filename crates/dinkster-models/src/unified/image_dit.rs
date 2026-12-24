@@ -148,6 +148,33 @@ impl ParkableStage for UnifiedFluxModel {
     }
 }
 
+impl UnifiedFluxModel {
+    const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
+}
+
+impl ManagedResources for UnifiedFluxModel {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent(Self::NO_ADAPTERS),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.host_weight_owners())
+    }
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Absent(Self::NO_ADAPTERS)
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        self.engine.leave_workspace_idle();
+        self.cond_cache.leave_idle();
+        self.host_io.leave_idle();
+        Declared::Present(())
+    }
+}
+
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
@@ -179,13 +206,11 @@ impl DiffusionModel for UnifiedFluxModel {
     fn default_cache_shift_hint(&self) -> f64 {
         1.15
     }
-    fn leave_workspace_idle(&mut self) {
-        self.engine.leave_workspace_idle();
-        self.cond_cache.leave_idle();
-        self.host_io.leave_idle();
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
     }
-    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.engine.host_weight_owners()
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
     }
     fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
         if !self.control_slots.is_empty() {

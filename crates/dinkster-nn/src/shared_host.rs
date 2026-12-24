@@ -686,6 +686,15 @@ pub struct SharedHostWeights {
 }
 
 impl SharedHostWeights {
+    /// Host bytes of blocks that pack to `block_bytes` while all of them are on the host:
+    /// each block is in a mapping of its own, counted as
+    /// `PinnedHostBuffer::huge_unpinned_bytes` counts it before it exists. A load never
+    /// holds more than this, and holds exactly this wherever that figure is what the
+    /// driver maps.
+    pub fn host_bytes_of(block_bytes: &[usize]) -> usize {
+        block_bytes.iter().map(|&bytes| PinnedHostBuffer::huge_unpinned_bytes(bytes)).sum()
+    }
+
     pub fn new(block_caps_bytes: &[usize]) -> Arc<Self> {
         let id = NEXT_SHARED_HOST_ID.fetch_add(1, Ordering::Relaxed);
         let tick = HostRamPool::global().next_tick();

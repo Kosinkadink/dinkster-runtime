@@ -18,11 +18,17 @@ the last line is the summary, also written to `--out` with every sample.
 
 `--pairs` lists the budgets of the two devices to run under, such as `whole:blocks`;
 see `pair_budgets`.
+
+`--parts` also takes two checks that are not timed. `managed` samples each family as a
+worker that manages memory does, each call under its own grant, on two devices, one and
+two again; run it alone, because a device that has served a grant refuses loads that
+carry none. `earlier` compares the exports that older callers use with the current ones.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import itertools
 import json
@@ -259,8 +265,17 @@ def minimax(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
         on_devices(known, pair, results, run)
 
 
+_PROMPTS: list[tuple[Any, Any]] = []
+
+
 def flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
-    """A positive and a negative Flux.1 prompt, encoded on the first device."""
+    """A positive and a negative Flux.1 prompt, encoded once on the first device."""
+    if not _PROMPTS:
+        _PROMPTS.append(_encode_flux_prompts(args))
+    return _PROMPTS[0]
+
+
+def _encode_flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
     models = Path(args.models)
     backend = runtime.DinksterBackend(
         device_ordinal=0, budget_gib=runtime.cuda_device_capacity(0) / GIB
@@ -276,13 +291,21 @@ def flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
         backend.close()
 
 
-def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
-    """A resident engine of each family, loaded on one device, sampled on one device,
-    then two, then one again."""
+class Small:
+    """A short sample of one family, for checks that compare outputs and do not time."""
+
+    def __init__(self, name: str, sampler: Any, path: Path, weights: list[dict[str, Any]],
+                 schedule: tuple[int, str], conditioning: int, sample: Any) -> None:
+        self.name, self.sampler, self.path, self.weights = name, sampler, path, weights
+        # The steps and sampler of the sample, and the bytes of the conditioning it copies.
+        self.schedule, self.conditioning = schedule, conditioning
+        self.sample = sample
+
+
+def small_samples(args: argparse.Namespace) -> list[Small]:
     models, given = Path(args.models), Path(args.conditioning)
     text = memoryview(np.fromfile(given / "plain.raw", "f").reshape(-1, 5120))
     positive, negative = flux_prompts(args)
-    capacity = runtime.cuda_device_capacity(0) / GIB
 
     def minimax(engine: Any, granted: int, timed: Timed) -> Any:
         video, _ = engine.sample_av(
@@ -299,14 +322,31 @@ def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) ->
             dispatch=timed.dispatch, progress=timed.progress,
         )
 
-    for name, sampler, path, sample in (
-        ("minimax_h3", runtime.DinksterDiffusionSampler, args.minimax_model, minimax),
-        ("flux1", DinksterFluxSampler, args.flux_model, flux1),
-    ):
+    h3, dev = models / args.minimax_model, models / args.flux_model
+    prompts = sum(part.nbytes for prompt in (positive, negative) for part in prompt)
+    return [
+        Small("minimax_h3", runtime.DinksterDiffusionSampler, h3,
+              [{"kind": "minimax_h3.diffusion", "path": str(h3), "adapters": [],
+                "controls": [], "windowed": False}],
+              (4, "res_multistep"), 2 * text.nbytes, minimax),
+        Small("flux1", DinksterFluxSampler, dev, [{"kind": "flux1.diffusion", "path": str(dev)}],
+              (4, "euler"), prompts, flux1),
+    ]
+
+
+def digest(out: np.ndarray) -> str:
+    return hashlib.sha256(out.tobytes()).hexdigest()[:16]
+
+
+def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
+    """A resident engine of each family, loaded on one device, sampled on one device,
+    then two, then one again."""
+    capacity = runtime.cuda_device_capacity(0) / GIB
+    for small in small_samples(args):
         first = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity)
         second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity)
-        engine = sampler(models / path, backends=(first,))
-        record: dict[str, Any] = {"model": name, "case": "changing_devices", "runs": []}
+        engine = small.sampler(small.path, backends=(first,))
+        record: dict[str, Any] = {"model": small.name, "case": "changing_devices", "runs": []}
         outputs = []
         try:
             for granted in (1, 2, 1):
@@ -315,8 +355,9 @@ def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) ->
                 elif outputs:
                     record["parked_bytes"] = engine.park_rank(1)
                 timed = Timed()
-                outputs.append(np.asarray(sample(engine, granted, timed)).copy())
+                outputs.append(np.asarray(small.sample(engine, granted, timed)).copy())
                 record["runs"].append({**timed.record(), "granted": granted,
+                                       "sha256": digest(outputs[-1]),
                                        "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()})
             record["one_device_repeats_exactly"] = bool(np.array_equal(outputs[0], outputs[2]))
             record["two_against_one"] = closeness(outputs[1], outputs[0])
@@ -329,6 +370,168 @@ def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) ->
         results.append(emit(record))
 
 
+def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
+    """A resident engine of each family under managed execution. Each sample is a call
+    with a grant of its own that is assigned the devices the call may use: two devices,
+    then one, then two again. The call that is assigned one device is refused the other.
+
+    Run this part in a process of its own: a device that has served a grant refuses
+    loads that carry none.
+    """
+    capacity = runtime.cuda_device_capacity(0)
+    for small in small_samples(args):
+        first = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity / GIB)
+        second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity / GIB)
+        record: dict[str, Any] = {"model": small.name, "case": "managed_devices", "runs": []}
+        engine: Any = None
+        outputs = []
+        try:
+            for devices in (2, 1, 2):
+                assigned = (first, second)[:devices]
+                loaded = () if engine is None else (engine,)
+                with runtime.managed_grant(
+                    small.weights, models=loaded, factors=loaded, ranks=devices,
+                    extra=small.conditioning, schedule=small.schedule,
+                ) as grant:
+                    for backend in assigned:
+                        grant.assign(backend, capacity)
+                    if engine is None:
+                        engine = small.sampler(small.path, backends=assigned[:1], grant=grant)
+                    engine.bind(grant)
+                    engine.ensure_backends(assigned, grant)
+                    grant.loaded(engine)
+                    timed = Timed()
+                    outputs.append(np.asarray(small.sample(engine, devices, timed)).copy())
+                    run = {**timed.record(), "assigned": devices, "sha256": digest(outputs[-1]),
+                           "host_required": grant.required,
+                           "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()}
+                    if devices == 1:
+                        try:
+                            small.sample(engine, 2, Timed())
+                            run["second_device"] = "sampled without being assigned"
+                        except RuntimeError as exc:
+                            run["second_device"] = f"refused: {exc}"[:300]
+                    record["runs"].append(run)
+            record["two_devices_repeat_exactly"] = bool(np.array_equal(outputs[0], outputs[2]))
+            record["one_against_two"] = closeness(outputs[1], outputs[0])
+        except (RuntimeError, MemoryError) as exc:
+            record["error"] = f"{type(exc).__name__}: {exc}"[:400]
+        finally:
+            if engine is not None:
+                engine.close()
+            first.close()
+            second.close()
+        results.append(emit(record))
+
+
+class EarlierSampleExport:
+    """The runtime library with the MiniMax-H3 sample routed through the export that
+    reports a dispatch without its reason, as callers built before the reason do."""
+
+    def __init__(self, lib: Any, seen: list[tuple[int, str]]) -> None:
+        self._lib, self._seen = lib, seen
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lib, name)
+
+    def dk_sample_conditioned_av_f32_with_events_v11(self, *call: Any) -> int:
+        current = self._lib.dk_sample_conditioned_av_f32_with_events_v11
+        earlier = self._lib.dk_sample_conditioned_av_f32_with_events_v10
+        reported = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_char_p)
+        earlier.argtypes, earlier.restype = [*current.argtypes[:-1], reported], current.restype
+
+        def report(ranks: int, split: bytes) -> bool:
+            self._seen.append((ranks, split.decode()))
+            return True
+
+        return earlier(*call[:-1], reported(report))
+
+
+def earlier_exports(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
+    """The exports that callers built before this selection use give what the current
+    exports give: the MiniMax-H3 plan by latent sizes, the MiniMax-H3 sample whose
+    dispatch has no reason, and the Flux.1 sample on one device."""
+    from dinkster_runtime import flux as flux_binding
+    from dinkster_runtime import patcher
+
+    lib = patcher._get_ffi()
+    capacity = runtime.cuda_device_capacity(0)
+    minimax, flux1 = small_samples(args)
+    record: dict[str, Any] = {"case": "earlier_exports"}
+
+    size = ctypes.c_size_t
+    plan = lib.dk_h3_sampling_ranks_v2
+    plan.argtypes = [size, size, ctypes.c_float, ctypes.c_char_p, ctypes.c_bool,
+                     ctypes.c_char_p, size, size, size, size]
+    plan.restype = size
+    windows = {"temporal": {"schedule": "standard_static", "fuse_method": "pyramid",
+                            "context_length": 9, "context_overlap": 3}}
+    plans = []
+    for strategy, cfg, layers in (("auto", 3.0, {}), ("auto", 1.0, {}), ("sequence", 1.0, {}),
+                                  ("ring", 1.0, {}), ("auto", 1.0, windows)):
+        earlier = plan(2, 4, cfg, strategy.encode(), False, json.dumps(layers).encode(),
+                       17, 45, 80, 93)
+        current = runtime.sampling_ranks(
+            minimax.weights, [capacity, capacity], 4, cfg,
+            [[1, 24, 17, 45, 80], [1, 32, 2, 93]], windows=layers, strategy=strategy,
+        )
+        plans.append({"strategy": strategy, "cfg": cfg, "windows": bool(layers),
+                      "earlier": earlier, "current": current.ranks})
+    record["minimax_plans"] = plans
+    record["minimax_plans_agree"] = all(p["earlier"] == p["current"] for p in plans)
+
+    first = runtime.DinksterBackend(device_ordinal=0, budget_gib=capacity / GIB)
+    second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity / GIB)
+    try:
+        engine = minimax.sampler(minimax.path, backends=(first, second))
+        try:
+            timed = Timed()
+            current_video = np.asarray(minimax.sample(engine, 2, timed)).copy()
+            seen: list[tuple[int, str]] = []
+            engine._lib = EarlierSampleExport(lib, seen)
+            earlier_video = np.asarray(minimax.sample(engine, 2, Timed()))
+            engine._lib = lib
+            record["minimax_sample"] = {
+                "current_dispatch": timed.record()["ran"], "earlier_dispatch": seen,
+                "same_output": bool(np.array_equal(current_video, earlier_video)),
+            }
+        finally:
+            engine._lib = lib
+            engine.close()
+
+        engine = flux1.sampler(flux1.path, backends=(first,))
+        try:
+            current_latent = np.asarray(flux1.sample(engine, 1, Timed())).copy()
+            sample = lib.dk_flux_sample_f32
+            prompt = ctypes.POINTER(flux_binding._Prompt)
+            floats = ctypes.POINTER(ctypes.c_float)
+            sample.argtypes = [ctypes.c_void_p, ctypes.c_uint64, size, ctypes.c_float,
+                               ctypes.c_char_p, prompt, prompt, size, size, floats, size,
+                               patcher._CANCEL_PROBE, patcher._STEP_PROGRESS]
+            sample.restype = ctypes.c_int32
+            positive, negative = flux_prompts(args)
+
+            def given(text: Any, pooled: Any) -> Any:
+                rows, vector = patcher._f32_input(text), patcher._f32_input(pooled)
+                return flux_binding._Prompt(rows, len(rows), vector, len(vector), 3.5)
+
+            latent = (ctypes.c_float * (16 * 64 * 64))()
+            status = sample(engine._handle, 7, 4, 3.5, b"euler", ctypes.byref(given(*positive)),
+                            ctypes.byref(given(*negative)), 64, 64, latent, len(latent),
+                            patcher._CANCEL_PROBE(), patcher._STEP_PROGRESS())
+            record["flux_sample"] = {
+                "status": status,
+                "same_output": bool(np.array_equal(
+                    current_latent, np.asarray(latent, dtype=np.float32).reshape(1, 16, 64, 64))),
+            }
+        finally:
+            engine.close()
+    finally:
+        first.close()
+        second.close()
+    results.append(emit(record))
+
+
 def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     models = Path(args.models)
     model = models / args.flux_model
@@ -337,7 +540,9 @@ def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     positive, negative = flux_prompts(args)
     cases: list[dict[str, Any]] = [
         {"label": "cfg", "cfg": 3.5, "steps": args.flux_steps},
-        {"label": "ring", "cfg": 3.5, "steps": args.flux_steps, "strategy": "ring"},
+        # Flux.1 has no sequence split: a Ring request runs split CFG and says why.
+        {"label": "cfg_fallback_for_ring", "cfg": 3.5, "steps": args.flux_steps,
+         "strategy": "ring"},
         {"label": "one_prediction", "cfg": 1.0, "steps": args.flux_steps},
     ]
     def run(pair: str, budgets: list[int], backends: tuple[runtime.DinksterBackend, ...]) -> None:
@@ -409,7 +614,8 @@ def main() -> None:
     if runtime.cuda_visible_device_count() != 2:
         raise SystemExit("Expected exactly two visible CUDA devices")
     results: list[dict[str, Any]] = []
-    parts = {"planning": planning_cost, "changing": changing_devices, "minimax": minimax, "flux": flux}
+    parts = {"planning": planning_cost, "changing": changing_devices, "minimax": minimax,
+             "flux": flux, "managed": managed_devices, "earlier": earlier_exports}
     for part in args.parts.split(","):
         parts[part](args, results)
     summary = summarize(results)

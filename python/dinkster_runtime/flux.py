@@ -19,10 +19,12 @@ from .patcher import (
     _DISPATCH,
     _STEP_PROGRESS,
     DinksterBackend,
+    ManagedGrant,
     RankPlan,
     _DiffusionRanks,
     _f32_input,
     _get_ffi,
+    _load,
     _raise_last_err,
     _SampleEvents,
 )
@@ -94,16 +96,16 @@ class DinksterFluxTextEncoder:
     POOLED_WIDTH = 768
 
     def __init__(
-        self, backend: DinksterBackend, clip_path: str | Path, t5_path: str | Path
+        self, backend: DinksterBackend, clip_path: str | Path, t5_path: str | Path, *,
+        grant: ManagedGrant | None = None,
     ) -> None:
         self._lib = _ffi()
         self._lock = Lock()
         self.backend = backend
-        self._handle = self._lib.dk_flux_text_encoder_create(
-            backend._handle, str(clip_path).encode(), str(t5_path).encode()
+        self._handle = _load(
+            self._lib, "flux_text_encoder", grant,
+            backend._handle, str(clip_path).encode(), str(t5_path).encode(),
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_flux_text_encoder_create")
         self._weight_owners = self._lib.dk_flux_text_encoder_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
@@ -121,6 +123,12 @@ class DinksterFluxTextEncoder:
     def mapped_vmm_bytes(self) -> int:
         with self._lock:
             return self._lib.dk_flux_text_encoder_mapped_bytes(self._handle) if self._handle else 0
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls this thread makes next under `grant`. Encoders loaded with
+        `grant=` run only while the grant their caller bound is open."""
+        with self._lock:
+            _bind(self._lib, "flux_text_encoder", grant, self._handle)
 
     def encode(self, prompt: str) -> tuple[memoryview, memoryview]:
         """Return owned `[rows, width]` T5 states and the `[768]` CLIP-L pooled vector."""
@@ -158,17 +166,16 @@ class DinksterFluxSampler(_DiffusionRanks):
     TEXT_WIDTH = 4096
 
     def __init__(
-        self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...]
+        self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
+        grant: ManagedGrant | None = None,
     ) -> None:
         self._lib = _ffi()
         self._lock = Lock()
         self.backends = backends
         handles = (ctypes.c_void_p * len(backends))(*(be._handle for be in backends))
-        self._handle = self._lib.dk_flux_sampler_create(
-            handles, len(handles), str(checkpoint_path).encode()
+        self._handle = _load(
+            self._lib, "flux_sampler", grant, handles, len(handles), str(checkpoint_path).encode()
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_flux_sampler_create")
         self._weight_owners = self._lib.dk_diffusion_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
@@ -240,15 +247,16 @@ class DinksterFluxSampler(_DiffusionRanks):
 class DinksterFluxVae:
     """Decode Flux.1 image latents with the runtime's AutoencoderKL."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+    def __init__(
+        self, backend: DinksterBackend, checkpoint_path: str | Path, *,
+        grant: ManagedGrant | None = None,
+    ) -> None:
         self._lib = _ffi()
         self._lock = Lock()
         self.backend = backend
-        self._handle = self._lib.dk_vae_engine_create(
-            backend._handle, str(checkpoint_path).encode()
+        self._handle = _load(
+            self._lib, "vae_engine", grant, backend._handle, str(checkpoint_path).encode()
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_vae_engine_create")
         self._weight_owners = self._lib.dk_flux_vae_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
@@ -266,6 +274,12 @@ class DinksterFluxVae:
     def mapped_vmm_bytes(self) -> int:
         with self._lock:
             return self._lib.dk_flux_vae_mapped_bytes(self._handle) if self._handle else 0
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls this thread makes next under `grant`. A VAE loaded with `grant=`
+        runs only while the grant its caller bound is open."""
+        with self._lock:
+            _bind(self._lib, "vae_engine", grant, self._handle)
 
     def decode(self, latent: memoryview) -> memoryview:
         """Decode `[n, z, h, w]` latents in the VAE's own space to owned `[n, 3, H, W]`
