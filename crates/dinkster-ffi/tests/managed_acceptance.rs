@@ -636,6 +636,203 @@ fn no_load_opens_a_backend_of_its_own_in_a_process_under_managed_execution() {
     assert!(reached.is_empty(), "{reached:#?}");
 }
 
+/// Opens a grant for a call that decodes one 8 by 8 latent with the autoencoder at `path`.
+fn open_grant_for_decoder(path: &str) -> u64 {
+    let spec = c(&format!(
+        r#"{{"weights": [{{"kind": "autoencoder_kl.decoder", "path": "{path}", "latent": [1, 8, 8]}}]}}"#
+    ));
+    let mut sizes = [0; 2];
+    let grant = unsafe {
+        dk_managed_grant_open(
+            spec.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut sizes,
+        )
+    };
+    assert_ne!(grant, 0, "{}", last_error());
+    grant
+}
+
+/// Decodes a fixed 8 by 8 latent on `handle`: the image, or the error the export set.
+/// A refused decode has to leave the image as it was.
+unsafe fn decode(handle: *mut DkVaeEngineHandle) -> Result<Vec<f32>, String> {
+    let channels = dk_vae_z_channels(handle);
+    let latent: Vec<f32> = (0..channels * 64)
+        .map(|i| ((i % 17) as f32 - 8.0) / 8.0)
+        .collect();
+    let mut image = vec![f32::NAN; 3 * 64 * 64];
+    let status = dk_vae_decode_device(
+        handle,
+        latent.as_ptr().cast(),
+        0,
+        image.as_mut_ptr().cast(),
+        0,
+        1,
+        8,
+        8,
+        std::ptr::null_mut(),
+    );
+    if status == 0 {
+        assert!(
+            image.iter().all(|v| v.is_finite()),
+            "the decode left pixels unwritten"
+        );
+        Ok(image)
+    } else {
+        assert!(
+            image.iter().all(|v| v.is_nan()),
+            "a decode that failed wrote to its image"
+        );
+        Err(last_error())
+    }
+}
+
+/// With a model that really loads, through the exports a worker calls: a handle runs
+/// only under a live grant that the calling thread bound to it. A grant that closed
+/// authorizes nothing while another grant is live on the device, the live grant does not
+/// stand in for it, and a grant that declares the handle's checkpoint takes it over with
+/// nothing loaded again.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint, and the CPU device"]
+fn a_real_handle_runs_only_under_a_live_grant_its_caller_bound_to_it() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    let checkpoint = c(&path);
+    let mut accepted = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(4 << 30);
+        assert!(!backend.is_null(), "{}", last_error());
+        let device = &(*backend).backend;
+        assert!(
+            device.kind() != BackendKind::Cuda,
+            "this test hands the decoder host memory and runs on the CPU device"
+        );
+        let held = || {
+            (
+                device.pool().stats().held_bytes(),
+                HostRamPool::global().held_bytes(),
+            )
+        };
+        let start = held();
+
+        // The call that loads the decoder runs it.
+        let first = open_grant_for_decoder(&path);
+        assert_ne!(
+            dk_managed_grant_assign_device(first, backend, 2 << 30),
+            0,
+            "{}",
+            last_error()
+        );
+        let handle = dk_managed_vae_engine_create(first, backend, checkpoint.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        let image = decode(handle).unwrap_or_else(|error| panic!("under its own grant: {error}"));
+        let loaded = held();
+
+        // Another call is given the device, for no weights, and the first call ends.
+        let other = open_grant();
+        assert_ne!(
+            dk_managed_grant_assign_device(other, backend, 2 << 30),
+            0,
+            "{}",
+            last_error()
+        );
+        dk_managed_grant_close(first);
+
+        let mut challenge = |what: &'static str, outcome: Result<(), String>| match outcome {
+            Ok(()) => accepted.push(what),
+            Err(error) => {
+                // A decode that breaks for another reason is not a refusal.
+                assert!(
+                    error.contains("grant") || error.contains("did not declare"),
+                    "{what} failed otherwise: {error}"
+                );
+                assert_eq!(held(), loaded, "{what} took memory before {error}");
+            }
+        };
+        challenge(
+            "a decode on the handle after its grant closed, while another grant is live",
+            decode(handle).map(drop),
+        );
+        challenge(
+            "binding the live grant, which did not declare the checkpoint, to the handle",
+            (dk_managed_vae_engine_bind(other, handle) == 0)
+                .then_some(())
+                .ok_or_else(last_error),
+        );
+        challenge(
+            "a decode on the handle after the live grant was refused it",
+            decode(handle).map(drop),
+        );
+        challenge(
+            "binding the closed grant to the handle again",
+            (dk_managed_vae_engine_bind(first, handle) == 0)
+                .then_some(())
+                .ok_or_else(last_error),
+        );
+        challenge(
+            "a new load under the closed grant",
+            (!dk_managed_vae_engine_create(first, backend, checkpoint.as_ptr()).is_null())
+                .then_some(())
+                .ok_or_else(last_error),
+        );
+
+        // A later call that declares the checkpoint takes the handle over as it is.
+        let later = open_grant_for_decoder(&path);
+        assert_ne!(
+            dk_managed_grant_assign_device(later, backend, 2 << 30),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(
+            dk_managed_vae_engine_bind(later, handle),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(
+            held().0,
+            loaded.0,
+            "handing the handle over loaded something"
+        );
+        let again = decode(handle).unwrap_or_else(|error| panic!("under the later grant: {error}"));
+        assert!(
+            again == image,
+            "the handle decodes differently after it was handed over"
+        );
+
+        // The grant was bound by this thread, for this thread's calls.
+        let address = handle as usize;
+        let elsewhere =
+            std::thread::spawn(move || decode(address as *mut DkVaeEngineHandle).map(drop))
+                .join()
+                .unwrap();
+        challenge(
+            "a decode from a thread that bound no grant to the handle",
+            elsewhere,
+        );
+
+        dk_managed_grant_close(later);
+        challenge(
+            "a decode with the other call's grant the only one live on the device",
+            decode(handle).map(drop),
+        );
+        dk_managed_grant_close(other);
+        challenge(
+            "a decode with no grant live on the device",
+            decode(handle).map(drop),
+        );
+
+        dk_vae_engine_destroy(handle);
+        assert_eq!(held(), start, "the decoder left memory behind");
+        dk_backend_destroy(backend);
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+}
+
 /// Proof, checked by the compiler, that a model type states its managed resources.
 struct Stated;
 
