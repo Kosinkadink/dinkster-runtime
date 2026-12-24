@@ -3513,8 +3513,17 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        ensure_no_managed_call(Ungranted::Call)?;
-        if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
+        // The handle lends its engine to a call that carries no grant, and asks once
+        // whether such a call may start, before any other argument is read. With no
+        // handle the call is asked about here.
+        let engine = match h.as_mut() {
+            Some(handle) => &*handle.execution.run_ungranted()?,
+            None => {
+                ensure_no_managed_call(Ungranted::Call)?;
+                bail!("Null pointer in dk_mgpu_wan_forward_f32");
+            }
+        };
+        if x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_wan_forward_f32");
         }
         let mode_s = if mode_cstr.is_null() {
@@ -3524,7 +3533,6 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let engine = &*(*h).execution.run_ungranted()?;
         let mode = MultiGpuDiffusionMode::parse(mode_s)?;
         // Keep each prompt's BF16 projection shapes stable. Combining rows changes
         // rounding through the transformer, even with identical text in both lanes.

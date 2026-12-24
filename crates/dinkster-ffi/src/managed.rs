@@ -233,8 +233,7 @@ impl<T> Execution<T> {
     /// not stopped by a managed call that opens after it, and a model is destroyed,
     /// parked and measured at any time.
     fn direct() -> Result<()> {
-        ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL}");
-        Ok(())
+        crate::ensure_no_managed_call(crate::Ungranted::Call)
     }
 
     /// Starts a use that no declaration can cover: one a managed handle refuses with
