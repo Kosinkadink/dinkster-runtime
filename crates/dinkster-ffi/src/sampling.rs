@@ -932,6 +932,7 @@ mod conditioning_tests {
         cfg: f32,
         positive: &[f32],
         negative: Option<&[f32]>,
+        controls: &[DkH3Control],
     ) -> std::result::Result<(Vec<f32>, Vec<f32>, usize, usize), String> {
         let [frames, height, width, audio_frames] = [2, 4, 4, 4];
         let prompt = |text: &[f32]| DkH3Prompt {
@@ -963,8 +964,8 @@ mod conditioning_tests {
             negative.as_ref().map_or(std::ptr::null(), |negative| negative),
             std::ptr::null(),
             0,
-            std::ptr::null(),
-            0,
+            controls.as_ptr(),
+            controls.len(),
             std::ptr::null(),
             0,
             std::ptr::null(),
@@ -1000,7 +1001,28 @@ mod conditioning_tests {
     #[test]
     #[ignore = "needs a GPU and DINKSTER_H3_DIFFUSION, a MiniMax H3 diffusion checkpoint"]
     fn a_negative_the_sampler_does_not_run_changes_no_latent() {
+        check_sample(None);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU, a pruned DINKSTER_H3_DIFFUSION and its DINKSTER_H3_CONTROL patch"]
+    fn a_control_hint_is_counted_once_even_when_both_prompts_run() {
+        check_sample(Some(std::env::var("DINKSTER_H3_CONTROL").expect("DINKSTER_H3_CONTROL")));
+    }
+
+    fn check_sample(patch: Option<String>) {
         let _turn = dinkster_hal::device_test_guard();
+        let declared = patch.as_ref().map(|path| {
+            serde_json::json!({"path": path, "latent": [2, 4, 4], "channels": 49})
+        });
+        let controls_json = serde_json::to_string(declared.as_slice()).unwrap();
+        let patch = patch.map(|path| std::ffi::CString::new(path).unwrap());
+        let hint = [0.25f32; 49 * 2 * 4 * 4];
+        let control = patch.as_ref().map(|path| DkH3Control {
+            checkpoint: path.as_ptr(), data: hint.as_ptr(), len: hint.len(), channels: 49,
+            strength: 0.75, start: 0.0, end: 1.0,
+        });
+        let hint_bytes = if control.is_some() { std::mem::size_of_val(&hint) } else { 0 };
         let path = std::env::var("DINKSTER_H3_DIFFUSION").expect("DINKSTER_H3_DIFFUSION");
         let checkpoint = std::ffi::CString::new(path.as_str()).unwrap();
         let said = || unsafe { std::ffi::CStr::from_ptr(crate::dk_last_error_message()) }.to_string_lossy().into_owned();
@@ -1020,6 +1042,9 @@ mod conditioning_tests {
             };
             let (positive, negative) = (text(3, 1.0), text(5, -0.7));
             let copy = 4 * negative.len();
+            let sample = |handle, cfg, positive: &[f32], negative: Option<&[f32]>| {
+                sample(handle, cfg, positive, negative, control.as_slice())
+            };
             // The first sample leaves the rows it computed behind for the others.
             sample(direct, 1.0, &positive, None).unwrap();
             let alone = sample(direct, 1.0, &positive, None).unwrap();
@@ -1037,7 +1062,7 @@ mod conditioning_tests {
             let backend = crate::dk_backend_create(budget);
             let open = |cfg: f32| {
                 let spec = format!(
-                    r#"{{"weights": [{{"kind": "minimax_h3.diffusion", "path": {path:?}}}],
+                    r#"{{"weights": [{{"kind": "minimax_h3.diffusion", "path": {path:?}, "controls": {controls_json}}}],
                         "schedule": {{"steps": 2, "sampler": "euler"}},
                         "latent": {{"video": [1, 24, 2, 4, 4], "audio": [1, 32, 2, 4]}},
                         "conditioning": {{"cfg": {cfg:?}, "positive": {{"shape": [3, {dim}]}},
@@ -1076,7 +1101,7 @@ mod conditioning_tests {
             // While a sample runs, its copy of the text and the text its model refined from
             // it are allocated and counted as that alone. They count as yet to come again
             // when the sample returns.
-            assert_eq!(idle - managed_alone.3, 4 * positive.len() + refined(3));
+            assert_eq!(idle - managed_alone.3, 4 * positive.len() + refined(3) + hint_bytes);
             assert_eq!(managed_beside.3, managed_alone.3);
             assert_eq!(pool.required_bytes(), idle);
             crate::managed::dk_managed_grant_close(unguided);
@@ -1087,7 +1112,7 @@ mod conditioning_tests {
             assert_eq!((&managed_guided.0, &managed_guided.1), (&guided.0, &guided.1));
             assert_eq!(
                 idle - managed_guided.3,
-                4 * (positive.len() + negative.len()) + refined(3) + refined(5)
+                4 * (positive.len() + negative.len()) + refined(3) + refined(5) + hint_bytes
             );
             assert!(sample_under(grant, 3.5, None).unwrap_err().contains("Missing negative prompt"));
             assert_eq!(pool.required_bytes(), idle);
