@@ -2267,13 +2267,23 @@ fn selection_that_gives_less_than_was_asked_or_offered_says_why() -> Result<()> 
             managed::select(&workload(MultiGpuDiffusionMode::Auto, 24), &three, linked)?,
         ),
     ];
-    // Each of these ran on fewer devices than it was offered.
-    assert_eq!(
-        cases
-            .iter()
-            .map(|(_, chosen)| chosen.ranks)
-            .collect::<Vec<_>>(),
-        [2, 2, 1, 2, 1]
+    // Each of these ran on fewer devices than it was offered: on that many of the three,
+    // each once. Which of three devices granted alike is the runtime's to choose.
+    for ((why, chosen), ranks) in cases.iter().zip([2, 2, 1, 2, 1]) {
+        let mut devices = chosen.devices.clone();
+        devices.sort_unstable();
+        devices.dedup();
+        assert!(
+            devices.len() == ranks && chosen.ranks == ranks && devices.iter().all(|&d| d < 3),
+            "{why}: ran on devices {:?}",
+            chosen.devices
+        );
+    }
+    // The two that split a sequence are a pair with a direct link in both directions.
+    let unlinked = &cases[1].1.devices;
+    assert!(
+        !(unlinked.contains(&0) && unlinked.contains(&2)),
+        "a sequence was split between devices {unlinked:?}, and device 2 does not read device 0"
     );
     let silent: Vec<&str> = cases
         .iter()
@@ -2304,19 +2314,25 @@ fn selection_does_not_count_a_device_too_small_for_a_rank() -> Result<()> {
     };
     // Two devices with room for a rank each: both are used.
     let even = managed::select(&guided, &[8 * GIB, 8 * GIB], linked)?;
-    assert_eq!(even.ranks, 2);
-    // The second device cannot hold the smallest layout of a rank. The call runs on the
-    // first alone and says why, or is refused; it is not given a rank that cannot load.
-    match managed::select(&guided, &[8 * GIB, GIB / 4], linked) {
-        Err(_) => {}
-        Ok(uneven) => {
-            assert_eq!(
-                uneven.ranks,
-                1,
-                "a rank of {GIB} bytes was placed on a device with a budget of {} bytes",
-                GIB / 4
-            );
-            assert!(uneven.reason.is_some());
+    assert_eq!(even.devices, [0, 1]);
+    // One device cannot hold the smallest layout of a rank. The call runs on the other
+    // alone, wherever that one stands in the offer, and says why, or is refused; no rank
+    // is given a device it cannot load on.
+    for budgets in [[8 * GIB, GIB / 4], [GIB / 4, 8 * GIB]] {
+        let fits = budgets.iter().position(|&bytes| bytes == 8 * GIB).unwrap();
+        match managed::select(&guided, &budgets, linked) {
+            Err(_) => {}
+            Ok(uneven) => {
+                assert_eq!(
+                    uneven.devices,
+                    [fits],
+                    "offered {budgets:?} bytes: a rank of {GIB} bytes was placed on a device \
+                     with a budget of {} bytes",
+                    GIB / 4
+                );
+                assert_eq!(uneven.ranks, 1);
+                assert!(uneven.reason.is_some());
+            }
         }
     }
     Ok(())
