@@ -52,17 +52,124 @@ const OPEN_CALL_CHECKS: &[&str] = &[
     "ungranted_backend(",
 ];
 
-/// Where the stores of a model's weights take them off a device and may copy them to the
-/// host, by file and function. A park export asks nothing about an open managed call:
-/// each of these does, for a model loaded without a grant, before it copies.
-const STORES_THAT_PARK: &[(&str, &str)] = &[
-    ("crates/dinkster-nn/src/streamer.rs", "park_to_pinned_host"),
-    ("crates/dinkster-nn/src/weight_arena.rs", "save_to_host"),
-    ("crates/dinkster-nn/src/resident_weights.rs", "unload"),
-];
+/// A shared path where weights leave a device and may be copied into host memory that no
+/// admission counted: what leaves, the function of a store it leaves through, how that
+/// function asks whether a copy would be uncounted, and the steps that take host memory
+/// or give something up, none of which may come before it has asked. A park export asks
+/// nothing about an open managed call; for a model loaded without a grant each of these
+/// does.
+struct PathOffADevice {
+    leaves: &'static str,
+    file: &'static str,
+    function: &'static str,
+    asks: &'static str,
+    then: &'static [&'static str],
+}
 
 /// How a store asks whether a copy to the host would be counted by no admission.
 const UNCOUNTED_COPY_CHECK: &str = "host_copy_is_uncounted(";
+
+const PATHS_OFF_A_DEVICE: &[PathOffADevice] = &[
+    PathOffADevice {
+        leaves: "the mirror a store that is not paged makes of its blocks on its first park, \
+                 and the stem parked with them",
+        file: "crates/dinkster-nn/src/streamer.rs",
+        function: "park_to_pinned_host",
+        asks: UNCOUNTED_COPY_CHECK,
+        then: &[
+            "park_to_pinned_host(",
+            ".park(",
+            "admit_required(",
+            "alloc_huge_unpinned(",
+            "copy_from_vmm(",
+        ],
+    },
+    PathOffADevice {
+        leaves: "the blocks of a weight arena that is parked whole, those a merge changed \
+                 among them",
+        file: "crates/dinkster-nn/src/weight_arena.rs",
+        function: "save_to_host",
+        asks: UNCOUNTED_COPY_CHECK,
+        then: &[
+            "clear_gpu_resident_prefixes(",
+            "clamp_gpu_resident_prefixes(",
+            "ensure_host_ram_budget(",
+            "host_buffer(",
+            "copy_to_host(",
+        ],
+    },
+    PathOffADevice {
+        leaves: "the blocks a park may only leave to their checkpoint, refused whole when \
+                 the checkpoint cannot give one back",
+        file: "crates/dinkster-nn/src/weight_arena.rs",
+        function: "give_back_to_checkpoint",
+        asks: "UncountedHostCopy",
+        then: &[
+            "release_sources_run_on(",
+            "release_unheld_sources(",
+            "try_evict_on_park(",
+            "clear_gpu_resident_prefixes(",
+        ],
+    },
+    PathOffADevice {
+        leaves: "part of a weight arena, given back to another user of the device",
+        file: "crates/dinkster-nn/src/weight_arena.rs",
+        function: "reclaim",
+        asks: UNCOUNTED_COPY_CHECK,
+        then: &["shrink_in_place(", "shrink("],
+    },
+    PathOffADevice {
+        leaves: "weights kept resident beside the blocks, such as a stem",
+        file: "crates/dinkster-nn/src/resident_weights.rs",
+        function: "unload",
+        asks: UNCOUNTED_COPY_CHECK,
+        then: &["alloc_huge_unpinned(", "copy_to_host(", "unmap_all("],
+    },
+];
+
+/// Where the stores of weights live: every function there that copies from a device to
+/// the host is judged.
+const STORES: &str = "crates/dinkster-nn/src";
+
+/// How a function of a store copies from a device into host memory.
+const COPIES_OFF_A_DEVICE: &[&str] = &["copy_to_host", "copy_from_vmm("];
+
+/// Functions of the stores that copy from a device to the host, are no path in
+/// `PATHS_OFF_A_DEVICE` and need not ask, by why.
+const COPIES_THAT_NEED_NOT_ASK: &[(&str, &[&str])] = &[(
+    "brings bytes an adapter was merged into back from scratch, in a load or a merge: work \
+     the exports of a model loaded without a grant refuse to start beside an open call",
+    &["merge_int8_convrot", "merge_bf16", "write_merged_host"],
+)];
+
+/// What a park is refused for is what it would have to copy, so the count has to hold
+/// everything only the device has: by what is counted, the function that counts it and
+/// what that function has to name.
+const WHAT_A_PARK_WOULD_COPY: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "the stem and, for a store that is not paged and has no mirror yet, every block",
+        "crates/dinkster-nn/src/streamer.rs",
+        "park_copy_bytes",
+        &[
+            "stem.park_copy_bytes(",
+            "parked_mirror",
+            "block_caps_bytes(",
+        ],
+    ),
+    (
+        "the bytes only the device holds of each block the checkpoint cannot give back",
+        "crates/dinkster-nn/src/weight_arena.rs",
+        "park_copy_bytes",
+        &["can_block_evict_directly_on_park(", "on_device_alone("],
+    ),
+    (
+        "a block a merge changed, which the checkpoint gives back only when the merge can \
+         be made again",
+        "crates/dinkster-nn/src/shared_host.rs",
+        "can_block_evict_directly_on_park",
+        &["dirty_host_mutation", "merges_can_be_made_again"],
+    ),
+];
 
 /// Exports that take a handle a managed load returns and answer to no grant, by what
 /// each does. A name is listed for what its body does today: the rule reports a name here
@@ -132,7 +239,7 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
 /// a managed call is open, by what each does. As with `NEEDS_NO_GRANT`, a name is listed
 /// for what its body does today, and being listed says the export starts no work on the
 /// model as the source stands, not that it takes no memory. A park is listed for what
-/// the stores of its weights do beside an open call (`STORES_THAT_PARK`), not for
+/// the stores of its weights do beside an open call (`PATHS_OFF_A_DEVICE`), not for
 /// anything its own body asks.
 const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
     (
@@ -1800,38 +1907,263 @@ fn every_export_on_an_engine_loaded_without_a_grant_asks_about_an_open_call_or_i
     assert!(findings.is_empty(), "{}", report(&findings));
 }
 
-/// A park gives device memory back, which a managed call may do with its own models at
-/// any time. On a direct caller's model it can also copy weights to the host that no
-/// admission counted: weights whose host copy was given up, and a store that is not
-/// paged, which builds a mirror. The exports that park ask nothing, so every store named
-/// in `STORES_THAT_PARK` has to ask before it copies. A diagnostic that the checks are
-/// still spelled where the weights leave: what a park takes beside an open call, and
-/// what a refused one leaves, is seen by calling it.
-#[test]
-fn every_store_that_parks_asks_whether_its_host_copy_would_be_uncounted() {
-    let mut silent = Vec::new();
-    for (file, function) in STORES_THAT_PARK {
-        let path = workspace().join(file);
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
-        let text = production_text(&source);
-        let bodies: Vec<&str> = functions(&text)
-            .into_iter()
-            .filter(|(name, _)| name == function)
-            .map(|(_, body)| body)
-            .collect();
-        if bodies.is_empty() {
-            silent.push(format!("{file} has no function `{function}`"));
-        } else if !bodies
+/// What is wrong on `path` in `text`, the production text of its file. Of the functions
+/// with the path's name, each that takes one of the path's steps has to ask first, and
+/// one of them has to take such a step, or the path names nothing the file does.
+fn off_a_device_unasked(path: &PathOffADevice, text: &str) -> Vec<String> {
+    let PathOffADevice {
+        file,
+        function,
+        asks,
+        then,
+        ..
+    } = path;
+    let mut wrong = Vec::new();
+    let mut steps = 0;
+    for (_, body) in functions(text)
+        .into_iter()
+        .filter(|(name, _)| name == function)
+    {
+        let Some((step, at)) = then
             .iter()
-            .all(|body| body.contains(UNCOUNTED_COPY_CHECK))
-        {
-            silent.push(format!(
-                "`{function}` in {file} does not ask `{UNCOUNTED_COPY_CHECK}..)`"
+            .filter_map(|step| body.find(step).map(|at| (step, at)))
+            .min_by_key(|&(_, at)| at)
+        else {
+            continue;
+        };
+        steps += 1;
+        match body.find(asks) {
+            Some(asked) if asked < at => {}
+            Some(_) => wrong.push(format!(
+                "`{function}` in {file} asks `{asks}` only after `{step}`"
+            )),
+            None => wrong.push(format!(
+                "`{function}` in {file} does not ask `{asks}` before `{step}`"
+            )),
+        }
+    }
+    if steps == 0 {
+        wrong.push(format!(
+            "{file} has no function `{function}` that takes any of {then:?}"
+        ));
+    }
+    wrong
+}
+
+/// The functions in `text`, the production text of the store `file`, that copy from a
+/// device to the host without asking first, are no path in `paths` and are not listed
+/// in `need_not`.
+fn copies_that_do_not_ask(
+    file: &str,
+    text: &str,
+    paths: &[PathOffADevice],
+    need_not: &[&str],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, body) in functions(text) {
+        let Some(at) = COPIES_OFF_A_DEVICE
+            .iter()
+            .filter_map(|copy| body.find(copy))
+            .min()
+        else {
+            continue;
+        };
+        let is_path = paths
+            .iter()
+            .any(|path| path.file == file && path.function == name);
+        let asked = body
+            .find(UNCOUNTED_COPY_CHECK)
+            .is_some_and(|asked| asked < at);
+        if !is_path && !asked && !need_not.contains(&name) {
+            wrong.push(format!(
+                "`{name}` in {file} copies from a device to the host, does not ask \
+                 `{UNCOUNTED_COPY_CHECK}` first and is not listed as needing not to"
             ));
         }
     }
-    assert!(silent.is_empty(), "{silent:#?}");
+    wrong
+}
+
+/// The production text of every file of the stores, by its path in the workspace.
+fn stores() -> Vec<(String, String)> {
+    let mut files: Vec<PathBuf> = fs::read_dir(workspace().join(STORES))
+        .unwrap_or_else(|error| panic!("{STORES} cannot be read: {error}"))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (format!("{STORES}/{name}"), production_text(&source))
+        })
+        .collect()
+}
+
+/// A park gives device memory back, which a managed call may do with its own models at
+/// any time, and a park that copies nothing is allowed beside an open call. On a direct
+/// caller's model it can also copy weights to the host that no admission counted. The
+/// exports that park ask nothing, so the shared paths the weights leave through ask:
+/// the mirror of a store that is not paged, the blocks of an arena with those a merge
+/// changed, the blocks left to their checkpoint, the part of an arena that gives way,
+/// and the stem. Each asks before it takes host memory or gives anything up. A
+/// diagnostic that the checks are still spelled where the weights leave and in that
+/// order: what a park takes beside an open call, and what a refused one leaves, is
+/// seen by calling it.
+#[test]
+fn every_path_weights_leave_a_device_through_asks_before_it_copies_or_gives_up() {
+    let stores = stores();
+    let mut wrong = Vec::new();
+    for path in PATHS_OFF_A_DEVICE {
+        match stores.iter().find(|(file, _)| file == path.file) {
+            Some((_, text)) => wrong.extend(off_a_device_unasked(path, text)),
+            None => wrong.push(format!(
+                "{} is no file of the stores, for {}",
+                path.file, path.leaves
+            )),
+        }
+    }
+    for (counted, file, function, names) in WHAT_A_PARK_WOULD_COPY {
+        let bodies: Vec<&str> = stores
+            .iter()
+            .filter(|(store, _)| store == file)
+            .flat_map(|(_, text)| functions(text))
+            .filter(|(name, _)| name == function)
+            .map(|(_, body)| body)
+            .collect();
+        for name in *names {
+            if !bodies.iter().any(|body| body.contains(name)) {
+                wrong.push(format!(
+                    "`{function}` in {file} does not name `{name}`, for {counted}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A store that copies weights from a device to the host on a path of its own would be
+/// seen by none of the checks above. Every function of the stores that makes such a
+/// copy is one of those paths, asks first itself, or is listed with why it need not.
+#[test]
+fn every_copy_a_store_makes_from_a_device_to_the_host_asks_first_or_is_listed() {
+    let need_not: Vec<&str> = COPIES_THAT_NEED_NOT_ASK
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    let stores = stores();
+    let mut wrong = Vec::new();
+    let mut copying = BTreeSet::new();
+    for (file, text) in &stores {
+        wrong.extend(copies_that_do_not_ask(
+            file,
+            text,
+            PATHS_OFF_A_DEVICE,
+            &need_not,
+        ));
+        for (name, body) in functions(text) {
+            if COPIES_OFF_A_DEVICE.iter().any(|copy| body.contains(copy)) {
+                copying.insert(name);
+            }
+        }
+    }
+    for name in need_not {
+        if !copying.contains(name) {
+            wrong.push(format!(
+                "`{name}` is listed as needing not to ask and copies nothing from a device"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const A_STORE_OF_ITS_OWN: &str = r#"
+    impl Cache {
+        // Asks before it takes anything.
+        fn park(&mut self) -> Result<usize> {
+            if host_copy_is_uncounted(&self.backend) {
+                return Err(UncountedHostCopy { bytes: self.len }.into());
+            }
+            let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len)?;
+            self.range.copy_to_host(0, buf.as_mut_slice(), self.stream, false)?;
+            Ok(self.range.unmap_all())
+        }
+        // Asks once the copy is made.
+        fn evict(&mut self) -> Result<usize> {
+            let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len)?;
+            self.range.copy_to_host(0, buf.as_mut_slice(), self.stream, false)?;
+            if host_copy_is_uncounted(&self.backend) {
+                return Err(UncountedHostCopy { bytes: self.len }.into());
+            }
+            Ok(self.range.unmap_all())
+        }
+        // Does not ask.
+        fn spill(&mut self) -> Result<()> {
+            self.mirror.copy_from_vmm(0, self.len, &self.blocks, 0, self.stream)
+        }
+        // Copies what a pass computed, which is no weight.
+        fn read_result(&self, out: &mut [u8]) -> Result<()> {
+            self.out.copy_to_host_sync(0, out)
+        }
+        fn len(&self) -> usize { self.len }
+    }
+"#;
+
+#[test]
+fn a_store_that_copies_off_a_device_on_a_path_of_its_own_is_reported() {
+    let file = "crates/dinkster-nn/src/new_store.rs";
+    let text = production_text(A_STORE_OF_ITS_OWN);
+    let path = |function: &'static str| PathOffADevice {
+        leaves: "what the cache holds",
+        file,
+        function,
+        asks: UNCOUNTED_COPY_CHECK,
+        then: &[
+            "alloc_huge_unpinned(",
+            "copy_to_host(",
+            "copy_from_vmm(",
+            "unmap_all(",
+        ],
+    };
+    assert_eq!(off_a_device_unasked(&path("park"), &text), [""; 0]);
+    assert_eq!(
+        off_a_device_unasked(&path("evict"), &text),
+        [format!(
+            "`evict` in {file} asks `host_copy_is_uncounted(` only after `alloc_huge_unpinned(`"
+        )]
+    );
+    assert_eq!(
+        off_a_device_unasked(&path("spill"), &text),
+        [format!(
+            "`spill` in {file} does not ask `host_copy_is_uncounted(` before `copy_from_vmm(`"
+        )]
+    );
+    assert_eq!(
+        off_a_device_unasked(&path("len"), &text),
+        [format!(
+            "{file} has no function `len` that takes any of {:?}",
+            path("len").then
+        )]
+    );
+
+    // With no path named, each copy answers for itself.
+    let unasked = |name: &str| {
+        format!(
+            "`{name}` in {file} copies from a device to the host, does not ask \
+             `host_copy_is_uncounted(` first and is not listed as needing not to"
+        )
+    };
+    assert_eq!(
+        copies_that_do_not_ask(file, &text, &[], &[]),
+        [unasked("evict"), unasked("spill"), unasked("read_result")]
+    );
+    assert_eq!(
+        copies_that_do_not_ask(file, &text, &[path("evict")], &["read_result"]),
+        [unasked("spill")]
+    );
 }
 
 /// Where the runtime keeps a model it loaded for a managed call, by file and type.
