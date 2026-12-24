@@ -46,7 +46,11 @@ fn a_load_is_authorized_only_for_a_checkpoint_the_call_declared_as_that_kind() {
             WeightSpec::H3Diffusion {
                 path: "h3.safetensors".into(),
                 adapters: vec!["turbo.safetensors".into()],
-                controls: vec![H3ControlSpec { path: "fun.safetensors".into(), latent: [5, 30, 52] }],
+                controls: vec![H3ControlSpec {
+                    path: "fun.safetensors".into(),
+                    latent: [5, 30, 52],
+                    channels: Some(49),
+                }],
                 windowed: false,
             },
         ],
