@@ -212,7 +212,12 @@ impl ResidentWeights {
             bail!("weights are in use by a running pass");
         }
         st.filled = true;
-        self.0.unload(&mut st)
+        match self.0.unload(&mut st) {
+            // Beside an open managed call the weights stay where they are until their
+            // host copy would be counted, and a park gives back nothing of them.
+            Err(error) if error.is::<UncountedHostCopy>() => Ok(0),
+            ended => ended,
+        }
     }
 
     /// Puts the weights back on the device; returns the bytes they hold.
@@ -302,6 +307,50 @@ mod tests {
         drop(held);
         assert!(a.park().unwrap() > 0);
         assert_eq!(read_back(&a), pattern(1, len));
+    }
+
+    /// Weights loaded without a grant that have no host copy yet keep their device memory
+    /// while a managed call is open in the process: no admission would count the copy.
+    /// Parked, or asked for room by an allocation, they give nothing back, the host
+    /// pool holds what it held, and they read as loaded. Once the call has closed they
+    /// leave as before, and with their host copy made they leave beside a later call too.
+    #[test]
+    fn weights_with_no_host_copy_stay_on_the_device_beside_a_managed_call() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let len = (be.vram_budget_bytes() - be.allocated_vram_bytes()) / 2;
+        let weights = ResidentWeights::alloc(&be, len).unwrap();
+        weights
+            .copy_from_host_async(0, &pattern(3, len), be.compute_stream())
+            .unwrap();
+        be.sync_compute().unwrap();
+        drop(weights.pin().unwrap());
+
+        let host_pool = dinkster_hal::HostRamPool::global();
+        host_pool.reset_stats();
+        let held = (host_pool.held_bytes(), weights.mapped_bytes());
+        let call = dinkster_hal::ManagedCall::open();
+        assert_eq!(weights.park().unwrap(), 0);
+        // More than is free beside the weights, which would have to give way for it.
+        assert!(VmmAllocation::alloc(&be, len + len / 2).is_err());
+        assert_eq!((host_pool.held_bytes(), weights.mapped_bytes()), held);
+        assert_eq!(host_pool.stats().peak_held_host_bytes, held.0);
+        drop(call);
+        assert_eq!(read_back(&weights), pattern(3, len));
+
+        assert!(weights.park().unwrap() > 0);
+        assert!(host_pool.held_bytes() >= held.0 + len);
+        drop(weights.pin().unwrap());
+        let call = dinkster_hal::ManagedCall::open();
+        assert!(weights.park().unwrap() > 0);
+        drop(call);
+        assert_eq!(read_back(&weights), pattern(3, len));
     }
 
     /// On a backend that computes in host memory the weights are filled and read where they

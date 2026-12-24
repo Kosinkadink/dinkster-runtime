@@ -53,6 +53,9 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 enum SaveReason {
     Park,
+    /// A park a pass makes of its own model on its way to a smaller placement. The pass
+    /// was running before any managed call it now runs beside, and goes on as it would.
+    ParkForOwnPass,
     Refit { drops_parts: bool },
     PreserveBeforeMerge,
 }
@@ -1243,9 +1246,9 @@ impl WeightArena {
         }
         let _active = self.host.enter_active();
         let _save_guard = self.host.lock_save();
-        let is_parking_all = matches!(reason, SaveReason::Park);
+        let is_parking_all = matches!(reason, SaveReason::Park | SaveReason::ParkForOwnPass);
         let drops_parts = matches!(reason, SaveReason::Refit { drops_parts: true });
-        if is_parking_all && host_copy_is_uncounted(&self.backend) {
+        if matches!(reason, SaveReason::Park) && host_copy_is_uncounted(&self.backend) {
             return self.give_back_to_checkpoint();
         }
         if is_parking_all {
@@ -2612,12 +2615,20 @@ impl WeightArena {
 
     /// Gives all device memory back, keeping every block on the host. Returns the bytes freed.
     /// No device work may be queued against the arena.
+    ///
+    /// Beside an open managed call an arena that was loaded without a grant leaves the
+    /// blocks only the device holds to their checkpoint, and is refused with
+    /// `UncountedHostCopy`, as it was, when the checkpoint cannot give one back.
     pub(crate) fn park(&mut self) -> Result<usize> {
+        self.park_for(SaveReason::Park)
+    }
+
+    fn park_for(&mut self, reason: SaveReason) -> Result<usize> {
         if self.parked {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0, SaveReason::Park)?;
+        self.save_to_host(|_| 0, reason)?;
         self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
@@ -2711,7 +2722,9 @@ impl WeightArena {
             // how many GiB another process took until this arena releases its handles. Park to
             // host once so the driver unclamps to true remaining physical VRAM, then resume into
             // what genuinely fits (never exceeding `max_keep`) when at least `min_bytes()` remains.
-            self.park()?;
+            let reason =
+                if self.yielding { SaveReason::Park } else { SaveReason::ParkForOwnPass };
+            self.park_for(reason)?;
             let avail = self.backend.free_device_bytes().min(max_keep);
             if self.can_run_in(avail) {
                 self.resume(avail)?;
