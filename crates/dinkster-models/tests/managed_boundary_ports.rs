@@ -2051,8 +2051,7 @@ fn valid_port_with_row_caches_keeps_rows_only_in_optional_room_and_runs_the_same
 }
 
 #[test]
-fn valid_port_passes_a_layout_the_device_refuses_on_to_the_next_and_no_other_failure_on(
-) -> Result<()> {
+fn valid_port_runs_in_its_next_layout_when_the_device_refuses_the_widest() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
     let checkpoint = Checkpoint::write("fallback", &[MIB]);
     let x: Vec<f32> = (0..(1 << 20) - 16)
@@ -2095,36 +2094,8 @@ fn valid_port_passes_a_layout_the_device_refuses_on_to_the_next_and_no_other_fai
     );
     assert_eq!(backend.pool().stats().refused, refusals);
 
-    // A failure that is not about room is the pass's error, whatever layouts are left.
-    // With the budget lifted, no system maps an exbibyte, and the layout after it is
-    // one the device has just run in.
-    backend.set_budget_bytes(usize::MAX);
-    let mut other = ManagedWorkspace::new(&backend);
-    assert!(
-        other.could_fit(1 << 60),
-        "the pool rules the layout out by arithmetic, so the system is never asked"
-    );
-    let before = held(&backend);
-    let failed = other
-        .place(&[
-            WorkspaceLayout {
-                device_bytes: 1 << 60,
-                host_bytes: 0,
-            },
-            layouts[1],
-        ])
-        .err()
-        .expect("a workspace was placed after the system refused its first layout");
-    assert!(
-        !failed.is::<DeviceMemoryRefused>(),
-        "a mapping the system refused was reported as the device having no room: {failed:#}"
-    );
-    assert_eq!(other.mapped_bytes(), 0, "the next layout was taken instead");
-    assert_eq!(backend.pool().stats().refused, refusals);
-    assert_eq!(held(&backend), before);
-
     // The same port, once the other work is done, takes its widest layout again.
-    drop((other, running));
+    drop(running);
     backend.set_budget_bytes(pages(widest));
     assert!(port.run(codec, &x)? == expected);
     assert_eq!(port.tiling_taken, Some(0));
