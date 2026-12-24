@@ -47,6 +47,7 @@ extern "C" {
         clip_checkpoint: *const c_char,
         t5_checkpoint: *const c_char,
     ) -> *mut c_void;
+    fn dk_flux_vae_park(vae: *mut DkVaeEngineHandle) -> usize;
     fn dk_mgpu_diffusion_engine_create_with_adapters(
         backends: *const *const DkBackendHandle,
         count: usize,
@@ -1337,6 +1338,307 @@ fn a_real_decoder_loaded_without_a_grant_is_not_used_anew_while_a_call_is_open()
     let _device = dinkster_hal::device_test_guard();
     let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
     let wrong = unsafe { used_beside_an_open_call(&c(&path), 4 << 30, decode) };
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A model loaded without a grant, as the park controls take it: how a handle is loaded,
+/// run for an output two runs are compared by, parked for the device bytes it gave back
+/// or what it said in refusing, and freed.
+struct Direct<'a> {
+    load: &'a dyn Fn(*const DkBackendHandle) -> *mut c_void,
+    run: &'a dyn Fn(*mut c_void) -> Result<Vec<f32>, String>,
+    park: &'a dyn Fn(*mut c_void) -> Result<usize, String>,
+    destroy: &'a dyn Fn(*mut c_void),
+}
+
+/// What a model is parked from, and whether the host pool was first asked for all it can
+/// give back, as an application asks it when memory runs short. Weights the host still
+/// holds a copy of leave the device without a copy being made. Weights whose host copy
+/// was given up are on the device alone, and parking them makes the copy again where
+/// the device does not compute in host memory.
+const PARKED_FROM: [(&str, bool); 3] = [
+    ("a first park", false),
+    ("a park after the model ran again", false),
+    ("a park once the host gave up its copy of the weights", true),
+];
+
+/// What went wrong with parks on a model loaded without a grant when a managed call
+/// opened in the process beside it. Between calls a park serves its caller from each
+/// state of `PARKED_FROM`: the device holds less afterwards, the handle gives the same
+/// output when it runs again, and what the park took from the host pool is measured.
+/// While a call is open, a park the direct caller starts takes no host memory, at its
+/// end or for a moment, since no admission counted it. Either it is refused for the
+/// call before it gave anything back, so that the device and the host hold what they
+/// held, or it only gives memory back. Once the call has closed every handle runs as
+/// before, parks and runs again. `budget` is the limit of each backend, `open` opens
+/// the call's grant and `own` is what the call does on its device beside the direct
+/// caller, with what went wrong in it.
+unsafe fn parked_beside_an_open_call(
+    model: &Direct,
+    budget: usize,
+    open: &dyn Fn() -> u64,
+    own: &dyn Fn(u64, *const DkBackendHandle) -> Vec<String>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let (direct, call) = (dk_backend_create(budget), dk_backend_create(budget));
+    assert!(!direct.is_null() && !call.is_null(), "{}", last_error());
+    let device = &(*direct).backend;
+    let held = || {
+        (
+            device.allocated_vram_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+    // A park from the state `gave_up` names: how it ended, what the device and the host
+    // held before and after it, and the most the host held during it over what it held
+    // before.
+    let park = |handle: *mut c_void, gave_up: bool| {
+        if gave_up {
+            dk_host_ram_pool_release(usize::MAX);
+        }
+        HostRamPool::global().reset_stats();
+        let before = held();
+        let ended = (model.park)(handle);
+        let after = held();
+        let most = HostRamPool::global().stats().peak_held_host_bytes;
+        (
+            ended,
+            before,
+            after,
+            most.max(after.1).saturating_sub(before.1),
+        )
+    };
+    // A handle whose weights are on the device, and what it gives when it runs.
+    let load = || {
+        let handle = (model.load)(direct);
+        assert!(!handle.is_null(), "a direct caller: {}", last_error());
+        let output = (model.run)(handle).unwrap_or_else(|e| panic!("a direct caller: {e}"));
+        (handle, output)
+    };
+
+    // Between calls one handle is parked from each state in turn.
+    let (alone, output) = load();
+    let mut took_alone = [0usize; PARKED_FROM.len()];
+    for ((which, gave_up), took_alone) in PARKED_FROM.into_iter().zip(&mut took_alone) {
+        let (ended, before, after, took) = park(alone, gave_up);
+        match ended {
+            Ok(_) if after.0 < before.0 => {}
+            Ok(freed) => wrong.push(format!(
+                "between calls {which} reported {freed} bytes freed and left the device \
+                 holding {} of {}",
+                after.0, before.0
+            )),
+            Err(said) => wrong.push(format!("between calls {which} was refused: {said}")),
+        }
+        *took_alone = took;
+        if (model.run)(alone).as_ref() != Ok(&output) {
+            wrong.push(format!(
+                "between calls the model ran otherwise after {which}"
+            ));
+        }
+    }
+    // A handle for each state: the one that parked and ran again between two that have
+    // only run.
+    let handles = [load().0, alone, load().0];
+
+    let grant = open();
+    assign(grant, call, GRANTED);
+    wrong.extend(own(grant, call));
+    for (((which, gave_up), handle), took_alone) in
+        PARKED_FROM.into_iter().zip(handles).zip(took_alone)
+    {
+        let (ended, before, after, took) = park(handle, gave_up);
+        match ended {
+            Err(said) => {
+                if !said.contains("grant") && !said.contains("managed call") {
+                    wrong.push(format!(
+                        "{which} beside an open call failed otherwise: {said}"
+                    ));
+                }
+                if after != before || took != 0 {
+                    wrong.push(format!(
+                        "{which} refused beside an open call changed memory: the device \
+                         and the host held {before:?} before and {after:?} after, with \
+                         {took} host bytes taken at the most"
+                    ));
+                }
+            }
+            Ok(freed) => {
+                if took != 0 || after.0 > before.0 {
+                    wrong.push(format!(
+                        "{which} on a model loaded without a grant ran beside an open \
+                         call and took {took} host bytes ({took_alone} between calls): it \
+                         reported {freed} device bytes freed, and the device and the host \
+                         held {before:?} before and {after:?} after"
+                    ));
+                }
+            }
+        }
+    }
+    dk_managed_grant_close(grant);
+
+    // The call is over: each handle serves its caller as before, and parks.
+    for ((which, _), handle) in PARKED_FROM.into_iter().zip(handles) {
+        match (model.run)(handle) {
+            Ok(after) if after == output => {}
+            Ok(_) => wrong.push(format!(
+                "after the call closed the model of {which} ran otherwise"
+            )),
+            Err(said) => wrong.push(format!(
+                "after the call closed the model of {which} was refused: {said}"
+            )),
+        }
+        if let (Err(said), ..) = park(handle, false) {
+            wrong.push(format!(
+                "after the call closed a park of the model of {which} was refused: {said}"
+            ));
+        }
+        if (model.run)(handle).as_ref() != Ok(&output) {
+            wrong.push(format!(
+                "after the call closed and a park the model of {which} ran otherwise"
+            ));
+        }
+        (model.destroy)(handle);
+    }
+    if device.is_managed() {
+        wrong.push("the direct caller's backend came under managed execution".into());
+    }
+    dk_backend_destroy(direct);
+    dk_backend_destroy(call);
+    wrong
+}
+
+/// `parked_beside_an_open_call` for the decoder at `path`, whose park export takes
+/// handles of managed loads too. The call loads the decoder under its grant, decodes,
+/// gives the memory of its own decoder back, which no rule stops, and decodes again.
+unsafe fn decoder_parked_beside_an_open_call(
+    path: &str,
+    budget: usize,
+    decode: unsafe fn(*mut DkVaeEngineHandle) -> Result<Vec<f32>, String>,
+) -> Vec<String> {
+    let checkpoint = c(path);
+    let park = |handle: *mut c_void| match dk_flux_vae_park(handle.cast()) {
+        usize::MAX => Err(last_error()),
+        freed => Ok(freed),
+    };
+    let own = |grant: u64, call: *const DkBackendHandle| {
+        let mut wrong = Vec::new();
+        let managed = dk_managed_vae_engine_create(grant, call, checkpoint.as_ptr());
+        assert!(
+            !managed.is_null(),
+            "under the call's grant: {}",
+            last_error()
+        );
+        let device = &(*call).backend;
+        let image = decode(managed);
+        let loaded = device.allocated_vram_bytes();
+        match park(managed.cast()) {
+            Ok(_) if device.allocated_vram_bytes() < loaded => {}
+            Ok(freed) => wrong.push(format!(
+                "the call's park of its own decoder reported {freed} bytes freed and \
+                 left its device holding {} of {loaded}",
+                device.allocated_vram_bytes()
+            )),
+            Err(said) => wrong.push(format!(
+                "the call's park of its own decoder was refused: {said}"
+            )),
+        }
+        let again = decode(managed);
+        if image.is_err() || again != image {
+            wrong.push(format!(
+                "the call's decoder gave {:?} and, after its park, {:?}",
+                image.as_ref().map(Vec::len),
+                again.as_ref().map(Vec::len)
+            ));
+        }
+        dk_vae_engine_destroy(managed);
+        wrong
+    };
+    parked_beside_an_open_call(
+        &Direct {
+            load: &|backend| dk_vae_engine_create(backend, checkpoint.as_ptr()).cast(),
+            run: &|handle| decode(handle.cast()),
+            park: &park,
+            destroy: &|handle| dk_vae_engine_destroy(handle.cast()),
+        },
+        budget,
+        &|| open_grant_for_decoder(path),
+        &own,
+    )
+}
+
+#[test]
+fn no_park_on_a_decoder_loaded_without_a_grant_takes_host_memory_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("parked-beside");
+    let wrong =
+        unsafe { decoder_parked_beside_an_open_call(path.to_str().unwrap(), BUDGET, decode_tiny) };
+    support::remove(&path);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same with a Flux autoencoder, whose host copy is 160 MiB.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint"]
+fn no_park_on_a_real_decoder_loaded_without_a_grant_takes_host_memory_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    let wrong = unsafe { decoder_parked_beside_an_open_call(&path, 4 << 30, decode) };
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for a park export that only takes engines loaded without a grant, with a
+/// CLIP text encoder. The call beside it is given its device and loads nothing.
+#[test]
+#[ignore = "needs DINKSTER_CLIP_L, the path of a CLIP-L text encoder checkpoint"]
+fn no_park_on_a_text_encoder_loaded_without_a_grant_takes_host_memory_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_CLIP_L").expect("DINKSTER_CLIP_L names the checkpoint");
+    let checkpoint = c(&path);
+    let wrong = unsafe {
+        let encode = |handle: *mut c_void| {
+            let handle: *mut DkClipTextEngineHandle = handle.cast();
+            // The start token, a few words, and the end token to the full length.
+            let mut ids = [49407u32; 77];
+            ids[..4].copy_from_slice(&[49406, 320, 1125, 539]);
+            let mut pooled = vec![f32::NAN; dk_clip_text_hidden_size(handle)];
+            let status = dk_clip_text_encode_ids(
+                handle,
+                ids.as_ptr(),
+                1,
+                ids.len(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                pooled.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                return Err(last_error());
+            }
+            assert!(
+                pooled.iter().all(|v| v.is_finite()),
+                "the encoder left its output unwritten"
+            );
+            Ok(pooled)
+        };
+        parked_beside_an_open_call(
+            &Direct {
+                load: &|backend| dk_clip_text_engine_create(backend, checkpoint.as_ptr()).cast(),
+                run: &encode,
+                park: &|handle| {
+                    let mut freed = 0;
+                    match dk_clip_text_park_to_host(handle.cast(), &mut freed) {
+                        0 => Ok(freed),
+                        _ => Err(last_error()),
+                    }
+                },
+                destroy: &|handle| dk_clip_text_engine_destroy(handle.cast()),
+            },
+            4 << 30,
+            &open_grant,
+            &|_, _| Vec::new(),
+        )
+    };
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

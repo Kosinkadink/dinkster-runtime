@@ -27,18 +27,8 @@ pub fn write_tiny_autoencoder_kl(name: &str) -> PathBuf {
         tensors.push((format!("{name}.weight"), vec![WIDTH]));
         tensors.push((format!("{name}.bias"), vec![WIDTH]));
     };
-    conv(
-        &mut tensors,
-        "decoder.conv_in",
-        WIDTH,
-        TINY_VAE_LATENT_CHANNELS,
-        3,
-    );
-    for block in [
-        "decoder.mid.block_1",
-        "decoder.mid.block_2",
-        "decoder.up.0.block.0",
-    ] {
+    conv(&mut tensors, "decoder.conv_in", WIDTH, TINY_VAE_LATENT_CHANNELS, 3);
+    for block in ["decoder.mid.block_1", "decoder.mid.block_2", "decoder.up.0.block.0"] {
         norm(&mut tensors, &format!("{block}.norm1"));
         conv(&mut tensors, &format!("{block}.conv1"), WIDTH, WIDTH, 3);
         norm(&mut tensors, &format!("{block}.norm2"));
@@ -46,13 +36,7 @@ pub fn write_tiny_autoencoder_kl(name: &str) -> PathBuf {
     }
     norm(&mut tensors, "decoder.mid.attn_1.norm");
     for part in ["q", "k", "v", "proj_out"] {
-        conv(
-            &mut tensors,
-            &format!("decoder.mid.attn_1.{part}"),
-            WIDTH,
-            WIDTH,
-            1,
-        );
+        conv(&mut tensors, &format!("decoder.mid.attn_1.{part}"), WIDTH, WIDTH, 1);
     }
     norm(&mut tensors, "decoder.norm_out");
     conv(&mut tensors, "decoder.conv_out", 3, WIDTH, 3);
@@ -68,18 +52,10 @@ pub fn write_tiny_autoencoder_kl(name: &str) -> PathBuf {
         for _ in 0..shape.iter().product::<usize>() {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
-            let value = if scale {
-                1.0 + noise * 0.1
-            } else {
-                noise * 0.2
-            };
+            let value = if scale { 1.0 + noise * 0.1 } else { noise * 0.2 };
             data.extend_from_slice(&value.to_le_bytes());
         }
-        let shape = shape
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
         write!(
             header,
             r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{}]}},"#,
@@ -96,19 +72,15 @@ pub fn write_tiny_autoencoder_kl(name: &str) -> PathBuf {
     let mut file = (header.len() as u64).to_le_bytes().to_vec();
     file.extend_from_slice(header.as_bytes());
     file.extend_from_slice(&data);
-    let path = std::env::temp_dir().join(format!(
-        "dinkster-tiny-vae-{}-{name}.safetensors",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir()
+        .join(format!("dinkster-tiny-vae-{}-{name}.safetensors", std::process::id()));
     std::fs::write(&path, file).unwrap();
     path
 }
 
 /// A latent the tiny decoder takes, `[1, 4, side, side]`, with values that differ.
 pub fn tiny_latent(side: usize) -> Vec<f32> {
-    (0..TINY_VAE_LATENT_CHANNELS * side * side)
-        .map(|i| (i % 17) as f32 / 17.0 - 0.5)
-        .collect()
+    (0..TINY_VAE_LATENT_CHANNELS * side * side).map(|i| (i % 17) as f32 / 17.0 - 0.5).collect()
 }
 
 /// Removes a file `write_tiny_autoencoder_kl` wrote.

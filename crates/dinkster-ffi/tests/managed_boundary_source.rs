@@ -52,6 +52,14 @@ const OPEN_CALL_CHECKS: &[&str] = &[
     "ungranted_backend(",
 ];
 
+/// How a body gives a model's device memory back and leaves the weights to the host.
+const PARKS: &[&str] = &[
+    "park_to_host(",
+    "park_to_pinned_host(",
+    "park_rank(",
+    ".park(",
+];
+
 /// Exports that take a handle a managed load returns and answer to no grant, by what
 /// each does. A name is listed for what its body does today: the rule reports a name here
 /// that is no such export or that does answer to a grant. Being listed says an export
@@ -119,7 +127,9 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
 /// Exports that take an engine only loads without a grant return and do not ask whether
 /// a managed call is open, by what each does. As with `NEEDS_NO_GRANT`, a name is listed
 /// for what its body does today, and being listed says the export starts no work on the
-/// model as the source stands, not that it takes no memory.
+/// model as the source stands, not that it takes no memory. No park is listed: weights
+/// whose host copy was given up are copied to the host again as they leave the device,
+/// into memory no admission counted, and a store that is not paged builds a mirror.
 const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
     (
         "frees the engine",
@@ -139,23 +149,6 @@ const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
             "dk_unet_engine_destroy",
             "dk_wan_engine_destroy",
             "dk_wan_vae_engine_destroy",
-        ],
-    ),
-    (
-        "gives device memory back; a store that is not paged builds a host mirror for \
-         it, which no grant covers",
-        &[
-            "dk_block_graph_park",
-            "dk_clip_text_park_to_host",
-            "dk_flux_park_to_host",
-            "dk_h3_park_to_host",
-            "dk_ltx2_park_to_host",
-            "dk_nextdit_park_to_host",
-            "dk_qwen_image_park_to_host",
-            "dk_t5_encoder_park_to_host",
-            "dk_unet_park_to_host",
-            "dk_wan_park_to_host",
-            "dk_wan_vae_park_to_host",
         ],
     ),
     (
@@ -1162,13 +1155,13 @@ impl Census {
             .collect()
     }
 
-    /// The handle types managed loads return: what a call under a grant leaves loaded for
-    /// later calls to run on.
-    fn managed_handles(&self) -> BTreeSet<String> {
+    /// The handle types returned by the loads that carry a grant (`admitted`), or by the
+    /// loads that carry none.
+    fn handles_returned(&self, admitted: bool) -> BTreeSet<String> {
         let loads: BTreeSet<String> = self
             .weight_loading_exports()
             .into_iter()
-            .filter(|(.., admitted)| *admitted)
+            .filter(|(.., carries)| *carries == admitted)
             .map(|(name, ..)| name)
             .collect();
         let mut handles = BTreeSet::new();
@@ -1189,32 +1182,22 @@ impl Census {
         handles
     }
 
+    /// The handle types managed loads return: what a call under a grant leaves loaded for
+    /// later calls to run on.
+    fn managed_handles(&self) -> BTreeSet<String> {
+        self.handles_returned(true)
+    }
+
     /// The handle types that only loads without a grant return: engines of families and
     /// of older entries that no managed call loads.
     fn ungranted_handles(&self) -> BTreeSet<String> {
-        let loads: BTreeSet<String> = self
-            .weight_loading_exports()
-            .into_iter()
-            .filter(|(.., admitted)| !*admitted)
-            .map(|(name, ..)| name)
-            .collect();
-        let managed = self.managed_handles();
-        let mut handles = BTreeSet::new();
-        for file in self.managed_files() {
-            for export in exports(&file.text) {
-                if !loads.contains(&export.name) {
-                    continue;
-                }
-                let returned = export.returns.as_str();
-                handles.extend(
-                    occurrences(returned, "mut")
-                        .map(|at| skip_space(returned.as_bytes(), at + 3))
-                        .map(|at| ident_at(returned, at).to_string())
-                        .filter(|name| !name.is_empty() && !managed.contains(name)),
-                );
-            }
-        }
-        handles
+        &self.handles_returned(false) - &self.managed_handles()
+    }
+
+    /// The handle types both kinds of load return: a handle of one of them is a managed
+    /// call's or a direct caller's, and an export that takes it serves both.
+    fn handles_of_either_load(&self) -> BTreeSet<String> {
+        &self.handles_returned(false) & &self.managed_handles()
     }
 
     /// Exports that take one of `handles`: name, file, line, the handle, and whether the
@@ -1304,6 +1287,34 @@ impl Census {
                  a grant",
             ],
         )
+    }
+
+    /// Exports that park a model a direct caller may hold through a handle managed loads
+    /// return as well, and do not ask whether a managed call is open. A park of the
+    /// call's own model gives memory back and needs no grant; the same export on a
+    /// direct caller's handle may copy weights to the host that no admission counted.
+    /// The parks of engines only loads without a grant return are judged with the other
+    /// exports on those engines, by `exports_that_do_not_ask`.
+    fn parks_that_do_not_ask(&self) -> Vec<Finding> {
+        let handles = self.handles_of_either_load();
+        let parks: BTreeSet<String> = self
+            .exports_checking(&handles, PARKS)
+            .into_iter()
+            .filter(|(.., parks)| *parks)
+            .map(|(name, ..)| name)
+            .collect();
+        self.exports_checking(&handles, OPEN_CALL_CHECKS)
+            .into_iter()
+            .filter(|(name, .., asks)| parks.contains(name) && !asks)
+            .map(|(name, file, line, handle, _)| Finding {
+                file,
+                line,
+                what: format!(
+                    "{name} parks a {handle}, which a load without a grant returns too, \
+                     and does not ask whether a managed call is open"
+                ),
+            })
+            .collect()
     }
 
     /// `exports` judged against `listed`. `says` words the three findings: an export
@@ -1773,6 +1784,19 @@ fn every_export_on_an_engine_loaded_without_a_grant_asks_about_an_open_call_or_i
     assert!(findings.is_empty(), "{}", report(&findings));
 }
 
+/// A park gives device memory back, which a managed call may do with its own models at
+/// any time. On a direct caller's handle the same export can take host memory while a
+/// call is open: weights whose host copy was given up are copied to the host again, and
+/// a store that is not paged builds a mirror. So a park export that takes a handle both
+/// kinds of load return asks whether a call is open, as it would for an engine only a
+/// load without a grant returns. A diagnostic: whether a park refuses, and what a
+/// refusal leaves, is seen by calling it.
+#[test]
+fn every_park_on_a_handle_either_load_returns_asks_about_an_open_call() {
+    let findings = census().parks_that_do_not_ask();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
 #[test]
 fn the_census_reads_the_engines_only_loads_without_a_grant_return() {
     let census = census();
@@ -2179,6 +2203,25 @@ const EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT: &str = r#"
     ) -> *mut DkNewHandle { load(0, backend, ckpt_path) }
     #[no_mangle]
     pub unsafe extern "C" fn dk_new_decode(h: *mut DkNewHandle) -> i32 { (*h).engine.decode() }
+    // Parks whatever caller the handle belongs to.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_park(h: *mut DkNewHandle) -> usize { (*h).engine.park_to_host() }
+    // Through a function of the crate.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_park_rank(h: *mut DkNewHandle, rank: usize) -> usize { parked(h, rank) }
+    unsafe fn parked(h: *mut DkNewHandle, rank: usize) -> usize { (*h).engine.park_rank(rank) }
+    // Asks for a direct caller's handle before it gives anything back.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_park_to_host(h: *mut DkNewHandle) -> usize {
+        if !(*h).execution.is_managed() { ensure_no_managed_call()?; }
+        (*h).engine.park_to_host()
+    }
+    // Says whether the weights are parked, and parks nothing.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_is_parked(h: *const DkNewHandle) -> i32 { (*h).engine.is_parked() }
+    // A park of an engine only a load without a grant returns is judged with its other exports.
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_old_park(h: *mut DkOldEngineHandle) -> usize { (*h).engine.park_to_host() }
 "#;
 
 #[test]
@@ -2211,7 +2254,8 @@ fn an_export_on_an_engine_loaded_without_a_grant_is_reported_unless_it_asks_or_i
         whats(&[("frees the engine", &["dk_old_engine_destroy"])]),
         [
             unasked("dk_old_forward", 21),
-            unasked("dk_old_clear_merge", 24)
+            unasked("dk_old_clear_merge", 24),
+            unasked("dk_old_park", 60),
         ]
     );
     // Nothing is exempt by its name, and a list cannot name what asks or what is gone.
@@ -2233,7 +2277,42 @@ fn an_export_on_an_engine_loaded_without_a_grant_is_reported_unless_it_asks_or_i
             unasked("dk_old_forward", 21),
             unasked("dk_old_clear_merge", 24),
             unasked("dk_old_engine_destroy", 26),
+            unasked("dk_old_park", 60),
         ]
+    );
+}
+
+#[test]
+fn a_park_on_a_handle_either_load_returns_is_reported_unless_it_asks_about_an_open_call() {
+    let tree = Tree::new("parks");
+    tree.write("crates/dinkster-models/src/lib.rs", "");
+    tree.write("crates/dinkster-ffi/src/lib.rs", "mod old_family;\n");
+    tree.write(
+        "crates/dinkster-ffi/src/old_family.rs",
+        EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT,
+    );
+    let census = tree.census(&[]);
+    assert_eq!(
+        census.handles_of_either_load().iter().collect::<Vec<_>>(),
+        ["DkNewHandle"]
+    );
+    let unasked = |name: &str, line: usize| {
+        (
+            line,
+            format!(
+                "{name} parks a DkNewHandle, which a load without a grant returns too, and \
+                 does not ask whether a managed call is open"
+            ),
+        )
+    };
+    let found: Vec<(usize, String)> = census
+        .parks_that_do_not_ask()
+        .into_iter()
+        .map(|f| (f.line, f.what))
+        .collect();
+    assert_eq!(
+        found,
+        [unasked("dk_new_park", 44), unasked("dk_new_park_rank", 47)]
     );
 }
 
