@@ -32,6 +32,7 @@ const GRANTED: usize = 1 << 30;
 // them. The handles they take and return are opaque on both sides.
 #[allow(improper_ctypes)]
 extern "C" {
+    fn dk_flux_vae_weight_owners(handle: *const DkVaeEngineHandle) -> *mut DkWeightOwners;
     fn dk_block_graph_create(
         backend: *const DkBackendHandle,
         graph_json: *const c_char,
@@ -2374,6 +2375,217 @@ fn a_real_handle_runs_only_under_a_live_grant_its_caller_bound_to_it() {
         dk_backend_destroy(backend);
     }
     assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+}
+
+/// A binding that is refused takes the place of the one its thread made before it. A
+/// thread binds its call's grant to a decoder, then asks for a grant that cannot be
+/// bound: a number no call was given, a live grant whose call declared other weights, a
+/// grant that has closed. The decode it makes next is refused and takes nothing. It
+/// does not run under the grant bound first, which is live throughout: whoever asked for
+/// a grant that could not be bound gets no other.
+///
+/// Controls: the first binding alone runs its decode; after each refusal the thread's
+/// next binding of the first grant decodes the same image; and a refusal on one thread
+/// leaves the binding another thread made, whose decode runs.
+#[test]
+fn a_refused_binding_does_not_leave_the_one_before_it_to_run_the_next_call() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("refused-binding");
+    let file = c(path.to_str().unwrap());
+    let mut ran = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let device = &(*backend).backend;
+        let grant = open_grant_for_decoder(path.to_str().unwrap());
+        assign(grant, backend, GRANTED);
+        let handle = dk_managed_vae_engine_create(grant, backend, file.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        let image = under(grant, handle)
+            .and_then(|handle| decode_tiny(handle))
+            .unwrap_or_else(|error| panic!("under its own grant: {error}"));
+
+        // A live grant on the same device whose call declared no weights, and a grant
+        // that declared the decoder, was bound to it for a decode, and has closed.
+        let other = open_grant();
+        assign(other, backend, GRANTED);
+        let closed = open_grant_for_decoder(path.to_str().unwrap());
+        assign(closed, backend, GRANTED);
+        let while_live = under(closed, handle).and_then(|handle| decode_tiny(handle));
+        assert!(while_live.as_ref() == Ok(&image), "{while_live:?}");
+        dk_managed_grant_close(closed);
+
+        let held = || {
+            (
+                device.pool().stats().held_bytes(),
+                HostRamPool::global().held_bytes(),
+            )
+        };
+        for (what, number) in [
+            ("a number no call was given", NO_ONES_GRANT),
+            ("a live grant whose call declared other weights", other),
+            ("a grant that has closed", closed),
+        ] {
+            assert_eq!(
+                dk_managed_vae_engine_bind(grant, handle),
+                0,
+                "{}",
+                last_error()
+            );
+            assert_ne!(
+                dk_managed_vae_engine_bind(number, handle),
+                0,
+                "{what} was bound to the handle"
+            );
+            let before = held();
+            match decode_tiny(handle) {
+                Ok(_) => ran.push(what),
+                Err(error) => {
+                    assert!(error.contains("grant"), "after {what}: {error}");
+                    assert_eq!(held(), before, "a refused decode took memory: {error}");
+                }
+            }
+            let again = under(grant, handle).and_then(|handle| decode_tiny(handle));
+            assert!(
+                again.as_ref() == Ok(&image),
+                "the next binding after {what}: {again:?}"
+            );
+        }
+
+        // Another thread's binding is not this thread's to replace.
+        let (bound, is_bound) = std::sync::mpsc::channel::<()>();
+        let (go_on, refused_here) = std::sync::mpsc::channel::<()>();
+        let lent = Lent(handle);
+        let elsewhere = std::thread::scope(|scope| {
+            let decoding = scope.spawn(move || {
+                let lent = lent;
+                let handle = under(grant, lent.0);
+                bound.send(()).unwrap();
+                refused_here.recv().unwrap();
+                handle.and_then(|handle| decode_tiny(handle))
+            });
+            is_bound.recv().unwrap();
+            assert_ne!(dk_managed_vae_engine_bind(NO_ONES_GRANT, handle), 0);
+            go_on.send(()).unwrap();
+            decoding.join().unwrap()
+        });
+        assert!(
+            elsewhere.as_ref() == Ok(&image),
+            "a binding refused on one thread took another thread's: {elsewhere:?}"
+        );
+
+        dk_vae_engine_destroy(handle);
+        dk_managed_grant_close(other);
+        dk_managed_grant_close(grant);
+        dk_backend_destroy(backend);
+    }
+    support::remove(&path);
+    assert!(
+        ran.is_empty(),
+        "a decode ran under the binding made before a refused one, after binding: {ran:#?}"
+    );
+}
+
+/// When the close of a grant returns, the pool counts nothing of the grant, whatever
+/// the grant was being asked meanwhile. One thread tells a grant's admission of loads,
+/// over and over, with the weight owners of a loaded decoder; another closes the grant
+/// and reads the pool as soon as the close returns. A close that returns while the
+/// admission is still being told leaves it counted by whoever is telling it.
+///
+/// The two threads are not held in step, so a round shows the fault only when the close
+/// lands inside a telling: the rounds are many, and one late release fails the test.
+#[test]
+fn nothing_of_a_grant_is_counted_once_its_close_returns_while_it_is_told_of_loads() {
+    const ROUNDS: usize = 400;
+    const EXTRA: usize = 4096;
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("told-of-loads");
+    let file = c(path.to_str().unwrap());
+    let spec = c(&format!(r#"{{"weights": [], "extra": {EXTRA}}}"#));
+    let pool = HostRamPool::global();
+    let (mut late, mut told_in_all) = (Vec::new(), 0);
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let holder = open_grant_for_decoder(path.to_str().unwrap());
+        assign(holder, backend, GRANTED);
+        let handle = dk_managed_vae_engine_create(holder, backend, file.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        let owners = dk_flux_vae_weight_owners(handle);
+        assert!(!owners.is_null(), "{}", last_error());
+        // The same owners many times over, so that a telling takes a while.
+        let groups = vec![owners as usize; 256];
+
+        // Control: a grant told of the same loads by the thread that then closes it is
+        // counted until its close and not after, so a late release below is the race's.
+        let none = std::ptr::null();
+        let before = pool.required_bytes();
+        let grant = dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
+        assert_ne!(grant, 0, "{}", last_error());
+        let groups_here: Vec<_> = groups
+            .iter()
+            .map(|&group| group as *const DkWeightOwners)
+            .collect();
+        assert_eq!(
+            dk_managed_grant_loaded(grant, groups_here.as_ptr(), groups_here.len()),
+            EXTRA,
+            "{}",
+            last_error()
+        );
+        assert_eq!(pool.required_bytes() - before, EXTRA);
+        dk_managed_grant_close(grant);
+        assert_eq!(pool.required_bytes(), before);
+
+        for round in 0..ROUNDS {
+            let before = pool.required_bytes();
+            let grant = dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
+            assert_ne!(grant, 0, "{}", last_error());
+            assert_eq!(pool.required_bytes() - before, EXTRA);
+            let told = std::sync::atomic::AtomicUsize::new(0);
+            let counted = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let groups: Vec<_> = groups
+                        .iter()
+                        .map(|&group| group as *const DkWeightOwners)
+                        .collect();
+                    while dk_managed_grant_loaded(grant, groups.as_ptr(), groups.len())
+                        != usize::MAX
+                    {
+                        told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                while told.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                dk_managed_grant_close(grant);
+                pool.required_bytes() - before
+            });
+            told_in_all += told.into_inner();
+            if counted != 0 {
+                late.push(format!("round {round}: {counted} bytes"));
+            }
+            assert_eq!(
+                pool.required_bytes(),
+                before,
+                "round {round} left bytes counted"
+            );
+        }
+
+        dk_weight_owners_destroy(owners);
+        dk_vae_engine_destroy(handle);
+        dk_managed_grant_close(holder);
+        dk_backend_destroy(backend);
+    }
+    support::remove(&path);
+    // Each round told its grant at least once before the close, so every close raced
+    // a thread that was telling.
+    assert!(told_in_all >= ROUNDS);
+    assert!(
+        late.is_empty(),
+        "a close returned with its grant's admission still counted in {} of {ROUNDS} rounds: {:?}",
+        late.len(),
+        &late[..late.len().min(5)]
+    );
 }
 
 /// Proof, checked by the compiler, that a model type states its managed resources.
