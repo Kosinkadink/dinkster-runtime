@@ -141,14 +141,6 @@ impl ConditioningSpec {
         }
         Ok(streams)
     }
-
-    /// Host bytes of the copies a sampler of `family` on `ranks` devices makes of each
-    /// stream it runs.
-    fn copied_bytes(&self, family: Option<DiffusionFamilyKind>, ranks: usize) -> Result<usize> {
-        self.streams()?.iter().try_fold(0usize, |bytes, stream| {
-            bytes.checked_add(copied_bytes(family, ranks, stream)?).context("Invalid conditioning size")
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -170,7 +162,6 @@ pub(crate) struct AdmissionSpec {
 impl AdmissionSpec {
     /// The conditioning streams the call's sampler runs, in the order it copies them, as
     /// the admission counts them. None for a call that declared no conditioning.
-    #[cfg_attr(not(test), expect(dead_code, reason = "holding a sample to these is the managed entry's to do"))]
     pub(crate) fn declared_streams(&self) -> Result<Vec<ConditioningStream>> {
         self.conditioning.as_ref().map_or_else(|| Ok(Vec::new()), ConditioningSpec::streams)
     }
@@ -179,18 +170,24 @@ impl AdmissionSpec {
     /// is the diffusion family among the call's weights; a call that declares several is
     /// counted at the most any of them copies.
     fn conditioning_bytes(&self) -> Result<usize> {
-        let Some(conditioning) = &self.conditioning else {
+        let streams = self.declared_streams()?;
+        if streams.is_empty() {
             return Ok(0);
-        };
+        }
         let mut families: Vec<_> = self.weights.iter().filter_map(diffusion_family).map(Some).collect();
         if families.is_empty() {
             families.push(None);
         }
-        families
-            .into_iter()
-            .try_fold(0, |most: usize, family| {
-                Ok(most.max(conditioning.copied_bytes(family, self.ranks)?))
-            })
+        let mut most = 0;
+        for family in families {
+            let mut bytes = 0usize;
+            for stream in &streams {
+                bytes = bytes.checked_add(copied_bytes(family, self.ranks, stream)?)
+                    .context("Invalid conditioning size")?;
+            }
+            most = most.max(bytes);
+        }
+        Ok(most)
     }
 }
 
