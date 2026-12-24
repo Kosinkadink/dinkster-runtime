@@ -271,6 +271,31 @@ fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
         mismatched(Some(24), Some(49), latent);
     }
 
+    // A patch declared twice covers two hints whenever each can have a declaration of
+    // its own, in whatever order the declarations and the hints come: the hint that
+    // fits in either leaves the larger one to the hint that needs it.
+    let hints = |latents: [[usize; 3]; 2]| Vec::from(latents.map(|latent| hint(&patch, latent, None)));
+    let frames = |count| [count, 30, 52];
+    for (stated, handed) in [
+        ([frames(12), frames(6)], [frames(5), frames(10)]),
+        ([frames(12), frames(6)], [frames(10), frames(5)]),
+        ([frames(6), frames(12)], [frames(5), frames(10)]),
+        ([frames(6), frames(12)], [frames(10), frames(5)]),
+        // Neither declaration is the larger: the second hint fits in the wider alone.
+        ([[6, 8, 8], [12, 4, 4]], [[5, 4, 4], [6, 6, 6]]),
+        ([[12, 4, 4], [6, 8, 8]], [[5, 4, 4], [6, 6, 6]]),
+        ([[6, 8, 8], [12, 4, 4]], [[6, 6, 6], [5, 4, 4]]),
+    ] {
+        let twice = declared(vec![h3(&[], hints(stated), false)]);
+        assert_eq!(twice(h3(&[], hints(handed), false)), Ok(()), "{stated:?} for {handed:?}");
+    }
+    // Two hints that both need the larger declaration do not share it.
+    let twice = declared(vec![h3(&[], hints([frames(12), frames(6)]), false)]);
+    for handed in [[frames(10), frames(11)], [frames(7), frames(7)], [frames(7), frames(13)]] {
+        let refused = twice(h3(&[], hints(handed), false)).unwrap_err();
+        assert!(refused.contains("none of which is left to cover"), "{refused}");
+    }
+
     // Each declaration covers one hint.
     for more in [vec![wide(), wide(), narrow()], vec![narrow(), narrow(), wide()]] {
         let refused = sampled(more).unwrap_err();
