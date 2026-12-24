@@ -5,7 +5,8 @@ use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{HostRamPool, HostWeightHold, HostWeightOwner, RequiredHostBytes};
 use dinkster_models::host_demand::{ComputedDemand, HostDemand, SampleSchedule, WeightSpec};
 use dinkster_models::managed::{diffusion_family, DeclaredSchedule};
-use dinkster_models::unified::{DiffusionFamilyKind, HostCopy};
+use dinkster_models::minimax_h3::refined_text_host_bytes;
+use dinkster_models::unified::{DiffusionFamilyKind, HostCopy, HostCopyListener};
 use dinkster_nn::computed_store::{ComputedReservation, ComputedStore};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -62,22 +63,39 @@ impl StreamSpec {
     }
 }
 
-/// Host bytes a sampling call of `family` holds for `stream`, as the function that
-/// imports the stream has it. A call that declares no sampler is counted as the MiniMax
-/// H3 import copies: the text, and the tags and latents passed with it.
-fn imported_bytes(family: Option<DiffusionFamilyKind>, stream: &StreamSpec) -> Result<usize> {
+/// Host bytes a sampling call of `family` on `ranks` devices holds for `stream`: what
+/// the function that imports the stream copies, once for all devices, and what the
+/// family's model then makes of the text on each device. A call that declares no sampler
+/// is counted as the MiniMax H3 import copies: the text, and the tags and latents passed
+/// with it.
+fn copied_bytes(
+    family: Option<DiffusionFamilyKind>,
+    ranks: usize,
+    stream: &StreamSpec,
+) -> Result<usize> {
     let text = stream.elements()?;
-    match family {
+    let imported = match family {
         Some(DiffusionFamilyKind::Flux1) => {
             ensure!(
                 stream.tags == 0 && stream.latents.is_empty(),
                 "Flux.1 takes no tags or latents with its text"
             );
-            Ok(crate::flux::prompt_host_bytes(text))
+            Some(crate::flux::prompt_host_bytes(text))
         }
-        _ => crate::sampling::prompt_host_bytes(text, stream.tags, &stream.latents)
-            .context("Invalid conditioning size"),
-    }
+        _ => crate::sampling::prompt_host_bytes(text, stream.tags, &stream.latents),
+    };
+    // A MiniMax H3 model refines the text it is given and keeps the refined text with
+    // the prompt for the call. Each device's model refines for itself.
+    let refined = match family {
+        Some(DiffusionFamilyKind::MiniMaxH3) => {
+            refined_text_host_bytes(text).and_then(|bytes| bytes.checked_mul(ranks))
+        }
+        _ => Some(0),
+    };
+    imported
+        .zip(refined)
+        .and_then(|(imported, refined)| imported.checked_add(refined))
+        .context("Invalid conditioning size")
 }
 
 /// The conditioning a sampling call is given.
@@ -89,14 +107,14 @@ struct ConditioningSpec {
 }
 
 impl ConditioningSpec {
-    /// Host bytes of the copies a sampler of `family` makes: those of each stream it
-    /// runs, once, shared by every device.
-    fn copied_bytes(&self, family: Option<DiffusionFamilyKind>) -> Result<usize> {
-        let mut bytes = imported_bytes(family, &self.positive)?;
+    /// Host bytes of the copies a sampler of `family` on `ranks` devices makes of each
+    /// stream it runs.
+    fn copied_bytes(&self, family: Option<DiffusionFamilyKind>, ranks: usize) -> Result<usize> {
+        let mut bytes = copied_bytes(family, ranks, &self.positive)?;
         if crate::sampling::runs_negative(self.cfg) {
             let negative = self.negative.as_ref().context("CFG requires negative conditioning")?;
             bytes = bytes
-                .checked_add(imported_bytes(family, negative)?)
+                .checked_add(copied_bytes(family, ranks, negative)?)
                 .context("Invalid conditioning size")?;
         }
         Ok(bytes)
@@ -133,7 +151,9 @@ impl AdmissionSpec {
         }
         families
             .into_iter()
-            .try_fold(0, |most: usize, family| Ok(most.max(conditioning.copied_bytes(family)?)))
+            .try_fold(0, |most: usize, family| {
+                Ok(most.max(conditioning.copied_bytes(family, self.ranks)?))
+            })
     }
 }
 
@@ -171,17 +191,53 @@ struct HeldCopies {
 /// its bytes as ones the call has yet to allocate. When it is dropped the copies are let
 /// go and the admission counts their bytes again: the next sample under the same
 /// admission makes its copies anew and finds its room kept.
-pub(crate) struct CopiedConditioning {
-    count: Arc<ConditioningCount>,
-    required: Weak<RequiredHostBytes>,
-    copies: Vec<Arc<dyn HostCopy>>,
+pub(crate) struct CopiedConditioning(Arc<HeldConditioning>);
+
+impl CopiedConditioning {
+    /// What to tell of a copy a model makes of the conditioning after this was made, such
+    /// as text it refines on its first pass: the copy is held with the others from then on.
+    pub(crate) fn listener(&self) -> Weak<dyn HostCopyListener> {
+        let held: Arc<dyn HostCopyListener> = self.0.clone();
+        Arc::downgrade(&held)
+    }
 }
 
-impl Drop for CopiedConditioning {
+struct HeldConditioning {
+    count: Arc<ConditioningCount>,
+    required: Weak<RequiredHostBytes>,
+    copies: Mutex<Vec<Arc<dyn HostCopy>>>,
+}
+
+impl HostCopyListener for HeldConditioning {
+    /// Holds `copy`. Its bytes stop counting as ones the call has yet to allocate, as far
+    /// as the admission counted bytes for conditioning that no held copy has taken off. A
+    /// copy that is held already, by another rank or a call made again, takes nothing off
+    /// a second time.
+    fn copied(&self, copy: &Arc<dyn HostCopy>) {
+        let count = &self.count;
+        let mut held = count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let address = Arc::as_ptr(copy) as *const () as usize;
+        match held.copies.get_mut(&address) {
+            Some((_, holders)) => *holders += 1,
+            None => {
+                let bytes = copy.counted_bytes().min(count.reserved - held.credited);
+                // An admission that was released counts nothing any more.
+                let credit = self.required.upgrade().map_or(0, |required| required.note_allocated(bytes));
+                held.credited += credit;
+                held.copies.insert(address, (credit, 1));
+            }
+        }
+        drop(held);
+        self.copies.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(copy.clone());
+    }
+}
+
+impl Drop for HeldConditioning {
     fn drop(&mut self) {
         let mut held = self.count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut returned = 0;
-        for copy in &self.copies {
+        let copies = self.copies.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for copy in copies.iter() {
             let address = Arc::as_ptr(copy) as *const () as usize;
             let Some((bytes, holders)) = held.copies.get_mut(&address) else { continue };
             *holders -= 1;
@@ -257,25 +313,15 @@ impl DkHostAdmission {
     /// stays counted by the pool alone. A copy that is named again while it is held, by
     /// another rank or a call made again, takes nothing off a second time.
     pub(crate) fn conditioning_copied(&self, copies: &[Arc<dyn HostCopy>]) -> CopiedConditioning {
-        let count = &self.conditioning;
-        let mut held = count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for copy in copies {
-            let address = Arc::as_ptr(copy) as *const () as usize;
-            if let Some((_, holders)) = held.copies.get_mut(&address) {
-                *holders += 1;
-                continue;
-            }
-            let bytes = copy.counted_bytes();
-            let credit = self.required.note_allocated(bytes.min(count.reserved - held.credited));
-            held.credited += credit;
-            held.copies.insert(address, (credit, 1));
-        }
-        drop(held);
-        CopiedConditioning {
-            count: Arc::clone(count),
+        let held = HeldConditioning {
+            count: Arc::clone(&self.conditioning),
             required: Arc::downgrade(&self.required),
-            copies: copies.to_vec(),
+            copies: Mutex::default(),
+        };
+        for copy in copies {
+            held.copied(copy);
         }
+        CopiedConditioning(Arc::new(held))
     }
 }
 
@@ -390,7 +436,8 @@ pub(crate) unsafe fn live_owners(groups: *const *const DkWeightOwners, count: us
 /// rows it passes a tag for, and `latents`, the values of each reference latent and
 /// frame guide. The bytes of the copies the sampler among `weights` makes of the streams
 /// it runs are counted here and are no part of `extra`: for Flux.1 a stream's copy of its
-/// pooled vector is counted with its text.
+/// pooled vector is counted with its text, and for MiniMax H3 the text each device's
+/// model refines from the stream, 10,752 bytes for each 5,120 values of text.
 /// `owners` are the weights of the models that are already loaded and `factors` their
 /// ranks' adapter factors.
 ///
@@ -605,8 +652,24 @@ mod tests {
         let encoder = r#"{"kind": "t5.text", "path": "t5.safetensors"}"#;
         assert_eq!(counted(flux, 1.0)?, 24 + pooled);
         assert_eq!(counted(flux, 3.5)?, 24 + 84 + 2 * pooled);
-        assert_eq!(counted(h3, 3.5)?, 24 + 84);
         assert_eq!(counted(encoder, 3.5)?, 24 + 84);
+        // A MiniMax H3 model also refines the text of each stream it runs, to a row of
+        // 5376 BF16 values for each 5120 values of text or part of them.
+        let row = 2 * 5376;
+        assert_eq!(counted(h3, 1.0)?, 24 + row);
+        assert_eq!(counted(h3, 3.5)?, 24 + 84 + 2 * row);
+        // The text is copied once for every device, and refined by each device's model.
+        let prompt = |ranks: usize, shape: &str| -> Result<usize> {
+            let spec: AdmissionSpec = serde_json::from_str(&format!(
+                r#"{{"weights": [{h3}], "ranks": {ranks}, "conditioning": {{"cfg": 1.0,
+                    "positive": {{"shape": {shape}}}}}}}"#
+            ))?;
+            spec.conditioning_bytes()
+        };
+        assert_eq!(prompt(1, "[1, 300, 5120]")?, 4 * 300 * 5120 + 300 * row);
+        assert_eq!(prompt(2, "[1, 300, 5120]")?, 4 * 300 * 5120 + 2 * 300 * row);
+        assert_eq!(prompt(1, "[300, 5120]")?, prompt(1, "[1, 300, 5120]")?);
+        assert_eq!(prompt(1, "[5121]")?, 4 * 5121 + 2 * row);
         // Tags and latents the call passes with a stream are copied with its text: a
         // 64-bit tag for each tagged row, and each latent as it is.
         let attached = |weights: &str, cfg: f32| -> Result<usize> {
@@ -617,8 +680,8 @@ mod tests {
             ))?;
             spec.conditioning_bytes()
         };
-        assert_eq!(attached(h3, 1.0)?, 4 * (6 + 48 + 5) + 8 * 3);
-        assert_eq!(attached(h3, 3.5)?, 4 * (6 + 48 + 5) + 8 * 3 + 4 * (4 + 7));
+        assert_eq!(attached(h3, 1.0)?, 4 * (6 + 48 + 5) + 8 * 3 + row);
+        assert_eq!(attached(h3, 3.5)?, 4 * (6 + 48 + 5) + 8 * 3 + 4 * (4 + 7) + 2 * row);
         assert_eq!(attached(encoder, 1.0)?, 4 * (6 + 48 + 5) + 8 * 3);
         assert!(attached(flux, 1.0).is_err(), "Flux.1 copies no tags or latents");
         let huge = format!(r#"{{"weights": [{h3}], "conditioning": {{"cfg": 1.0,
@@ -626,8 +689,10 @@ mod tests {
         assert!(serde_json::from_str::<AdmissionSpec>(&huge)?.conditioning_bytes().is_err());
 
         // A call that declares more than one sampler is counted for the one that copies most.
-        assert_eq!(counted(&format!("{encoder}, {h3}, {flux}"), 3.5)?, 24 + 84 + 2 * pooled);
-        assert_eq!(counted(&format!("{flux}, {h3}"), 1.0)?, 24 + pooled);
+        assert!(pooled < row);
+        assert_eq!(counted(&format!("{encoder}, {h3}, {flux}"), 3.5)?, 24 + 84 + 2 * row);
+        assert_eq!(counted(&format!("{flux}, {h3}"), 1.0)?, 24 + row);
+        assert_eq!(counted(&format!("{encoder}, {flux}"), 3.5)?, 24 + 84 + 2 * pooled);
 
         // At a CFG of one the negative is not run, and is not counted when it is named.
         let both = r#""positive": {"storage_bytes": 24}, "negative": {"shape": [3, 7], "dtype": "BF16"}"#;
@@ -699,6 +764,27 @@ mod tests {
         drop(again);
         assert_eq!(required(), 7);
         drop((held, positive, negative));
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (0, 115));
+
+        // A copy a model makes of a stream after the sampler took its own, as refined
+        // text is, comes off when the holder of the sampler's copies is told of it:
+        // once, however often it is named, and no further than conditioning was counted.
+        let positive = copy(6);
+        let held = admission.conditioning_copied(&[positive.clone()]);
+        let told = held.listener().upgrade().expect("the copies are held");
+        let (refined, large) = (copy(10), copy(40));
+        told.copied(&refined);
+        assert_eq!(required(), 115 - 24 - 40);
+        let second_rank = admission.conditioning_copied(&[positive.clone(), refined.clone()]);
+        assert_eq!(required(), 115 - 24 - 40);
+        told.copied(&large);
+        assert_eq!(required(), 7);
+        drop((told, second_rank));
+        assert_eq!(required(), 7);
+        let listener = held.listener();
+        drop(held);
+        assert!(listener.upgrade().is_none());
+        drop((positive, refined, large));
         assert_eq!((pool.0.held_bytes() - before.0, required()), (0, 115));
 
         // The admission samples again. A copy larger than was declared takes off no more
