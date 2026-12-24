@@ -53,10 +53,11 @@ use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
 /// What a managed port states about one class of resource: what it holds, or why it
@@ -216,29 +217,44 @@ pub struct ManagedGrant {
 
 struct State {
     live: bool,
-    /// The thread each call running under the grant now was started on.
-    running: Vec<ThreadId>,
+    /// Calls running under the grant now.
+    running: usize,
     devices: Vec<Arc<CudaBackend>>,
-    /// Keeps loads without a grant out of the whole process until the grant has closed.
+    /// Keeps loads without a grant out of the whole process until the grant has ended.
     call: Option<ManagedCall>,
-    /// Run once the grant has closed and every call under it has returned.
-    closed: Option<Box<dyn FnOnce() + Send>>,
+    /// The grant was closed, every call under it has returned and its devices take no
+    /// model memory for it.
+    ended: bool,
 }
 
 impl State {
-    /// Ends a closed grant once no call runs under it: its devices stop taking model
-    /// memory for it. Returns what `when_closed` was given, for the caller to run with
-    /// the state unlocked.
-    fn end(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
-        if self.live || !self.running.is_empty() {
-            return None;
+    /// Ends a closed grant once no call runs under it.
+    fn end_if_idle(&mut self) {
+        if self.live || self.running > 0 || self.ended {
+            return;
         }
         for backend in self.devices.drain(..) {
             backend.close_managed_grant();
         }
         self.call = None;
-        self.closed.take()
+        self.ended = true;
     }
+}
+
+/// How many managed calls each thread has started that have not returned, under any
+/// grant. A thread listed here is inside a call when it runs anything else.
+fn calls_started() -> &'static Mutex<HashMap<ThreadId, usize>> {
+    static STARTED: OnceLock<Mutex<HashMap<ThreadId, usize>>> = OnceLock::new();
+    STARTED.get_or_init(Default::default)
+}
+
+/// Whether the calling thread acts from inside a managed call: in a callback of a call
+/// it started, or in the cancellation check a rank of a call asks on its own thread.
+/// Whoever waits for such a thread may itself be waited for by it, so it waits for no
+/// call.
+fn inside_a_call() -> bool {
+    dinkster_hal::in_cancel_probe()
+        || calls_started().lock().unwrap().contains_key(&thread::current().id())
 }
 
 /// One call running under a grant. The grant stays open, with its devices, until every
@@ -265,17 +281,21 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let closed = {
-            let mut state = self.grant.state.lock().unwrap();
-            let call = state.running.iter().position(|thread| *thread == self.started_on);
-            state.running.swap_remove(call.expect("a running call is counted"));
-            // A grant closed from inside this call ends here, with the last of them.
-            state.end()
-        };
-        self.grant.returned.notify_all();
-        if let Some(closed) = closed {
-            closed();
+        {
+            let mut started = calls_started().lock().unwrap();
+            if let Entry::Occupied(mut calls) = started.entry(self.started_on) {
+                *calls.get_mut() -= 1;
+                if *calls.get() == 0 {
+                    calls.remove();
+                }
+            }
         }
+        let mut state = self.grant.state.lock().unwrap();
+        state.running -= 1;
+        // A grant closed while this call ran ends here, with the last of its calls.
+        state.end_if_idle();
+        drop(state);
+        self.grant.returned.notify_all();
     }
 }
 
@@ -288,10 +308,10 @@ impl ManagedGrant {
             ranks,
             state: Mutex::new(State {
                 live: true,
-                running: Vec::new(),
+                running: 0,
                 devices: Vec::new(),
                 call: Some(ManagedCall::open()),
-                closed: None,
+                ended: false,
             }),
             returned: Condvar::new(),
         }
@@ -317,16 +337,17 @@ impl ManagedGrant {
     pub fn run(self: &Arc<Self>) -> Result<Running> {
         let mut state = self.state.lock().unwrap();
         ensure!(state.live, "The managed grant has been closed");
+        state.running += 1;
+        drop(state);
         let started_on = thread::current().id();
-        state.running.push(started_on);
+        *calls_started().lock().unwrap().entry(started_on).or_default() += 1;
         Ok(Running { grant: Arc::clone(self), started_on })
     }
 
-    /// Runs `closed` once the grant has closed and every call under it has returned:
-    /// when `close` returns, or, for a grant closed from inside one of its calls, when
-    /// the last of those returns. It runs on the thread that ends the grant.
-    pub fn when_closed(&self, closed: impl FnOnce() + Send + 'static) {
-        self.state.lock().unwrap().closed = Some(Box::new(closed));
+    /// Whether the grant was closed, every call under it has returned and its devices
+    /// have stopped taking model memory for it.
+    pub fn has_ended(&self) -> bool {
+        self.state.lock().unwrap().ended
     }
 
     /// Gives the call `backend`, which takes model memory from then until the grant
@@ -361,30 +382,23 @@ impl ManagedGrant {
         Ok(())
     }
 
-    /// Ends the grant. Nothing is authorized by it from now on. Calls already running
-    /// under it finish first, and this waits for them before the devices stop taking
-    /// model memory for it.
+    /// Closes the grant. Nothing is authorized by it from now on. Calls already running
+    /// under it finish first: the grant ends, and its devices stop taking model memory
+    /// for it, when the last of them has returned. This waits until the grant has ended,
+    /// also when the grant was closed before, by whoever.
     ///
-    /// A call that closes its own grant, from a callback it makes on the thread it was
-    /// started on, cannot be waited for by that thread. This then waits for the calls
-    /// other threads started and returns: the grant authorizes nothing new from that
-    /// moment, the calls of this thread go on as calls that were already running do, and
-    /// the grant ends when the last of them returns.
+    /// A close made from inside a managed call does not wait: in a callback of a call
+    /// the thread started, under this grant or another, or in the cancellation check a
+    /// rank asks on its own thread. The call it is made in could never return to it,
+    /// and two calls that each close the other's grant would wait for each other. The
+    /// grant then ends when its last call returns, and `has_ended` says whether it has.
     pub fn close(&self) {
-        let closed = {
-            let mut state = self.state.lock().unwrap();
-            if !state.live {
-                return;
-            }
-            state.live = false;
-            let this = thread::current().id();
-            while state.running.iter().any(|thread| *thread != this) {
-                state = self.returned.wait(state).unwrap();
-            }
-            state.end()
-        };
-        if let Some(closed) = closed {
-            closed();
+        let waits = !inside_a_call();
+        let mut state = self.state.lock().unwrap();
+        state.live = false;
+        state.end_if_idle();
+        while waits && !state.ended {
+            state = self.returned.wait(state).unwrap();
         }
     }
 
