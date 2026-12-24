@@ -9,7 +9,7 @@
 
 use crate::adapter_hooks::{ConditioningScope, HookInterpolation};
 use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, VmmAllocation};
+use dinkster_hal::{CudaBackend, ManagedWorkspace};
 use dinkster_kernels::dk_accum_modulated_control_bf16;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -619,8 +619,7 @@ impl ControlSlotEnvelope {
 /// Updating scales/weights across steps writes in-place to stable device addresses without reallocating!
 pub struct ControlScheduleDeviceTable {
     backend: Arc<CudaBackend>,
-    vmm: VmmAllocation,
-    cap_bytes: usize,
+    vmm: ManagedWorkspace,
     off_lane_frame: usize,
     off_block_weights: usize,
     off_mask: Option<usize>,
@@ -632,12 +631,11 @@ pub struct ControlScheduleDeviceTable {
 
 impl ControlScheduleDeviceTable {
     pub fn new(backend: &Arc<CudaBackend>, initial_cap_bytes: usize) -> Result<Self> {
-        let cap = initial_cap_bytes.max(16 << 10);
-        let vmm = VmmAllocation::alloc(backend, cap)?;
+        let mut vmm = ManagedWorkspace::new(backend);
+        vmm.fit(initial_cap_bytes.max(16 << 10))?;
         Ok(Self {
             backend: Arc::clone(backend),
             vmm,
-            cap_bytes: cap,
             off_lane_frame: 0,
             off_block_weights: 4096,
             off_mask: None,
@@ -666,10 +664,8 @@ impl ControlScheduleDeviceTable {
             .map(|m| align((m.data_f32.len() * 4).max(256)))
             .unwrap_or(0);
         let total = lf_bytes + bw_bytes + mask_bytes + 512;
-        if total > self.cap_bytes {
-            let new_cap = total.next_power_of_two().max(64 << 10);
-            self.vmm = VmmAllocation::alloc(&self.backend, new_cap)?;
-            self.cap_bytes = new_cap;
+        if total > self.vmm.mapped_bytes() {
+            self.vmm.fit(total)?;
         }
         self.off_lane_frame = 0;
         self.off_block_weights = lf_bytes;
@@ -1235,6 +1231,7 @@ impl Default for ControlSlotSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dinkster_hal::VmmAllocation;
     use half::bf16;
 
     #[test]
@@ -1354,6 +1351,27 @@ mod tests {
         .unwrap();
         assert_eq!((sf, sh, sw), (2, 2, 1));
         assert_eq!(sliced.len(), c_out * 2 * 2 * 1);
+    }
+
+    #[test]
+    fn managed_control_schedule_grows_and_reuses_its_device_address() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        be.require_host_grants();
+        assert!(be.open_managed_grant());
+        let mut table = ControlScheduleDeviceTable::new(&be, 64 << 10).unwrap();
+        let initial = table.mapped_vmm_bytes();
+        let scales = vec![0.5f32; initial / 4 + 1];
+        table.upload(&scales, &[1.0], None).unwrap();
+        assert!(table.mapped_vmm_bytes() > initial);
+        let address = table.d_lane_frame_scales();
+        table.upload(&[0.25], &[1.0], None).unwrap();
+        assert_eq!(table.d_lane_frame_scales(), address);
+        be.sync_compute().unwrap();
+        be.close_managed_grant();
     }
 
     #[test]
