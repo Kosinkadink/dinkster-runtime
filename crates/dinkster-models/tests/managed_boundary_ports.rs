@@ -108,6 +108,9 @@ mod managed {
     pub struct Selection {
         pub mode: MultiGpuDiffusionMode,
         pub ranks: usize,
+        /// The offered devices that run a rank, by their place in the budgets, rank zero
+        /// first.
+        pub devices: Vec<usize>,
         /// Why the call got another mode than it asked for, or fewer devices than it
         /// was offered. `None`: the runtime gives no reason.
         pub reason: Option<String>,
@@ -147,6 +150,9 @@ mod managed {
         Ok(Selection {
             mode,
             ranks,
+            // The runtime returns a count, and its callers run that many of the devices
+            // they offered, from the first.
+            devices: (0..ranks).collect(),
             reason: None,
         })
     }
@@ -2281,6 +2287,48 @@ fn selection_does_not_count_a_device_too_small_for_a_rank() -> Result<()> {
             assert!(uneven.reason.is_some());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn selection_runs_a_whole_rank_only_where_it_fits_whichever_device_is_offered_first() -> Result<()>
+{
+    let linked = |_: usize, _: usize| true;
+    // Guidance on two devices runs a whole copy of the model on each.
+    let guided = managed::Workload {
+        cfg: 4.0,
+        rank_bytes: 20 * GIB,
+        ..workload(MultiGpuDiffusionMode::Auto, 24)
+    };
+    // Both devices hold a copy, in either order: both run one.
+    for budgets in [[40 * GIB, 20 * GIB], [20 * GIB, 40 * GIB]] {
+        let both = managed::select(&guided, &budgets, linked)?;
+        assert_eq!(both.devices, [0, 1], "budgets {budgets:?}");
+        assert!(both.reason.is_none(), "{:?}", both.reason);
+    }
+    // One device holds a copy and the other does not. The call runs on the one that
+    // does, wherever it stands in the offer, and says why the other is left out.
+    let mut wrong = Vec::new();
+    for budgets in [[40 * GIB, 10 * GIB], [10 * GIB, 40 * GIB]] {
+        let fits = budgets.iter().position(|&bytes| bytes == 40 * GIB).unwrap();
+        let order = budgets.map(|bytes| bytes / GIB);
+        match managed::select(&guided, &budgets, linked) {
+            Ok(chosen) if chosen.devices != [fits] => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: ran on devices {:?}, not on {:?}",
+                chosen.devices,
+                [fits]
+            )),
+            Ok(chosen) if chosen.reason.is_none() => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: left a device out and gave no reason"
+            )),
+            Ok(_) => {}
+            Err(refused) => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: refused a call that device {fits} \
+                 runs alone: {refused}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
 
