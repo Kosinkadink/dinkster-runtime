@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
     host_demand::WeightSpec,
+    managed::SampledLatent,
     flux::{
         is_guidance_distilled_flux1, simple_sample_schedule, FLUX1_LATENT_SCALE,
         FLUX1_LATENT_SHIFT, FLUX1_POOLED_DIM,
@@ -141,14 +142,15 @@ unsafe fn sample(
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
             let granted = granted?;
-            let running = h.execution.run_on_ranks(&granted)?;
+            let name = cstr_to_str(sampler)?;
+            let sampled = SampledLatent::Image { height, width };
+            let running = h.execution.run_sample(&granted, steps, name, sampled)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
             let mode = MultiGpuDiffusionMode::parse(strategy)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
-            let name = cstr_to_str(sampler)?;
             ensure!(
                 SamplerKind::default_sde_eta(name) == 0.0,
                 "Stochastic samplers require SDE settings"

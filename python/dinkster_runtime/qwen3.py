@@ -6,10 +6,14 @@ import json
 class Qwen3TextEncoder:
     """Keep the three asset grants with the resident decoder across graph runs."""
 
-    def __init__(self, *, weights, config, tokenizer, get_engine):
+    def __init__(self, *, weights, config, tokenizer, get_engine, authorize=None):
         from tokenizers import Tokenizer
 
         self._assets = (weights, config, tokenizer)
+        # Raises when the caller of a generation may not run this model. The encoder
+        # outlives the call that loaded it, so the loader's own check does not cover
+        # later callers.
+        self._authorize = authorize
         if json.loads(config.read_bytes()).get("model_type") != "qwen3":
             raise ValueError("Expected a Qwen3 text model")
         self.tokenizer = Tokenizer.from_buffer(tokenizer.read_bytes())
@@ -40,6 +44,8 @@ class Qwen3TextEncoder:
             raise ValueError("Qwen3 single-turn generation requires an empty model state")
         if mtp not in (True, False):
             raise ValueError("Qwen3 does not support an explicit MTP depth")
+        if self._authorize is not None:
+            self._authorize()
         # The loader can be a cache hit after a mount was revoked or edited.
         for asset in self._assets:
             asset.local_path()

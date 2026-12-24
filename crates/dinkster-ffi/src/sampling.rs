@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use dinkster_models::{
     host_demand::{H3ControlSpec, SamplingTraits, WeightSpec},
+    managed::SampledLatent,
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
@@ -501,7 +502,9 @@ unsafe fn sample_conditioned_av(
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
         let granted = granted?;
-        let running = h.execution.run_on_ranks(&granted)?;
+        let name = cstr_to_str(sampler)?;
+        let latent = SampledLatent::VideoAudio { video: [frames, height, width], audio_steps: audio_frames };
+        let running = h.execution.run_sample(&granted, steps, name, latent)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
@@ -515,7 +518,6 @@ unsafe fn sample_conditioned_av(
             .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
             .map(|tm| (tm.context_length, tm.context_overlap));
         let layers = window_layers(spec)?;
-        let name = cstr_to_str(sampler)?;
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,
             "Stochastic samplers require SDE settings"

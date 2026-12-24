@@ -25,6 +25,11 @@
 //! the grant it runs under before anything is copied or allocated for it
 //! (`ManagedGrant::authorize_use`), and one that hands over more is refused.
 //!
+//! A call that samples also declares the sample it draws: its steps and sampler, which
+//! the admission reserved timestep rows for, and the latent it starts from, which its
+//! devices were chosen for. A sampling call under the grant draws that sample and no
+//! other (`ManagedGrant::authorize_sample`), and one whose call declared none is refused.
+//!
 //! A diffusion family takes part by naming its admitted kind in `diffusion_family`,
 //! stating what it holds in `family_declaration` and implementing `ManagedResources` on
 //! its unified model. A family that has done none of these cannot be named in a grant,
@@ -39,6 +44,9 @@ use crate::unified::{
 use anyhow::{ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::SamplerKind;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -136,10 +144,62 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// What one call was admitted with: the weights it declared, the number of devices it
-/// was admitted for and the devices it has been assigned since.
+/// The steps and sampler of a sampling call, as its caller names them.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeclaredSchedule {
+    pub steps: usize,
+    pub sampler: String,
+}
+
+/// The latent a sampling call starts from, as its caller describes it: the shape of its
+/// one tensor, or the shape of each of its streams by role.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum DeclaredLatent {
+    Tensor(Vec<usize>),
+    Streams(BTreeMap<String, Vec<usize>>),
+}
+
+/// What a call declared of the sample it draws. A call that samples nothing declares
+/// neither part.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DeclaredSample {
+    pub schedule: Option<DeclaredSchedule>,
+    pub latent: Option<DeclaredLatent>,
+}
+
+/// The latent a sampling call hands its sampler, in the terms its family samples in.
+#[derive(Clone, Copy, Debug)]
+pub enum SampledLatent {
+    /// One image latent of this height and width. The sampler replaces every value of
+    /// it, so its channel count is the model's and no part of what the call hands over.
+    Image { height: usize, width: usize },
+    /// MiniMax H3 video of `[frames, height, width]` with this many steps of audio.
+    VideoAudio { video: [usize; 3], audio_steps: usize },
+}
+
+impl DeclaredLatent {
+    /// Whether this describes the latent a call hands its sampler.
+    fn is(&self, sampled: SampledLatent) -> bool {
+        match (self, sampled) {
+            (Self::Tensor(shape), SampledLatent::Image { height, width }) => {
+                matches!(shape[..], [1, _, h, w] if (h, w) == (height, width))
+            }
+            (Self::Streams(streams), SampledLatent::VideoAudio { video: [frames, height, width], audio_steps }) => {
+                streams.len() == 2
+                    && streams.get("video").is_some_and(|video| video[..] == [1, 24, frames, height, width])
+                    && streams.get("audio").is_some_and(|audio| audio[..] == [1, 32, 2, audio_steps])
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What one call was admitted with: the weights it declared, the sample it declared, the
+/// number of devices it was admitted for and the devices it has been assigned since.
 pub struct ManagedGrant {
     weights: Vec<WeightSpec>,
+    sample: DeclaredSample,
     ranks: usize,
     state: Mutex<State>,
     /// Signalled when a call running under the grant returns.
@@ -186,6 +246,7 @@ impl ManagedGrant {
     pub fn new(weights: Vec<WeightSpec>, ranks: usize) -> Self {
         Self {
             weights,
+            sample: DeclaredSample::default(),
             ranks,
             state: Mutex::new(State {
                 live: true,
@@ -195,6 +256,12 @@ impl ManagedGrant {
             }),
             returned: Condvar::new(),
         }
+    }
+
+    /// The grant for a call that also declared `sample`.
+    pub fn sampling(mut self, sample: DeclaredSample) -> Self {
+        self.sample = sample;
+        self
     }
 
     pub fn is_live(&self) -> bool {
@@ -322,6 +389,35 @@ impl ManagedGrant {
         Err(refusal.unwrap_or_else(|| {
             anyhow::anyhow!("The call did not declare {} as {role}", path.display())
         }))
+    }
+
+    /// Checks that the live grant declared the sample a call is about to draw: `steps`
+    /// steps of a sampler of the kind of `sampler`, from `latent`. The admission
+    /// reserved the timestep rows of the declared schedule and the call's devices were
+    /// chosen for the declared latent, so another sample is refused here, before
+    /// anything is copied or allocated for it. So is any sample under a grant whose call
+    /// declared no schedule or no latent.
+    pub fn authorize_sample(&self, steps: usize, sampler: &str, latent: SampledLatent) -> Result<()> {
+        self.ensure_live()?;
+        let schedule = self.sample.schedule.as_ref().context(
+            "The call declared no sampling schedule, so no sample is drawn under its grant",
+        )?;
+        // Samplers of one kind ask for the same rows, whichever name they are called by.
+        let same_kind = SamplerKind::from_name(&schedule.sampler)? == SamplerKind::from_name(sampler)?;
+        ensure!(
+            schedule.steps == steps && same_kind,
+            "The call declared {} steps of {} and samples {steps} steps of {sampler}",
+            schedule.steps,
+            schedule.sampler
+        );
+        let declared = self.sample.latent.as_ref().context(
+            "The call declared no latent to sample from, so no sample is drawn under its grant",
+        )?;
+        ensure!(
+            declared.is(latent),
+            "The call declared a sample from {declared:?} and samples from {latent:?}"
+        );
+        Ok(())
     }
 
     /// `authorize` for diffusion weights whose checkpoint header says they are `found`.
@@ -516,6 +612,34 @@ pub fn verify_declaration(family: &str, declaration: Option<&Declaration>) -> Re
     Ok(())
 }
 
+/// `verify_declaration` for weights whose checkpoint gives the host layout `layout`.
+/// Also refuses a statement the layout contradicts: that the family keeps no weights on
+/// the host when the layout keeps some there, or no adapter factors when it counts the
+/// factors of adapters the call attaches. Memory stated absent has no owner to answer
+/// for it. The layout is read from checkpoint headers, so this too reads no model and
+/// refuses a load before a weight is read.
+pub fn verify_declaration_for(
+    family: &str,
+    declaration: Option<&Declaration>,
+    layout: &HostDemand,
+) -> Result<()> {
+    verify_declaration(family, declaration)?;
+    let Some(declaration) = declaration else { return Ok(()) };
+    for (resource, stated, bytes) in [
+        ("weights on the host", &declaration.host_weights, layout.total),
+        ("adapter factors", &declaration.adapter_factors, layout.factors),
+    ] {
+        if let Declared::Absent(reason) = stated {
+            ensure!(
+                bytes == 0,
+                "{family} states that it keeps no {resource} ({reason}) and the layout of its \
+                 checkpoint keeps {bytes} bytes of them"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a loaded model that does not hold what its family stated in `declaration`:
 /// it has to be a port, name an owner for the host weights the family holds, and hold
 /// nothing the family said it does not.
@@ -543,8 +667,9 @@ pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration
 /// Loads the diffusion checkpoint the call running as `grant` declared onto devices it
 /// was assigned, with the adapters it declared. Nothing is read beyond the checkpoint's
 /// header before the grant has authorized the load and the family has stated what it
-/// holds. A model that does not hold what its family stated is dropped, and so is one
-/// whose ranks do not all hold the same host weights.
+/// holds, in keeping with the layout those headers give. A model that does not hold
+/// what its family stated is dropped, and so is one whose ranks do not all hold the same
+/// host weights.
 pub fn spawn_diffusion(
     grant: &Running,
     backends: Vec<Arc<CudaBackend>>,
@@ -563,6 +688,9 @@ pub fn spawn_diffusion(
         _ => adapters_within(&[], &attached)?,
     }
     let declaration = family_declaration(found).context("The family states what it holds")?;
+    // The layout the admission counted, from the same headers: what the family states
+    // absent has to be absent from it.
+    verify_declaration_for(found.as_str(), Some(&declaration), &declared.demand(None)?)?;
     let mut engine =
         UniversalMultiGpuEngine::spawn_on_backends(backends, path)?.with_static_loras(adapters)?;
     engine.check_models(|model| verify_declarations(model, &declaration))?;
