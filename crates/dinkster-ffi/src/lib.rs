@@ -83,12 +83,13 @@ pub struct DkBackendHandle {
     pub backend: Arc<CudaBackend>,
 }
 
-/// The backend behind a handle, for a load that carries no grant. A backend that managed
-/// execution has been given refuses it: the load runs under the call's grant
-/// (`managed`), or on a backend opened for it.
+/// The backend behind a handle, for a load that carries no grant. The load claims the
+/// backend: managed execution cannot be given it afterwards, and a backend managed
+/// execution already has refuses the load, which has to run under the call's grant
+/// (`managed`) or on a backend opened for it.
 unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Arc<CudaBackend>> {
     let backend = &handle.as_ref().context("Null DkBackendHandle")?.backend;
-    if backend.is_managed() {
+    if !backend.claim_ungranted() {
         bail!(
             "Device {} is under managed execution: this load carries no grant",
             backend.device_ordinal()
@@ -2408,7 +2409,7 @@ pub unsafe extern "C" fn dk_vae_decode_device(
         let z_dt = dtype_from_ffi_code(z_dtype_code)?;
         let out_dt = dtype_from_ffi_code(out_dtype_code)?;
         let handle = &mut *h;
-        handle.execution.grant()?;
+        let _running = handle.execution.run()?;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
         handle
@@ -2440,7 +2441,7 @@ pub unsafe extern "C" fn dk_vae_encode_host_f32(
             bail!("Null pointer passed to dk_vae_encode_host_f32");
         }
         let img = std::slice::from_raw_parts(img_nchw_ptr, n * 3 * h_img * w_img);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let lat = (*h).engine.encode_nchw_f32(img, n, h_img, w_img)?;
         std::ptr::copy_nonoverlapping(lat.as_ptr(), out_lat_ptr, lat.len());
         Ok(())
@@ -3727,7 +3728,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
         }
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let enc = (*h).engine.encode(ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
@@ -3779,7 +3780,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
             bail!("Null pointer in dk_qwen3vl_encoder_encode_images");
         }
         let handle = &mut *h;
-        handle.execution.grant_vision_tower(&handle.ckpt, &handle.backend)?;
+        let _running = handle.execution.run_vision_tower(&handle.ckpt, &handle.backend)?;
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let index = std::slice::from_raw_parts(image_index_ptr, num_images);
@@ -3844,7 +3845,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
         }
         let ids = std::slice::from_raw_parts(prefix_ids_ptr, prefix_len);
         let tags = std::slice::from_raw_parts(prefix_tags_ptr, prefix_len);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let cache = (*h).engine.cache_prefix(ids, tags)?;
         Ok(DkQwen3VlPrefixHandle { cache })
     })();
@@ -3885,7 +3886,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
         }
         let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
         let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let enc = (*h)
             .engine
             .encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
@@ -3944,6 +3945,8 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
         }
+        // Returning weights to the device takes model memory, so it needs the grant.
+        let _running = (*h).execution.run()?;
         let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
         if !out_mapped_bytes.is_null() {
             *out_mapped_bytes = mapped;
@@ -4017,7 +4020,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
             bail!("dk_minimax_audio_vae_decode_f32 latent len {latent_len} != 64 * {t_aud}");
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let dec = (*h).decoder.decode(latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
@@ -4180,7 +4183,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
@@ -4236,7 +4239,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
             bail!("Null pointer in dk_minimax_video_vae_encode_f32");
         }
         let handle = &mut *h;
-        handle.execution.grant_frame_encoder(&handle.ckpt, &handle.backend)?;
+        let _running = handle.execution.run_frame_encoder(&handle.ckpt, &handle.backend)?;
         if handle.encoder.is_none() {
             handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
         }
@@ -5437,7 +5440,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let enc = (*h).engine.encode_with_context(&mut ctx, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
@@ -5651,7 +5654,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         let dec = (*h).decoder.decode_with_context(&mut ctx, latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
@@ -5694,7 +5697,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).execution.grant()?;
+        let _running = (*h).execution.run()?;
         (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())

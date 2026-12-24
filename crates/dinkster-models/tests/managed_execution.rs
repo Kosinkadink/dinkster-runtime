@@ -5,7 +5,10 @@ use anyhow::Result;
 use dinkster_hal::pool::ManagedGrantRequired;
 use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
 use dinkster_models::host_demand::{H3ControlSpec, WeightSpec};
-use dinkster_models::managed::{verify_declarations, Declared, ManagedGrant, ManagedResources};
+use dinkster_models::managed::{
+    family_declaration, verify_declaration, verify_declarations, Declaration, Declared,
+    ManagedGrant, ManagedResources,
+};
 use dinkster_models::unified::{
     DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
 };
@@ -15,7 +18,8 @@ use dinkster_nn::shared_host::SharedHostWeights;
 use dinkster_nn::window_plan::{FamilyMediaDescriptor, WindowPlanLayer};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 const MIB: usize = 1 << 20;
 
@@ -138,7 +142,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     let (managed, ungranted) = (backend(), backend());
     let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     grant.assign_device(&managed).unwrap();
-    drop(VmmAllocation::alloc(&managed, MIB).unwrap());
+    let kept = VmmAllocation::alloc(&managed, MIB).unwrap();
 
     grant.close();
     let devices = std::slice::from_ref(&managed);
@@ -154,6 +158,9 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     let refused = VmmAllocation::alloc(&managed, MIB).map(drop).unwrap_err();
     assert!(refused.downcast_ref::<ManagedGrantRequired>().is_some(), "{refused}");
     assert_eq!(managed.pool().stats().held_bytes(), held);
+    // Giving memory back needs no grant.
+    drop(kept);
+    assert!(managed.pool().stats().held_bytes() < held);
     // A backend no grant was ever given still serves the ungranted API.
     drop(VmmAllocation::alloc(&ungranted, MIB).unwrap());
 
@@ -161,6 +168,90 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     let next = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     next.assign_device(&managed).unwrap();
     drop(VmmAllocation::alloc(&managed, MIB).unwrap());
+}
+
+#[test]
+fn a_grant_that_has_closed_authorizes_nothing_while_another_is_live_on_its_device() {
+    let _device = dinkster_hal::device_test_guard();
+    let device = backend();
+    let devices = std::slice::from_ref(&device);
+    let grant = |path| {
+        let grant = Arc::new(ManagedGrant::new(vec![flux(path)], 1));
+        grant.assign_device(&device).unwrap();
+        grant
+    };
+    let (first, second) = (grant("first.safetensors"), grant("second.safetensors"));
+    first.close();
+    // The device still takes model memory, for the second call. That is no authority
+    // for the first: it starts no call and authorizes no load.
+    assert!(device.has_live_grant());
+    assert!(first.run().is_err());
+    assert!(first.authorize("weights", Path::new("first.safetensors"), devices, is_flux).is_err());
+    assert!(first.ensure_assigned(devices).is_err());
+    // Nor does the second call's grant cover what only the first declared.
+    let running = second.run().unwrap();
+    assert!(running.authorize("weights", Path::new("first.safetensors"), devices, is_flux).is_err());
+    assert!(running.authorize("weights", Path::new("second.safetensors"), devices, is_flux).is_ok());
+    drop(running);
+    second.close();
+    assert!(!device.has_live_grant());
+}
+
+#[test]
+fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
+    let _device = dinkster_hal::device_test_guard();
+    let device = backend();
+    let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    grant.assign_device(&device).unwrap();
+    let running = grant.run().unwrap();
+
+    let (closed, waited) = mpsc::channel();
+    let closing = {
+        let grant = Arc::clone(&grant);
+        std::thread::spawn(move || {
+            grant.close();
+            closed.send(()).unwrap();
+        })
+    };
+    while grant.is_live() {
+        std::thread::yield_now();
+    }
+    // From the moment it is closed the grant starts no call and authorizes no load.
+    assert!(grant.run().is_err());
+    assert!(grant.assign_device(&device).is_err());
+    // The call that was already running keeps its device until it returns.
+    assert!(waited.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(device.has_live_grant());
+    drop(VmmAllocation::alloc(&device, MIB).unwrap());
+
+    drop(running);
+    waited.recv_timeout(Duration::from_secs(30)).unwrap();
+    closing.join().unwrap();
+    assert!(!device.has_live_grant());
+    assert!(VmmAllocation::alloc(&device, MIB).is_err());
+}
+
+#[test]
+fn a_backend_serves_loads_without_a_grant_or_managed_execution_and_never_both() {
+    let _device = dinkster_hal::device_test_guard();
+    // A backend that has loaded a model without a grant is never given to a call, so
+    // that model cannot run on a call's authority.
+    let ungranted = backend();
+    assert!(ungranted.claim_ungranted());
+    let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
+    let refused = grant.assign_device(&ungranted).unwrap_err();
+    assert!(refused.to_string().contains("loaded without a grant"), "{refused}");
+    assert!(!ungranted.is_managed() && !ungranted.has_live_grant());
+    assert!(grant.ensure_assigned(std::slice::from_ref(&ungranted)).is_err());
+    drop(VmmAllocation::alloc(&ungranted, MIB).unwrap());
+
+    // A backend a call was given refuses loads without a grant from then on, also after
+    // the grant has closed.
+    let managed = backend();
+    grant.assign_device(&managed).unwrap();
+    assert!(!managed.claim_ungranted());
+    grant.close();
+    assert!(!managed.claim_ungranted());
 }
 
 /// A diffusion model that runs nothing, with whatever a port chose to declare.
@@ -176,7 +267,19 @@ struct Stated {
     owner: Arc<SharedHostWeights>,
 }
 
+/// What `Port` states as a family: it holds host weights and loads no adapters.
+fn port_declaration() -> Declaration {
+    Declaration {
+        host_weights: Declared::Present(()),
+        adapter_factors: Declared::Absent("this port loads no adapters"),
+        idle_workspace: Declared::Present(()),
+    }
+}
+
 impl ManagedResources for Port {
+    fn declaration() -> Declaration {
+        port_declaration()
+    }
     fn host_weights(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>> {
         (self.declares.as_ref().unwrap().host_weights)(self)
     }
@@ -278,7 +381,37 @@ impl DiffusionModel for Port {
 }
 
 #[test]
-fn a_family_that_declares_nothing_is_refused_and_a_port_that_states_its_resources_is_accepted() {
+fn a_family_states_what_it_holds_before_a_weight_is_read() {
+    // The two ported families state it. Every other family states nothing, and a load
+    // is refused on that alone.
+    for family in [DiffusionFamilyKind::Flux1, DiffusionFamilyKind::MiniMaxH3] {
+        verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap();
+    }
+    for family in [
+        DiffusionFamilyKind::Flux2,
+        DiffusionFamilyKind::Chroma,
+        DiffusionFamilyKind::Wan,
+        DiffusionFamilyKind::Ltx2,
+        DiffusionFamilyKind::ConvUNet,
+    ] {
+        let refused =
+            verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap_err();
+        assert!(refused.to_string().contains("has not been ported to managed execution"), "{refused}");
+    }
+    // Saying a resource is absent without a reason is the omission, stated.
+    verify_declaration("port", Some(&port_declaration())).unwrap();
+    for unexplained in [
+        Declaration { host_weights: Declared::Absent(" "), ..port_declaration() },
+        Declaration { adapter_factors: Declared::Absent(""), ..port_declaration() },
+        Declaration { idle_workspace: Declared::Absent(""), ..port_declaration() },
+    ] {
+        let refused = verify_declaration("port", Some(&unexplained)).unwrap_err();
+        assert!(refused.to_string().contains("without saying why"), "{refused}");
+    }
+}
+
+#[test]
+fn a_loaded_model_has_to_hold_what_its_family_stated() {
     let _device = dinkster_hal::device_test_guard();
     let port = |declares: Option<fn(&Port) -> Declared<Vec<Arc<dyn HostWeightOwner>>>>| Port {
         backend: backend(),
@@ -289,31 +422,37 @@ fn a_family_that_declares_nothing_is_refused_and_a_port_that_states_its_resource
         }),
         left_idle: 0,
     };
+    let stated = port_declaration();
 
-    // An unported family inherits `None`: the engine reads no owners from it, and a
+    // An unported model inherits `None`: the engine reads no owners from it, and a
     // managed load refuses it by name.
     let mut unported = port(None);
-    let refused = verify_declarations(&unported).unwrap_err();
+    let refused = verify_declarations(&unported, &stated).unwrap_err();
     assert!(refused.to_string().contains("wan has not been ported to managed execution"), "{refused}");
     assert!(unported.host_weight_owners().is_empty());
     DiffusionModel::leave_workspace_idle(&mut unported);
     assert_eq!(unported.left_idle, 0);
 
-    // Saying "I hold host weights" and naming none is the omission, stated.
+    // The family stated host weights: a model that names no owner, or says it has
+    // none, does not hold them.
     let nameless = port(Some(|_| Declared::Present(Vec::new())));
-    assert!(verify_declarations(&nameless).is_err());
-    let unexplained = port(Some(|_| Declared::Absent(" ")));
-    assert!(verify_declarations(&unexplained).is_err());
-
-    // A port with nothing on the host says so, and one with weights names their owner.
+    assert!(verify_declarations(&nameless, &stated).is_err());
     let hostless = port(Some(|_| Declared::Absent("every weight is generated on the device")));
-    verify_declarations(&hostless).unwrap();
+    let refused = verify_declarations(&hostless, &stated).unwrap_err();
+    assert!(refused.to_string().contains("does not hold the host weights it declared"), "{refused}");
+    // A family that stated none is held to that too.
+    let none_stated = Declaration {
+        host_weights: Declared::Absent("every weight is generated on the device"),
+        ..port_declaration()
+    };
+    verify_declarations(&hostless, &none_stated).unwrap();
     assert!(hostless.host_weight_owners().is_empty());
 
     let mut owning = port(Some(|port| {
         Declared::Present(vec![port.declares.as_ref().unwrap().owner.clone() as Arc<dyn HostWeightOwner>])
     }));
-    verify_declarations(&owning).unwrap();
+    verify_declarations(&owning, &stated).unwrap();
+    assert!(verify_declarations(&owning, &none_stated).is_err());
     // What the port declared is what the engine hands an admission and calls between samples.
     let owners = owning.host_weight_owners();
     let declared: Arc<dyn HostWeightOwner> = owning.declares.as_ref().unwrap().owner.clone();

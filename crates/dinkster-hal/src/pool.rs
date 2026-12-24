@@ -929,7 +929,11 @@ impl PhysicalVmmPool {
     }
 
     /// Refuses memory for a model on a managed backend while none of its grants is live.
-    /// The backend's own library workspace is not a model's memory and is never refused.
+    /// This only stops a model once every grant on the backend has closed. It cannot tell
+    /// which grant a request is made for, so it is not what authorizes one: each call is
+    /// checked against its own grant where it enters, and holds that grant until it
+    /// returns. Freeing, parking and reclaiming memory are never refused, and neither is
+    /// the backend's own library workspace, which is not a model's memory.
     fn require_grant(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<()> {
         if usage != PoolUse::Library && be.is_managed() && !be.has_live_grant() {
             return Err(ManagedGrantRequired {

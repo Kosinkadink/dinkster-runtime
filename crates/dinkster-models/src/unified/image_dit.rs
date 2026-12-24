@@ -148,12 +148,24 @@ impl ParkableStage for UnifiedFluxModel {
     }
 }
 
+impl UnifiedFluxModel {
+    const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
+}
+
 impl ManagedResources for UnifiedFluxModel {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent(Self::NO_ADAPTERS),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
     fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Present(self.engine.host_weight_owners())
     }
     fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
-        Declared::Absent("Flux loads no static adapters through the unified engine")
+        Declared::Absent(Self::NO_ADAPTERS)
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
         self.engine.leave_workspace_idle();
