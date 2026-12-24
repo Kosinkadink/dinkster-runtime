@@ -25,6 +25,7 @@ use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_nn::streamer::BlockStreamer;
 use dinkster_nn::window_plan::{FamilyMediaDescriptor, WindowPlanLayer};
 use dinkster_nn::BlobSink;
+use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,6 +84,73 @@ mod managed {
     /// stays on the host.
     pub fn row_store(_backend: &Arc<CudaBackend>, _grant: &Grant) -> Option<Box<dyn RowStore>> {
         None
+    }
+
+    /// What a call asks of the devices it may run on. Nothing in it names a model family.
+    /// Context windows are left out: a window plan is compiled from one family's media
+    /// descriptor before the runtime decides anything.
+    pub struct Workload {
+        pub requested: MultiGpuDiffusionMode,
+        /// Attention heads, which a sequence split divides among devices.
+        pub heads: usize,
+        /// Runs with control inputs.
+        pub controlled: bool,
+        pub cfg: f32,
+        /// Device bytes the smallest layout of one rank needs.
+        pub rank_bytes: usize,
+    }
+
+    /// How a call is spread over devices.
+    pub struct Selection {
+        pub mode: MultiGpuDiffusionMode,
+        pub ranks: usize,
+        /// Why the call got another mode than it asked for, or fewer devices than it
+        /// was offered. `None`: the runtime gives no reason.
+        pub reason: Option<String>,
+    }
+
+    /// Decides how `workload` runs on devices of the given budgets, the first of them
+    /// first, where `access(a, b)` says device `a` reads device `b`'s memory directly.
+    /// Composed as `dk_h3_sampling_ranks_v2` composes the two shared functions, which
+    /// take no budget and return no reason.
+    pub fn select(
+        workload: &Workload,
+        budgets: &[usize],
+        access: impl Fn(usize, usize) -> bool,
+    ) -> Result<Selection> {
+        // The shared functions are told how many devices there are, and nothing of
+        // their budgets or of what a rank needs.
+        let _ = workload.rank_bytes;
+        let (mode, offered) = dinkster_models::unified::preferred_sequence_split(
+            workload.requested,
+            budgets.len(),
+            workload.heads,
+            false,
+            workload.controlled,
+            access,
+        );
+        let ranks = if mode.is_sequence() {
+            offered
+        } else {
+            dinkster_models::unified::automatic_ranks(
+                None,
+                1,
+                workload.cfg,
+                workload.cfg != 1.0,
+                offered,
+            )?
+        };
+        Ok(Selection {
+            mode,
+            ranks,
+            reason: None,
+        })
+    }
+
+    /// The owners that answer for the host weights of a group of ranks. The engine takes
+    /// the first rank's list for the whole group when it starts one.
+    pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Vec<Arc<dyn HostWeightOwner>> {
+        ranks[0].host_weight_owners()
     }
 
     /// Loads a port for the call `grant` admitted.
@@ -1873,5 +1941,217 @@ fn valid_port_with_row_caches_keeps_rows_only_in_optional_room_and_runs_the_same
         grant.end();
         assert_eq!(held(&backend), before, "after room for {room} bytes");
     }
+    Ok(())
+}
+
+const GIB: usize = 1 << 30;
+
+fn workload(requested: MultiGpuDiffusionMode, heads: usize) -> managed::Workload {
+    managed::Workload {
+        requested,
+        heads,
+        controlled: false,
+        cfg: 1.0,
+        rank_bytes: GIB,
+    }
+}
+
+#[test]
+fn selection_follows_the_workload_and_the_devices_whatever_the_family() -> Result<()> {
+    use MultiGpuDiffusionMode::{Auto, Ring, Sequence};
+    let linked = |_: usize, _: usize| true;
+    let ring = Ring { fp8: false };
+
+    // A sequence split divides heads evenly, so it takes the most devices that divide
+    // them, up to the eight a group can hold. Two workloads that differ in nothing but
+    // their heads, as two families do, get what their heads allow.
+    for (heads, by_count) in [
+        (24, [1, 2, 3, 4, 4, 6, 6, 8, 8]),
+        (16, [1, 2, 2, 4, 4, 4, 4, 8, 8]),
+    ] {
+        for (devices, ranks) in (1..).zip(by_count) {
+            let chosen =
+                managed::select(&workload(Sequence, heads), &vec![8 * GIB; devices], linked)?;
+            assert_eq!(
+                (chosen.mode, chosen.ranks),
+                (if devices == 1 { Auto } else { Sequence }, ranks),
+                "{heads} heads on {devices} devices"
+            );
+        }
+    }
+    // A ring splits tokens, so it takes every device whatever the heads.
+    for (devices, ranks) in (1..).zip([1, 2, 3, 4, 5, 6, 7, 8, 8]) {
+        let chosen = managed::select(&workload(ring, 16), &vec![8 * GIB; devices], linked)?;
+        assert_eq!(
+            (chosen.mode, chosen.ranks),
+            (if devices == 1 { Auto } else { ring }, ranks),
+            "a ring on {devices} devices"
+        );
+    }
+
+    // A sequence split stops at the first device that lacks a direct link with one
+    // before it, in either direction.
+    let four = [8 * GIB; 4];
+    for unlinked in [(2, 0), (0, 2), (1, 2)] {
+        let access = |a: usize, b: usize| (a, b) != unlinked;
+        let chosen = managed::select(&workload(Sequence, 24), &four, access)?;
+        assert_eq!(
+            (chosen.mode, chosen.ranks),
+            (Sequence, 2),
+            "without {unlinked:?}"
+        );
+    }
+    // With no link to the first device there is no split, and guidance takes a second
+    // device when there is guidance to split.
+    let access = |a: usize, b: usize| a.min(b) != 0 || a == b;
+    let plain = managed::select(&workload(Sequence, 24), &four, access)?;
+    assert_eq!((plain.mode, plain.ranks), (Auto, 1));
+    let guided = managed::Workload {
+        cfg: 4.0,
+        ..workload(Sequence, 24)
+    };
+    let chosen = managed::select(&guided, &four, access)?;
+    assert_eq!((chosen.mode, chosen.ranks), (Auto, 2));
+    // Controls rule a sequence split out, and guidance still takes its second device.
+    let controlled = managed::Workload {
+        controlled: true,
+        ..guided
+    };
+    let chosen = managed::select(&controlled, &four, linked)?;
+    assert_eq!((chosen.mode, chosen.ranks), (Auto, 2));
+    Ok(())
+}
+
+#[test]
+fn selection_that_gives_less_than_was_asked_or_offered_says_why() -> Result<()> {
+    use MultiGpuDiffusionMode::Sequence;
+    let linked = |_: usize, _: usize| true;
+    let guided = managed::Workload {
+        cfg: 4.0,
+        ..workload(Sequence, 24)
+    };
+    let three = [8 * GIB; 3];
+    let cases: [(&str, managed::Selection); 5] = [
+        (
+            "16 heads do not divide among 3 devices",
+            managed::select(&workload(Sequence, 16), &three, linked)?,
+        ),
+        (
+            "the third device has no direct link with the first",
+            managed::select(&workload(Sequence, 24), &three, |a, b| (a, b) != (2, 0))?,
+        ),
+        (
+            "controls rule out the sequence split that was asked for",
+            managed::select(
+                &managed::Workload {
+                    controlled: true,
+                    ..workload(Sequence, 24)
+                },
+                &three,
+                linked,
+            )?,
+        ),
+        (
+            "guidance splits two ways and 3 devices were offered",
+            managed::select(
+                &managed::Workload {
+                    requested: MultiGpuDiffusionMode::Auto,
+                    ..guided
+                },
+                &three,
+                linked,
+            )?,
+        ),
+        (
+            "nothing to split without guidance on 3 devices",
+            managed::select(&workload(MultiGpuDiffusionMode::Auto, 24), &three, linked)?,
+        ),
+    ];
+    // Each of these ran on fewer devices than it was offered.
+    assert_eq!(
+        cases
+            .iter()
+            .map(|(_, chosen)| chosen.ranks)
+            .collect::<Vec<_>>(),
+        [2, 2, 1, 2, 1]
+    );
+    let silent: Vec<&str> = cases
+        .iter()
+        .filter(|(_, chosen)| chosen.reason.is_none())
+        .map(|(why, _)| *why)
+        .collect();
+    assert!(
+        silent.is_empty(),
+        "the runtime chose fewer devices and gave no reason when: {silent:#?}"
+    );
+    // Different causes are told apart.
+    let mut reasons: Vec<&str> = cases
+        .iter()
+        .filter_map(|(_, chosen)| chosen.reason.as_deref())
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    assert_eq!(reasons.len(), cases.len(), "{reasons:#?}");
+    Ok(())
+}
+
+#[test]
+fn selection_does_not_count_a_device_too_small_for_a_rank() -> Result<()> {
+    let linked = |_: usize, _: usize| true;
+    let guided = managed::Workload {
+        cfg: 4.0,
+        ..workload(MultiGpuDiffusionMode::Auto, 24)
+    };
+    // Two devices with room for a rank each: both are used.
+    let even = managed::select(&guided, &[8 * GIB, 8 * GIB], linked)?;
+    assert_eq!(even.ranks, 2);
+    // The second device cannot hold the smallest layout of a rank. The call runs on the
+    // first alone and says why, or is refused; it is not given a rank that cannot load.
+    match managed::select(&guided, &[8 * GIB, GIB / 4], linked) {
+        Err(_) => {}
+        Ok(uneven) => {
+            assert_eq!(
+                uneven.ranks,
+                1,
+                "a rank of {GIB} bytes was placed on a device with a budget of {} bytes",
+                GIB / 4
+            );
+            assert!(uneven.reason.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let base = Checkpoint::write("ranks-base", &UNEVEN);
+    let adapter = Checkpoint::write("ranks-adapter", &[MIB / 4; 5]);
+    let (first, second) = (cpu(64 * MIB), cpu(64 * MIB));
+    let host = HostRamPool::global();
+    let before = host.stats().held_host_bytes;
+    let grant = managed::admit(&first, base.weight_bytes() + adapter.weight_bytes());
+
+    // Two ranks on the same weights. The second also holds weights the first does not.
+    let rank0 = SyntheticPort::load(&first, &base, "valid.ranks", &[], Fault::None)?;
+    let shared = host.stats().held_host_bytes - before;
+    let rank1 = SyntheticPort::load(&second, &base, "valid.ranks", &[], Fault::None)?
+        .with_adapter(&adapter, "valid.ranks-adapter")?;
+    let held_by_group = host.stats().held_host_bytes - before;
+    assert!(held_by_group > shared);
+
+    // The shared weights are held once and both ranks name the same owner for them.
+    let both: Vec<_> = rank0.owners().into_iter().chain(rank1.owners()).collect();
+    assert_eq!(owned_once(&both), held_by_group);
+    // Whoever answers for the group answers for all of it.
+    let named = owned_once(&managed::group_owners(&[&rank0, &rank1]));
+    assert_eq!(
+        named,
+        held_by_group,
+        "the group's owners answer for {named} of the {held_by_group} host bytes its ranks hold; \
+         {} bytes on the second rank have no owner in the list",
+        held_by_group - named
+    );
+    drop(grant);
     Ok(())
 }
