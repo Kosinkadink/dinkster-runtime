@@ -132,6 +132,18 @@ fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg(
             ("window", 2, "context windows take precedence".into())
         );
     }
+
+    // Sharing predictions or windows needs no link between the GPUs, with or without
+    // a sequence split in the model.
+    let apart = |_, _| false;
+    for heads in [None, H3_HEADS] {
+        assert_eq!(chosen(&request("auto", heads, 2.0), 2, None, apart), ("guidance", 2, String::new()));
+    }
+    assert_eq!(
+        chosen(&request("ring", None, 2.0), 2, None, apart),
+        ("guidance", 2, "this model has no sequence split".into())
+    );
+    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, None, apart), ("window", 2, String::new()));
 }
 
 #[test]
