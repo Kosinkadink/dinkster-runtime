@@ -962,11 +962,10 @@ impl Census {
         handles
     }
 
-    /// Exports that take a managed handle: name, file, line, the handle, and whether the
+    /// Exports that take one of `handles`: name, file, line, the handle, and whether the
     /// export answers to a grant. It does when it takes the number of one, or when its
     /// body or a function of its crate that the body calls holds a check.
-    fn exports_on_managed_handles(&self) -> Vec<(String, String, usize, String, bool)> {
-        let handles = self.managed_handles();
+    fn exports_on(&self, handles: &BTreeSet<String>) -> Vec<(String, String, usize, String, bool)> {
         let mut found = Vec::new();
         for krate in PORT_CRATES {
             let files: Vec<&SourceFile> = self
@@ -1008,10 +1007,14 @@ impl Census {
         found
     }
 
-    /// Exports on a managed handle that answer to no grant and are not named in
+    /// Exports on one of `handles` that answer to no grant and are not named in
     /// `no_memory`, and the names in `no_memory` that are no such export.
-    fn ungoverned_exports(&self, no_memory: &[(&str, &[&str])]) -> Vec<Finding> {
-        let exports = self.exports_on_managed_handles();
+    fn ungoverned_exports(
+        &self,
+        handles: &BTreeSet<String>,
+        no_memory: &[(&str, &[&str])],
+    ) -> Vec<Finding> {
+        let exports = self.exports_on(handles);
         let named: BTreeSet<&str> = no_memory
             .iter()
             .flat_map(|(_, names)| names.iter().copied())
@@ -1338,7 +1341,8 @@ fn an_export_the_acceptance_tests_do_not_name_is_reported() {
 /// refuses is seen by calling it, in `managed_acceptance.rs`.
 #[test]
 fn every_export_on_a_managed_handle_answers_to_a_grant_or_is_named_as_taking_no_model_memory() {
-    let findings = census().ungoverned_exports(TAKES_NO_MODEL_MEMORY);
+    let census = census();
+    let findings = census.ungoverned_exports(&census.managed_handles(), TAKES_NO_MODEL_MEMORY);
     assert!(findings.is_empty(), "{}", report(&findings));
 }
 
@@ -1354,7 +1358,7 @@ fn the_census_reads_the_handles_managed_loads_return_and_the_exports_that_take_t
     }
     // The backend a load is given is not what it leaves loaded.
     assert!(!handles.contains("DkBackendHandle"), "{handles:?}");
-    let exports = census.exports_on_managed_handles();
+    let exports = census.exports_on(&handles);
     let answers = |name: &str| {
         exports
             .iter()
@@ -1722,11 +1726,9 @@ fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_
     let file = "crates/dinkster-ffi/src/new_family.rs";
     tree.write(file, EXPORTS_ON_A_MANAGED_HANDLE);
     let census = tree.census(&[]);
-    assert_eq!(
-        census.managed_handles().into_iter().collect::<Vec<_>>(),
-        ["DkNewFamilyHandle"]
-    );
-    let exports = census.exports_on_managed_handles();
+    let handles = census.managed_handles();
+    assert_eq!(handles.iter().collect::<Vec<_>>(), ["DkNewFamilyHandle"]);
+    let exports = census.exports_on(&handles);
     let of_kind = |answers: bool| -> Vec<&str> {
         exports
             .iter()
@@ -1756,7 +1758,7 @@ fn an_export_on_a_managed_handle_is_reported_unless_it_answers_to_a_grant_or_is_
     );
     let whats = |no_memory: &[(&str, &[&str])]| -> Vec<(String, usize, String)> {
         census
-            .ungoverned_exports(no_memory)
+            .ungoverned_exports(&handles, no_memory)
             .into_iter()
             .map(|f| (f.file, f.line, f.what))
             .collect()
