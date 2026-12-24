@@ -876,10 +876,13 @@ fn a_loaded_model_has_to_hold_what_its_family_stated() {
     let stated = port_declaration();
 
     // An unported model inherits `None`: the engine reads no owners from it, and a
-    // managed load refuses it by name.
+    // managed load refuses it by name. Its family did state what it holds, or the model
+    // would not have been built, so the refusal is not the one of a family that states
+    // nothing.
     let mut unported = port(None);
-    let refused = verify_declarations(&unported, &stated).unwrap_err();
-    assert!(refused.to_string().contains("wan has not been ported to managed execution"), "{refused}");
+    let refused = verify_declarations(&unported, &stated).unwrap_err().to_string();
+    assert!(refused.contains("wan stated what it holds and its loaded model states nothing"), "{refused}");
+    assert!(!refused.contains("has not been ported"), "{refused}");
     assert!(unported.host_weight_owners().is_empty());
     DiffusionModel::leave_workspace_idle(&mut unported);
     assert_eq!(unported.left_idle, 0);
