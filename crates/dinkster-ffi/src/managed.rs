@@ -122,6 +122,41 @@ impl Execution {
         Ok(())
     }
 
+    /// Refuses, on a managed handle, a use that no declaration can cover. `refusal`
+    /// says what the handle's weights were declared as and what they do not do.
+    pub(crate) fn ensure_ungranted_for(&self, refusal: &str) -> Result<()> {
+        ensure!(self.0.is_none(), "{refusal}");
+        Ok(())
+    }
+
+    /// Checks that the grant a call runs under declared what the call hands the
+    /// handle's weights, before anything is copied or allocated for it. `used` is given
+    /// the checkpoint the handle was loaded from and returns its weights as the call
+    /// would have had to declare them for this use. A call on a handle the ungranted
+    /// API loaded has no declaration to stay within.
+    pub(crate) fn ensure_within(
+        &self,
+        running: Option<&Running>,
+        used: impl FnOnce(PathBuf) -> WeightSpec,
+    ) -> Result<()> {
+        if let (Some(running), Some(bound)) = (running, &self.0) {
+            let loaded = &bound.loaded[0];
+            running.authorize_use(loaded.role, &used(loaded.path.clone()))?;
+        }
+        Ok(())
+    }
+
+    /// `run` for a call that hands the handle's weights something its grant declared a
+    /// size for, checked as `ensure_within` checks it.
+    pub(crate) fn run_within(
+        &self,
+        used: impl FnOnce(PathBuf) -> WeightSpec,
+    ) -> Result<Option<Running>> {
+        let running = self.run()?;
+        self.ensure_within(running.as_ref(), used)?;
+        Ok(running)
+    }
+
     /// `run` for a call that samples on the first `ranks` devices of a managed handle,
     /// each of which the bound grant has to be assigned.
     pub(crate) fn run_on_ranks(&self, ranks: usize) -> Result<Option<Running>> {

@@ -253,15 +253,21 @@ impl Decoder {
 
     /// Decodes the tiny latent, or returns the error the export left.
     fn decode(self) -> Result<Vec<f32>, String> {
-        let latent = support::tiny_latent(Self::SIDE);
-        let mut pixels = vec![0.0f32; 3 * Self::SIDE * Self::SIDE];
+        self.decode_latents(1, Self::SIDE)
+    }
+
+    /// Decodes `count` tiny latents of `side` by `side`, or returns the error the export
+    /// left. A decode that fails has to leave the image as it was.
+    fn decode_latents(self, count: usize, side: usize) -> Result<Vec<f32>, String> {
+        let latent = support::tiny_latent(side).repeat(count);
+        let mut pixels = vec![f32::NAN; count * 3 * side * side];
         let status = unsafe {
             dk_flux_vae_decode_f32(
                 self.0,
                 latent.as_ptr(),
-                1,
-                Self::SIDE,
-                Self::SIDE,
+                count,
+                side,
+                side,
                 pixels.as_mut_ptr(),
                 pixels.len(),
             )
@@ -269,6 +275,7 @@ impl Decoder {
         if status == 0 {
             Ok(pixels)
         } else {
+            assert!(pixels.iter().all(|v| v.is_nan()), "a decode that failed wrote to its image");
             Err(last_error())
         }
     }
@@ -283,10 +290,15 @@ impl Decoder {
 
 /// The weights a call that decodes the tiny latent with `path` declares.
 fn decoder_call(path: &std::path::Path) -> String {
+    format!("[{}]", decoder(path, 1, Decoder::SIDE))
+}
+
+/// The decoder at `path` as a call declares it to decode `count` latents of `side` by
+/// `side`.
+fn decoder(path: &std::path::Path, count: usize, side: usize) -> String {
     format!(
-        r#"[{{"kind": "autoencoder_kl.decoder", "path": {:?}, "latent": [1, {side}, {side}]}}]"#,
-        path.to_str().unwrap(),
-        side = Decoder::SIDE
+        r#"{{"kind": "autoencoder_kl.decoder", "path": {:?}, "latent": [{count}, {side}, {side}]}}"#,
+        path.to_str().unwrap()
     )
 }
 
@@ -373,6 +385,67 @@ fn a_loaded_model_runs_only_under_the_live_grant_its_own_caller_bound() {
         dk_managed_grant_close(later);
         dk_vae_engine_destroy(direct.0);
         dk_backend_destroy(own);
+        dk_backend_destroy(backend);
+    }
+    support::remove(&path);
+}
+
+/// A decoder runs what the grant bound to it declared for it, and less when the layout
+/// of the smaller decode fits in the declared one. More in any dimension is refused
+/// before anything is taken, whatever the handle decoded under an earlier grant. A VAE
+/// declared as a decoder does not encode for a managed call.
+#[test]
+fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("declared-latents");
+    let checkpoint = CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        let device = &(*backend).backend;
+        let held = || (device.pool().stats().held_bytes(), HostRamPool::global().held_bytes());
+        let refused = |vae: Decoder, count, side, declared: &str| {
+            let loaded = held();
+            let said = vae.decode_latents(count, side).unwrap_err();
+            assert!(
+                said.contains(&format!("of {declared} and was handed [{count}, {side}, {side}]")),
+                "{said}"
+            );
+            assert_eq!(held(), loaded, "a refused decode took memory");
+        };
+
+        let large = open_on(&format!("[{}]", decoder(&path, 1, 16)), backend);
+        let vae = Decoder(dk_managed_vae_engine_create(large, backend, checkpoint.as_ptr()));
+        assert!(!vae.0.is_null(), "{}", last_error());
+        vae.decode_latents(1, 16).unwrap();
+        // One smaller latent fits in the declared one. Four of them are as many pixels
+        // and more latents than the call declared.
+        let pixels = vae.decode_latents(1, 8).unwrap();
+        refused(vae, 4, 8, "[1, 16, 16]");
+        refused(vae, 1, 17, "[1, 16, 16]");
+
+        let mut latent = [0.0f32; 4];
+        let image = [0.0f32; 3 * 8 * 8];
+        assert_ne!(dk_vae_encode_host_f32(vae.0, image.as_ptr(), 1, 8, 8, latent.as_mut_ptr()), 0);
+        assert!(last_error().contains("declared as a decoder"), "{}", last_error());
+        dk_managed_grant_close(large);
+
+        // The next call declared less, and the handle is held to that.
+        let small = open_on(&decoder_call(&path), backend);
+        vae.bind(small).unwrap();
+        refused(vae, 1, 16, "[1, 8, 8]");
+        assert_eq!(vae.decode_latents(1, 8).unwrap(), pixels);
+        dk_managed_grant_close(small);
+
+        // A call that declared two decodes with the decoder runs either.
+        let both = format!("[{}, {}]", decoder(&path, 1, 8), decoder(&path, 2, 4));
+        let both = open_on(&both, backend);
+        vae.bind(both).unwrap();
+        assert_eq!(vae.decode_latents(1, 8).unwrap(), pixels);
+        vae.decode_latents(2, 4).unwrap();
+        refused(vae, 2, 8, "[1, 8, 8]");
+        dk_managed_grant_close(both);
+
+        dk_vae_engine_destroy(vae.0);
         dk_backend_destroy(backend);
     }
     support::remove(&path);

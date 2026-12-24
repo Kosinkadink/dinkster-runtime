@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, FamilyMediaDescriptor};
 use dinkster_models::{
+    host_demand::{H3ControlSpec, WeightSpec},
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
@@ -283,6 +284,13 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         );
         ensure!(cfg.is_finite(), "Invalid CFG");
         let spec = parse_window_spec(windows)?;
+        // Sequential windows continue from a carry instead of repeating initial noise.
+        let freenoise = spec
+            .temporal
+            .as_ref()
+            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
+            .map(|tm| (tm.context_length, tm.context_overlap));
+        let layers = window_layers(spec)?;
         let name = cstr_to_str(sampler)?;
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,
@@ -321,6 +329,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         let mut slots = Vec::new();
         if control_count != 0 {
             ensure!(!controls.is_null(), "Missing MiniMax control slots");
+            let mut applied = Vec::new();
             for control in std::slice::from_raw_parts(controls, control_count) {
                 ensure!(
                     control.strength.is_finite() && (0.0..=1.0).contains(&control.end)
@@ -330,19 +339,33 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 if control.strength == 0.0 {
                     continue;
                 }
-                let shape = vec![control.channels, frames, height, width];
+                let shape = [control.channels, frames, height, width];
                 ensure!(
                     matches!(control.channels, 24 | 49) && !control.data.is_null()
                         && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
                     "Invalid MiniMax control hint"
                 );
-                let patch = cstr_to_str(control.checkpoint)?;
-                if let Some(grant) = &running {
-                    grant.authorize_attached(patch.as_ref())?;
-                }
+                applied.push((cstr_to_str(control.checkpoint)?, control));
+            }
+            // A hint is copied only once the grant has been found to declare every one
+            // the call applies, for this video and this way of sampling it.
+            h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
+                path,
+                adapters: Vec::new(),
+                controls: applied
+                    .iter()
+                    .map(|(patch, control)| H3ControlSpec {
+                        path: patch.into(),
+                        latent: [frames, height, width],
+                        channels: Some(control.channels),
+                    })
+                    .collect(),
+                windowed: !layers.is_empty(),
+            })?;
+            for (patch, control) in applied {
                 let mut slot = ControlSlotSpec {
                     ckpt_path: Some(patch.into()),
-                    hint_shape: shape,
+                    hint_shape: vec![control.channels, frames, height, width],
                     hint_f32: Some(ConditioningBuffer::shared(
                         std::slice::from_raw_parts(control.data, control.len).to_vec(),
                     )),
@@ -405,22 +428,9 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             guider.seed_mode,
             None,
         )?;
-        // Sequential windows continue from a carry instead of repeating initial noise.
-        if let Some(tm) = spec
-            .temporal
-            .as_ref()
-            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
-        {
+        if let Some((length, overlap)) = freenoise {
             for (stream, count, stride) in [(0, frames, height * width), (1, audio_frames, 1)] {
-                apply_freenoise(
-                    &mut noise[stream],
-                    count,
-                    stride,
-                    frames,
-                    tm.context_length,
-                    tm.context_overlap,
-                    seed,
-                )?;
+                apply_freenoise(&mut noise[stream], count, stride, frames, length, overlap, seed)?;
             }
         }
         let mut visual_input = Vec::new();
@@ -460,7 +470,6 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 secondary_lanes: 64,
             });
         }
-        let layers = window_layers(spec)?;
         let (mode, granted) = dinkster_models::unified::preferred_sequence_split(
             MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
             granted,
