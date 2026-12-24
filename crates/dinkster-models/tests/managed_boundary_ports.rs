@@ -2155,3 +2155,205 @@ fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
     drop(grant);
     Ok(())
 }
+
+/// Bytes at the start of each block of an `OperationPort` that belong to no operation.
+const HEAD: usize = 4096;
+
+/// A port whose blocks are each a head and several operations of uneven size. It says at
+/// load where each operation's weights are, and before it reads one, that it is about to.
+/// Where the weights are when it does is the runtime's business.
+struct OperationPort {
+    streamer: BlockStreamer,
+    /// Offset and length of each operation in each block.
+    operations: Vec<Vec<(usize, usize)>>,
+    block_bytes: Vec<usize>,
+    scratch: ManagedWorkspace,
+}
+
+impl OperationPort {
+    /// The block sizes of a checkpoint whose blocks hold operations of `operation_bytes`.
+    fn block_bytes(operation_bytes: &[&[usize]]) -> Vec<usize> {
+        operation_bytes
+            .iter()
+            .map(|operations| HEAD + operations.iter().sum::<usize>())
+            .collect()
+    }
+
+    fn load(
+        backend: &Arc<CudaBackend>,
+        checkpoint: &Checkpoint,
+        key: &str,
+        operation_bytes: &[&[usize]],
+    ) -> Result<Self> {
+        let block_bytes = Self::block_bytes(operation_bytes);
+        let lens: Vec<Vec<usize>> = operation_bytes.iter().map(|o| o.to_vec()).collect();
+        let (operations, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &checkpoint.path,
+            key,
+            &block_bytes,
+            0,
+            move |archive, i, sink| {
+                let bytes = archive.bytes(&format!("blk.{i}.raw"))?;
+                sink.push_aligned(&bytes[..HEAD]);
+                let mut from = HEAD;
+                let mut placed = Vec::new();
+                for &len in &lens[i] {
+                    let at = sink.push_aligned(&bytes[from..from + len]);
+                    sink.note_op(at, at + len);
+                    // The block reads back as it was written only if nothing was moved.
+                    ensure!(at == from, "operation packed at {at}, written at {from}");
+                    placed.push((at, len));
+                    from += len;
+                }
+                Ok(placed)
+            },
+        )?;
+        Ok(Self {
+            streamer,
+            operations,
+            block_bytes,
+            scratch: ManagedWorkspace::new(backend),
+        })
+    }
+
+    /// Device bytes of scratch a pass over `elements` values needs: the largest operation
+    /// and one activation.
+    fn scratch_bytes(&self, elements: usize) -> usize {
+        let largest = self
+            .operations
+            .iter()
+            .flatten()
+            .map(|&(_, len)| len)
+            .max()
+            .unwrap_or(0);
+        largest.max(HEAD) + elements * size_of::<f32>()
+    }
+
+    fn forward(&mut self, x: &[f32], time: f32) -> Result<Vec<f32>> {
+        let activation = self.scratch_bytes(x.len()) - x.len() * size_of::<f32>();
+        self.scratch.fit(self.scratch_bytes(x.len()))?;
+        let mut x = x.to_vec();
+        let mut read = vec![0u8; self.block_bytes.iter().copied().max().unwrap_or(0)];
+        let (scratch, operations, lens) = (&self.scratch, &self.operations, &self.block_bytes);
+        self.streamer.run_all(None, |i, block, backend| {
+            backend.check_cancelled()?;
+            let stream = backend.compute_stream();
+            let mut fetch = |at: usize, len: usize, announced: bool| -> Result<()> {
+                let from = unsafe { block.cast::<u8>().add(at) }.cast::<c_void>();
+                if announced {
+                    dinkster_nn::weights_in_use(from, stream)?;
+                }
+                unsafe {
+                    dinkster_hal::d2d_copy_async(scratch.ptr_offset(0), from, len, stream)?;
+                }
+                scratch.copy_to_host_async(0, &mut read[at..at + len], stream)?;
+                backend.sync_compute()
+            };
+            fetch(0, HEAD, false)?;
+            for &(at, len) in &operations[i] {
+                fetch(at, len, true)?;
+            }
+            let (scale, bias) = block_step(&read[..lens[i]]);
+            for v in &mut x {
+                *v = *v * scale + bias * time;
+            }
+            x = through_device(backend, scratch, activation, &x)?;
+            Ok(())
+        })?;
+        Ok(x)
+    }
+}
+
+/// On a device that maps weights page by page, the same port computes the same result
+/// with its weights whole on the device, streamed a block at a time and streamed an
+/// operation at a time, and a grant too small for its largest operation is refused. The
+/// CPU device reads weights in place from host memory and has no placement to vary, so
+/// there is nothing to run on a build or a host without a paging device.
+#[test]
+fn valid_port_computes_the_same_wherever_the_device_places_its_weights() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return Ok(());
+    }
+    let backend = CudaBackend::new(8 << 30)?;
+    if !backend.pool().maps_pages(&backend) {
+        return Ok(());
+    }
+    let operation_bytes: [&[usize]; 4] = [
+        &[24 * MIB, 10 * MIB, 40 * MIB, 16 * MIB],
+        &[40 * MIB],
+        &[10 * MIB, 16 * MIB],
+        &[24 * MIB, 40 * MIB, 16 * MIB, 10 * MIB, 10 * MIB],
+    ];
+    let block_bytes = OperationPort::block_bytes(&operation_bytes);
+    let checkpoint = Checkpoint::write("placed", &block_bytes);
+    let x = latent();
+    let expected = expected_forward(&checkpoint.blocks, &[], &x, 0.75);
+    let base = backend.allocated_vram_bytes();
+    let before = held(&backend);
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut port = OperationPort::load(&backend, &checkpoint, "valid.placed", &operation_bytes)?;
+    let scratch = port.scratch_bytes(x.len());
+    let blocks = block_bytes.len();
+    let largest_block = block_bytes.iter().copied().max().unwrap();
+
+    // Device grants beyond what the backend held when it opened: room for every block,
+    // for two of the largest, and for less than the largest block but more than the
+    // largest operation.
+    let mut seen = Vec::new();
+    for (weights, placed) in [
+        (checkpoint.weight_bytes() + 64 * MIB, "whole on the device"),
+        (2 * largest_block + 32 * MIB, "a block at a time"),
+        (60 * MIB, "an operation at a time"),
+    ] {
+        port.streamer.park_to_pinned_host()?;
+        port.scratch.release()?;
+        let grant_bytes = base + weights + scratch + blocks * backend.vmm_granularity();
+        backend.set_budget_bytes(grant_bytes);
+        let out = port.forward(&x, 0.75)?;
+        assert!(out == expected, "weights {placed} computed something else");
+        let placement = port.streamer.placement();
+        let kind = match (placement.resident_blocks == blocks, placement.by_operation) {
+            (true, false) => "whole on the device",
+            (false, false) => "a block at a time",
+            (_, true) => "an operation at a time",
+        };
+        assert_eq!(
+            kind, placed,
+            "{placement:?} in a grant of {weights} bytes for weights"
+        );
+        assert!(
+            backend.allocated_vram_bytes() <= grant_bytes,
+            "{} bytes held in a grant of {grant_bytes}",
+            backend.allocated_vram_bytes()
+        );
+        seen.push(placement);
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+
+    // Less than the largest operation: refused, with the weights and the pools as they
+    // were, and the port runs again once there is room.
+    port.streamer.park_to_pinned_host()?;
+    port.scratch.release()?;
+    let parked = held(&backend);
+    backend.set_budget_bytes(base + 8 * MIB);
+    port.forward(&x, 0.75)
+        .expect_err("a pass ran in less device memory than its largest operation needs");
+    assert_eq!(held(&backend), parked, "a refused pass left memory behind");
+    backend.set_budget_bytes(base + checkpoint.weight_bytes() + scratch + 64 * MIB);
+    assert!(port.forward(&x, 0.75)? == expected);
+
+    drop(port);
+    grant.end();
+    let after = held(&backend);
+    assert_eq!(
+        (after.host, after.host_required),
+        (before.host, before.host_required)
+    );
+    assert_eq!(
+        after.device[PoolUse::Unclassified as usize],
+        before.device[PoolUse::Unclassified as usize]
+    );
+    Ok(())
+}
