@@ -8543,6 +8543,9 @@ mod tests {
 
     #[test]
     fn test_window_payload_keyframe_cropping() {
+        // A window's crop of the conditioning counts in the process's host pool, which other
+        // tests measure.
+        let _device = dinkster_hal::device_test_guard();
         let cond = H3Conditioning {
             keyframes: vec![
                 H3Keyframe {

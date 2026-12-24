@@ -408,6 +408,8 @@ mod tests {
 
     #[test]
     fn test_tiled_scale_multidim_2d_and_causal_3d_exact_identity() {
+        // Tiling admits its scratch to the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
         // 2D 8x upscale of a linear spatial gradient must reconstruct to 0 seam error (< 1e-5).
         let (b, c, h, w) = (1, 2, 40, 48);
         let mut src = vec![0.0f32; b * c * h * w];
