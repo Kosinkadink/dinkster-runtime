@@ -34,7 +34,9 @@ use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
-use dinkster_models::managed::{add_replica, spawn_diffusion, ManagedGrant, Running};
+use dinkster_models::managed::{
+    add_replica, spawn_diffusion, DeclaredSample, ManagedGrant, Running, SampledLatent,
+};
 use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -157,9 +159,27 @@ impl Execution {
         Ok(running)
     }
 
+    /// `run_on_ranks` for a call that draws a sample of `steps` steps of `sampler` from
+    /// `latent`, which the bound grant has to have declared
+    /// (`ManagedGrant::authorize_sample`). The check comes before a hint or a prompt is
+    /// copied for the call. A handle the ungranted API loaded samples what it is asked.
+    pub(crate) fn run_sample(
+        &self,
+        ranks: &[usize],
+        steps: usize,
+        sampler: &str,
+        latent: SampledLatent,
+    ) -> Result<Option<Running>> {
+        let running = self.run_on_ranks(ranks)?;
+        if let Some(running) = &running {
+            running.authorize_sample(steps, sampler, latent)?;
+        }
+        Ok(running)
+    }
+
     /// `run` for a call that samples on the `ranks` of a managed handle, each of whose
     /// devices the bound grant has to be assigned.
-    pub(crate) fn run_on_ranks(&self, ranks: &[usize]) -> Result<Option<Running>> {
+    fn run_on_ranks(&self, ranks: &[usize]) -> Result<Option<Running>> {
         let running = self.run()?;
         if let (Some(running), Some(bound)) = (&running, &self.0) {
             let device = |&rank: &usize| bound.backends.get(rank).cloned();
@@ -258,6 +278,12 @@ fn is_h3_audio_decoder(weights: &WeightSpec) -> bool {
 /// `owners` and `factors` are read as `dk_host_admit` reads them, and `out` receives the
 /// same `[required, persistent]` figures: the grant holds that admission until it is
 /// closed, together with the weights `spec` names and its rank count.
+///
+/// A call that samples also names in `spec` the sample it draws, and its grant lets it
+/// draw no other: its `schedule`, which the admission reads as well, and `latent`, the
+/// shape of the latent it starts from. That is the shape of the tensor for an image
+/// (`[1, channels, height, width]`) or the shape of each stream by role for MiniMax H3
+/// (`{"video": [1, 24, frames, height, width], "audio": [1, 32, 2, steps]}`).
 #[no_mangle]
 pub unsafe extern "C" fn dk_managed_grant_open(
     spec: *const c_char,
@@ -269,10 +295,16 @@ pub unsafe extern "C" fn dk_managed_grant_open(
 ) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let opened = (|| -> Result<(u64, [usize; 2])> {
-        let spec: AdmissionSpec = serde_json::from_str(cstr_to_str(spec)?)?;
+        let text = cstr_to_str(spec)?;
+        let spec: AdmissionSpec = serde_json::from_str(text)?;
+        // The schedule the admission reserves rows for is also what the call may sample.
+        let sample: DeclaredSample = serde_json::from_str(text).context(
+            "A call names its sample by a schedule of steps and a sampler and by the shape of \
+             its latent, or of each stream of it by role",
+        )?;
         let (admission, sizes) =
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
-        let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks));
+        let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission }));
         Ok((number, sizes))
@@ -795,6 +827,54 @@ mod tests {
         // does not run the model on it, although it is live and bound to the handle.
         let unbound = thread::scope(|scope| scope.spawn(|| refusal(handle.run())).join().unwrap());
         assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
+    }
+
+    /// A managed sampler draws the sample its call named when its grant was opened:
+    /// the schedule its admission reads and the latent it starts from. Another sample is
+    /// refused before the call starts, and so is any sample for a call that named none.
+    /// A handle the ungranted API loaded samples what it is asked.
+    #[test]
+    fn a_managed_sampler_draws_only_the_sample_its_call_named() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(BUDGET).unwrap();
+        let sampler = |sample: &str| {
+            let spec = format!(r#"{{"weights": [], "ranks": 1{sample}}}"#);
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            let grant = Arc::clone(&live(number).unwrap().core);
+            grant.assign_device(&backend).unwrap();
+            (number, Execution::managed(&grant, vec![backend.clone()], Vec::new()))
+        };
+        let image = |height, width| SampledLatent::Image { height, width };
+
+        let (number, flux) =
+            sampler(r#", "schedule": {"steps": 20, "sampler": "euler"}, "latent": [1, 16, 96, 128]"#);
+        assert!(flux.run_sample(&[0], 20, "euler", image(96, 128)).unwrap().is_some());
+        let longer = refusal(flux.run_sample(&[0], 30, "euler", image(96, 128)));
+        assert!(longer.contains("declared 20 steps of euler and samples 30 steps of euler"), "{longer}");
+        let turned = refusal(flux.run_sample(&[0], 20, "euler", image(128, 96)));
+        assert!(turned.contains("declared a sample from Tensor([1, 16, 96, 128])"), "{turned}");
+        dk_managed_grant_close(number);
+
+        let av = SampledLatent::VideoAudio { video: [7, 30, 52], audio_steps: 11 };
+        let (number, h3) = sampler(
+            r#", "schedule": {"steps": 8, "sampler": "heun"},
+                "latent": {"video": [1, 24, 7, 30, 52], "audio": [1, 32, 2, 11]}"#,
+        );
+        assert!(h3.run_sample(&[0], 8, "heun", av).unwrap().is_some());
+        assert!(h3.run_sample(&[0], 8, "heun", image(30, 52)).is_err());
+        dk_managed_grant_close(number);
+
+        // A call that named no sample draws none, whatever it is asked for.
+        let (number, silent) = sampler("");
+        let unnamed = refusal(silent.run_sample(&[0], 20, "euler", image(96, 128)));
+        assert!(unnamed.contains("declared no sampling schedule"), "{unnamed}");
+        assert!(silent.run().unwrap().is_some(), "the grant still runs what is no sample");
+        dk_managed_grant_close(number);
+
+        assert!(Execution::default().run_sample(&[0], 30, "heun", image(1, 1)).unwrap().is_none());
     }
 
     /// Two callers share a model, each with its own grant. Whichever binds last, each
