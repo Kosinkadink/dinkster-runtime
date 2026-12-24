@@ -32,21 +32,16 @@ const RESOURCE_DECLARATIONS: &[&str] = &["managed", "managed_mut"];
 const ADMISSION_TYPES: &[&str] = &["grant: u64"];
 
 /// How a body answers to the worker's grants, as the source spells it once white space is
-/// removed: it runs under the grant its handle is bound to, or it refuses while a grant
-/// it has no part in governs its device.
-const GRANT_CHECKS: &[&str] = &[
-    "execution.run",
-    "execution.ensure_ungranted",
-    "ensure_ungranted(",
-];
+/// removed: it starts a call on its handle. Every method that starts one is named from
+/// `run`: a managed handle starts it only under a grant its thread bound, and refuses
+/// the kind that carries no grant.
+const GRANT_CHECKS: &[&str] = &["execution.run"];
 
 /// How a body asks whether a managed call is open before it starts work on a model that
 /// was loaded without a grant: by a check a managed handle shares with it, or by asking
 /// the process.
 const OPEN_CALL_CHECKS: &[&str] = &[
     "execution.run",
-    "execution.ensure_ungranted",
-    "ensure_ungranted(",
     "ensure_no_managed_call(",
     "managed_call_open(",
     "ungranted_backend(",
@@ -2445,6 +2440,468 @@ fn a_park_kept_from_a_parked_stage_is_reported() {
     );
 }
 
+/// The census sorts an export by what its body spells. A spelling the runtime no longer
+/// uses sorts nothing, and a list that keeps it reads as if it still did, so each one
+/// is found in the production text of the ports.
+#[test]
+fn every_spelling_the_census_sorts_exports_by_is_in_the_source() {
+    let root = workspace();
+    let compact: String = PORT_CRATES
+        .iter()
+        .flat_map(|krate| production_files(&root, krate))
+        .flat_map(|file| file.text.chars().collect::<Vec<_>>())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let unused: Vec<&str> = GRANT_CHECKS
+        .iter()
+        .chain(OPEN_CALL_CHECKS)
+        .copied()
+        .filter(|check| !compact.contains(check))
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "spelled nowhere in {PORT_CRATES:?}: {unused:?}"
+    );
+}
+
+/// Where the exports keep the model of a handle: the crate, the file and the type, and
+/// the field of a handle that holds it.
+const KEEPER_OF_HANDLE_MODELS: (&str, &str, &str) = (
+    "crates/dinkster-ffi",
+    "crates/dinkster-ffi/src/managed.rs",
+    "Execution",
+);
+const WHERE_A_HANDLE_KEEPS_ITS_MODEL: &str = "execution";
+
+/// The methods of the keeper that hand out a model at rest, which nothing runs.
+const HANDS_OUT_AT_REST: &[&str] = &["at_rest", "at_rest_mut", "resting"];
+
+/// What a model at rest offers its holder, by the type that offers it: the trait of a
+/// stage and the view of a diffusion engine. Each says what a model is or holds, or
+/// gives device memory back. A method added to either is read here before it is
+/// reachable under no grant.
+const OFFERED_AT_REST: &[(&str, &str, &[&str])] = &[
+    (
+        "crates/dinkster-models/src/managed.rs",
+        "AtRest",
+        &[
+            "mapped_bytes",
+            "host_weight_owners",
+            "part_weight_owners",
+            "is_parked",
+            "park",
+        ],
+    ),
+    (
+        "crates/dinkster-models/src/managed.rs",
+        "Resting",
+        &[
+            "of",
+            "family_kind",
+            "world_size",
+            "host_weight_owners",
+            "factor_owner",
+            "mapped_bytes_by_rank",
+            "park_rank",
+        ],
+    ),
+];
+
+/// Whether a method of the keeper named `name` starts a call or hands out a model at
+/// rest: the two ways to a handle's model.
+fn is_a_way_to_a_handles_model(name: &str) -> bool {
+    name == "run" || name.starts_with("run_") || HANDS_OUT_AT_REST.contains(&name)
+}
+
+/// Where `text`, the production text of `file`, reaches into the field that keeps a
+/// handle's model by anything but a call the keeper starts or the model at rest.
+fn reaches_a_handles_model_otherwise(file: &str, text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut wrong = Vec::new();
+    for at in occurrences(text, WHERE_A_HANDLE_KEEPS_ITS_MODEL) {
+        let dot = skip_space(bytes, at + WHERE_A_HANDLE_KEEPS_ITS_MODEL.len());
+        if bytes.get(dot) != Some(&b'.') {
+            continue;
+        }
+        let name = ident_at(text, skip_space(bytes, dot + 1));
+        if !is_a_way_to_a_handles_model(name) {
+            wrong.push(format!(
+                "{file}:{} reaches a handle's model by `{WHERE_A_HANDLE_KEEPS_ITS_MODEL}.{name}`",
+                line_of(text, at)
+            ));
+        }
+    }
+    wrong
+}
+
+/// What `text`, the production text of the keeper's file, offers of a kept model past
+/// those two ways: a public field, a conversion to a reference, or a method other
+/// files can call that is neither way and does not make a keeper.
+fn keeper_offers_a_model_otherwise(text: &str, keeper: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut wrong = Vec::new();
+    for at in occurrences(text, keeper) {
+        if !text[..at].trim_end().ends_with("struct") {
+            continue;
+        }
+        let end = item_end(bytes, at);
+        if occurrences(&text[at..end], "pub").next().is_some() {
+            wrong.push(format!("a field of `{keeper}` is public"));
+        }
+    }
+    for block in impl_blocks(text) {
+        if block.type_name != keeper {
+            continue;
+        }
+        if let Some(lends) = &block.trait_name {
+            let lends_the_model = ["Deref", "DerefMut", "AsRef", "AsMut", "Borrow", "BorrowMut"];
+            if lends_the_model.contains(&lends.as_str()) {
+                wrong.push(format!("`{keeper}` implements `{lends}`"));
+            }
+            continue;
+        }
+        for (name, at, signature) in &block.functions {
+            let before = &text[..*at];
+            let item = before
+                .rfind([';', '}', '{'])
+                .map_or(before, |from| &before[from..]);
+            let visible = occurrences(item, "pub").next().is_some();
+            let makes_a_keeper = signature
+                .rsplit_once("->")
+                .is_some_and(|(_, returned)| occurrences(returned, "Self").next().is_some());
+            if visible && !is_a_way_to_a_handles_model(name) && !makes_a_keeper {
+                wrong.push(format!(
+                    "`{keeper}::{name}` can be called from other files and neither starts a \
+                     call nor hands out a model at rest"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// The fields of the struct whose name starts at `at`: the name and type of each.
+fn fields_of(text: &str, at: usize) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let Some((open, close)) = body_of(bytes, at) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    let (mut from, mut j) = (open + 1, open + 1);
+    while j < close {
+        match bytes[j] {
+            b'(' | b'[' | b'{' => j = matching(bytes, j),
+            b'<' => {
+                // Generic arguments hold commas of their own.
+                let mut depth = 0;
+                while j < close {
+                    match bytes[j] {
+                        b'<' => depth += 1,
+                        b'>' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            b',' | b'}' => {
+                if let Some((name, ty)) = text[from..j].split_once(':') {
+                    let name = name.split_whitespace().last().unwrap_or("");
+                    fields.push((name, ty.trim()));
+                }
+                j += 1;
+                from = j;
+            }
+            _ => j += 1,
+        }
+    }
+    fields
+}
+
+/// The type names in `ty`, wrappers of the standard library left out.
+fn type_names(ty: &str) -> BTreeSet<&str> {
+    let wrappers = [
+        "Option", "Box", "Arc", "Rc", "Vec", "Mutex", "RwLock", "RefCell",
+    ];
+    ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter(|name| !wrappers.contains(name))
+        .collect()
+}
+
+/// Which handles in `text` keep a model outside the keeper. A handle is a struct with
+/// the field that holds its model. The keeper in that field has to name the model it
+/// keeps, and no other field of the handle may be of a kept type: a type a keeper in
+/// `text` names, or the type of a field of such a type where `text` defines it.
+fn handles_keeping_a_model_elsewhere(file: &str, text: &str, keeper: &str) -> Vec<String> {
+    let structs: Vec<(&str, Vec<(&str, &str)>)> = occurrences(text, "struct")
+        .map(|at| skip_space(text.as_bytes(), at + 6))
+        .map(|at| (ident_at(text, at), fields_of(text, at)))
+        .collect();
+    let handles = || {
+        structs.iter().filter(|(_, fields)| {
+            fields
+                .iter()
+                .any(|(field, _)| *field == WHERE_A_HANDLE_KEEPS_ITS_MODEL)
+        })
+    };
+    let mut kept = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for (handle, fields) in handles() {
+        for (_, ty) in fields
+            .iter()
+            .filter(|(field, _)| *field == WHERE_A_HANDLE_KEEPS_ITS_MODEL)
+        {
+            let mut named = type_names(ty);
+            if !named.remove(keeper) {
+                continue;
+            }
+            if named.is_empty() {
+                wrong.push(format!(
+                    "{handle} in {file} has a `{keeper}` that names no model it keeps: `{ty}`"
+                ));
+            }
+            for name in named {
+                kept.insert(name);
+                // A type this file bundles models in keeps what its fields are.
+                for (_, inner) in structs.iter().filter(|(other, _)| *other == name) {
+                    kept.extend(inner.iter().flat_map(|(_, ty)| type_names(ty)));
+                }
+            }
+        }
+    }
+    for (handle, fields) in handles() {
+        for (field, ty) in fields {
+            if *field == WHERE_A_HANDLE_KEEPS_ITS_MODEL {
+                continue;
+            }
+            if let Some(model) = type_names(ty).into_iter().find(|name| kept.contains(name)) {
+                wrong.push(format!(
+                    "{handle} in {file} holds a `{model}` in its field `{field}`, outside its \
+                     `{keeper}`"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// What `text` lets a holder do with a model at rest through the type `offers`: the
+/// methods of the trait of that name, or the public methods of the type of that name.
+fn offered_at_rest(text: &str, offers: &str) -> BTreeSet<String> {
+    let bytes = text.as_bytes();
+    let mut offered = BTreeSet::new();
+    for at in occurrences(text, offers) {
+        if !text[..at].trim_end().ends_with("trait") {
+            continue;
+        }
+        if let Some((open, close)) = body_of(bytes, at) {
+            for at in occurrences(&text[open..close], "fn") {
+                let name = ident_at(text, skip_space(bytes, open + at + 2));
+                offered.insert(name.to_string());
+            }
+        }
+    }
+    for block in impl_blocks(text) {
+        if block.type_name != offers || block.trait_name.is_some() {
+            continue;
+        }
+        for (name, at, _) in &block.functions {
+            let before = &text[..*at];
+            let item = before
+                .rfind([';', '}', '{'])
+                .map_or(before, |from| &before[from..]);
+            if occurrences(item, "pub").next().is_some() {
+                offered.insert(name.clone());
+            }
+        }
+    }
+    offered
+}
+
+/// The model of a handle is kept inside the handle's `Execution`, in one file, and is
+/// reached from the exports in two ways only: lent to a call the keeper started, which
+/// a managed handle starts under a grant its thread bound, or at rest, where it says
+/// what it holds and gives device memory back and nothing runs it. So an export on a
+/// managed handle that does neither has no model to run. The compiler holds the exports
+/// to what the keeper offers; this diagnostic reads that the keeper still offers no
+/// more, that no handle holds a model beside its keeper, and that a model at rest
+/// offers only what is listed. Whether a call is refused is seen by calling it, in
+/// `managed_acceptance.rs`.
+#[test]
+fn a_handles_model_is_reached_only_by_a_call_its_keeper_started_or_at_rest() {
+    let root = workspace();
+    let (krate, keeper_file, keeper) = KEEPER_OF_HANDLE_MODELS;
+    let mut wrong = Vec::new();
+    let (mut uses, mut read_the_keeper) = (0, false);
+    for file in production_files(&root, krate) {
+        if file.path == keeper_file {
+            read_the_keeper = true;
+            wrong.extend(keeper_offers_a_model_otherwise(&file.text, keeper));
+        } else {
+            uses += occurrences(&file.text, WHERE_A_HANDLE_KEEPS_ITS_MODEL).count();
+            wrong.extend(reaches_a_handles_model_otherwise(&file.path, &file.text));
+        }
+        wrong.extend(handles_keeping_a_model_elsewhere(
+            &file.path, &file.text, keeper,
+        ));
+    }
+    assert!(
+        read_the_keeper,
+        "{keeper_file} is no production file of {krate}"
+    );
+    assert!(
+        uses > 0,
+        "no export uses `{WHERE_A_HANDLE_KEEPS_ITS_MODEL}`"
+    );
+
+    for (file, offers, listed) in OFFERED_AT_REST {
+        let path = root.join(file);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+        let offered = offered_at_rest(&production_text(&source), offers);
+        for name in &offered {
+            if !listed.contains(&name.as_str()) {
+                wrong.push(format!(
+                    "`{offers}::{name}` in {file} is offered of a model at rest and is not listed"
+                ));
+            }
+        }
+        for name in *listed {
+            if !offered.contains(*name) {
+                wrong.push(format!(
+                    "`{offers}::{name}` is listed as offered of a model at rest and {file} has none"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} found:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const A_KEEPER_AND_HANDLES_WITH_WAYS_AROUND: &str = r#"
+    pub struct Keeper<T>(Kept<T>, pub Option<Bound>);
+    impl<T> Keeper<T> {
+        pub(crate) fn ungranted(model: T) -> Self { Self(Kept::Ungranted(model), None) }
+        pub(crate) fn run(&mut self) -> Result<Lent<&mut T>> { self.begin() }
+        pub(crate) fn run_shared(&self) -> Result<Lent<&T>> { self.begin_shared() }
+        pub(crate) fn at_rest(&self) -> &dyn AtRest { self.held() }
+        pub(crate) fn peek(&self) -> &T { self.held() }
+        pub fn runner(&mut self) -> &mut T { self.held_mut() }
+        fn begin(&mut self) -> Result<Lent<&mut T>> { start(self) }
+    }
+    impl<T> std::ops::Deref for Keeper<T> {
+        type Target = T;
+        fn deref(&self) -> &T { self.held() }
+    }
+    impl<T> Drop for Keeper<T> {
+        fn drop(&mut self) {}
+    }
+    pub trait AtRest {
+        fn mapped_bytes(&self) -> usize;
+        fn park(&mut self) -> Result<usize>;
+        fn forward(&mut self, x: &[f32]) -> Result<Vec<f32>> { self.park().map(|_| x.to_vec()) }
+    }
+    pub struct Resting<'a>(&'a mut Engine);
+    impl<'a> Resting<'a> {
+        pub fn of(engine: &'a mut Engine) -> Self { Self(engine) }
+        pub fn world_size(&self) -> usize { self.0.world_size() }
+        pub fn engine(&mut self) -> &mut Engine { self.0 }
+        fn inner(&self) -> &Engine { self.0 }
+    }
+    struct Pair { first: Decoder, second: Option<Encoder> }
+    pub struct DkKeptHandle {
+        backend: Arc<Backend>,
+        shape: Shape,
+        pub(crate) execution: managed::Keeper<Decoder>,
+    }
+    pub struct DkPairHandle { pub(crate) execution: Keeper<Pair>, tokens: Tokenizer }
+    pub struct DkBesideHandle { pub engine: Decoder, pub(crate) execution: managed::Keeper }
+    pub struct DkSpareHandle {
+        pub(crate) execution: Keeper<Pair>,
+        spare: Option<Box<Encoder>>,
+    }
+    pub struct DkLegacyHandle { pub engine: Decoder }
+    pub unsafe extern "C" fn dk_kept_decode(h: &mut DkKeptHandle) -> i32 {
+        status(h.execution.run().map(|(_call, model)| model.decode()))
+    }
+    pub unsafe extern "C" fn dk_kept_bytes(h: &DkKeptHandle) -> usize {
+        h
+            .execution
+            .at_rest()
+            .mapped_bytes()
+    }
+    pub unsafe extern "C" fn dk_kept_peek(h: &DkKeptHandle) -> usize {
+        h.execution.peek().len() + h.execution.0.len()
+    }
+    pub unsafe extern "C" fn dk_kept_runner(h: &mut DkKeptHandle) -> i32 {
+        status(h
+            .execution
+            .runner()
+            .decode())
+    }
+"#;
+
+#[test]
+fn a_way_to_a_handles_model_around_its_keeper_is_reported() {
+    let file = "crates/dinkster-ffi/src/new_stage.rs";
+    let text = production_text(A_KEEPER_AND_HANDLES_WITH_WAYS_AROUND);
+    assert_eq!(
+        keeper_offers_a_model_otherwise(&text, "Keeper"),
+        [
+            "a field of `Keeper` is public",
+            "`Keeper::peek` can be called from other files and neither starts a call nor hands \
+             out a model at rest",
+            "`Keeper::runner` can be called from other files and neither starts a call nor \
+             hands out a model at rest",
+            "`Keeper` implements `Deref`",
+        ]
+    );
+    let line = |of: &str| line_of(&text, text.find(of).unwrap());
+    assert_eq!(
+        reaches_a_handles_model_otherwise(file, &text),
+        [
+            format!(
+                "{file}:{} reaches a handle's model by `execution.peek`",
+                line("h.execution.peek()")
+            ),
+            format!(
+                "{file}:{} reaches a handle's model by `execution.0`",
+                line("h.execution.peek()")
+            ),
+            format!(
+                "{file}:{} reaches a handle's model by `execution.runner`",
+                line(".runner()") - 1
+            ),
+        ]
+    );
+    assert_eq!(
+        handles_keeping_a_model_elsewhere(file, &text, "Keeper"),
+        [
+            format!("DkBesideHandle in {file} has a `Keeper` that names no model it keeps: `managed::Keeper`"),
+            format!("DkBesideHandle in {file} holds a `Decoder` in its field `engine`, outside its `Keeper`"),
+            format!("DkSpareHandle in {file} holds a `Encoder` in its field `spare`, outside its `Keeper`"),
+        ]
+    );
+    let names = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    assert_eq!(
+        offered_at_rest(&text, "AtRest"),
+        names(&["mapped_bytes", "park", "forward"])
+    );
+    assert_eq!(
+        offered_at_rest(&text, "Resting"),
+        names(&["of", "world_size", "engine"])
+    );
+}
+
 /// Where the runtime keeps a model it loaded for a managed call, by file and type.
 const KEEPER_OF_MANAGED_MODELS: (&str, &str) = ("crates/dinkster-models/src/managed.rs", "Managed");
 
@@ -2913,11 +3370,11 @@ const EXPORTS_ON_A_MANAGED_HANDLE: &str = r#"
     // Takes the number of the grant.
     #[no_mangle]
     pub unsafe extern "C" fn dk_managed_new_family_bind(grant: u64, h: &mut DkNewFamilyHandle) -> i32 { 0 }
-    // Refuses while a grant it has no part in governs its device.
+    // Starts a call that carries no grant, which a managed handle refuses.
     #[no_mangle]
     pub unsafe extern "C" fn dk_new_family_encode(h: &mut DkNewFamilyHandle) -> i32 {
-        h.execution.ensure_ungranted_for(&h.backend)?;
-        h.engine.encode()
+        let model = h.execution.run_ungranted_for("this encode carries no grant")?;
+        model.encode()
     }
     #[no_mangle]
     pub unsafe extern "C" fn dk_new_family_destroy(h: *mut DkNewFamilyHandle) { drop(Box::from_raw(h)) }
