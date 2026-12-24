@@ -143,6 +143,15 @@ impl DiffusionFamilyKind {
                 | Self::Ltx2
         )
     }
+
+    /// Attention heads the family's `sequence_velocity` divides among ranks. A family
+    /// without one has no sequence split to select.
+    pub fn sequence_heads(self) -> Option<usize> {
+        match self {
+            Self::MiniMaxH3 => Some(crate::minimax_h3::NUM_HEADS),
+            _ => None,
+        }
+    }
 }
 
 /// Canonical `[B, C, F, H, W]` latent tensor shape (`F == 1` for 2D `[B, C, H, W]` image models).

@@ -3,15 +3,16 @@ use crate::{
     DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
-use dinkster_nn::window_plan::{CompositeWindowPlan, FamilyMediaDescriptor};
 use dinkster_models::{
+    host_demand::WeightSpec,
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
-        DiffusionTensorShape, H3UnifiedCondExt,
-        UniversalMultiGpuEngine,
+        DiffusionTensorShape, H3UnifiedCondExt, RankRequest, RankSelection,
+        UniversalMultiGpuEngine, WeightLayout,
     },
 };
+use dinkster_nn::window_plan::CompositeWindowPlan;
 use dinkster_samplers::{
     multigpu::MultiGpuDiffusionMode,
     torch_cpu_rng::{apply_freenoise, prepare_multistream_seed_noise_f32},
@@ -165,46 +166,106 @@ unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<D
     Ok(cond)
 }
 
-/// Native AV requests supply negative conditioning whenever CFG differs from one.
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
-    available: usize,
+/// Called with the ranks a sample runs on, its split, and why the requested split or
+/// some offered ranks are not used (empty when they all are).
+pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
+
+pub(crate) fn report_dispatch(
+    dispatch: Option<DkDispatch>,
+    ranks: usize,
+    split: &str,
+    reason: &str,
+) -> Result<()> {
+    if let Some(callback) = dispatch {
+        let (split, reason) = (std::ffi::CString::new(split)?, std::ffi::CString::new(reason)?);
+        ensure!(callback(ranks, split.as_ptr(), reason.as_ptr()), "Sampling dispatch callback failed");
+    }
+    Ok(())
+}
+
+fn auto() -> String {
+    "auto".into()
+}
+
+#[derive(serde::Deserialize)]
+struct RankSpec {
+    /// The weights the call runs, as for `dk_host_admit`. One of them samples.
+    weights: Vec<WeightSpec>,
+    /// Latent stream shapes in the model's order, the sampled latent first.
+    shapes: Vec<Vec<usize>>,
     steps: usize,
     cfg: f32,
-    strategy: *const c_char,
-    controlled: bool,
-    windows: *const c_char,
-    frames: usize,
-    height: usize,
-    width: usize,
-    audio_frames: usize,
+    #[serde(default = "auto")]
+    strategy: String,
+    #[serde(default)]
+    windows: crate::FfiWindowPlanSpec,
+    /// Bytes each offered device may map, in rank order.
+    budgets: Vec<usize>,
+}
+
+fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
+    ensure!((1..=1000).contains(&spec.steps) && spec.cfg.is_finite(), "Invalid steps or CFG");
+    let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
+    let (Some(traits), None) = (sampled.next(), sampled.next()) else {
+        anyhow::bail!("Expected the weights of one diffusion model");
+    };
+    let mut layout = WeightLayout::default();
+    for weights in &spec.weights {
+        let demand = weights.demand()?;
+        layout.resident += demand.streamed;
+        layout.block = layout.block.max(demand.largest);
+    }
+    let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
+    let shape = match spec.shapes.first().filter(positive).map(Vec::as_slice) {
+        Some(&[b, c, h, w]) => DiffusionTensorShape::bchw(b, c, h, w),
+        Some(&[b, c, f, h, w]) => DiffusionTensorShape::bcfhw(b, c, f, h, w),
+        _ => anyhow::bail!("Expected a sampled latent of four or five positive dimensions"),
+    };
+    let secondary = match spec.shapes.get(1) {
+        Some(stream) => *stream.last().filter(|_| positive(&stream)).context("Invalid secondary latent shape")?,
+        None => 0,
+    };
+    let layers = crate::window_layers(spec.windows)?;
+    let plan = (!layers.is_empty())
+        .then(|| CompositeWindowPlan::compile(traits.media, shape.to_canonical_5d(traits.family), secondary, layers))
+        .transpose()?;
+    let request = RankRequest {
+        requested: MultiGpuDiffusionMode::parse(&spec.strategy)?,
+        sequence_heads: traits.family.sequence_heads(),
+        steps: spec.steps,
+        cfg: spec.cfg,
+        // Native requests supply negative conditioning whenever CFG differs from one.
+        has_negative: spec.cfg != 1.0,
+        windows: plan.as_ref(),
+        controlled: traits.controlled,
+    };
+    let selection = dinkster_models::unified::select_ranks(
+        &request,
+        spec.budgets.len(),
+        Some((&spec.budgets, layout)),
+        dinkster_hal::CudaBackend::can_access_peer,
+    )?;
+    Ok((selection, plan.is_some()))
+}
+
+/// Chooses the split and the ranks for a sample before any backend is opened or sample
+/// data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the latent
+/// stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested split;
+/// `windows`, the window plan; and `budgets`, the bytes each offered device may map, in
+/// rank order. Returns the rank count and reports the decision to `dispatch`, or returns
+/// `0` with the error set.
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
+    spec: *const c_char,
+    dispatch: Option<DkDispatch>,
 ) -> usize {
-    let result = crate::parse_ffi_window_plan(windows).and_then(|layers| {
-        ensure!(
-            available > 0 && (1..=1000).contains(&steps) && cfg.is_finite(),
-            "Invalid device count, steps or CFG"
-        );
-        let requested = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
-        let (mode, available) = dinkster_models::unified::preferred_sequence_split(
-            requested,
-            available,
-            dinkster_models::minimax_h3::NUM_HEADS,
-            !layers.is_empty(),
-            controlled,
-            dinkster_hal::CudaBackend::can_access_peer,
-        );
-        if mode.is_sequence() {
-            return Ok(available);
-        }
-        let plan = (!layers.is_empty()).then(|| CompositeWindowPlan::compile(
-            FamilyMediaDescriptor::minimax_h3_av(),
-            DiffusionTensorShape::bcfhw(1, 24, frames, height, width)
-                .to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
-            audio_frames,
-            layers,
-        )).transpose()?;
-        dinkster_models::unified::automatic_ranks(plan.as_ref(), steps, cfg, cfg != 1.0, available)
-    });
+    let result = cstr_to_str(spec)
+        .and_then(|json| Ok(serde_json::from_str::<RankSpec>(json)?))
+        .and_then(sampling_ranks)
+        .and_then(|(selection, windowed)| {
+            report_dispatch(dispatch, selection.ranks, selection.split(windowed), &selection.reason())?;
+            Ok(selection.ranks)
+        });
     result.unwrap_or_else(|e| {
         set_err(&e);
         0
@@ -233,7 +294,7 @@ pub struct DkH3Control {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     handle: *mut DkDiffusionHandle,
     granted: usize,
     seed: u64,
@@ -263,7 +324,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
-    dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
+    dispatch: Option<DkDispatch>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
@@ -440,14 +501,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             });
         }
         let layers = window_layers(spec)?;
-        let (mode, granted) = dinkster_models::unified::preferred_sequence_split(
-            MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
-            granted,
-            dinkster_models::minimax_h3::NUM_HEADS,
-            !layers.is_empty(),
-            control_count != 0,
-            dinkster_hal::CudaBackend::can_access_peer,
-        );
+        let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
             granted,
@@ -462,13 +516,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             neg.as_ref(),
             &layers,
             &slots,
-            |count, split| {
-                if let Some(callback) = dispatch {
-                    let name = std::ffi::CString::new(split)?;
-                    ensure!(callback(count, name.as_ptr()), "Sampling dispatch callback failed");
-                }
-                Ok(())
-            },
+            |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
         )?;
         ensure!(
             out.final_video_latent.len() == video_len && out.final_audio_latent.len() == audio_len,

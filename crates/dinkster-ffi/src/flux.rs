@@ -4,6 +4,7 @@
 //! `T5EncoderEngine`, the universal diffusion engine, and `AutoencoderKlEngine`. Nothing here
 //! takes a memory figure from the caller or reports one for it to plan with.
 
+use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, set_err, DkBackendHandle, DkDiffusionHandle,
     DkVaeEngineHandle, DkWeightOwners,
@@ -106,15 +107,18 @@ unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionC
 }
 
 /// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
-/// schedule, as KSampler runs it. `latent` receives the result in the VAE's own space.
-/// The cancellation probe may run on the sampling thread until the call returns.
+/// schedule, as KSampler runs it, on up to `granted` of the handle's ranks. `strategy`
+/// is the requested split. `latent` receives the result in the VAE's own space.
+/// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn dk_flux_sample_f32(
+pub unsafe extern "C" fn dk_flux_sample_f32_v2(
     handle: *mut DkDiffusionHandle,
+    granted: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
+    strategy: *const c_char,
     positive: &DkFluxPrompt,
     negative: *const DkFluxPrompt,
     height: usize,
@@ -123,6 +127,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     latent_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
 ) -> i32 {
     status(dinkster_hal::with_cancel_probe(
         cancelled,
@@ -132,6 +137,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
+            let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
             let name = cstr_to_str(sampler)?;
             ensure!(
@@ -178,8 +184,8 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                     .pop()
                     .context("Missing seeded noise")?;
             let out = h.engine.sample_f32(
-                1,
-                MultiGpuDiffusionMode::Auto,
+                granted,
+                mode,
                 &guider,
                 noise,
                 Vec::new(),
@@ -190,7 +196,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                 neg.as_ref(),
                 &[],
                 &[],
-                |_, _| Ok(()),
+                |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
             )?;
             ensure!(
                 out.final_video_latent.len() == latent_len,

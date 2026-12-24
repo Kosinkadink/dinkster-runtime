@@ -40,6 +40,7 @@ from .patcher import (
     DinksterVaeEngine,
     DinksterWanEngine,
     DinksterWanVaeEngine,
+    RankPlan,
     apply_dinkster_spatial_tiling,
     create_dinkster_lora_hook,
     cuda_visible_device_count,
@@ -49,6 +50,7 @@ from .patcher import (
     host_weight_bytes_by_model,
     load_dinkster_model,
     patch_dinkster_model,
+    sampling_ranks,
 )
 
 __version__ = "0.1.7"
@@ -86,6 +88,7 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "RankPlan",
     "WireTensor",
     "__version__",
     "admit_host",
@@ -100,5 +103,6 @@ __all__ = [
     "flux_route_supports",
     "load_dinkster_model",
     "patch_dinkster_model",
+    "sampling_ranks",
     "spawn_dinkster_daemon",
 ]

@@ -1,39 +1,175 @@
 use super::*;
 use dinkster_nn::runtime_ext::ContextFuseKind;
 
-#[test]
-fn sequence_preferences_respect_head_partitions_and_existing_conditioning() {
-    use MultiGpuDiffusionMode::{Auto, Sequence};
+const H3_HEADS: Option<usize> = Some(crate::minimax_h3::NUM_HEADS);
 
-    let split = |mode, count, windows, controls| {
-        preferred_sequence_split(mode, count, crate::minimax_h3::NUM_HEADS, windows, controls, |_, _| true)
-    };
-    for (available, expected) in [
-        (1, (Auto, 1)),
-        (2, (Sequence, 2)),
-        (3, (Sequence, 2)),
-        (16, (Sequence, 8)),
+fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'static> {
+    RankRequest {
+        requested: MultiGpuDiffusionMode::parse(requested).unwrap(),
+        sequence_heads: heads,
+        steps: 3,
+        cfg,
+        has_negative: true,
+        windows: None,
+        controlled: false,
+    }
+}
+
+/// The split name, the rank count and the reason of a selection.
+fn chosen(
+    request: &RankRequest<'_>,
+    offered: usize,
+    budgets: Option<&[usize]>,
+    access: impl Fn(usize, usize) -> bool,
+) -> (&'static str, usize, String) {
+    let layout = WeightLayout { resident: 100, block: 10 };
+    let selection = select_ranks(request, offered, budgets.map(|b| (b, layout)), access).unwrap();
+    (selection.split(request.windows.is_some()), selection.ranks, selection.reason())
+}
+
+#[test]
+fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
+    let all = |_, _| true;
+    let ulysses = request("sequence", H3_HEADS, 1.0);
+    assert_eq!(chosen(&ulysses, 2, None, all), ("sequence", 2, String::new()));
+    assert_eq!(
+        chosen(&ulysses, 3, None, all),
+        ("sequence", 2, "56 attention heads do not divide among 3 GPUs".into())
+    );
+    assert_eq!(chosen(&ulysses, 16, None, all), ("sequence", 8, "at most 8 GPUs work together".into()));
+    assert_eq!(chosen(&request("sequence", Some(24), 1.0), 3, None, all).1, 3);
+    // Ring partitions tokens, so it takes ranks that do not divide the heads.
+    assert_eq!(chosen(&request("ring", H3_HEADS, 1.0), 3, None, all), ("ring", 3, String::new()));
+    assert_eq!(chosen(&request("ring_fp8", H3_HEADS, 1.0), 3, None, all).0, "ring_fp8");
+    assert_eq!(
+        chosen(&request("sequence", Some(7), 1.0), 4, None, all),
+        ("single", 1, "7 attention heads do not divide among 4 GPUs; each step needs one prediction".into())
+    );
+
+    // Device 3 cannot read device 0: the first three still form a group.
+    let one_way = |a, b| (a, b) != (3, 0);
+    assert_eq!(
+        chosen(&request("ring", H3_HEADS, 1.0), 4, None, one_way),
+        ("ring", 3, "GPU 3 has no usable direct link to the GPUs before it".into())
+    );
+    assert_eq!(chosen(&ulysses, 4, None, one_way).1, 2);
+    // Device 0 cannot read device 1: no group forms, and CFG keeps its second GPU.
+    let unlinked = |a, b| (a, b) != (0, 1);
+    assert_eq!(
+        chosen(&request("ring", H3_HEADS, 2.0), 4, None, unlinked),
+        ("guidance", 2, "GPU 1 has no usable direct link to the GPUs before it; split CFG uses two GPUs".into())
+    );
+    assert_eq!(
+        chosen(&ulysses, 2, None, unlinked),
+        ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
+    );
+
+    let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
+    assert_eq!(
+        chosen(&controlled, 2, None, all),
+        ("guidance", 2, "sequence splitting does not support control latents".into())
+    );
+    assert_eq!(
+        chosen(&request("ring", None, 3.5), 2, None, all),
+        ("guidance", 2, "this model has no sequence split".into())
+    );
+    assert_eq!(
+        chosen(&request("sequence", None, 1.0), 2, None, all),
+        ("single", 1, "this model has no sequence split; each step needs one prediction".into())
+    );
+    assert_eq!(
+        chosen(&request("ring", H3_HEADS, 2.0), 1, None, all),
+        ("single", 1, "one GPU is available to this model".into())
+    );
+}
+
+#[test]
+fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg() {
+    let all = |_, _| true;
+    for (offered, expected) in [
+        (1, ("single", 1, "")),
+        (2, ("guidance", 2, "")),
+        (3, ("guidance", 2, "split CFG uses two GPUs")),
     ] {
-        assert_eq!(split(Sequence, available, false, false), expected);
+        let (split, ranks, reason) = chosen(&request("auto", None, 2.0), offered, None, all);
+        assert_eq!((split, ranks, reason.as_str()), expected);
     }
-    assert_eq!(preferred_sequence_split(Sequence, 3, 24, false, false, |_, _| true), (Sequence, 3));
-    assert_eq!(split(Sequence, 2, true, false), (Auto, 2));
-    assert_eq!(split(Sequence, 2, false, true), (Auto, 2));
-    assert_eq!(split(Auto, 2, false, false), (Auto, 2));
-    let connected = direct_sequence_ranks(4, |a, b| (a, b) != (0, 3));
-    assert_eq!(split(Sequence, connected, false, false), (Sequence, 2));
-    for name in ["ring", "ring_fp8"] {
-        let mode = MultiGpuDiffusionMode::parse(name).unwrap();
-        assert_eq!(split(mode, connected, false, false), (mode, 3));
-        let (fallback, available) = preferred_sequence_split(mode, 4, 24, false, false, |a, b| (a, b) != (1, 0));
-        assert_eq!((fallback, available), (Auto, 4));
-        assert_eq!(automatic_ranks(None, 4, 2.0, true, available).unwrap(), 2);
-        assert_eq!(automatic_ranks(None, 4, 1.0, false, available).unwrap(), 1);
-        assert_eq!(split(mode, 3, false, false), (mode, 3));
-        assert_eq!(split(mode, 1, false, false), (Auto, 1));
-        assert_eq!(split(mode, 2, true, false), (Auto, 2));
-        assert_eq!(split(mode, 2, false, true), (Auto, 2));
+    assert_eq!(chosen(&request("auto", None, 1.0), 2, None, all), ("single", 1, "each step needs one prediction".into()));
+    let unguided = RankRequest { has_negative: false, ..request("guidance", None, 2.0) };
+    assert_eq!(chosen(&unguided, 2, None, all).1, 1);
+    assert_eq!(
+        chosen(&request("window", None, 2.0), 2, None, all),
+        ("guidance", 2, "no context windows are set".into())
+    );
+
+    // 17 latent frames in windows of 39 real frames: two windows a step once the first
+    // sequential step has run. A window of 56 or more real frames covers the clip.
+    let plan = |length, sequential| {
+        CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::minimax_h3_av(),
+            DiffusionTensorShape::bcfhw(1, 2, 17, 2, 2).to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
+            92,
+            vec![WindowPlanLayer::minimax_h3_real_frames(length, 22, ContextFuseKind::Pyramid, sequential, 5)],
+        )
+        .unwrap()
+    };
+    let (two, sequential, whole) = (plan(39, 1), plan(39, 3), plan(56, 0));
+    let windowed = |plan, requested, cfg| RankRequest { windows: Some(plan), ..request(requested, H3_HEADS, cfg) };
+    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, None, all), ("window", 2, String::new()));
+    assert_eq!(
+        chosen(&windowed(&two, "auto", 2.0), 4, None, all),
+        ("window", 2, "no step has more than 2 context windows".into())
+    );
+    for plan in [&sequential, &whole] {
+        assert_eq!(
+            chosen(&windowed(plan, "auto", 2.0), 2, None, all),
+            ("single", 1, "context windows run one at a time".into())
+        );
     }
+    for requested in ["guidance", "ring"] {
+        assert_eq!(
+            chosen(&windowed(&two, requested, 2.0), 2, None, all),
+            ("window", 2, "context windows take precedence".into())
+        );
+    }
+}
+
+#[test]
+fn a_rank_whose_budget_would_slow_the_split_is_left_out_with_the_ranks_after_it() {
+    let all = |_, _| true;
+    // With all blocks at 100 bytes and the largest at 10: 100 keeps everything on the
+    // device, 50 whole blocks, 5 part of a block.
+    let cfg = request("auto", H3_HEADS, 2.0);
+    let ring = request("ring", H3_HEADS, 2.0);
+    let small = "GPU 1's memory grant keeps too little of the model on it";
+    assert_eq!(chosen(&cfg, 2, Some(&[100, 50]), all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&cfg, 2, Some(&[50, 100]), all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&cfg, 2, Some(&[100, 5]), all), ("single", 1, small.into()));
+    assert_eq!(chosen(&cfg, 2, Some(&[5, 5]), all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&cfg, 2, Some(&[100, 0]), all), ("single", 1, small.into()));
+    assert_eq!(chosen(&cfg, 2, Some(&[5, 0]), all), ("single", 1, small.into()));
+    // Work that would not use the rank is not blamed on its budget.
+    assert_eq!(
+        chosen(&request("auto", H3_HEADS, 1.0), 2, Some(&[100, 5]), all),
+        ("single", 1, "each step needs one prediction".into())
+    );
+
+    // Every rank of a sequence split takes part in every attention call.
+    assert_eq!(chosen(&ring, 2, Some(&[100, 100]), all), ("ring", 2, String::new()));
+    assert_eq!(chosen(&ring, 2, Some(&[50, 100]), all), ("ring", 2, String::new()));
+    assert_eq!(chosen(&ring, 2, Some(&[100, 50]), all), ("guidance", 2, small.into()));
+    assert_eq!(
+        chosen(&ring, 3, Some(&[100, 100, 50]), all),
+        ("ring", 2, "GPU 2's memory grant keeps too little of the model on it".into())
+    );
+    assert_eq!(
+        chosen(&request("ring", H3_HEADS, 1.0), 3, Some(&[100, 50, 100]), all),
+        ("single", 1, format!("{small}; each step needs one prediction"))
+    );
+
+    let layout = WeightLayout { resident: 100, block: 10 };
+    assert!(select_ranks(&cfg, 2, Some((&[100], layout)), all).is_err());
+    assert!(select_ranks(&cfg, 0, None, all).is_err());
 }
 
 struct Rank {
@@ -455,8 +591,8 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
             Some(&cond),
             &[],
             &[],
-            |count, split| {
-                assert_eq!((count, split), (2, "guidance"));
+            |count, split, reason| {
+                assert_eq!((count, split, reason), (2, "guidance", ""));
                 Ok(())
             },
         )
@@ -506,7 +642,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
             Some(&cond),
             &[],
             controls,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         ).map(|out| out.final_video_latent)
     };
     let base = sample(1., &[])?;
@@ -559,7 +695,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
             Some(&cond),
             layers.as_slice(),
             &[],
-            |count, split| {
+            |count, split, _| {
                 assert_eq!(count, if peer { 2 } else { 1 });
                 assert_eq!(split, if !peer { "single" } else if length > 0 { "window" } else { "guidance" });
                 Ok(())
@@ -655,7 +791,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
             Some(&cond),
             &layers,
             &[],
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )?;
         assert_eq!(sampled.final_video_latent, reference.final_video_latent);
         assert_eq!(sampled.final_audio_latent, reference.final_audio_latent);
