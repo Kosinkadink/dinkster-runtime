@@ -916,7 +916,8 @@ mod conditioning_tests {
             crate::dk_mgpu_diffusion_engine_destroy(direct);
             crate::dk_backend_destroy(backend);
 
-            // Under a grant that counted the negative for a CFG of 3.5 and not for one.
+            // Under a grant that declared the clip `sample` draws, and counted the negative
+            // for a CFG of 3.5 and not for one.
             let backend = crate::dk_backend_create(budget);
             let open = |cfg: f32| {
                 let spec = format!(
@@ -930,7 +931,8 @@ mod conditioning_tests {
                 let none = std::ptr::null();
                 let grant = crate::managed::dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
                 assert_ne!(grant, 0, "{}", said());
-                assert_ne!(crate::managed::dk_managed_grant_assign_device(grant, backend, budget), 0, "{}", said());
+                let limit = crate::managed::dk_managed_grant_assign_device(grant, backend, budget);
+                assert!(limit != 0 && limit != usize::MAX, "{}", said());
                 grant
             };
             let unguided = open(1.0);
