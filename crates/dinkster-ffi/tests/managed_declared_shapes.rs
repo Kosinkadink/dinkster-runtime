@@ -364,6 +364,93 @@ fn a_flux_decode_larger_than_the_call_declared_is_refused_before_it_takes_memory
     unsafe { a_decoder_is_held_to_what_its_call_declared(path.as_ref(), 4) };
 }
 
+/// Encodes one 32 by 32 image on `handle`: the latent, or the error the export left. An
+/// encode that fails has to leave the latent as it was. The buffer has room for the mean
+/// and the variance of the posterior; the export writes the mean.
+unsafe fn encode(handle: *mut DkVaeEngineHandle) -> Result<Vec<f32>, String> {
+    let image: Vec<f32> = (0..3 * 32 * 32)
+        .map(|i| (i % 23) as f32 / 23.0 - 0.5)
+        .collect();
+    let mean = dk_vae_z_channels(handle) * 4 * 4;
+    let mut latent = vec![f32::NAN; 2 * mean];
+    let status = dk_vae_encode_host_f32(handle, image.as_ptr(), 1, 32, 32, latent.as_mut_ptr());
+    if status != 0 {
+        assert!(
+            latent.iter().all(|v| v.is_nan()),
+            "an encode that failed wrote to its latent"
+        );
+        return Err(last_error());
+    }
+    let written = latent.iter().take_while(|v| v.is_finite()).count();
+    assert!(
+        written == mean || written == 2 * mean,
+        "the encode wrote {written} values"
+    );
+    latent.truncate(written);
+    Ok(latent)
+}
+
+/// `autoencoder_kl.decoder` declares a decode: its admission counted the decoder's
+/// weights and the pixels of the declared latent. An encode on the handle runs weights
+/// and makes copies the call declared nothing of, and is refused with nothing taken. A
+/// handle loaded without a grant, outside managed execution, encodes as before.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint, which has an encoder"]
+fn an_encode_on_a_decoder_whose_call_declared_only_a_decode_is_refused() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    let checkpoint = c(&path);
+    let mut judge = Judge::default();
+    unsafe {
+        // The direct API, before any call is managed in this process.
+        let own = dk_backend_create(BUDGET);
+        assert!(!own.is_null(), "{}", last_error());
+        let direct = dk_vae_engine_create(own, checkpoint.as_ptr());
+        assert!(!direct.is_null(), "{}", last_error());
+        let expected = encode(direct).unwrap_or_else(|error| panic!("a direct encode: {error}"));
+        dk_vae_engine_destroy(direct);
+        dk_backend_destroy(own);
+
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let device = &(*backend).backend;
+        let held = || {
+            (
+                device.pool().stats().held_bytes(),
+                HostRamPool::global().held_bytes(),
+            )
+        };
+        let grant = open_on(
+            &format!("[{}]", decoder(path.as_ref(), 1, 4)),
+            backend,
+            GRANTED,
+        );
+        let handle = dk_managed_vae_engine_create(grant, backend, checkpoint.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        decode_host(handle, 1, 4).unwrap_or_else(|error| panic!("the declared decode: {error}"));
+        let before = held();
+        let outcome = encode(handle);
+        if let Ok(latent) = &outcome {
+            assert!(
+                *latent == expected,
+                "the managed handle encodes differently from the direct one"
+            );
+        }
+        judge.larger(
+            "dk_vae_encode_host_f32 encoded an image for a call that declared only a decode"
+                .to_string(),
+            outcome,
+            [before, held()],
+        );
+        decode_host(handle, 1, 4)
+            .unwrap_or_else(|error| panic!("the declared decode, again: {error}"));
+        dk_managed_grant_close(grant);
+        dk_vae_engine_destroy(handle);
+        dk_backend_destroy(backend);
+    }
+    judge.verdict();
+}
+
 /// A call that runs two decoders declares a latent for each. A decoder is held to the
 /// declaration of its own checkpoint: the larger latent the call declared for the other
 /// decoder, which is weights of the same kind, is not its to decode.
@@ -610,7 +697,23 @@ unsafe fn sample_with_hints(
     handle: *mut DkDiffusionHandle,
     patch: &CStr,
     channels: &[usize],
+    latent: [usize; 3],
+) -> String {
+    sample(handle, patch, channels, latent, "")
+}
+
+/// Context windows of three latent frames that overlap by one, as the sample export
+/// reads them.
+const WINDOWS: &str = r#"{"temporal": {"schedule": "standard_static", "fuse_method": "pyramid", "context_length": 3, "context_overlap": 1}}"#;
+
+/// `sample_with_hints` for a call sampled in the context windows `windows` describes,
+/// or whole when it is empty.
+unsafe fn sample(
+    handle: *mut DkDiffusionHandle,
+    patch: &CStr,
+    channels: &[usize],
     [frames, height, width]: [usize; 3],
+    windows: &str,
 ) -> String {
     let hints: Vec<Vec<f32>> = channels
         .iter()
@@ -639,7 +742,7 @@ unsafe fn sample_with_hints(
         audio: std::ptr::null(),
         audio_count: 0,
     };
-    let (sampler, none) = (c("euler"), c(""));
+    let (sampler, windows) = (c("euler"), c(windows));
     let mut video = vec![f32::NAN; 24 * frames * height * width];
     let mut audio = vec![f32::NAN; 32 * 2];
     let status = dk_sample_conditioned_av_f32_with_events_v10(
@@ -651,7 +754,7 @@ unsafe fn sample_with_hints(
         sampler.as_ptr(),
         std::ptr::null(),
         std::ptr::null(),
-        none.as_ptr(),
+        windows.as_ptr(),
         &empty,
         std::ptr::null(),
         std::ptr::null(),
@@ -788,6 +891,86 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
             );
             dk_managed_grant_close(grant);
         }
+
+        dk_mgpu_diffusion_engine_destroy(handle);
+        dk_backend_destroy(backend);
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+}
+
+/// A call that did not declare context windows was admitted for a sample run whole: a
+/// rank's buffer for a control is sized for its modulation, not for a crop of the hint.
+/// The same sample in context windows is work the call did not declare and is refused
+/// before anything is copied for it, with a control and without one. A call that
+/// declared windows runs them.
+#[test]
+#[ignore = "needs DINKSTER_H3_DIFFUSION and DINKSTER_H3_CONTROL, the paths of a MiniMax H3 checkpoint and of a Fun control patch for it"]
+fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copied() {
+    let _device = dinkster_hal::device_test_guard();
+    let (diffusion, patch) = (
+        h3_fixture("DINKSTER_H3_DIFFUSION"),
+        h3_fixture("DINKSTER_H3_CONTROL"),
+    );
+    let budget = h3_budget();
+    const LATENT: [usize; 3] = [5, 30, 52];
+    let call = |windowed: bool| {
+        format!(
+            r#"[{{"kind": "minimax_h3.diffusion", "path": {diffusion:?}, "windowed": {windowed}, "controls": [{{"path": {patch:?}, "latent": {LATENT:?}}}]}}]"#
+        )
+    };
+    let (checkpoint, patch_path, no_adapters) = (c(&diffusion), c(&patch), c("[]"));
+    let mut accepted = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(budget);
+        assert!(!backend.is_null(), "{}", last_error());
+        let whole = open_on(&call(false), backend, budget);
+        let handle = dk_managed_h3_sampler_create(
+            whole,
+            &(backend as *const DkBackendHandle),
+            1,
+            checkpoint.as_ptr(),
+            no_adapters.as_ptr(),
+        );
+        assert!(!handle.is_null(), "{}", last_error());
+        let host = HostRamPool::global().held_bytes();
+        let said = sample(handle, &patch_path, &[24], LATENT, "");
+        assert!(
+            said.contains(PAST_THE_CONTROLS),
+            "the declared sample: {said}"
+        );
+        for (what, channels) in [("with its control", &[24][..]), ("with no control", &[])] {
+            let said = sample(handle, &patch_path, channels, LATENT, WINDOWS);
+            if said.contains(PAST_THE_CONTROLS) {
+                accepted.push(format!(
+                    "a sample in context windows {what} for a call that declared none"
+                ));
+            } else {
+                assert!(
+                    said.contains("declare"),
+                    "a windowed sample {what} failed otherwise: {said}"
+                );
+            }
+            assert_eq!(
+                HostRamPool::global().held_bytes(),
+                host,
+                "a windowed sample {what} left host memory held"
+            );
+        }
+        dk_managed_grant_close(whole);
+
+        let windowed = open_on(&call(true), backend, budget);
+        assert_eq!(
+            dk_managed_diffusion_bind(windowed, handle),
+            0,
+            "{}",
+            last_error()
+        );
+        let said = sample(handle, &patch_path, &[24], LATENT, WINDOWS);
+        assert!(
+            said.contains(PAST_THE_CONTROLS),
+            "the declared windows: {said}"
+        );
+        dk_managed_grant_close(windowed);
 
         dk_mgpu_diffusion_engine_destroy(handle);
         dk_backend_destroy(backend);
