@@ -3232,8 +3232,20 @@ impl WeightArena {
         if self.active_host_guard.is_none() {
             self.active_host_guard = Some(self.host.enter_active());
         }
-        if self.by_op.is_some() {
-            if !self.stages_blocks() {
+        if let Some(op) = &self.by_op {
+            if self.stages_blocks() {
+                // From the first page of each block that goes through the ring to the
+                // last: a block the device holds whole has none.
+                let reqs: Vec<(usize, usize, usize)> = (0..self.dev.len())
+                    .filter_map(|i| {
+                        let first = op.kept[i].iter().position(|&kept| !kept)?;
+                        let last = op.kept[i].iter().rposition(|&kept| !kept)?;
+                        let to = ((last + 1) * op.small).min(self.dev[i].1);
+                        Some((i, first * op.small, to))
+                    })
+                    .collect();
+                self.host.register_held_ranges(&reqs);
+            } else {
                 let reqs: Vec<(usize, usize, usize)> =
                     (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
                 self.host.ensure_ranges_in_ram(&reqs)?;
@@ -3249,7 +3261,9 @@ impl WeightArena {
             .iter()
             .map(|&i| (i, self.prefix[i], self.dev[i].1))
             .collect();
-        if !self.stages_blocks() {
+        if self.stages_blocks() {
+            self.host.register_held_ranges(&reqs);
+        } else {
             self.host.ensure_ranges_in_ram(&reqs)?;
         }
         self.backend.reset_vmm_high_water();
@@ -4135,6 +4149,29 @@ fn take_device_memory_but(
     Ok(taken)
 }
 
+/// Has the device layer refuse to page-lock any host buffer it is asked to, as over its
+/// quota of such memory, until dropped. A test that sets it holds the device guard.
+#[cfg(test)]
+struct NoPageLocks;
+
+#[cfg(test)]
+impl NoPageLocks {
+    const QUOTA: &'static str = "DK_MAX_PINNED_HOST_MIB";
+
+    fn new() -> Self {
+        // Less than any buffer a test asks to have locked.
+        std::env::set_var(Self::QUOTA, "1");
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoPageLocks {
+    fn drop(&mut self) {
+        std::env::remove_var(Self::QUOTA);
+    }
+}
+
 /// Blocks with no host copies, for tests that count reads: every byte the device holds of
 /// them was read from the block's source, which counts how often each block is read and
 /// can be made to fail for block 1.
@@ -4316,9 +4353,10 @@ fn a_placement_the_device_refuses_part_way_reads_no_block_twice() -> Result<()> 
     Ok(())
 }
 
-/// A model under host grants streams the blocks that follow its resident ones from host
-/// copies that are not page-locked, which the device copies while the thread that queues the
-/// copy waits. The first of those copies is made when its block is asked for, once the
+/// A model under host grants whose host copies the device layer refuses to page-lock
+/// streams the blocks that follow its resident ones from those copies as they are, which
+/// the device copies while the thread that queues the copy waits. The first of those
+/// copies is made when its block is asked for, once the
 /// resident blocks before it are queued, and not ahead of the next pass, where nothing would
 /// run beside it. Every byte of every block is its own in pass after pass: while the host
 /// keeps no copy and each streamed block is read from its source once a pass, once the host
@@ -4331,6 +4369,7 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     let Some(mut model) = SourcedBlocks::new()? else {
         return Ok(());
     };
+    let _pageable = NoPageLocks::new();
     let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
     let total = SourcedBlocks::TOTAL;
     // Two passes with nothing changed between them: every byte, and the same placement.
@@ -4361,8 +4400,9 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
         assert!(!model.arena.prefetched);
     }
 
-    // The host keeps what it reads from here on, in memory that is not page-locked. The
-    // first streamed block is not copied ahead of the next pass, and nothing is read again.
+    // The host keeps what it reads from here on, in memory that every pass asks to have
+    // page-locked and that stays as it is. The first streamed block is not copied ahead of
+    // the next pass, and nothing is read again.
     HostRamPool::global().set_explicit_cap_bytes(None);
     model.run_pass_reading_every_byte()?;
     assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
@@ -4372,6 +4412,7 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     for _ in 0..3 {
         model.run_pass_reading_every_byte()?;
         assert_eq!(model.reads(), [0; 8]);
+        assert!(!model.arena.host.holds_range_registered(5, 0, block));
         assert!(!model.arena.prefetched);
     }
     assert_eq!(model.arena.epoch(), placed);
@@ -4406,16 +4447,63 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     Ok(())
 }
 
-/// A model under host grants streams its operations from host copies that are not
-/// page-locked, which the device copies while the thread that queues the copy waits. Once a
-/// pass has shown the order, the copies for later operations are made after the caller has
-/// queued the work of the operation it announced, and they leave that operation's pages
-/// alone: when an announcement returns, the pages of the operation announced before it are
-/// still in the ring, so no copy was queued behind work the caller had only just queued.
-/// Nothing is copied after the operation that reads it was announced. Both hold when
-/// operations are read again within a block, and in the pass after one that stopped part
-/// way. Every operation's bytes are its own in every pass, read by work queued behind its
-/// announcement and compared once the pass is over, also while the order is new.
+/// A pass of a model under host grants page-locks the host copies it already holds of the
+/// blocks it streams, where they are. The device then copies them without the thread that
+/// queues the copy, so the first is copied ahead of the next pass again. Nothing is read
+/// from a source for it, and every byte of every block is its own.
+#[test]
+fn a_pass_page_locks_the_host_copies_of_the_blocks_it_streams() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let block = SourcedBlocks::BLOCK;
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    assert_eq!(
+        model.resident(),
+        [true, true, true, true, true, false, false, false]
+    );
+    model.reads();
+    let locked = |model: &SourcedBlocks| -> Vec<bool> {
+        (5..8).map(|i| model.arena.host.holds_range_registered(i, 0, block)).collect()
+    };
+
+    // The host keeps what this pass reads. The pass began with nothing to lock.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!((5..8).all(|i| model.arena.host.holds_range(i, 0, block)));
+    assert_eq!(locked(&model), [false; 3]);
+    assert!(!model.arena.prefetched);
+
+    // The passes that follow lock those copies and read nothing.
+    let placed = model.arena.epoch();
+    for _ in 0..3 {
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0; 8]);
+        assert_eq!(locked(&model), [true; 3]);
+        assert!(model.arena.prefetched);
+    }
+    assert_eq!(model.arena.epoch(), placed);
+    drop(taken);
+    Ok(())
+}
+
+/// A model under host grants whose host copies the device layer refuses to page-lock
+/// streams its operations from those copies as they are, which the device copies while the
+/// thread that queues the copy waits. Once a pass has shown the order, the copies for later
+/// operations are made after the caller has queued the work of the operation it announced,
+/// and they leave that operation's pages alone: when an announcement returns, the pages of
+/// the operation announced before it are still in the ring, so no copy was queued behind
+/// work the caller had only just queued. Nothing is copied after the operation that reads
+/// it was announced. Both hold when operations are read again within a block, and in the
+/// pass after one that stopped part way. Every operation's bytes are its own in every pass,
+/// read by work queued behind its announcement and compared once the pass is over, also
+/// while the order is new, and once the copies are page-locked after all.
 #[test]
 fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() -> Result<()> {
     use dinkster_hal::VmmAllocation;
@@ -4493,12 +4581,14 @@ fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() 
     let Some(mut model) = SourcedBlocks::new()? else {
         return Ok(());
     };
+    let pageable = NoPageLocks::new();
     let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
     for i in 0..blocks {
         let ops = (0..4).map(|k| (k * OP, (k + 1) * OP, false)).collect();
         model.arena.set_block_ops(i, ops);
     }
-    // The host keeps what it reads, in memory that is not page-locked.
+    // The host keeps what it reads, in memory that every pass asks to have page-locked and
+    // that stays as it is.
     HostRamPool::global().set_explicit_cap_bytes(None);
     let read = VmmAllocation::alloc(&model.be, SourcedBlocks::TOTAL)?;
     // Room for three operations: a ring that holds the one being read, the one before it
@@ -4548,6 +4638,19 @@ fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() 
     pass(&mut model, &read, &in_order, Some(6))?;
     pass(&mut model, &read, &in_order, None)?;
     follows(&mut model, &in_order)?;
+    for i in 0..blocks {
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
+
+    // Once the device layer page-locks them, the next pass locks every copy where it is,
+    // and every operation's bytes are still its own.
+    drop(pageable);
+    for order in [&in_order[..], &in_turn[..], &in_order[..]] {
+        pass(&mut model, &read, order, None)?;
+        for i in 0..blocks {
+            assert!(model.arena.host.holds_range_registered(i, 0, block));
+        }
+    }
     Ok(())
 }
 
