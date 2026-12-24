@@ -1001,7 +1001,7 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_admission::admit_demand;
+    use crate::host_admission::{admit_demand, dk_host_admission_release, dk_host_admit};
     use dinkster_models::host_demand::HostDemand;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1093,6 +1093,63 @@ mod tests {
         next.close();
         assert!(started(ungranted.run_shared()).unwrap().is_none());
         ungranted.run_ungranted_for("refused").unwrap();
+    }
+
+    /// A key a call's spec gives twice is refused when a grant is opened, as it is when
+    /// an admission is made, at every depth: neither keeps one of the two values. A key
+    /// only the grant reads is refused twice by the grant.
+    #[test]
+    fn a_grant_refuses_a_key_given_twice_as_the_admission_does() {
+        let _device = dinkster_hal::device_test_guard();
+        let none = std::ptr::null();
+        let refusal = || {
+            let said = unsafe { std::ffi::CStr::from_ptr(crate::dk_last_error_message()) };
+            said.to_string_lossy().into_owned()
+        };
+        let opens = |spec: &str| {
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            dk_managed_grant_close(number);
+            (number == 0).then(refusal)
+        };
+        let admits = |spec: &str| {
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let admission =
+                unsafe { dk_host_admit(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            if admission.is_null() {
+                return Some(refusal());
+            }
+            unsafe { dk_host_admission_release(admission) };
+            None
+        };
+        for (key, spec) in [
+            ("weights", r#"{"weights": [], "weights": []}"#),
+            ("ranks", r#"{"weights": [], "ranks": 1, "ranks": 2}"#),
+            ("extra", r#"{"weights": [], "extra": 1, "extra": 2}"#),
+            (
+                "schedule",
+                r#"{"weights": [], "schedule": {"steps": 4, "sampler": "euler"},
+                    "schedule": {"steps": 8, "sampler": "euler"}}"#,
+            ),
+            ("steps", r#"{"weights": [], "schedule": {"steps": 4, "steps": 8, "sampler": "euler"}}"#),
+            ("cfg", r#"{"weights": [], "conditioning": {"cfg": 1.0, "cfg": 3.5}}"#),
+            (
+                "shape",
+                r#"{"weights": [], "conditioning": {"cfg": 3.5, "positive": {"shape": [6], "shape": [7]}}}"#,
+            ),
+        ] {
+            let twice = format!("duplicate field `{key}`");
+            let admission = admits(spec).expect("an admission refuses a key given twice");
+            assert!(admission.contains(&twice), "{admission}");
+            let grant = opens(spec).expect("a grant refuses a key given twice");
+            assert!(grant.contains(&twice), "{grant}");
+        }
+        let latent = r#"{"weights": [], "latent": [1, 16, 8, 8], "latent": [1, 16, 16, 16]}"#;
+        let grant = opens(latent).expect("a grant refuses a latent given twice");
+        assert!(grant.contains("duplicate field `latent`"), "{grant}");
+        // The same specs with each key given once are read.
+        assert_eq!(opens(r#"{"weights": [], "ranks": 1, "extra": 1}"#), None);
+        assert_eq!(admits(r#"{"weights": [], "ranks": 1, "extra": 1}"#), None);
     }
 
     /// A model that counts the calls it ran and holds device bytes until it is parked.
