@@ -247,6 +247,15 @@ impl RequiredHostBytes {
             .fetch_sub(funded, Ordering::AcqRel);
         funded
     }
+
+    /// Counts `bytes` again that `note_allocated` stopped counting: the work gave back
+    /// what it held of them and will allocate them anew.
+    pub fn note_returned(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        HostRamPool::global()
+            .required_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
+    }
 }
 
 impl Drop for RequiredHostBytes {

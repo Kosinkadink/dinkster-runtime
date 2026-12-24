@@ -7,6 +7,7 @@ use dinkster_models::host_demand::{ComputedDemand, HostDemand, SampleSchedule, W
 use dinkster_models::unified::ConditioningBuffer;
 use dinkster_nn::computed_store::{ComputedReservation, ComputedStore};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -105,6 +106,56 @@ pub struct DkHostAdmission {
     computed: Vec<(ComputedDemand, ComputedReservation)>,
     required: Arc<RequiredHostBytes>,
     kept: Mutex<Kept>,
+    conditioning: Arc<ConditioningCount>,
+}
+
+/// What an admission counted for the sampler's copies of the call's conditioning, and
+/// what the copies that are held now have taken off that count.
+#[derive(Default)]
+struct ConditioningCount {
+    /// Bytes the admission counted for the copies.
+    reserved: usize,
+    held: Mutex<HeldCopies>,
+}
+
+#[derive(Default)]
+struct HeldCopies {
+    /// Bytes taken off the admission's count, never more than `reserved`.
+    credited: usize,
+    /// By the address of each copy: the bytes it took off, and the holders that named it.
+    copies: HashMap<usize, (usize, usize)>,
+}
+
+/// A sampler's copies of a call's conditioning, held. The pool counts a copy as held
+/// from the moment it is made, so for as long as this lives the admission does not count
+/// its bytes as ones the call has yet to allocate. When it is dropped the copies are let
+/// go and the admission counts their bytes again: the next sample under the same
+/// admission makes its copies anew and finds its room kept.
+pub(crate) struct CopiedConditioning {
+    count: Arc<ConditioningCount>,
+    required: Weak<RequiredHostBytes>,
+    copies: Vec<Arc<ConditioningBuffer>>,
+}
+
+impl Drop for CopiedConditioning {
+    fn drop(&mut self) {
+        let mut held = self.count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut returned = 0;
+        for copy in &self.copies {
+            let address = Arc::as_ptr(copy) as usize;
+            let Some((bytes, holders)) = held.copies.get_mut(&address) else { continue };
+            *holders -= 1;
+            if *holders == 0 {
+                returned += *bytes;
+                held.copies.remove(&address);
+            }
+        }
+        held.credited -= returned;
+        // An admission that was released counts nothing any more.
+        if let Some(required) = self.required.upgrade() {
+            required.note_returned(returned);
+        }
+    }
 }
 
 /// The admitted bytes that stay with the call's weights once they are allocated, and what
@@ -154,6 +205,39 @@ impl DkHostAdmission {
         self.required.note_allocated(allocated);
         self.required.bytes()
     }
+
+    /// Says that the sampler holds `copies` of the call's conditioning: the buffers it
+    /// made of the streams the admission was told of, and only those it did make. Their
+    /// bytes stop counting as ones the call has yet to allocate until the result is
+    /// dropped, which lets the copies go.
+    ///
+    /// No more is taken off than the admission counted for conditioning, so what it
+    /// counts for the caller's other data, for weights and for rows is never touched: a
+    /// copy larger than was declared, or one of a stream the admission did not count,
+    /// stays counted by the pool alone. A copy that is named again while it is held, by
+    /// another rank or a call made again, takes nothing off a second time.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the call from managed sampling is the managed entry's to make"))]
+    pub(crate) fn conditioning_copied(&self, copies: &[Arc<ConditioningBuffer>]) -> CopiedConditioning {
+        let count = &self.conditioning;
+        let mut held = count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for copy in copies {
+            let address = Arc::as_ptr(copy) as usize;
+            if let Some((_, holders)) = held.copies.get_mut(&address) {
+                *holders += 1;
+                continue;
+            }
+            let bytes = ConditioningBuffer::host_bytes(copy.capacity());
+            let credit = self.required.note_allocated(bytes.min(count.reserved - held.credited));
+            held.credited += credit;
+            held.copies.insert(address, (credit, 1));
+        }
+        drop(held);
+        CopiedConditioning {
+            count: Arc::clone(count),
+            required: Arc::downgrade(&self.required),
+            copies: copies.to_vec(),
+        }
+    }
 }
 
 pub(crate) type Owners = Vec<Arc<dyn HostWeightOwner>>;
@@ -168,7 +252,9 @@ pub(crate) fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Re
         None => 0,
     };
     let copied = spec.extra.checked_add(conditioning).context("Invalid size of the caller's data")?;
-    admit_demand(&demand_of(spec)?, spec.ranks, copied, owners, factors)
+    let (mut admission, sizes) = admit_demand(&demand_of(spec)?, spec.ranks, copied, owners, factors)?;
+    admission.conditioning = Arc::new(ConditioningCount { reserved: conditioning, ..Default::default() });
+    Ok((admission, sizes))
 }
 
 /// Admits `ranks` running weights of `demand` beside `extra` bytes of the caller's data.
@@ -230,6 +316,7 @@ fn admit_demand(
         computed,
         required: admitted,
         kept: Mutex::new(Kept { uncounted: needed - demand.transient - packing - rows, seen }),
+        conditioning: Arc::default(),
     };
     Ok((admission, [required, demand.persistent(ranks)]))
 }
@@ -485,6 +572,85 @@ mod tests {
         Ok(())
     }
 
+    /// While a sampler holds its copies of the conditioning, the admission counts only
+    /// what the call has yet to allocate: the pool counts each copy from the moment it is
+    /// made. Only copies that were made are taken off, never more than the admission
+    /// counted for conditioning and never the same copy twice, and they count again once
+    /// the copies are let go, so a second sample under the admission has its room.
+    #[test]
+    fn an_admission_stops_counting_conditioning_while_the_sampler_holds_its_copies() -> Result<()> {
+        let pool = PlentifulPool::take();
+        let before = (pool.0.held_bytes(), pool.0.required_bytes());
+        let required = || pool.0.required_bytes() - before.1;
+        let admitted = |cfg: f32| -> Result<DkHostAdmission> {
+            let call = format!(
+                r#"{{"weights": [], "extra": 7, "conditioning": {{"cfg": {cfg:?},
+                    "positive": {{"storage_bytes": 24}}, "negative": {{"shape": [3, 7], "dtype": "BF16"}}}}}}"#
+            );
+            Ok(admit(&serde_json::from_str(&call)?, Vec::new(), Vec::new())?.0)
+        };
+        let copy = |values: usize| ConditioningBuffer::shared(vec![0.0; values]);
+
+        // Guidance runs both streams: 24 and 84 bytes beside 7 of the caller's own.
+        let admission = admitted(3.5)?;
+        assert_eq!(required(), 7 + 24 + 84);
+        // The positive is copied and the negative fails: only the copy made is taken off,
+        // and the call that failed leaves the admission as it was.
+        let positive = copy(6);
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (24, 115), "a copy is counted twice");
+        let partial = admission.conditioning_copied(&[positive.clone()]);
+        assert_eq!(required(), 115 - 24);
+        // A second rank naming the one copy takes off none of what the negative is
+        // counted at.
+        let second_rank = admission.conditioning_copied(&[positive.clone()]);
+        assert_eq!(required(), 115 - 24);
+        drop((partial, second_rank, positive));
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (0, 115));
+
+        // Both are copied: what stays counted is the caller's other data.
+        let (positive, negative) = (copy(6), copy(21));
+        let held = admission.conditioning_copied(&[positive.clone(), negative.clone()]);
+        assert_eq!(required(), 7);
+        // The same copies named again, as by a second rank, take nothing off twice, and
+        // letting one naming go leaves the other's standing.
+        let again = admission.conditioning_copied(&[negative.clone(), positive.clone()]);
+        assert_eq!(required(), 7);
+        drop(again);
+        assert_eq!(required(), 7);
+        drop((held, positive, negative));
+        assert_eq!((pool.0.held_bytes() - before.0, required()), (0, 115));
+
+        // The admission samples again. A copy larger than was declared takes off no more
+        // than conditioning was counted at.
+        let (positive, negative) = (copy(100), copy(21));
+        let held = admission.conditioning_copied(&[positive.clone(), negative.clone()]);
+        assert_eq!(required(), 7);
+        // The admission is released while the copies are held: nothing of it is counted
+        // from then on, and letting the copies go counts nothing again.
+        drop(admission);
+        assert_eq!(required(), 0);
+        drop((held, positive, negative));
+        assert_eq!((pool.0.held_bytes(), pool.0.required_bytes()), before);
+
+        // At a CFG of one only the positive was counted. A sampler that copies a negative
+        // it was handed all the same takes off the positive's bytes and no others.
+        let admission = admitted(1.0)?;
+        assert_eq!(required(), 7 + 24);
+        let (positive, negative) = (copy(6), copy(21));
+        let held = admission.conditioning_copied(&[negative.clone(), positive.clone()]);
+        assert_eq!(required(), 7);
+        drop(held);
+        assert_eq!(required(), 7 + 24);
+
+        // An admission that counted no conditioning has nothing to take off.
+        let plain = admit(&serde_json::from_str(r#"{"weights": [], "extra": 7}"#)?, Vec::new(), Vec::new())?.0;
+        let held = plain.conditioning_copied(&[positive.clone()]);
+        assert_eq!(required(), 7 + 24 + 7);
+        drop((held, plain, admission, positive, negative));
+        assert_eq!((pool.0.held_bytes(), pool.0.required_bytes()), before);
+        Ok(())
+    }
+
     #[test]
     fn host_admission_stops_counting_what_its_weights_have_come_to_hold() {
         let _device = dinkster_hal::device_test_guard();
@@ -503,6 +669,7 @@ mod tests {
                 uncounted: 6 * MIB,
                 seen: vec![(Arc::downgrade(&owners[0]), 4 * MIB)],
             }),
+            conditioning: Arc::default(),
         };
         assert_eq!(admission.loaded(&owners), 10 * MIB, "a copy the admission counted on was taken off it");
 
