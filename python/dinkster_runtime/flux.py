@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import cache
 from math import prod
 from pathlib import Path
@@ -21,6 +21,7 @@ from .patcher import (
     DinksterBackend,
     ManagedGrant,
     RankPlan,
+    _bind,
     _DiffusionRanks,
     _f32_input,
     _get_ffi,
@@ -51,7 +52,7 @@ def _ffi() -> ctypes.CDLL:
         "dk_flux_route_supports": ([path], ctypes.c_int32),
         "dk_flux_sampler_create": ([ctypes.POINTER(handle), size, path], handle),
         "dk_flux_sample_f32_v2": (
-            [handle, size, ctypes.c_uint64, size, ctypes.c_float, path, path,
+            [handle, ctypes.POINTER(size), size, ctypes.c_uint64, size, ctypes.c_float, path, path,
              ctypes.POINTER(_Prompt), ctypes.POINTER(_Prompt), size, size, _FLOATS, size,
              _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH],
             ctypes.c_int32,
@@ -202,6 +203,7 @@ class DinksterFluxSampler(_DiffusionRanks):
         cfg: float,
         sampler: str,
         granted_devices: int | None = None,
+        backends: Sequence[DinksterBackend] | None = None,
         strategy: str = "auto",
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
@@ -211,9 +213,11 @@ class DinksterFluxSampler(_DiffusionRanks):
         schedule and return it in the VAE's own space.
 
         A prompt is its `[rows, 4096]` T5 states, `[768]` CLIP-L pooled vector and
-        distilled guidance. `negative` is read only when `cfg` is not 1. The runtime
-        chooses the split and the ranks from `strategy` and the first `granted_devices`
-        backends, and reports its choice to `dispatch`.
+        distilled guidance. `negative` is read only when `cfg` is not 1. The sample may
+        run on the ranks loaded on `backends`, the first of them as its rank zero, or
+        else on the first `granted_devices` ranks. The runtime chooses the split from
+        `strategy`, takes the first of those ranks the split uses, and reports its
+        choice to `dispatch`.
         """
         if min(height, width) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
@@ -229,9 +233,9 @@ class DinksterFluxSampler(_DiffusionRanks):
         latent = (ctypes.c_float * (self.LATENT_CHANNELS * height * width))()
         events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
+            ranks = self._granted_ranks(granted_devices, backends)
             rc = self._lib.dk_flux_sample_f32_v2(
-                self._handle,
-                len(self.backends) if granted_devices is None else granted_devices,
+                self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), strategy.encode(),
                 ctypes.byref(pos), ctypes.byref(neg) if neg is not None else None,
                 height, width, latent, len(latent),

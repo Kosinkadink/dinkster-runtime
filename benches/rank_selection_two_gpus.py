@@ -1,10 +1,11 @@
 """Check the runtime's rank selection against measured samples on two CUDA devices.
 
 For MiniMax-H3 and Flux.1 this asks `sampling_ranks` what it would run under whole
-and capped device budgets, then runs each split on one and two devices whether or
-not the selection keeps it, so a kept split that fails or is slower than one device,
-or one left out that is faster, shows in the output. The sampler applies no budget
-rule of its own, which is what lets a split the selection leaves out be timed here.
+and capped device budgets, then runs each split on two devices whether or not the
+selection keeps it, and on the one device the selection chose first, so a kept split
+that fails or is slower than one device, or one left out that is faster, shows in the
+output. The sampler applies no budget rule of its own, which is what lets a split the
+selection leaves out be timed here.
 
 Run it with exactly two visible CUDA devices. Each sample prints one JSON line;
 the last line is the summary, also written to `--out` with every sample.
@@ -20,9 +21,9 @@ the last line is the summary, also written to `--out` with every sample.
 see `pair_budgets`.
 
 `--parts` also takes two checks that are not timed. `managed` samples each family as a
-worker that manages memory does, each call under its own grant, on two devices, one and
-two again; run it alone, because a device that has served a grant refuses loads that
-carry none. `earlier` compares the exports that older callers use with the current ones.
+worker that manages memory does, each call under its own grant, on both devices, on
+each alone and in both orders; run it alone, because a device that has served a grant
+refuses loads that carry none. `earlier` compares the exports that older callers use with the current ones.
 """
 
 from __future__ import annotations
@@ -87,7 +88,8 @@ class Timed:
 
 def planned(weights: list[dict[str, Any]], budgets: list[int], **call: Any) -> dict[str, Any]:
     plan = runtime.sampling_ranks(weights, budgets, **call)
-    return {"ranks": plan.ranks, "split": plan.split, "reason": plan.reason}
+    return {"ranks": plan.ranks, "devices": list(plan.devices), "split": plan.split,
+            "reason": plan.reason}
 
 
 def pair_budgets(pair: str, weights: list[dict[str, Any]], capacity: int) -> list[int]:
@@ -158,19 +160,26 @@ def on_devices(
 
 
 def run_cases(
-    cases: Cases, pair: str, budgets: list[int], sample: Any, results: list[dict[str, Any]]
+    cases: Cases, pair: str, budgets: list[int], backends: tuple[Any, ...], sample: Any,
+    results: list[dict[str, Any]],
 ) -> None:
-    """Time each case on one device and on two, whatever the selection chose."""
+    """Time each case on one device and on two, whatever the selection chose. The one
+    device is the first the selection chose, which is the one it runs alone when it
+    leaves the other out."""
     for case in cases.cases:
         chosen = cases.record(pair, case, budgets)
+        alone = chosen["selection"]["devices"][0]
         single: tuple[np.ndarray, float] | None = None
         for granted in (1, 2):
             record = {**chosen, "granted": granted}
+            on = backends if granted == 2 else (backends[alone],)
+            if granted == 1:
+                record["device"] = alone
             try:
                 # A short sample first, so that neither side pays loading in its step times.
-                sample(case, granted, 2, Timed())
+                sample(case, on, 2, Timed())
                 timed = Timed()
-                out = np.asarray(sample(case, granted, case["steps"], timed))
+                out = np.asarray(sample(case, on, case["steps"], timed))
             except Exception as exc:
                 results.append(emit({**record, "error": f"{type(exc).__name__}: {exc}"[:400]}))
                 continue
@@ -191,7 +200,7 @@ def run_cases(
 
 def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Sort the two-device samples by whether the selection keeps their split and by
-    whether the split ran faster than one device at the first device's budget."""
+    whether the split ran faster than the one device the selection chose first."""
     groups: dict[str, list[Any]] = {
         "kept and faster": [], "left out and slower": [], "left out and failed": [],
         "kept but slower": [], "kept but failed": [], "left out but faster": [],
@@ -242,19 +251,19 @@ def minimax(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     def run(pair: str, budgets: list[int], backends: tuple[runtime.DinksterBackend, ...]) -> None:
         engine = runtime.DinksterDiffusionSampler(model, backends=backends, adapters=[(lora, 1.0)])
 
-        def sample(case: dict[str, Any], granted: int, steps: int, timed: Timed) -> Any:
+        def sample(case: dict[str, Any], on: tuple[Any, ...], steps: int, timed: Timed) -> Any:
             video, _ = engine.sample_av(
                 text, plain if case["cfg"] != 1 else None, positive_tags=tags,
                 positive_images=(image,), frames=frames, height=height, width=width,
                 audio_frames=audio, seed=42, steps=steps, cfg=case["cfg"],
                 sampler="res_multistep", attention="auto_exact",
                 strategy=case.get("strategy", "auto"), windows=case.get("windows"),
-                granted_devices=granted, dispatch=timed.dispatch, progress=timed.progress,
+                backends=on, dispatch=timed.dispatch, progress=timed.progress,
             )
             return video
 
         try:
-            run_cases(known, pair, budgets, sample, results)
+            run_cases(known, pair, budgets, backends, sample, results)
             emit({"mapped_bytes_by_rank": engine.mapped_bytes_by_rank(), "budgets": budgets})
         finally:
             engine.close()
@@ -292,7 +301,8 @@ def _encode_flux_prompts(args: argparse.Namespace) -> tuple[Any, Any]:
 
 
 class Small:
-    """A short sample of one family, for checks that compare outputs and do not time."""
+    """A short sample of one family on the backends it is given, for checks that
+    compare outputs and do not time."""
 
     def __init__(self, name: str, sampler: Any, path: Path, weights: list[dict[str, Any]],
                  schedule: tuple[int, str], conditioning: int, sample: Any) -> None:
@@ -307,18 +317,18 @@ def small_samples(args: argparse.Namespace) -> list[Small]:
     text = memoryview(np.fromfile(given / "plain.raw", "f").reshape(-1, 5120))
     positive, negative = flux_prompts(args)
 
-    def minimax(engine: Any, granted: int, timed: Timed) -> Any:
+    def minimax(engine: Any, backends: Any, timed: Timed) -> Any:
         video, _ = engine.sample_av(
             text, text, frames=5, height=24, width=40, audio_frames=31, seed=7,
-            steps=4, cfg=3.0, sampler="res_multistep", granted_devices=granted,
+            steps=4, cfg=3.0, sampler="res_multistep", backends=backends,
             dispatch=timed.dispatch, progress=timed.progress,
         )
         return video
 
-    def flux1(engine: Any, granted: int, timed: Timed) -> Any:
+    def flux1(engine: Any, backends: Any, timed: Timed) -> Any:
         return engine.sample(
             (*positive, 3.5), (*negative, 3.5), height=64, width=64, seed=7, steps=4,
-            cfg=3.5, sampler="euler", granted_devices=granted,
+            cfg=3.5, sampler="euler", backends=backends,
             dispatch=timed.dispatch, progress=timed.progress,
         )
 
@@ -355,7 +365,8 @@ def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) ->
                 elif outputs:
                     record["parked_bytes"] = engine.park_rank(1)
                 timed = Timed()
-                outputs.append(np.asarray(small.sample(engine, granted, timed)).copy())
+                on = (first, second)[:granted]
+                outputs.append(np.asarray(small.sample(engine, on, timed)).copy())
                 record["runs"].append({**timed.record(), "granted": granted,
                                        "sha256": digest(outputs[-1]),
                                        "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()})
@@ -372,8 +383,10 @@ def changing_devices(args: argparse.Namespace, results: list[dict[str, Any]]) ->
 
 def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     """A resident engine of each family under managed execution. Each sample is a call
-    with a grant of its own that is assigned the devices the call may use: two devices,
-    then one, then two again. The call that is assigned one device is refused the other.
+    with a grant of its own that is assigned the devices the call may use: both, the
+    first alone, both, the second alone, and both with the second as rank zero. A call
+    that is assigned one device is refused the other, and once the last grant has
+    closed the resident engine samples for no one, also when that grant is bound again.
 
     Run this part in a process of its own: a device that has served a grant refuses
     loads that carry none.
@@ -386,11 +399,11 @@ def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
         engine: Any = None
         outputs = []
         try:
-            for devices in (2, 1, 2):
-                assigned = (first, second)[:devices]
+            for assigned in ((first, second), (first,), (first, second), (second,),
+                             (second, first)):
                 loaded = () if engine is None else (engine,)
                 with runtime.managed_grant(
-                    small.weights, models=loaded, factors=loaded, ranks=devices,
+                    small.weights, models=loaded, factors=loaded, ranks=len(assigned),
                     extra=small.conditioning, schedule=small.schedule,
                 ) as grant:
                     for backend in assigned:
@@ -401,19 +414,32 @@ def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
                     engine.ensure_backends(assigned, grant)
                     grant.loaded(engine)
                     timed = Timed()
-                    outputs.append(np.asarray(small.sample(engine, devices, timed)).copy())
-                    run = {**timed.record(), "assigned": devices, "sha256": digest(outputs[-1]),
-                           "host_required": grant.required,
+                    outputs.append(np.asarray(small.sample(engine, assigned, timed)).copy())
+                    run = {**timed.record(),
+                           "assigned": [backend.device_ordinal for backend in assigned],
+                           "sha256": digest(outputs[-1]), "host_required": grant.required,
                            "mapped_bytes_by_rank": engine.mapped_bytes_by_rank()}
-                    if devices == 1:
+                    if len(assigned) == 1:
                         try:
-                            small.sample(engine, 2, Timed())
-                            run["second_device"] = "sampled without being assigned"
+                            small.sample(engine, (first, second), Timed())
+                            run["other_device"] = "sampled without being assigned"
                         except RuntimeError as exc:
-                            run["second_device"] = f"refused: {exc}"[:300]
+                            run["other_device"] = f"refused: {exc}"[:300]
                     record["runs"].append(run)
-            record["two_devices_repeat_exactly"] = bool(np.array_equal(outputs[0], outputs[2]))
-            record["one_against_two"] = closeness(outputs[1], outputs[0])
+            stale = {}
+            for label, rebind in (("as_bound", False), ("bound_again", True)):
+                try:
+                    if rebind:
+                        engine.bind(grant)
+                    small.sample(engine, (first, second), Timed())
+                    stale[label] = "sampled under a closed grant"
+                except RuntimeError as exc:
+                    stale[label] = f"refused: {exc}"[:300]
+            record["after_the_grant_closed"] = stale
+            record["all_runs_equal"] = all(np.array_equal(out, outputs[0]) for out in outputs)
+            record["least_alike"] = min(
+                (closeness(out, outputs[0]) for out in outputs[1:]), key=lambda c: c["cosine"]
+            )
         except (RuntimeError, MemoryError) as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"[:400]
         finally:
@@ -438,13 +464,19 @@ class EarlierSampleExport:
         current = self._lib.dk_sample_conditioned_av_f32_with_events_v11
         earlier = self._lib.dk_sample_conditioned_av_f32_with_events_v10
         reported = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_char_p)
-        earlier.argtypes, earlier.restype = [*current.argtypes[:-1], reported], current.restype
+        # The earlier export takes a count of the first ranks where the current one
+        # takes the ranks by name.
+        handle, ranks, count, *rest = call[:-1]
+        if list(ranks) != list(range(count)):
+            raise ValueError("The earlier export samples on the first ranks only")
+        earlier.argtypes = [current.argtypes[0], ctypes.c_size_t, *current.argtypes[3:-1], reported]
+        earlier.restype = current.restype
 
         def report(ranks: int, split: bytes) -> bool:
             self._seen.append((ranks, split.decode()))
             return True
 
-        return earlier(*call[:-1], reported(report))
+        return earlier(handle, count, *rest, reported(report))
 
 
 def earlier_exports(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
@@ -486,10 +518,10 @@ def earlier_exports(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
         engine = minimax.sampler(minimax.path, backends=(first, second))
         try:
             timed = Timed()
-            current_video = np.asarray(minimax.sample(engine, 2, timed)).copy()
+            current_video = np.asarray(minimax.sample(engine, (first, second), timed)).copy()
             seen: list[tuple[int, str]] = []
             engine._lib = EarlierSampleExport(lib, seen)
-            earlier_video = np.asarray(minimax.sample(engine, 2, Timed()))
+            earlier_video = np.asarray(minimax.sample(engine, (first, second), Timed()))
             engine._lib = lib
             record["minimax_sample"] = {
                 "current_dispatch": timed.record()["ran"], "earlier_dispatch": seen,
@@ -501,7 +533,7 @@ def earlier_exports(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
 
         engine = flux1.sampler(flux1.path, backends=(first,))
         try:
-            current_latent = np.asarray(flux1.sample(engine, 1, Timed())).copy()
+            current_latent = np.asarray(flux1.sample(engine, (first,), Timed())).copy()
             sample = lib.dk_flux_sample_f32
             prompt = ctypes.POINTER(flux_binding._Prompt)
             floats = ctypes.POINTER(ctypes.c_float)
@@ -548,16 +580,16 @@ def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     def run(pair: str, budgets: list[int], backends: tuple[runtime.DinksterBackend, ...]) -> None:
         engine = DinksterFluxSampler(model, backends=backends)
 
-        def sample(case: dict[str, Any], granted: int, steps: int, timed: Timed) -> Any:
+        def sample(case: dict[str, Any], on: tuple[Any, ...], steps: int, timed: Timed) -> Any:
             return engine.sample(
                 (*positive, 3.5), (*negative, 3.5), height=side, width=side, seed=42,
                 steps=steps, cfg=case["cfg"], sampler="euler",
-                strategy=case.get("strategy", "auto"), granted_devices=granted,
+                strategy=case.get("strategy", "auto"), backends=on,
                 dispatch=timed.dispatch, progress=timed.progress,
             )
 
         try:
-            run_cases(known, pair, budgets, sample, results)
+            run_cases(known, pair, budgets, backends, sample, results)
             emit({"mapped_bytes_by_rank": engine.mapped_bytes_by_rank(), "budgets": budgets})
         finally:
             engine.close()
@@ -574,6 +606,14 @@ def planning_cost(args: argparse.Namespace, results: list[dict[str, Any]]) -> No
     weights = [{"kind": "flux1.diffusion", "path": str(models / args.flux_model)}]
     capacity = runtime.cuda_device_capacity(0)
     record: dict[str, Any] = {"case": "planning_cost"}
+    # The device that holds the model runs the sample, whichever place it is offered in.
+    less = runtime.host_demand(weights)["streamed"] // 2
+    record["either_order"] = {
+        "larger_first": planned(weights, [capacity, less], steps=20, cfg=3.5,
+                                shapes=[[1, 16, 128, 128]]),
+        "larger_second": planned(weights, [less, capacity], steps=20, cfg=3.5,
+                                 shapes=[[1, 16, 128, 128]]),
+    }
     for label, budgets in (("equal", [capacity, capacity]), ("unequal", [capacity, capacity // 4])):
         times = []
         for _ in range(20):
