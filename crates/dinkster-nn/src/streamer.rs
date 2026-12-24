@@ -546,7 +546,7 @@ impl BlockStreamer {
     /// outside a weight arena (`ManagedBackingUnavailable`), before the checkpoint is
     /// opened or a buffer is made for it. A backend that computes in host memory holds
     /// them in place, and a load on a backend no grant was given is as it was.
-    fn ensure_managed_backing(backend: &Arc<CudaBackend>) -> Result<()> {
+    pub fn ensure_managed_backing(backend: &Arc<CudaBackend>) -> Result<()> {
         if backend.is_managed()
             && !backend.computes_in_host_memory()
             && !Self::uses_weight_arena(backend)

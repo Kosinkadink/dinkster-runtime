@@ -40,6 +40,7 @@ use dinkster_models::managed::{
     add_replica, spawn_diffusion, DeclaredSample, ManagedGrant, Running, SampledLatent,
 };
 use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
+use dinkster_nn::BlockStreamer;
 use std::collections::HashMap;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -425,6 +426,13 @@ unsafe fn granted_backends(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Refuses a managed load on a device that could hold the model's weights only outside
+/// a weight arena (`ManagedBackingUnavailable`), once the grant has been checked and
+/// before anything of the model is read or allocated. The device stays the call's.
+fn ensure_backing(backends: &[Arc<CudaBackend>]) -> Result<()> {
+    backends.iter().try_for_each(BlockStreamer::ensure_managed_backing)
+}
+
 fn diffusion(
     grant: u64,
     backends: Result<Vec<Arc<CudaBackend>>>,
@@ -440,6 +448,7 @@ fn diffusion(
     // The kind is checked here, and the header's family and what that family states it
     // holds in `spawn_diffusion`, all before a weight is read.
     running.authorize(role, path, &backends, kind)?;
+    ensure_backing(&backends)?;
     accepts(path)?;
     let engine = spawn_diffusion(&running, backends.clone(), path, adapters)?;
     ensure!(engine.family_kind() == family, "Expected a {family:?} checkpoint");
@@ -523,6 +532,7 @@ pub unsafe extern "C" fn dk_managed_diffusion_add_replica(
         let Execution(Some(bound)) = &mut handle.execution else {
             bail!("This model was loaded without a grant and cannot run under one");
         };
+        ensure_backing(std::slice::from_ref(backend))?;
         add_replica(&running, &mut handle.engine, Arc::clone(backend))?;
         bound.backends.push(Arc::clone(backend));
         Ok(())
@@ -558,6 +568,7 @@ unsafe fn stage<T>(
             paths.push(path);
             declared.push(Loaded { role, path: path.into(), kind });
         }
+        ensure_backing(std::slice::from_ref(backend))?;
         let mut handle = load(backend, &paths)?;
         *execution(&mut handle) = Execution::managed(running.grant(), vec![Arc::clone(backend)], declared);
         Ok(handle)
