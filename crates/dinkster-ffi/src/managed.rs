@@ -17,8 +17,10 @@
 //!
 //! Managed execution covers the process and every backend it creates: from the moment
 //! a grant is opened until it has closed, the exports that load without a grant refuse,
-//! on any backend and on the ones they would open for themselves. Between calls they load
-//! as before on backends that were never given to a grant.
+//! on any backend and on the ones they would open for themselves, and so does a call
+//! that starts on a model they loaded earlier. A call that was already running goes on.
+//! Between calls they load and run as before on backends that were never given to a
+//! grant.
 //!
 //! A grant is named by a number that is never used again, so a number kept past its
 //! grant is refused and reaches no memory.
@@ -71,6 +73,9 @@ fn run(grant: u64) -> Result<Running> {
     })
 }
 
+const NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL: &str =
+    "This process is under managed execution while a managed call is open: this call carries no grant";
+
 /// The kind of weights a managed load expects its grant to have declared.
 type Kind = fn(&WeightSpec) -> bool;
 
@@ -106,9 +111,12 @@ impl Execution {
     /// when its thread bound none or the one it bound has closed, whatever other grants
     /// are live on the device or bound to the handle by other threads. A handle the
     /// ungranted API loaded gets `None`: its backend was never given to managed
-    /// execution.
+    /// execution. Its call starts only while no managed call is open (`direct`).
     pub(crate) fn run(&self) -> Result<Option<Running>> {
-        let Some(bound) = &self.0 else { return Ok(None) };
+        let Some(bound) = &self.0 else {
+            Self::direct()?;
+            return Ok(None);
+        };
         let grant = bound.grants.lock().unwrap().get(&thread::current().id()).cloned().context(
             "This model runs under managed execution: no grant was bound to it for a call on \
              this thread",
@@ -119,16 +127,27 @@ impl Execution {
         Ok(Some(running))
     }
 
-    fn ensure_ungranted(&self) -> Result<()> {
-        ensure!(self.0.is_none(), "This model runs under managed execution: the call carries no grant");
+    /// Starts a call on a handle the ungranted API loaded. It is refused while a managed
+    /// call is open in the process, as a load without a grant is: what it took would be
+    /// taken beside that call's memory and under no grant. A call that has started is
+    /// not stopped by a managed call that opens after it, and a model is destroyed,
+    /// parked and measured at any time.
+    fn direct() -> Result<()> {
+        ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL}");
         Ok(())
     }
 
-    /// Refuses, on a managed handle, a use that no declaration can cover. `refusal`
-    /// says what the handle's weights were declared as and what they do not do.
+    fn ensure_ungranted(&self) -> Result<()> {
+        self.ensure_ungranted_for("This model runs under managed execution: the call carries no grant")
+    }
+
+    /// Starts a use that no declaration can cover: one a managed handle refuses with
+    /// `refusal`, which says what the handle's weights were declared as and what they do
+    /// not do, and a handle the ungranted API loaded starts as it starts any call
+    /// (`direct`).
     pub(crate) fn ensure_ungranted_for(&self, refusal: &str) -> Result<()> {
         ensure!(self.0.is_none(), "{refusal}");
-        Ok(())
+        Self::direct()
     }
 
     /// Checks that the grant a call runs under declared what the call hands the
@@ -789,10 +808,20 @@ mod tests {
         let unassigned = refusal(wide.run_on_ranks(&[0]));
         assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
 
-        // A handle the ungranted API loaded needs no grant and cannot take one.
+        // A handle the ungranted API loaded cannot take a grant. No call starts on it
+        // while a managed call is open, and between calls it needs no grant.
         let ungranted = Execution::default();
-        assert!(ungranted.run().unwrap().is_none());
         assert!(ungranted.bind(&next).is_err());
+        for run in [ungranted.run(), ungranted.run_on_ranks(&[0])] {
+            let open = refusal(run);
+            assert!(open.contains("while a managed call is open"), "{open}");
+        }
+        let open = ungranted.ensure_ungranted().unwrap_err().to_string();
+        assert!(open.contains("while a managed call is open"), "{open}");
+        next.close();
+        other.close();
+        assert!(ungranted.run().unwrap().is_none());
+        ungranted.ensure_ungranted().unwrap();
     }
 
     /// Two calls hold grants on one device. The model one of them loaded stops running
@@ -1083,7 +1112,9 @@ mod tests {
         let refused = refusal(handle.run_vision_tower("qwen.safetensors", &backend));
         assert!(refused.contains("vision tower"), "{refused}");
 
-        // The ungranted API keeps loading the tower on first use.
+        // The ungranted API keeps loading the tower on first use, between calls.
+        with_images.close();
+        text_only.close();
         assert!(Execution::default().run_vision_tower("qwen.safetensors", &backend).unwrap().is_none());
     }
 }

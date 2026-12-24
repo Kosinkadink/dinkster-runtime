@@ -2,8 +2,9 @@
 //! did not declare, or carries no grant onto a device under managed execution, and takes
 //! no memory before it refuses. It refuses to give a call a backend that has loaded
 //! models without a grant, and refuses every load without a grant while a managed call is
-//! open in the process. A real decoder loaded under a grant runs only under the live
-//! grant its own caller bound.
+//! open in the process, with every call that would start then on a model loaded without
+//! one. A real decoder loaded under a grant runs only under the live grant its own caller
+//! bound.
 
 use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
@@ -240,6 +241,8 @@ extern "C" {
         image: *mut f32,
         image_len: usize,
     ) -> i32;
+    fn dk_flux_vae_mapped_bytes(vae: &DkVaeEngineHandle) -> usize;
+    fn dk_flux_vae_park(vae: *mut DkVaeEngineHandle) -> usize;
 }
 
 /// A loaded decoder, for a test to call from more than one thread.
@@ -447,6 +450,80 @@ fn a_decoder_runs_within_what_the_grant_bound_to_it_declared() {
 
         dk_vae_engine_destroy(vae.0);
         dk_backend_destroy(backend);
+    }
+    support::remove(&path);
+}
+
+const CALL_WHILE_A_MANAGED_CALL_IS_OPEN: &str =
+    "while a managed call is open: this call carries no grant";
+
+/// What `dk_vae_encode_host_f32` says of one tiny image, or nothing when it encoded it.
+unsafe fn encode_said(vae: Decoder) -> String {
+    let image = [0.0f32; 3 * 8 * 8];
+    let mut latent = [0.0f32; TINY_LATENT_VALUES];
+    match dk_vae_encode_host_f32(vae.0, image.as_ptr(), 1, 8, 8, latent.as_mut_ptr()) {
+        0 => String::new(),
+        _ => last_error(),
+    }
+}
+
+/// Room for the latent of one 8 by 8 image, whatever the encoder's scale.
+const TINY_LATENT_VALUES: usize = support::TINY_VAE_LATENT_CHANNELS * 8 * 8;
+
+/// A decoder loaded without a grant runs for its caller between calls. A call on it that
+/// starts while a managed call is open is refused as a load without a grant is, on the
+/// thread that loaded it and on any other, whether the open call was given a device or
+/// none, and takes no memory for the refusal: a decode, and an encode, which only a
+/// model loaded without a grant can be asked for. The decoder is still measured, parked
+/// and destroyed while the call is open, and decodes the same image once it has closed.
+#[test]
+fn no_call_on_a_model_loaded_without_a_grant_starts_while_a_managed_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("direct-calls");
+    let checkpoint = CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let (own, managed) = (dk_backend_create(BUDGET), dk_backend_create(BUDGET));
+        let device = &(*own).backend;
+        let held = || (device.pool().stats().held_bytes(), HostRamPool::global().held_bytes());
+        let unloaded = device.pool().stats().held_bytes();
+        let direct = Decoder(dk_vae_engine_create(own, checkpoint.as_ptr()));
+        assert!(!direct.0.is_null(), "{}", last_error());
+        let pixels = direct.decode().unwrap();
+        // The tiny file holds no encoder, so between calls an encode gets as far as that.
+        let unencoded = encode_said(direct);
+        assert!(!unencoded.contains("managed"), "{unencoded}");
+
+        let refused_while_open = |grant: u64| {
+            let loaded = held();
+            let said = direct.decode().unwrap_err();
+            assert!(said.contains(CALL_WHILE_A_MANAGED_CALL_IS_OPEN), "{said}");
+            let said = encode_said(direct);
+            assert!(said.contains(CALL_WHILE_A_MANAGED_CALL_IS_OPEN), "{said}");
+            let said = std::thread::scope(|scope| scope.spawn(move || direct.decode()).join())
+                .unwrap()
+                .unwrap_err();
+            assert!(said.contains(CALL_WHILE_A_MANAGED_CALL_IS_OPEN), "{said}");
+            assert_eq!(held(), loaded, "a refused call took memory");
+            // What takes no memory for a model answers as it does between calls.
+            assert_eq!(dk_vae_z_channels(direct.0), support::TINY_VAE_LATENT_CHANNELS);
+            assert_eq!(dk_flux_vae_mapped_bytes(&*direct.0), loaded.0 - unloaded);
+            dk_managed_grant_close(grant);
+            assert_eq!(direct.decode().unwrap(), pixels);
+            assert_eq!(encode_said(direct), unencoded);
+        };
+        // A call that was given no device yet, and one that runs on another backend.
+        refused_while_open(open("[]"));
+        refused_while_open(open_on(&decoder_call(&path), managed));
+
+        // The decoder leaves its device and is destroyed while a call is open.
+        let grant = open("[]");
+        assert_ne!(dk_flux_vae_park(direct.0), usize::MAX, "{}", last_error());
+        assert_eq!(dk_flux_vae_mapped_bytes(&*direct.0), 0);
+        dk_vae_engine_destroy(direct.0);
+        assert_eq!(device.pool().stats().held_bytes(), unloaded);
+        dk_managed_grant_close(grant);
+        dk_backend_destroy(own);
+        dk_backend_destroy(managed);
     }
     support::remove(&path);
 }
