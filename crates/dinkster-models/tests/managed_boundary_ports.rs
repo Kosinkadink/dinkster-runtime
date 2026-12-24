@@ -115,39 +115,37 @@ mod managed {
 
     /// Decides how `workload` runs on devices of the given budgets, the first of them
     /// first, where `access(a, b)` says device `a` reads device `b`'s memory directly.
-    /// Composed as `dk_h3_sampling_ranks_v2` composes the two shared functions, which
-    /// take no budget and return no reason.
+    /// This is `select_ranks`, the one function every caller that plans or runs a sample
+    /// uses. It is told what a rank maps to hold the whole model; the workload's bytes
+    /// for a rank are passed as that.
     pub fn select(
         workload: &Workload,
         budgets: &[usize],
         access: impl Fn(usize, usize) -> bool,
     ) -> Result<Selection> {
-        // The shared functions are told how many devices there are, and nothing of
-        // their budgets or of what a rank needs.
-        let _ = workload.rank_bytes;
-        let (mode, offered) = dinkster_models::unified::preferred_sequence_split(
-            workload.requested,
-            budgets.len(),
-            workload.heads,
-            false,
-            workload.controlled,
-            access,
-        );
-        let ranks = if mode.is_sequence() {
-            offered
-        } else {
-            dinkster_models::unified::automatic_ranks(
-                None,
-                1,
-                workload.cfg,
-                workload.cfg != 1.0,
-                offered,
-            )?
+        let request = dinkster_models::unified::RankRequest {
+            requested: workload.requested,
+            sequence_heads: Some(workload.heads),
+            steps: 1,
+            cfg: workload.cfg,
+            has_negative: workload.cfg != 1.0,
+            windows: None,
+            controlled: workload.controlled,
         };
+        let chosen = dinkster_models::unified::select_ranks(
+            &request,
+            budgets.len(),
+            Some(dinkster_models::unified::RankBudgets {
+                granted: budgets,
+                whole: workload.rank_bytes,
+            }),
+            access,
+        )?;
+        let reason = chosen.reason();
         Ok(Selection {
-            mode,
-            ranks,
-            reason: None,
+            mode: chosen.mode,
+            ranks: chosen.ranks,
+            reason: (!reason.is_empty()).then_some(reason),
         })
     }
 
