@@ -79,9 +79,12 @@ fn grants() -> &'static Mutex<HashMap<u64, Arc<Grant>>> {
     GRANTS.get_or_init(Default::default)
 }
 
-fn live(grant: u64) -> Result<Arc<Grant>> {
-    let held = grants().lock().unwrap().get(&grant).cloned();
-    held.filter(|held| held.core.is_live()).with_context(|| {
+/// The grant numbered `grant`, which has to be live. Its admission stays in the registry
+/// and is reached only by a call running under the grant (`granted`), so nothing holds it
+/// when the grant has ended and a close releases it.
+fn live(grant: u64) -> Result<Arc<ManagedGrant>> {
+    let core = grants().lock().unwrap().get(&grant).map(|held| Arc::clone(&held.core));
+    core.filter(|core| core.is_live()).with_context(|| {
         format!("Managed grant {grant} is not live: it was closed or never opened")
     })
 }
@@ -121,7 +124,7 @@ impl Drop for Call {
 /// Starts a call under the grant numbered `grant`, which has to be live. The grant stays
 /// open, with its admission and devices, until the call returns.
 fn run(grant: u64) -> Result<Call> {
-    let running = live(grant)?.core.run().with_context(|| {
+    let running = live(grant)?.run().with_context(|| {
         format!("Managed grant {grant} is not live: it was closed or never opened")
     })?;
     Ok(Call(Some(running)))
@@ -306,6 +309,9 @@ impl<T> Execution<T> {
     /// model is loaded on, whichever they are, so each is checked when it samples. A
     /// call already running on the handle keeps the grant it started under.
     fn bind(&self, grant: &Arc<ManagedGrant>) -> Result<()> {
+        // A binding that is refused leaves the thread none: its next call does not run
+        // under a grant it bound before and has since asked to replace.
+        self.unbind();
         let Kept::Managed(bound) = &self.0 else {
             bail!("This model was loaded without a grant and cannot run under one");
         };
@@ -315,6 +321,14 @@ impl<T> Execution<T> {
         named.retain(|_, held| held.upgrade().is_some_and(|held| held.is_live()));
         named.insert(thread::current().id(), Arc::downgrade(grant));
         Ok(())
+    }
+
+    /// Takes back the grant the calling thread bound for the call it makes next on the
+    /// handle, if it bound one.
+    fn unbind(&self) {
+        if let Kept::Managed(bound) = &self.0 {
+            bound.bound.lock().unwrap().remove(&thread::current().id());
+        }
     }
 
     /// `run` for a call that uses a part of a managed handle only some calls use, and
@@ -456,20 +470,43 @@ pub unsafe extern "C" fn dk_managed_grant_open(
 }
 
 /// `dk_host_admission_loaded` for a grant's admission. Returns the bytes the admission
-/// still counts, or `usize::MAX` with the error set when the grant is not live.
+/// still counts, or `usize::MAX` with the error set when the grant is not live. The
+/// admission is told as a call under the grant, so a close that arrives meanwhile waits
+/// for it and finds the admission held by nothing else.
 #[no_mangle]
 pub unsafe extern "C" fn dk_managed_grant_loaded(
     grant: u64,
     owners: *const *const DkWeightOwners,
     count: usize,
 ) -> usize {
-    match live(grant) {
-        Ok(grant) => grant.admission.loaded(&live_owners(owners, count)),
-        Err(error) => {
-            set_err(&error);
-            usize::MAX
-        }
-    }
+    let counted = (|| -> Result<usize> {
+        let call = run(grant)?;
+        let grant = granted(&call).context("The call's grant has no admission")?;
+        Ok(grant.admission.loaded(&live_owners(owners, count)))
+    })();
+    counted.unwrap_or_else(|error| {
+        set_err(&error);
+        usize::MAX
+    })
+}
+
+/// Gives the call numbered `grant` the device behind `backend`, then sets the device's
+/// limit with `resize`. Both are done as one call under the grant: a close that arrives
+/// in between waits for the limit to be set, so it is never set on a device the grant
+/// has let go, which another call may hold by then with a limit of its own.
+fn assign_device(
+    grant: u64,
+    backend: Result<&Arc<CudaBackend>>,
+    budget_bytes: usize,
+    resize: impl FnOnce(&CudaBackend, usize) -> usize,
+) -> Result<usize> {
+    let call = run(grant)?;
+    let backend = backend?;
+    ensure!(budget_bytes > 0, "Expected a positive device budget");
+    // The device is the call's before its budget is touched, so a backend the call
+    // is refused keeps its budget and its memory.
+    call.assign_device(backend)?;
+    Ok(resize(backend, budget_bytes))
 }
 
 /// Gives the call the device behind `backend` with a total byte limit of `budget_bytes`,
@@ -484,16 +521,8 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
     backend: *const DkBackendHandle,
     budget_bytes: usize,
 ) -> usize {
-    let assigned = (|| -> Result<usize> {
-        let grant = live(grant)?;
-        let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
-        ensure!(budget_bytes > 0, "Expected a positive device budget");
-        // The device is the call's before its budget is touched, so a backend the call
-        // is refused keeps its budget and its memory.
-        grant.core.assign_device(backend)?;
-        Ok(resize_budget(backend, budget_bytes))
-    })();
-    assigned.unwrap_or_else(|error| {
+    let backend = backend.as_ref().map(|handle| &handle.backend).context("Null DkBackendHandle");
+    assign_device(grant, backend, budget_bytes, resize_budget).unwrap_or_else(|error| {
         set_err(&error);
         usize::MAX
     })
@@ -841,8 +870,10 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_create(
 
 unsafe fn bind<T>(grant: u64, execution: Option<&Execution<T>>) -> i32 {
     status((|| {
-        let grant = live(grant)?;
-        execution.context("Null model handle")?.bind(&grant.core)
+        let execution = execution.context("Null model handle")?;
+        // A number that is not live binds nothing and replaces what the thread bound.
+        let grant = live(grant).inspect_err(|_| execution.unbind())?;
+        execution.bind(&grant)
     })())
 }
 
@@ -850,7 +881,8 @@ unsafe fn bind<T>(grant: u64, execution: Option<&Execution<T>>) -> i32 {
 /// That call takes the binding, so every call on a managed handle is preceded by a
 /// binding of its own, and a binding left unused is replaced by the thread's next. The
 /// grant has to be live, declare the handle's checkpoints and be assigned one of its
-/// devices. A call already running on the handle keeps the grant it started under, and
+/// devices. A binding that is refused also takes the place of the one before it: the
+/// thread's next call on the handle is refused, and runs under no grant bound earlier. A call already running on the handle keeps the grant it started under, and
 /// calls made from other threads take the bindings those threads made. Each handle type
 /// has its own export.
 #[no_mangle]
@@ -1020,6 +1052,14 @@ mod tests {
         b.close();
     }
 
+    /// Registers `core` under `number` with an admission that counts 299 bytes.
+    fn register_grant(number: u64, core: Arc<ManagedGrant>) {
+        let demand = HostDemand { hints: 292, ..Default::default() };
+        let (admission, _) = admit_demand(&demand, 1, 7, Vec::new(), Vec::new()).unwrap();
+        let grant = Grant { core, admission, streams: Vec::new() };
+        grants().lock().unwrap().insert(number, Arc::new(grant));
+    }
+
     /// Runs `scenario` on a thread of its own and fails if it has not returned in time,
     /// so a call that waits for itself fails its test and does not hang the run.
     fn returns(scenario: impl FnOnce() + Send + 'static) {
@@ -1108,12 +1148,9 @@ mod tests {
                 move |number| (registered(number), pool.required_bytes() - before, backend.has_live_grant())
             };
             let register = |number: u64| {
-                let demand = HostDemand { hints: 292, ..Default::default() };
-                let (admission, _) = admit_demand(&demand, 1, 7, Vec::new(), Vec::new()).unwrap();
                 let core = Arc::new(ManagedGrant::new(Vec::new(), 1));
                 core.assign_device(&backend).unwrap();
-                let grant = Grant { core, admission, streams: Vec::new() };
-                grants().lock().unwrap().insert(number, Arc::new(grant));
+                register_grant(number, core);
             };
             let refused = |number| run(number).map(drop).unwrap_err().to_string();
 
@@ -1174,6 +1211,173 @@ mod tests {
         });
     }
 
+    /// A close that arrives while a device is being given to its grant, after the device
+    /// became the grant's and before its limit is set, waits until the limit is set. The
+    /// limit is never set on a device the grant has let go, which another call may have
+    /// been given since with a limit of its own.
+    #[test]
+    fn a_close_waits_for_a_device_its_grant_is_being_given() {
+        let _device = dinkster_hal::device_test_guard();
+        returns(|| {
+            let pool = dinkster_hal::HostRamPool::global();
+            let before = pool.required_bytes();
+            let backend = CudaBackend::new(BUDGET).unwrap();
+            let number = u64::MAX - 23_750;
+            register_grant(number, Arc::new(ManagedGrant::new(Vec::new(), 1)));
+            let (closed, close_returned) = mpsc::channel();
+            let mut closing = None;
+            let limit = assign_device(number, Ok(&backend), BUDGET / 2, |device, bytes| {
+                assert!(device.has_live_grant(), "the device is the grant's before its limit is set");
+                closing = Some(std::thread::spawn(move || {
+                    dk_managed_grant_close(number);
+                    closed.send(()).unwrap();
+                }));
+                assert!(
+                    close_returned.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "a close returned between a device's assignment and the setting of its limit"
+                );
+                assert!(device.has_live_grant(), "the limit is set on a device the grant has let go");
+                bytes
+            });
+            assert_eq!(limit.unwrap(), BUDGET / 2);
+            close_returned.recv_timeout(Duration::from_secs(20)).expect("the close never returned");
+            closing.unwrap().join().unwrap();
+            let listed = grants().lock().unwrap().contains_key(&number);
+            assert_eq!((listed, pool.required_bytes() - before, backend.has_live_grant()), (false, 0, false));
+            // The number is refused a device from then on, and the device keeps its limit.
+            let late = assign_device(number, Ok(&backend), BUDGET / 4, |_, _| unreachable!("a closed grant set a limit"));
+            assert!(late.unwrap_err().to_string().contains("is not live"));
+        });
+    }
+
+    /// A weight owner that stops the first time it is asked what it holds, says so and
+    /// goes on when it is told to.
+    struct AskedOnce {
+        pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        holds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl dinkster_hal::HostRamReclaimer for AskedOnce {
+        fn host_holder_id(&self) -> usize {
+            self as *const Self as usize
+        }
+        fn last_used_tick(&self) -> u64 {
+            0
+        }
+        fn is_active_in_dma(&self) -> bool {
+            false
+        }
+        fn can_evict_to_disk(&self) -> bool {
+            false
+        }
+        fn held_host_bytes(&self) -> usize {
+            if let Some((asked, go_on)) = self.pause.lock().unwrap().take() {
+                // A test that has failed is no longer listening.
+                let _ = asked.send(());
+                let _ = go_on.recv();
+            }
+            0
+        }
+        fn registered_pinned_bytes(&self) -> usize {
+            0
+        }
+        fn unregister_pinned_bytes(&self, _: usize) -> usize {
+            0
+        }
+        fn evict_host_to_disk(&self, _: usize) -> usize {
+            0
+        }
+    }
+
+    impl dinkster_hal::HostWeightOwner for AskedOnce {
+        fn admission_holds(&self) -> &std::sync::atomic::AtomicUsize {
+            &self.holds
+        }
+    }
+
+    /// A close that arrives while its grant's admission is being told of a load waits
+    /// for that to finish, so the admission is released when the close returns: nothing
+    /// that was telling it keeps it counted afterwards.
+    #[test]
+    fn a_close_waits_for_a_load_its_grants_admission_is_being_told_of() {
+        let _device = dinkster_hal::device_test_guard();
+        returns(|| {
+            let pool = dinkster_hal::HostRamPool::global();
+            let before = pool.required_bytes();
+            let number = u64::MAX - 23_755;
+            register_grant(number, Arc::new(ManagedGrant::new(Vec::new(), 1)));
+            let (asked, was_asked) = mpsc::channel();
+            let (go_on, told) = mpsc::channel();
+            let owner: Arc<dyn dinkster_hal::HostWeightOwner> =
+                Arc::new(AskedOnce { pause: Mutex::new(Some((asked, told))), holds: Default::default() });
+            let owners = DkWeightOwners(vec![Arc::downgrade(&owner)]);
+            let telling = std::thread::spawn(move || {
+                let group: *const DkWeightOwners = &owners;
+                unsafe { dk_managed_grant_loaded(number, &group, 1) }
+            });
+            was_asked.recv_timeout(Duration::from_secs(20)).expect("the load's owner was never asked");
+
+            let (closed, close_returned) = mpsc::channel();
+            let closing = std::thread::spawn(move || {
+                dk_managed_grant_close(number);
+                closed.send(pool.required_bytes() - before).unwrap();
+            });
+            if let Ok(counted) = close_returned.recv_timeout(Duration::from_millis(200)) {
+                panic!("a close returned while its admission was told of a load, with {counted} bytes still counted");
+            }
+            go_on.send(()).unwrap();
+            let counted = close_returned.recv_timeout(Duration::from_secs(20));
+            assert_eq!(counted, Ok(0), "what the admission still counted when the close returned");
+            assert_ne!(telling.join().unwrap(), usize::MAX, "the load was told to a live grant");
+            closing.join().unwrap();
+        });
+    }
+
+    /// A binding that is refused leaves its thread no binding on the handle. The call
+    /// the thread makes next is refused, and does not run under a grant the thread bound
+    /// before: whoever asked for a grant that could not be bound gets no other.
+    #[test]
+    fn a_refused_binding_leaves_its_thread_none_for_the_call_it_makes_next() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(BUDGET).unwrap();
+        let grant = declared_flux("flux.safetensors");
+        grant.assign_device(&backend).unwrap();
+        let handle = stage(&grant, vec![backend.clone()], vec![flux_weights()]);
+        let number = u64::MAX - 23_760;
+        register_grant(number, Arc::clone(&grant));
+        let bind_number = |number| unsafe { bind(number, Some(&handle)) };
+        let unbound = |refused: String| {
+            assert!(refused.contains("no grant was bound to it for a call on this thread"), "{refused}");
+        };
+
+        assert_eq!(bind_number(number), 0);
+        assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &grant));
+
+        // A number that was never opened.
+        assert_eq!(bind_number(number), 0);
+        assert_eq!(bind_number(number + 1), -1);
+        unbound(refusal(handle.run()));
+
+        // A live grant the handle refuses: its call declared other weights.
+        let other = declared_flux("other.safetensors");
+        other.assign_device(&backend).unwrap();
+        register_grant(number + 2, Arc::clone(&other));
+        assert_eq!(bind_number(number), 0);
+        assert_eq!(bind_number(number + 2), -1);
+        unbound(refusal(handle.run()));
+
+        // A grant that has closed.
+        assert_eq!(bind_number(number), 0);
+        dk_managed_grant_close(number + 2);
+        assert_eq!(bind_number(number + 2), -1);
+        unbound(refusal(handle.run()));
+
+        // The thread's next binding runs its call as before.
+        assert_eq!(bind_number(number), 0);
+        assert!(handle.run().unwrap().is_some());
+        dk_managed_grant_close(number);
+    }
+
     /// Two calls hold grants on one device. The model one of them loaded stops running
     /// when that call's grant closes, although the device still has the other's live
     /// grant, and the other call's grant runs it only once it is bound, which needs it
@@ -1224,7 +1428,7 @@ mod tests {
             let none = std::ptr::null();
             let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
             assert_ne!(number, 0);
-            let grant = Arc::clone(&live(number).unwrap().core);
+            let grant = live(number).unwrap();
             grant.assign_device(&backend).unwrap();
             (number, (Arc::clone(&grant), stage(&grant, vec![backend.clone()], Vec::new())))
         };
