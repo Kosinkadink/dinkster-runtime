@@ -39,9 +39,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 import dinkster_runtime as runtime
+import numpy as np
 from dinkster_runtime.flux import DinksterFluxSampler, DinksterFluxTextEncoder
 
 GIB = 1 << 30
@@ -180,7 +179,7 @@ def run_cases(
                 sample(case, on, 2, Timed())
                 timed = Timed()
                 out = np.asarray(sample(case, on, case["steps"], timed))
-            except Exception as exc:
+            except (RuntimeError, MemoryError) as exc:
                 results.append(emit({**record, "error": f"{type(exc).__name__}: {exc}"[:400]}))
                 continue
             record.update(timed.record())

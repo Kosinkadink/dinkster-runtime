@@ -25,9 +25,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 import dinkster_runtime as runtime
+import numpy as np
 
 GIB = 1 << 30
 
@@ -87,7 +86,7 @@ def main() -> None:
                     seed=args.seed, steps=args.steps, cfg=1.0, sampler="res_multistep",
                     attention="auto_exact", strategy="auto" if split == "single" else split,
                     granted_devices=1 if split == "single" else 2,
-                    dispatch=lambda *seen: ran.append(seen),
+                    dispatch=lambda *seen, record_dispatch=ran.append: record_dispatch(seen),
                 )
                 latent = np.asarray(video).copy()
                 # Either build reports the ranks and the split first, whatever follows.
