@@ -239,19 +239,6 @@ mod managed {
         })
     }
 
-    /// The owners that answer for the host weights of a group of ranks, or the refusal of
-    /// a group one of whose ranks holds host weights no owner in the list answers for.
-    ///
-    /// A probe, not the runtime's own answer. The runtime builds a group only inside its
-    /// engine, from a checkpoint of a family it knows, and has no public function that
-    /// takes ranks. This applies the rule of an engine that takes the first rank's list
-    /// for the whole group, so the control below shows what that rule leaves out. What
-    /// the engine itself lists and refuses is checked beside it, in
-    /// `unified/multigpu/tests.rs`.
-    pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Result<Vec<Arc<dyn HostWeightOwner>>> {
-        Ok(ranks[0].host_weight_owners())
-    }
-
     /// Admits a call that runs the weights in `checkpoints` on `backend`, and no others.
     pub fn admit_weights(backend: &Arc<CudaBackend>, checkpoints: &[&std::path::Path]) -> Grant {
         try_admit_weights(backend, checkpoints).expect("a new grant is assigned its device")
@@ -2687,41 +2674,16 @@ fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
     // The shared weights are held once and both ranks name the same owner for them.
     let both: Vec<_> = rank0.owners().into_iter().chain(rank1.owners()).collect();
     assert_eq!(owned_once(&both), held_by_group);
-    // Two ranks that hold the same weights and nothing else are a group whose owners
-    // answer for all of it.
+    // A second rank on the same weights and nothing else holds no host bytes of its own,
+    // and names the owners the first rank names.
     let replica = SyntheticPort::load(&second, &base, "valid.ranks", &[], Fault::None)?;
     assert_eq!(host.stats().held_host_bytes - before, held_by_group);
-    let replicas = managed::group_owners(&[&rank0, &replica])?;
+    let replicas: Vec<_> = rank0.owners().into_iter().chain(replica.owners()).collect();
     assert_eq!(owned_once(&replicas), shared);
     drop(replica);
-
-    // The second rank holds weights of its own. Whoever answers for the group answers
-    // for all of it, or the group is refused because of that rank before it runs. A list
-    // that leaves the second rank's bytes out, given as if it were whole, is neither:
-    // those bytes are then counted by no admission and kept by no hold.
-    match managed::group_owners(&[&rank0, &rank1]) {
-        Ok(owners) => {
-            let named = owned_once(&owners);
-            assert_eq!(
-                named,
-                held_by_group,
-                "probe of the first rank's list, not of the engine: it answers for {named} of \
-                 the {held_by_group} host bytes the ranks hold, and {} bytes on the second \
-                 rank have no owner in it",
-                held_by_group - named
-            );
-        }
-        Err(refused) => {
-            // A refusal has to be about the rank's own host weights, and leaves them
-            // where they were.
-            let refused = refused.to_string();
-            assert!(
-                refused.contains("owner") || refused.contains("host weights"),
-                "the group was refused otherwise: {refused}"
-            );
-            assert_eq!(host.stats().held_host_bytes - before, held_by_group);
-        }
-    }
+    // Which of these owners the runtime lists for a group, and that it refuses a group
+    // with a rank that holds weights rank zero does not, is checked on the engine itself
+    // in `unified/multigpu/tests.rs`: the runtime builds a group only inside its engine.
     drop(grant);
     Ok(())
 }
