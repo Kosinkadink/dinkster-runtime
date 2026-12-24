@@ -3404,6 +3404,18 @@ impl BlockStreamer {
         Ok(())
     }
 
+    /// Records `arena` as the stage that runs on the device, and returns whether another
+    /// stage has run there since its last pass. The arena is told of a new turn here,
+    /// whichever caller's claim finds it: a pass may claim more than once, and only its
+    /// first claim reads the change.
+    fn claim_stage_turn(backend: &CudaBackend, arena: &Arc<SharedArena>) -> bool {
+        let switched = backend.pool().claim_stage_turn(Arc::as_ptr(arena) as usize);
+        if switched {
+            arena.0.lock().unwrap().begin_stage_turn();
+        }
+        switched
+    }
+
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
@@ -3414,10 +3426,7 @@ impl BlockStreamer {
             let _ = self.ensure_on_arrival_scratch_unlocked()?;
         }
         if let ResidentStorage::Paged(a) = &self.resident_storage {
-            let _ = self
-                .backend
-                .pool()
-                .claim_stage_turn(Arc::as_ptr(a) as usize);
+            Self::claim_stage_turn(&self.backend, a);
             let mut a = a.0.lock().unwrap();
             if !a.is_parked() {
                 return Ok(0);
@@ -3730,7 +3739,7 @@ impl BlockStreamer {
                 }
             }
             let deficit = pool.pressure_deficit(&self.backend, headroom_bytes);
-            let stage_switched = pool.claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+            let stage_switched = Self::claim_stage_turn(&self.backend, a_arc);
             let mut a = a_arc.0.lock().unwrap();
             if stage_switched {
                 a.reset_stage_ceiling();
@@ -4004,9 +4013,7 @@ impl BlockStreamer {
         };
         if let Some((arena_id, arena_epoch, block_ptrs, lease)) = fast_candidate {
             if let Ok(ws_ptr) = ctx.fit_workspace(ws_bytes) {
-                self.backend
-                    .pool()
-                    .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+                Self::claim_stage_turn(&self.backend, a_arc);
                 ctx.note_arena_workspace_use(arena_id);
                 return Ok(ContextPassGuard {
                     kind: ContextPassKind::ParallelResident {
@@ -4027,10 +4034,7 @@ impl BlockStreamer {
         let gpu_lock = self.backend.pool().lock_streaming_pass();
         // Record stage turn BEFORE `ctx.fit_workspace` so any reclaim triggered by `fit_workspace`
         // on the active stage latches `stage_ceiling` without being reset afterward.
-        let stage_switched = self
-            .backend
-            .pool()
-            .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+        let stage_switched = Self::claim_stage_turn(&self.backend, a_arc);
         if stage_switched {
             a_arc.0.lock().unwrap().reset_stage_ceiling();
         }

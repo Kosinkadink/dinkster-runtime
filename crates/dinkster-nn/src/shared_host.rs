@@ -4686,6 +4686,150 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// The host copies of the blocks a model streams are page-locked at a pass only when the
+    /// model has streamed a pass already since another model last ran on the device. A
+    /// model that streams one pass and then waits for another keeps its copies pageable,
+    /// however often that repeats and however long the host has held them: in a pass that
+    /// asks for each block, when the model left the device meanwhile, in a context pass,
+    /// and when its turn began in a context pass that found every block on the device.
+    /// The second pass it streams in a row locks them, and they stay locked when the other
+    /// model has run again.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn host_copies_are_page_locked_once_a_model_streams_again_before_another_runs() {
+        use std::ffi::c_void;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.require_host_grants();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (blocks, block) = (6usize, 16 << 20);
+        let ckpt = make_temp_ckpt("streams_again", blocks, block, 0x2d);
+        let other_ckpt = make_temp_ckpt("streams_again_other", 1, block, 0x2e);
+        let load = |ckpt: &Path, key, blocks: usize| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, ckpt, key, &vec![block; blocks], 0, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        let packed: Vec<Vec<u8>> = (0..blocks)
+            .map(|i| (0..block).map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x2d).collect())
+            .collect();
+        let budget = be.vram_budget_bytes();
+
+        // The other model is on the device whole. The model under test has room for five
+        // of its six blocks beside it, less what a pass needs.
+        let mut ctx = crate::ExecutionContext::new_lane(&be).unwrap();
+        let mut other = load(&other_ckpt, "test.streams_again.other", 1);
+        let other_runs = |other: &mut BlockStreamer| {
+            read_back_all_blocks(&be, other, block).unwrap();
+        };
+        other_runs(&mut other);
+        be.set_budget_bytes(be.allocated_vram_bytes() + 5 * block);
+        let mut model = load(&ckpt, "test.streams_again", blocks);
+        let host = model.shared_host_weights().unwrap();
+        let pass = |model: &mut BlockStreamer| {
+            assert!(read_back_all_blocks(&be, model, block).unwrap() == packed, "a block read back wrong");
+        };
+        // Whether the host holds a copy of every block the last pass streamed, and whether
+        // each of those copies is page-locked.
+        let streamed_copies = |model: &BlockStreamer| -> (bool, bool) {
+            let streamed = model.num_resident()..blocks;
+            assert!(!streamed.is_empty(), "no block is streamed");
+            (
+                streamed.clone().all(|i| host.holds_range(i, 0, block)),
+                streamed.clone().all(|i| host.holds_range_registered(i, 0, block)),
+            )
+        };
+
+        // One pass a turn, twice: the second finds the copies the first left.
+        for _ in 0..2 {
+            pass(&mut model);
+            assert_eq!(streamed_copies(&model), (true, false));
+            assert_eq!(host.registered_pinned_bytes(), 0);
+            other_runs(&mut other);
+        }
+        // The same when the model left the device meanwhile.
+        model.park_to_pinned_host().unwrap();
+        pass(&mut model);
+        assert_eq!(streamed_copies(&model), (true, false));
+        assert_eq!(host.registered_pinned_bytes(), 0);
+        other_runs(&mut other);
+
+        // And in a context pass, which returns whether it found every block on the device.
+        let mut back = PinnedHostBuffer::alloc(blocks * block).unwrap();
+        let mut context_pass = |model: &BlockStreamer, ctx: &mut crate::ExecutionContext| -> bool {
+            let guard = model.enter_context_pass(ctx, block).unwrap();
+            let whole = guard.is_parallel_resident();
+            let scratch = ctx.ws.ptr_offset(0);
+            let dst = back.as_mut_slice().as_mut_ptr() as usize;
+            model
+                .run_all_in_context_pass(&guard, ctx, None, |i, ptr, be| {
+                    let stream = be.compute_stream();
+                    unsafe { dinkster_hal::d2d_copy_async(scratch, ptr, block, stream)? };
+                    let copy = unsafe {
+                        (be.hal_vtable().memcpy_d2h_async)(
+                            (dst + i * block) as *mut c_void,
+                            scratch as *const c_void,
+                            block,
+                            stream,
+                        )
+                    };
+                    assert_eq!(copy, 0);
+                    Ok(())
+                })
+                .unwrap();
+            guard.finish_pass(ctx).unwrap();
+            ctx.backend().sync_all().unwrap();
+            for (i, want) in packed.iter().enumerate() {
+                assert!(back.as_slice()[i * block..(i + 1) * block] == want[..], "block {i} read back wrong");
+            }
+            whole
+        };
+        assert!(!context_pass(&model, &mut ctx));
+        assert_eq!(streamed_copies(&model), (true, false));
+        assert_eq!(host.registered_pinned_bytes(), 0);
+
+        // Given the whole device, the model begins its next turn with every block there.
+        // With less again it streams, for the first time in that turn.
+        model.park_to_pinned_host().unwrap();
+        be.set_budget_bytes(budget);
+        place(&mut model);
+        assert_eq!(model.num_resident(), blocks);
+        other_runs(&mut other);
+        assert!(context_pass(&model, &mut ctx));
+        be.set_budget_bytes(be.allocated_vram_bytes() - 2 * block);
+        assert!(!context_pass(&model, &mut ctx));
+        assert_eq!(streamed_copies(&model), (true, false));
+        assert_eq!(host.registered_pinned_bytes(), 0);
+
+        // The pass after it, with no other model between, locks the copies.
+        assert!(!context_pass(&model, &mut ctx));
+        assert_eq!(streamed_copies(&model), (true, true));
+        let locked = host.registered_pinned_bytes();
+        assert!(locked >= (blocks - model.num_resident()) * block);
+
+        // Locked copies stay locked through the other model's turn and the next pass.
+        other_runs(&mut other);
+        assert_eq!(host.registered_pinned_bytes(), locked);
+        pass(&mut model);
+        assert!(host.registered_pinned_bytes() >= locked);
+
+        drop(context_pass);
+        drop((host, model, other, ctx));
+        be.set_budget_bytes(budget);
+        remove_ckpt(&ckpt);
+        remove_ckpt(&other_ckpt);
+    }
+
     /// A managed load lays its blocks out and reads none of their bytes, so nothing is
     /// read twice when another stage takes the device before the weights are used. The
     /// first pass places the weights and reads each byte of the checkpoint once, and the

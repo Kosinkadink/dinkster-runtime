@@ -346,6 +346,9 @@ pub(crate) struct WeightArena {
     traced_copies: (usize, usize),
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
+    /// A pass has streamed since this model last took the device's stage turn from another
+    /// (`begin_stage_turn`).
+    streamed_in_turn: bool,
     /// The device refused part of the last placement, which was then made smaller.
     placed_after_refusal: bool,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
@@ -642,6 +645,7 @@ impl WeightArena {
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
             stage_ceiling: None,
+            streamed_in_turn: false,
             placed_after_refusal: false,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
@@ -806,6 +810,22 @@ impl WeightArena {
     #[inline]
     pub(crate) fn reset_stage_ceiling(&mut self) {
         self.stage_ceiling = None;
+    }
+
+    /// Another stage has run on the device since this model's last pass, so its next pass
+    /// is the first of a stage turn.
+    pub(crate) fn begin_stage_turn(&mut self) {
+        self.streamed_in_turn = false;
+    }
+
+    /// Notes a pass that streams, and returns whether one has streamed before it in the
+    /// same stage turn. A model that streams again is taken to go on streaming, and the
+    /// passes to come are what page-locking its host copies is paid back by. A model that
+    /// runs one pass a turn, as a text encoder does, is never paid back, however long the
+    /// host has held its copies. A pass that takes no stage turn counts with the pass
+    /// before it.
+    fn streams_again_in_turn(&mut self) -> bool {
+        std::mem::replace(&mut self.streamed_in_turn, true)
     }
 
     pub(crate) fn latch_stage_ceiling(&mut self) {
@@ -3244,7 +3264,9 @@ impl WeightArena {
                         Some((i, first * op.small, to))
                     })
                     .collect();
-                self.host.register_held_ranges(&reqs);
+                if !reqs.is_empty() && self.streams_again_in_turn() {
+                    self.host.register_held_ranges(&reqs);
+                }
             } else {
                 let reqs: Vec<(usize, usize, usize)> =
                     (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
@@ -3262,7 +3284,9 @@ impl WeightArena {
             .map(|&i| (i, self.prefix[i], self.dev[i].1))
             .collect();
         if self.stages_blocks() {
-            self.host.register_held_ranges(&reqs);
+            if self.streams_again_in_turn() {
+                self.host.register_held_ranges(&reqs);
+            }
         } else {
             self.host.ensure_ranges_in_ram(&reqs)?;
         }
@@ -4474,10 +4498,12 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     Ok(())
 }
 
-/// A pass of a model under host grants page-locks the host copies it already holds of the
-/// blocks it streams, where they are. The device then copies them without the thread that
-/// queues the copy, so the first is copied ahead of the next pass again. Nothing is read
-/// from a source for it, and every byte of every block is its own.
+/// A pass of a model under host grants that has streamed a pass already in its stage turn
+/// page-locks the host copies it holds of the blocks it streams, where they are. The
+/// device then copies them without the thread that queues the copy, so the first is copied
+/// ahead of the next pass again. The first pass of a stage turn locks nothing, whatever
+/// the host holds, and leaves locked what is locked. Nothing is read from a source in
+/// either, and every byte of every block is its own.
 #[test]
 fn a_pass_page_locks_the_host_copies_of_the_blocks_it_streams() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
@@ -4507,9 +4533,21 @@ fn a_pass_page_locks_the_host_copies_of_the_blocks_it_streams() -> Result<()> {
     assert_eq!(locked(&model), [false; 3]);
     assert!(!model.arena.prefetched);
 
-    // The passes that follow lock those copies and read nothing.
+    // Another stage has run meanwhile: this pass is the first of a turn, and streams from
+    // the copies as they are.
     let placed = model.arena.epoch();
-    for _ in 0..3 {
+    model.arena.begin_stage_turn();
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0; 8]);
+    assert_eq!(locked(&model), [false; 3]);
+    assert!(!model.arena.prefetched);
+
+    // The passes that follow in the turn lock those copies and read nothing. The copies
+    // stay locked in the first pass of the turn after it.
+    for turn in [false, false, true, false] {
+        if turn {
+            model.arena.begin_stage_turn();
+        }
         model.run_pass_reading_every_byte()?;
         assert_eq!(model.reads(), [0; 8]);
         assert_eq!(locked(&model), [true; 3]);
@@ -4669,9 +4707,15 @@ fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() 
         assert!(!model.arena.host.holds_range_registered(i, 0, block));
     }
 
-    // Once the device layer page-locks them, the next pass locks every copy where it is,
-    // and every operation's bytes are still its own.
+    // Once the device layer page-locks them, a pass that is the first of a stage turn
+    // leaves them as they are. The next pass locks every copy where it is, and every
+    // operation's bytes are still its own.
     drop(pageable);
+    model.arena.begin_stage_turn();
+    pass(&mut model, &read, &in_order, None)?;
+    for i in 0..blocks {
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
     for order in [&in_order[..], &in_turn[..], &in_order[..]] {
         pass(&mut model, &read, order, None)?;
         for i in 0..blocks {
