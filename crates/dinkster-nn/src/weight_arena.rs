@@ -1245,6 +1245,9 @@ impl WeightArena {
         let _save_guard = self.host.lock_save();
         let is_parking_all = matches!(reason, SaveReason::Park);
         let drops_parts = matches!(reason, SaveReason::Refit { drops_parts: true });
+        if is_parking_all && host_copy_is_uncounted(&self.backend) {
+            return self.give_back_to_checkpoint();
+        }
         if is_parking_all {
             self.host.clear_gpu_resident_prefixes();
         } else {
@@ -1383,6 +1386,49 @@ impl WeightArena {
         for (i, from, len, buf) in pending {
             self.host.prepend_accounted_piece(i, from, len, buf);
         }
+        Ok(())
+    }
+
+    /// What the host lacks of block `i` and the device holds.
+    fn on_device_alone(&self, i: usize) -> usize {
+        self.prefix[i].min(self.host_start(i))
+    }
+
+    /// What a park would have to copy to the host: the bytes only the device holds of
+    /// each block that the checkpoint cannot give back.
+    pub(crate) fn park_copy_bytes(&self) -> usize {
+        if self.parked {
+            return 0;
+        }
+        (0..self.dev.len())
+            .filter(|&i| !self.host.can_block_evict_directly_on_park(i))
+            .map(|i| self.on_device_alone(i))
+            .sum()
+    }
+
+    /// `save_to_host` for a park that may take no host memory, because no admission would
+    /// count it: each block that only the device holds whole is left to its checkpoint,
+    /// which the next pass reads it from. When the checkpoint cannot give a block back
+    /// the park is refused with `UncountedHostCopy`, before anything is given up.
+    fn give_back_to_checkpoint(&self) -> Result<()> {
+        let bytes = self.park_copy_bytes();
+        if bytes > 0 {
+            return Err(UncountedHostCopy { bytes }.into());
+        }
+        let leaving: Vec<usize> =
+            (0..self.dev.len()).filter(|&i| self.on_device_alone(i) > 0).collect();
+        if !leaving.is_empty() {
+            self.host.release_sources_run_on(&self.backend);
+            self.host.release_unheld_sources();
+        }
+        for i in leaving {
+            // An admission that holds these host copies keeps the block's pieces.
+            if !self.host.try_evict_on_park(i) {
+                let bytes = self.on_device_alone(i);
+                return Err(UncountedHostCopy { bytes }.into());
+            }
+        }
+        self.host.clear_gpu_resident_prefixes();
         Ok(())
     }
 
@@ -2304,6 +2350,13 @@ impl WeightArena {
             || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
             || self.backend.is_capturing_graph()
             || self.backend.sync_all().is_err()
+        {
+            return 0;
+        }
+        // A copy of what leaves in part would be counted by no admission. The model then
+        // gives way whole (`give_way`), which leaves the blocks to their checkpoint.
+        if host_copy_is_uncounted(&self.backend)
+            && (0..self.dev.len()).any(|i| self.on_device_alone(i) > 0)
         {
             return 0;
         }
