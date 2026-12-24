@@ -119,7 +119,9 @@ pub(crate) enum Ungranted {
 /// Refuses `starts` while a managed call is open in the process: what it would take, no
 /// grant counted. An export asks here before it opens a backend, reads a file or touches
 /// its engine. Work that was running when the managed call opened goes on, and freeing
-/// an engine, parking it and reading its sizes are never refused.
+/// an engine and reading its sizes are never refused. Parking an engine is not asked
+/// about here: it only gives memory back, and where it would copy weights to the host
+/// the weights themselves refuse (`dinkster_nn::UncountedHostCopy`).
 pub(crate) fn ensure_no_managed_call(starts: Ungranted) -> Result<()> {
     let refusal = match starts {
         Ungranted::Load => NO_GRANT_IN_A_MANAGED_CALL,
