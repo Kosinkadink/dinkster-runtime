@@ -354,6 +354,109 @@ fn ident_at(text: &str, at: usize) -> &str {
     &text[at..end]
 }
 
+/// `text` with every export a `macro_rules!` of the file defines written out where the
+/// macro is invoked, under the names and types the invocation gives it.
+///
+/// An export whose name is a macro's argument is spelled nowhere as `fn dk_...`, so a
+/// rule that reads signatures would not see it. An invocation is replaced by the macro's
+/// body on one line, followed by as many line breaks as it had, so every line of the file
+/// keeps its number. Only macros with one arm whose body defines an `extern` function are
+/// expanded, and only their `$name` arguments.
+fn with_export_macros_written_out(text: &str) -> String {
+    let bytes = text.as_bytes();
+    // Each macro: its name, the names of its arguments in order, and its body.
+    let mut macros: Vec<(&str, Vec<&str>, &str)> = Vec::new();
+    let mut definitions: Vec<(usize, usize)> = Vec::new();
+    for at in occurrences(text, "macro_rules") {
+        let bang = skip_space(bytes, at + "macro_rules".len());
+        if bytes.get(bang) != Some(&b'!') {
+            continue;
+        }
+        let name_at = skip_space(bytes, bang + 1);
+        let name = ident_at(text, name_at);
+        let open = skip_space(bytes, name_at + name.len());
+        if name.is_empty() || bytes.get(open) != Some(&b'{') {
+            continue;
+        }
+        let end = matching(bytes, open);
+        definitions.push((at, end));
+        let pattern = skip_space(bytes, open + 1);
+        if bytes.get(pattern) != Some(&b'(') {
+            continue;
+        }
+        let pattern_end = matching(bytes, pattern);
+        let arrow = skip_space(bytes, pattern_end);
+        if !text[arrow..].starts_with("=>") {
+            continue;
+        }
+        let body = skip_space(bytes, arrow + 2);
+        if bytes.get(body) != Some(&b'{') {
+            continue;
+        }
+        let body_end = matching(bytes, body);
+        // A second arm would need the invocation matched against each pattern.
+        let rest = text[body_end..end - 1]
+            .trim()
+            .trim_start_matches(';')
+            .trim();
+        let body = &text[body + 1..body_end - 1];
+        if !rest.is_empty() || !body.contains("extern") {
+            continue;
+        }
+        let arguments = text[pattern + 1..pattern_end - 1]
+            .split(',')
+            .filter_map(|argument| argument.trim().strip_prefix('$'))
+            .map(|argument| argument.split(':').next().unwrap().trim())
+            .collect();
+        macros.push((name, arguments, body));
+    }
+    let mut written = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut invocations: Vec<(usize, usize, String)> = Vec::new();
+    for (name, arguments, body) in &macros {
+        for at in occurrences(text, name) {
+            let bang = at + name.len();
+            let open = skip_space(bytes, bang + 1);
+            if bytes.get(bang) != Some(&b'!')
+                || !matches!(bytes.get(open), Some(b'(' | b'{' | b'['))
+                || definitions
+                    .iter()
+                    .any(|&(start, end)| start <= at && at < end)
+            {
+                continue;
+            }
+            let end = matching(bytes, open);
+            let given: Vec<&str> = text[open + 1..end - 1].split(',').map(str::trim).collect();
+            let mut expanded = String::new();
+            let mut rest = *body;
+            while let Some(dollar) = rest.find('$') {
+                expanded.push_str(&rest[..dollar]);
+                let argument = ident_at(rest, dollar + 1);
+                match arguments.iter().position(|known| *known == argument) {
+                    Some(place) if place < given.len() => expanded.push_str(given[place]),
+                    _ => expanded.push_str(&rest[dollar..dollar + 1 + argument.len()]),
+                }
+                rest = &rest[dollar + 1 + argument.len()..];
+            }
+            expanded.push_str(rest);
+            let lines = text[at..end].matches('\n').count();
+            let expanded = expanded.replace('\n', " ") + &"\n".repeat(lines);
+            invocations.push((at, end, expanded));
+        }
+    }
+    invocations.sort();
+    for (at, end, expanded) in invocations {
+        if at < from {
+            continue;
+        }
+        written.push_str(&text[from..at]);
+        written.push_str(&expanded);
+        from = end;
+    }
+    written.push_str(&text[from..]);
+    written
+}
+
 /// One production source file of a crate, with the text the rules read.
 struct SourceFile {
     /// Path relative to the workspace, with forward slashes.
@@ -387,7 +490,7 @@ fn production_files(root: &Path, krate: &str) -> Vec<SourceFile> {
         }
         let source =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let text = production_text(&source);
+        let text = with_export_macros_written_out(&production_text(&source));
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let own_dir = path.parent().unwrap().to_path_buf();
         let children = if matches!(stem.as_str(), "lib" | "main" | "mod") {
@@ -892,6 +995,8 @@ impl Census {
             "adapter",
             "lora",
             "model",
+            // Adapter hooks name the adapter files an engine reads when they are attached.
+            "hooks",
         ];
         let mut loaders = Vec::new();
         for file in self.managed_files() {
@@ -1302,6 +1407,7 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
             "LOADS_WITHOUT_A_GRANT",
             "LOADS_WITHOUT_A_GRANT_ON_GPUS",
             "LOADS_ON_THEIR_OWN_BACKENDS",
+            "ADDS_TO_A_LOADED_ENGINE",
             "NOT_CALLED",
         ]),
         "exports that take no grant, against those judged as legacy paths"

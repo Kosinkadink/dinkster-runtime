@@ -302,11 +302,55 @@ const LOADS_ON_THEIR_OWN_BACKENDS: &[(&str, Load)] = &[
     ),
 ];
 
+/// One export that adds weights to an engine already loaded, called with no engine and
+/// the path or hooks it would read.
+type Adds = fn(*const c_char) -> i32;
+
+/// Exports that read adapter or motion files onto the backend of an engine that was
+/// loaded without a grant. They are handed no backend to claim and take no grant. No
+/// engine of these families loads from a checkpoint small enough to write here, so each
+/// is called with no engine: what is seen is whether it asks about an open call before it
+/// looks at anything it was given.
+const ADDS_TO_A_LOADED_ENGINE: &[(&str, Adds)] = &[
+    ("dk_h3_attach_adapter_hooks", |hooks| unsafe {
+        dk_h3_attach_adapter_hooks(std::ptr::null_mut(), hooks, std::ptr::null_mut())
+    }),
+    ("dk_h3_set_static_lora_merge", |hooks| unsafe {
+        dk_h3_set_static_lora_merge(
+            std::ptr::null_mut(),
+            c("merged").as_ptr(),
+            hooks,
+            std::ptr::null_mut(),
+        )
+    }),
+    ("dk_unet_attach_adapter_hooks", |hooks| unsafe {
+        dk_unet_attach_adapter_hooks(std::ptr::null_mut(), hooks, std::ptr::null_mut())
+    }),
+    ("dk_flux_attach_adapter_hooks", |hooks| unsafe {
+        dk_flux_attach_adapter_hooks(std::ptr::null_mut(), hooks, std::ptr::null_mut())
+    }),
+    ("dk_wan_attach_adapter_hooks", |hooks| unsafe {
+        dk_wan_attach_adapter_hooks(std::ptr::null_mut(), hooks, std::ptr::null_mut())
+    }),
+    ("dk_unet_attach_animatediff", |path| unsafe {
+        dk_unet_attach_animatediff(
+            std::ptr::null_mut(),
+            path,
+            16,
+            1.0,
+            1.0,
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    }),
+];
+
 /// Exports that open weights and cannot be called here, with the reason.
-const NOT_CALLED: &[(&str, &str)] = &[(
-    "dk_unet_attach_animatediff",
-    "attaches to a UNet handle, and no checkpoint small enough to load one is at hand",
-)];
+const NOT_CALLED: &[(&str, &str)] = &[];
 
 /// Two paths a load can be given: no file, and a file that is not a checkpoint.
 struct Files {
@@ -644,6 +688,56 @@ fn a_load_that_skips_the_device_check_is_caught_and_is_refused_while_a_grant_is_
         .filter(|what| what.contains("while a grant is live"))
         .collect();
     assert!(beside_the_call.is_empty(), "{beside_the_call:#?}");
+}
+
+/// An export that adds weights to an engine loaded without a grant reads its files onto
+/// that engine's backend under no grant, so while a managed call is open in the process
+/// it is refused for the call, as a load without a grant is: with the grant opened and
+/// given nothing yet, and with a device assigned. Before the call and after it, the same
+/// calls are not refused for a call; they get as far as the engine they were not given.
+#[test]
+fn nothing_is_added_without_a_grant_to_a_loaded_engine_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("adds");
+    let present = c(files.present.to_str().unwrap());
+    let mut wrong = Vec::new();
+    // What each export says, and whether that is a refusal for the open call.
+    let mut asked = |when: &str, open: bool| {
+        for (name, add) in ADDS_TO_A_LOADED_ENGINE {
+            let status = add(present.as_ptr());
+            let said = if status == 0 {
+                String::new()
+            } else {
+                last_error()
+            };
+            let for_the_call = said.contains("grant");
+            if open && !for_the_call {
+                wrong.push(format!(
+                    "{name} {when} was not refused for the call: status {status}, `{said}`"
+                ));
+            }
+            if !open && for_the_call {
+                wrong.push(format!("{name} {when} was refused for a call: `{said}`"));
+            }
+        }
+    };
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        asked("before any call", false);
+        let grant = open_grant();
+        asked("beside a call that was given no device yet", true);
+        let limit = dk_managed_grant_assign_device(grant, backend, GRANTED);
+        asked("beside a call on its device", true);
+        dk_managed_grant_close(grant);
+        asked("after the call closed", false);
+        dk_backend_destroy(backend);
+        assert!(
+            limit != 0 && limit != usize::MAX,
+            "the call was not given its device"
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Managed execution covers the worker process and every backend it creates. In a
@@ -1857,5 +1951,11 @@ fn every_export_left_uncalled_says_why() {
         ] {
             assert!(table.iter().all(|(called, _)| called != name), "{name}");
         }
+        assert!(
+            ADDS_TO_A_LOADED_ENGINE
+                .iter()
+                .all(|(called, _)| called != name),
+            "{name}"
+        );
     }
 }
