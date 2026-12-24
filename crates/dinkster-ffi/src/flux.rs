@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
+    host_demand::WeightSpec,
     flux::{
         is_guidance_distilled_flux1, simple_sample_schedule, FLUX1_LATENT_SCALE,
         FLUX1_LATENT_SHIFT, FLUX1_POOLED_DIM,
@@ -400,7 +401,10 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
-        let _running = h.execution.run()?;
+        let _running = h.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
+            path,
+            latent: [n, height, width],
+        })?;
         let latent_len = [n, h.engine.z_channels(), height, width]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)

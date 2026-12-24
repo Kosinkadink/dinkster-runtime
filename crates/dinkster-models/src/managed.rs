@@ -19,12 +19,19 @@
 //! therefore starts from its own grant (`ManagedGrant::run`) and holds it until it
 //! returns, and a grant closes only once the calls running under it have returned.
 //!
+//! A declaration also says how much a call hands its weights: the latent a decoder
+//! turns into pixels, the steps of audio, the hints of control patches. The admission
+//! counted memory for exactly that, so each call is checked against the declaration of
+//! the grant it runs under before anything is copied or allocated for it
+//! (`ManagedGrant::authorize_use`), and one that hands over more is refused.
+//!
 //! A diffusion family takes part by naming its admitted kind in `diffusion_family`,
 //! stating what it holds in `family_declaration` and implementing `ManagedResources` on
 //! its unified model. A family that has done none of these cannot be named in a grant,
 //! and one that is named but states nothing is refused before a weight is read.
 
-use crate::host_demand::WeightSpec;
+use crate::dit_control::{MiniMaxH3FunControlEngine, H3_CONTROL_CHANNELS};
+use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
     UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
@@ -292,20 +299,29 @@ impl ManagedGrant {
         Ok(declared)
     }
 
-    /// Checks that `file` is an adapter or control patch the live grant declared beside
-    /// its MiniMax H3 diffusion weights.
-    pub fn authorize_attached(&self, file: &Path) -> Result<()> {
+    /// Checks that the live grant declared what a call is about to use. `used` is the
+    /// weights as the call would have had to declare them to use what it now hands them:
+    /// the checkpoint the handle was loaded from with the latent, the steps or the
+    /// control hints of this call. The grant has to hold a declaration of that kind and
+    /// file that the use stays within (`ensure_within`), so the check reads no more than
+    /// checkpoint headers and comes before anything is copied or allocated for the call.
+    /// `role` names the kind in the error a caller reads.
+    pub fn authorize_use(&self, role: &str, used: &WeightSpec) -> Result<()> {
         self.ensure_live()?;
-        let declared = self.weights.iter().any(|weights| match weights {
-            WeightSpec::H3Diffusion { adapters, controls, .. } => adapters
-                .iter()
-                .map(PathBuf::as_path)
-                .chain(controls.iter().map(|control| control.path.as_path()))
-                .any(|listed| same_file(listed, file)),
-            _ => false,
-        });
-        ensure!(declared, "The call did not declare {} beside its weights", file.display());
-        Ok(())
+        let path = checkpoint(used);
+        let mut refusal = None;
+        for declared in &self.weights {
+            let same = std::mem::discriminant(declared) == std::mem::discriminant(used);
+            if same && same_file(checkpoint(declared), path) {
+                match ensure_within(declared, used) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => refusal = refusal.or(Some(error)),
+                }
+            }
+        }
+        Err(refusal.unwrap_or_else(|| {
+            anyhow::anyhow!("The call did not declare {} as {role}", path.display())
+        }))
     }
 
     /// `authorize` for diffusion weights whose checkpoint header says they are `found`.
@@ -334,6 +350,150 @@ impl Drop for ManagedGrant {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Checks that a call stays within `declared`, where `used` is weights of the same kind
+/// and file as the call would have had to declare them for what it hands them now.
+///
+/// What a call declared it may use. It may also use less, when no dimension is larger
+/// than declared and the host layout the checkpoint gives for the smaller use fits in
+/// the layout the admission counted. The refusal names what was declared.
+fn ensure_within(declared: &WeightSpec, used: &WeightSpec) -> Result<()> {
+    let sized = |what: &str, stated: &[usize], handed: &[usize]| -> Result<()> {
+        let fits = stated == handed
+            || (handed.iter().zip(stated).all(|(handed, stated)| handed <= stated)
+                && layout_fits(&used.demand(None)?, &declared.demand(None)?));
+        ensure!(
+            fits,
+            "The call declared {} for {what} of {stated:?} and was handed {handed:?}",
+            checkpoint(declared).display()
+        );
+        Ok(())
+    };
+    match (declared, used) {
+        (
+            WeightSpec::AutoencoderKlDecoder { latent: stated, .. },
+            WeightSpec::AutoencoderKlDecoder { latent, .. },
+        ) => sized("[count, height, width] latents", stated, latent),
+        (
+            WeightSpec::H3VideoDecoder { latent: stated, .. },
+            WeightSpec::H3VideoDecoder { latent, .. },
+        ) => sized("a [frames, height, width] latent", stated, latent),
+        (
+            WeightSpec::H3AudioDecoder { steps: stated, .. },
+            WeightSpec::H3AudioDecoder { steps, .. },
+        ) => sized("audio steps", &[*stated], &[*steps]),
+        (
+            WeightSpec::H3Diffusion { adapters: stated_adapters, controls: stated, windowed: stated_windowed, .. },
+            WeightSpec::H3Diffusion { adapters, controls, windowed, .. },
+        ) => {
+            ensure!(
+                *stated_windowed || !*windowed,
+                "The call declared {} sampled whole and this call samples in context windows",
+                checkpoint(declared).display()
+            );
+            adapters_within(stated_adapters, adapters)?;
+            controls_within((stated, *stated_windowed), (controls, *windowed))
+        }
+        // The other kinds declare a checkpoint and nothing a call hands them.
+        _ => Ok(()),
+    }
+}
+
+/// Whether the host layout of a use fits in the layout that was declared, in every part
+/// an admission counts.
+fn layout_fits(used: &HostDemand, declared: &HostDemand) -> bool {
+    used.total <= declared.total
+        && used.total - used.streamed <= declared.total - declared.streamed
+        && used.largest <= declared.largest
+        && used.per_rank <= declared.per_rank
+        && used.factors <= declared.factors
+        && used.transient <= declared.transient
+}
+
+/// Checks that each adapter a load attaches is one the call listed, as often as listed.
+fn adapters_within(declared: &[PathBuf], used: &[PathBuf]) -> Result<()> {
+    let mut free: Vec<&PathBuf> = declared.iter().collect();
+    for file in used {
+        let listed = free.iter().position(|listed| same_file(listed, file)).with_context(|| {
+            format!("The call did not declare {} as an adapter of its weights", file.display())
+        })?;
+        free.remove(listed);
+    }
+    Ok(())
+}
+
+/// Checks that each control hint a sampling call hands over has a declaration of its own
+/// that it stays within: one for the same patch, with at least its channels and its
+/// video's frames, height and width, whose layout the hint's fits in. A declaration
+/// covers one hint, so a patch applied twice has to be declared twice. Hints handed
+/// exactly as declared take their declarations first. A call that declared context
+/// windows and samples whole keeps no crop of a hint, which is less than it declared.
+fn controls_within(
+    (declared, declared_windowed): (&[H3ControlSpec], bool),
+    (used, windowed): (&[H3ControlSpec], bool),
+) -> Result<()> {
+    let channels = |control: &H3ControlSpec| control.channels.unwrap_or(H3_CONTROL_CHANNELS);
+    let layout = |control: &H3ControlSpec, windowed| {
+        MiniMaxH3FunControlEngine::host_demand(&control.path, control.latent, control.channels, windowed)
+    };
+    let mut free: Vec<&H3ControlSpec> = declared.iter().collect();
+    let mut smaller = Vec::new();
+    for hint in used {
+        let exact = free.iter().position(|stated| {
+            windowed == declared_windowed
+                && same_file(&stated.path, &hint.path)
+                && stated.latent == hint.latent
+                && channels(stated) == channels(hint)
+        });
+        match exact {
+            Some(stated) => drop(free.remove(stated)),
+            None => smaller.push(hint),
+        }
+    }
+    for hint in smaller {
+        let mut found = None;
+        for (index, stated) in free.iter().enumerate() {
+            let within = same_file(&stated.path, &hint.path)
+                && channels(hint) <= channels(stated)
+                && hint.latent.iter().zip(stated.latent).all(|(handed, stated)| *handed <= stated);
+            if within {
+                let ((used, scratch), (counted, room)) =
+                    (layout(hint, windowed)?, layout(stated, declared_windowed)?);
+                if layout_fits(&used, &counted) && scratch <= room {
+                    found = Some(index);
+                    break;
+                }
+            }
+        }
+        let Some(stated) = found else {
+            let sampled = |windowed| if windowed { " sampled in context windows" } else { "" };
+            let stated: Vec<String> = declared
+                .iter()
+                .filter(|stated| same_file(&stated.path, &hint.path))
+                .map(|stated| {
+                    format!("a hint of {} channels for a {:?} video", channels(stated), stated.latent)
+                })
+                .collect();
+            ensure!(
+                !stated.is_empty(),
+                "The call did not declare {} as a control patch of its weights",
+                hint.path.display()
+            );
+            anyhow::bail!(
+                "The call declared {} for {}{}, none of which is left to cover this call's \
+                 hint of {} channels for a {:?} video{}",
+                hint.path.display(),
+                stated.join(" and "),
+                sampled(declared_windowed),
+                channels(hint),
+                hint.latent,
+                sampled(windowed),
+            );
+        };
+        free.remove(stated);
+    }
+    Ok(())
 }
 
 /// Refuses a family that does not state what it holds under managed execution. This
@@ -395,9 +555,11 @@ pub fn spawn_diffusion(
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         detect_diffusion_family(&header)?
     };
-    grant.authorize_diffusion(path, found, &backends)?;
-    for (file, _) in &adapters {
-        grant.authorize_attached(file)?;
+    let declared = grant.authorize_diffusion(path, found, &backends)?;
+    let attached: Vec<PathBuf> = adapters.iter().map(|(file, _)| file.clone()).collect();
+    match declared {
+        WeightSpec::H3Diffusion { adapters, .. } => adapters_within(adapters, &attached)?,
+        _ => adapters_within(&[], &attached)?,
     }
     let declaration = family_declaration(found).context("The family states what it holds")?;
     let mut engine =
