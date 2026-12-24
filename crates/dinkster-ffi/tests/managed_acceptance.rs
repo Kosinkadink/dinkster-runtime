@@ -602,6 +602,15 @@ fn no_load_opens_a_backend_of_its_own_on_a_gpu_under_managed_execution() {
             dk_backend_destroy(backend);
             return;
         }
+        // Before the GPU is given to a managed call, each of them gets to its checkpoint.
+        for (name, load) in LOADS_ON_THEIR_OWN_BACKENDS {
+            let outcome = outcome(*load, 0, backend, &files);
+            assert!(
+                outcome.read_its_checkpoint(),
+                "{name} never reached a checkpoint: {}",
+                outcome.said[0]
+            );
+        }
         let grant = open_grant();
         assert_ne!(
             dk_managed_grant_assign_device(grant, backend, GRANTED),
