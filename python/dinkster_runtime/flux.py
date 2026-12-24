@@ -21,6 +21,7 @@ from .patcher import (
     DinksterBackend,
     ManagedGrant,
     RankPlan,
+    _bind,
     _DiffusionRanks,
     _f32_input,
     _get_ffi,
