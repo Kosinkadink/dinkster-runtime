@@ -2050,6 +2050,85 @@ fn valid_port_with_row_caches_keeps_rows_only_in_optional_room_and_runs_the_same
     Ok(())
 }
 
+#[test]
+fn valid_port_passes_a_layout_the_device_refuses_on_to_the_next_and_no_other_failure_on(
+) -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("fallback", &[MIB]);
+    let x: Vec<f32> = (0..(1 << 20) - 16)
+        .map(|i| (i as f32 * 0.003).sin())
+        .collect();
+    let codec = Codec::Decode;
+    let expected = expected_codec(&checkpoint.blocks[0], &x, codec);
+    let layouts = TiledCodec::layouts(codec, x.len());
+    let backend = cpu(64 * MIB);
+    let page = backend.vmm_granularity();
+    let pages = |bytes: usize| bytes.div_ceil(page) * page;
+    let (widest, next) = (layouts[0].device_bytes, layouts[1].device_bytes);
+    let empty = held(&backend);
+    let mut port = TiledCodec::load(&backend, &checkpoint, "valid.fallback")?;
+
+    // Other work is running on the device, with scratch of its own. The pool counts
+    // that scratch as memory that could give way, and it gives none while its work
+    // runs. The budget has room beside it for the second layout and not for the widest.
+    let running = ManagedWorkspace::with_bytes(&backend, pages(widest))?;
+    backend.set_budget_bytes(backend.allocated_vram_bytes() + pages(next));
+    assert!(
+        port.scratch.could_fit(widest),
+        "the pool rules the widest layout out by arithmetic, so the device is never asked"
+    );
+    let refusals = backend.pool().stats().refused;
+
+    // The widest layout is asked of the device, which has no room, and the pass runs in
+    // the next one. That is not a refused request: the work had a layout left.
+    let out = port.run(codec, &x)?;
+    assert_eq!(port.tiling_taken, Some(1));
+    assert!(
+        out == expected,
+        "the pass computed something else in its second layout"
+    );
+    assert!((next..next + page).contains(&port.scratch.mapped_bytes()));
+    assert_eq!(
+        backend.allocated_vram_bytes(),
+        running.mapped_bytes() + port.scratch.mapped_bytes(),
+        "something of the layout that was given up is still held"
+    );
+    assert_eq!(backend.pool().stats().refused, refusals);
+
+    // A failure that is not about room is the pass's error, whatever layouts are left.
+    // With the budget lifted, no system maps an exbibyte, and the layout after it is
+    // one the device has just run in.
+    backend.set_budget_bytes(usize::MAX);
+    let mut other = ManagedWorkspace::new(&backend);
+    let before = held(&backend);
+    let failed = other
+        .place(&[
+            WorkspaceLayout {
+                device_bytes: 1 << 60,
+                host_bytes: 0,
+            },
+            layouts[1],
+        ])
+        .err()
+        .expect("a workspace was placed after the system refused its first layout");
+    assert!(
+        !failed.is::<DeviceMemoryRefused>(),
+        "a mapping the system refused was reported as the device having no room: {failed:#}"
+    );
+    assert_eq!(other.mapped_bytes(), 0, "the next layout was taken instead");
+    assert_eq!(backend.pool().stats().refused, refusals);
+    assert_eq!(held(&backend), before);
+
+    // The same port, once the other work is done, takes its widest layout again.
+    drop((other, running));
+    backend.set_budget_bytes(pages(widest));
+    assert!(port.run(codec, &x)? == expected);
+    assert_eq!(port.tiling_taken, Some(0));
+    drop(port);
+    assert_eq!(held(&backend), empty);
+    Ok(())
+}
+
 const GIB: usize = 1 << 30;
 
 fn workload(requested: MultiGpuDiffusionMode, heads: usize) -> managed::Workload {
