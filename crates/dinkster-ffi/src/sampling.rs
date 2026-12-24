@@ -209,11 +209,17 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
     let (Some(traits), None) = (sampled.next(), sampled.next()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
-    let mut layout = WeightLayout::default();
-    for weights in &spec.weights {
-        let demand = weights.demand()?;
-        layout.resident += demand.streamed;
-        layout.block = layout.block.max(demand.largest);
+    // Devices with one budget hold the model alike whatever its layout, so the
+    // checkpoints are read only to compare budgets that differ.
+    let mut layout = None;
+    if spec.budgets.iter().any(|&budget| budget == 0 || budget != spec.budgets[0]) {
+        let mut sizes = WeightLayout::default();
+        for weights in &spec.weights {
+            let demand = weights.demand()?;
+            sizes.resident += demand.streamed;
+            sizes.block = sizes.block.max(demand.largest);
+        }
+        layout = Some(sizes);
     }
     let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
     let shape = match spec.shapes.first().filter(positive).map(Vec::as_slice) {
@@ -242,7 +248,7 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
     let selection = dinkster_models::unified::select_ranks(
         &request,
         spec.budgets.len(),
-        Some((&spec.budgets, layout)),
+        layout.map(|layout| (spec.budgets.as_slice(), layout)),
         dinkster_hal::CudaBackend::can_access_peer,
     )?;
     Ok((selection, plan.is_some()))
