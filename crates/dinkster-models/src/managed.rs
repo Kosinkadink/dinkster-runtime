@@ -660,13 +660,16 @@ pub fn verify_declaration_for(
 }
 
 /// Refuses a loaded model that does not hold what its family stated in `declaration`:
-/// it has to be a port, name an owner for the host weights the family holds, and hold
-/// nothing the family said it does not.
+/// it has to state its resources, name an owner for the host weights the family holds,
+/// and hold nothing the family said it does not. The family's statement was required
+/// before the model was built (`verify_declaration`), so every refusal here is of a
+/// model that contradicts it, and says so in other words than a family that states
+/// nothing is refused with. The caller drops the model.
 pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration) -> Result<()> {
     let family = model.family_name();
-    let resources = model
-        .managed()
-        .with_context(|| format!("{family} has not been ported to managed execution"))?;
+    let resources = model.managed().with_context(|| {
+        format!("{family} stated what it holds and its loaded model states nothing")
+    })?;
     let host_weights = resources.host_weights();
     if let Declared::Present(owners) = &host_weights {
         ensure!(!owners.is_empty(), "{family} declares host weights and names no owner");
