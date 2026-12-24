@@ -2484,7 +2484,7 @@ const PAGE_LOCKED: u8 = 2;
 
 /// What a driver's `host_register_pinned` answers when its quota of page-locked host memory
 /// has no room for the buffer.
-pub const HOST_PAGE_LOCK_OVER_QUOTA: i32 = -106;
+const HOST_PAGE_LOCK_OVER_QUOTA: i32 = -106;
 
 /// How a request to page-lock a host buffer for the device went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2713,7 +2713,7 @@ impl PinnedHostBuffer {
     }
 
     /// Registers an `alloc_huge_unpinned` buffer through a shared reference. An error says
-    /// the buffer is not page-locked; `page_lock` says why.
+    /// the buffer is not page-locked; the claim `begin_page_lock` gives says why.
     pub fn register_shared(&self) -> Result<()> {
         let mapped_bytes = self.host_mapped_bytes();
         match self.page_lock() {
@@ -2733,7 +2733,7 @@ impl PinnedHostBuffer {
     /// Has the driver page-lock an `alloc_huge_unpinned` buffer, and says how that went.
     /// Callers may ask for the same buffer at once: one of them asks the driver, and the
     /// others are told `Contended` without waiting.
-    pub fn page_lock(&self) -> HostPageLock {
+    fn page_lock(&self) -> HostPageLock {
         match self.begin_page_lock() {
             Ok(claim) => claim.finish(),
             Err(as_it_is) => as_it_is,
