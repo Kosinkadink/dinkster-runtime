@@ -4,19 +4,13 @@ use crate::{cstr_to_str, set_err, DkWeightOwners};
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{HostRamPool, HostWeightHold, HostWeightOwner, RequiredHostBytes};
 use dinkster_models::host_demand::{ComputedDemand, HostDemand, SampleSchedule, WeightSpec};
-use dinkster_models::managed::diffusion_family;
+use dinkster_models::managed::{diffusion_family, DeclaredSchedule};
 use dinkster_models::unified::{DiffusionFamilyKind, HostCopy};
 use dinkster_nn::computed_store::{ComputedReservation, ComputedStore};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex, Weak};
-
-#[derive(Deserialize)]
-struct ScheduleSpec {
-    steps: usize,
-    sampler: String,
-}
 
 fn one_rank() -> usize {
     1
@@ -122,7 +116,7 @@ pub(crate) struct AdmissionSpec {
     conditioning: Option<ConditioningSpec>,
     /// The sampling schedule, for weights that compute rows from their checkpoint for a
     /// schedule they have not run.
-    schedule: Option<ScheduleSpec>,
+    pub(crate) schedule: Option<DeclaredSchedule>,
 }
 
 impl AdmissionSpec {

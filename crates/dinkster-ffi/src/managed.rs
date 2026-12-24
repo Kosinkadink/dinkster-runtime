@@ -35,7 +35,8 @@ use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::managed::{
-    add_replica, spawn_diffusion, DeclaredSample, ManagedGrant, Running, SampledLatent,
+    add_replica, spawn_diffusion, DeclaredLatent, DeclaredSample, ManagedGrant, Running,
+    SampledLatent,
 };
 use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
 use std::collections::HashMap;
@@ -274,6 +275,15 @@ fn is_h3_audio_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3AudioDecoder { .. })
 }
 
+/// A managed call's spec, read once: everything its admission reads, and the latent the
+/// call starts its sample from, which only its grant reads.
+#[derive(serde::Deserialize)]
+struct GrantSpec {
+    #[serde(flatten)]
+    admission: AdmissionSpec,
+    latent: Option<DeclaredLatent>,
+}
+
 /// Opens a grant for a call and returns its number, or `0` with the error set. `spec`,
 /// `owners` and `factors` are read as `dk_host_admit` reads them, and `out` receives the
 /// same `[required, persistent]` figures: the grant holds that admission until it is
@@ -295,13 +305,9 @@ pub unsafe extern "C" fn dk_managed_grant_open(
 ) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let opened = (|| -> Result<(u64, [usize; 2])> {
-        let text = cstr_to_str(spec)?;
-        let spec: AdmissionSpec = serde_json::from_str(text)?;
+        let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
         // The schedule the admission reserves rows for is also what the call may sample.
-        let sample: DeclaredSample = serde_json::from_str(text).context(
-            "A call names its sample by a schedule of steps and a sampler and by the shape of \
-             its latent, or of each stream of it by role",
-        )?;
+        let sample = DeclaredSample { schedule: spec.schedule.clone(), latent };
         let (admission, sizes) =
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
         let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
