@@ -13,6 +13,7 @@ use std::ffi::c_char;
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ScheduleSpec {
     steps: usize,
     sampler: String,
@@ -30,6 +31,7 @@ fn stored_as_f32() -> String {
 /// is stored in, or the shape of the text's tensor when it is one in memory, and the type
 /// of its elements; and what the call passes with the text.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StreamSpec {
     storage_bytes: Option<usize>,
     shape: Option<Vec<usize>>,
@@ -88,6 +90,7 @@ fn imported_bytes(family: Option<DiffusionFamilyKind>, stream: &StreamSpec) -> R
 
 /// The conditioning a sampling call is given.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConditioningSpec {
     cfg: f32,
     positive: StreamSpec,
@@ -110,6 +113,7 @@ impl ConditioningSpec {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AdmissionSpec {
     pub(crate) weights: Vec<WeightSpec>,
     #[serde(default = "one_rank")]
@@ -578,6 +582,26 @@ mod tests {
         let spec: AdmissionSpec = serde_json::from_str(&format!(r#"{{"weights": [], {call}}}"#))?;
         let (_admission, [required, _]) = admit(&spec, Vec::new(), Vec::new())?;
         Ok(required)
+    }
+
+    /// A call that says something the admission does not read is refused, so nothing a
+    /// caller declares is left out of what its call is counted for.
+    #[test]
+    fn an_admission_refuses_a_call_it_does_not_read_whole() {
+        let read = |call: &str| {
+            serde_json::from_str::<AdmissionSpec>(&format!(r#"{{"weights": [], {call}}}"#)).is_ok()
+        };
+        let stream = r#"{"storage_bytes": 20}"#;
+        assert!(read(r#""ranks": 2, "extra": 7, "schedule": {"steps": 4, "sampler": "euler"}"#));
+        assert!(read(&format!(r#""conditioning": {{"cfg": 1.0, "positive": {stream}}}"#)));
+        for unread in [
+            r#""pooled": 3"#.to_string(),
+            r#""schedule": {"steps": 4, "sampler": "euler", "shift": 3.0}"#.to_string(),
+            format!(r#""conditioning": {{"cfg": 1.0, "positive": {stream}, "middle": {stream}}}"#),
+            r#""conditioning": {"cfg": 1.0, "positive": {"storage_bytes": 20, "guides": [48]}}"#.to_string(),
+        ] {
+            assert!(!read(&unread), "{unread}");
+        }
     }
 
     #[test]
