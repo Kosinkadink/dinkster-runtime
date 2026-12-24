@@ -13,7 +13,7 @@
 
 use crate::{PackTrace, SliceBlobWriter};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, HostRamPool, HostRamReclaimer, PinnedHostBuffer};
+use dinkster_hal::{CudaBackend, HostPageLock, HostRamPool, HostRamReclaimer, PinnedHostBuffer};
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
 use std::any::Any;
@@ -634,9 +634,6 @@ pub struct SharedHostWeights {
     /// for. Staged blocks are then read whole, as reading them by parts would produce
     /// those bytes once for each part.
     packs_whole_blocks: std::sync::atomic::AtomicBool,
-    /// Set while a call page-locks pieces these weights already hold
-    /// (`register_held_ranges`), so that no two do at once.
-    registering_held: std::sync::atomic::AtomicBool,
 }
 
 impl SharedHostWeights {
@@ -674,7 +671,6 @@ impl SharedHostWeights {
             merges_can_be_made_again: std::sync::atomic::AtomicBool::new(false),
             any_merge_lost: std::sync::atomic::AtomicBool::new(false),
             packs_whole_blocks: std::sync::atomic::AtomicBool::new(false),
-            registering_held: std::sync::atomic::AtomicBool::new(false),
         });
         let as_reclaimer: Arc<dyn HostRamReclaimer> = arc.clone();
         HostRamPool::global().register_holder(Arc::downgrade(&as_reclaimer));
@@ -1036,25 +1032,41 @@ impl SharedHostWeights {
         self.blocks[i].lock().unwrap().packed_len
     }
 
-    /// Registers `buf` with CUDA page-locking, running Tier 1 quota reclaim once on `-106` refusal.
+    /// Has `buf` page-locked for the device, and says whether it is. When the quota of
+    /// page-locked memory has no room for it, the weights that are idle give up theirs
+    /// and it is asked for once more. Nothing is taken from them for any other reason: a
+    /// buffer another caller is having locked, or one the driver refuses, stays as it is.
     pub fn try_register_with_tier1(&self, buf: &PinnedHostBuffer) -> bool {
-        if self.try_register(buf) {
-            return true;
+        match self.try_register(buf) {
+            HostPageLock::Locked => true,
+            HostPageLock::OverQuota => {
+                self.reclaim_page_locks(buf.host_mapped_bytes()) > 0
+                    && self.try_register(buf) == HostPageLock::Locked
+            }
+            HostPageLock::Contended | HostPageLock::Refused(_) => false,
         }
-        let need = buf.host_mapped_bytes();
-        if HostRamPool::global().reclaim_pinned_quota(need, self.id) > 0 {
-            return self.try_register(buf);
-        }
-        false
     }
 
-    /// Page-locks `buf` for the device, when the quota of such memory and the driver allow.
-    fn try_register(&self, buf: &PinnedHostBuffer) -> bool {
+    /// Has `buf` page-locked for the device, without waiting for anyone: of the callers
+    /// that ask for one buffer at once, whichever weights they ask through, one asks the
+    /// driver and the buffer reads as pageable until the driver has locked it.
+    fn try_register(&self, buf: &PinnedHostBuffer) -> HostPageLock {
+        let claim = match buf.begin_page_lock() {
+            Ok(claim) => claim,
+            Err(as_it_is) => return as_it_is,
+        };
         #[cfg(test)]
-        if let Some(allowed) = tests::before_registering(self, buf) {
-            return allowed && buf.try_register_shared();
+        if let Some(instead) = tests::before_registering(self, buf) {
+            return instead;
         }
-        buf.try_register_shared()
+        claim.finish()
+    }
+
+    /// Has the weights that are idle give up page locks for `need_bytes` more.
+    fn reclaim_page_locks(&self, need_bytes: usize) -> usize {
+        #[cfg(test)]
+        tests::note_reclaim(self);
+        HostRamPool::global().reclaim_pinned_quota(need_bytes, self.id)
     }
 
     pub fn set_host_tail(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
@@ -1250,8 +1262,9 @@ impl SharedHostWeights {
 
     /// Page-locks `bufs` for the device, as far as the quota of page-locked memory allows:
     /// when it has no room for the first, the weights that are idle give up theirs, and
-    /// when they have none to give nothing more is asked for. A buffer that stays as it
-    /// was is copied from as pageable memory.
+    /// when they have none to give nothing more is asked for. Nor is it once the driver
+    /// has refused the first for another reason. A buffer that stays as it was is copied
+    /// from as pageable memory.
     fn register_pieces(&self, bufs: &[Arc<AccountedHostBuffer>]) {
         let Some(first) = bufs.first() else {
             return;
@@ -1260,21 +1273,29 @@ impl SharedHostWeights {
         // is on none, as one of the pool, is put on a device of these weights for the
         // call, and every thread is handed back as it came.
         let backend = self.attached_backends.lock().unwrap().iter().find_map(Weak::upgrade);
-        let on_a_device = |register: &dyn Fn() -> bool| {
-            let _as_it_came = dinkster_hal::ThreadBinding::keep();
+        let on_a_device = || {
+            let as_it_came = dinkster_hal::ThreadBinding::keep();
             if let Some(be) = &backend {
                 be.bind_thread();
             }
-            register()
+            as_it_came
         };
-        let can_pin_more = on_a_device(&|| self.try_register(first.inner())) || {
-            let total_need: usize = bufs.iter().map(|b| b.accounted_bytes()).sum();
-            HostRamPool::global().reclaim_pinned_quota(total_need, self.id) > 0
+        let can_pin_more = {
+            let _as_it_came = on_a_device();
+            match self.try_register(first.inner()) {
+                HostPageLock::Locked | HostPageLock::Contended => true,
+                HostPageLock::OverQuota => {
+                    let total_need: usize = bufs.iter().map(|b| b.accounted_bytes()).sum();
+                    self.reclaim_page_locks(total_need) > 0
+                }
+                HostPageLock::Refused(_) => false,
+            }
         };
         if can_pin_more {
             bufs.par_iter().for_each(|abuf| {
                 if !abuf.is_registered() {
-                    on_a_device(&|| self.try_register_with_tier1(abuf.inner()));
+                    let _as_it_came = on_a_device();
+                    self.try_register_with_tier1(abuf.inner());
                 }
             });
         }
@@ -1288,25 +1309,16 @@ impl SharedHostWeights {
     ///
     /// A reader may hold a slice of a buffer that is locked here. Whether a slice is
     /// copied as page-locked memory is decided from `is_registered` once its holder has
-    /// it: a copy from what read as pageable has read its bytes when it returns, and a
-    /// copy from what reads as page-locked is kept for its stream (`queueing_from`). The
-    /// buffers are held here while they are locked, so nothing that gives up or unlocks a
-    /// block's pieces takes one meanwhile.
+    /// it, and a buffer reads as pageable until the driver has locked it: a copy from
+    /// what read as pageable has read its bytes when it returns, and a copy from what
+    /// reads as page-locked is kept for its stream (`queueing_from`). The buffers are
+    /// held here while they are locked, so nothing that gives up or unlocks a block's
+    /// pieces takes one meanwhile.
     ///
-    /// One call at a time locks pieces of these weights. Another, as from a second arena
-    /// of the same weights that begins a pass meanwhile, returns at once: its copies read
-    /// each piece as it then is.
+    /// Other weights may hold the same buffers, as a fork does, and other arenas of these
+    /// weights may begin a pass meanwhile. A buffer one of them is having locked is left
+    /// to that caller, without waiting for it.
     pub(crate) fn register_held_ranges(&self, reqs: &[(usize, usize, usize)]) {
-        struct Registering<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Registering<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        if self.registering_held.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let _registering = Registering(&self.registering_held);
         let mut held: Vec<Arc<AccountedHostBuffer>> = Vec::new();
         for &(i, from, to) in reqs {
             let slot = self.blocks[i].lock().unwrap();
@@ -2207,36 +2219,69 @@ mod tests {
         }
     }
 
-    /// Run when the weights it is set for ask for a buffer to be page-locked, on the thread
-    /// that asks, before the buffer is. Its answer is whether the buffer may be locked:
-    /// `false` refuses it as the quota of page-locked memory does.
-    static BEFORE_REGISTERING: Mutex<Option<(usize, Arc<BeforeRegistering>)>> = Mutex::new(None);
-
-    type BeforeRegistering = dyn Fn(&PinnedHostBuffer) -> bool + Send + Sync;
-
-    pub(super) fn before_registering(host: &SharedHostWeights, buf: &PinnedHostBuffer) -> Option<bool> {
-        // Let go of before it runs: what it calls may ask for buffers to be locked itself.
-        let (of, run) = BEFORE_REGISTERING.lock().unwrap().clone()?;
-        (of == host.id).then(|| run(buf))
+    /// What the tests watch of some weights' requests to have buffers page-locked.
+    struct PageLockWatch {
+        of: Vec<usize>,
+        before: Arc<BeforePageLock>,
+        reclaims: Arc<AtomicUsize>,
     }
 
-    /// Has `run` answer every request of `host` to page-lock a buffer, until dropped. A
-    /// test that sets it holds the device guard.
-    struct BeforeRegisteringFor;
+    type BeforePageLock = dyn Fn(&PinnedHostBuffer) -> Option<HostPageLock> + Send + Sync;
 
-    impl BeforeRegisteringFor {
-        fn run(
-            host: &SharedHostWeights,
-            run: impl Fn(&PinnedHostBuffer) -> bool + Send + Sync + 'static,
-        ) -> Self {
-            *BEFORE_REGISTERING.lock().unwrap() = Some((host.id, Arc::new(run)));
-            Self
+    static PAGE_LOCK_WATCH: Mutex<Option<PageLockWatch>> = Mutex::new(None);
+
+    /// Run when watched weights have claimed a buffer to page-lock, on the thread that
+    /// asks, before the driver is asked. `None` has the driver asked. An answer is given
+    /// in the driver's place, and the buffer is left pageable.
+    pub(super) fn before_registering(
+        host: &SharedHostWeights,
+        buf: &PinnedHostBuffer,
+    ) -> Option<HostPageLock> {
+        // Let go of before it runs: what it calls may ask for buffers to be locked itself.
+        let before = {
+            let watch = PAGE_LOCK_WATCH.lock().unwrap();
+            let watch = watch.as_ref().filter(|watch| watch.of.contains(&host.id))?;
+            Arc::clone(&watch.before)
+        };
+        before(buf)
+    }
+
+    /// Counts that watched weights had the idle ones give up page locks.
+    pub(super) fn note_reclaim(host: &SharedHostWeights) {
+        if let Some(watch) = PAGE_LOCK_WATCH.lock().unwrap().as_ref() {
+            if watch.of.contains(&host.id) {
+                watch.reclaims.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
-    impl Drop for BeforeRegisteringFor {
+    /// Watches the requests of `hosts` to have buffers page-locked until dropped. A test
+    /// that watches holds the device guard.
+    struct WatchingPageLocks(Arc<AtomicUsize>);
+
+    impl WatchingPageLocks {
+        fn of(
+            hosts: &[&SharedHostWeights],
+            before: impl Fn(&PinnedHostBuffer) -> Option<HostPageLock> + Send + Sync + 'static,
+        ) -> Self {
+            let reclaims = Arc::new(AtomicUsize::new(0));
+            *PAGE_LOCK_WATCH.lock().unwrap() = Some(PageLockWatch {
+                of: hosts.iter().map(|host| host.id).collect(),
+                before: Arc::new(before),
+                reclaims: Arc::clone(&reclaims),
+            });
+            Self(reclaims)
+        }
+
+        /// How often the watched weights had the idle ones give up page locks.
+        fn reclaims(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for WatchingPageLocks {
         fn drop(&mut self) {
-            *BEFORE_REGISTERING.lock().unwrap() = None;
+            *PAGE_LOCK_WATCH.lock().unwrap() = None;
         }
     }
 
@@ -2950,57 +2995,184 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
-    /// A copy that may not be page-locked stays as it was and is copied from as pageable
-    /// memory, and is locked by a later pass that may. While one pass locks the copies
-    /// of weights, another that begins on the same weights locks nothing and does not
-    /// wait: each copy is asked for once.
-    #[test]
-    fn a_copy_refused_a_page_lock_stays_pageable_and_no_two_passes_lock_copies_at_once() {
-        let _device = dinkster_hal::device_test_guard();
-        HostRamPool::global().set_explicit_cap_bytes(None);
-        let len = 2 << 20;
-        let (ckpt, host) = staged_weights("lock_refused", 2, len);
+    /// A backend on the first device, for a test that also runs where there is none: with
+    /// it buffers are page-locked and unlocked by the driver, and without it by a layer
+    /// that locks nothing and unlocks nothing.
+    fn a_device_that_page_locks() -> Option<Arc<CudaBackend>> {
+        if CudaBackend::device_count() == 0 {
+            return None;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        (be.kind() == dinkster_hal::BackendKind::Cuda).then_some(be)
+    }
+
+    /// `staged_weights` with a host copy of every block, each in a buffer of its own that
+    /// is not page-locked.
+    fn weights_with_copies(tag: &str, blocks: usize, len: usize) -> (PathBuf, Arc<SharedHostWeights>) {
+        let (ckpt, host) = staged_weights(tag, blocks, len);
         let staging = StagingCache::default();
-        let both = [(0, 0, len), (1, 0, len)];
-        for (i, _, _) in both {
+        for i in 0..blocks {
             drop(host.staged_slices(i, 0, len, &staging, Keep::Streamed, None).unwrap());
         }
-        let asked = Arc::new(AtomicUsize::new(0));
+        assert_eq!((host.held_host_bytes(), host.registered_pinned_bytes()), (blocks * len, 0));
+        (ckpt, host)
+    }
 
-        let refusing = BeforeRegisteringFor::run(&host, {
+    fn remove_ckpt(ckpt: &Path) {
+        std::fs::remove_file(ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// Idle weights give up their page locks for a copy the quota of page-locked memory
+    /// has no room for, and for nothing else. A copy the driver refuses for another reason
+    /// stays pageable, is copied from as pageable memory, and costs the idle weights
+    /// nothing; when it is the first asked for, the others are not asked for.
+    ///
+    /// On a device the driver's own answers are checked as well: a buffer whose pages
+    /// were locked behind its back is refused by the driver, and a quota with room for
+    /// less than one buffer more is the quota's refusal.
+    #[test]
+    fn only_a_copy_the_quota_has_no_room_for_has_idle_weights_give_up_their_page_locks() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let device = a_device_that_page_locks();
+        let len = 2 << 20;
+        let both = [(0, 0, len), (1, 0, len)];
+        let (idle_ckpt, idle) = weights_with_copies("lock_quota_idle", 2, len);
+        let (ckpt, host) = weights_with_copies("lock_quota", 2, len);
+        idle.register_held_ranges(&both);
+        let locked = |host: &SharedHostWeights| host.registered_pinned_bytes();
+        assert_eq!(locked(&idle), 2 * len);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answering = |answer: fn(usize) -> Option<HostPageLock>| {
+            asked.store(0, Ordering::Relaxed);
             let asked = Arc::clone(&asked);
-            move |_| {
-                asked.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        });
+            WatchingPageLocks::of(&[&host], move |_| answer(asked.fetch_add(1, Ordering::Relaxed)))
+        };
+
+        // The driver refuses the first copy: the second is not asked for.
+        let watch = answering(|_| Some(HostPageLock::Refused(-1)));
         host.register_held_ranges(&both);
-        // No other weights hold page locks to give up: the second copy is not asked for.
-        assert_eq!((asked.swap(0, Ordering::Relaxed), host.registered_pinned_bytes()), (1, 0));
+        assert_eq!((asked.load(Ordering::Relaxed), watch.reclaims()), (1, 0));
+        assert_eq!((locked(&host), locked(&idle)), (0, 2 * len));
+        let staging = StagingCache::default();
         let read = host.staged_slices(0, 0, len, &staging, Keep::Streamed, None).unwrap();
         assert!(!read[0].is_registered());
-        drop((read, refusing));
+        drop((read, watch));
 
-        // The first copy is being locked when a pass on another thread begins.
-        let meanwhile = BeforeRegisteringFor::run(&host, {
-            let (asked, host) = (Arc::clone(&asked), Arc::clone(&host));
+        // It locks the first and refuses the second.
+        let watch = answering(|nth| (nth > 0).then_some(HostPageLock::Refused(-1)));
+        host.register_held_ranges(&both);
+        assert_eq!((asked.load(Ordering::Relaxed), watch.reclaims()), (2, 0));
+        assert_eq!((locked(&host), locked(&idle)), (len, 2 * len));
+        drop(watch);
+
+        // The quota has no room for the second: the idle weights are asked. Where the
+        // driver unlocks pages they give theirs up and the copy is locked.
+        let watch = answering(|nth| (nth == 0).then_some(HostPageLock::OverQuota));
+        host.register_held_ranges(&both);
+        assert_eq!(watch.reclaims(), 1);
+        if device.is_some() {
+            assert_eq!((locked(&host), locked(&idle)), (2 * len, 0));
+        } else {
+            assert_eq!((locked(&host), locked(&idle)), (len, 2 * len));
+        }
+        drop(watch);
+
+        if let Some(be) = &device {
+            type Lock = unsafe extern "system" fn(*mut c_void, usize, u32) -> i32;
+            type Unlock = unsafe extern "system" fn(*mut c_void) -> i32;
+            let lock: Lock =
+                unsafe { std::mem::transmute(driver_function(b"cuMemHostRegister_v2\0").unwrap()) };
+            let unlock: Unlock =
+                unsafe { std::mem::transmute(driver_function(b"cuMemHostUnregister\0").unwrap()) };
+            // The idle weights lock their copies again, and the others give theirs up.
+            idle.register_held_ranges(&both);
+            host.unregister_pinned_bytes(usize::MAX);
+            assert_eq!((locked(&host), locked(&idle)), (0, 2 * len));
+            let watch = WatchingPageLocks::of(&[&host], |_| None);
+
+            // The pages of the first copy are locked without its buffer knowing: the
+            // driver refuses to lock them again, and that is not the quota's answer.
+            let first = host.staged_slices(0, 0, len, &staging, Keep::Streamed, None).unwrap();
+            let (pages, mapped) = (first[0].as_ptr() as *mut c_void, first[0].buf.host_mapped_bytes());
+            drop(first);
+            be.bind_thread();
+            assert_eq!(unsafe { lock(pages, mapped, 1) }, 0);
+            host.register_held_ranges(&both);
+            assert_eq!((watch.reclaims(), locked(&host), locked(&idle)), (0, 0, 2 * len));
+            be.bind_thread();
+            assert_eq!(unsafe { unlock(pages) }, 0);
+
+            // A quota with room for less than one copy more: the idle weights give up
+            // theirs, and both copies are locked in the room that makes.
+            let used_mib = dinkster_hal::query_host_ram_info().pinned_used_bytes >> 20;
+            let quota = crate::weight_arena::PageLockQuota::of_mib(used_mib + 1);
+            host.register_held_ranges(&both);
+            assert_eq!((watch.reclaims(), locked(&host), locked(&idle)), (1, 2 * len, 0));
+            drop((quota, watch));
+        }
+
+        drop((staging, host, idle));
+        remove_ckpt(&ckpt);
+        remove_ckpt(&idle_ckpt);
+    }
+
+    /// Two forks of the same weights share their host copies. When both begin a pass at
+    /// once, each copy is asked of the driver once, by whichever fork claimed it. The other
+    /// fork leaves a copy that is being locked alone without waiting for it, and until the
+    /// driver has locked it the copy reads as pageable to both. Idle weights are asked to
+    /// give up nothing.
+    #[test]
+    fn two_forks_that_page_lock_a_copy_they_share_at_once_ask_the_driver_for_it_once() {
+        let _device = dinkster_hal::device_test_guard();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let device = a_device_that_page_locks();
+        let len = 2 << 20;
+        let both = [(0, 0, len), (1, 0, len)];
+        let (idle_ckpt, idle) = weights_with_copies("lock_forks_idle", 2, len);
+        let (ckpt, host) = weights_with_copies("lock_forks", 2, len);
+        let fork = host.fork_independent().unwrap();
+        idle.register_held_ranges(&both);
+        assert_eq!(idle.registered_pinned_bytes(), 2 * len);
+        let page_locked = |host: &SharedHostWeights, i: usize| {
+            let staging = StagingCache::default();
+            let copy = host.staged_slices(i, 0, len, &staging, Keep::Streamed, None).unwrap();
+            copy[0].buf.is_page_locked()
+        };
+        assert_eq!(page_locked(&idle, 0), device.is_some());
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let watch = WatchingPageLocks::of(&[&host, &fork], {
+            let (asked, host, fork) = (Arc::clone(&asked), Arc::clone(&host), Arc::clone(&fork));
             move |_| {
                 if asked.fetch_add(1, Ordering::Relaxed) == 0 {
-                    std::thread::scope(|another| {
-                        another.spawn(|| host.register_held_ranges(&both));
+                    // The first copy is claimed for `host` when the fork's pass begins on
+                    // another thread. It returns having locked the second copy alone.
+                    std::thread::scope(|other| {
+                        other.spawn(|| fork.register_held_ranges(&both));
                     });
-                    assert_eq!(host.registered_pinned_bytes(), 0);
+                    for weights in [&host, &fork] {
+                        assert!(!weights.holds_range_registered(0, 0, len));
+                        assert!(weights.holds_range_registered(1, 0, len));
+                    }
                 }
-                true
+                None
             }
         });
         host.register_held_ranges(&both);
-        drop(meanwhile);
-        assert_eq!((asked.load(Ordering::Relaxed), host.registered_pinned_bytes()), (2, 2 * len));
+        assert_eq!((asked.load(Ordering::Relaxed), watch.reclaims()), (2, 0));
+        drop(watch);
+        for weights in [&host, &fork] {
+            assert_eq!(weights.registered_pinned_bytes(), 2 * len);
+            assert_eq!(page_locked(weights, 0), device.is_some());
+        }
+        assert_eq!(idle.registered_pinned_bytes(), 2 * len);
+        assert_eq!(page_locked(&idle, 1), device.is_some());
 
-        drop((staging, host));
-        std::fs::remove_file(&ckpt).unwrap();
-        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+        drop((fork, host, idle));
+        remove_ckpt(&ckpt);
+        remove_ckpt(&idle_ckpt);
     }
 
     /// A block packed with bytes straight from a checkpoint on fast storage is not copied

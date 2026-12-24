@@ -4149,27 +4149,54 @@ fn take_device_memory_but(
     Ok(taken)
 }
 
-/// Has the device layer refuse to page-lock any host buffer it is asked to, as over its
-/// quota of such memory, until dropped. A test that sets it holds the device guard.
+/// Sets the device layer's quota of page-locked host memory until dropped, and then puts
+/// back what the caller's environment had for it, or nothing where it had nothing. A test
+/// that sets it holds the device guard.
 #[cfg(test)]
-struct NoPageLocks;
+pub(crate) struct PageLockQuota {
+    callers: Option<std::ffi::OsString>,
+}
 
 #[cfg(test)]
-impl NoPageLocks {
-    const QUOTA: &'static str = "DK_MAX_PINNED_HOST_MIB";
+impl PageLockQuota {
+    const VARIABLE: &'static str = "DK_MAX_PINNED_HOST_MIB";
 
-    fn new() -> Self {
-        // Less than any buffer a test asks to have locked.
-        std::env::set_var(Self::QUOTA, "1");
-        Self
+    pub(crate) fn of_mib(mib: usize) -> Self {
+        let callers = std::env::var_os(Self::VARIABLE);
+        std::env::set_var(Self::VARIABLE, mib.to_string());
+        Self { callers }
+    }
+
+    /// A quota under which every request to page-lock one of a test's buffers is refused:
+    /// less than any of them.
+    fn refusing_every_lock() -> Self {
+        Self::of_mib(1)
     }
 }
 
 #[cfg(test)]
-impl Drop for NoPageLocks {
+impl Drop for PageLockQuota {
     fn drop(&mut self) {
-        std::env::remove_var(Self::QUOTA);
+        match &self.callers {
+            Some(quota) => std::env::set_var(Self::VARIABLE, quota),
+            None => std::env::remove_var(Self::VARIABLE),
+        }
     }
+}
+
+#[test]
+fn a_test_s_quota_of_page_locked_memory_gives_way_to_the_one_before_it() {
+    let _device = dinkster_hal::device_test_guard();
+    let now = || std::env::var_os(PageLockQuota::VARIABLE);
+    let callers = now();
+    let refusing = PageLockQuota::refusing_every_lock();
+    assert_eq!(now(), Some("1".into()));
+    let wider = PageLockQuota::of_mib(7);
+    assert_eq!(now(), Some("7".into()));
+    drop(wider);
+    assert_eq!(now(), Some("1".into()));
+    drop(refusing);
+    assert_eq!(now(), callers);
 }
 
 /// Blocks with no host copies, for tests that count reads: every byte the device holds of
@@ -4369,7 +4396,7 @@ fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> 
     let Some(mut model) = SourcedBlocks::new()? else {
         return Ok(());
     };
-    let _pageable = NoPageLocks::new();
+    let _pageable = PageLockQuota::refusing_every_lock();
     let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
     let total = SourcedBlocks::TOTAL;
     // Two passes with nothing changed between them: every byte, and the same placement.
@@ -4581,7 +4608,7 @@ fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() 
     let Some(mut model) = SourcedBlocks::new()? else {
         return Ok(());
     };
-    let pageable = NoPageLocks::new();
+    let pageable = PageLockQuota::refusing_every_lock();
     let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
     for i in 0..blocks {
         let ops = (0..4).map(|k| (k * OP, (k + 1) * OP, false)).collect();

@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use half::{bf16, f16};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const CANCELLED_ERROR_MARKER: &str = "DK_REQUEST_CANCELLED";
@@ -2472,8 +2472,67 @@ enum PinnedBacking {
     CudaHostAlloc,
     HugeMmap {
         mapped_bytes: usize,
-        registered: AtomicBool,
+        /// `PAGEABLE`, `PAGE_LOCKED`, or `PAGE_LOCK_CHANGING` while one caller has the
+        /// driver lock or unlock the pages.
+        page_lock: AtomicU8,
     },
+}
+
+const PAGEABLE: u8 = 0;
+const PAGE_LOCK_CHANGING: u8 = 1;
+const PAGE_LOCKED: u8 = 2;
+
+/// What a driver's `host_register_pinned` answers when its quota of page-locked host memory
+/// has no room for the buffer.
+pub const HOST_PAGE_LOCK_OVER_QUOTA: i32 = -106;
+
+/// How a request to page-lock a host buffer for the device went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPageLock {
+    /// The buffer is page-locked, by this request or before it.
+    Locked,
+    /// The quota of page-locked host memory has no room for the buffer. Memory that others
+    /// unlock makes room.
+    OverQuota,
+    /// Another caller is having the buffer page-locked or unlocked now. Nothing was asked
+    /// of the quota or of the driver.
+    Contended,
+    /// The driver did not lock the pages, for a reason that is not the quota: its answer.
+    Refused(i32),
+}
+
+/// One caller's hold on a pageable buffer while it has the driver page-lock it
+/// (`PinnedHostBuffer::begin_page_lock`). Until `finish` has locked the pages the buffer
+/// reads as pageable, and no other caller locks or unlocks it. Dropped without `finish`,
+/// or when the driver does not lock the pages, the buffer is left pageable.
+pub struct PageLockClaim<'a> {
+    buf: &'a PinnedHostBuffer,
+    page_lock: &'a AtomicU8,
+    mapped_bytes: usize,
+}
+
+impl PageLockClaim<'_> {
+    /// Has the driver lock the pages. Returns without waiting for any other caller.
+    pub fn finish(self) -> HostPageLock {
+        let rc = unsafe {
+            (self.buf.hal.host_register_pinned)(self.buf.ptr as *mut c_void, self.mapped_bytes)
+        };
+        match rc {
+            0 => {
+                self.page_lock.store(PAGE_LOCKED, Ordering::Release);
+                std::mem::forget(self);
+                HostPageLock::Locked
+            }
+            HOST_PAGE_LOCK_OVER_QUOTA => HostPageLock::OverQuota,
+            rc => HostPageLock::Refused(rc),
+        }
+    }
+}
+
+impl Drop for PageLockClaim<'_> {
+    fn drop(&mut self) {
+        self.page_lock.store(PAGEABLE, Ordering::Release);
+    }
 }
 
 /// Flushes any background OS host-RAM page decommit jobs (`VirtualFree` / `munmap`) queued by
@@ -2590,7 +2649,7 @@ impl PinnedHostBuffer {
             len: bytes,
             backing: PinnedBacking::HugeMmap {
                 mapped_bytes: mapped,
-                registered: AtomicBool::new(false),
+                page_lock: AtomicU8::new(PAGEABLE),
             },
         })
     }
@@ -2604,13 +2663,13 @@ impl PinnedHostBuffer {
         #[cfg(target_os = "linux")]
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
             const PAGE: usize = 4096;
             let from = (self.ptr as usize + used).div_ceil(PAGE) * PAGE;
             let to = (self.ptr as usize + *mapped_bytes) / PAGE * PAGE;
-            if !registered.load(Ordering::Acquire) && from < to {
+            if page_lock.load(Ordering::Acquire) == PAGEABLE && from < to {
                 extern "C" {
                     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
                 }
@@ -2633,10 +2692,10 @@ impl PinnedHostBuffer {
         #[cfg(target_os = "linux")]
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
-            if !registered.load(Ordering::Acquire) {
+            if page_lock.load(Ordering::Acquire) == PAGEABLE {
                 extern "C" {
                     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
                 }
@@ -2653,24 +2712,60 @@ impl PinnedHostBuffer {
         self.register_shared()
     }
 
-    /// Registers an `alloc_huge_unpinned` buffer through a shared reference when externally synchronized.
+    /// Registers an `alloc_huge_unpinned` buffer through a shared reference. An error says
+    /// the buffer is not page-locked; `page_lock` says why.
     pub fn register_shared(&self) -> Result<()> {
-        if let PinnedBacking::HugeMmap {
-            mapped_bytes,
-            registered,
-        } = &self.backing
-        {
-            if !registered.load(Ordering::Acquire) {
-                let rc = unsafe {
-                    (self.hal.host_register_pinned)(self.ptr as *mut c_void, *mapped_bytes)
-                };
-                if rc != 0 {
-                    bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})");
-                }
-                registered.store(true, Ordering::Release);
+        let mapped_bytes = self.host_mapped_bytes();
+        match self.page_lock() {
+            HostPageLock::Locked => Ok(()),
+            HostPageLock::OverQuota => bail!(
+                "dk_host_register_pinned({mapped_bytes}) refused (rc={HOST_PAGE_LOCK_OVER_QUOTA})"
+            ),
+            HostPageLock::Refused(rc) => {
+                bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})")
             }
+            HostPageLock::Contended => bail!(
+                "a host buffer of {mapped_bytes} bytes is being page-locked or unlocked by another caller"
+            ),
         }
-        Ok(())
+    }
+
+    /// Has the driver page-lock an `alloc_huge_unpinned` buffer, and says how that went.
+    /// Callers may ask for the same buffer at once: one of them asks the driver, and the
+    /// others are told `Contended` without waiting.
+    pub fn page_lock(&self) -> HostPageLock {
+        match self.begin_page_lock() {
+            Ok(claim) => claim.finish(),
+            Err(as_it_is) => as_it_is,
+        }
+    }
+
+    /// Claims a pageable buffer for one caller to have page-locked, without asking the
+    /// driver yet: `finish` on the claim does. `Err(Locked)` for a buffer that is
+    /// page-locked already and `Err(Contended)` for one another caller has claimed or is
+    /// having unlocked. Never waits.
+    pub fn begin_page_lock(&self) -> std::result::Result<PageLockClaim<'_>, HostPageLock> {
+        let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            page_lock,
+        } = &self.backing
+        else {
+            return Err(HostPageLock::Locked);
+        };
+        match page_lock.compare_exchange(
+            PAGEABLE,
+            PAGE_LOCK_CHANGING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(PageLockClaim {
+                buf: self,
+                page_lock,
+                mapped_bytes: *mapped_bytes,
+            }),
+            Err(PAGE_LOCKED) => Err(HostPageLock::Locked),
+            Err(_) => Err(HostPageLock::Contended),
+        }
     }
 
     /// Best-effort CUDA host registration: returns `true` when direct pinned DMA is active, or `false`
@@ -2691,17 +2786,26 @@ impl PinnedHostBuffer {
     pub fn unregister_shared(&self) -> usize {
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
-            if registered.swap(false, Ordering::AcqRel) {
+            // Pageable to every reader while the driver unlocks it, and claimed: no caller
+            // has it locked again meanwhile.
+            let claimed = page_lock.compare_exchange(
+                PAGE_LOCKED,
+                PAGE_LOCK_CHANGING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if claimed.is_ok() {
                 let rc = unsafe {
                     (self.hal.host_unregister_pinned)(self.ptr as *mut c_void, *mapped_bytes)
                 };
                 if rc != 0 {
-                    registered.store(true, Ordering::Release);
+                    page_lock.store(PAGE_LOCKED, Ordering::Release);
                     return 0;
                 }
+                page_lock.store(PAGEABLE, Ordering::Release);
                 return *mapped_bytes;
             }
         }
@@ -2720,7 +2824,9 @@ impl PinnedHostBuffer {
     pub fn is_registered(&self) -> bool {
         match &self.backing {
             PinnedBacking::CudaHostAlloc => true,
-            PinnedBacking::HugeMmap { registered, .. } => registered.load(Ordering::Acquire),
+            PinnedBacking::HugeMmap { page_lock, .. } => {
+                page_lock.load(Ordering::Acquire) == PAGE_LOCKED
+            }
         }
     }
 
@@ -2826,13 +2932,13 @@ impl Drop for PinnedHostBuffer {
             }
             PinnedBacking::HugeMmap {
                 mapped_bytes,
-                ref registered,
+                ref page_lock,
             } => {
                 unsafe {
                     (self.hal.host_free_huge)(
                         self.ptr as *mut c_void,
                         mapped_bytes,
-                        if registered.load(Ordering::Acquire) {
+                        if page_lock.load(Ordering::Acquire) == PAGE_LOCKED {
                             1
                         } else {
                             0

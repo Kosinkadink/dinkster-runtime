@@ -245,6 +245,8 @@ pub struct HalDriverVtable {
     pub host_free_pinned_sized: unsafe fn(ptr: *mut c_void, bytes: usize),
     pub host_alloc_huge_unpinned:
         unsafe fn(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32,
+    /// `0` once the pages are locked, and `HOST_PAGE_LOCK_OVER_QUOTA` when the driver's quota
+    /// of page-locked host memory has no room for them: no other failure answers that.
     pub host_register_pinned: unsafe fn(ptr: *mut c_void, mapped_bytes: usize) -> i32,
     pub host_free_huge: unsafe fn(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32),
     pub memcpy_h2d_staged: unsafe fn(
