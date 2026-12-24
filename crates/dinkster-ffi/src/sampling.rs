@@ -798,21 +798,25 @@ mod conditioning_tests {
     }
 
     static HELD_WHILE_SAMPLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static REQUIRED_WHILE_SAMPLING: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
 
     extern "C" fn note_held(_step: usize, _steps: usize) -> bool {
-        let held = dinkster_hal::HostRamPool::global().held_bytes();
-        HELD_WHILE_SAMPLING.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+        let pool = dinkster_hal::HostRamPool::global();
+        HELD_WHILE_SAMPLING.fetch_max(pool.held_bytes(), std::sync::atomic::Ordering::Relaxed);
+        REQUIRED_WHILE_SAMPLING.fetch_min(pool.required_bytes(), std::sync::atomic::Ordering::Relaxed);
         true
     }
 
-    /// One two-step sample of a small clip. Returns the video and audio latents, and the
-    /// most the host pool held when a step was reported.
+    /// One two-step sample of a small clip. Returns the video and audio latents, the most
+    /// the host pool held when a step was reported, and the least it then counted as
+    /// admitted and not yet allocated.
     unsafe fn sample(
         handle: *mut DkDiffusionHandle,
         cfg: f32,
         positive: &[f32],
         negative: Option<&[f32]>,
-    ) -> std::result::Result<(Vec<f32>, Vec<f32>, usize), String> {
+    ) -> std::result::Result<(Vec<f32>, Vec<f32>, usize, usize), String> {
         let [frames, height, width, audio_frames] = [2, 4, 4, 4];
         let prompt = |text: &[f32]| DkH3Prompt {
             data: text.as_ptr(),
@@ -828,6 +832,7 @@ mod conditioning_tests {
         let mut video = vec![0f32; 24 * frames * height * width];
         let mut audio = vec![0f32; 32 * 2 * audio_frames];
         HELD_WHILE_SAMPLING.store(0, std::sync::atomic::Ordering::Relaxed);
+        REQUIRED_WHILE_SAMPLING.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
         let rc = dk_sample_conditioned_av_f32_with_events_v10(
             handle,
             1,
@@ -863,7 +868,12 @@ mod conditioning_tests {
         if rc != 0 {
             return Err(std::ffi::CStr::from_ptr(crate::dk_last_error_message()).to_string_lossy().into_owned());
         }
-        Ok((video, audio, HELD_WHILE_SAMPLING.load(std::sync::atomic::Ordering::Relaxed)))
+        Ok((
+            video,
+            audio,
+            HELD_WHILE_SAMPLING.load(std::sync::atomic::Ordering::Relaxed),
+            REQUIRED_WHILE_SAMPLING.load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 
     /// With a real checkpoint, through the exports a worker calls. At a CFG of one a call
@@ -912,6 +922,7 @@ mod conditioning_tests {
                 let spec = format!(
                     r#"{{"weights": [{{"kind": "minimax_h3.diffusion", "path": {path:?}}}],
                         "schedule": {{"steps": 2, "sampler": "euler"}},
+                        "latent": {{"video": [1, 24, 2, 4, 4], "audio": [1, 32, 2, 4]}},
                         "conditioning": {{"cfg": {cfg:?}, "positive": {{"shape": [3, {dim}]}},
                             "negative": {{"shape": [5, {dim}]}}}}}}"#
                 );
@@ -928,18 +939,36 @@ mod conditioning_tests {
             );
             assert!(!managed.is_null(), "{}", said());
             sample(managed, 1.0, &positive, None).unwrap();
+            // What the grant's admission still counts as yet to be allocated, between samples.
+            let pool = dinkster_hal::HostRamPool::global();
+            let idle = pool.required_bytes();
+            let refined = |rows: usize| {
+                dinkster_models::minimax_h3::refined_text_host_bytes(rows * dim).unwrap()
+            };
             let managed_alone = sample(managed, 1.0, &positive, None).unwrap();
             let managed_beside = sample(managed, 1.0, &positive, Some(&negative)).unwrap();
             assert_eq!((&managed_alone.0, &managed_alone.1), (&alone.0, &alone.1));
             assert_eq!((&managed_beside.0, &managed_beside.1), (&alone.0, &alone.1));
             assert_eq!(managed_beside.2, managed_alone.2, "a call under a grant copies no negative it does not run");
+            // While a sample runs, its copy of the text and the text its model refined from
+            // it are allocated and counted as that alone. They count as yet to come again
+            // when the sample returns.
+            assert_eq!(idle - managed_alone.3, 4 * positive.len() + refined(3));
+            assert_eq!(managed_beside.3, managed_alone.3);
+            assert_eq!(pool.required_bytes(), idle);
             crate::managed::dk_managed_grant_close(unguided);
 
             let grant = open(3.5);
             assert_eq!(crate::managed::dk_managed_diffusion_bind(grant, managed), 0, "{}", said());
+            let idle = pool.required_bytes();
             let managed_guided = sample(managed, 3.5, &positive, Some(&negative)).unwrap();
             assert_eq!((&managed_guided.0, &managed_guided.1), (&guided.0, &guided.1));
+            assert_eq!(
+                idle - managed_guided.3,
+                4 * (positive.len() + negative.len()) + refined(3) + refined(5)
+            );
             assert!(sample(managed, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            assert_eq!(pool.required_bytes(), idle);
             crate::managed::dk_managed_grant_close(grant);
             crate::dk_mgpu_diffusion_engine_destroy(managed);
             crate::dk_backend_destroy(backend);
