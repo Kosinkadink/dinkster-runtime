@@ -272,6 +272,23 @@ struct Rank {
     active: bool,
     mesh: Option<(usize, usize, bool)>,
     backing: HostWeights,
+    /// What the rank states of its host weights as a port. `None` states nothing.
+    states: Option<fn(&Rank) -> Declared<HostWeights>>,
+}
+
+impl ManagedResources for Rank {
+    fn declaration() -> Declaration {
+        UnifiedMiniMaxH3Model::declaration()
+    }
+    fn host_weights(&self) -> Declared<HostWeights> {
+        (self.states.unwrap())(self)
+    }
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(None)
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        Declared::Present(())
+    }
 }
 
 impl ParkableStage for Rank {
@@ -290,6 +307,10 @@ impl ParkableStage for Rank {
 }
 
 impl DiffusionModel for Rank {
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        self.states.is_some().then_some(self as &dyn ManagedResources)
+    }
+
     fn set_active_sample_sigmas(&mut self, _: &[f32], _: &[f32]) {
         assert!(!self.active, "previous sample still holds scratch");
         self.preparations += 1;
@@ -491,6 +512,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
             active: false,
             mesh: None,
             backing: Vec::new(),
+        states: None,
         };
         Ok(UniversalDiffusionRank::new(Box::new(rank), 0.0))
     })?;
@@ -545,6 +567,57 @@ fn a_group_names_each_host_copy_its_ranks_hold_once_and_tells_a_second_copy_apar
     assert!(same_backing(&two, &reordered) && same_backing(&reordered, &two));
     assert!(!same_backing(&two, &one) && !same_backing(&one, &two));
     assert!(!same_backing(&one, &vec![own]));
+    Ok(())
+}
+
+/// A rank joins a managed group only if it holds what the family stated, as the ranks
+/// the group was loaded with did. That it holds the group's host weights does not show
+/// it: a rank can share them and state nothing, or state that it keeps none. A rank that
+/// is refused is dropped and the group keeps the ranks it had.
+#[test]
+fn a_rank_joins_a_managed_group_only_if_it_holds_what_the_family_stated() -> Result<()> {
+    let shared: HostWeights = vec![dinkster_nn::shared_host::SharedHostWeights::new(&[64])];
+    let own: HostWeights = vec![dinkster_nn::shared_host::SharedHostWeights::new(&[64])];
+    let mut group = engine(1)?;
+    let mut join = |backing: &HostWeights, states: Option<fn(&Rank) -> Declared<HostWeights>>| {
+        let backing = backing.clone();
+        let holds_as_stated = crate::managed::holds_as_stated(DiffusionFamilyKind::MiniMaxH3)?;
+        let joined = group.add_rank_sharing(shared.clone(), holds_as_stated, move || {
+            Ok(Box::new(Rank {
+                index: 1,
+                controlled: false,
+                backend: CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?,
+                calls: Vec::new(),
+                preparations: 0,
+                start: 0,
+                active: false,
+                mesh: None,
+                backing: backing.clone(),
+                states,
+            }))
+        });
+        anyhow::Ok((joined.map_err(|error| format!("{error:#}")), group.world_size()))
+    };
+    let holds: fn(&Rank) -> Declared<HostWeights> = |rank| Declared::Present(rank.backing.clone());
+    let keeps_none: fn(&Rank) -> Declared<HostWeights> = |_| Declared::Absent("kept on the device");
+
+    let (unstated, ranks) = join(&shared, None)?;
+    assert!(unstated.unwrap_err().contains("its loaded model states nothing"));
+    assert_eq!(ranks, 1);
+    let (contradicted, ranks) = join(&shared, Some(keeps_none))?;
+    assert!(contradicted.unwrap_err().contains("does not hold the host weights it declared"));
+    assert_eq!(ranks, 1);
+    let (copied, ranks) = join(&own, Some(holds))?;
+    assert!(copied.unwrap_err().contains("did not reuse the admitted checkpoint backing"));
+    assert_eq!(ranks, 1);
+
+    let (joined, ranks) = join(&shared, Some(holds))?;
+    joined.unwrap();
+    assert_eq!(ranks, 2);
+
+    // A family that states nothing is refused before a rank is built for it.
+    let unported = crate::managed::holds_as_stated(DiffusionFamilyKind::Sd3).err().unwrap();
+    assert!(unported.to_string().contains("has not been ported to managed execution"));
     Ok(())
 }
 
@@ -751,6 +824,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         active: false,
         mesh: None,
         backing: Vec::new(),
+        states: None,
     };
     let (mut reference, mut first, mut second) = (rank(), rank(), rank());
     let guider = CFGGuider {
@@ -1009,6 +1083,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         active: false,
         mesh: None,
         backing: Vec::new(),
+        states: None,
     };
     let shape = DiffusionTensorShape {
         b: 1,

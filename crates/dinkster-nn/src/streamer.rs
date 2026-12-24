@@ -531,10 +531,12 @@ impl std::fmt::Display for ManagedBackingUnavailable {
 
 impl std::error::Error for ManagedBackingUnavailable {}
 
-/// Refusal to take a model that was loaded without a grant off its device while a managed
-/// call is open in the process, where that would copy `bytes` of it to the host. No
-/// admission counted the copy. Nothing has left the device or reached the host when this
-/// is returned; the model leaves once the call has closed.
+/// Why weights that were loaded without a grant stay on their device while a managed call
+/// is open in the process: taking them off would copy `bytes` of them to the host, and
+/// no admission counted the copy. Nothing has left the device or reached the host when
+/// this is returned. A park does not fail with it: the weights it cannot take off for
+/// free stay where they are, whole, and it reports the device memory the rest gave back.
+/// They leave once the call has closed.
 #[derive(Debug)]
 pub struct UncountedHostCopy {
     pub bytes: usize,
@@ -3138,12 +3140,14 @@ impl BlockStreamer {
     /// Parks 100% of GPU VMM blocks & staging slots (`cuMemUnmap` + `cuMemRelease` -> `0` bytes fragmentation)
     /// into a persistent 2 MiB `MADV_HUGEPAGE` + `cudaHostRegister` host mirror.
     /// Subsequent calls after the first park require `0` D2H PCIe copies (`< 0.2 ms` pure VMM unmap).
+    ///
+    /// Beside an open managed call, blocks loaded without a grant leave only where the
+    /// host needs no copy of them (`UncountedHostCopy`). Otherwise they and their stem
+    /// stay on the device as they are, and this returns `0`: an engine that parks several
+    /// stores one after another is then never left with an error and part of it gone.
     pub fn park_to_pinned_host(&mut self) -> Result<usize> {
-        if host_copy_is_uncounted(&self.backend) {
-            let bytes = self.park_copy_bytes();
-            if bytes > 0 {
-                return Err(UncountedHostCopy { bytes }.into());
-            }
+        if host_copy_is_uncounted(&self.backend) && self.park_copy_bytes() > 0 {
+            return Ok(0);
         }
         let stem_freed = match &mut self.stem {
             Some(s) => s.park_to_pinned_host()?,
@@ -5415,8 +5419,8 @@ mod tests {
     /// a park between calls; beside an open call they are left to the checkpoint, parked
     /// by the caller or asked for room by the pool, and the next pass reads them again.
     /// Blocks held outside a weight arena have no checkpoint to go back to: their first
-    /// park, which makes a host mirror of them, is refused with nothing changed, and
-    /// goes through once the call has closed.
+    /// park, which makes a host mirror of them, gives nothing back and leaves them on
+    /// the device as they were, and goes through once the call has closed.
     #[test]
     fn a_model_loaded_without_a_grant_leaves_its_device_beside_a_managed_call_at_no_host_cost(
     ) -> Result<()> {
@@ -5486,11 +5490,10 @@ mod tests {
         pool.reset_stats();
         let held = (pool.held_bytes(), be.allocated_vram_bytes());
         let call = dinkster_hal::ManagedCall::open();
-        let refused = model.park_to_pinned_host().unwrap_err();
-        let copy = refused.downcast_ref::<UncountedHostCopy>().expect("the refusal of a copy");
-        assert!(copy.bytes >= 4 * block, "{refused:#}");
+        assert_eq!(model.park_to_pinned_host()?, 0);
+        assert!(!model.is_parked());
         assert_eq!((pool.held_bytes(), be.allocated_vram_bytes()), held);
-        assert_eq!(pool.stats().peak_held_host_bytes, held.0, "a refused park took host memory");
+        assert_eq!(pool.stats().peak_held_host_bytes, held.0, "a park took host memory");
         drop(call);
         assert!(model.park_to_pinned_host()? >= 4 * block);
         assert!(pool.held_bytes() > held.0);

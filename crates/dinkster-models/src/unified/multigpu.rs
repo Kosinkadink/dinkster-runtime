@@ -686,6 +686,16 @@ impl UniversalMultiGpuEngine {
 
     /// Replicate the checkpoint and its file-backed adapters without replacing the primary.
     pub fn add_replica(&mut self, backend: Arc<CudaBackend>) -> Result<()> {
+        self.add_replica_checked(backend, |_| Ok(()))
+    }
+
+    /// `add_replica` for a group whose ranks each passed `check` when they were loaded:
+    /// the replica has to pass it too, with the group's adapters loaded, before it joins.
+    pub(crate) fn add_replica_checked(
+        &mut self,
+        backend: Arc<CudaBackend>,
+        check: impl Fn(&dyn DiffusionModel) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
         let (source, owners) = self.workgroup.with_ranks(|ranks| {
             let source = ranks[0].model.replica_source()
                 .context("Cannot replicate the current model state from a checkpoint")?;
@@ -705,15 +715,31 @@ impl UniversalMultiGpuEngine {
             Ok((source.clone(), ranks[0].model.host_weight_owners()))
         })?;
         let adapters = self.adapters.clone();
-        self.workgroup.add_rank(move |_| {
-            let start = Instant::now();
+        self.add_rank_sharing(owners, check, move || {
             backend.bind_thread();
             source.verify()?;
             let mut model = load_any_diffusion_model(&backend, &source.canonical_path)?;
             Self::load_adapters(&mut *model, &adapters)?;
+            Ok(model)
+        })
+    }
+
+    /// Adds the rank `build` makes to the group once its model holds exactly the host
+    /// weights `owners` and passes `check`. A model that does neither is dropped on the
+    /// thread that built it, and the group keeps the ranks it had.
+    fn add_rank_sharing(
+        &mut self,
+        owners: HostWeights,
+        check: impl Fn(&dyn DiffusionModel) -> Result<()> + Send + Sync + 'static,
+        build: impl Fn() -> Result<Box<dyn DiffusionModel>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.workgroup.add_rank(move |_| {
+            let start = Instant::now();
+            let model = build()?;
             if owners.is_empty() || !same_backing(&owners, &model.host_weight_owners()) {
                 bail!("Replica did not reuse the admitted checkpoint backing");
             }
+            check(&*model)?;
             Ok(UniversalDiffusionRank::new(model, start.elapsed().as_secs_f64()))
         })
     }
