@@ -5557,14 +5557,12 @@ class ManagedGrant:
         sets it, and return the limit. The backend is under managed execution from then
         on: it takes model memory only while a grant it was assigned to is open, and
         loads without a grant are refused on it."""
-        if not 0 < nbytes <= ctypes.c_size_t(-1).value:
-            raise ValueError("Expected a positive device budget in bytes")
-        backend.sync_torch_inproc_vram()
+        # A budget the device's live allocations do not fit is a MemoryError, as it is
+        # for a direct caller. The grant then sets the same limit and takes the device.
+        limit = backend.resize_budget(nbytes)
         lib = _get_ffi()
-        limit = int(lib.dk_managed_grant_assign_device(self.number, backend._handle, nbytes))
-        if not limit:
+        if not lib.dk_managed_grant_assign_device(self.number, backend._handle, limit):
             _raise_last_err(lib, "dk_managed_grant_assign_device")
-        backend.budget_gib = limit / (1024**3)
         return limit
 
 
