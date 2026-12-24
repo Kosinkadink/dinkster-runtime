@@ -1485,3 +1485,209 @@ fn valid_port_decodes_and_encodes_the_same_in_every_tile_layout_the_device_has_r
     }
     Ok(())
 }
+
+/// Values in one row of the state a generating port keeps for each token.
+const STATE_ROW: usize = 1 << 16;
+const STATE_ROW_BYTES: usize = STATE_ROW * size_of::<f32>();
+
+/// The row token `t` adds, from the rows of every token before it.
+fn next_state_row(steps: &[(f32, f32)], t: usize, earlier: &[f32]) -> Vec<f32> {
+    let (scale, bias) = steps[t % steps.len()];
+    earlier
+        .iter()
+        .enumerate()
+        .map(|(j, sum)| scale * (sum / (t + 1) as f32) + bias + (j % 251) as f32 * 0.001)
+        .collect()
+}
+
+/// The rows `tokens` tokens of generation add, without the runtime.
+fn expected_generation(blocks: &[Vec<u8>], tokens: usize) -> Vec<Vec<f32>> {
+    let steps: Vec<(f32, f32)> = blocks.iter().map(|block| block_step(block)).collect();
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    for t in 0..tokens {
+        let mut earlier = vec![0f32; STATE_ROW];
+        for row in &rows {
+            for (sum, v) in earlier.iter_mut().zip(row) {
+                *sum += v;
+            }
+        }
+        rows.push(next_state_row(&steps, t, &earlier));
+    }
+    rows
+}
+
+/// A port that generates token by token and keeps a row of state on the device for each
+/// token so far, which every later token reads.
+struct Generator {
+    backend: Arc<CudaBackend>,
+    _weights: BlockStreamer,
+    steps: Vec<(f32, f32)>,
+    state: ManagedWorkspace,
+    scratch: ManagedWorkspace,
+    /// Rows of state written so far.
+    rows: usize,
+    /// Trips the backend's cancellation before the token of this index.
+    cancel_before: Option<usize>,
+}
+
+impl Generator {
+    fn load(backend: &Arc<CudaBackend>, checkpoint: &Checkpoint, key: &str) -> Result<Self> {
+        let (weights, steps) = load_steps(backend, checkpoint, key)?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            _weights: weights,
+            steps,
+            state: ManagedWorkspace::new(backend),
+            scratch: ManagedWorkspace::new(backend),
+            rows: 0,
+            cancel_before: None,
+        })
+    }
+
+    /// Generates `tokens` more tokens and returns the rows they added.
+    fn generate(&mut self, tokens: usize) -> Result<Vec<Vec<f32>>> {
+        let backend = Arc::clone(&self.backend);
+        let stream = backend.compute_stream();
+        // The state holds a row for every token this call can reach, and the rows of the
+        // calls before it move into it.
+        let needed = (self.rows + tokens) * STATE_ROW_BYTES;
+        if needed > self.state.mapped_bytes() {
+            let grown = ManagedWorkspace::with_bytes(&backend, needed)?;
+            if self.rows > 0 {
+                unsafe {
+                    dinkster_hal::d2d_copy_async(
+                        grown.ptr_offset(0),
+                        self.state.ptr_offset(0).cast_const(),
+                        self.rows * STATE_ROW_BYTES,
+                        stream,
+                    )?;
+                }
+                backend.sync_compute()?;
+            }
+            self.state = grown;
+        }
+        self.scratch.fit(STATE_ROW_BYTES)?;
+        let mut added = Vec::with_capacity(tokens);
+        for _ in 0..tokens {
+            let t = self.rows;
+            if self.cancel_before == Some(t) {
+                backend.trip_cancel();
+            }
+            backend.check_cancelled()?;
+            let mut earlier = vec![0f32; STATE_ROW];
+            let mut row = vec![0f32; STATE_ROW];
+            for s in 0..t {
+                self.state.copy_to_host_async(
+                    s * STATE_ROW_BYTES,
+                    bytemuck::cast_slice_mut(&mut row),
+                    stream,
+                )?;
+                backend.sync_compute()?;
+                for (sum, v) in earlier.iter_mut().zip(&row) {
+                    *sum += v;
+                }
+            }
+            let next = next_state_row(&self.steps, t, &earlier);
+            self.scratch
+                .copy_from_host_async(0, bytemuck::cast_slice(&next), stream)?;
+            unsafe {
+                dinkster_hal::d2d_copy_async(
+                    self.state.ptr_offset(t * STATE_ROW_BYTES),
+                    self.scratch.ptr_offset(0).cast_const(),
+                    STATE_ROW_BYTES,
+                    stream,
+                )?;
+            }
+            backend.sync_compute()?;
+            self.rows += 1;
+            self.state.copy_to_host_async(
+                t * STATE_ROW_BYTES,
+                bytemuck::cast_slice_mut(&mut row),
+                stream,
+            )?;
+            backend.sync_compute()?;
+            added.push(row);
+        }
+        Ok(added)
+    }
+}
+
+#[test]
+fn valid_port_with_growing_state_accounts_for_it_through_generation_and_cancellation() -> Result<()>
+{
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("generate", &[MIB, MIB / 2]);
+    let expected = expected_generation(&checkpoint.blocks, 24);
+    let backend = cpu(64 * MIB);
+    let before = held(&backend);
+    let workspace = PoolUse::Workspace as usize;
+    let unclassified = PoolUse::Unclassified as usize;
+
+    // Every token in one call: the device holds a row for each token and one row of
+    // scratch, each of them stated, and nothing else.
+    let mut port = Generator::load(&backend, &checkpoint, "valid.generate")?;
+    let loaded = held(&backend);
+    backend.reset_peak_stats();
+    assert!(port.generate(24)? == expected);
+    let (state, scratch) = (port.state.mapped_bytes(), port.scratch.mapped_bytes());
+    assert_eq!(state, 24 * STATE_ROW_BYTES);
+    assert_eq!(scratch, STATE_ROW_BYTES);
+    assert_eq!(backend.peak_vram_bytes(), state + scratch);
+    let during = held(&backend);
+    assert_eq!(
+        during.device[workspace] - loaded.device[workspace],
+        state + scratch
+    );
+    assert_eq!(during.device[unclassified], loaded.device[unclassified]);
+    assert_eq!(during.host, loaded.host);
+    drop(port);
+    assert_eq!(held(&backend), before);
+
+    // The same tokens over two calls: the state grows and keeps the rows it had.
+    let mut port = Generator::load(&backend, &checkpoint, "valid.generate")?;
+    let mut rows = port.generate(8)?;
+    assert_eq!(port.state.mapped_bytes(), 8 * STATE_ROW_BYTES);
+    rows.extend(port.generate(16)?);
+    assert!(rows == expected, "state that grew between calls lost rows");
+    assert_eq!(port.state.mapped_bytes(), 24 * STATE_ROW_BYTES);
+    drop(port);
+
+    // A device grant with no room for the state to grow: the call is refused, the rows
+    // so far are intact, and generation goes on from them once there is room.
+    let mut port = Generator::load(&backend, &checkpoint, "valid.generate")?;
+    port.generate(8)?;
+    backend.set_budget_bytes(backend.allocated_vram_bytes() + 8 * STATE_ROW_BYTES);
+    let starved = held(&backend);
+    port.generate(16)
+        .expect_err("state grew past the device grant");
+    assert_eq!(held(&backend), starved, "a refused call left memory behind");
+    assert_eq!(port.rows, 8);
+    backend.set_budget_bytes(64 * MIB);
+    assert!(port.generate(16)? == expected[8..]);
+    drop(port);
+
+    // Cancelled before its sixth token: the five rows written stay accounted for, the
+    // next call goes on from them, and unloading leaves nothing.
+    let mut port = Generator::load(&backend, &checkpoint, "valid.generate")?;
+    port.cancel_before = Some(5);
+    let error = port
+        .generate(24)
+        .expect_err("a cancelled call returned a result");
+    assert!(
+        format!("{error:#}").to_lowercase().contains("cancel"),
+        "{error:#}"
+    );
+    backend.clear_cancel();
+    assert_eq!(port.rows, 5);
+    let cancelled = held(&backend);
+    assert_eq!(
+        cancelled.device[workspace] - loaded.device[workspace],
+        port.state.mapped_bytes() + port.scratch.mapped_bytes()
+    );
+    assert_eq!(cancelled.device[unclassified], loaded.device[unclassified]);
+    port.cancel_before = None;
+    assert!(port.generate(19)? == expected[5..]);
+    drop(port);
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
