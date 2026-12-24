@@ -121,8 +121,8 @@ class DinksterFluxTextEncoder:
             return self._lib.dk_flux_text_encoder_mapped_bytes(self._handle) if self._handle else 0
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`. Encoders loaded with `grant=` run
-        only while the grant bound to them is open."""
+        """Run the calls this thread makes next under `grant`. Encoders loaded with
+        `grant=` run only while the grant their caller bound is open."""
         with self._lock:
             _bind(self._lib, "flux_text_encoder", grant, self._handle)
 
@@ -187,8 +187,8 @@ class DinksterFluxSampler:
             self.close()
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`. A sampler loaded with `grant=` runs
-        only while the grant bound to it is open."""
+        """Run the calls this thread makes next under `grant`. A sampler loaded with
+        `grant=` runs only while the grant its caller bound is open."""
         with self._lock:
             _bind(self._lib, "diffusion", grant, self._handle)
 
@@ -310,8 +310,8 @@ class DinksterFluxVae:
             return self._lib.dk_flux_vae_mapped_bytes(self._handle) if self._handle else 0
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`. A VAE loaded with `grant=` runs only
-        while the grant bound to it is open."""
+        """Run the calls this thread makes next under `grant`. A VAE loaded with `grant=`
+        runs only while the grant its caller bound is open."""
         with self._lock:
             _bind(self._lib, "vae_engine", grant, self._handle)
 

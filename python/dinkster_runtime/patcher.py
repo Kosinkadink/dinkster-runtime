@@ -6318,8 +6318,8 @@ class DinksterQwen3VlEncoder:
         self.close()
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`. The vision tower loads with the first
-        prompt that has images, under a grant that declared it."""
+        """Run the calls this thread makes next under `grant`. The vision tower loads with
+        the first prompt that has images, under a grant that declared it."""
         _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
 
     @staticmethod
