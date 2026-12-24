@@ -1,9 +1,10 @@
 //! Admission of the host memory a call requires. The caller names the weights it is about
 //! to run; what they need is worked out here and counted in the process's `HostRamPool`.
 use crate::{cstr_to_str, set_err, DkWeightOwners};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{HostRamPool, HostWeightHold, HostWeightOwner, RequiredHostBytes};
 use dinkster_models::host_demand::{ComputedDemand, HostDemand, SampleSchedule, WeightSpec};
+use dinkster_models::unified::ConditioningBuffer;
 use dinkster_nn::computed_store::{ComputedReservation, ComputedStore};
 use serde::Deserialize;
 use std::ffi::c_char;
@@ -19,6 +20,66 @@ fn one_rank() -> usize {
     1
 }
 
+fn stored_as_f32() -> String {
+    "F32".to_string()
+}
+
+/// One conditioning input of a sampling call, as its caller holds it: the bytes it is
+/// stored in, or the shape of its tensor when it is one in memory, and the type of its
+/// elements.
+#[derive(Deserialize)]
+struct StreamSpec {
+    storage_bytes: Option<usize>,
+    shape: Option<Vec<usize>>,
+    /// `F64`, `F32`, `F16` or `BF16`.
+    #[serde(default = "stored_as_f32")]
+    dtype: String,
+}
+
+impl StreamSpec {
+    /// Host bytes of the copy a sampler makes of the stream.
+    fn copied_bytes(&self) -> Result<usize> {
+        let stored = match self.dtype.as_str() {
+            "F64" => 8,
+            "F32" => 4,
+            "F16" | "BF16" => 2,
+            other => bail!("Conditioning cannot be stored as {other}"),
+        };
+        let elements = match (self.storage_bytes, &self.shape) {
+            (Some(bytes), None) => bytes.div_ceil(stored),
+            (None, Some(shape)) => shape
+                .iter()
+                .try_fold(1usize, |elements, &n| elements.checked_mul(n))
+                .context("Invalid conditioning shape")?,
+            _ => bail!("Expected the stored bytes of a conditioning stream or its shape"),
+        };
+        // No buffer holds more than this many values.
+        ensure!(elements <= isize::MAX as usize / size_of::<f32>(), "Invalid conditioning size");
+        Ok(ConditioningBuffer::host_bytes(elements))
+    }
+}
+
+/// The conditioning a sampling call is given.
+#[derive(Deserialize)]
+struct ConditioningSpec {
+    cfg: f32,
+    positive: StreamSpec,
+    negative: Option<StreamSpec>,
+}
+
+impl ConditioningSpec {
+    /// Host bytes of the copies the sampler makes: one of each stream it runs, shared by
+    /// every device.
+    fn copied_bytes(&self) -> Result<usize> {
+        let mut bytes = self.positive.copied_bytes()?;
+        if crate::sampling::runs_negative(self.cfg) {
+            let negative = self.negative.as_ref().context("CFG requires negative conditioning")?;
+            bytes += negative.copied_bytes()?;
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Deserialize)]
 struct AdmissionSpec {
     weights: Vec<WeightSpec>,
@@ -27,6 +88,9 @@ struct AdmissionSpec {
     /// Bytes of the caller's own data that the call copies to the host.
     #[serde(default)]
     extra: usize,
+    /// The conditioning the call samples with. What the sampler's copies of it come to
+    /// is worked out here and counted beside `extra`.
+    conditioning: Option<ConditioningSpec>,
     /// The sampling schedule, for weights that compute rows from their checkpoint for a
     /// schedule they have not run.
     schedule: Option<ScheduleSpec>,
@@ -99,7 +163,12 @@ fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHos
         (1..=dinkster_hal::multigpu::MAX_WORKGROUP_RANKS).contains(&spec.ranks),
         "invalid rank count for host admission"
     );
-    admit_demand(&demand_of(spec)?, spec.ranks, spec.extra, owners, factors)
+    let conditioning = match &spec.conditioning {
+        Some(conditioning) => conditioning.copied_bytes()?,
+        None => 0,
+    };
+    let copied = spec.extra.checked_add(conditioning).context("Invalid size of the caller's data")?;
+    admit_demand(&demand_of(spec)?, spec.ranks, copied, owners, factors)
 }
 
 /// Admits `ranks` running weights of `demand` beside `extra` bytes of the caller's data.
@@ -189,8 +258,13 @@ unsafe fn live_owners(groups: *const *const DkWeightOwners, count: usize) -> Own
 /// Admits the host memory a call requires and returns the admission, or null with the
 /// error set. `spec` is JSON: `weights`, a list of objects with a `kind`, a checkpoint
 /// `path` and what that kind needs to know of the call; `ranks`, the devices that run it;
-/// `extra`, bytes of the caller's data the call copies to the host; and `schedule`, an
-/// object with the sampler's `steps` and `sampler` name when the call samples.
+/// `extra`, bytes of the caller's data the call copies to the host; `schedule`, an
+/// object with the sampler's `steps` and `sampler` name when the call samples; and
+/// `conditioning`, an object with the call's `cfg` and its `positive` and `negative`
+/// streams. A stream is an object with the `storage_bytes` it is stored in, or the
+/// `shape` of its tensor, and the `dtype` of its elements (`F32` unless given). The bytes
+/// of the copies the sampler makes of the streams it runs are counted here and are no
+/// part of `extra`.
 /// `owners` are the weights of the models that are already loaded and `factors` their
 /// ranks' adapter factors.
 ///
@@ -365,6 +439,50 @@ mod tests {
             let warm = demand(8 * MIB, 4 * MIB, 4 * MIB);
             assert_eq!(holds_during(warm), 1, "sampled: {sampled}");
         }
+    }
+
+    /// What a call with no weights is admitted with: the copies of its own data.
+    fn admitted_copies(call: &str) -> Result<usize> {
+        let spec: AdmissionSpec = serde_json::from_str(&format!(r#"{{"weights": [], {call}}}"#))?;
+        let (_admission, [required, _]) = admit(&spec, Vec::new(), Vec::new())?;
+        Ok(required)
+    }
+
+    #[test]
+    fn an_admission_counts_the_copies_a_sampler_makes_of_the_conditioning_it_runs() -> Result<()> {
+        let pool = PlentifulPool::take();
+        let before = (pool.0.held_bytes(), pool.0.required_bytes());
+        // A sampler holds each of 5 values as an `f32`, however they are stored.
+        for stored in [r#""storage_bytes": 20"#, r#""storage_bytes": 10, "dtype": "BF16""#,
+            r#""shape": [1, 5], "dtype": "F16""#, r#""storage_bytes": 40, "dtype": "F64""#]
+        {
+            let call = format!(r#""conditioning": {{"cfg": 1.0, "positive": {{{stored}}}}}"#);
+            assert_eq!(admitted_copies(&call)?, 20, "{stored}");
+        }
+        let held = dinkster_models::unified::DiffusionConditioning::new(vec![0.0; 5], 1, 1, 5);
+        assert_eq!(pool.0.held_bytes() - before.0, 20);
+        drop(held);
+
+        // At a CFG of one the negative is not run, and is not counted when it is named.
+        let both = r#""positive": {"storage_bytes": 24}, "negative": {"shape": [3, 7], "dtype": "BF16"}"#;
+        assert_eq!(admitted_copies(&format!(r#""conditioning": {{"cfg": 1.0, {both}}}"#))?, 24);
+        // At any other, each stream is counted once however many devices run the call,
+        // beside the caller's other data.
+        let guided = format!(r#""ranks": 2, "extra": 7, "conditioning": {{"cfg": 3.5, {both}}}"#);
+        assert_eq!(admitted_copies(&guided)?, 7 + 24 + 3 * 7 * 4);
+        assert_eq!(admitted_copies(r#""extra": 7"#)?, 7);
+
+        for refused in [
+            r#""cfg": 3.5, "positive": {"storage_bytes": 24}"#,
+            r#""cfg": 1.0, "positive": {}"#,
+            r#""cfg": 1.0, "positive": {"storage_bytes": 24, "shape": [6]}"#,
+            r#""cfg": 1.0, "positive": {"storage_bytes": 24, "dtype": "I8"}"#,
+            r#""cfg": 1.0, "positive": {"shape": [4294967296, 4294967296, 2]}"#,
+        ] {
+            assert!(admitted_copies(&format!(r#""conditioning": {{{refused}}}"#)).is_err(), "{refused}");
+        }
+        assert_eq!((pool.0.held_bytes(), pool.0.required_bytes()), before);
+        Ok(())
     }
 
     #[test]

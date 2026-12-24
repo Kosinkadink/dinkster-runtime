@@ -286,9 +286,15 @@ pub struct ConditioningBuffer {
 }
 
 impl ConditioningBuffer {
+    /// Host bytes of a buffer of `elements` values. Each is held as an `f32`, whatever
+    /// type the caller stores it in.
+    pub fn host_bytes(elements: usize) -> usize {
+        elements * size_of::<f32>()
+    }
+
     pub fn shared(values: Vec<f32>) -> Arc<Self> {
         let pool = dinkster_hal::HostRamPool::global();
-        let bytes = values.capacity() * size_of::<f32>();
+        let bytes = Self::host_bytes(values.capacity());
         if bytes != 0 {
             pool.ensure_host_ram_budget(bytes, usize::MAX);
             pool.note_alloc(bytes);
@@ -316,7 +322,7 @@ impl std::ops::Deref for ConditioningBuffer {
 
 impl Drop for ConditioningBuffer {
     fn drop(&mut self) {
-        dinkster_hal::HostRamPool::global().note_free(self.values.capacity() * size_of::<f32>());
+        dinkster_hal::HostRamPool::global().note_free(Self::host_bytes(self.values.capacity()));
     }
 }
 

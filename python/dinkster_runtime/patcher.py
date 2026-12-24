@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from math import prod
 from pathlib import Path
@@ -5470,6 +5470,7 @@ def admit_host(
     weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (),
     factors: Sequence[object] = (), ranks: int = 1, extra: int = 0,
     schedule: tuple[int, str] | None = None, vision: bool = False,
+    conditioning: Mapping[str, Any] | None = None,
 ) -> Iterator[HostAdmission]:
     """Admit the host memory a call requires, for as long as the context is open.
 
@@ -5478,6 +5479,10 @@ def admit_host(
     tower too), and `factors` the loaded samplers whose ranks' adapter factors do;
     `ranks` is the number of devices; `extra` is bytes of the caller's own data the call
     copies to the host; `schedule` is the sampler's steps and name when it samples.
+    `conditioning` describes what a sampling call is given: its `cfg` and its `positive`
+    and `negative` streams, each by the `storage_bytes` it is stored in or the `shape`
+    of its tensor, and the `dtype` of its elements (`F32` unless given). The runtime
+    works out the copies its sampler makes of them, so they are no part of `extra`.
 
     The runtime works out the admission's figures. Copies the required figure counts on
     stay until the context closes, and no optional host copy takes the admitted room. A
@@ -5486,6 +5491,8 @@ def admit_host(
     call: dict[str, Any] = {"ranks": ranks, "extra": extra}
     if schedule is not None:
         call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
+    if conditioning is not None:
+        call["conditioning"] = conditioning
     lib = _get_ffi()
     sizes = (ctypes.c_size_t * 2)()
     handle = lib.dk_host_admit(

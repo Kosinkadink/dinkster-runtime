@@ -165,7 +165,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
             );
             let dim = h.engine.context_dim();
             let pos = conditioning(positive, dim)?;
-            let neg = if cfg == 1.0 {
+            let neg = if !crate::sampling::runs_negative(cfg) {
                 None
             } else {
                 Some(conditioning(
