@@ -4,10 +4,10 @@
 use anyhow::Result;
 use dinkster_hal::pool::{ManagedGrantRequired, ManagedUseUnstated, PoolUse};
 use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
-use dinkster_models::host_demand::{H3ControlSpec, WeightSpec};
+use dinkster_models::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use dinkster_models::managed::{
-    family_declaration, verify_declaration, verify_declarations, Declaration, Declared,
-    DeclaredSample, ManagedGrant, ManagedResources, SampledLatent,
+    family_declaration, verify_declaration, verify_declaration_for, verify_declarations,
+    Declaration, Declared, DeclaredSample, ManagedGrant, ManagedResources, SampledLatent,
 };
 use dinkster_models::unified::{
     DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
@@ -714,6 +714,36 @@ fn a_family_states_what_it_holds_before_a_weight_is_read() {
         let refused = verify_declaration("port", Some(&unexplained)).unwrap_err();
         assert!(refused.to_string().contains("without saying why"), "{refused}");
     }
+
+    // Nor does a family state away what the layout of its checkpoint keeps: weights on
+    // the host, or the factors of adapters the call attaches. An absence the layout
+    // bears out stands.
+    let layout = |total, factors| HostDemand { total, factors, ..Default::default() };
+    let said = |declaration: &Declaration, layout: &HostDemand| {
+        verify_declaration_for("port", Some(declaration), layout).map_err(|refusal| refusal.to_string())
+    };
+    assert_eq!(said(&port_declaration(), &layout(64, 0)), Ok(()));
+    let refused = said(&port_declaration(), &layout(64, 8)).unwrap_err();
+    assert!(
+        refused.contains("keeps no adapter factors (this port loads no adapters)")
+            && refused.contains("keeps 8 bytes"),
+        "{refused}"
+    );
+    let hostless = Declaration {
+        host_weights: Declared::Absent("this port streams every block"),
+        ..port_declaration()
+    };
+    assert_eq!(said(&hostless, &layout(0, 0)), Ok(()));
+    let refused = said(&hostless, &layout(64, 0)).unwrap_err();
+    assert!(
+        refused.contains("keeps no weights on the host (this port streams every block)")
+            && refused.contains("keeps 64 bytes"),
+        "{refused}"
+    );
+    // What is refused without a layout is refused with one.
+    assert!(verify_declaration_for("port", None, &layout(0, 0)).is_err());
+    let unexplained = Declaration { host_weights: Declared::Absent(""), ..port_declaration() };
+    assert!(said(&unexplained, &layout(0, 0)).unwrap_err().contains("without saying why"));
 }
 
 #[test]

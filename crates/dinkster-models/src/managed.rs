@@ -612,6 +612,34 @@ pub fn verify_declaration(family: &str, declaration: Option<&Declaration>) -> Re
     Ok(())
 }
 
+/// `verify_declaration` for weights whose checkpoint gives the host layout `layout`.
+/// Also refuses a statement the layout contradicts: that the family keeps no weights on
+/// the host when the layout keeps some there, or no adapter factors when it counts the
+/// factors of adapters the call attaches. Memory stated absent has no owner to answer
+/// for it. The layout is read from checkpoint headers, so this too reads no model and
+/// refuses a load before a weight is read.
+pub fn verify_declaration_for(
+    family: &str,
+    declaration: Option<&Declaration>,
+    layout: &HostDemand,
+) -> Result<()> {
+    verify_declaration(family, declaration)?;
+    let Some(declaration) = declaration else { return Ok(()) };
+    for (resource, stated, bytes) in [
+        ("weights on the host", &declaration.host_weights, layout.total),
+        ("adapter factors", &declaration.adapter_factors, layout.factors),
+    ] {
+        if let Declared::Absent(reason) = stated {
+            ensure!(
+                bytes == 0,
+                "{family} states that it keeps no {resource} ({reason}) and the layout of its \
+                 checkpoint keeps {bytes} bytes of them"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a loaded model that does not hold what its family stated in `declaration`:
 /// it has to be a port, name an owner for the host weights the family holds, and hold
 /// nothing the family said it does not.
@@ -639,8 +667,9 @@ pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration
 /// Loads the diffusion checkpoint the call running as `grant` declared onto devices it
 /// was assigned, with the adapters it declared. Nothing is read beyond the checkpoint's
 /// header before the grant has authorized the load and the family has stated what it
-/// holds. A model that does not hold what its family stated is dropped, and so is one
-/// whose ranks do not all hold the same host weights.
+/// holds, in keeping with the layout those headers give. A model that does not hold
+/// what its family stated is dropped, and so is one whose ranks do not all hold the same
+/// host weights.
 pub fn spawn_diffusion(
     grant: &Running,
     backends: Vec<Arc<CudaBackend>>,
@@ -659,6 +688,9 @@ pub fn spawn_diffusion(
         _ => adapters_within(&[], &attached)?,
     }
     let declaration = family_declaration(found).context("The family states what it holds")?;
+    // The layout the admission counted, from the same headers: what the family states
+    // absent has to be absent from it.
+    verify_declaration_for(found.as_str(), Some(&declaration), &declared.demand(None)?)?;
     let mut engine =
         UniversalMultiGpuEngine::spawn_on_backends(backends, path)?.with_static_loras(adapters)?;
     engine.check_models(|model| verify_declarations(model, &declaration))?;
