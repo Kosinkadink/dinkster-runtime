@@ -92,7 +92,9 @@ mod managed {
     ) -> Option<usize> {
         // Each block's mapping is sized by the driver bound to the calling thread.
         backend.bind_thread();
-        Some(dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(blocks))
+        Some(dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(
+            blocks,
+        ))
     }
 
     /// Rows a port computed and can compute again, kept on the host between calls only
@@ -200,42 +202,40 @@ mod managed {
 
     /// Decides how `workload` runs on devices of the given budgets, the first of them
     /// first, where `access(a, b)` says device `a` reads device `b`'s memory directly.
-    /// Composed as `dk_h3_sampling_ranks_v2` composes the two shared functions, which
-    /// take no budget and return no reason.
+    /// This is `select_ranks`, the one function every caller that plans or runs a sample
+    /// uses. It is told what a rank maps to hold the whole model; the workload's bytes
+    /// for a rank are passed as that.
     pub fn select(
         workload: &Workload,
         budgets: &[usize],
         access: impl Fn(usize, usize) -> bool,
     ) -> Result<Selection> {
-        // The shared functions are told how many devices there are, and nothing of
-        // their budgets or of what a rank needs.
-        let _ = workload.rank_bytes;
-        let (mode, offered) = dinkster_models::unified::preferred_sequence_split(
-            workload.requested,
-            budgets.len(),
-            workload.heads,
-            false,
-            workload.controlled,
-            access,
-        );
-        let ranks = if mode.is_sequence() {
-            offered
-        } else {
-            dinkster_models::unified::automatic_ranks(
-                None,
-                1,
-                workload.cfg,
-                workload.cfg != 1.0,
-                offered,
-            )?
+        let request = dinkster_models::unified::RankRequest {
+            requested: workload.requested,
+            sequence_heads: Some(workload.heads),
+            steps: 1,
+            cfg: workload.cfg,
+            has_negative: workload.cfg != 1.0,
+            windows: None,
+            controlled: workload.controlled,
         };
+        let chosen = dinkster_models::unified::select_ranks(
+            &request,
+            budgets.len(),
+            Some(dinkster_models::unified::RankBudgets {
+                granted: budgets,
+                whole: workload.rank_bytes,
+            }),
+            access,
+        )?;
+        let reason = chosen.reason();
         Ok(Selection {
-            mode,
-            ranks,
-            // The runtime returns a count, and its callers run that many of the devices
-            // they offered, from the first.
-            devices: (0..ranks).collect(),
-            reason: None,
+            mode: chosen.mode,
+            ranks: chosen.ranks,
+            // The runtime returns a count: its ranks are the offered devices from the
+            // first, in the order they were offered.
+            devices: (0..chosen.ranks).collect(),
+            reason: (!reason.is_empty()).then_some(reason),
         })
     }
 
@@ -316,13 +316,20 @@ mod managed {
 
     /// Loads the diffusion checkpoint at `path` on `backend` for the call `grant`
     /// admitted, through the runtime's own load of a checkpoint by the family its header
-    /// names, and unloads it. That load takes no grant today.
+    /// names, and unloads it.
     pub fn load_checkpoint(
-        _grant: &Grant,
+        grant: &Grant,
         backend: &Arc<CudaBackend>,
         path: &std::path::Path,
     ) -> Result<()> {
-        dinkster_models::unified::load_any_diffusion_model(backend, path).map(drop)
+        let running = grant.live_on(backend)?;
+        dinkster_models::managed::spawn_diffusion(
+            &running,
+            vec![Arc::clone(backend)],
+            path,
+            Vec::new(),
+        )
+        .map(drop)
     }
 
     /// Loads a port on `backend` through the entry that asks for no grant, for callers
