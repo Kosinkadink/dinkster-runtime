@@ -1391,10 +1391,11 @@ const PARKED_FROM: [(&str, bool); 3] = [
 /// While a call is open, a park the direct caller starts takes no host memory, at its
 /// end or for a moment, since no admission counted it. Either it is refused for the
 /// call before it gave anything back, so that the device and the host hold what they
-/// held, or it only gives memory back. Once the call has closed every handle runs as
-/// before, parks and runs again. `budget` is the limit of each backend, `open` opens
-/// the call's grant and `own` is what the call does on its device beside the direct
-/// caller, with what went wrong in it.
+/// held, or it only gives memory back. Once the call has closed every handle is parked
+/// again as it stands, which takes off whatever a park beside the call left on the
+/// device, then runs as before, parks and runs again. `budget` is the limit of each
+/// backend, `open` opens the call's grant and `own` is what the call does on its device
+/// beside the direct caller, with what went wrong in it.
 unsafe fn parked_beside_an_open_call(
     model: &Direct,
     budget: usize,
@@ -1499,7 +1500,20 @@ unsafe fn parked_beside_an_open_call(
     }
     dk_managed_grant_close(grant);
 
-    // The call is over: each handle serves its caller as before, and parks.
+    // The call is over. A park beside it may have left weights on the device with its
+    // model parked all the same, so each model is parked again as it stands, with no
+    // run in between, and that park takes off what stayed.
+    for ((which, _), handle) in PARKED_FROM.into_iter().zip(handles) {
+        if let (Err(said), ..) = park(handle, false) {
+            wrong.push(format!(
+                "after the call closed a second park of the model of {which}, with no run \
+                 in between, was refused: {said}"
+            ));
+        }
+    }
+    let parked_again = device.allocated_vram_bytes();
+
+    // Each handle serves its caller as before, and parks.
     for ((which, _), handle) in PARKED_FROM.into_iter().zip(handles) {
         match (model.run)(handle) {
             Ok(after) if after == output => {}
@@ -1515,6 +1529,18 @@ unsafe fn parked_beside_an_open_call(
                 "after the call closed a park of the model of {which} was refused: {said}"
             ));
         }
+    }
+    // Every model has now run and parked with no call open. The parks made straight
+    // after the call left the device no more than these do.
+    let parked_afresh = device.allocated_vram_bytes();
+    if parked_again > parked_afresh {
+        wrong.push(format!(
+            "after the call closed, parks with no run in between left the device holding \
+             {parked_again} bytes, and {parked_afresh} once every model had run and parked \
+             again: a park did not take off what an earlier park left"
+        ));
+    }
+    for ((which, _), handle) in PARKED_FROM.into_iter().zip(handles) {
         if (model.run)(handle).as_ref() != Ok(&output) {
             wrong.push(format!(
                 "after the call closed and a park the model of {which} ran otherwise"

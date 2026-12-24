@@ -811,6 +811,96 @@ fn python_fixes_no_size_of_native_memory() {
     assert!(findings.is_empty(), "{}", listing(&findings));
 }
 
+/// Where `code`, the Python of `file` with its comments blanked, parks an engine only
+/// when it is not parked: an `if` or `elif` that names `is_parked` and calls
+/// `park_to_host` on its own line or in its block.
+fn parks_only_an_engine_that_is_not_parked(file: &str, code: &str) -> Vec<String> {
+    let lines: Vec<&str> = code.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let head = line.trim();
+        let asks =
+            (head.starts_with("if ") || head.starts_with("elif ")) && head.contains("is_parked");
+        if !asks {
+            continue;
+        }
+        let on_its_line = head
+            .rsplit_once(':')
+            .is_some_and(|(_, rest)| rest.contains("park_to_host("));
+        let in_its_block = lines[at + 1..]
+            .iter()
+            .take_while(|next| next.trim().is_empty() || indent(next) > indent(line))
+            .any(|next| next.contains("park_to_host("));
+        if on_its_line || in_its_block {
+            found.push(format!(
+                "{file}:{} parks an engine only where `{}`",
+                at + 1,
+                head.trim_end_matches(':')
+            ));
+        }
+    }
+    found
+}
+
+/// A park can leave weights on a device beside an open managed call, and the next park
+/// has to take them off, so Python asks a parked engine to park too. A diagnostic that
+/// no file of the bridge passes a parked engine by; the controls are below it.
+#[test]
+fn python_asks_a_parked_engine_to_park_too() {
+    let root = workspace();
+    let mut sources = Vec::new();
+    files(&root.join(BRIDGE), "py", &mut sources);
+    let (mut parks, mut findings) = (0, Vec::new());
+    for path in sources {
+        let code = python_code(&fs::read_to_string(&path).unwrap_or_default());
+        parks += code.matches("park_to_host(").count();
+        findings.extend(parks_only_an_engine_that_is_not_parked(
+            &relative(&root, &path),
+            &code,
+        ));
+    }
+    assert!(parks > 0, "the rule read no park in {BRIDGE}");
+    assert!(findings.is_empty(), "{}", listing(&findings));
+
+    let file = "python/dinkster_runtime/new_family.py";
+    let python = python_code(
+        r#"
+def make_room(engine, device):
+    if hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
+        engine.park_to_host()
+        read_free_memory_again(device)
+
+def make_room_too(engine):
+    if not engine.is_parked: engine.park_to_host()
+
+def make_room_asking_again(engine, device):
+    # if not engine.is_parked: engine.park_to_host()
+    if hasattr(engine, "park_to_host") and engine.park_to_host() > 0:
+        read_free_memory_again(device)
+
+def run(engine):
+    if engine.is_parked:
+        engine.resume_on_gpu()
+    return engine.forward()
+
+def give_back(engine, asked):
+    if 0 < asked and not getattr(engine, "is_parked", False):
+        freed = engine.backend.reclaim_vram(asked)
+    else:
+        freed = 0
+    return freed + engine.park_to_host()
+"#,
+    );
+    assert_eq!(
+        parks_only_an_engine_that_is_not_parked(file, &python),
+        [
+            format!("{file}:3 parks an engine only where `if hasattr(engine, \"park_to_host\") and not getattr(engine, \"is_parked\", True)`"),
+            format!("{file}:8 parks an engine only where `if not engine.is_parked: engine.park_to_host()`"),
+        ]
+    );
+}
+
 /// A workspace of its own under the system's temporary directory, removed when dropped.
 struct Tree(PathBuf);
 

@@ -2166,6 +2166,285 @@ fn a_store_that_copies_off_a_device_on_a_path_of_its_own_is_reported() {
     );
 }
 
+/// The method a stage is parked by, in every crate.
+const PARK_OF_A_STAGE: &str = "park_to_host";
+
+/// The crates a stage is parked from in a process where a managed call can be open.
+const PARKS_BESIDE_MANAGED_CALLS: &[&str] = &[
+    "crates/dinkster-nn",
+    "crates/dinkster-models",
+    "crates/dinkster-ffi",
+];
+
+/// A crate that parks stages in a process of its own, with what its text would name to
+/// open a managed call there. While it names none of them, no park of its stages leaves
+/// a store on its device, and a park it skips for a parked stage had nothing to take.
+const PARKS_WITH_NO_MANAGED_CALL: (&str, &[&str]) = (
+    "crates/dinkster-cli",
+    &["ManagedGrant", "open_managed_grant", "dinkster_ffi"],
+);
+
+/// The functions that park a stage to resume it at once in less room, by name. Such a
+/// function is no park for its caller: it passes a parked stage by, which stays as its
+/// park left it, and is held to resuming after its park.
+const PARKS_TO_RESUME_AT_ONCE: &[&str] = &["govern_vram_pressure"];
+
+/// How a stage is put back on its device after a park.
+const RESUME_OF_A_STAGE: &str = ".resume_on_gpu(";
+
+/// Each `if` in `body`: where it starts, its condition and its block.
+fn conditionals(body: &str) -> Vec<(usize, &str, &str)> {
+    occurrences(body, "if")
+        .filter_map(|at| {
+            let (open, close) = body_of(body.as_bytes(), at + 2)?;
+            Some((at, &body[at + 2..open], &body[open..close]))
+        })
+        .collect()
+}
+
+/// Where `text`, the production text of `file`, keeps a park from running because its
+/// stage is parked already. A condition asks that by the trait's `is_parked` or by a
+/// flag named `parked`. Reported are a park that branches on it, an `if` on it with
+/// the park in its block, and an `if` on it that leaves its function or its loop before
+/// a park further down. A function named in `to_resume_at_once` may leave so, and is
+/// reported when it does not resume after its park.
+fn parks_kept_from_a_parked_stage(
+    file: &str,
+    text: &str,
+    to_resume_at_once: &[&str],
+) -> Vec<String> {
+    let park = format!(".{PARK_OF_A_STAGE}(");
+    let asks_whether_parked = |condition: &str| {
+        ["is_parked", "parked"]
+            .iter()
+            .any(|asked| occurrences(condition, asked).next().is_some())
+    };
+    let leaves = |block: &str| {
+        ["return", "continue", "break"]
+            .iter()
+            .any(|leave| occurrences(block, leave).next().is_some())
+    };
+    let mut wrong = Vec::new();
+    for (name, body) in functions(text) {
+        let last_park = body.rfind(&park);
+        let resumes_at_once = to_resume_at_once.contains(&name);
+        if resumes_at_once
+            && !last_park.is_some_and(|park| body[park..].contains(RESUME_OF_A_STAGE))
+        {
+            wrong.push(format!(
+                "`{name}` in {file} is listed as parking a stage to resume it at once and \
+                 does not resume after a park"
+            ));
+        }
+        for (at, condition, block) in conditionals(body) {
+            if !asks_whether_parked(condition) {
+                continue;
+            }
+            let condition = condition.trim();
+            if name == PARK_OF_A_STAGE {
+                wrong.push(format!(
+                    "`{name}` in {file} branches on `{condition}`: a park runs whenever it is asked"
+                ));
+            } else if block.contains(&park) {
+                wrong.push(format!(
+                    "`{name}` in {file} parks a stage only where `{condition}`"
+                ));
+            } else if last_park.is_some_and(|park| at < park) && leaves(block) && !resumes_at_once {
+                wrong.push(format!(
+                    "`{name}` in {file} leaves where `{condition}`, before it parks a stage"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// Beside an open managed call a park can leave a store of weights on its device, and
+/// its stage is parked all the same. The next park has to take off what stayed with no
+/// resume in between, so a park runs whenever it is asked: no `park_to_host` returns
+/// early for a stage that is parked, and nothing that parks stages passes a parked one
+/// by. A diagnostic that the contract `ParkableStage::park_to_host` states is still
+/// spelled that way in every stage and every caller; what a second park takes off a
+/// device is seen by calling it on one.
+///
+/// The command line server parks its stages in a process that opens no managed call,
+/// and is read only once it names something that would open one.
+#[test]
+fn a_park_is_asked_of_a_parked_stage_too() {
+    let root = workspace();
+    let mut wrong = Vec::new();
+    let mut parks = 0;
+    for krate in PARKS_BESIDE_MANAGED_CALLS {
+        for file in production_files(&root, krate) {
+            parks += functions(&file.text)
+                .iter()
+                .filter(|(name, _)| *name == PARK_OF_A_STAGE)
+                .count();
+            wrong.extend(parks_kept_from_a_parked_stage(
+                &file.path,
+                &file.text,
+                PARKS_TO_RESUME_AT_ONCE,
+            ));
+        }
+    }
+    assert!(parks > 0, "the rule read no `{PARK_OF_A_STAGE}`");
+
+    let (alone, opens_a_call) = PARKS_WITH_NO_MANAGED_CALL;
+    let files = production_files(&root, alone);
+    assert!(!files.is_empty(), "{alone} has no production files");
+    let named: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            opens_a_call
+                .iter()
+                .filter(|name| occurrences(&file.text, name).next().is_some())
+                .map(|name| format!("{} names `{name}`", file.path))
+        })
+        .collect();
+    if !named.is_empty() {
+        wrong.extend(named);
+        for file in &files {
+            wrong.extend(parks_kept_from_a_parked_stage(
+                &file.path,
+                &file.text,
+                PARKS_TO_RESUME_AT_ONCE,
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} found:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const PARKS_OF_NEW_STAGES: &str = r#"
+    impl ParkableStage for SkipsItself {
+        fn park_to_host(&mut self) -> Result<usize> {
+            if self.parked {
+                return Ok(0);
+            }
+            self.parked = true;
+            self.store.park()
+        }
+    }
+    impl ParkableStage for WrapsItself {
+        fn park_to_host(&mut self) -> Result<usize> {
+            let mut freed = 0;
+            if !self.is_parked() {
+                freed += self.store.park()?;
+            }
+            Ok(freed)
+        }
+    }
+    impl ParkableStage for AskedAgain {
+        fn park_to_host(&mut self) -> Result<usize> {
+            let mut freed = self.scratch.release()?;
+            if self.store.is_mapped() {
+                freed += self.store.park()?;
+            }
+            self.parked = true;
+            Ok(freed)
+        }
+    }
+    impl Stages {
+        fn park_others(&mut self, keep: &str) -> Result<usize> {
+            let mut freed = 0;
+            for (id, stage) in self.stages.iter_mut() {
+                if id != keep && !stage.is_parked() {
+                    freed += stage.park_to_host()?;
+                }
+            }
+            Ok(freed)
+        }
+        fn park_all(&mut self) -> Result<usize> {
+            let mut freed = 0;
+            for stage in self.stages.values_mut() {
+                if stage.is_parked() {
+                    continue;
+                }
+                freed += stage.park_to_host()?;
+            }
+            Ok(freed)
+        }
+        fn park_each(&mut self, keep: &str) -> Result<usize> {
+            let mut freed = 0;
+            for (id, stage) in self.stages.iter_mut() {
+                if id != keep {
+                    freed += stage.park_to_host()?;
+                }
+            }
+            Ok(freed)
+        }
+        // Asks whether a stage is parked to resume it, and parks another whatever it is.
+        fn swap(&mut self, to: &str, from: &str) -> Result<usize> {
+            if self.stages[to].is_parked() {
+                self.stages[to].resume_on_gpu(0)?;
+            }
+            self.stages[from].park_to_host()
+        }
+        // Parks first, then asks.
+        fn park_and_report(&mut self, id: &str) -> Result<usize> {
+            let freed = self.stages[id].park_to_host()?;
+            if !self.stages[id].is_parked() {
+                return Err(anyhow!("not parked"));
+            }
+            Ok(freed)
+        }
+        // Parks a running stage to resume it at once in less room.
+        fn shrink(&mut self, id: &str, room: usize) -> Result<usize> {
+            if self.stages[id].is_parked() {
+                return Ok(0);
+            }
+            let before = self.stages[id].park_to_host()?;
+            Ok(before.saturating_sub(self.stages[id].resume_on_gpu(room)?))
+        }
+        // Passes a parked stage by and resumes nothing.
+        fn drop_idle(&mut self, id: &str) -> Result<usize> {
+            if self.stages[id].is_parked() {
+                return Ok(0);
+            }
+            self.stages[id].park_to_host()
+        }
+    }
+"#;
+
+#[test]
+fn a_park_kept_from_a_parked_stage_is_reported() {
+    let file = "crates/dinkster-models/src/new_stage.rs";
+    let text = production_text(PARKS_OF_NEW_STAGES);
+    let whenever = "a park runs whenever it is asked";
+    let kept = [
+        format!("`park_to_host` in {file} branches on `self.parked`: {whenever}"),
+        format!("`park_to_host` in {file} branches on `!self.is_parked()`: {whenever}"),
+        format!(
+            "`park_others` in {file} parks a stage only where `id != keep && !stage.is_parked()`"
+        ),
+        format!("`park_all` in {file} leaves where `stage.is_parked()`, before it parks a stage"),
+    ];
+    let leaves = |name: &str| {
+        format!(
+            "`{name}` in {file} leaves where `self.stages[id].is_parked()`, before it parks a stage"
+        )
+    };
+    // With nothing listed, a function that parks to resume at once is reported as the
+    // one that only parks is.
+    let mut unlisted = kept.to_vec();
+    unlisted.extend([leaves("shrink"), leaves("drop_idle")]);
+    assert_eq!(parks_kept_from_a_parked_stage(file, &text, &[]), unlisted);
+    // Listed, the one that resumes passes, and the one that does not is held to it.
+    let mut listed = kept.to_vec();
+    listed.push(format!(
+        "`drop_idle` in {file} is listed as parking a stage to resume it at once and does \
+         not resume after a park"
+    ));
+    assert_eq!(
+        parks_kept_from_a_parked_stage(file, &text, &["shrink", "drop_idle"]),
+        listed
+    );
+}
+
 /// Where the runtime keeps a model it loaded for a managed call, by file and type.
 const KEEPER_OF_MANAGED_MODELS: (&str, &str) = ("crates/dinkster-models/src/managed.rs", "Managed");
 
