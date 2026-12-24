@@ -190,6 +190,9 @@ mod managed {
     pub struct Selection {
         pub mode: MultiGpuDiffusionMode,
         pub ranks: usize,
+        /// The offered devices that run a rank, by their place in the budgets, rank zero
+        /// first.
+        pub devices: Vec<usize>,
         /// Why the call got another mode than it asked for, or fewer devices than it
         /// was offered. `None`: the runtime gives no reason.
         pub reason: Option<String>,
@@ -229,14 +232,22 @@ mod managed {
         Ok(Selection {
             mode,
             ranks,
+            // The runtime returns a count, and its callers run that many of the devices
+            // they offered, from the first.
+            devices: (0..ranks).collect(),
             reason: None,
         })
     }
 
     /// The owners that answer for the host weights of a group of ranks, or the refusal of
     /// a group one of whose ranks holds host weights no owner in the list answers for.
-    /// The runtime has no function for a group: its engine takes the first rank's list
-    /// for the whole group when it starts one, and this applies that rule.
+    ///
+    /// A probe, not the runtime's own answer. The runtime builds a group only inside its
+    /// engine, from a checkpoint of a family it knows, and has no public function that
+    /// takes ranks. This applies the rule of an engine that takes the first rank's list
+    /// for the whole group, so the control below shows what that rule leaves out. What
+    /// the engine itself lists and refuses is checked beside it, in
+    /// `unified/multigpu/tests.rs`.
     pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Result<Vec<Arc<dyn HostWeightOwner>>> {
         Ok(ranks[0].host_weight_owners())
     }
@@ -2420,6 +2431,48 @@ fn selection_does_not_count_a_device_too_small_for_a_rank() -> Result<()> {
 }
 
 #[test]
+fn selection_runs_a_whole_rank_only_where_it_fits_whichever_device_is_offered_first() -> Result<()>
+{
+    let linked = |_: usize, _: usize| true;
+    // Guidance on two devices runs a whole copy of the model on each.
+    let guided = managed::Workload {
+        cfg: 4.0,
+        rank_bytes: 20 * GIB,
+        ..workload(MultiGpuDiffusionMode::Auto, 24)
+    };
+    // Both devices hold a copy, in either order: both run one.
+    for budgets in [[40 * GIB, 20 * GIB], [20 * GIB, 40 * GIB]] {
+        let both = managed::select(&guided, &budgets, linked)?;
+        assert_eq!(both.devices, [0, 1], "budgets {budgets:?}");
+        assert!(both.reason.is_none(), "{:?}", both.reason);
+    }
+    // One device holds a copy and the other does not. The call runs on the one that
+    // does, wherever it stands in the offer, and says why the other is left out.
+    let mut wrong = Vec::new();
+    for budgets in [[40 * GIB, 10 * GIB], [10 * GIB, 40 * GIB]] {
+        let fits = budgets.iter().position(|&bytes| bytes == 40 * GIB).unwrap();
+        let order = budgets.map(|bytes| bytes / GIB);
+        match managed::select(&guided, &budgets, linked) {
+            Ok(chosen) if chosen.devices != [fits] => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: ran on devices {:?}, not on {:?}",
+                chosen.devices,
+                [fits]
+            )),
+            Ok(chosen) if chosen.reason.is_none() => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: left a device out and gave no reason"
+            )),
+            Ok(_) => {}
+            Err(refused) => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: refused a call that device {fits} \
+                 runs alone: {refused}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+#[test]
 fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
     let base = Checkpoint::write("ranks-base", &UNEVEN);
@@ -2458,9 +2511,9 @@ fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
             assert_eq!(
                 named,
                 held_by_group,
-                "silent undercount: the group's owners answer for {named} of the \
-                 {held_by_group} host bytes its ranks hold, and {} bytes on the second rank \
-                 have no owner in the list",
+                "probe of the first rank's list, not of the engine: it answers for {named} of \
+                 the {held_by_group} host bytes the ranks hold, and {} bytes on the second \
+                 rank have no owner in it",
                 held_by_group - named
             );
         }
