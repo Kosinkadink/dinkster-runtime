@@ -288,6 +288,9 @@ fn sampling(spec: &str) -> impl Fn(usize, &str, SampledLatent) -> Result<(), Str
 /// out the schedule or the latent samples nothing.
 #[test]
 fn a_sampling_call_draws_the_sample_its_call_named_and_no_other() {
+    // Each grant here is an open managed call, under which a load without a grant in
+    // another test of this process would be refused.
+    let _device = dinkster_hal::device_test_guard();
     let av = |video, audio_steps| SampledLatent::VideoAudio { video, audio_steps };
     let image = |height, width| SampledLatent::Image { height, width };
 
