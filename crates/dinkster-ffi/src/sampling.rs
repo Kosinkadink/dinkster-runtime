@@ -1,6 +1,6 @@
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, parse_window_spec, set_err, window_layers,
-    DkBackendHandle, DkDiffusionHandle,
+    assigned_backends, cstr_to_str, diffusion_handle, managed::conditioning_copied,
+    parse_window_spec, set_err, window_layers, DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, FamilyMediaDescriptor};
@@ -355,7 +355,10 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             }
         }
         let dim = h.engine.context_dim();
+        // The grant's admission counts each text copy until it is made, and again once
+        // this call lets it go. It counts the negative only when the sampler runs it.
         let mut pos = conditioning(positive, dim, seed)?;
+        let _positive = conditioning_copied(running.as_ref(), &pos);
         if guide_count != 0 {
             ensure!(!guides.is_null(), "Missing frame guides");
             let end = latent_pixel_starts(frames)[frames];
@@ -392,6 +395,10 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 seed,
             )?)
         };
+        let _negative = neg
+            .as_ref()
+            .filter(|_| runs_negative(cfg))
+            .and_then(|neg| conditioning_copied(running.as_ref(), neg));
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
             seed,

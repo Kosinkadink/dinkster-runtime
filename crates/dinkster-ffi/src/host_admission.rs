@@ -216,7 +216,6 @@ impl DkHostAdmission {
     /// copy larger than was declared, or one of a stream the admission did not count,
     /// stays counted by the pool alone. A copy that is named again while it is held, by
     /// another rank or a call made again, takes nothing off a second time.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the call from managed sampling is the managed entry's to make"))]
     pub(crate) fn conditioning_copied(&self, copies: &[Arc<ConditioningBuffer>]) -> CopiedConditioning {
         let count = &self.conditioning;
         let mut held = count.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

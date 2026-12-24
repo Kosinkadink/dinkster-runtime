@@ -24,7 +24,7 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
-use crate::host_admission::{admit, live_owners, AdmissionSpec, DkHostAdmission};
+use crate::host_admission::{admit, live_owners, AdmissionSpec, CopiedConditioning, DkHostAdmission};
 use crate::{
     cstr_to_str, into_handle, load_audio_vae, load_qwen3vl, load_vae, load_video_vae,
     resize_budget, set_err, DkBackendHandle, DkDiffusionHandle, DkMiniMaxAudioVaeHandle,
@@ -35,7 +35,7 @@ use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::managed::{add_replica, spawn_diffusion, ManagedGrant, Running};
-use dinkster_models::unified::DiffusionFamilyKind;
+use dinkster_models::unified::{DiffusionConditioning, DiffusionFamilyKind};
 use std::collections::HashMap;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,8 @@ fn grants() -> &'static Mutex<HashMap<u64, Arc<Grant>>> {
 }
 
 fn live(grant: u64) -> Result<Arc<Grant>> {
-    grants().lock().unwrap().get(&grant).cloned().with_context(|| {
+    let held = grants().lock().unwrap().get(&grant).cloned();
+    held.filter(|held| held.core.is_live()).with_context(|| {
         format!("Managed grant {grant} is not live: it was closed or never opened")
     })
 }
@@ -296,10 +297,28 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
 /// Closing a number that is not live does nothing.
 #[no_mangle]
 pub extern "C" fn dk_managed_grant_close(grant: u64) {
-    let closed = grants().lock().unwrap().remove(&grant);
-    if let Some(grant) = closed {
-        grant.core.close();
+    let closing = grants().lock().unwrap().get(&grant).cloned();
+    if let Some(closing) = closing {
+        closing.core.close();
+        // The calls that ran under it found its admission here until they returned.
+        grants().lock().unwrap().remove(&grant);
     }
+}
+
+/// Says that the sampler of a call holds its copy of `stream`, a conditioning input the
+/// call's admission counted. The admission stops counting the copy's bytes as ones the
+/// call has yet to allocate until the result is dropped, as
+/// `DkHostAdmission::conditioning_copied` has it: only this copy is taken off, and the
+/// next sample under the grant finds the room for its own. A call on a handle the
+/// ungranted API loaded has no admission to tell and gets `None`.
+pub(crate) fn conditioning_copied(
+    running: Option<&Running>,
+    stream: &DiffusionConditioning,
+) -> Option<CopiedConditioning> {
+    let running = running?;
+    let grants = grants().lock().unwrap();
+    let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
+    Some(grant.admission.conditioning_copied(std::slice::from_ref(&stream.context_f32)))
 }
 
 unsafe fn granted_backends(
@@ -792,6 +811,89 @@ mod tests {
         next.close();
         assert!(handle.run().is_err());
         assert!(!backend.has_live_grant());
+    }
+
+    /// A sampling call under a grant takes each text copy off the grant's admission as
+    /// its sampler makes it, so the pool and the admission never count one copy twice.
+    /// A call that fails after the first copy leaves the admission as it was, a call
+    /// that copies again while the count is taken takes nothing more off, and the grant
+    /// has its room again for the next sample. The admission is found for a call for as
+    /// long as it runs, also while its grant is being closed.
+    #[test]
+    fn a_managed_sampling_call_takes_its_text_copies_off_the_grants_admission() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        let before = (pool.held_bytes(), pool.required_bytes());
+        let counted = || (pool.held_bytes() - before.0, pool.required_bytes() - before.1);
+        // 7 bytes of the caller's own beside a positive of 6 values and a negative of 21.
+        let open = |cfg: f32| {
+            let spec = format!(
+                r#"{{"weights": [], "extra": 7, "conditioning": {{"cfg": {cfg:?},
+                    "positive": {{"shape": [1, 6]}}, "negative": {{"shape": [1, 21]}}}}}}"#
+            );
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            number
+        };
+        let stream = |values: usize| DiffusionConditioning::new(vec![0.0; values], 1, 1, values);
+
+        let guided = open(3.5);
+        assert_eq!(counted(), (0, 7 + 24 + 84));
+        // The positive is copied and the negative fails: the call returns with nothing
+        // taken off.
+        let call = run(guided).unwrap();
+        let positive = stream(6);
+        assert_eq!(counted(), (24, 115), "the copy is counted twice until the admission is told");
+        let held = conditioning_copied(Some(&call), &positive).expect("the call's grant has an admission");
+        assert_eq!(counted(), (24, 115 - 24));
+        drop((held, positive, call));
+        assert_eq!(counted(), (0, 115));
+
+        // The call is made again and copies both. What stays counted is the caller's own.
+        let call = run(guided).unwrap();
+        let (positive, negative) = (stream(6), stream(21));
+        let held = (conditioning_copied(Some(&call), &positive), conditioning_copied(Some(&call), &negative));
+        assert_eq!(counted(), (24 + 84, 7));
+        // A second call under the grant makes copies of its own meanwhile. The admission
+        // counted one call's copies, so nothing more comes off.
+        let beside = run(guided).unwrap();
+        let again = stream(6);
+        let held_beside = conditioning_copied(Some(&beside), &again);
+        assert_eq!(counted(), (24 + 84 + 24, 7));
+        drop((held_beside, again, beside));
+        // The sample returns and the grant has the room for its next.
+        drop((held, positive, negative, call));
+        assert_eq!(counted(), (0, 115));
+
+        // The grant is closed under a running call, which still finds its admission.
+        let call = run(guided).unwrap();
+        let closing = std::thread::spawn(move || dk_managed_grant_close(guided));
+        while live(guided).is_ok() {
+            std::thread::yield_now();
+        }
+        let positive = stream(6);
+        let held = conditioning_copied(Some(&call), &positive);
+        assert_eq!(counted(), (24, 115 - 24));
+        drop((held, positive, call));
+        closing.join().unwrap();
+        assert_eq!(counted(), (0, 0));
+        assert!(run(guided).is_err());
+
+        // At a CFG of one the admission counted the positive alone.
+        let unguided = open(1.0);
+        assert_eq!(counted(), (0, 7 + 24));
+        let call = run(unguided).unwrap();
+        let positive = stream(6);
+        let held = conditioning_copied(Some(&call), &positive);
+        assert_eq!(counted(), (24, 7));
+        // A call on a handle the ungranted API loaded has no admission to tell.
+        assert!(conditioning_copied(None, &positive).is_none());
+        assert_eq!(counted(), (24, 7));
+        drop((held, positive, call));
+        dk_managed_grant_close(unguided);
+        assert_eq!(counted(), (0, 0));
     }
 
     /// An encoder's vision tower is a part only prompts with images use. A call that

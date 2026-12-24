@@ -5587,6 +5587,7 @@ def managed_grant(
     weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (),
     factors: Sequence[object] = (), ranks: int = 1, extra: int = 0,
     schedule: tuple[int, str] | None = None, vision: bool = False,
+    conditioning: Mapping[str, Any] | None = None,
 ) -> Iterator[ManagedGrant]:
     """Open a call's grant for as long as the context is open. The arguments are those
     of `admit_host`, which the grant's admission is made with; `weights` is also what the
@@ -5594,6 +5595,8 @@ def managed_grant(
     call: dict[str, Any] = {"ranks": ranks, "extra": extra}
     if schedule is not None:
         call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
+    if conditioning is not None:
+        call["conditioning"] = conditioning
     lib = _get_ffi()
     sizes = (ctypes.c_size_t * 2)()
     number = lib.dk_managed_grant_open(

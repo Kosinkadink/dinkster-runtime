@@ -5,8 +5,10 @@
 //! takes a memory figure from the caller or reports one for it to plan with.
 
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, into_handle, managed::Execution, set_err,
-    ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle, DkWeightOwners,
+    assigned_backends, cstr_to_str, diffusion_handle, into_handle,
+    managed::{conditioning_copied, Execution},
+    set_err, ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle,
+    DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
@@ -129,7 +131,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
-            let _running = h.execution.run_on_ranks(1)?;
+            let running = h.execution.run_on_ranks(1)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
@@ -166,7 +168,10 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                 "Invalid latent output buffer"
             );
             let dim = h.engine.context_dim();
+            // The grant's admission counts each text copy until it is made, and again
+            // once this call lets it go.
             let pos = conditioning(positive, dim)?;
+            let _positive = conditioning_copied(running.as_ref(), &pos);
             let neg = if !crate::sampling::runs_negative(cfg) {
                 None
             } else {
@@ -175,6 +180,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                     dim,
                 )?)
             };
+            let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
             let noise =
                 prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
                     .pop()
