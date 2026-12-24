@@ -67,6 +67,24 @@ mod managed {
         None
     }
 
+    /// Rows a port computed and can compute again, kept on the host between calls only
+    /// while the host has room for copies nothing needs.
+    pub trait RowStore {
+        /// Offers `row` under `key` and says whether it was kept.
+        fn offer(&mut self, key: u64, row: &[f32]) -> Result<bool>;
+        /// The row kept under `key`, while it still is.
+        fn get(&mut self, key: u64) -> Result<Option<Vec<f32>>>;
+        /// Host bytes of the rows kept now.
+        fn retained_bytes(&self) -> usize;
+    }
+
+    /// A store for the rows of a port loaded for the call `grant` admitted. `None`: the
+    /// runtime has no store to give, and a port that keeps rows decides for itself what
+    /// stays on the host.
+    pub fn row_store(_backend: &Arc<CudaBackend>, _grant: &Grant) -> Option<Box<dyn RowStore>> {
+        None
+    }
+
     /// Loads a port for the call `grant` admitted.
     pub fn load(
         _grant: Option<&Grant>,
@@ -1689,5 +1707,171 @@ fn valid_port_with_growing_state_accounts_for_it_through_generation_and_cancella
     assert!(port.generate(19)? == expected[5..]);
     drop(port);
     assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+/// Values in one row of each stream of a port with a video and an audio stream.
+const STREAM_ROW: [usize; 2] = [1 << 16, 1 << 12];
+
+/// The row stream `stream` needs at step `i`.
+fn stream_row((scale, bias): (f32, f32), stream: usize, i: usize) -> Vec<f32> {
+    (0..STREAM_ROW[stream])
+        .map(|j| scale * (j as f32 * 0.001 + (i + 3 * stream) as f32).sin() + bias)
+        .collect()
+}
+
+/// What one step adds to the output: its video row joined with its audio row.
+fn joined(video: &[f32], audio: &[f32]) -> Vec<f32> {
+    video
+        .iter()
+        .enumerate()
+        .map(|(j, v)| v + 0.5 * audio[j % audio.len()])
+        .collect()
+}
+
+/// What `steps` steps compute, without the runtime.
+fn expected_streams(blocks: &[Vec<u8>], steps: usize) -> Vec<f32> {
+    let mut out = vec![0f32; STREAM_ROW[0]];
+    for i in 0..steps {
+        let video = stream_row(block_step(&blocks[0]), 0, i);
+        let audio = stream_row(block_step(&blocks[1]), 1, i);
+        for (sum, v) in out.iter_mut().zip(joined(&video, &audio)) {
+            *sum += v;
+        }
+    }
+    out
+}
+
+/// A port with a video and an audio stream. Each step needs a row of each, which is the
+/// same in every call and worth keeping between calls when the host has the room.
+struct AudioVideo {
+    backend: Arc<CudaBackend>,
+    _weights: BlockStreamer,
+    steps: Vec<(f32, f32)>,
+    scratch: ManagedWorkspace,
+    rows: Box<dyn managed::RowStore>,
+    /// Rows worked out, as against taken from the store.
+    computed: usize,
+}
+
+impl AudioVideo {
+    fn row(&mut self, stream: usize, i: usize) -> Result<Vec<f32>> {
+        let key = (stream as u64) << 32 | i as u64;
+        if let Some(row) = self.rows.get(key)? {
+            return Ok(row);
+        }
+        self.computed += 1;
+        let row = stream_row(self.steps[stream], stream, i);
+        self.rows.offer(key, &row)?;
+        Ok(row)
+    }
+
+    fn run(&mut self, steps: usize) -> Result<Vec<f32>> {
+        self.scratch.fit(STREAM_ROW[0] * size_of::<f32>())?;
+        let mut out = vec![0f32; STREAM_ROW[0]];
+        for i in 0..steps {
+            self.backend.check_cancelled()?;
+            let (video, audio) = (self.row(0, i)?, self.row(1, i)?);
+            let step = through_device(&self.backend, &self.scratch, 0, &joined(&video, &audio))?;
+            for (sum, v) in out.iter_mut().zip(step) {
+                *sum += v;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Gives the host room for a stated number of bytes of copies nothing needs, beside what
+/// it holds and what running work was admitted for, and puts the pool's settings back
+/// when dropped.
+struct OptionalRoom {
+    cap: Option<usize>,
+    high_ram: bool,
+}
+
+impl OptionalRoom {
+    fn of(bytes: usize) -> Self {
+        let pool = HostRamPool::global();
+        let was = Self {
+            cap: pool.explicit_cap_bytes(),
+            high_ram: pool.high_ram(),
+        };
+        pool.set_high_ram(true);
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + pool.required_bytes() + bytes));
+        was
+    }
+}
+
+impl Drop for OptionalRoom {
+    fn drop(&mut self) {
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(self.cap);
+        pool.set_high_ram(self.high_ram);
+    }
+}
+
+#[test]
+fn valid_port_with_row_caches_keeps_rows_only_in_optional_room_and_runs_the_same_without_it(
+) -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    const STEPS: usize = 6;
+    let checkpoint = Checkpoint::write("streams", &[MIB, MIB / 2]);
+    let expected = expected_streams(&checkpoint.blocks, STEPS);
+    let all_rows = STEPS * (STREAM_ROW[0] + STREAM_ROW[1]) * size_of::<f32>();
+    let backend = cpu(64 * MIB);
+    let pool = HostRamPool::global();
+    let before = held(&backend);
+
+    // Room for every row twice over, for half of them, and for none.
+    for room in [2 * all_rows, all_rows / 2, 0] {
+        let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+        let (weights, steps) = load_steps(&backend, &checkpoint, "valid.streams")?;
+        let rows = managed::row_store(&backend, &grant).expect(
+            "the runtime has no store for rows a port may keep between calls, so a port \
+             with audio and video row caches decides for itself what stays on the host",
+        );
+        let mut port = AudioVideo {
+            backend: Arc::clone(&backend),
+            _weights: weights,
+            steps,
+            scratch: ManagedWorkspace::new(&backend),
+            rows,
+            computed: 0,
+        };
+        let loaded = held(&backend);
+        let optional = OptionalRoom::of(room);
+        backend.reset_peak_stats();
+
+        // The result is the same whatever was kept, in the first call and the second.
+        assert!(port.run(STEPS)? == expected, "with room for {room} bytes");
+        assert_eq!(port.computed, 2 * STEPS);
+        let kept = port.rows.retained_bytes();
+        assert!(port.run(STEPS)? == expected, "with room for {room} bytes");
+
+        // What was kept is what the host pool sees beyond the weights. It fits the room
+        // there was, it is not counted as memory the call needs, and it is apart from
+        // the pass's scratch on the device.
+        let during = held(&backend);
+        assert_eq!(during.host - loaded.host, port.rows.retained_bytes());
+        assert!(kept <= room, "{kept} bytes kept in room for {room}");
+        assert_eq!(during.host_required, loaded.host_required);
+        assert_eq!(backend.peak_vram_bytes(), port.scratch.mapped_bytes());
+        if room >= all_rows {
+            // Every row was kept and none was worked out twice.
+            assert!(kept >= all_rows, "{kept} of {all_rows} bytes kept");
+            assert_eq!(port.computed, 2 * STEPS);
+        }
+        if room == 0 {
+            // Nothing was kept, and the call ran all the same.
+            assert_eq!(kept, 0);
+            assert_eq!(port.computed, 4 * STEPS);
+            assert_eq!(pool.stats().held_host_bytes, loaded.host);
+        }
+
+        drop(optional);
+        drop(port);
+        grant.end();
+        assert_eq!(held(&backend), before, "after room for {room} bytes");
+    }
     Ok(())
 }
