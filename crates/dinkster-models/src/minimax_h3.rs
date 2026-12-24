@@ -8569,3 +8569,77 @@ mod tests {
         );
     }
 }
+
+/// Prints what MiniMax H3 computes for the timestep rows of a checkpoint that carries
+/// AdaLN projections and no timestep curve, on a device, with and without room in the host
+/// pool for rows nothing requires. Two revisions compute the same rows when the `digest`
+/// and `miss` figures of their runs are equal, line for line.
+///
+/// Reads `DK_ROW_PARITY_CKPT` (the checkpoint), `DK_ROW_PARITY_STEPS` (sampler steps,
+/// default 2), `DK_ROW_PARITY_DEVICE` (`cpu` for the CPU device, otherwise device 0 of
+/// the process's default driver) and `DK_ROW_PARITY_VRAM_MIB` (device budget, default
+/// 16384).
+#[cfg(test)]
+mod row_parity_fixture {
+    use super::*;
+
+    fn fnv(values: &[f32]) -> u64 {
+        values
+            .iter()
+            .fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3))
+    }
+
+    fn number(name: &str, default: usize) -> usize {
+        std::env::var(name).map_or(default, |text| text.parse().expect(name))
+    }
+
+    #[test]
+    #[ignore = "needs DK_ROW_PARITY_CKPT, a MiniMax H3 checkpoint with AdaLN projections"]
+    fn h3_timestep_rows_on_a_device() {
+        let _device = dinkster_hal::device_test_guard();
+        let path = std::env::var("DK_ROW_PARITY_CKPT").expect("DK_ROW_PARITY_CKPT");
+        let st = SafetensorsFile::open(Path::new(&path)).unwrap();
+        assert!(
+            st.contains("blocks.0.adaln_proj.linear.weight") && !st.contains("adaln_t_table"),
+            "the checkpoint computes no rows: it needs AdaLN projections and no timestep curve"
+        );
+        let be = if std::env::var("DK_ROW_PARITY_DEVICE").as_deref() == Ok("cpu") {
+            CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, 0).unwrap()
+        } else {
+            CudaBackend::new(number("DK_ROW_PARITY_VRAM_MIB", 16384) << 20).unwrap()
+        };
+        let pool = dinkster_hal::HostRamPool::global();
+        let steps = number("DK_ROW_PARITY_STEPS", 2);
+        let sigmas = simple_sample_schedule(steps, SamplerKind::ResMultistep).unwrap();
+        let t_vals = MiniMaxH3Model::expand_sigmas_to_adaln_t_vals(&sigmas);
+        println!("ROW_PARITY device={:?} steps={steps} timesteps={}", be.kind(), t_vals.len());
+        // Room for rows nothing requires, and then none.
+        for roomy in [true, false] {
+            pool.set_high_ram(true);
+            pool.set_explicit_cap_bytes(if roomy { None } else { Some(pool.held_bytes().max(1)) });
+            let before = pool.held_bytes();
+            let started = std::time::Instant::now();
+            let adaln = AdalnBackend::from_safetensors(&st).unwrap();
+            adaln.prehoist(&be, &t_vals).unwrap();
+            let ahead = pool.held_bytes() - before;
+            let mut digest = 0u64;
+            let mut peak = 0;
+            for step in t_vals.chunks(2) {
+                let (blocks, last) = adaln.eval_step_mods(&be, step).unwrap();
+                digest = digest.rotate_left(7) ^ fnv(&blocks) ^ fnv(&last);
+                peak = peak.max(pool.held_bytes() - before);
+            }
+            // A step the schedule did not name.
+            let (blocks, last) = adaln.eval_step_mods(&be, &[0.123456, t_vals[1] + 1e-6]).unwrap();
+            println!(
+                "ROW_PARITY roomy={roomy} digest={digest:016x} miss={:016x} ahead={ahead} peak={peak} end={} seconds={:.1}",
+                fnv(&blocks) ^ fnv(&last),
+                pool.held_bytes() - before,
+                started.elapsed().as_secs_f64(),
+            );
+            drop(adaln);
+            pool.set_explicit_cap_bytes(None);
+            pool.set_high_ram(false);
+        }
+    }
+}
