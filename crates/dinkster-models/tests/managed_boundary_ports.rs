@@ -90,8 +90,8 @@ mod managed {
         backend: &Arc<CudaBackend>,
         blocks: &[usize],
     ) -> Option<usize> {
-        // Each block's mapping is sized by the driver bound to the calling thread.
-        backend.bind_thread();
+        // The figure is the same on every thread, so no driver is bound for it here.
+        let _ = backend;
         Some(dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(
             blocks,
         ))
@@ -1105,6 +1105,17 @@ fn valid_port_demand_is_known_from_its_layout_before_it_loads() -> Result<()> {
     let backend = cpu(64 * MIB);
     let before = held(&backend);
     let predicted = managed::predicted_host_weight_bytes(&backend, &UNEVEN);
+    // Whoever admits a call asks on a thread of its own, which has bound no device.
+    let elsewhere = {
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || managed::predicted_host_weight_bytes(&backend, &UNEVEN))
+            .join()
+            .unwrap()
+    };
+    assert_eq!(
+        elsewhere, predicted,
+        "the layout says one thing on this thread and another on a thread that bound no device"
+    );
 
     let grant = managed::admit(&backend, checkpoint.weight_bytes());
     let mut model = managed::load(Some(&grant), || {
