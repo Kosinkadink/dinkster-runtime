@@ -7,7 +7,8 @@
 use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, into_handle,
-    managed::{conditioning_copied, Execution},
+    host_admission::ConditioningStream,
+    managed::{conditioning_copied, ensure_declared_conditioning, Execution},
     set_err, ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle,
     DkWeightOwners,
 };
@@ -144,9 +145,10 @@ unsafe fn sample(
             let granted = granted?;
             let name = cstr_to_str(sampler)?;
             let sampled = SampledLatent::Image { height, width };
-            let running = h.execution.run_sample(&granted, steps, name, sampled)?;
+            let call = h.execution.run_sample(&granted, steps, name, sampled)?;
+            let running = call.running.as_ref();
             ensure!(
-                h.engine.family_kind() == DiffusionFamilyKind::Flux1,
+                call.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
             let mode = MultiGpuDiffusionMode::parse(strategy)?;
@@ -171,7 +173,7 @@ unsafe fn sample(
                 ..Default::default()
             };
             let sigmas = simple_sample_schedule(steps, guider.sampler)?;
-            let channels = h.engine.out_channels();
+            let channels = call.engine.out_channels();
             let shape = [1, channels, height, width];
             ensure!(
                 !latent.is_null()
@@ -180,11 +182,23 @@ unsafe fn sample(
                         == Some(latent_len),
                 "Invalid latent output buffer"
             );
-            let dim = h.engine.context_dim();
+            let dim = call.engine.context_dim();
+            // The prompts have to be the conditioning the grant declared, before one is
+            // copied.
+            if running.is_some() {
+                let text = |prompt: &DkFluxPrompt| {
+                    ConditioningStream::new(prompt.text_len, 0, Vec::new())
+                };
+                let mut handed = vec![text(positive)];
+                if crate::sampling::runs_negative(cfg) {
+                    handed.push(text(negative.as_ref().context("Missing negative prompt")?));
+                }
+                ensure_declared_conditioning(running, &handed)?;
+            }
             // The grant's admission counts each text copy until it is made, and again
             // once this call lets it go.
             let pos = conditioning(positive, dim)?;
-            let _positive = conditioning_copied(running.as_ref(), &pos);
+            let _positive = conditioning_copied(running, &pos);
             let neg = if !crate::sampling::runs_negative(cfg) {
                 None
             } else {
@@ -193,12 +207,12 @@ unsafe fn sample(
                     dim,
                 )?)
             };
-            let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
+            let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running, neg));
             let noise =
                 prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
                     .pop()
                     .context("Missing seeded noise")?;
-            let out = h.engine.sample_f32(
+            let out = call.engine.sample_f32(
                 &granted,
                 mode,
                 &guider,

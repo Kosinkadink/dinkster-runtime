@@ -125,14 +125,11 @@ class DinksterFluxTextEncoder:
         with self._lock:
             return self._lib.dk_flux_text_encoder_mapped_bytes(self._handle) if self._handle else 0
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. Encoders loaded with
-        `grant=` run only while the grant their caller bound is open."""
-        with self._lock:
-            _bind(self._lib, "flux_text_encoder", grant, self._handle)
-
-    def encode(self, prompt: str) -> tuple[memoryview, memoryview]:
-        """Return owned `[rows, width]` T5 states and the `[768]` CLIP-L pooled vector."""
+    def encode(
+        self, prompt: str, *, grant: ManagedGrant | None = None
+    ) -> tuple[memoryview, memoryview]:
+        """Return owned `[rows, width]` T5 states and the `[768]` CLIP-L pooled vector.
+        Encoders loaded with `grant=` encode for a call that passes its own."""
         text = prompt.encode()
         with self._lock:
             width = self._lib.dk_flux_text_width(self._handle)
@@ -141,6 +138,7 @@ class DinksterFluxTextEncoder:
                 _raise_last_err(self._lib, "dk_flux_text_rows")
             states = (ctypes.c_float * (rows * width))()
             pooled = (ctypes.c_float * self.POOLED_WIDTH)()
+            _bind(self._lib, "flux_text_encoder", grant, self._handle)
             if self._lib.dk_flux_text_encode(
                 self._handle, text, states, len(states), pooled, len(pooled)
             ):
@@ -208,9 +206,11 @@ class DinksterFluxSampler(_DiffusionRanks):
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
         dispatch: Callable[[RankPlan], None] | None = None,
+        grant: ManagedGrant | None = None,
     ) -> memoryview:
         """Denoise one `[1, 16, height, width]` latent from seeded noise on the simple
-        schedule and return it in the VAE's own space.
+        schedule and return it in the VAE's own space. A sampler loaded with `grant=`
+        samples for a call that passes its own.
 
         A prompt is its `[rows, 4096]` T5 states, `[768]` CLIP-L pooled vector and
         distilled guidance. `negative` is read only when `cfg` is not 1. The sample may
@@ -234,6 +234,7 @@ class DinksterFluxSampler(_DiffusionRanks):
         events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
             ranks = self._granted_ranks(granted_devices, backends)
+            _bind(self._lib, "diffusion", grant, self._handle)
             rc = self._lib.dk_flux_sample_f32_v2(
                 self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), strategy.encode(),
@@ -279,15 +280,10 @@ class DinksterFluxVae:
         with self._lock:
             return self._lib.dk_flux_vae_mapped_bytes(self._handle) if self._handle else 0
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. A VAE loaded with `grant=`
-        runs only while the grant its caller bound is open."""
-        with self._lock:
-            _bind(self._lib, "vae_engine", grant, self._handle)
-
-    def decode(self, latent: memoryview) -> memoryview:
+    def decode(self, latent: memoryview, *, grant: ManagedGrant | None = None) -> memoryview:
         """Decode `[n, z, h, w]` latents in the VAE's own space to owned `[n, 3, H, W]`
-        pixels in `[-1, 1]`."""
+        pixels in `[-1, 1]`. A VAE loaded with `grant=` decodes for a call that passes
+        its own."""
         if latent.ndim != 4 or not all(latent.shape):
             raise ValueError(f"Expected a nonempty [n, z, h, w] latent, got {latent.shape}")
         source = _f32_input(latent)
@@ -297,6 +293,7 @@ class DinksterFluxVae:
             if self._lib.dk_flux_vae_image_shape(self._handle, n, height, width, shape):
                 _raise_last_err(self._lib, "dk_flux_vae_image_shape")
             image = (ctypes.c_float * prod(shape))()
+            _bind(self._lib, "vae_engine", grant, self._handle)
             if self._lib.dk_flux_vae_decode_f32(
                 self._handle, source, n, height, width, image, len(image)
             ):

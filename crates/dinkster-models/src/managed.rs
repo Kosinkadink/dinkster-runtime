@@ -30,6 +30,13 @@
 //! devices were chosen for. A sampling call under the grant draws that sample and no
 //! other (`ManagedGrant::authorize_sample`), and one whose call declared none is refused.
 //!
+//! A model loaded under a grant is kept where only a managed call reaches it
+//! (`Managed`). Its holder can drop it, park it and read what it holds; to run it, the
+//! holder hands over the call it runs for, and the model is lent only to a call whose
+//! grant declared its checkpoints on devices it was assigned. No reference to the model
+//! outlives that call, so a model does not run after its grant has closed, for a call
+//! that did not declare it, or for a caller that goes around the managed entry.
+//!
 //! A diffusion family takes part by naming its admitted kind in `diffusion_family`,
 //! stating what it holds in `family_declaration` and implementing `ManagedResources` on
 //! its unified model. A family that has done none of these cannot be named in a grant,
@@ -357,13 +364,22 @@ impl ManagedGrant {
         is_kind: impl Fn(&WeightSpec) -> bool,
     ) -> Result<&WeightSpec> {
         self.ensure_live()?;
-        let declared = self
-            .weights
-            .iter()
-            .find(|weights| is_kind(weights) && same_file(checkpoint(weights), path))
-            .with_context(|| format!("The call did not declare {} as {role}", path.display()))?;
+        let declared = self.declared(role, path, is_kind)?;
         self.ensure_assigned(backends)?;
         Ok(declared)
+    }
+
+    /// The call's declaration of `path` as weights of the kind `is_kind` accepts.
+    fn declared(
+        &self,
+        role: &str,
+        path: &Path,
+        is_kind: impl Fn(&WeightSpec) -> bool,
+    ) -> Result<&WeightSpec> {
+        self.weights
+            .iter()
+            .find(|weights| is_kind(weights) && same_file(checkpoint(weights), path))
+            .with_context(|| format!("The call did not declare {} as {role}", path.display()))
     }
 
     /// Checks that the live grant declared what a call is about to use. `used` is the
@@ -666,18 +682,180 @@ pub fn verify_declarations(model: &dyn DiffusionModel, declaration: &Declaration
     Ok(())
 }
 
+/// One checkpoint a managed model was loaded from: the file, and the kind of weights its
+/// call declared the file as. `role` names the kind in the error a caller reads.
+pub struct LoadedFrom {
+    pub role: &'static str,
+    pub path: PathBuf,
+    pub kind: Box<dyn Fn(&WeightSpec) -> bool + Send + Sync>,
+}
+
+impl LoadedFrom {
+    pub fn new(
+        role: &'static str,
+        path: impl Into<PathBuf>,
+        kind: impl Fn(&WeightSpec) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self { role, path: path.into(), kind: Box::new(kind) }
+    }
+}
+
+/// A model loaded for a managed call, kept where only a managed call reaches it.
+///
+/// The model is private to this type, and `run` is the only way to it: it lends the
+/// model to one call, named by the `Running` the call holds, whose grant declared every
+/// checkpoint the model was loaded from on the devices it runs on. A call names itself
+/// each time, so two calls that share a model on one thread each run under their own
+/// grant, in whatever order they take turns. A holder with no such call can drop the
+/// model and read what was loaded, and nothing else.
+pub struct Managed<T> {
+    model: T,
+    from: Vec<LoadedFrom>,
+    backends: Vec<Arc<CudaBackend>>,
+}
+
+impl<T> Managed<T> {
+    /// Loads a model on `backends` for the call running as `call`. `load` runs only once
+    /// the call's grant has authorized every checkpoint in `from` there, so nothing is
+    /// read for a load the grant refuses.
+    pub fn load(
+        call: &Running,
+        from: Vec<LoadedFrom>,
+        backends: Vec<Arc<CudaBackend>>,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<Self> {
+        call.ensure_live()?;
+        call.ensure_assigned(&backends)?;
+        for loaded in &from {
+            call.authorize(loaded.role, &loaded.path, &backends, &loaded.kind)?;
+        }
+        Ok(Self { model: load()?, from, backends })
+    }
+
+    /// The checkpoints the model was loaded from.
+    pub fn loaded_from(&self) -> &[LoadedFrom] {
+        &self.from
+    }
+
+    /// The devices the model is loaded on, in the order of its ranks.
+    pub fn backends(&self) -> &[Arc<CudaBackend>] {
+        &self.backends
+    }
+
+    fn ensure_declared_by(&self, grant: &ManagedGrant) -> Result<()> {
+        for loaded in &self.from {
+            grant.declared(loaded.role, &loaded.path, &loaded.kind)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that `grant` could run the model for a call: it declared every checkpoint
+    /// the model was loaded from and was assigned one of its devices. Which devices a
+    /// call may use is checked when the call runs.
+    pub fn ensure_covered_by(&self, grant: &ManagedGrant) -> Result<()> {
+        self.ensure_declared_by(grant)?;
+        let is_assigned = |backend: &&Arc<CudaBackend>| {
+            grant.ensure_assigned(std::slice::from_ref(*backend)).is_ok()
+        };
+        let device = self.backends.iter().find(is_assigned).unwrap_or(&self.backends[0]);
+        grant.ensure_assigned(std::slice::from_ref(device))
+    }
+
+    /// Lends the model to the call running as `call`, whose grant has to have declared
+    /// every checkpoint the model was loaded from and been assigned every device it is
+    /// loaded on. The call was authorized when it started and stays so until it
+    /// returns, also while its grant is closing.
+    pub fn run(&mut self, call: &Running) -> Result<&mut T> {
+        self.share(call)?;
+        Ok(&mut self.model)
+    }
+
+    /// `run` for a call that shares the model with other calls running at the same time.
+    pub fn share(&self, call: &Running) -> Result<&T> {
+        self.ensure_declared_by(call)?;
+        call.ensure_assigned(&self.backends)?;
+        Ok(&self.model)
+    }
+
+    /// `run` for a call that uses the model on `ranks` of its devices alone: the call's
+    /// grant has to be assigned the device of each of them, whichever the others are.
+    pub fn run_on_ranks(&mut self, call: &Running, ranks: &[usize]) -> Result<&mut T> {
+        self.ensure_declared_by(call)?;
+        let devices: Vec<_> = ranks
+            .iter()
+            .map(|&rank| self.backends.get(rank).cloned())
+            .collect::<Option<_>>()
+            .context("The call samples on a rank the model is not loaded on")?;
+        call.ensure_assigned(&devices)?;
+        Ok(&mut self.model)
+    }
+}
+
+impl Managed<UniversalMultiGpuEngine> {
+    /// `UniversalMultiGpuEngine::add_replica` for the call running as `call`, whose
+    /// grant has to have declared the engine's checkpoint and been assigned `backend`.
+    pub fn add_replica(&mut self, call: &Running, backend: Arc<CudaBackend>) -> Result<()> {
+        self.ensure_declared_by(call)?;
+        call.ensure_assigned(std::slice::from_ref(&backend))?;
+        self.model.add_replica(Arc::clone(&backend))?;
+        self.backends.push(backend);
+        Ok(())
+    }
+
+    /// The engine between calls.
+    pub fn resting(&mut self) -> Resting<'_> {
+        Resting(&mut self.model)
+    }
+}
+
+/// A diffusion engine between calls: what its holder does with it under no grant. It
+/// says what the engine is and holds and gives device memory back, and starts no work.
+pub struct Resting<'a>(&'a mut UniversalMultiGpuEngine);
+
+impl<'a> Resting<'a> {
+    /// An engine the ungranted API loaded, which its holder also runs.
+    pub fn of(engine: &'a mut UniversalMultiGpuEngine) -> Self {
+        Self(engine)
+    }
+
+    pub fn family_kind(&self) -> DiffusionFamilyKind {
+        self.0.family_kind()
+    }
+
+    pub fn world_size(&self) -> usize {
+        self.0.world_size()
+    }
+
+    pub fn host_weight_owners(&self) -> &[Arc<dyn HostWeightOwner>] {
+        self.0.host_weight_owners()
+    }
+
+    pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn HostWeightOwner>>> {
+        self.0.factor_owner(rank)
+    }
+
+    pub fn mapped_bytes_by_rank(&mut self, bytes: &mut [usize]) -> Result<()> {
+        self.0.mapped_bytes_by_rank(bytes)
+    }
+
+    pub fn park_rank(&mut self, rank: usize) -> Result<usize> {
+        self.0.park_rank(rank)
+    }
+}
+
 /// Loads the diffusion checkpoint the call running as `grant` declared onto devices it
 /// was assigned, with the adapters it declared. Nothing is read beyond the checkpoint's
 /// header before the grant has authorized the load and the family has stated what it
 /// holds, in keeping with the layout those headers give. A model that does not hold
 /// what its family stated is dropped, and so is one whose ranks do not all hold the same
-/// host weights.
+/// host weights. The engine is returned as `Managed` keeps it: a later call runs it by
+/// naming itself, under a grant that declared the checkpoint as this family's weights.
 pub fn spawn_diffusion(
     grant: &Running,
     backends: Vec<Arc<CudaBackend>>,
     path: &Path,
     adapters: Vec<(PathBuf, f32)>,
-) -> Result<UniversalMultiGpuEngine> {
+) -> Result<Managed<UniversalMultiGpuEngine>> {
     let found = {
         let header = SafetensorsFile::open(path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
@@ -693,21 +871,68 @@ pub fn spawn_diffusion(
     // The layout the admission counted, from the same headers: what the family states
     // absent has to be absent from it.
     verify_declaration_for(found.as_str(), Some(&declaration), &declared.demand(None)?)?;
-    let mut engine =
-        UniversalMultiGpuEngine::spawn_on_backends(backends, path)?.with_static_loras(adapters)?;
+    let mut engine = UniversalMultiGpuEngine::spawn_on_backends(backends.clone(), path)?
+        .with_static_loras(adapters)?;
     engine.check_models(|model| verify_declarations(model, &declaration))?;
     // The grant's admission counted the checkpoint's host weights once.
     engine.ensure_one_backing()?;
-    Ok(engine)
+    let from = LoadedFrom::new("diffusion weights", path, move |weights| {
+        diffusion_family(weights) == Some(found)
+    });
+    Ok(Managed { model: engine, from: vec![from], backends })
 }
 
-/// `UniversalMultiGpuEngine::add_replica` on a device the call running as `grant` was
-/// assigned.
-pub fn add_replica(
-    grant: &Running,
-    engine: &mut UniversalMultiGpuEngine,
-    backend: Arc<CudaBackend>,
-) -> Result<()> {
-    grant.ensure_assigned(std::slice::from_ref(&backend))?;
-    engine.add_replica(backend)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model on two devices is lent to a call for the ranks whose devices the call was
+    /// assigned, whichever the others are, and whole only to a call that was assigned
+    /// every device. A call that was assigned one of them can be bound to it. No grant
+    /// holds two backends of one device, so the model is put together here, not loaded.
+    #[test]
+    fn a_model_on_two_devices_is_lent_for_the_ranks_a_call_was_assigned() {
+        let _device = dinkster_hal::device_test_guard();
+        let budget = 2 << 30;
+        let (first, second) = (CudaBackend::new(budget).unwrap(), CudaBackend::new(budget).unwrap());
+        let flux = || WeightSpec::Flux1Diffusion { path: "flux.safetensors".into() };
+        let is_flux = |weights: &WeightSpec| matches!(weights, WeightSpec::Flux1Diffusion { .. });
+        let mut model = Managed {
+            model: (),
+            from: vec![LoadedFrom::new("diffusion weights", "flux.safetensors", is_flux)],
+            backends: vec![Arc::clone(&first), Arc::clone(&second)],
+        };
+        let assigned = |device: &Arc<CudaBackend>| {
+            let grant = Arc::new(ManagedGrant::new(vec![flux()], 1));
+            grant.assign_device(device).unwrap();
+            grant
+        };
+        let (on_first, on_second) = (assigned(&first), assigned(&second));
+        let mut lent = |grant: &Arc<ManagedGrant>, ranks: &[usize]| {
+            let call = grant.run().unwrap();
+            model.run_on_ranks(&call, ranks).map(drop).map_err(|error| error.to_string())
+        };
+
+        lent(&on_first, &[0]).unwrap();
+        lent(&on_second, &[1]).unwrap();
+        for (grant, ranks) in [
+            (&on_first, &[1][..]),
+            (&on_first, &[0, 1]),
+            (&on_first, &[1, 0]),
+            (&on_second, &[0]),
+            (&on_second, &[1, 0]),
+        ] {
+            let unassigned = lent(grant, ranks).unwrap_err();
+            assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
+        }
+        let beyond = lent(&on_first, &[0, 2]).unwrap_err();
+        assert!(beyond.contains("a rank the model is not loaded on"), "{beyond}");
+
+        assert!(model.run(&on_first.run().unwrap()).is_err());
+        assert!(model.share(&on_second.run().unwrap()).is_err());
+        model.ensure_covered_by(&on_first).unwrap();
+        model.ensure_covered_by(&on_second).unwrap();
+        let elsewhere = ManagedGrant::new(vec![flux()], 1);
+        assert!(model.ensure_covered_by(&elsewhere).is_err());
+    }
 }
