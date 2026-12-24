@@ -585,14 +585,38 @@ fn adapters_within(declared: &[PathBuf], used: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Gives `hint` a declaration that covers it and that no other hint keeps: a free one,
+/// or one whose hint can move to another declaration that covers that hint. `keeps` is
+/// the hint each declaration covers now, and `tried` the declarations this search has
+/// asked. With every hint placed this way, in any order, as many are covered as any
+/// assignment of hints to declarations covers.
+fn cover(hint: usize, covers: &[Vec<bool>], keeps: &mut [Option<usize>], tried: &mut [bool]) -> bool {
+    for stated in 0..keeps.len() {
+        if !covers[hint][stated] || std::mem::replace(&mut tried[stated], true) {
+            continue;
+        }
+        let is_free = match keeps[stated] {
+            Some(other) => cover(other, covers, keeps, tried),
+            None => true,
+        };
+        if is_free {
+            keeps[stated] = Some(hint);
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks that each control hint a sampling call hands over has a declaration of its own
 /// that it stays within: one for the same patch and the same channels, with at least
 /// its video's frames, height and width, whose layout the hint's fits in. A hint of 24
 /// channels and one of 49 are different inputs of the patch, not sizes of one, so
 /// neither takes the other's declaration. A declaration covers one hint, so a patch
 /// applied twice has to be declared twice. Hints handed exactly as declared take their
-/// declarations first. A call that declared context windows and samples whole keeps no
-/// crop of a hint, which is less than it declared.
+/// declarations first, which reads no layout. The others are then given declarations so
+/// that every hint has one whenever some assignment gives every hint one, in whatever
+/// order the hints and the declarations come. A call that declared context windows and
+/// samples whole keeps no crop of a hint, which is less than it declared.
 fn controls_within(
     (declared, declared_windowed): (&[H3ControlSpec], bool),
     (used, windowed): (&[H3ControlSpec], bool),
@@ -611,51 +635,54 @@ fn controls_within(
                 && channels(stated) == channels(hint)
         });
         match exact {
-            Some(stated) => drop(free.remove(stated)),
+            Some(stated) => {
+                free.remove(stated);
+            }
             None => smaller.push(hint),
         }
     }
-    for hint in smaller {
-        let mut found = None;
-        for (index, stated) in free.iter().enumerate() {
+    // Which of the declarations left covers which of the hints left.
+    let mut covers = vec![vec![false; free.len()]; smaller.len()];
+    for (hint, covered) in smaller.iter().zip(&mut covers) {
+        for (stated, covered) in free.iter().zip(covered) {
             let within = same_file(&stated.path, &hint.path)
                 && channels(hint) == channels(stated)
                 && hint.latent.iter().zip(stated.latent).all(|(handed, stated)| *handed <= stated);
             if within {
                 let ((used, scratch), (counted, room)) =
                     (layout(hint, windowed)?, layout(stated, declared_windowed)?);
-                if layout_fits(&used, &counted) && scratch <= room {
-                    found = Some(index);
-                    break;
-                }
+                *covered = layout_fits(&used, &counted) && scratch <= room;
             }
         }
-        let Some(stated) = found else {
-            let sampled = |windowed| if windowed { " sampled in context windows" } else { "" };
-            let stated: Vec<String> = declared
-                .iter()
-                .filter(|stated| same_file(&stated.path, &hint.path))
-                .map(|stated| {
-                    format!("a hint of {} channels for a {:?} video", channels(stated), stated.latent)
-                })
-                .collect();
-            ensure!(
-                !stated.is_empty(),
-                "The call did not declare {} as a control patch of its weights",
-                hint.path.display()
-            );
-            anyhow::bail!(
-                "The call declared {} for {}{}, none of which is left to cover this call's \
-                 hint of {} channels for a {:?} video{}",
-                hint.path.display(),
-                stated.join(" and "),
-                sampled(declared_windowed),
-                channels(hint),
-                hint.latent,
-                sampled(windowed),
-            );
-        };
-        free.remove(stated);
+    }
+    let mut keeps = vec![None; free.len()];
+    for (index, hint) in smaller.iter().enumerate() {
+        if cover(index, &covers, &mut keeps, &mut vec![false; free.len()]) {
+            continue;
+        }
+        let sampled = |windowed| if windowed { " sampled in context windows" } else { "" };
+        let stated: Vec<String> = declared
+            .iter()
+            .filter(|stated| same_file(&stated.path, &hint.path))
+            .map(|stated| {
+                format!("a hint of {} channels for a {:?} video", channels(stated), stated.latent)
+            })
+            .collect();
+        ensure!(
+            !stated.is_empty(),
+            "The call did not declare {} as a control patch of its weights",
+            hint.path.display()
+        );
+        anyhow::bail!(
+            "The call declared {} for {}{}, none of which is left to cover this call's \
+             hint of {} channels for a {:?} video{}",
+            hint.path.display(),
+            stated.join(" and "),
+            sampled(declared_windowed),
+            channels(hint),
+            hint.latent,
+            sampled(windowed),
+        );
     }
     Ok(())
 }
