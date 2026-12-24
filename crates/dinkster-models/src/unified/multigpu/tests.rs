@@ -462,6 +462,12 @@ impl DiffusionModel for Rank {
             assert!(audio_mask.starts_with(&[0.]) && audio_mask.ends_with(&[1.]));
             true
         });
+        // A window's conditioning is a copy of the prompt's, counted while the window has it.
+        if let Some(ext) = cond.h3_ext.as_ref().filter(|_| carry || shape.f < 17) {
+            let counted = ext.counted.as_ref().map(|counted| counted.counted_bytes());
+            assert_eq!(counted, Some(ext.h3_cond.owned_host_bytes()));
+            assert!(ext.h3_cond.owned_host_bytes() >= ext.h3_cond.refs.len() * 96 * size_of::<f32>());
+        }
         self.calls.push((self.start, shape.f, cond.is_uncond_lane, carry));
         let offset =
             self.start as f32 + tile.0 + tile.1 + if cond.is_uncond_lane { -0.3 } else { 0.2 };
@@ -897,6 +903,8 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
 
 #[test]
 fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<()> {
+    // Each window's conditioning is counted in the process's host pool, which other tests measure.
+    let _device = dinkster_hal::device_test_guard();
     let mut resident = engine(2)?;
     resident.family_kind = DiffusionFamilyKind::MiniMaxH3;
     resident.media_desc = FamilyMediaDescriptor::minimax_h3_av();
@@ -925,7 +933,19 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         sampler: SamplerKind::Res3s,
         ..Default::default()
     };
-    let cond = DiffusionConditioning::default();
+    // The prompt carries a reference image, which every window copies whole.
+    let cond = DiffusionConditioning::default().with_h3_ext(H3UnifiedCondExt {
+        h3_cond: H3Conditioning {
+            refs: vec![crate::minimax_h3::H3RefBlock {
+                video_latent: Some(vec![0.5; 96]),
+                latent_h: 2,
+                latent_w: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     for (mode, warmup) in [
         (MultiGpuDiffusionMode::Guidance, 0),
         (MultiGpuDiffusionMode::Window, 1),

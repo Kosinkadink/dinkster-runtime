@@ -26,7 +26,7 @@ use crate::{
     ltx2::{
         Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH,
     },
-    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
+    minimax_h3::{H3CondView, H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
     sd3_hidream::{HiDreamEngine, Sd3MmditEngine},
@@ -277,17 +277,9 @@ impl H3UnifiedCondExt {
     /// guides. The denoise masks a sampling call derives for a clean prefix, one value
     /// for each latent frame, are not part of it.
     pub fn owned_host_bytes(&self) -> usize {
-        fn of<T>(values: &Option<Vec<T>>) -> usize {
-            values.as_ref().map_or(0, |values| values.capacity() * size_of::<T>())
-        }
-        let h3 = &self.h3_cond;
         self.refined_text_bf16.as_ref().map_or(0, |text| text.capacity())
             + self.token_tags.as_ref().map_or(0, |tags| tags.capacity() * size_of::<i64>())
-            + h3.refs
-                .iter()
-                .map(|r| of(&r.video_latent) + of(&r.audio_latent) + of(&r.keep_token_indices))
-                .sum::<usize>()
-            + h3.keyframes.iter().map(|k| of(&k.video_latent) + of(&k.audio_latent)).sum::<usize>()
+            + self.h3_cond.latent_host_bytes()
     }
 }
 
@@ -354,6 +346,26 @@ impl Drop for OwnedHostCopies {
 pub struct ConditioningBuffer {
     values: Vec<f32>,
     fingerprint: std::sync::OnceLock<u64>,
+    /// What models computed from the values and read again on every pass.
+    derived: std::sync::Mutex<Vec<Derived>>,
+}
+
+/// Bytes one model computed from a buffer's values, such as a prompt's refined text. The
+/// buffer keeps them, counted in the host pool, until it is dropped or the model computes
+/// them again in another state.
+#[derive(Debug)]
+struct Derived {
+    model: u64,
+    state: [u64; 3],
+    bytes: Arc<Vec<u8>>,
+    _counted: Arc<OwnedHostCopies>,
+}
+
+/// A number no other call returned, for a model to name itself or a state of itself in
+/// `ConditioningBuffer::derived`.
+pub(crate) fn next_derivation_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ConditioningBuffer {
@@ -373,7 +385,32 @@ impl ConditioningBuffer {
         Arc::new(Self {
             values,
             fingerprint: std::sync::OnceLock::new(),
+            derived: Default::default(),
         })
+    }
+
+    /// The bytes `model` computes from the buffer in `state`: the ones the buffer keeps
+    /// for that state, or else what `make` returns, which the buffer then keeps in place
+    /// of anything the model computed in another state. They are counted in the host
+    /// pool from then until they are let go, and are let go with the buffer at the
+    /// latest, so nothing computed from a prompt outlives the prompt.
+    pub(crate) fn derived(
+        &self,
+        model: u64,
+        state: [u64; 3],
+        make: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Arc<Vec<u8>>> {
+        let derived = || self.derived.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kept) = derived().iter().find(|kept| (kept.model, kept.state) == (model, state)) {
+            return Ok(kept.bytes.clone());
+        }
+        // Models on other devices compute from the same buffer meanwhile.
+        let bytes = Arc::new(make()?);
+        let counted = OwnedHostCopies::counted(bytes.capacity());
+        let mut derived = derived();
+        derived.retain(|kept| kept.model != model);
+        derived.push(Derived { model, state, bytes: bytes.clone(), _counted: counted });
+        Ok(bytes)
     }
 
     fn fingerprint(&self) -> u64 {
@@ -2088,8 +2125,11 @@ fn sample_with_ranks(
                         .then(H3UnifiedCondExt::default);
                     let cropped_cond_holder = if let Some(ext) = cond.h3_ext.as_deref().or(carry_ext.as_ref()) {
                         if sub_f < self.full_frames || warmup_carry.is_some() {
-                            let mut c_ext = ext.clone();
-                            if sub_f < self.full_frames {
+                            // A model is handed a conditioning that owns its vectors, so
+                            // a window's is a copy: the slices the window cuts out and
+                            // every reference it leaves whole, or all of the prompt's when
+                            // a window of the whole clip changes only the masks.
+                            let h3_cond = if sub_f < self.full_frames {
                                 let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
                                     video_indices: window.t_indices.clone(),
                                     causal_anchor: if window.t_skip_front > 0 {
@@ -2101,13 +2141,22 @@ fn sample_with_ranks(
                                     audio_indices: window.secondary_t_indices.clone(),
                                     audio_overlap: 0,
                                 };
-                                c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                    &c_ext.h3_cond,
+                                crate::minimax_h3::crop_conditioning_for_window(
+                                    &ext.h3_cond,
                                     &pw,
                                     self.full_frames,
                                     self.full_aud_t,
-                                );
-                            }
+                                )
+                            } else {
+                                ext.h3_cond.clone()
+                            };
+                            let mut c_ext = H3UnifiedCondExt {
+                                refined_text_bf16: ext.refined_text_bf16.clone(),
+                                token_tags: ext.token_tags.clone(),
+                                h3_cond,
+                                attn: ext.attn.clone(),
+                                counted: None,
+                            };
                             if let Some(carry) = warmup_carry {
                                 let mut ev = x_win_primary.to_vec();
                                 let mut ea = x_win_secondary.to_vec();
@@ -2174,6 +2223,10 @@ fn sample_with_ranks(
                                 eff_v_holder = Some(ev);
                                 eff_a_holder = Some(ea);
                             }
+                            // The copy is counted for as long as the window holds it. The
+                            // text and tags are the prompt's own and are counted with it.
+                            c_ext.counted =
+                                Some(OwnedHostCopies::counted(c_ext.h3_cond.owned_host_bytes()));
                             let mut cc = cond.clone();
                             cc.h3_ext = Some(Arc::new(c_ext));
                             Some(cc)
@@ -2373,3 +2426,74 @@ pub use audio_3d::*;
 pub use image_dit::*;
 pub use multigpu::*;
 pub use video_unet_av::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unasked() -> Result<Vec<u8>> {
+        panic!("bytes a prompt keeps were computed again")
+    }
+
+    /// The pool's counts of what `prompt` keeps.
+    fn counted(prompt: &ConditioningBuffer) -> Vec<usize> {
+        let derived = prompt.derived.lock().unwrap();
+        derived.iter().map(|kept| kept._counted.counted_bytes()).collect()
+    }
+
+    /// What a model computes from a prompt is computed once for that prompt and that
+    /// state of the model, and counted. Another prompt and another model each have their
+    /// own beside it, and the model's next state replaces its last.
+    #[test]
+    fn a_prompt_keeps_what_each_model_computed_from_it_in_its_present_state() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let positive = ConditioningBuffer::shared(vec![1.0; 64]);
+        let negative = ConditioningBuffer::shared(vec![2.0; 64]);
+        let (model, other) = (next_derivation_id(), next_derivation_id());
+        let state = [next_derivation_id(), 4, 16];
+        let made = |fill: u8, len: usize| move || Ok(vec![fill; len]);
+
+        let first = positive.derived(model, state, made(1, 100)).unwrap();
+        assert!(Arc::ptr_eq(&first, &positive.derived(model, state, unasked).unwrap()));
+        let below = negative.derived(model, state, made(2, 50)).unwrap();
+        assert_eq!((first[0], below[0]), (1, 2));
+        assert_eq!((counted(&positive), counted(&negative)), (vec![100], vec![50]));
+
+        let beside = positive.derived(other, state, made(3, 30)).unwrap();
+        assert_eq!(beside[0], 3);
+        assert!(Arc::ptr_eq(&first, &positive.derived(model, state, unasked).unwrap()));
+        assert_eq!(counted(&positive), [100, 30]);
+
+        // The model's adapters changed, or it reads the prompt at another shape.
+        for (fill, changed) in [(4, [next_derivation_id(), 4, 16]), (5, [state[0], 2, 32])] {
+            let after = positive.derived(model, changed, made(fill, 70)).unwrap();
+            assert_eq!(after[0], fill);
+            assert!(Arc::ptr_eq(&after, &positive.derived(model, changed, unasked).unwrap()));
+            assert_eq!(counted(&positive), [30, 70]);
+        }
+        assert!(Arc::ptr_eq(&beside, &positive.derived(other, state, unasked).unwrap()));
+        assert_eq!(positive.derived(model, state, made(6, 100)).unwrap()[0], 6);
+    }
+
+    /// What was computed from a prompt is let go with the prompt, and a computation that
+    /// fails leaves nothing behind.
+    #[test]
+    fn what_a_prompt_keeps_is_let_go_with_the_prompt() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let prompt = ConditioningBuffer::shared(vec![1.0; 64]);
+        let (model, state) = (next_derivation_id(), [next_derivation_id(), 4, 16]);
+        assert!(prompt.derived(model, state, || anyhow::bail!("no device")).is_err());
+        assert!(counted(&prompt).is_empty());
+
+        let (bytes, count) = {
+            let kept = prompt.derived(model, state, || Ok(vec![7; 100])).unwrap();
+            let count = Arc::downgrade(&prompt.derived.lock().unwrap()[0]._counted);
+            (Arc::downgrade(&kept), count)
+        };
+        assert!(bytes.upgrade().is_some() && count.upgrade().is_some());
+        drop(prompt);
+        assert!(bytes.upgrade().is_none() && count.upgrade().is_none());
+    }
+}

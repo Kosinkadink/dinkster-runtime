@@ -1897,6 +1897,12 @@ impl H3FunLoadedSlot {
     }
 }
 
+/// The conditioning of a prompt that carries none.
+fn no_h3_conditioning() -> &'static H3Conditioning {
+    static NONE: std::sync::OnceLock<H3Conditioning> = std::sync::OnceLock::new();
+    NONE.get_or_init(H3Conditioning::default)
+}
+
 pub struct UnifiedMiniMaxH3Model {
     backend: Arc<CudaBackend>,
     engine: MiniMaxH3Model,
@@ -1904,7 +1910,9 @@ pub struct UnifiedMiniMaxH3Model {
     window_layers: Vec<WindowPlanLayer>,
     fun_slots: Vec<Box<H3FunLoadedSlot>>,
     refiner_hooks: Vec<AdapterHookSpec>,
-    refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
+    /// Names this model, and the adapters its text refiner runs with, among everything
+    /// that keeps refined text with a prompt.
+    refiner: (u64, u64),
     host_io: ReusableHostIo,
 }
 
@@ -1919,7 +1927,7 @@ impl UnifiedMiniMaxH3Model {
             window_layers: Vec::new(),
             fun_slots: Vec::new(),
             refiner_hooks: Vec::new(),
-            refined_cache: Vec::new(),
+            refiner: (next_derivation_id(), next_derivation_id()),
             host_io: ReusableHostIo::default(),
         }
     }
@@ -1932,74 +1940,50 @@ impl UnifiedMiniMaxH3Model {
         &self.engine
     }
 
-    fn resolve_refined_text_and_tags(
+    fn resolve_refined_text_and_tags<'c>(
         &mut self,
-        cond: &DiffusionConditioning,
-    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, H3Conditioning, AttentionConfig)> {
+        cond: &'c DiffusionConditioning,
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, &'c H3Conditioning, AttentionConfig)> {
         let (ext_refined, ext_tags, h3_cond, attn) = if let Some(ref ext) = cond.h3_ext {
             (
                 ext.refined_text_bf16.clone(),
                 ext.token_tags.clone(),
-                ext.h3_cond.clone(),
+                &ext.h3_cond,
                 ext.attn.clone(),
             )
         } else {
             (
                 None,
                 None,
-                H3Conditioning::default(),
+                no_h3_conditioning(),
                 AttentionConfig::default(),
             )
         };
 
+        // Text a caller did not refine is refined once for each prompt and kept with the
+        // prompt, so it lasts exactly as long as the prompt does. It is this model's and
+        // these adapters' alone: another model, or this one after its adapters changed,
+        // refines the prompt again.
         let refined = if let Some(r) = ext_refined {
             r
-        } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
-            // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
-            let fp = cond.context_f32.fingerprint();
-            if let Some((_, _, cached)) = self
-                .refined_cache
-                .iter()
-                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
-            {
-                Arc::clone(cached)
-            } else {
-                let mut bf = Vec::with_capacity(cond.context_f32.len());
-                for &v in cond.context_f32.iter() {
-                    bf.push(bf16::from_f32(v));
-                }
-                let bytes = Arc::new(bytemuck::cast_slice(&bf).to_vec());
-                if self.refined_cache.len() >= 16 {
-                    self.refined_cache.remove(0);
-                }
-                self.refined_cache
-                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
-                bytes
-            }
         } else {
-            if cond.s_txt == 0 || cond.context_f32.is_empty() {
+            let pre_refined = cond.txt_dim == 5376 && !cond.context_f32.is_empty();
+            if !pre_refined && (cond.s_txt == 0 || cond.context_f32.is_empty()) {
                 bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
             }
-            let fp = cond.context_f32.fingerprint();
-            if let Some((_, _, cached)) = self
-                .refined_cache
-                .iter()
-                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
-            {
-                Arc::clone(cached)
-            } else {
-                let bytes = Arc::new(if self.refiner_hooks.is_empty() {
-                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)?
+            let (model, adapters) = self.refiner;
+            let state = [adapters, cond.s_txt as u64, cond.txt_dim as u64];
+            cond.context_f32.derived(model, state, || {
+                if pre_refined {
+                    // `[s_txt, 5376]` passed as F32 is only converted to BF16 bytes.
+                    let bf: Vec<bf16> = cond.context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+                    Ok(bytemuck::cast_slice(&bf).to_vec())
+                } else if self.refiner_hooks.is_empty() {
+                    self.engine.refine_text_embeds(&cond.context_f32, cond.s_txt)
                 } else {
-                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)?
-                });
-                if self.refined_cache.len() >= 16 {
-                    self.refined_cache.remove(0);
+                    self.engine.refine_with_adapters(self.refiner_hooks.clone(), &cond.context_f32, cond.s_txt)
                 }
-                self.refined_cache
-                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
-                bytes
-            }
+            })?
         };
 
         let s_tok = (refined.len() / (5376 * 2)).max(cond.s_txt);
@@ -2116,7 +2100,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             hook.force_bypass = true;
         }
         self.refiner_hooks = hooks;
-        self.refined_cache.clear();
+        self.refiner.1 = next_derivation_id();
         Ok(())
     }
 
@@ -2162,7 +2146,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                     cfg,
                     tags.len(),
                     [shape.f, shape.h, shape.w, aud_t],
-                    &h3,
+                    h3,
                 ));
             }
             Ok(capacity)
@@ -2189,7 +2173,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 shape.w,
                 aud_t,
                 sigma,
-                &h3,
+                h3,
                 &attn,
             )
         }))
@@ -2406,7 +2390,10 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 .step_state
                 .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
         }
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // The tile view and noise levels of this pass are set on a view of the prompt's
+        // conditioning, which is read in place.
+        let mut h3_cond = H3CondView::from(h3_cond);
         if let Some((fh, fw)) = full_spatial_hw {
             if fh > shape.h || fw > shape.w {
                 h3_cond.spatial_tile_view = Some((
@@ -2419,7 +2406,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             }
         }
         self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
-        self.engine.forward_raw_velocity_device(
+        self.engine.forward_raw_velocity_device_view(
             &refined,
             &tags,
             x_dev,
@@ -2433,7 +2420,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             shape.w,
             0,
             sigma,
-            &h3_cond,
+            h3_cond,
             &attn,
             self.backend.compute_stream(),
         )
@@ -2490,7 +2477,10 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         } else {
             x_secondary_f32.len() / 64
         };
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // The tile view and noise levels of this pass are set on a view of the prompt's
+        // conditioning, which is read in place.
+        let mut h3_cond = H3CondView::from(h3_cond);
         if let Some((fh, fw)) = full_spatial_hw {
             if fh > shape.h || fw > shape.w {
                 h3_cond.spatial_tile_view = Some((
@@ -2512,7 +2502,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             }
         }
         self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape, full_spatial_hw)?;
-        self.engine.forward_raw_velocity(
+        self.engine.forward_raw_velocity_view(
             &refined,
             &tags,
             x_primary_f32,
@@ -2522,7 +2512,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             shape.w,
             eff_aud_t,
             sigma,
-            &h3_cond,
+            h3_cond,
             &attn,
         )
     }
@@ -2558,7 +2548,8 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         } else {
             x_secondary_f32.len() / 64
         };
-        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let mut h3_cond = H3CondView::from(h3_cond);
         let pct = family_sigma_to_percent(
             DiffusionFamilyKind::MiniMaxH3,
             sigma,
@@ -2568,7 +2559,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             warmup.eval_context_noise_aug(pct, h3_cond.visual_cond_noise_aug);
         h3_cond.audio_cond_noise_aug =
             warmup.eval_context_noise_aug(pct, h3_cond.audio_cond_noise_aug);
-        let res = self.engine.forward_windowed_velocity(
+        let res = self.engine.forward_windowed_velocity_view(
             &refined,
             &tags,
             x_primary_f32,
@@ -2579,7 +2570,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             eff_aud_t,
             sigma,
             step_idx,
-            &h3_cond,
+            h3_cond,
             &cw_cfg,
             &attn,
         )?;
