@@ -169,3 +169,37 @@ impl<T: HostSpec> HostRamReclaimer for CheckpointHost<T> {
         slot.take().unwrap().host_bytes
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dinkster_hal::HostWeightHold;
+
+    struct Table;
+
+    impl HostSpec for Table {
+        fn load_host(_: &SafetensorsFile, _: usize) -> Result<(Self, usize, usize)> {
+            Ok((Self, 4096, 0))
+        }
+    }
+
+    #[test]
+    fn a_layout_a_call_counts_on_stays_on_the_host_until_the_call_releases_it() {
+        // The layout's bytes are counted in the process's host pool.
+        let _device = dinkster_hal::device_test_guard();
+        let name = format!("held-layout-{}.safetensors", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // A checkpoint with no tensors: the length of its header, and the header.
+        std::fs::write(&path, [&8u64.to_le_bytes()[..], b"{}      "].concat()).unwrap();
+        static HOSTS: crate::HostRegistry<CheckpointHost<Table>> = std::sync::OnceLock::new();
+        let host = CheckpointHost::shared(&HOSTS, &path).unwrap();
+        drop(host.acquire().unwrap());
+        let owner: Arc<dyn HostWeightOwner> = host.clone();
+        let mut hold = HostWeightHold::default();
+        assert_eq!(hold.protect(&owner), 4096);
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        drop(hold);
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 4096);
+        std::fs::remove_file(path).unwrap();
+    }
+}
