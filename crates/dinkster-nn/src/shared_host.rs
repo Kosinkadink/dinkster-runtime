@@ -482,6 +482,8 @@ impl KeptFileBytes {
     /// system is asked once per run of bytes.
     fn leave_file_cache(self) {
         if !self.ranges.is_empty() {
+            #[cfg(test)]
+            tests::note_file_bytes_given_up(&self.ranges);
             self.file.release(&self.ranges);
         }
     }
@@ -2251,6 +2253,22 @@ mod tests {
         /// for as it would be.
         static SOURCE_WAIT: std::cell::RefCell<Option<Box<SourceWait>>> =
             const { std::cell::RefCell::new(None) };
+
+        /// The bytes of checkpoints this thread has had the system's file cache asked to
+        /// give up, as it was asked: what is asked is this code's to decide, what the
+        /// cache then gives up is the system's.
+        static FILE_BYTES_GIVEN_UP: std::cell::RefCell<Vec<Range<usize>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note_file_bytes_given_up(ranges: &[Range<usize>]) {
+        FILE_BYTES_GIVEN_UP.with(|asked| asked.borrow_mut().extend_from_slice(ranges));
+    }
+
+    /// What this thread had the file cache asked to give up since this was last called.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn file_bytes_given_up() -> Vec<Range<usize>> {
+        FILE_BYTES_GIVEN_UP.with(|asked| std::mem::take(&mut *asked.borrow_mut()))
     }
 
     type SourceWait = dyn FnMut(&Arc<CudaBackend>, usize) -> Option<bool>;
@@ -3513,6 +3531,10 @@ mod tests {
     /// host holds no copy of; and not the pages a block shares with the blocks beside it.
     /// A block whose copy was dropped is read from the file again as it is there. A copy
     /// stays the same way whether a load made it or a later read.
+    ///
+    /// What the system is asked to give up is checked to the byte, and on every system:
+    /// a file cache that holds a block as one unit, or gives nothing up when asked, shows
+    /// none of it in the pages it holds.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn the_file_cache_gives_up_only_what_a_host_copy_that_stays_holds() {
@@ -3560,6 +3582,11 @@ mod tests {
             let bytes: Vec<u8> = slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect();
             assert!(bytes == block(i), "block {i} read with {keep:?}");
         };
+        // Checks that the system was asked to give up the bytes `asked` of the checkpoint
+        // since the last such check, and no others.
+        let asked_for = |asked: &[Range<usize>], what: &str| {
+            assert_eq!(file_bytes_given_up(), asked, "{what}: what the file cache was asked to give up");
+        };
         // Checks that the cache holds every page but those that lie whole within one of
         // `given_up`, and that it holds none of the pages a unit or more inside of one.
         let check = |given_up: &[Range<usize>], what: &str| {
@@ -3580,33 +3607,43 @@ mod tests {
         // A block the device holds stays in the file, and so in the file cache.
         read(0, Keep::Resident);
         assert_eq!(host.held_host_bytes(), 0);
+        asked_for(&[], "a block that stays in its checkpoint");
         check(&[], "a block that stays in its checkpoint");
         // A copy the pool has no room for does not stay.
         pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
         read(1, Keep::Streamed);
         pool.set_explicit_cap_bytes(None);
         assert_eq!(host.held_host_bytes(), 0);
+        asked_for(&[], "a block whose copy was refused");
         check(&[], "a block whose copy was refused");
 
         read(2, Keep::Streamed);
         assert_eq!(host.held_host_bytes(), len);
+        asked_for(&at[2..3], "a block whose copy stays");
         if !gives_up {
             check(&[], "a file cache that gives nothing up");
-            drop(host);
-            return remove_ckpt(&ckpt);
         }
+        // From here on the pages the cache holds are looked at only where it gives pages
+        // up; what it is asked to give up is looked at everywhere.
+        let check = |given_up: &[Range<usize>], what: &str| {
+            if gives_up {
+                check(given_up, what);
+            }
+        };
         check(&[at[2].clone()], "a block whose copy stays");
 
         // Of a block the host holds the end of, only that end.
         let from = len / 2 + 1000;
         drop(host.host_slices(3, from, len).unwrap());
         let tail = at[3].start + from..at[3].end;
+        asked_for(std::slice::from_ref(&tail), "the end of a block");
         check(&[at[2].clone(), tail.clone()], "the end of a block");
 
         // A block whose copy is gone is read from the file again, and keeps its copy.
         assert!(host.try_evict_on_park(2));
         read(2, Keep::Streamed);
         assert!(host.holds_range(2, 0, len));
+        asked_for(&at[2..3], "a block read again");
         check(&[at[2].clone(), tail.clone()], "a block read again");
 
         // A load hands the buffer it packed a block in over as the block's copy.
@@ -3618,9 +3655,11 @@ mod tests {
         let trace = sw.take_trace();
         drop(sw);
         host.note_pack(1, &trace);
+        asked_for(&[], "a block that was only packed");
         check(&[at[2].clone(), tail.clone()], "a block that was only packed");
         host.set_accounted_block(1, len, buf);
         assert!(host.holds_range(1, 0, len));
+        asked_for(&at[1..2], "a block a load packed");
         check(&[at[1].clone(), at[2].clone(), tail], "a block a load packed");
 
         drop((host, loading));
