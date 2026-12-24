@@ -509,6 +509,28 @@ pub struct BlockStreamer {
     stem: Option<Box<BlockStreamer>>,
 }
 
+/// The error of a managed load on a device that can hold a model's blocks only outside a
+/// weight arena: one that does not map pages, or shares its memory with the host. There
+/// the blocks' device memory states no use, and a model that is parked leaves a mirror
+/// of every block on the host that no call's layout counted.
+#[derive(Debug)]
+pub struct ManagedBackingUnavailable {
+    pub device_ordinal: usize,
+}
+
+impl std::fmt::Display for ManagedBackingUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution and cannot hold weights in a weight arena, \
+             which a managed load needs",
+            self.device_ordinal
+        )
+    }
+}
+
+impl std::error::Error for ManagedBackingUnavailable {}
+
 impl BlockStreamer {
     pub fn uses_weight_arena(backend: &Arc<CudaBackend>) -> bool {
         #[cfg(test)]
@@ -518,6 +540,21 @@ impl BlockStreamer {
         !backend.computes_in_host_memory()
             && backend.pool().maps_pages(backend)
             && !backend.memory_telemetry().is_integrated
+    }
+
+    /// Refuses a load on a backend under managed execution that would hold the blocks
+    /// outside a weight arena (`ManagedBackingUnavailable`), before the checkpoint is
+    /// opened or a buffer is made for it. A backend that computes in host memory holds
+    /// them in place, and a load on a backend no grant was given is as it was.
+    pub fn ensure_managed_backing(backend: &Arc<CudaBackend>) -> Result<()> {
+        if backend.is_managed()
+            && !backend.computes_in_host_memory()
+            && !Self::uses_weight_arena(backend)
+        {
+            let device_ordinal = backend.device_ordinal();
+            return Err(ManagedBackingUnavailable { device_ordinal }.into());
+        }
+        Ok(())
     }
 
     /// Streams resident blocks `0..num_resident` directly from `.safetensors` mmap into `ping_pong` -> GPU VMM
@@ -561,6 +598,7 @@ impl BlockStreamer {
         PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
         PackVec: Fn(usize) -> Result<(Spec, Vec<u8>)> + Sync,
     {
+        Self::ensure_managed_backing(backend)?;
         let num_blocks = block_caps_bytes.len();
         let gran = backend.vmm_granularity();
         let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
@@ -865,6 +903,7 @@ impl BlockStreamer {
             + Sync
             + 'static,
     {
+        Self::ensure_managed_backing(backend)?;
         let stamp = DiskSourceStamp::capture(ckpt_path.as_ref())?;
         let host_in_place = backend.computes_in_host_memory();
         let key = SharedCheckpointKey {
@@ -5122,6 +5161,204 @@ mod tests {
         assert!(locks(fits + 4096));
         drop(other);
         assert_eq!((pool.held_bytes(), pool.required_bytes()), (held, admitted));
+    }
+
+    /// Writes four square weights of `values` to `dir` and returns the checkpoint with
+    /// the bytes one of them packs to.
+    fn write_four_blocks(dir: &std::path::Path, values: [f32; 4]) -> (std::path::PathBuf, usize) {
+        const SIDE: usize = 1024;
+        let path = dir.join("base.safetensors");
+        let data: Vec<Vec<f32>> = values.iter().map(|&v| vec![v; SIDE * SIDE]).collect();
+        let tensors: Vec<(&str, &[usize], &[f32])> = ["a.weight", "b.weight", "c.weight", "d.weight"]
+            .into_iter()
+            .zip(&data)
+            .map(|(name, data)| (name, &[SIDE, SIDE][..], &data[..]))
+            .collect();
+        dinkster_safetensors::write_f32_safetensors(&path, &tensors).unwrap();
+        (path, SIDE * SIDE * 2)
+    }
+
+    fn load_four_blocks(
+        be: &Arc<CudaBackend>,
+        path: &std::path::Path,
+        block: usize,
+    ) -> Result<(Vec<crate::static_lora::StaticLoraLayerSite>, BlockStreamer)> {
+        BlockStreamer::build_streaming_from_checkpoint(
+            be,
+            path,
+            "four-blocks",
+            &[block + 4096; 4],
+            0,
+            |st, i, out| {
+                let name = ["a", "b", "c", "d"][i];
+                Ok(crate::static_lora::StaticLoraLayerSite {
+                    block_idx: i,
+                    checkpoint_prefix: name.into(),
+                    spec: pack_linear(st, name, DType::BF16, None, out)?,
+                })
+            },
+        )
+    }
+
+    /// Checks in one pass that each of the four blocks holds its value in every weight
+    /// of its first page.
+    fn check_four_blocks(model: &mut BlockStreamer, values: [f32; 4]) -> Result<()> {
+        model.run_all(None, |i, ptr, be| {
+            let mut bytes = vec![0; 4096];
+            unsafe { be.d2h_copy_sync(&mut bytes, ptr)? };
+            let expected = half::bf16::from_f32(values[i]).to_le_bytes();
+            assert!(bytes.chunks_exact(2).all(|x| x == expected), "block {i}");
+            Ok(())
+        })
+    }
+
+    /// A managed model gives its device memory back with no grant live, parked by its
+    /// caller or asked for room by the pool, and the host holds nothing more for it
+    /// afterwards and held nothing more on the way: what left is in the checkpoint, and
+    /// the next call's pass reads it from there. Blocks an adapter is merged into as
+    /// they arrive leave the same way. Nothing comes back to the device until a grant is
+    /// live.
+    #[test]
+    fn a_managed_model_leaves_the_device_without_a_grant_and_without_host_memory() -> Result<()> {
+        use crate::adapter_hooks::AdapterHookSpec;
+        use crate::static_lora::StaticLoraStorageMode;
+        use dinkster_hal::pool::ManagedGrantRequired;
+        use dinkster_hal::HostRamReclaimer;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_managed_park_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (base, block) = write_four_blocks(&dir, [1.0, 2.0, 3.0, 4.0]);
+        // An adapter that adds three to every weight of the first block.
+        let adapter = dir.join("adapter.safetensors");
+        dinkster_safetensors::write_f32_safetensors(&adapter, &[
+            ("a.lora_A.weight", &[1, 1024], &[1.0; 1024]),
+            ("a.lora_B.weight", &[1024, 1], &[3.0; 1024]),
+        ])?;
+
+        be.require_host_grants();
+        assert!(be.open_managed_grant());
+        let (sites, mut model) = load_four_blocks(&be, &base, block)?;
+        be.close_managed_grant();
+        let host = model.shared_host_weights().unwrap();
+        let pool = dinkster_hal::HostRamPool::global();
+        // Runs a call's pass under a grant and leaves the model as the call leaves it
+        // when the host kept no copy of its blocks: all of it on the device and nowhere
+        // else in memory. Returns what the pool holds then.
+        let call = |model: &mut BlockStreamer, values: [f32; 4]| -> Result<usize> {
+            assert!(be.open_managed_grant());
+            check_four_blocks(model, values)?;
+            host.evict_host_to_disk(usize::MAX);
+            be.close_managed_grant();
+            assert_eq!(host.held_host_bytes(), 0);
+            assert!(model.mapped_vmm_bytes() >= 4 * block);
+            pool.reset_stats();
+            Ok(pool.held_bytes())
+        };
+        #[track_caller]
+        fn left_without_host_memory(model: &BlockStreamer, held: usize) {
+            assert_eq!(model.mapped_vmm_bytes(), 0);
+            let stats = dinkster_hal::HostRamPool::global().stats();
+            assert!(stats.held_host_bytes <= held, "the host holds more for a model that left");
+            assert_eq!(stats.peak_held_host_bytes, held, "the model was copied on its way out");
+        }
+
+        let held = call(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        assert!(model.park_to_pinned_host()? >= 4 * block);
+        left_without_host_memory(&model, held);
+        let refused = check_four_blocks(&mut model, [1.0, 2.0, 3.0, 4.0]).unwrap_err();
+        assert!(
+            refused.chain().any(|cause| cause.downcast_ref::<ManagedGrantRequired>().is_some()),
+            "{refused:#}"
+        );
+        left_without_host_memory(&model, held);
+
+        let held = call(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        assert!(be.reclaim_vram(usize::MAX, true) >= 4 * block);
+        left_without_host_memory(&model, held);
+
+        assert!(be.open_managed_grant());
+        model.register_static_lora_sites(sites);
+        let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
+        let merge = Some(StaticLoraStorageMode::OnArrival);
+        assert_eq!(model.apply_static_lora_merge(merge, &[hook], Some(&base))?, 1);
+        be.close_managed_grant();
+        let held = call(&mut model, [4.0, 2.0, 3.0, 4.0])?;
+        assert!(model.park_to_pinned_host()? >= 4 * block);
+        left_without_host_memory(&model, held);
+        call(&mut model, [4.0, 2.0, 3.0, 4.0])?;
+
+        drop(model);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A device that does not map pages holds a model outside a weight arena, where its
+    /// device memory states no use and the mirror it leaves on the host when it is
+    /// parked is in no call's layout. A backend under managed execution loads no model
+    /// that way: the load is refused before its checkpoint is opened, whether its blocks
+    /// would all fit or not, and holds nothing on the device or the host on the way. A
+    /// backend of the same device that no grant was given loads and runs the model as
+    /// before.
+    #[test]
+    fn a_managed_load_outside_a_weight_arena_is_refused_before_its_checkpoint_is_read() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_WEIGHT_ARENA.store(false, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore;
+        NO_WEIGHT_ARENA.store(true, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dk_managed_unpaged_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (base, block) = write_four_blocks(&dir, [1.0, 2.0, 3.0, 4.0]);
+
+        be.require_host_grants();
+        assert!(be.open_managed_grant());
+        let pool = dinkster_hal::HostRamPool::global();
+        let unloaded = be.allocated_vram_bytes();
+        let on_device = (block + 4096).next_multiple_of(be.vmm_granularity());
+        let refused = |path: &std::path::Path| {
+            pool.reset_stats();
+            let held = (pool.held_bytes(), be.allocated_vram_bytes());
+            let refused = load_four_blocks(&be, path, block).map(drop).unwrap_err();
+            assert!(refused.downcast_ref::<ManagedBackingUnavailable>().is_some(), "{refused:#}");
+            assert_eq!((pool.held_bytes(), be.allocated_vram_bytes()), held);
+            assert_eq!(pool.stats().peak_held_host_bytes, held.0, "a refused load took host memory");
+        };
+        // Room for every block, and room for one beside the two the others pass through.
+        for budget in [2 << 30, unloaded + 3 * on_device] {
+            be.set_budget_bytes(budget);
+            refused(&base);
+        }
+        // The refusal comes before the file is looked at.
+        refused(&dir.join("missing.safetensors"));
+        be.close_managed_grant();
+
+        let direct = CudaBackend::new(2 << 30)?;
+        let (_, mut model) = load_four_blocks(&direct, &base, block)?;
+        check_four_blocks(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        drop(model);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// Runs one pass and checks that every block, read at the address its run is given, holds
