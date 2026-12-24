@@ -26,7 +26,7 @@ use crate::{
     ltx2::{
         Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH,
     },
-    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
+    minimax_h3::{H3CondView, H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
     sd3_hidream::{HiDreamEngine, Sd3MmditEngine},
@@ -268,17 +268,9 @@ impl H3UnifiedCondExt {
     /// guides. The denoise masks a sampling call derives for a clean prefix, one value
     /// for each latent frame, are not part of it.
     pub fn owned_host_bytes(&self) -> usize {
-        fn of<T>(values: &Option<Vec<T>>) -> usize {
-            values.as_ref().map_or(0, |values| values.capacity() * size_of::<T>())
-        }
-        let h3 = &self.h3_cond;
         self.refined_text_bf16.as_ref().map_or(0, |text| text.capacity())
             + self.token_tags.as_ref().map_or(0, |tags| tags.capacity() * size_of::<i64>())
-            + h3.refs
-                .iter()
-                .map(|r| of(&r.video_latent) + of(&r.audio_latent) + of(&r.keep_token_indices))
-                .sum::<usize>()
-            + h3.keyframes.iter().map(|k| of(&k.video_latent) + of(&k.audio_latent)).sum::<usize>()
+            + self.h3_cond.latent_host_bytes()
     }
 }
 
@@ -2079,8 +2071,11 @@ fn sample_with_ranks(
                         .then(H3UnifiedCondExt::default);
                     let cropped_cond_holder = if let Some(ext) = cond.h3_ext.as_deref().or(carry_ext.as_ref()) {
                         if sub_f < self.full_frames || warmup_carry.is_some() {
-                            let mut c_ext = ext.clone();
-                            if sub_f < self.full_frames {
+                            // A model is handed a conditioning that owns its vectors, so
+                            // a window's is a copy: the slices the window cuts out and
+                            // every reference it leaves whole, or all of the prompt's when
+                            // a window of the whole clip changes only the masks.
+                            let h3_cond = if sub_f < self.full_frames {
                                 let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
                                     video_indices: window.t_indices.clone(),
                                     causal_anchor: if window.t_skip_front > 0 {
@@ -2092,13 +2087,22 @@ fn sample_with_ranks(
                                     audio_indices: window.secondary_t_indices.clone(),
                                     audio_overlap: 0,
                                 };
-                                c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                    &c_ext.h3_cond,
+                                crate::minimax_h3::crop_conditioning_for_window(
+                                    &ext.h3_cond,
                                     &pw,
                                     self.full_frames,
                                     self.full_aud_t,
-                                );
-                            }
+                                )
+                            } else {
+                                ext.h3_cond.clone()
+                            };
+                            let mut c_ext = H3UnifiedCondExt {
+                                refined_text_bf16: ext.refined_text_bf16.clone(),
+                                token_tags: ext.token_tags.clone(),
+                                h3_cond,
+                                attn: ext.attn.clone(),
+                                counted: None,
+                            };
                             if let Some(carry) = warmup_carry {
                                 let mut ev = x_win_primary.to_vec();
                                 let mut ea = x_win_secondary.to_vec();
@@ -2165,6 +2169,10 @@ fn sample_with_ranks(
                                 eff_v_holder = Some(ev);
                                 eff_a_holder = Some(ea);
                             }
+                            // The copy is counted for as long as the window holds it. The
+                            // text and tags are the prompt's own and are counted with it.
+                            c_ext.counted =
+                                Some(OwnedHostCopies::counted(c_ext.h3_cond.owned_host_bytes()));
                             let mut cc = cond.clone();
                             cc.h3_ext = Some(Arc::new(c_ext));
                             Some(cc)
