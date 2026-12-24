@@ -283,6 +283,9 @@ mod managed {
         Resources,
         /// States neither.
         Nothing,
+        /// States that it keeps no weights on the host, and why, for a checkpoint whose
+        /// blocks are of the given sizes.
+        NoHostWeights { layout: &'static [usize] },
     }
 
     /// Loads a port for the call `grant` admitted.
@@ -2966,6 +2969,174 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
     drop((ungranted, ours));
     live.end();
     assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+/// A port type that states it keeps no weights on the host, for a checkpoint whose layout
+/// puts them there. The statement and the layout are both known before a weight is read,
+/// so the contradiction is refused there, like a type that states nothing: the host and
+/// device peaks stay where they were. Finding it after the load and undoing the load is
+/// not that refusal.
+#[test]
+fn bad_port_that_states_an_absence_its_layout_contradicts_is_refused_before_its_weights_are_read() {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("false-absence", &UNEVEN);
+    let backend = cpu(64 * MIB);
+    let mut grant = managed::admit_weights(&backend, &[&checkpoint.path]);
+    let before = watch(&backend);
+    let stated = managed::Declares::NoHostWeights { layout: &UNEVEN };
+    let outcome = managed::load_as(Some(&grant), stated, || {
+        plain_port(&backend, &checkpoint, "bad.false-absence")
+    });
+    refused(
+        &backend,
+        before,
+        "a load of a port type that states no host weights for a layout that has them",
+        outcome,
+    );
+    grant.end();
+}
+
+/// What another call, on a device and a grant of its own, saw while a load beside it was
+/// built and refused.
+struct Beside {
+    /// Whether each of its samples equalled the one it took alone.
+    same: Vec<bool>,
+    /// Host bytes each of its owners held before and after, owner by owner.
+    owned: [Vec<usize>; 2],
+    /// What its device pool held before and after.
+    device: [[usize; 6]; 2],
+}
+
+/// A lie that shows only once the model is built: the type states its resources and the
+/// loaded model denies holding the weights it holds. Nothing known before the load tells,
+/// so this one may be found after it. It is then refused before the caller gets a handle,
+/// what it took is given back, and a call running beside it on another device is left as
+/// it was. Kept apart from the refusals that take nothing: here the load is seen to have
+/// taken memory, through the model's own owners, and to have returned it. Nothing is
+/// read off the host pool's total, which the other call shares.
+#[test]
+fn bad_port_whose_lie_shows_only_once_it_is_built_is_refused_unpublished_beside_a_running_call(
+) -> Result<()> {
+    use std::sync::mpsc::channel;
+    let _device = dinkster_hal::device_test_guard();
+    let (ours, theirs) = (
+        Checkpoint::write("lie-found-late", &UNEVEN),
+        Checkpoint::write("beside", &UNEVEN),
+    );
+    let (backend, other) = (cpu(64 * MIB), cpu(64 * MIB));
+    let empty = held(&backend).device;
+    let x = latent();
+    let (ready, is_ready) = channel::<()>();
+    let (built, was_built) = channel::<()>();
+    let (ran, has_run) = channel::<()>();
+    let (stop, stopped) = channel::<()>();
+
+    let (outcome, taken, beside, honest) = std::thread::scope(|scope| {
+        // The call beside: loaded and sampled alone first, then again while the lying
+        // load stands built, and until that load has been dealt with.
+        let (other, theirs, x) = (&other, &theirs, &x);
+        let beside = scope.spawn(move || -> Result<Beside> {
+            let mut grant = managed::admit_weights(other, &[&theirs.path]);
+            let mut model =
+                managed::load(Some(&grant), || plain_port(other, theirs, "valid.beside"))?;
+            let alone = managed::sample(Some(&grant), &mut *model, x, SHAPE, &SIGMAS)?;
+            model.leave_workspace_idle();
+            let owners = model.host_weight_owners();
+            let owned =
+                || -> Vec<usize> { owners.iter().map(|owner| owner.held_host_bytes()).collect() };
+            let (owned_before, device_before) = (owned(), held(other).device);
+            ready.send(()).unwrap();
+            let mut same = Vec::new();
+            let mut again = |model: &mut dyn DiffusionModel| -> Result<()> {
+                same.push(managed::sample(Some(&grant), model, x, SHAPE, &SIGMAS)? == alone);
+                model.leave_workspace_idle();
+                Ok(())
+            };
+            was_built.recv().unwrap();
+            again(&mut *model)?;
+            ran.send(()).unwrap();
+            while stopped.try_recv().is_err() {
+                again(&mut *model)?;
+            }
+            again(&mut *model)?;
+            let beside = Beside {
+                same,
+                owned: [owned_before, owned()],
+                device: [device_before, held(other).device],
+            };
+            drop(model);
+            grant.end();
+            Ok(beside)
+        });
+
+        is_ready.recv().unwrap();
+        let mut grant = managed::admit_weights(&backend, &[&ours.path]);
+        // What the lying model held, asked of its own owners while it stood built.
+        let mut taken: Vec<(std::sync::Weak<dyn HostWeightOwner>, usize)> = Vec::new();
+        let outcome = managed::load(Some(&grant), || {
+            let port = SyntheticPort::load(
+                &backend,
+                &ours,
+                "bad.lie-found-late",
+                &[],
+                Fault::DeniesOwnership,
+            )?;
+            for owner in port.owners() {
+                taken.push((Arc::downgrade(&owner), owner.held_host_bytes()));
+            }
+            // The other call samples once while this model is built and not yet judged.
+            built.send(()).unwrap();
+            has_run.recv().unwrap();
+            boxed(port)
+        })
+        .map(drop);
+        // The refusal leaves the call able to load what it declared honestly.
+        let honest = outcome.is_err().then(|| -> Result<bool> {
+            let mut model = managed::load(Some(&grant), || {
+                plain_port(&backend, &ours, "valid.lie-found-late")
+            })?;
+            let sampled = managed::sample(Some(&grant), &mut *model, &x, SHAPE, &SIGMAS)?;
+            model.leave_workspace_idle();
+            Ok(sampled.iter().all(|value| value.is_finite()))
+        });
+        grant.end();
+        stop.send(()).unwrap();
+        (outcome, taken, beside.join().unwrap(), honest)
+    });
+
+    let beside = beside?;
+    let held_while_built: usize = taken.iter().map(|(_, bytes)| bytes).sum();
+    assert!(
+        held_while_built >= UNEVEN.iter().sum::<usize>(),
+        "the model was not built: its owners held {held_while_built} host bytes"
+    );
+    let refusal = match outcome {
+        Ok(()) => panic!(
+            "a model that denies the {held_while_built} host bytes it holds was handed to its \
+             caller"
+        ),
+        Err(refusal) => refusal,
+    };
+    // Given back: no owner of the refused model is left, and its device holds nothing.
+    let left: usize = taken
+        .iter()
+        .filter_map(|(owner, _)| owner.upgrade())
+        .map(|owner| owner.held_host_bytes())
+        .sum();
+    assert_eq!(
+        left, 0,
+        "{refusal:#}: the refused model's owners still hold"
+    );
+    assert_eq!(held(&backend).device, empty, "{refusal:#}");
+    assert!(
+        honest.unwrap()?,
+        "the call could not load honestly afterwards"
+    );
+    // The call beside ran throughout and is as it was.
+    assert!(beside.same.len() >= 2 && beside.same.iter().all(|&same| same));
+    assert_eq!(beside.owned[0], beside.owned[1]);
+    assert_eq!(beside.device[0], beside.device[1]);
     Ok(())
 }
 
