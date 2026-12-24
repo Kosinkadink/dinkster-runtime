@@ -353,6 +353,10 @@ impl ManagedGrant {
     /// Gives the call `backend`, which takes model memory from then until the grant
     /// closes. A call is given at most the devices it was admitted for, each once, and
     /// never a backend that has loaded a model without a grant.
+    ///
+    /// A close does not wait for this. Whoever goes on to set the device up for the
+    /// call, such as its memory limit, does both as a call under the grant (`run`), so
+    /// that a close in between waits and the device is still the grant's when it is set.
     pub fn assign_device(&self, backend: &Arc<CudaBackend>) -> Result<()> {
         // Checked under the lock `close` takes, so a closed grant never opens a device.
         let mut state = self.state.lock().unwrap();
