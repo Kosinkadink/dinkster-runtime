@@ -780,11 +780,22 @@ fn open_grant_for_decoder(path: &str) -> u64 {
 /// Decodes a fixed 8 by 8 latent on `handle`: the image, or the error the export set.
 /// A refused decode has to leave the image as it was.
 unsafe fn decode(handle: *mut DkVaeEngineHandle) -> Result<Vec<f32>, String> {
+    decode_to(handle, 64)
+}
+
+/// `decode` on the decoder `support::write_tiny_autoencoder_kl` writes, whose image is
+/// the size of its latent.
+unsafe fn decode_tiny(handle: *mut DkVaeEngineHandle) -> Result<Vec<f32>, String> {
+    decode_to(handle, 8)
+}
+
+/// Decodes a fixed 8 by 8 latent on `handle` to an image of `side` pixels a side.
+unsafe fn decode_to(handle: *mut DkVaeEngineHandle, side: usize) -> Result<Vec<f32>, String> {
     let channels = dk_vae_z_channels(handle);
     let latent: Vec<f32> = (0..channels * 64)
         .map(|i| ((i % 17) as f32 - 8.0) / 8.0)
         .collect();
-    let mut image = vec![f32::NAN; 3 * 64 * 64];
+    let mut image = vec![f32::NAN; 3 * side * side];
     let status = dk_vae_decode_device(
         handle,
         latent.as_ptr().cast(),
@@ -809,6 +820,380 @@ unsafe fn decode(handle: *mut DkVaeEngineHandle) -> Result<Vec<f32>, String> {
         );
         Err(last_error())
     }
+}
+
+/// A handle on each device the worker can open a backend on beside the one its call was
+/// given: the call's own device again, and a second GPU where there is one.
+unsafe fn opened_afresh(
+    assigned: *const DkBackendHandle,
+) -> Vec<(&'static str, *mut DkBackendHandle)> {
+    let mut fresh = vec![(
+        "a backend opened afresh on the call's device",
+        dk_backend_create(BUDGET),
+    )];
+    if (*assigned).backend.kind() == BackendKind::Cuda && dk_cuda_visible_device_count() >= 2 {
+        let other = (0..2)
+            .find(|&ordinal| ordinal != (*assigned).backend.device_ordinal())
+            .unwrap();
+        fresh.push((
+            "a backend opened on a GPU the call was not given",
+            dk_backend_create_on_device(other, BUDGET),
+        ));
+    }
+    for (which, backend) in &fresh {
+        assert!(!backend.is_null(), "{which}: {}", last_error());
+    }
+    fresh
+}
+
+/// Managed execution covers the worker and every backend it opens, not the handle its
+/// call began with. While a call is open, a backend the worker opens afresh, on the
+/// call's device or on another, loads nothing without a grant, through any export, and
+/// nothing under the call's grant either, which was not assigned it. A refusal takes
+/// nothing and leaves the fresh backend outside managed execution. The call goes on
+/// loading and decoding on its own device, and a caller that never opened a grant loaded
+/// the same decoder through the direct export before the call began.
+#[test]
+fn a_backend_opened_afresh_in_a_managed_worker_loads_nothing_past_the_calls_grants() {
+    let _device = dinkster_hal::device_test_guard();
+    let files = Files::new("opened-afresh");
+    let path = support::write_tiny_autoencoder_kl("opened-afresh");
+    let checkpoint = c(path.to_str().unwrap());
+    let mut got_past = Vec::new();
+    unsafe {
+        // Before any call is open the direct export serves its caller.
+        let standalone = dk_backend_create(BUDGET);
+        assert!(!standalone.is_null(), "{}", last_error());
+        let direct = dk_vae_engine_create(standalone, checkpoint.as_ptr());
+        assert!(!direct.is_null(), "a direct caller: {}", last_error());
+        let image = decode_tiny(direct).unwrap_or_else(|error| panic!("a direct caller: {error}"));
+        dk_vae_engine_destroy(direct);
+        dk_backend_destroy(standalone);
+
+        let assigned = dk_backend_create(BUDGET);
+        assert!(!assigned.is_null(), "{}", last_error());
+        let grant = open_grant_for_decoder(path.to_str().unwrap());
+        assert_ne!(
+            dk_managed_grant_assign_device(grant, assigned, GRANTED),
+            0,
+            "{}",
+            last_error()
+        );
+        for (which, fresh) in opened_afresh(assigned) {
+            let device = &(*fresh).backend;
+            let held = || {
+                (
+                    device.pool().stats().held_bytes(),
+                    HostRamPool::global().held_bytes(),
+                )
+            };
+            // Every load that takes no grant, judged by whether it got to its checkpoint.
+            for (name, load) in loads_without_a_grant(fresh) {
+                let outcome = outcome(load, 0, fresh, &files);
+                if outcome.read_its_checkpoint() {
+                    got_past.push(format!(
+                        "{name} read its checkpoint on {which}: {}",
+                        outcome.said[1]
+                    ));
+                }
+                if outcome.took_memory {
+                    got_past.push(format!("{name} took memory on {which}"));
+                }
+            }
+            // And with a decoder that would load: without a grant, then under the call's
+            // grant, which this backend was not assigned to.
+            let before = held();
+            for managed in [false, true] {
+                // One at a time: each load's error is read before the next sets its own.
+                let (how, names, handle) = if managed {
+                    (
+                        "under the call's grant, which was not assigned it",
+                        "assigned",
+                        dk_managed_vae_engine_create(grant, fresh, checkpoint.as_ptr()),
+                    )
+                } else {
+                    (
+                        "without a grant",
+                        "grant",
+                        dk_vae_engine_create(fresh, checkpoint.as_ptr()),
+                    )
+                };
+                if handle.is_null() {
+                    let refused = last_error();
+                    if !refused.contains(names) {
+                        got_past.push(format!(
+                            "the decoder {how} on {which} failed otherwise: {refused}"
+                        ));
+                    }
+                } else {
+                    got_past.push(format!("the decoder loaded {how} on {which}"));
+                    dk_vae_engine_destroy(handle);
+                }
+                if held() != before {
+                    got_past.push(format!("the decoder {how} took memory on {which}"));
+                }
+            }
+            if device.is_managed() {
+                got_past.push(format!(
+                    "a refused load put {which} under managed execution"
+                ));
+            }
+            dk_backend_destroy(fresh);
+        }
+
+        // None of it touched the call: it loads and decodes on the device it was given.
+        let handle = dk_managed_vae_engine_create(grant, assigned, checkpoint.as_ptr());
+        let own = (!handle.is_null())
+            .then(|| decode_tiny(handle))
+            .unwrap_or_else(|| Err(last_error()));
+        if !handle.is_null() {
+            dk_vae_engine_destroy(handle);
+        }
+        dk_managed_grant_close(grant);
+        dk_backend_destroy(assigned);
+        assert_eq!(own, Ok(image), "the call on its own device");
+    }
+    support::remove(&path);
+    assert!(got_past.is_empty(), "{got_past:#?}");
+}
+
+/// Names a checkpoint for the direct caller below, in the process started for it.
+const DIRECT_CALLER: &str = "DINKSTER_ACCEPTANCE_DIRECT_CALLER";
+
+fn digest(values: &[f32]) -> u64 {
+    values.iter().fold(0xcbf2_9ce4_8422_2325, |sum, value| {
+        (sum ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The other process of the test below: a caller that opens no grant, loads the decoder
+/// through the direct export and decodes. It does nothing in the run of the suite.
+#[test]
+fn the_direct_caller_started_in_a_process_of_its_own() {
+    let Ok(path) = std::env::var(DIRECT_CALLER) else {
+        return;
+    };
+    let checkpoint = c(&path);
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let handle = dk_vae_engine_create(backend, checkpoint.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        let image = decode_tiny(handle).unwrap();
+        println!("direct caller decoded {:016x}", digest(&image));
+        dk_vae_engine_destroy(handle);
+        dk_backend_destroy(backend);
+    }
+}
+
+/// Managed execution is the worker's, not the machine's. While this process has a call
+/// open and refuses its own direct load, a process that never opened a grant loads the
+/// same decoder through the direct export on the same device and decodes the same image.
+#[test]
+fn a_direct_caller_in_another_process_is_not_stopped_by_this_workers_grants() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("another-process");
+    let checkpoint = c(path.to_str().unwrap());
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let grant = open_grant_for_decoder(path.to_str().unwrap());
+        assert_ne!(
+            dk_managed_grant_assign_device(grant, backend, GRANTED),
+            0,
+            "{}",
+            last_error()
+        );
+        let handle = dk_managed_vae_engine_create(grant, backend, checkpoint.as_ptr());
+        assert!(!handle.is_null(), "{}", last_error());
+        let image = decode_tiny(handle).unwrap();
+        // In this process the direct export is closed while the call is open.
+        let fresh = dk_backend_create(BUDGET);
+        assert!(!fresh.is_null(), "{}", last_error());
+        let direct = dk_vae_engine_create(fresh, checkpoint.as_ptr());
+        let open_here = !direct.is_null();
+        if open_here {
+            dk_vae_engine_destroy(direct);
+        }
+        dk_backend_destroy(fresh);
+
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_direct_caller_started_in_a_process_of_its_own",
+                "--nocapture",
+            ])
+            .env(DIRECT_CALLER, &path)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&other.stdout).into_owned()
+            + &String::from_utf8_lossy(&other.stderr);
+        // The call here is as it was while the other process ran.
+        let after = decode_tiny(handle);
+        dk_vae_engine_destroy(handle);
+        dk_managed_grant_close(grant);
+        dk_backend_destroy(backend);
+        support::remove(&path);
+
+        assert!(
+            !open_here,
+            "this worker loaded without a grant with a call open"
+        );
+        assert!(
+            other.status.success(),
+            "the other process was stopped: {said}"
+        );
+        let decoded = format!("direct caller decoded {:016x}", digest(&image));
+        assert!(said.contains(&decoded), "expected `{decoded}` in: {said}");
+        assert_eq!(after, Ok(image));
+    }
+}
+
+/// A pointer handed to one other thread for the length of a scope.
+struct Lent<T>(*mut T);
+unsafe impl<T> Send for Lent<T> {}
+
+/// Two calls run in one worker, each with its own grant, device and decoder, and neither
+/// lends the other anything. One decodes in a loop on a thread of its own. Beside it the
+/// other loads and decodes, and loads are attempted that must be refused: each call's
+/// grant on the other call's device, without a grant on a backend opened afresh, and
+/// under a number no call was given. Every decode of the first call equals the one it
+/// took alone and its device holds what it held, through the refusals and through the
+/// other call's end.
+#[test]
+fn a_call_is_left_as_it_was_by_loads_refused_and_run_beside_it() {
+    let _device = dinkster_hal::device_test_guard();
+    let (ours, theirs) = (
+        support::write_tiny_autoencoder_kl("beside-ours"),
+        support::write_tiny_autoencoder_kl("beside-theirs"),
+    );
+    let (our_file, their_file) = (c(ours.to_str().unwrap()), c(theirs.to_str().unwrap()));
+    let mut wrong = Vec::new();
+    unsafe {
+        let (our_backend, their_backend) = (dk_backend_create(BUDGET), dk_backend_create(BUDGET));
+        assert!(
+            !our_backend.is_null() && !their_backend.is_null(),
+            "{}",
+            last_error()
+        );
+        let our_grant = open_grant_for_decoder(ours.to_str().unwrap());
+        assert_ne!(
+            dk_managed_grant_assign_device(our_grant, our_backend, GRANTED),
+            0,
+            "{}",
+            last_error()
+        );
+        let our_handle = dk_managed_vae_engine_create(our_grant, our_backend, our_file.as_ptr());
+        assert!(!our_handle.is_null(), "{}", last_error());
+        let alone = decode_tiny(our_handle).unwrap();
+        let our_device = &(*our_backend).backend;
+        let held_alone = our_device.pool().stats().held_bytes();
+
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let lent = Lent(our_handle);
+        let decodes = std::thread::scope(|scope| {
+            let decoding = scope.spawn(move || {
+                let lent = lent;
+                // A call runs under the grant its own thread bound to the handle.
+                let bound = dk_managed_vae_engine_bind(our_grant, lent.0);
+                let mut decodes = vec![decode_tiny(lent.0)];
+                started.send(()).unwrap();
+                while stopped.try_recv().is_err() {
+                    decodes.push(decode_tiny(lent.0));
+                }
+                decodes.push(decode_tiny(lent.0));
+                (bound, last_error(), decodes)
+            });
+            has_started.recv().unwrap();
+
+            // The other call: its own grant, device and decoder.
+            let their_grant = open_grant_for_decoder(theirs.to_str().unwrap());
+            assert_ne!(
+                dk_managed_grant_assign_device(their_grant, their_backend, GRANTED),
+                0,
+                "{}",
+                last_error()
+            );
+            let their_handle =
+                dk_managed_vae_engine_create(their_grant, their_backend, their_file.as_ptr());
+            match (!their_handle.is_null())
+                .then(|| decode_tiny(their_handle))
+                .unwrap_or_else(|| Err(last_error()))
+            {
+                Ok(image) if image == alone => {}
+                Ok(_) => wrong.push("the other call decoded another image".to_string()),
+                Err(error) => wrong.push(format!("the other call was stopped: {error}")),
+            }
+            let fresh = dk_backend_create(BUDGET);
+            assert!(!fresh.is_null(), "{}", last_error());
+            for (what, handle) in [
+                (
+                    "the first call's grant on the other call's device",
+                    dk_managed_vae_engine_create(our_grant, their_backend, our_file.as_ptr()),
+                ),
+                (
+                    "the other call's grant on the first call's device",
+                    dk_managed_vae_engine_create(their_grant, our_backend, their_file.as_ptr()),
+                ),
+                (
+                    "the first call's grant for the other call's decoder",
+                    dk_managed_vae_engine_create(our_grant, our_backend, their_file.as_ptr()),
+                ),
+                (
+                    "no grant, on a backend opened afresh",
+                    dk_vae_engine_create(fresh, our_file.as_ptr()),
+                ),
+                (
+                    "a number no call was given",
+                    dk_managed_vae_engine_create(NO_ONES_GRANT, our_backend, our_file.as_ptr()),
+                ),
+            ] {
+                if !handle.is_null() {
+                    wrong.push(format!("loaded a decoder with {what}"));
+                    dk_vae_engine_destroy(handle);
+                }
+            }
+            dk_backend_destroy(fresh);
+            // The other call ends.
+            if !their_handle.is_null() {
+                dk_vae_engine_destroy(their_handle);
+            }
+            dk_managed_grant_close(their_grant);
+            stop.send(()).unwrap();
+            decoding.join().unwrap()
+        });
+
+        let (bound, bind_error, decodes) = decodes;
+        let held_after = our_device.pool().stats().held_bytes();
+        dk_vae_engine_destroy(our_handle);
+        dk_managed_grant_close(our_grant);
+        dk_backend_destroy(their_backend);
+        dk_backend_destroy(our_backend);
+        assert_eq!(
+            bound, 0,
+            "binding the first call's grant on its thread: {bind_error}"
+        );
+        assert!(decodes.len() >= 2);
+        for (turn, decoded) in decodes.iter().enumerate() {
+            if decoded.as_ref() != Ok(&alone) {
+                wrong.push(format!(
+                    "decode {turn} of {} of the first call: {}",
+                    decodes.len(),
+                    decoded
+                        .as_ref()
+                        .map_or_else(|e| e.clone(), |_| "another image".into())
+                ));
+            }
+        }
+        if held_after != held_alone {
+            wrong.push("the first call's device holds other than it held alone".to_string());
+        }
+    }
+    for path in [&ours, &theirs] {
+        support::remove(path);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// With a model that really loads, through the exports a worker calls: a handle runs
