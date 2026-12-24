@@ -372,6 +372,13 @@ impl PackTrace {
             .collect()
     }
 
+    /// Whether the pack read a file that is read again instead of having its bytes kept
+    /// on the host. Such a pack is one the file gives again, whether it pushed the
+    /// file's bytes as they are or made others of them.
+    pub(crate) fn is_of_file_read_again(&self) -> bool {
+        !self.reserved.is_empty()
+    }
+
     /// The ranges of the blob the pack produced, in order.
     pub(crate) fn produced(&self) -> Vec<std::ops::Range<usize>> {
         let parts = self.parts().into_iter().flatten();
@@ -1253,8 +1260,8 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
                     dense.iter().map(|(dtype, data)| (*dtype, converted(compute, dtype, data))).collect();
                 let own = |dtype: &str| dtype == stored_as(compute);
                 // The pack produced every reservation less what the file holds, and a
-                // block the device holds keeps that much on the host: the weights that
-                // were converted, the siblings' biases, which are laid end to end, and
+                // block the device holds that the file holds part of keeps that much on
+                // the host: the weights that were converted, the siblings' biases, which are laid end to end, and
                 // the bias of the layer packed alone unless the file holds it so.
                 let bias_of = |layer: &str| named.iter().find(|(name, ..)| *name == format!("{layer}.bias"));
                 let mut expected_produced = 0usize;

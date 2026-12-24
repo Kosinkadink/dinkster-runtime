@@ -299,8 +299,9 @@ pub(crate) fn is_read_again(file: &SafetensorsFile) -> bool {
 pub(crate) enum Keep {
     /// Nothing: the arena is giving memory back.
     Nothing,
-    /// The device holds the bytes from here on. A block that its checkpoint holds is read
-    /// from there when the device next lacks it, and no copy of it stays.
+    /// The device holds the bytes from here on. A block packed from a checkpoint that is
+    /// read again is packed from there when the device next lacks it, and no copy of it
+    /// stays.
     Resident,
     /// The bytes are read again for every pass. The block's host copy stays when the pool
     /// has room, whatever the block was packed from.
@@ -345,7 +346,7 @@ enum PackedPart {
 impl PackedBlock {
     /// What `trace` says of a pack whose blob is in `blob`, or at least what it produced
     /// of the blob. None when the pack pushed nothing straight from its file: all of such
-    /// a block is produced, and the buffer it was packed in is its host copy. None too
+    /// a block is produced, and to keep that is to keep a host copy of the block. None too
     /// when `admit` refuses the bytes the pack produced, or the memory for them is not to
     /// be had: nothing is kept then, and the block is packed by its pack function again.
     fn new(trace: &PackTrace, blob: &[u8], admit: impl FnOnce(usize) -> bool) -> Option<Self> {
@@ -446,13 +447,15 @@ struct SharedBlockSlot {
     /// The block holds bytes a merge wrote and has been given back: what the checkpoint
     /// repacks lacks the merge until the arena's owner has merged again.
     merge_lost: bool,
-    /// The block's pack pushes bytes straight from a checkpoint that is read again
-    /// (`is_read_again`). While the device holds such a block whole, the host makes no
-    /// copy of it to stay: the file holds those bytes, and they are read from it when the
-    /// device next lacks them.
-    in_file: bool,
-    /// What the pack of such a block produced, kept while the pool has room, so that the
-    /// block comes back from this and the checkpoint.
+    /// The block is packed from a checkpoint that is read again (`is_read_again`). While
+    /// the device holds such a block whole, the host makes no copy of it to stay: the
+    /// checkpoint gives the block again when the device next lacks it, whether the pack
+    /// pushes the file's bytes as they are or converts them.
+    read_again: bool,
+    /// What the pack of such a block produced beside the bytes it pushed straight from
+    /// the checkpoint, kept while the pool has room, so that the block comes back from
+    /// this and the checkpoint. Nothing for a block whose pack pushed none: all of it is
+    /// produced, and keeping that would be the copy the block does without.
     packed: Option<Arc<PackedBlock>>,
     /// Where the bytes the block's last pack pushed straight from such a checkpoint lie
     /// in it, until a host copy of the block that stays has been made of that pack.
@@ -548,7 +551,7 @@ impl SharedBlockSlot {
 
     /// Records what a pack of the block showed of where its bytes come from.
     fn note_pack(&mut self, trace: &PackTrace) {
-        self.in_file |= !trace.in_file.is_empty();
+        self.read_again |= trace.is_of_file_read_again();
         self.packed_from = (!trace.in_file.is_empty())
             .then(|| PackedFrom { file: trace.file.clone(), in_file: trace.in_file.clone() });
     }
@@ -570,7 +573,7 @@ impl SharedBlockSlot {
     /// Whether the block stays in its checkpoint while the device holds it whole, with
     /// no host copy. A pool told that memory is to spare keeps the copy.
     fn stays_in_file(&self) -> bool {
-        self.in_file && !HostRamPool::global().high_ram()
+        self.read_again && !HostRamPool::global().high_ram()
     }
 
     #[inline]
@@ -709,7 +712,7 @@ impl SharedHostWeights {
                     evicted_to_disk: false,
                     dirty_host_mutation: false,
                     merge_lost: false,
-                    in_file: false,
+                    read_again: false,
                     packed: None,
                     packed_from: None,
                 })
@@ -1037,7 +1040,7 @@ impl SharedHostWeights {
     fn forget_packs(&self) {
         for block in &self.blocks {
             let mut slot = block.lock().unwrap();
-            slot.in_file = false;
+            slot.read_again = false;
             slot.packed = None;
             slot.packed_from = None;
         }
@@ -1046,7 +1049,8 @@ impl SharedHostWeights {
     /// Records what a pack of block `i` from this host's checkpoint reserved. Returns
     /// whether the block stays in the checkpoint while the device holds it whole: the
     /// host then makes no copy of it to stay, and the caller that packed it for the
-    /// device offers what the pack produced to `keep_produced` instead.
+    /// device offers what the pack produced to `keep_produced` instead, which keeps it
+    /// only beside bytes the pack pushed straight from the file.
     pub(crate) fn note_pack(&self, i: usize, trace: &PackTrace) -> bool {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.note_pack(trace);
@@ -1644,9 +1648,10 @@ impl SharedHostWeights {
     /// is kept, so the buffer is handed over only once another stands in for it.
     ///
     /// A block that stays in its checkpoint (`stays_in_file`) is not kept so when it is
-    /// read for the device to hold (`Keep::Resident`): the file holds those bytes. What
-    /// its pack produced is kept instead, once the buffer holds it, and later requests
-    /// read the checkpoint for the rest. Read for streaming, it is kept like any other.
+    /// read for the device to hold (`Keep::Resident`): the checkpoint gives it again.
+    /// Where its pack pushed bytes straight from the file, what the pack produced beside
+    /// them is kept instead, once the buffer holds it, and later requests read the
+    /// checkpoint for the rest. Read for streaming, it is kept like any other.
     pub(crate) fn staged_slices(
         &self, i: usize, from: usize, to: usize,
         staging: &StagingCache,
@@ -1746,12 +1751,13 @@ impl SharedHostWeights {
         }
         // Only a pack that produced what was asked of it counts as a reload.
         HostRamPool::global().note_reload(reloaded);
-        // A block the device holds from here on and its checkpoint holds as packed is not
-        // copied to stay. What its pack produced is, once this buffer holds all of it.
+        // A block the device holds from here on and its checkpoint gives again is not
+        // copied to stay. What its pack produced beside the bytes it pushed from the
+        // checkpoint is, once this buffer holds all of it.
         let stays_in_file = {
             let mut slot = self.blocks[i].lock().unwrap();
             slot.note_pack(&trace);
-            keep == Keep::Resident && slot.stays_in_file() && !trace.in_file.is_empty()
+            keep == Keep::Resident && slot.stays_in_file() && trace.is_of_file_read_again()
         };
         if stays_in_file && packed.is_none() {
             let produced = trace
@@ -1834,7 +1840,7 @@ impl SharedHostWeights {
             dst_slot.dirty_host_mutation = src_slot.dirty_host_mutation;
             dst_slot.merge_lost = src_slot.merge_lost;
             dst_slot.pieces = src_slot.pieces.clone();
-            dst_slot.in_file = src_slot.in_file;
+            dst_slot.read_again = src_slot.read_again;
             dst_slot.packed = src_slot.packed.clone();
         }
         forked.set_merges_can_be_made_again(self.merges_can_be_made_again.load(Ordering::Acquire));
@@ -3758,6 +3764,168 @@ mod tests {
         assert_eq!(host.blocks_without_room_for_copies(&[(1, 0, len)]), Vec::<usize>::new());
 
         drop((host, watch));
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A block whose pack converts what its checkpoint holds, and pushes none of the
+    /// file's bytes as they are, is given again by a checkpoint on fast storage like a
+    /// block the file holds as packed: while the device holds it whole nothing of it
+    /// stays on the host, from a read or from a load, and it is converted again, to the
+    /// same bytes, each time the device lacks it and for each holder that reads it. It
+    /// keeps an ordinary host copy, made once and shared, where it is streamed, in whole
+    /// or in the parts a partly placed block is read in; where the pool was told memory
+    /// is to spare; where the checkpoint is not on storage confirmed fast; and where its
+    /// bytes come from an adapter. A copy that is kept is held for an admission, given
+    /// up under pressure and converted again after that.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_block_converted_from_its_checkpoint_keeps_no_host_copy_while_the_device_holds_it() {
+        let _device = dinkster_hal::device_test_guard();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let len = 2 << 20;
+        let ckpt = make_temp_ckpt("converted", 4, len, 0x5e);
+        // Every byte of a block is made of the file's: half when it is asked for, half
+        // written in place.
+        fn convert(st: &SafetensorsFile, i: usize, sw: &mut SliceBlobWriter<'_>) -> Result<()> {
+            let raw = st.bytes(&format!("blk.{i}.raw"))?;
+            let (first, second) = raw.split_at(raw.len() / 2);
+            sw.push_made(first.len(), || Ok(first.iter().map(|b| !b).collect::<Vec<u8>>()))?;
+            sw.push_filled(second.len(), |made| {
+                made.iter_mut().zip(second).for_each(|(made, b)| *made = !b);
+                Ok(())
+            })?;
+            Ok(())
+        }
+        let packs = Arc::new(AtomicUsize::new(0));
+        let packs_run = || packs.load(Ordering::Relaxed);
+        let new_host = || {
+            let host = SharedHostWeights::new(&[len; 4]);
+            let packs = Arc::clone(&packs);
+            host.set_disk_repacker(Arc::new(DiskBlockRepacker {
+                stamp: DiskSourceStamp::capture(&ckpt).unwrap(),
+                repack_fn: Box::new(move |st, i, sw| {
+                    packs.fetch_add(1, Ordering::Relaxed);
+                    convert(st, i, sw)
+                }),
+            }));
+            (0..4).for_each(|i| host.set_packed_len(i, len));
+            host
+        };
+        let block = |i: usize| -> Vec<u8> {
+            (0..len).map(|j| !(((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x5e)).collect()
+        };
+        // Reads bytes `from..to` of block `i` with a staging buffer of its own, as an
+        // arena does that comes to the block after other work. Returns the times the
+        // block was converted for it.
+        let read_part = |host: &SharedHostWeights, i: usize, from: usize, to: usize, keep: Keep| -> usize {
+            let (staging, start) = (StagingCache::default(), packs_run());
+            let slices = host.staged_slices(i, from, to, &staging, keep, None).unwrap();
+            let bytes: Vec<u8> = slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect();
+            assert!(bytes == block(i)[from..to], "bytes {from}..{to} of block {i} read with {keep:?}");
+            packs_run() - start
+        };
+        let read = |host: &SharedHostWeights, i: usize, keep: Keep| read_part(host, i, 0, len, keep);
+
+        let fast = OnFastStorage::new();
+        let base = pool.held_bytes();
+        let host = new_host();
+        // The device holds the block after each of these reads: nothing stays, in the
+        // host's count or the pool's, and each read converts the block again.
+        for _ in 0..3 {
+            assert_eq!(read(&host, 0, Keep::Resident), 1);
+            assert_eq!((host.held_host_bytes(), pool.held_bytes()), (0, base));
+        }
+        // Read in part for the device to hold, it is converted for that part.
+        assert_eq!(read_part(&host, 0, len / 4, len / 2 + 4096, Keep::Resident), 1);
+        assert_eq!((host.held_host_bytes(), pool.held_bytes()), (0, base));
+        // No copy is made of it side by side with others, whatever room the pool has,
+        // and there is nothing of it to give up.
+        assert_eq!(host.blocks_without_room_for_copies(&[(0, 0, len)]), vec![0]);
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 0);
+        // Another holder of the same weights knows as much before it has read the block,
+        // converts the block for itself and keeps nothing either.
+        let fork = host.fork_independent().unwrap();
+        assert_eq!(fork.blocks_without_room_for_copies(&[(0, 0, len)]), vec![0]);
+        assert_eq!(read(&fork, 0, Keep::Resident), 1);
+        assert_eq!((fork.held_host_bytes(), pool.held_bytes()), (0, base));
+        drop(fork);
+
+        // A load that packed the block for the device leaves nothing of it either.
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let mut blob = vec![0u8; len];
+        let mut sw = SliceBlobWriter::new(&mut blob);
+        sw.reads_from(watch.mapped_addresses(), is_read_again(&watch));
+        convert(&watch, 1, &mut sw).unwrap();
+        let trace = sw.take_trace();
+        drop(sw);
+        assert!(blob == block(1));
+        assert!(host.note_pack(1, &trace), "a block a load converted counts as one to copy");
+        host.keep_produced(1, &blob, &trace);
+        assert_eq!((host.held_host_bytes(), pool.held_bytes()), (0, base));
+        assert_eq!(host.blocks_without_room_for_copies(&[(1, 0, len)]), vec![1]);
+
+        // Read for streaming, the block is converted once more and stays, and every read
+        // after that is of the copy, by this holder and by another, with one copy held.
+        assert_eq!((read(&host, 0, Keep::Streamed), host.held_host_bytes()), (1, len));
+        assert_eq!((read(&host, 0, Keep::Streamed), read(&host, 0, Keep::Resident)), (0, 0));
+        let fork = host.fork_independent().unwrap();
+        assert_eq!((read(&fork, 0, Keep::Streamed), read(&fork, 0, Keep::Resident)), (0, 0));
+        assert_eq!(pool.held_bytes() - base, len);
+        drop(fork);
+        // A block the device holds part of is read in parts: what the device holds, and
+        // the rest for streaming. It stays once the streamed part has made it whole.
+        let staging = StagingCache::default();
+        for (from, to, keep) in [(0, len / 2, Keep::Resident), (len / 2, len, Keep::Streamed)] {
+            assert_eq!(host.held_host_bytes(), len);
+            let slices = host.staged_slices(1, from, to, &staging, keep, None).unwrap();
+            let bytes: Vec<u8> = slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect();
+            assert!(bytes == block(1)[from..to], "bytes {from}..{to} of a partly placed block");
+        }
+        drop(staging);
+        assert_eq!((host.held_host_bytes(), read(&host, 1, Keep::Streamed)), (2 * len, 0));
+
+        // The copies that stay are held for an admission that counts on them, given up
+        // when memory is asked back, and made again by converting the checkpoint.
+        let owner: Arc<dyn dinkster_hal::HostWeightOwner> = host.clone();
+        let mut hold = dinkster_hal::HostWeightHold::default();
+        assert_eq!(hold.protect(&owner), 2 * len);
+        assert_eq!((host.evict_host_to_disk(usize::MAX), host.held_host_bytes()), (0, 2 * len));
+        drop((hold, owner));
+        assert_eq!(host.evict_host_to_disk(usize::MAX), 2 * len);
+        assert_eq!((host.held_host_bytes(), pool.held_bytes()), (0, base));
+        assert_eq!((read(&host, 1, Keep::Streamed), host.held_host_bytes()), (1, len));
+        assert_eq!(read(&host, 1, Keep::Resident), 0);
+
+        // A pool told that memory is to spare keeps the copy of a block the device holds.
+        pool.set_high_ram(true);
+        assert_eq!(host.blocks_without_room_for_copies(&[(0, 0, len)]), Vec::<usize>::new());
+        assert_eq!((read(&host, 2, Keep::Resident), host.held_host_bytes()), (1, 2 * len));
+        assert_eq!(read(&host, 2, Keep::Resident), 0);
+        pool.set_high_ram(false);
+        // Bytes an adapter packs are not the checkpoint's to give again: such a block
+        // keeps its copy.
+        host.set_adapter_repacker(Box::new(move |_, sw| {
+            sw.push_aligned(&vec![0xa7; len]);
+            Ok(())
+        }));
+        let staging = StagingCache::default();
+        let slices = host.staged_slices(3, 0, len, &staging, Keep::Resident, None).unwrap();
+        assert!(slices.iter().flat_map(|s| s.as_slice().iter().copied()).eq(vec![0xa7; len]));
+        drop((slices, staging));
+        assert_eq!(host.blocks_without_room_for_copies(&[(0, 0, len)]), Vec::<usize>::new());
+        drop((host, fast));
+        assert_eq!(pool.held_bytes(), base);
+
+        // So does a checkpoint that is not on storage confirmed fast.
+        let host = new_host();
+        assert_eq!((read(&host, 0, Keep::Resident), host.held_host_bytes()), (1, len));
+        assert_eq!(read(&host, 0, Keep::Resident), 0);
+        assert_eq!(host.blocks_without_room_for_copies(&[(1, 0, len)]), Vec::<usize>::new());
+
+        drop((host, watch));
+        assert_eq!(pool.held_bytes(), base);
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }

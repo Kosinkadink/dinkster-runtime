@@ -1743,10 +1743,12 @@ impl BlockStreamer {
                     // processes or mapped checkpoint pages consumed RAM since the grant
                     // was issued.
                     //
-                    // A block the device holds whole that was packed with bytes straight
-                    // from a checkpoint that is read again comes back from there: no copy
-                    // is made of what the file holds, and only what the pack produced
-                    // stays. A block that is streamed keeps its copy like any other.
+                    // A block the device holds whole that was packed from a checkpoint
+                    // that is read again comes back from there, and no copy of it is
+                    // made. Where its pack pushed bytes straight from the file, what the
+                    // pack produced beside them stays; a block whose pack converted all
+                    // of it leaves nothing. A block that is streamed keeps its copy like
+                    // any other.
                     if arena.shared_host().note_pack(i, &trace) && placed[i].0 >= len {
                         arena.shared_host().keep_produced(i, &buf.as_slice()[..len], &trace);
                     } else if arena.shared_host().try_charge_retention() {
