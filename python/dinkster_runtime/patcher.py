@@ -5753,8 +5753,11 @@ def managed_grant(
     call may load, and `ranks` how many devices it may be assigned.
 
     A caller that plans for a grant describes each stream the sampler runs exactly, by
-    the `shape` and `dtype` of its text as the caller holds it, never by stored bytes.
-    Copies Python makes of a stream before the runtime reads it go in `extra`.
+    the `shape` and `dtype` of its text as the caller holds it, never by stored bytes,
+    with `tags` (the rows it passes a tag for) and `latents` (the values of each guide
+    and reference latent it passes). A sampling call under the grant is refused when
+    the prompts it hands over are not those streams. Copies Python makes of a stream
+    before the runtime reads it go in `extra`.
 
     A call that samples names the sample it draws, and its grant lets it draw no other:
     `schedule`, and `latent`, the shape of the latent it starts from. That is the shape

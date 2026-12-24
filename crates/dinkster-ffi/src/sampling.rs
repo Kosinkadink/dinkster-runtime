@@ -1,5 +1,6 @@
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, managed::conditioning_copied,
+    assigned_backends, cstr_to_str, diffusion_handle, host_admission::ConditioningStream,
+    managed::{conditioning_copied, ensure_declared_conditioning},
     parse_window_spec, set_err, window_layers, DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
@@ -44,7 +45,7 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     backend: &DkBackendHandle,
 ) -> i32 {
     // A managed handle is refused before the backend is claimed for loads without a grant.
-    let added = handle.execution.ungranted_engine().and_then(|engine| {
+    let added = handle.execution.run_ungranted().and_then(|engine| {
         engine.add_replica(crate::ungranted_backend(backend)?.clone())
     });
     match added {
@@ -93,6 +94,26 @@ pub(crate) fn prompt_host_bytes(text: usize, tags: usize, latents: &[usize]) -> 
     values
         .checked_mul(size_of::<f32>())?
         .checked_add(tags.checked_mul(size_of::<i64>())?)
+}
+
+/// What `imported` copies of `prompt` and the frame guides that go with it, from the
+/// lengths the caller gives. Nothing of the prompt is read.
+unsafe fn copied_of(prompt: &DkH3Prompt, guides: &[DkFrameGuide]) -> Result<ConditioningStream> {
+    ensure!(
+        (prompt.image_count == 0 || !prompt.images.is_null())
+            && (prompt.audio_count == 0 || !prompt.audio.is_null()),
+        "Missing MiniMax reference latents"
+    );
+    let mut latents: Vec<usize> = guides.iter().map(|guide| guide.len).collect();
+    if prompt.image_count != 0 {
+        let images = std::slice::from_raw_parts(prompt.images, prompt.image_count);
+        latents.extend(images.iter().map(|image| image.len));
+    }
+    if prompt.audio_count != 0 {
+        let clips = std::slice::from_raw_parts(prompt.audio, prompt.audio_count);
+        latents.extend(clips.iter().map(|clip| clip.len));
+    }
+    Ok(ConditioningStream::new(prompt.len, prompt.tag_count, latents))
 }
 
 /// Whether a call copies its negative prompt. A call under a grant copies it when the
@@ -505,7 +526,7 @@ unsafe fn sample_conditioned_av(
         let granted = granted?;
         let name = cstr_to_str(sampler)?;
         let latent = SampledLatent::VideoAudio { video: [frames, height, width], audio_steps: audio_frames };
-        let call = h.execution.sample(&granted, steps, name, latent)?;
+        let call = h.execution.run_sample(&granted, steps, name, latent)?;
         let running = call.running.as_ref();
         ensure!(
             call.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
@@ -612,12 +633,22 @@ unsafe fn sample_conditioned_av(
             ensure!(!guides.is_null(), "Missing frame guides");
             std::slice::from_raw_parts(guides, guide_count)
         };
+        // The prompts have to be the conditioning the grant declared, before one is copied.
+        let with_negative = copies_negative(running.is_some(), !negative.is_null(), cfg);
+        if running.is_some() {
+            let mut handed = vec![copied_of(positive, guides)?];
+            if with_negative {
+                let negative = negative.as_ref().context("Missing negative prompt")?;
+                handed.push(copied_of(negative, &[])?);
+            }
+            ensure_declared_conditioning(running, &handed)?;
+        }
         // The grant's admission counts the copies of each prompt until they are made, and
         // again once this call lets them go.
         let latent = [frames, height, width];
         let mut pos = imported(positive, guides, dim, seed, latent)?;
         let _positive = conditioning_copied(running, &pos);
-        let mut neg = if copies_negative(running.is_some(), !negative.is_null(), cfg) {
+        let mut neg = if with_negative {
             let negative = negative.as_ref().context("Missing negative prompt")?;
             Some(imported(negative, &[], dim, seed, latent)?)
         } else {
@@ -900,7 +931,7 @@ mod conditioning_tests {
                 &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
             );
             assert!(!direct.is_null(), "{}", said());
-            let dim = (*direct).execution.ungranted_engine().unwrap().context_dim();
+            let dim = (*direct).execution.run_ungranted().unwrap().context_dim();
             let text = |rows: usize, scale: f32| -> Vec<f32> {
                 (0..rows * dim).map(|i| scale * ((i % 97) as f32 / 97.0 - 0.5)).collect()
             };

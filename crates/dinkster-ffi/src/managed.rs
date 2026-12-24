@@ -34,7 +34,9 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
-use crate::host_admission::{admit, live_owners, AdmissionSpec, CopiedConditioning, DkHostAdmission};
+use crate::host_admission::{
+    admit, live_owners, AdmissionSpec, ConditioningStream, CopiedConditioning, DkHostAdmission,
+};
 use crate::{
     cstr_to_str, into_handle, load_audio_vae, load_qwen3vl, load_vae, load_video_vae,
     resize_budget, set_err, DkBackendHandle, DkDiffusionHandle, DkMiniMaxAudioVaeHandle,
@@ -63,6 +65,9 @@ use std::thread::{self, ThreadId};
 struct Grant {
     core: Arc<ManagedGrant>,
     admission: DkHostAdmission,
+    /// The conditioning streams the admission counted, in the order a sampler copies
+    /// them.
+    streams: Vec<ConditioningStream>,
 }
 
 fn grants() -> &'static Mutex<HashMap<u64, Arc<Grant>>> {
@@ -234,7 +239,7 @@ impl<T> Execution<T> {
     /// others are, and to have declared the sample (`ManagedGrant::authorize_sample`).
     /// Both are checked before a hint or a prompt is copied for the call. A handle the
     /// ungranted API loaded samples what it is asked.
-    pub(crate) fn sample(
+    pub(crate) fn run_sample(
         &mut self,
         ranks: &[usize],
         steps: usize,
@@ -301,9 +306,10 @@ impl<T> Execution<T> {
 }
 
 impl Execution<UniversalMultiGpuEngine> {
-    /// The engine of a handle the ungranted API loaded, for a call that carries no
-    /// grant. A managed handle refuses: its engine runs only for a call it has started.
-    pub(crate) fn ungranted_engine(&mut self) -> Result<&mut UniversalMultiGpuEngine> {
+    /// Starts a call that carries no grant and lends it the engine, which only a handle
+    /// the ungranted API loaded does (`direct`). A managed handle refuses: its engine
+    /// runs only for a call that bound a grant.
+    pub(crate) fn run_ungranted(&mut self) -> Result<&mut UniversalMultiGpuEngine> {
         match &mut self.0 {
             Kept::Ungranted(engine) => {
                 Self::direct()?;
@@ -373,7 +379,10 @@ struct GrantSpec {
 /// draw no other: its `schedule`, which the admission reads as well, and `latent`, the
 /// shape of the latent it starts from. That is the shape of the tensor for an image
 /// (`[1, channels, height, width]`) or the shape of each stream by role for MiniMax H3
-/// (`{"video": [1, 24, frames, height, width], "audio": [1, 32, 2, steps]}`).
+/// (`{"video": [1, 24, frames, height, width], "audio": [1, 32, 2, steps]}`). The
+/// prompts it hands its sampler have to be the `conditioning` the admission counted:
+/// the values of each stream's text, the rows it passes a tag for and the values of each
+/// latent passed with it, for the positive and, when the CFG is not one, the negative.
 #[no_mangle]
 pub unsafe extern "C" fn dk_managed_grant_open(
     spec: *const c_char,
@@ -388,11 +397,12 @@ pub unsafe extern "C" fn dk_managed_grant_open(
         let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
         // The schedule the admission reserves rows for is also what the call may sample.
         let sample = DeclaredSample { schedule: spec.schedule.clone(), latent };
+        let streams = spec.declared_streams()?;
         let (admission, sizes) =
             admit(&spec, live_owners(owners, count), live_owners(factors, factor_count))?;
         let core = Arc::new(ManagedGrant::new(spec.weights, spec.ranks).sampling(sample));
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission }));
+        grants().lock().unwrap().insert(number, Arc::new(Grant { core, admission, streams }));
         Ok((number, sizes))
     })();
     match opened {
@@ -475,13 +485,39 @@ pub(crate) fn conditioning_copied(
     running: Option<&Running>,
     stream: &DiffusionConditioning,
 ) -> Option<CopiedConditioning> {
-    let running = running?;
-    let grants = grants().lock().unwrap();
-    let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
+    let grant = granted(running?)?;
     let held = grant.admission.conditioning_copied(&stream.host_copies());
     // What a model makes of the stream on its first pass is held from the moment it is made.
     stream.report_host_copies_to(held.listener());
     Some(held)
+}
+
+/// The grant a call runs under, with its admission. It is found for as long as the call
+/// runs, also while the grant is being closed.
+fn granted(running: &Running) -> Option<Arc<Grant>> {
+    let grants = grants().lock().unwrap();
+    grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant())).cloned()
+}
+
+/// Checks that the prompts a sampling call hands its sampler are the conditioning its
+/// grant declared: `handed` is what the sampler would copy of the positive, then of the
+/// negative when it runs one. The grant's admission counted the declared streams and
+/// nothing else, so a prompt with more or less text, other tags or other latents is
+/// refused here, before any of it is copied, and so is any prompt under a grant whose
+/// call declared no conditioning. A call on a handle the ungranted API loaded has no
+/// declaration to keep to.
+pub(crate) fn ensure_declared_conditioning(
+    running: Option<&Running>,
+    handed: &[ConditioningStream],
+) -> Result<()> {
+    let Some(running) = running else { return Ok(()) };
+    let grant = granted(running).context("The call's grant has no admission")?;
+    ensure!(
+        grant.streams == handed,
+        "The call declared conditioning of {:?} and hands its sampler {handed:?}",
+        grant.streams
+    );
+    Ok(())
 }
 
 unsafe fn granted_backends(
@@ -984,7 +1020,7 @@ mod tests {
         // Each sample is a call of its own, with its grant bound for it.
         let draw = |(grant, handle): &mut (Arc<ManagedGrant>, Execution), steps, sampler, latent| {
             handle.bind(grant)?;
-            handle.sample(&[0], steps, sampler, latent).map(|call| call.running)
+            handle.run_sample(&[0], steps, sampler, latent).map(|call| call.running)
         };
 
         let (number, mut flux) =
@@ -1014,7 +1050,7 @@ mod tests {
         dk_managed_grant_close(number);
 
         let mut ungranted = Execution::default();
-        assert!(ungranted.sample(&[0], 30, "heun", image(1, 1)).unwrap().running.is_none());
+        assert!(ungranted.run_sample(&[0], 30, "heun", image(1, 1)).unwrap().running.is_none());
     }
 
     /// Two callers share a model, each with its own grant. Whichever binds last, each
@@ -1195,6 +1231,75 @@ mod tests {
         drop((held, positive, call));
         dk_managed_grant_close(unguided);
         assert_eq!(counted(), (0, 0));
+    }
+
+    /// A managed sampling call hands its sampler the conditioning its call declared:
+    /// the same text, tags and latents for the positive, and for the negative when the
+    /// CFG runs one. More and less of any of them are refused, as are a negative the
+    /// call did not declare, a missing one it did, and any prompt for a call that
+    /// declared no conditioning. A call on a handle the ungranted API loaded hands over
+    /// what it likes.
+    #[test]
+    fn a_managed_sampling_call_hands_over_the_conditioning_its_call_declared() {
+        let _turn = dinkster_hal::device_test_guard();
+        let open = |conditioning: &str| {
+            let spec = format!(r#"{{"weights": []{conditioning}}}"#);
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            number
+        };
+        let stream = |text, tags, latents: &[usize]| ConditioningStream::new(text, tags, latents.to_vec());
+        let handed = |grant: u64, streams: &[ConditioningStream]| {
+            let call = run(grant).unwrap();
+            ensure_declared_conditioning(Some(&call), streams).map_err(|error| error.to_string())
+        };
+        let (positive, negative) = (stream(6, 2, &[8, 4]), stream(21, 0, &[]));
+
+        let guided = open(
+            r#", "conditioning": {"cfg": 3.5,
+                "positive": {"shape": [2, 3], "tags": 2, "latents": [8, 4]},
+                "negative": {"shape": [1, 21]}}"#,
+        );
+        handed(guided, &[positive.clone(), negative.clone()]).unwrap();
+        // The latents are the same ones in whatever order the prompt carries them.
+        handed(guided, &[stream(6, 2, &[4, 8]), negative.clone()]).unwrap();
+        for other in [
+            stream(9, 2, &[8, 4]),
+            stream(3, 2, &[8, 4]),
+            stream(6, 0, &[8, 4]),
+            stream(6, 2, &[8]),
+            stream(6, 2, &[8, 4, 4]),
+            stream(6, 2, &[8, 5]),
+        ] {
+            let said = handed(guided, &[other.clone(), negative.clone()]).unwrap_err();
+            assert!(
+                said.contains(&format!("{positive:?}")) && said.contains(&format!("{other:?}")),
+                "{said}"
+            );
+        }
+        assert!(handed(guided, &[positive.clone(), stream(22, 0, &[])]).is_err());
+        assert!(handed(guided, std::slice::from_ref(&positive)).is_err());
+        assert!(handed(guided, &[negative.clone(), positive.clone()]).is_err());
+        dk_managed_grant_close(guided);
+
+        // At a CFG of one the call declared the positive alone.
+        let unguided = open(
+            r#", "conditioning": {"cfg": 1.0,
+                "positive": {"shape": [2, 3], "tags": 2, "latents": [8, 4]},
+                "negative": {"shape": [1, 21]}}"#,
+        );
+        handed(unguided, std::slice::from_ref(&positive)).unwrap();
+        assert!(handed(unguided, &[positive.clone(), negative.clone()]).is_err());
+        dk_managed_grant_close(unguided);
+
+        let silent = open("");
+        let undeclared = handed(silent, std::slice::from_ref(&positive)).unwrap_err();
+        assert!(undeclared.contains("declared conditioning of []"), "{undeclared}");
+        dk_managed_grant_close(silent);
+
+        ensure_declared_conditioning(None, &[stream(1, 1, &[1])]).unwrap();
     }
 
     /// An encoder's vision tower is a part only prompts with images use. A call that

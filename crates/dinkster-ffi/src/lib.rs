@@ -3521,7 +3521,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let engine = &*(*h).execution.ungranted_engine()?;
+        let engine = &*(*h).execution.run_ungranted()?;
         let mode = MultiGpuDiffusionMode::parse(mode_s)?;
         // Keep each prompt's BF16 projection shapes stable. Combining rows changes
         // rounding through the transformer, even with identical text in both lanes.

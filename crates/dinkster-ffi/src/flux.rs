@@ -7,7 +7,8 @@
 use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, into_handle,
-    managed::{conditioning_copied, Execution},
+    host_admission::ConditioningStream,
+    managed::{conditioning_copied, ensure_declared_conditioning, Execution},
     set_err, ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle,
     DkWeightOwners,
 };
@@ -144,7 +145,7 @@ unsafe fn sample(
             let granted = granted?;
             let name = cstr_to_str(sampler)?;
             let sampled = SampledLatent::Image { height, width };
-            let call = h.execution.sample(&granted, steps, name, sampled)?;
+            let call = h.execution.run_sample(&granted, steps, name, sampled)?;
             let running = call.running.as_ref();
             ensure!(
                 call.engine.family_kind() == DiffusionFamilyKind::Flux1,
@@ -182,6 +183,18 @@ unsafe fn sample(
                 "Invalid latent output buffer"
             );
             let dim = call.engine.context_dim();
+            // The prompts have to be the conditioning the grant declared, before one is
+            // copied.
+            if running.is_some() {
+                let text = |prompt: &DkFluxPrompt| {
+                    ConditioningStream::new(prompt.text_len, 0, Vec::new())
+                };
+                let mut handed = vec![text(positive)];
+                if crate::sampling::runs_negative(cfg) {
+                    handed.push(text(negative.as_ref().context("Missing negative prompt")?));
+                }
+                ensure_declared_conditioning(running, &handed)?;
+            }
             // The grant's admission counts each text copy until it is made, and again
             // once this call lets it go.
             let pos = conditioning(positive, dim)?;
