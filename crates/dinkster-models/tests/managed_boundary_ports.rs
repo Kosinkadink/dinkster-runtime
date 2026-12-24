@@ -115,11 +115,14 @@ impl Checkpoint {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
+        let salt = name
+            .bytes()
+            .fold(0u64, |sum, b| sum.wrapping_mul(131).wrapping_add(b as u64));
         let blocks: Vec<Vec<u8>> = block_bytes
             .iter()
             .enumerate()
             .map(|(i, &len)| {
-                let mut state = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1) | 1;
+                let mut state = (0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1) ^ salt) | 1;
                 (0..len)
                     .map(|_| {
                         state ^= state << 13;
@@ -189,10 +192,39 @@ fn expected_forward(
     x: &[f32],
     time: f32,
 ) -> Vec<f32> {
+    let steps: Vec<(f32, f32)> = blocks.iter().map(|block| block_step(block)).collect();
+    expected_steps(&steps, skips, x, time)
+}
+
+/// The same with an adapter over the blocks: each adapter block moves its block's step.
+fn expected_adapted(
+    blocks: &[Vec<u8>],
+    adapter: &[Vec<u8>],
+    skips: &[(usize, usize)],
+    x: &[f32],
+    time: f32,
+) -> Vec<f32> {
+    let steps: Vec<(f32, f32)> = blocks
+        .iter()
+        .zip(adapter)
+        .map(|(block, adapter)| {
+            let (scale, bias) = block_step(block);
+            let (by, shift) = block_step(adapter);
+            (scale + (by - 1.0), bias + shift)
+        })
+        .collect();
+    expected_steps(&steps, skips, x, time)
+}
+
+fn expected_steps(
+    steps: &[(f32, f32)],
+    skips: &[(usize, usize)],
+    x: &[f32],
+    time: f32,
+) -> Vec<f32> {
     let mut x = x.to_vec();
     let mut saved: Vec<(usize, Vec<f32>)> = Vec::new();
-    for (i, block) in blocks.iter().enumerate() {
-        let (scale, bias) = block_step(block);
+    for (i, &(scale, bias)) in steps.iter().enumerate() {
         for v in &mut x {
             *v = *v * scale + bias * time;
         }
@@ -223,6 +255,8 @@ enum Fault {
 struct SyntheticPort {
     backend: Arc<CudaBackend>,
     streamer: BlockStreamer,
+    /// Adapter weights of the given block sizes, one adapter block for each block.
+    adapter: Option<(BlockStreamer, Vec<usize>)>,
     scratch: ManagedWorkspace,
     block_bytes: Vec<usize>,
     skips: Vec<(usize, usize)>,
@@ -257,6 +291,7 @@ impl SyntheticPort {
         Ok(Self {
             backend: Arc::clone(backend),
             streamer,
+            adapter: None,
             scratch: ManagedWorkspace::new(backend),
             block_bytes,
             skips: skips.to_vec(),
@@ -265,6 +300,26 @@ impl SyntheticPort {
             layout_taken: None,
             cancel_after: None,
         })
+    }
+
+    /// Puts the adapter in `checkpoint` over this port's blocks.
+    fn with_adapter(mut self, checkpoint: &Checkpoint, key: &str) -> Result<Self> {
+        let lens: Vec<usize> = checkpoint.blocks.iter().map(Vec::len).collect();
+        ensure!(lens.len() == self.block_bytes.len());
+        ensure!(lens.iter().zip(&self.block_bytes).all(|(a, b)| a <= b));
+        let (_, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            &self.backend,
+            &checkpoint.path,
+            key,
+            &lens,
+            0,
+            |archive, i, sink| {
+                sink.push_aligned(archive.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        )?;
+        self.adapter = Some((streamer, lens));
+        Ok(self)
     }
 
     /// The most skip tensors alive at once.
@@ -320,6 +375,28 @@ impl SyntheticPort {
         let mut saved: Vec<(usize, usize)> = Vec::new();
         let mut x = x.to_vec();
         let mut read = vec![0u8; staging];
+        // What the adapter adds to each block's step, read from where the runtime
+        // placed the adapter's weights.
+        let mut moves = vec![(0f32, 0f32); self.block_bytes.len()];
+        if let Some((adapter, lens)) = &mut self.adapter {
+            let scratch = &self.scratch;
+            adapter.run_all(None, |i, block, backend| {
+                unsafe {
+                    dinkster_hal::d2d_copy_async(
+                        scratch.ptr_offset(0),
+                        block,
+                        lens[i],
+                        backend.compute_stream(),
+                    )?;
+                }
+                backend.sync_compute()?;
+                scratch.copy_to_host_async(0, &mut read[..lens[i]], backend.compute_stream())?;
+                backend.sync_compute()?;
+                let (by, shift) = block_step(&read[..lens[i]]);
+                moves[i] = (by - 1.0, shift);
+                Ok(())
+            })?;
+        }
         let (scratch, lens, skips, cancel_after) = (
             &self.scratch,
             &self.block_bytes,
@@ -344,6 +421,7 @@ impl SyntheticPort {
             scratch.copy_to_host_async(0, &mut read[..lens[i]], backend.compute_stream())?;
             backend.sync_compute()?;
             let (scale, bias) = block_step(&read[..lens[i]]);
+            let (scale, bias) = (scale + moves[i].0, bias + moves[i].1);
             for v in &mut x {
                 *v = *v * scale + bias * time;
             }
@@ -415,6 +493,11 @@ impl SyntheticPort {
     fn owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
         self.streamer
             .host_weight_owners()
+            .chain(
+                self.adapter
+                    .iter()
+                    .flat_map(|(adapter, _)| adapter.host_weight_owners()),
+            )
             .map(|owner| owner as Arc<dyn HostWeightOwner>)
             .collect()
     }
@@ -429,10 +512,18 @@ impl ParkableStage for SyntheticPort {
     }
     fn park_to_host(&mut self) -> Result<usize> {
         self.scratch.release()?;
-        self.streamer.park_to_pinned_host()
+        let mut parked = self.streamer.park_to_pinned_host()?;
+        if let Some((adapter, _)) = &mut self.adapter {
+            parked += adapter.park_to_pinned_host()?;
+        }
+        Ok(parked)
     }
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
-        self.streamer.resume_from_pinned_host(headroom_bytes)
+        let mut resumed = self.streamer.resume_from_pinned_host(headroom_bytes)?;
+        if let Some((adapter, _)) = &mut self.adapter {
+            resumed += adapter.resume_from_pinned_host(headroom_bytes)?;
+        }
+        Ok(resumed)
     }
 }
 
@@ -482,7 +573,13 @@ macro_rules! synthetic_model_contract {
             self.port().block_bytes.len()
         }
         fn mapped_vmm_bytes(&self) -> usize {
-            self.port().streamer.mapped_vmm_bytes() + self.port().scratch.mapped_bytes()
+            let port = self.port();
+            port.streamer.mapped_vmm_bytes()
+                + port.scratch.mapped_bytes()
+                + port
+                    .adapter
+                    .as_ref()
+                    .map_or(0, |(adapter, _)| adapter.mapped_vmm_bytes())
         }
         fn attach_adapter_hooks(&mut self, _: Vec<AdapterHookSpec>) -> Result<usize> {
             bail!("the synthetic port takes no adapter hooks")
@@ -998,6 +1095,140 @@ fn valid_port_with_skip_connections_computes_the_same_in_each_layout_the_device_
     let before = held(&backend);
     port.forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)
         .expect_err("a pass ran in less device memory than its smallest layout needs");
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+/// Host bytes the distinct owners among `owners` hold.
+fn owned_once(owners: &[Arc<dyn HostWeightOwner>]) -> usize {
+    let mut seen: Vec<*const ()> = Vec::new();
+    owners
+        .iter()
+        .filter(|owner| {
+            let at = Arc::as_ptr(owner).cast::<()>();
+            !seen.contains(&at) && {
+                seen.push(at);
+                true
+            }
+        })
+        .map(|owner| owner.held_host_bytes())
+        .sum()
+}
+
+#[test]
+fn valid_port_with_an_adapter_shares_its_base_weights_and_leaves_them_as_they_were() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let base = Checkpoint::write("shared-base", &UNEVEN);
+    let adapter = Checkpoint::write("adapter", &[MIB / 4; 5]);
+    let backend = cpu(64 * MIB);
+    let host = HostRamPool::global();
+    let before = held(&backend);
+    let mut grant = managed::admit(&backend, base.weight_bytes() + adapter.weight_bytes());
+    let x = latent();
+    let cond = DiffusionConditioning::default();
+    let expected_plain = expected_forward(&base.blocks, &[], &x, 0.75);
+    let expected_with = expected_adapted(&base.blocks, &adapter.blocks, &[], &x, 0.75);
+    assert_ne!(expected_plain, expected_with);
+
+    let mut plain = SyntheticPort::load(&backend, &base, "valid.shared", &[], Fault::None)?;
+    let base_held = host.stats().held_host_bytes - before.host;
+    assert!(base_held >= base.weight_bytes());
+
+    // A second port on the same weights, with an adapter of its own over them.
+    let mut adapted = SyntheticPort::load(&backend, &base, "valid.shared", &[], Fault::None)?
+        .with_adapter(&adapter, "valid.adapter")?;
+    let adapter_held = host.stats().held_host_bytes - before.host - base_held;
+    assert!(
+        (adapter.weight_bytes()..base.weight_bytes()).contains(&adapter_held),
+        "the second port added {adapter_held} host bytes for an adapter of {} over weights of {} that were loaded already",
+        adapter.weight_bytes(),
+        base.weight_bytes()
+    );
+    // Whoever adds up the two ports' owners counts the shared weights once.
+    let owners: Vec<_> = plain.owners().into_iter().chain(adapted.owners()).collect();
+    assert_eq!(owned_once(&owners), base_held + adapter_held);
+    drop(owners);
+
+    let run = |port: &mut SyntheticPort| {
+        port.forward_raw_host_f32(&x, SHAPE, &[0.75], &cond, (0.0, 0.0), None)
+    };
+    assert_eq!(run(&mut plain)?, expected_plain);
+    assert_eq!(run(&mut adapted)?, expected_with);
+    // The adapter moved nothing in the weights the two ports share.
+    assert_eq!(run(&mut plain)?, expected_plain);
+
+    // The adapter's bytes go with its port, and the shared weights stay for the other.
+    drop(adapted);
+    assert_eq!(host.stats().held_host_bytes - before.host, base_held);
+    assert_eq!(run(&mut plain)?, expected_plain);
+    drop(plain);
+    grant.end();
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+#[test]
+fn valid_port_cancelled_mid_pass_leaves_nothing_behind_and_runs_again_after_a_reload() -> Result<()>
+{
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("cancel", &SKIP_BLOCKS);
+    let x: Vec<f32> = (0..WIDE.numel())
+        .map(|i| (i as f32 * 0.011).cos())
+        .collect();
+    let expected = expected_forward(&checkpoint.blocks, &SKIPS, &x, 0.5);
+    let cond = DiffusionConditioning::default();
+    // Room for the layout that keeps skips on the host only, so the pass is cancelled
+    // while it holds host scratch as well as device scratch.
+    let backend = cpu(4 * MIB);
+    let before = held(&backend);
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut port = SyntheticPort::load(&backend, &checkpoint, "valid.cancel", &SKIPS, Fault::None)?;
+    let loaded = held(&backend);
+
+    // Cancelled at the fourth block, with three skips alive.
+    port.cancel_after = Some(3);
+    let error = port
+        .forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)
+        .expect_err("a cancelled pass returned a result");
+    assert!(
+        format!("{error:#}").to_lowercase().contains("cancel"),
+        "{error:#}"
+    );
+    assert_eq!(port.layout_taken, Some(1));
+    backend.clear_cancel();
+    let cancelled = held(&backend);
+    assert_eq!(
+        cancelled.host, loaded.host,
+        "host scratch outlived the pass"
+    );
+    assert_eq!(cancelled.host_required, loaded.host_required);
+    assert_eq!(
+        cancelled.device[PoolUse::Unclassified as usize],
+        loaded.device[PoolUse::Unclassified as usize]
+    );
+
+    // The same port runs the next call, and a fresh load after it computes the same.
+    port.cancel_after = None;
+    let again = port.forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)?;
+    assert!(again == expected, "the pass after a cancelled one differs");
+    drop(port);
+    grant.end();
+    assert_eq!(held(&backend), before, "unloading after a cancelled pass");
+
+    let mut grant = managed::admit(&backend, checkpoint.weight_bytes());
+    let mut port = SyntheticPort::load(&backend, &checkpoint, "valid.cancel", &SKIPS, Fault::None)?;
+    assert_eq!(
+        held(&backend),
+        loaded,
+        "a reload holds what the first load held"
+    );
+    let reloaded = port.forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)?;
+    assert!(
+        reloaded == expected,
+        "the reloaded port computes something else"
+    );
+    drop(port);
+    grant.end();
     assert_eq!(held(&backend), before);
     Ok(())
 }
