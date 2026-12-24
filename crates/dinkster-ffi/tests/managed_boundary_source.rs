@@ -977,6 +977,81 @@ fn every_export_that_opens_weights_is_called_by_the_acceptance_tests() {
     );
 }
 
+/// The exports a table of `acceptance` names: the `dk_` names between the table's
+/// declaration and its end.
+fn table(acceptance: &str, name: &str) -> BTreeSet<String> {
+    let start = acceptance
+        .find(&format!("const {name}:"))
+        .unwrap_or_else(|| panic!("the acceptance tests have no table {name}"));
+    let body = &acceptance[start..];
+    let body = &body[..body.find("];").expect("a table ends")];
+    body.split("\"dk_")
+        .skip(1)
+        .map(|rest| format!("dk_{}", &rest[..rest.find('"').expect("a name ends")]))
+        .collect()
+}
+
+/// The whole inventory of exports that open weights, in two kinds that are judged
+/// differently and never as each other. An export that takes a grant number is a managed
+/// path: the acceptance tests call it with numbers that authorize nothing. An export
+/// that takes none is a legacy path of a family that is not ported: the acceptance tests
+/// call it on devices under managed execution, where it has to refuse. What an export's
+/// signature says is only how it is sorted here; whether it checks is seen by calling it.
+#[test]
+fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_one() {
+    let path = workspace().join("crates/dinkster-ffi/tests/managed_acceptance.rs");
+    let acceptance = fs::read_to_string(&path).unwrap();
+    let judged = |tables: &[&str]| -> BTreeSet<String> {
+        tables
+            .iter()
+            .flat_map(|name| table(&acceptance, name))
+            .collect()
+    };
+    let exports = census().weight_loading_exports();
+    let of_kind = |managed: bool| -> BTreeSet<String> {
+        exports
+            .iter()
+            .filter(|(.., admitted)| *admitted == managed)
+            .map(|(name, ..)| name.clone())
+            .collect()
+    };
+    assert_eq!(
+        of_kind(true),
+        judged(&["LOADS_UNDER_A_GRANT"]),
+        "exports that take a grant number, against those judged as managed paths"
+    );
+    assert_eq!(
+        of_kind(false),
+        judged(&[
+            "LOADS_WITHOUT_A_GRANT",
+            "LOADS_WITHOUT_A_GRANT_ON_GPUS",
+            "LOADS_ON_THEIR_OWN_BACKENDS",
+            "NOT_CALLED",
+        ]),
+        "exports that take no grant, against those judged as legacy paths"
+    );
+}
+
+#[test]
+fn a_table_of_the_acceptance_tests_is_read_to_its_end_and_no_further() {
+    let acceptance = r#"
+const FIRST: &[(&str, Load)] = &[
+    ("dk_one_create", load!(|g, b, p| dk_one_create(b, c("[]").as_ptr(), p))),
+    (
+        "dk_two_create",
+        load!(|g, b, p| dk_two_create(g, b, p)),
+    ),
+];
+const SECOND: &[(&str, &str)] = &[("dk_three", "is not called")];
+"#;
+    let names = |table: BTreeSet<String>| table.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        names(table(acceptance, "FIRST")),
+        ["dk_one_create", "dk_two_create"]
+    );
+    assert_eq!(names(table(acceptance, "SECOND")), ["dk_three"]);
+}
+
 #[test]
 fn an_export_the_acceptance_tests_do_not_name_is_reported() {
     let exports = [
@@ -1153,8 +1228,7 @@ fn a_new_file_that_bypasses_the_shared_runtime_is_reported_rule_by_rule() {
         [(
             file.to_string(),
             4,
-            "NewModel inherits managed and managed_mut instead of stating it"
-                .to_string()
+            "NewModel inherits managed and managed_mut instead of stating it".to_string()
         )]
     );
     assert_eq!(

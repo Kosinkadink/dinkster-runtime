@@ -9,6 +9,9 @@
 //! signature carries. `managed_boundary_source.rs` checks that every export that opens
 //! weights is named in this file.
 
+#[allow(dead_code)]
+mod support;
+
 use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
 use dinkster_hal::{BackendKind, ComputeBackend, HostRamPool};
@@ -488,16 +491,23 @@ fn no_load_without_a_grant_reads_a_checkpoint_on_a_device_under_managed_executio
 }
 
 /// What `load` got away with under grants that authorize nothing: a number no call was
-/// given, a grant that closed, and a live grant, assigned the device, that did not
-/// declare the checkpoint.
+/// given, a grant that closed, each alone and while another call's grant is live on the
+/// device, and a live grant, assigned the device, that did not declare the checkpoint.
+/// A number that names no live grant has to be refused as that, whatever else is live:
+/// a load that stops for another reason has not been seen to check its grant.
 unsafe fn reached_without_authority(load: Load, files: &Files) -> Vec<String> {
     let mut reached = Vec::new();
-    let mut judge = |grant: u64, backend: *const DkBackendHandle, which: &str| {
+    let mut judge = |grant: u64, backend: *const DkBackendHandle, which: &str, live: bool| {
         let outcome = outcome(load, grant, backend, files);
         if outcome.read_its_checkpoint() {
             reached.push(format!(
                 "read its checkpoint under {which}: {}",
                 outcome.said[1]
+            ));
+        } else if !live && !outcome.said[0].contains("grant") {
+            reached.push(format!(
+                "stopped under {which} without naming the grant: {}",
+                outcome.said[0]
             ));
         }
         if outcome.took_memory {
@@ -510,9 +520,9 @@ unsafe fn reached_without_authority(load: Load, files: &Files) -> Vec<String> {
     assert!(!backend.is_null(), "{}", last_error());
     let closed = open_grant();
     dk_managed_grant_close(closed);
-    judge(0, backend, "grant number 0");
-    judge(u64::MAX, backend, "a number no call was given");
-    judge(closed, backend, "a grant that closed");
+    judge(0, backend, "grant number 0", false);
+    judge(u64::MAX, backend, "a number no call was given", false);
+    judge(closed, backend, "a grant that closed", false);
     assert!(
         !(*backend).backend.is_managed(),
         "a grant that authorizes nothing took the device"
@@ -525,7 +535,28 @@ unsafe fn reached_without_authority(load: Load, files: &Files) -> Vec<String> {
         "{}",
         last_error()
     );
-    judge(live, backend, "a live grant that did not declare it");
+    judge(live, backend, "a live grant that did not declare it", true);
+    // The live grant lends nothing to a number that is not its own.
+    for (number, which) in [
+        (
+            0,
+            "grant number 0 while another grant is live on the device",
+        ),
+        (
+            closed,
+            "a grant that closed while another grant is live on the device",
+        ),
+        (
+            live + 1,
+            "the number after the live grant's, which no call was given",
+        ),
+        (
+            live ^ (1 << 40),
+            "the live grant's number with one bit changed",
+        ),
+    ] {
+        judge(number, backend, which, false);
+    }
     dk_managed_grant_close(live);
     dk_backend_destroy(backend);
     reached
@@ -564,6 +595,14 @@ fn a_load_that_carries_a_grant_and_ignores_it_is_caught() {
             "not caught under {which}: {reached:#?}"
         );
     }
+    // While another call's grant is live, a load that looks at no grant is stopped all
+    // the same, by the rule that nothing loads without one beside a managed call.
+    assert!(
+        reached
+            .iter()
+            .all(|what| !what.contains("is live on the device")),
+        "{reached:#?}"
+    );
 }
 
 /// A load that reads its checkpoint on a backend of its own, whatever the one it was
@@ -641,6 +680,80 @@ fn no_load_opens_a_backend_of_its_own_in_a_process_under_managed_execution() {
         dk_backend_destroy(backend);
     }
     assert!(reached.is_empty(), "{reached:#?}");
+}
+
+/// With a checkpoint that loads, the number is all that tells two grants apart: two
+/// calls declare the same decoder and are given the same device. Once the first has
+/// closed, its number loads nothing, though the other call's grant is live there and
+/// declares the very file; neither does a number no call was given. The live call's own
+/// number loads the decoder, so nothing but the number stood in the way.
+#[test]
+fn a_load_is_authorized_by_its_own_grants_number_and_by_no_other() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("grant-numbers");
+    let checkpoint = c(path.to_str().unwrap());
+    let declared = path.to_str().unwrap();
+    let mut loaded = Vec::new();
+    unsafe {
+        let backend = dk_backend_create(BUDGET);
+        assert!(!backend.is_null(), "{}", last_error());
+        let device = &(*backend).backend;
+        let held = || {
+            (
+                device.pool().stats().held_bytes(),
+                HostRamPool::global().held_bytes(),
+            )
+        };
+        let (expired, live) = (
+            open_grant_for_decoder(declared),
+            open_grant_for_decoder(declared),
+        );
+        for grant in [expired, live] {
+            assert_ne!(
+                dk_managed_grant_assign_device(grant, backend, GRANTED),
+                0,
+                "{}",
+                last_error()
+            );
+        }
+        dk_managed_grant_close(expired);
+        let before = held();
+        for (number, which) in [
+            (expired, "the number of the call that ended"),
+            (0, "grant number 0"),
+            (live + 1, "the number after the live grant's"),
+            (
+                live ^ (1 << 40),
+                "the live grant's number with one bit changed",
+            ),
+            (u64::MAX, "the largest number"),
+        ] {
+            let handle = dk_managed_vae_engine_create(number, backend, checkpoint.as_ptr());
+            if handle.is_null() {
+                let refused = last_error();
+                assert!(
+                    refused.contains("grant"),
+                    "{which} was refused otherwise: {refused}"
+                );
+                assert_eq!(held(), before, "{which} took memory before {refused}");
+            } else {
+                loaded.push(which);
+                dk_vae_engine_destroy(handle);
+            }
+        }
+        let handle = dk_managed_vae_engine_create(live, backend, checkpoint.as_ptr());
+        assert!(
+            !handle.is_null(),
+            "the live call's own number: {}",
+            last_error()
+        );
+        assert!(held() != before, "the decoder loaded and took nothing");
+        dk_vae_engine_destroy(handle);
+        dk_managed_grant_close(live);
+        dk_backend_destroy(backend);
+    }
+    support::remove(&path);
+    assert!(loaded.is_empty(), "loaded the decoder under: {loaded:#?}");
 }
 
 /// Opens a grant for a call that decodes one 8 by 8 latent with the autoencoder at `path`.
