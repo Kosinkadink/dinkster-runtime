@@ -1353,7 +1353,8 @@ mod tests {
     /// leaves: an optional copy needs room under both.
     #[test]
     fn an_optional_copy_needs_room_under_the_cap_and_in_available_memory() {
-        let guard = crate::device_test_guard();
+        // Held until the copies below are let go: they count in the pool until then.
+        let _guard = crate::device_test_guard();
         let pool = HostRamPool::global();
         let total = query_os_host_memory_snapshot().total_bytes;
         if total == 0 {
@@ -1382,7 +1383,6 @@ mod tests {
         assert_eq!(pool.optional_room_bytes(), 0);
 
         pool.set_explicit_cap_bytes(None);
-        drop(guard);
     }
 
     /// The pool's own measure, with no cap: what the system says it has.
