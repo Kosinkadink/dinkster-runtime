@@ -1,5 +1,13 @@
 //! Source rules for managed execution, read from every file the port crates compile.
 //!
+//! These rules are diagnostics: counts over the whole tree of what does not yet go
+//! through the shared runtime, families that are not managed included. They are not what
+//! decides whether managed execution holds. A file can hold a managed model beside others
+//! that are not, and a signature can carry an admission its body never reads, so neither
+//! a list of files nor a parameter type says what runs managed. That is decided by
+//! `managed_acceptance.rs`, which asks the registration and calls the exports. The one
+//! rule here it depends on is the last: every export that opens weights is called there.
+//!
 //! A port supplies math, layouts, lifetimes and valid splits. Allocation, placement,
 //! eviction and device choice belong to the shared runtime. These rules hold a file to
 //! that whether or not anyone listed it: the census follows the `mod` declarations of
@@ -934,6 +942,50 @@ fn models_do_no_arithmetic_on_memory_budgets_and_fix_no_reserves() {
 fn every_export_that_opens_weights_carries_the_calls_admission() {
     let findings = census().unadmitted_loads();
     assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+/// The exports among `exports` that `acceptance`, the source of the tests that call
+/// exports, does not name.
+fn uncalled(exports: &[(String, String, usize)], acceptance: &str) -> Vec<String> {
+    exports
+        .iter()
+        .filter(|(name, ..)| !acceptance.contains(&format!("\"{name}\"")))
+        .map(|(name, file, line)| format!("{file}:{line}: {name}"))
+        .collect()
+}
+
+#[test]
+fn every_export_that_opens_weights_is_called_by_the_acceptance_tests() {
+    let exports: Vec<(String, String, usize)> = census()
+        .weight_loading_exports()
+        .into_iter()
+        .map(|(name, file, line, _)| (name, file, line))
+        .collect();
+    let path = workspace().join("crates/dinkster-ffi/tests/managed_acceptance.rs");
+    let acceptance = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "{} exports open weights and no test calls them to see whether they refuse: \
+             {} cannot be read ({error})",
+            exports.len(),
+            path.display()
+        )
+    });
+    let uncalled = uncalled(&exports, &acceptance);
+    assert!(
+        uncalled.is_empty(),
+        "opens weights and is called by no acceptance test: {uncalled:#?}"
+    );
+}
+
+#[test]
+fn an_export_the_acceptance_tests_do_not_name_is_reported() {
+    let exports = [
+        ("dk_called_create".to_string(), "a.rs".to_string(), 3),
+        ("dk_called".to_string(), "a.rs".to_string(), 9),
+    ];
+    // A longer name that contains a shorter one does not stand in for it.
+    let acceptance = r#"("dk_called_create", load!(|g, b, p| dk_called_create(b, p)))"#;
+    assert_eq!(uncalled(&exports, acceptance), ["a.rs:9: dk_called"]);
 }
 
 #[test]
