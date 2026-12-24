@@ -261,7 +261,8 @@ mod pages {
     }
 }
 
-/// Zeroed memory of `req_bytes` rounded up to whole pages, refused past the budget.
+/// Zeroed memory of `req_bytes` rounded up to whole pages. Past the budget it is refused
+/// with `-100`, as every device says its budget has no room.
 pub(crate) unsafe fn vmm_alloc(
     raw: *mut RawCudaCtx,
     req_bytes: usize,
@@ -278,7 +279,7 @@ pub(crate) unsafe fn vmm_alloc(
     let taken = c.allocated.fetch_add(bytes, Ordering::Relaxed) + bytes;
     if taken > c.budget.load(Ordering::Relaxed) {
         c.allocated.fetch_sub(bytes, Ordering::Relaxed);
-        return -1;
+        return -100;
     }
     #[cfg(target_os = "linux")]
     let ptr = pages::map(bytes, false) as *mut u8;
@@ -804,10 +805,10 @@ mod tests {
         unsafe { be.d2h_copy_sync(&mut back, mem.as_ptr()).unwrap() };
         assert_eq!(back, src);
 
-        assert!(
-            VmmAllocation::alloc(&be, 128 << 20).is_err(),
-            "an allocation past the budget was granted"
-        );
+        let refused = VmmAllocation::alloc(&be, 128 << 20)
+            .err()
+            .expect("an allocation past the budget was granted");
+        assert!(refused.is::<crate::DeviceMemoryRefused>(), "{refused:#}");
         drop(mem);
         assert_eq!(be.allocated_vram_bytes(), 0);
     }
