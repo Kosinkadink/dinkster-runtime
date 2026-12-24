@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from math import prod
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 from typing import Any
 
 _LIB_CACHE: ctypes.CDLL | None = None
@@ -5535,8 +5535,10 @@ class ManagedGrant:
     """What a call runs under in a worker that manages memory: its host admission (the
     `required` and `persistent` figures of `admit_host`), the weights it declared and the
     devices it was assigned. A load made with `grant=` is refused before a weight is read
-    unless the grant is open, declared the checkpoint and was assigned the device, and a
-    model loaded that way runs only while a grant bound to it is open."""
+    unless the grant is open, declared the checkpoint and was assigned the device. A
+    model loaded that way runs a call only under the grant the calling thread bound to it
+    with `bind`, and only while that grant is open. Leaving the grant's context waits for
+    the calls running under it."""
 
     def __init__(self, number: int, required: int, persistent: int, ranks: int, vision: bool) -> None:
         self.number = number
@@ -5556,13 +5558,20 @@ class ManagedGrant:
         """Give the call `backend` with a total limit of `nbytes`, set as `resize_budget`
         sets it, and return the limit. The backend is under managed execution from then
         on: it takes model memory only while a grant it was assigned to is open, and
-        loads without a grant are refused on it."""
-        # A budget the device's live allocations do not fit is a MemoryError, as it is
-        # for a direct caller. The grant then sets the same limit and takes the device.
-        limit = backend.resize_budget(nbytes)
+        loads without a grant are refused on it. A backend the call cannot be given
+        keeps its limit."""
+        if not 0 < nbytes < ctypes.c_size_t(-1).value:
+            raise ValueError("Expected a positive device budget in bytes")
+        backend.sync_torch_inproc_vram()
         lib = _get_ffi()
-        if not lib.dk_managed_grant_assign_device(self.number, backend._handle, limit):
+        limit = int(lib.dk_managed_grant_assign_device(self.number, backend._handle, nbytes))
+        if limit == ctypes.c_size_t(-1).value:
             _raise_last_err(lib, "dk_managed_grant_assign_device")
+        # As for a direct caller, a budget the device's live allocations do not fit is a
+        # MemoryError for the worker to act on.
+        if not limit:
+            raise MemoryError(f"Cannot fit live device allocations in {nbytes} bytes")
+        backend.budget_gib = limit / (1024**3)
         return limit
 
 
@@ -5607,7 +5616,8 @@ def _load(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any) 
 
 
 def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant, handle: int) -> None:
-    """Bind a later call's grant to a handle that was loaded under one."""
+    """Bind a later call's grant to a handle that was loaded under one, for the calls the
+    calling thread makes on it."""
     name = f"dk_managed_{stage}_bind"
     if getattr(lib, name)(grant.number, handle) != 0:
         _raise_last_err(lib, name)
@@ -5676,8 +5686,9 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             self._factor_owners.append(group)
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`. A sampler loaded with `grant=` runs
-        only while the grant bound to it is open, so each call binds its own first."""
+        """Run the calls this thread makes next under `grant`. A sampler loaded with
+        `grant=` runs only while the grant its caller bound is open, so each call binds
+        its own first."""
         with self._lock:
             _bind(self._lib, "diffusion", grant, self._handle)
 
@@ -6035,11 +6046,13 @@ class DinksterMiniMaxAudioVaeDecoder:
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
-        self._grant = grant
+        # A call runs, and loads, under the grant its own thread bound.
+        self._bound = local()
+        self._bound.grant = grant
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow, the first load included, under `grant`."""
-        self._grant = grant
+        """Run the calls this thread makes next, the first load included, under `grant`."""
+        self._bound.grant = grant
         if self._handle:
             _bind(self._lib, "minimax_audio_vae", grant, self._handle)
 
@@ -6047,7 +6060,8 @@ class DinksterMiniMaxAudioVaeDecoder:
         if self._handle:
             return
         self._handle = _load(
-            self._lib, "minimax_audio_vae", self._grant, self.backend._handle, self._ckpt_b
+            self._lib, "minimax_audio_vae", getattr(self._bound, "grant", None),
+            self.backend._handle, self._ckpt_b,
         )
         self._weight_owners = self._lib.dk_h3_audio_weight_owners(self._handle)
 
@@ -6131,7 +6145,7 @@ class DinksterMiniMaxFrameEncoder:
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow under `grant`."""
+        """Run the calls this thread makes next under `grant`."""
         _bind(self._lib, "minimax_video_vae", grant, self._handle)
 
     def encode_buffer(self, pixels: memoryview) -> memoryview:
@@ -6164,11 +6178,13 @@ class DinksterMiniMaxVideoVaeDecoder:
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
-        self._grant = grant
+        # A call runs, and loads, under the grant its own thread bound.
+        self._bound = local()
+        self._bound.grant = grant
 
     def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls that follow, the first load included, under `grant`."""
-        self._grant = grant
+        """Run the calls this thread makes next, the first load included, under `grant`."""
+        self._bound.grant = grant
         if self._handle:
             _bind(self._lib, "minimax_video_vae", grant, self._handle)
 
@@ -6176,7 +6192,8 @@ class DinksterMiniMaxVideoVaeDecoder:
         if self._handle:
             return
         self._handle = _load(
-            self._lib, "minimax_video_vae", self._grant, self.backend._handle, self._ckpt_b
+            self._lib, "minimax_video_vae", getattr(self._bound, "grant", None),
+            self.backend._handle, self._ckpt_b,
         )
         self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
 

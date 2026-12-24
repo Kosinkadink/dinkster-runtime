@@ -2084,6 +2084,14 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
 }
 
 impl ManagedResources for UnifiedMiniMaxH3Model {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Present(()),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
     fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Present(self.engine.host_weight_owners())
     }

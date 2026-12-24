@@ -548,11 +548,26 @@ pub struct CudaBackend {
     command_graphs: std::sync::OnceLock<bool>,
 }
 
-/// Whether managed execution has taken a backend, and how many of its grants are live.
+/// Who a backend's models load for, and how many managed grants are live on it. A backend
+/// is claimed once, by the first load without a grant or by its first grant, and keeps that
+/// claim: models loaded without a grant and models that run under grants never share one.
 #[derive(Default)]
 struct GrantGate {
-    managed: AtomicBool,
+    claim: std::sync::atomic::AtomicU8,
     live: AtomicUsize,
+}
+
+impl GrantGate {
+    const UNCLAIMED: u8 = 0;
+    const UNGRANTED: u8 = 1;
+    const MANAGED: u8 = 2;
+
+    /// Claims the backend for `claim`, and says whether it is now claimed that way.
+    fn claim(&self, claim: u8) -> bool {
+        self.claim
+            .compare_exchange(Self::UNCLAIMED, claim, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|held| held == claim, |_| true)
+    }
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -1128,13 +1143,24 @@ impl CudaBackend {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Gives the backend to managed execution for the life of one grant. From its first
-    /// grant on the backend is managed: the pool refuses it weight and workspace memory
-    /// while no grant is live, and a load that carries no grant has to open a backend of
-    /// its own. Every lane of the backend shares this state.
-    pub fn open_managed_grant(&self) {
-        self.grant_gate.managed.store(true, Ordering::Release);
-        self.grant_gate.live.fetch_add(1, Ordering::AcqRel);
+    /// Gives the backend to managed execution for the life of one grant, and says whether
+    /// it could be: a backend that has loaded a model without a grant is refused. From its
+    /// first grant on the backend is managed. The pool then refuses it weight and workspace
+    /// memory while no grant is live, which stops a model when every grant has closed; it
+    /// does not tell one grant's model from another's, so each call is checked against its
+    /// own grant where it enters. Every lane of the backend shares this state.
+    pub fn open_managed_grant(&self) -> bool {
+        let managed = self.grant_gate.claim(GrantGate::MANAGED);
+        if managed {
+            self.grant_gate.live.fetch_add(1, Ordering::AcqRel);
+        }
+        managed
+    }
+
+    /// Claims the backend for a load that carries no grant, and says whether it could be:
+    /// a backend under managed execution is refused.
+    pub fn claim_ungranted(&self) -> bool {
+        self.grant_gate.claim(GrantGate::UNGRANTED)
     }
 
     /// Ends one grant opened with `open_managed_grant`.
@@ -1148,7 +1174,7 @@ impl CudaBackend {
 
     /// Whether a managed grant has ever been given this backend.
     pub fn is_managed(&self) -> bool {
-        self.grant_gate.managed.load(Ordering::Acquire)
+        self.grant_gate.claim.load(Ordering::Acquire) == GrantGate::MANAGED
     }
 
     /// Whether a managed backend may take device memory for a model now.

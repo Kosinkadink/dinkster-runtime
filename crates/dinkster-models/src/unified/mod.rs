@@ -61,7 +61,7 @@ use dinkster_nn::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer,
     },
 };
-use crate::managed::{Declared, ManagedResources};
+use crate::managed::{Declaration, Declared, ManagedResources};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
     multigpu::{MultiGpuDiffusionMode, MultiGpuRankEvaluator, PersistentDiffusionWorkgroup},
