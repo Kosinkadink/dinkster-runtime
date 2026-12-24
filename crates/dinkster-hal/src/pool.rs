@@ -203,6 +203,28 @@ impl std::fmt::Display for DeviceMemoryRefused {
 
 impl std::error::Error for DeviceMemoryRefused {}
 
+/// The error of a request for a model's device memory on a managed backend while no grant is
+/// live. It says nothing about room, so a caller that streams when memory is short does not
+/// take it for a reason to run another way.
+#[derive(Debug)]
+pub struct ManagedGrantRequired {
+    pub device_ordinal: usize,
+    pub usage: PoolUse,
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for ManagedGrantRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution and no grant is live: refused {} bytes for {:?}",
+            self.device_ordinal, self.bytes, self.usage
+        )
+    }
+}
+
+impl std::error::Error for ManagedGrantRequired {}
+
 /// The error of a request that returned `rc`: `DeviceMemoryRefused` when `rc` says the
 /// budget (-100), the device (-102) or the display driver's share of it (-105) has no room,
 /// and a plain error for a reservation, mapping or access call that failed.
@@ -906,6 +928,20 @@ impl PhysicalVmmPool {
         let _ = unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, bytes) };
     }
 
+    /// Refuses memory for a model on a managed backend while none of its grants is live.
+    /// The backend's own library workspace is not a model's memory and is never refused.
+    fn require_grant(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<()> {
+        if usage != PoolUse::Library && be.is_managed() && !be.has_live_grant() {
+            return Err(ManagedGrantRequired {
+                device_ordinal: self.device_ordinal,
+                usage,
+                bytes,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Gives the span of `bytes` at `ptr`, inside a reserved range, physical memory for
     /// `usage`, and returns its handle. Holders are asked for memory when the device or the
     /// budget refuses.
@@ -916,6 +952,7 @@ impl PhysicalVmmPool {
         bytes: usize,
         usage: PoolUse,
     ) -> Result<u64> {
+        self.require_grant(be, bytes, usage)?;
         let mut asked = 0u32;
         let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked, true);
         if asked > 0 {
@@ -1164,6 +1201,7 @@ impl PhysicalVmmPool {
         usage: PoolUse,
         counted: bool,
     ) -> Result<PoolSpan> {
+        self.require_grant(be, bytes, usage)?;
         if !self.maps_pages(be) {
             let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage, counted)?;
             return Ok(PoolSpan {
@@ -1249,6 +1287,7 @@ impl PhysicalVmmPool {
         usage: PoolUse,
         mut admit: impl FnMut() -> Result<(T, usize)>,
     ) -> Result<T> {
+        self.require_grant(be, bytes, usage)?;
         let req = self.request(be, bytes);
         self.make_commit_room(be, bytes);
         let first = admit();

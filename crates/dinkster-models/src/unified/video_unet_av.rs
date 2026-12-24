@@ -2083,6 +2083,21 @@ impl ParkableStage for UnifiedMiniMaxH3Model {
     }
 }
 
+impl ManagedResources for UnifiedMiniMaxH3Model {
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.host_weight_owners())
+    }
+
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.factor_owner())
+    }
+
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        self.engine.leave_workspace_idle();
+        Declared::Present(())
+    }
+}
+
 impl DiffusionModel for UnifiedMiniMaxH3Model {
     fn load_static_loras(&mut self, mut hooks: Vec<AdapterHookSpec>) -> Result<()> {
         self.engine.set_static_lora_merge(
@@ -2097,8 +2112,12 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         Ok(())
     }
 
-    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.engine.factor_owner()
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
+    }
+
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
     }
 
     fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
@@ -2106,10 +2125,6 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             return None;
         }
         self.engine.replica_source()
-    }
-
-    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.engine.host_weight_owners()
     }
 
     fn sequence_velocity<'a>(
@@ -2257,10 +2272,6 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         self.engine.set_sample_sigmas(sigmas);
         let t_vals = MiniMaxH3Model::active_timesteps(sigmas, substeps);
         let _ = self.engine.prehoist_timesteps(&t_vals);
-    }
-
-    fn leave_workspace_idle(&mut self) {
-        self.engine.leave_workspace_idle();
     }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {

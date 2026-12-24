@@ -525,6 +525,8 @@ pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
     host_grants: Arc<AtomicBool>,
+    /// See `open_managed_grant`. Shared by the lanes of one backend.
+    grant_gate: Arc<GrantGate>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -544,6 +546,13 @@ pub struct CudaBackend {
     row_tile_scratch: std::sync::atomic::AtomicUsize,
     /// See `supports_command_graph`.
     command_graphs: std::sync::OnceLock<bool>,
+}
+
+/// Whether managed execution has taken a backend, and how many of its grants are live.
+#[derive(Default)]
+struct GrantGate {
+    managed: AtomicBool,
+    live: AtomicUsize,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -763,6 +772,7 @@ impl CudaBackend {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
             host_grants: Arc::new(AtomicBool::new(false)),
+            grant_gate: Arc::default(),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -814,6 +824,7 @@ impl CudaBackend {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
                 host_grants: self.host_grants.clone(),
+                grant_gate: self.grant_gate.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -1115,6 +1126,39 @@ impl CudaBackend {
 
     pub fn requires_host_grants(&self) -> bool {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Gives the backend to managed execution for the life of one grant. From its first
+    /// grant on the backend is managed: the pool refuses it weight and workspace memory
+    /// while no grant is live, and a load that carries no grant has to open a backend of
+    /// its own. Every lane of the backend shares this state.
+    pub fn open_managed_grant(&self) {
+        self.grant_gate.managed.store(true, Ordering::Release);
+        self.grant_gate.live.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends one grant opened with `open_managed_grant`.
+    pub fn close_managed_grant(&self) {
+        let closed = self
+            .grant_gate
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_sub(1));
+        debug_assert!(closed.is_ok(), "closed a managed grant that was not open");
+    }
+
+    /// Whether a managed grant has ever been given this backend.
+    pub fn is_managed(&self) -> bool {
+        self.grant_gate.managed.load(Ordering::Acquire)
+    }
+
+    /// Whether a managed backend may take device memory for a model now.
+    pub fn has_live_grant(&self) -> bool {
+        self.grant_gate.live.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether `other` is this backend or one of its lanes.
+    pub fn shares_grants_with(&self, other: &CudaBackend) -> bool {
+        Arc::ptr_eq(&self.grant_gate, &other.grant_gate)
     }
 
     #[inline]

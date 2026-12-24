@@ -20,10 +20,10 @@ fn one_rank() -> usize {
 }
 
 #[derive(Deserialize)]
-struct AdmissionSpec {
-    weights: Vec<WeightSpec>,
+pub(crate) struct AdmissionSpec {
+    pub(crate) weights: Vec<WeightSpec>,
     #[serde(default = "one_rank")]
-    ranks: usize,
+    pub(crate) ranks: usize,
     /// Bytes of the caller's own data that the call copies to the host.
     #[serde(default)]
     extra: usize,
@@ -55,7 +55,7 @@ impl DkHostAdmission {
     /// blocks a rank packs and the call's own buffers come and go, and stay counted. A
     /// schedule admitted before its model was loaded reserves its rows on the model's
     /// row bank here.
-    fn loaded(&self, owners: &Owners) -> usize {
+    pub(crate) fn loaded(&self, owners: &Owners) -> usize {
         if let Some(schedule) = &self.schedule {
             schedule.loaded(owners);
         }
@@ -82,9 +82,9 @@ impl DkHostAdmission {
     }
 }
 
-type Owners = Vec<Arc<dyn HostWeightOwner>>;
+pub(crate) type Owners = Vec<Arc<dyn HostWeightOwner>>;
 
-fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHostAdmission, [usize; 2])> {
+pub(crate) fn admit(spec: &AdmissionSpec, owners: Owners, factors: Owners) -> Result<(DkHostAdmission, [usize; 2])> {
     ensure!(
         (1..=dinkster_hal::multigpu::MAX_WORKGROUP_RANKS).contains(&spec.ranks),
         "invalid rank count for host admission"
@@ -165,7 +165,7 @@ fn demand_of(spec: &AdmissionSpec) -> Result<HostDemand> {
     Ok(demand)
 }
 
-unsafe fn live_owners(groups: *const *const DkWeightOwners, count: usize) -> Owners {
+pub(crate) unsafe fn live_owners(groups: *const *const DkWeightOwners, count: usize) -> Owners {
     if groups.is_null() {
         return Vec::new();
     }
