@@ -43,9 +43,10 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     handle: &mut DkDiffusionHandle,
     backend: &DkBackendHandle,
 ) -> i32 {
-    let added = crate::managed::ensure_ungranted(handle)
-        .and_then(|()| crate::ungranted_backend(backend))
-        .and_then(|backend| handle.engine.add_replica(backend.clone()));
+    // A managed handle is refused before the backend is claimed for loads without a grant.
+    let added = handle.execution.ungranted_engine().and_then(|engine| {
+        engine.add_replica(crate::ungranted_backend(backend)?.clone())
+    });
     match added {
         Ok(()) => 0,
         Err(e) => {
@@ -504,9 +505,10 @@ unsafe fn sample_conditioned_av(
         let granted = granted?;
         let name = cstr_to_str(sampler)?;
         let latent = SampledLatent::VideoAudio { video: [frames, height, width], audio_steps: audio_frames };
-        let running = h.execution.run_sample(&granted, steps, name, latent)?;
+        let call = h.execution.sample(&granted, steps, name, latent)?;
+        let running = call.running.as_ref();
         ensure!(
-            h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
+            call.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
         );
         ensure!(cfg.is_finite(), "Invalid CFG");
@@ -575,7 +577,7 @@ unsafe fn sample_conditioned_av(
         }
         // The grant has to declare this way of sampling and every hint the call applies,
         // for this video, before a hint is copied.
-        h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
+        call.ensure_within(|path| WeightSpec::H3Diffusion {
             path,
             adapters: Vec::new(),
             controls: applied
@@ -603,7 +605,7 @@ unsafe fn sample_conditioned_av(
             slot.envelope.end_percent = control.end;
             slots.push(slot);
         }
-        let dim = h.engine.context_dim();
+        let dim = call.engine.context_dim();
         let guides = if guide_count == 0 {
             &[][..]
         } else {
@@ -614,14 +616,14 @@ unsafe fn sample_conditioned_av(
         // again once this call lets them go.
         let latent = [frames, height, width];
         let mut pos = imported(positive, guides, dim, seed, latent)?;
-        let _positive = conditioning_copied(running.as_ref(), &pos);
+        let _positive = conditioning_copied(running, &pos);
         let mut neg = if copies_negative(running.is_some(), !negative.is_null(), cfg) {
             let negative = negative.as_ref().context("Missing negative prompt")?;
             Some(imported(negative, &[], dim, seed, latent)?)
         } else {
             None
         };
-        let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
+        let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running, neg));
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
             seed,
@@ -672,7 +674,7 @@ unsafe fn sample_conditioned_av(
         }
         let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
         let mut noise = noise.into_iter();
-        let out = h.engine.sample_f32(
+        let out = call.engine.sample_f32(
             &granted,
             mode,
             &guider,
@@ -898,7 +900,7 @@ mod conditioning_tests {
                 &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
             );
             assert!(!direct.is_null(), "{}", said());
-            let dim = (*direct).engine.context_dim();
+            let dim = (*direct).execution.ungranted_engine().unwrap().context_dim();
             let text = |rows: usize, scale: f32| -> Vec<f32> {
                 (0..rows * dim).map(|i| scale * ((i % 97) as f32 / 97.0 - 0.5)).collect()
             };
@@ -940,15 +942,20 @@ mod conditioning_tests {
                 unguided, &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
             );
             assert!(!managed.is_null(), "{}", said());
-            sample(managed, 1.0, &positive, None).unwrap();
+            // Each sample is a call that binds its grant first.
+            let sample_under = |grant: u64, cfg: f32, negative: Option<&[f32]>| {
+                assert_eq!(crate::managed::dk_managed_diffusion_bind(grant, managed), 0, "{}", said());
+                sample(managed, cfg, &positive, negative)
+            };
+            sample_under(unguided, 1.0, None).unwrap();
             // What the grant's admission still counts as yet to be allocated, between samples.
             let pool = dinkster_hal::HostRamPool::global();
             let idle = pool.required_bytes();
             let refined = |rows: usize| {
                 dinkster_models::minimax_h3::refined_text_host_bytes(rows * dim).unwrap()
             };
-            let managed_alone = sample(managed, 1.0, &positive, None).unwrap();
-            let managed_beside = sample(managed, 1.0, &positive, Some(&negative)).unwrap();
+            let managed_alone = sample_under(unguided, 1.0, None).unwrap();
+            let managed_beside = sample_under(unguided, 1.0, Some(&negative)).unwrap();
             assert_eq!((&managed_alone.0, &managed_alone.1), (&alone.0, &alone.1));
             assert_eq!((&managed_beside.0, &managed_beside.1), (&alone.0, &alone.1));
             assert_eq!(managed_beside.2, managed_alone.2, "a call under a grant copies no negative it does not run");
@@ -961,15 +968,14 @@ mod conditioning_tests {
             crate::managed::dk_managed_grant_close(unguided);
 
             let grant = open(3.5);
-            assert_eq!(crate::managed::dk_managed_diffusion_bind(grant, managed), 0, "{}", said());
             let idle = pool.required_bytes();
-            let managed_guided = sample(managed, 3.5, &positive, Some(&negative)).unwrap();
+            let managed_guided = sample_under(grant, 3.5, Some(&negative)).unwrap();
             assert_eq!((&managed_guided.0, &managed_guided.1), (&guided.0, &guided.1));
             assert_eq!(
                 idle - managed_guided.3,
                 4 * (positive.len() + negative.len()) + refined(3) + refined(5)
             );
-            assert!(sample(managed, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            assert!(sample_under(grant, 3.5, None).unwrap_err().contains("Missing negative prompt"));
             assert_eq!(pool.required_bytes(), idle);
             crate::managed::dk_managed_grant_close(grant);
             crate::dk_mgpu_diffusion_engine_destroy(managed);

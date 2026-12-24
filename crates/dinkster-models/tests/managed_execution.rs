@@ -7,7 +7,8 @@ use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
 use dinkster_models::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use dinkster_models::managed::{
     family_declaration, verify_declaration, verify_declaration_for, verify_declarations,
-    Declaration, Declared, DeclaredSample, ManagedGrant, ManagedResources, SampledLatent,
+    Declaration, Declared, DeclaredSample, LoadedFrom, Managed, ManagedGrant, ManagedResources,
+    SampledLatent,
 };
 use dinkster_models::unified::{
     DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
@@ -468,6 +469,85 @@ fn a_grant_that_has_closed_authorizes_nothing_while_another_is_live_on_its_devic
     drop(running);
     second.close();
     assert!(!device.has_live_grant());
+}
+
+/// A model loaded under a grant is kept where only a call reaches it. It is lent to a
+/// call whose grant declared its checkpoint on its device: the call that loaded it, and
+/// a later one that declared the same weights. A call whose grant declared other
+/// weights is refused the model while both grants are live on the device, and a load
+/// the grant refuses reads nothing. Calls that share the model each name themselves, so
+/// they take turns in any order, and a call that started before its grant began to
+/// close keeps the model until it returns. The model here counts the passes it ran,
+/// which the test reads from outside: the holder of a managed model has no way to it.
+#[test]
+fn a_loaded_model_is_lent_only_to_a_call_whose_grant_declared_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _device = dinkster_hal::device_test_guard();
+    let device = backend();
+    let assigned = |path: &str| {
+        let grant = Arc::new(ManagedGrant::new(vec![flux(path)], 1));
+        grant.assign_device(&device).unwrap();
+        grant
+    };
+    let (first, other) = (assigned("first.safetensors"), assigned("other.safetensors"));
+    let from = || vec![LoadedFrom::new("diffusion weights", "first.safetensors", is_flux)];
+    let passes = Arc::new(AtomicUsize::new(0));
+    let load = |call: &Arc<ManagedGrant>, read: &mut bool| {
+        Managed::load(&call.run()?, from(), vec![device.clone()], || {
+            *read = true;
+            Ok(Arc::clone(&passes))
+        })
+    };
+
+    let mut read = false;
+    let undeclared = load(&other, &mut read).map(drop).unwrap_err();
+    assert!(undeclared.to_string().contains("did not declare first.safetensors"), "{undeclared}");
+    assert!(!read, "a load the grant refused read its checkpoint");
+    let mut model = load(&first, &mut read).unwrap();
+    assert!(read);
+    let pass = |model: &mut Managed<Arc<AtomicUsize>>, call: &Arc<ManagedGrant>| -> Result<()> {
+        model.run(&call.run()?)?.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    let model = &mut model;
+
+    pass(model, &first).unwrap();
+    let foreign = pass(model, &other).unwrap_err();
+    assert!(foreign.to_string().contains("did not declare first.safetensors"), "{foreign}");
+    // A later call declared the weights. It runs them once it was assigned their device.
+    let second = Arc::new(ManagedGrant::new(vec![flux("first.safetensors")], 1));
+    let unassigned = pass(model, &second).unwrap_err();
+    assert!(unassigned.to_string().contains("was not assigned to this call"), "{unassigned}");
+    second.assign_device(&device).unwrap();
+    for turn in [&second, &first, &first, &second, &first] {
+        pass(model, turn).unwrap();
+    }
+    assert_eq!(passes.load(Ordering::Relaxed), 6);
+
+    // The first call ends with the other two live on the device. It starts no call, so
+    // it has none to hand the model, and the model goes on running for the second.
+    first.close();
+    assert!(pass(model, &first).is_err());
+    assert!(pass(model, &other).is_err());
+    pass(model, &second).unwrap();
+
+    // A call that started before its grant began to close is still lent the model, and
+    // loads nothing more.
+    let running = second.run().unwrap();
+    let closing = {
+        let second = Arc::clone(&second);
+        std::thread::spawn(move || second.close())
+    };
+    while second.is_live() {
+        std::thread::yield_now();
+    }
+    model.run(&running).unwrap().fetch_add(1, Ordering::Relaxed);
+    assert!(model.share(&running).is_ok());
+    assert!(Managed::load(&running, from(), vec![device.clone()], || Ok(())).is_err());
+    drop(running);
+    closing.join().unwrap();
+    assert!(pass(model, &second).is_err());
+    assert_eq!(passes.load(Ordering::Relaxed), 8);
 }
 
 #[test]

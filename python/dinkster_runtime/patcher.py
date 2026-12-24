@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from math import prod
 from pathlib import Path
-from threading import Lock, local
+from threading import Lock
 from typing import Any, NamedTuple
 
 _LIB_CACHE: ctypes.CDLL | None = None
@@ -5571,13 +5571,6 @@ class _DiffusionRanks:
                 _raise_last_err(self._lib, "dk_diffusion_park_rank")
             return freed
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. A sampler loaded with
-        `grant=` runs only while the grant its caller bound is open, so each call binds
-        its own first."""
-        with self._lock:
-            _bind(self._lib, "diffusion", grant, self._handle)
-
     def ensure_backends(
         self, backends: Sequence[DinksterBackend], grant: ManagedGrant | None = None
     ) -> None:
@@ -5707,8 +5700,9 @@ class ManagedGrant:
     `required` and `persistent` figures of `admit_host`), the weights it declared and the
     devices it was assigned. A load made with `grant=` is refused before a weight is read
     unless the grant is open, declared the checkpoint and was assigned the device. A
-    model loaded that way runs a call only under the grant the calling thread bound to it
-    with `bind`, and only while that grant is open. Leaving the grant's context waits for
+    model loaded that way runs a call only when the call passes its own `grant=`, and
+    only while that grant is open: calls that share a model each run under the grant
+    they pass, in whatever order they take turns. Leaving the grant's context waits for
     the calls running under it."""
 
     def __init__(self, number: int, required: int, persistent: int, ranks: int, vision: bool) -> None:
@@ -5800,9 +5794,13 @@ def _load(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any) 
     return handle
 
 
-def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant, handle: int) -> None:
-    """Bind a later call's grant to a handle that was loaded under one, for the calls the
-    calling thread makes on it."""
+def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, handle: int | None) -> None:
+    """Bind `grant` to a handle for the native call the calling thread makes next on it.
+    A handle that was loaded under a grant runs each call under the grant bound for that
+    call, and the call takes the binding, so this comes immediately before every native
+    call that runs the model. A caller without a grant binds nothing."""
+    if grant is None:
+        return
     name = f"dk_managed_{stage}_bind"
     if getattr(lib, name)(grant.number, handle) != 0:
         _raise_last_err(lib, name)
@@ -5861,6 +5859,7 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
         dispatch: Callable[[RankPlan], None] | None = None,
+        grant: ManagedGrant | None = None,
     ) -> tuple[memoryview, memoryview]:
         """Return owned float32 video and audio buffers using the simple schedule.
 
@@ -5941,6 +5940,7 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
             ranks = self._granted_ranks(granted_devices, backends)
+            _bind(self._lib, "diffusion", grant, self._handle)
             rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(
                 self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
@@ -6147,28 +6147,18 @@ class DinksterMiniMaxAudioVaeDecoder:
     put it on the device ahead of the text encoder and the diffusion model, which then push
     it off again."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
-                 grant: ManagedGrant | None = None) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
-        # A call runs, and loads, under the grant its own thread bound.
-        self._bound = local()
-        self._bound.grant = grant
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next, the first load included, under `grant`."""
-        self._bound.grant = grant
-        if self._handle:
-            _bind(self._lib, "minimax_audio_vae", grant, self._handle)
-
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(self, grant: ManagedGrant | None) -> None:
+        """Load with the first decode, under the grant of the call that makes it."""
         if self._handle:
             return
         self._handle = _load(
-            self._lib, "minimax_audio_vae", getattr(self._bound, "grant", None),
-            self.backend._handle, self._ckpt_b,
+            self._lib, "minimax_audio_vae", grant, self.backend._handle, self._ckpt_b,
         )
         self._weight_owners = self._lib.dk_h3_audio_weight_owners(self._handle)
 
@@ -6184,21 +6174,24 @@ class DinksterMiniMaxAudioVaeDecoder:
     def __del__(self) -> None:
         self.close()
 
-    def decode(self, latent: Any) -> Any:
+    def decode(self, latent: Any, *, grant: ManagedGrant | None = None) -> Any:
         """Decodes a latent `[1, 32, 2, T]` to a waveform `[1, 800 * T, 2]`, float32 on the host."""
         import torch
 
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        out = self.decode_buffer(memoryview(lat.numpy()))
+        out = self.decode_buffer(memoryview(lat.numpy()), grant=grant)
         return torch.frombuffer(out, dtype=torch.float32).reshape(out.shape)
 
-    def decode_buffer(self, lat: memoryview) -> memoryview:
+    def decode_buffer(self, lat: memoryview, *, grant: ManagedGrant | None = None) -> memoryview:
+        """`decode` for a buffer. In a worker that manages memory the call passes its
+        `grant`, which the first decode also loads under."""
         if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2) or not lat.shape[3]:
             raise ValueError(f"MiniMax-H3 audio latent has shape {lat.shape}, expected [1, 32, 2, T]")
         src = _f32_input(lat)
-        self._ensure_loaded()
+        self._ensure_loaded(grant)
         shape = (1, 800 * lat.shape[3], 2)
         out = (ctypes.c_float * prod(shape))()
+        _bind(self._lib, "minimax_audio_vae", grant, self._handle)
         if self._lib.dk_minimax_audio_vae_decode_f32(self._handle, src, len(src), lat.shape[3], out, len(out)):
             _raise_last_err(self._lib, "dk_minimax_audio_vae_decode_f32")
         return memoryview(out).cast("B").cast("f", shape)
@@ -6251,11 +6244,9 @@ class DinksterMiniMaxFrameEncoder:
         self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`."""
-        _bind(self._lib, "minimax_video_vae", grant, self._handle)
-
-    def encode_buffer(self, pixels: memoryview) -> memoryview:
+    def encode_buffer(self, pixels: memoryview, *, grant: ManagedGrant | None = None) -> memoryview:
+        """Encode RGB frames to their latent. An encoder loaded with `grant=` encodes for
+        a call that passes its own."""
         if not self.close.alive:
             raise RuntimeError("Frame encoder is closed")
         if (pixels.ndim not in (3, 4) or pixels.shape[-3] != 3 or pixels.format != "f"
@@ -6268,6 +6259,7 @@ class DinksterMiniMaxFrameEncoder:
         shape = (1, 24, ticks, height // 16, width // 16)
         out = (ctypes.c_float * (24 * ticks * shape[3] * shape[4]))()
         src = (ctypes.c_float * (frames * 3 * height * width)).from_buffer(pixels)
+        _bind(self._lib, "minimax_video_vae", grant, self._handle)
         if self._lib.dk_minimax_video_vae_encode_f32(self._handle, src, frames, height, width, out, len(out)):
             _raise_last_err(self._lib, "dk_minimax_video_vae_encode_f32")
         return memoryview(out).cast("B").cast("f", shape)
@@ -6279,28 +6271,18 @@ class DinksterMiniMaxVideoVaeDecoder:
     put it on the device ahead of the text encoder and the diffusion model, which then push
     it off again."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
-                 grant: ManagedGrant | None = None) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
-        # A call runs, and loads, under the grant its own thread bound.
-        self._bound = local()
-        self._bound.grant = grant
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next, the first load included, under `grant`."""
-        self._bound.grant = grant
-        if self._handle:
-            _bind(self._lib, "minimax_video_vae", grant, self._handle)
-
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(self, grant: ManagedGrant | None = None) -> None:
+        """Load with the first use, under the grant of the call that makes it."""
         if self._handle:
             return
         self._handle = _load(
-            self._lib, "minimax_video_vae", getattr(self._bound, "grant", None),
-            self.backend._handle, self._ckpt_b,
+            self._lib, "minimax_video_vae", grant, self.backend._handle, self._ckpt_b,
         )
         self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
 
@@ -6339,24 +6321,27 @@ class DinksterMiniMaxVideoVaeDecoder:
             _raise_last_err(self._lib, "dk_minimax_video_vae_encode_frame_f32")
         return out
 
-    def decode(self, latent: Any) -> Any:
+    def decode(self, latent: Any, *, grant: ManagedGrant | None = None) -> Any:
         """Decodes a latent `[1, 24, T, H, W]` to frames `[1, frames, 16 * H, 16 * W, 3]`,
         float32 on the host."""
         import torch
 
         lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        out = self.decode_buffer(memoryview(lat.numpy()))
+        out = self.decode_buffer(memoryview(lat.numpy()), grant=grant)
         return torch.frombuffer(out, dtype=torch.float32).reshape(out.shape)
 
-    def decode_buffer(self, lat: memoryview) -> memoryview:
+    def decode_buffer(self, lat: memoryview, *, grant: ManagedGrant | None = None) -> memoryview:
+        """`decode` for a buffer. In a worker that manages memory the call passes its
+        `grant`, which the first decode also loads under."""
         if lat.ndim != 5 or lat.shape[:2] != (1, 24) or not all(lat.shape[2:]):
             raise ValueError(f"MiniMax-H3 video latent has shape {lat.shape}, expected [1, 24, T, H, W]")
         src = _f32_input(lat)
-        self._ensure_loaded()
+        self._ensure_loaded(grant)
         shape = (ctypes.c_size_t * 5)()
         if self._lib.dk_minimax_video_vae_output_shape(self._handle, *lat.shape[2:], shape) != 0:
             raise RuntimeError("dk_minimax_video_vae_output_shape failed")
         out = (ctypes.c_float * prod(shape))()
+        _bind(self._lib, "minimax_video_vae", grant, self._handle)
         if self._lib.dk_minimax_video_vae_decode_f32(self._handle, src, len(src), *lat.shape[2:], out, len(out)):
             _raise_last_err(self._lib, "dk_minimax_video_vae_decode_f32")
         return memoryview(out).cast("B").cast("f", tuple(shape))
@@ -6401,7 +6386,11 @@ class DinksterQwen3VlPrefixCache:
 
 
 class DinksterQwen3VlEncoder:
-    """Qwen3-VL encoder with reusable prefixes bound to this encoder instance."""
+    """Qwen3-VL encoder with reusable prefixes bound to this encoder instance.
+
+    An encoder loaded with `grant=` runs each call under the `grant=` that call passes.
+    Its vision tower loads with the first prompt that has images, under a grant that
+    declared it."""
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
                  grant: ManagedGrant | None = None) -> None:
@@ -6424,11 +6413,6 @@ class DinksterQwen3VlEncoder:
     def __del__(self) -> None:
         self.close()
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. The vision tower loads with
-        the first prompt that has images, under a grant that declared it."""
-        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
-
     @staticmethod
     def _token_buffers(ids: list[int], tags: list[int] | None) -> tuple[Any, Any]:
         # The native call takes one length for both arrays. Empty suffixes still need
@@ -6439,19 +6423,26 @@ class DinksterQwen3VlEncoder:
         tokens = ctypes.c_int64 * n
         return tokens(*ids), tokens(*([1] * n if tags is None else tags))
 
-    def encode(self, token_ids: list[int], modality_tags: list[int] | None = None) -> Any:
+    def encode(
+        self, token_ids: list[int], modality_tags: list[int] | None = None, *,
+        grant: ManagedGrant | None = None,
+    ) -> Any:
         import torch
 
-        features = self.encode_buffer(token_ids, modality_tags)
+        features = self.encode_buffer(token_ids, modality_tags, grant=grant)
         return torch.frombuffer(features, dtype=torch.float32).reshape(features.shape)
 
-    def encode_buffer(self, token_ids: list[int], modality_tags: list[int] | None = None) -> memoryview:
+    def encode_buffer(
+        self, token_ids: list[int], modality_tags: list[int] | None = None, *,
+        grant: ManagedGrant | None = None,
+    ) -> memoryview:
         """Return owned contiguous f32 [tokens, hidden_size] independent of the encoder."""
         n = len(token_ids)
         if not n:
             raise ValueError("Expected at least one token")
         ids, tags = self._token_buffers(token_ids, modality_tags)
         out = (ctypes.c_float * (n * self.hidden_size))()
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
         rc = self._lib.dk_qwen3vl_encoder_encode(self._handle, ids, tags, n, out, len(out))
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode")
@@ -6462,6 +6453,8 @@ class DinksterQwen3VlEncoder:
         token_ids: list[int],
         modality_tags: list[int],
         images: list[tuple[int, int, int, Any]],
+        *,
+        grant: ManagedGrant | None = None,
     ) -> Any:
         """Encodes a prompt with images through the vision tower and the encoder.
 
@@ -6475,7 +6468,7 @@ class DinksterQwen3VlEncoder:
             (i, h, w, memoryview(p.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()))
             for i, h, w, p in images
         ]
-        features = self.encode_images_buffer(token_ids, modality_tags, buffers)
+        features = self.encode_images_buffer(token_ids, modality_tags, buffers, grant=grant)
         return torch.frombuffer(features, dtype=torch.float32).reshape(features.shape)
 
     def encode_images_buffer(
@@ -6483,12 +6476,14 @@ class DinksterQwen3VlEncoder:
         token_ids: list[int],
         modality_tags: list[int],
         images: list[tuple[int, int, int, memoryview]],
+        *,
+        grant: ManagedGrant | None = None,
     ) -> memoryview:
         """Return owned f32 hidden states for a prompt with merged 2x2 vision tokens."""
         n = len(token_ids)
         count = len(images)
         if not count:
-            return self.encode_buffer(token_ids, modality_tags)
+            return self.encode_buffer(token_ids, modality_tags, grant=grant)
         ids, tags = self._token_buffers(token_ids, modality_tags)
         end = 0
         for start, h, w, view in images:
@@ -6507,6 +6502,7 @@ class DinksterQwen3VlEncoder:
             packed = bytearray().join(view.cast("B") for _, _, _, view in images)
             patches = (ctypes.c_float * (len(packed) // 4)).from_buffer(packed)
         out = (ctypes.c_float * (n * self.hidden_size))()
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
         rc = self._lib.dk_qwen3vl_encoder_encode_images(
             self._handle,
             ids,
@@ -6532,9 +6528,12 @@ class DinksterQwen3VlEncoder:
         self,
         prefix_ids: list[int],
         prefix_tags: list[int] | None = None,
+        *,
+        grant: ManagedGrant | None = None,
     ) -> DinksterQwen3VlPrefixCache:
         n = len(prefix_ids)
         ids, tags = self._token_buffers(prefix_ids, prefix_tags)
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
         ph = self._lib.dk_qwen3vl_encoder_cache_prefix(
             self._handle,
             ids,
@@ -6550,6 +6549,8 @@ class DinksterQwen3VlEncoder:
         prefix: DinksterQwen3VlPrefixCache,
         suffix_ids: list[int],
         suffix_tags: list[int] | None = None,
+        *,
+        grant: ManagedGrant | None = None,
     ) -> Any:
         import torch
 
@@ -6557,6 +6558,7 @@ class DinksterQwen3VlEncoder:
         total_n = prefix.prefix_len + sn
         ids, tags = self._token_buffers(suffix_ids, suffix_tags)
         out = torch.empty((total_n, self.hidden_size), dtype=torch.float32)
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
         rc = self._lib.dk_qwen3vl_encoder_encode_with_prefix(
             self._handle,
             prefix._handle,
@@ -6581,8 +6583,9 @@ class DinksterQwen3VlEncoder:
             _raise_last_err(self._lib, "dk_qwen3vl_park_to_host")
         return int(freed.value)
 
-    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+    def resume_on_gpu(self, headroom_bytes: int = 0, *, grant: ManagedGrant | None = None) -> int:
         mapped = ctypes.c_size_t(0)
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
         rc = self._lib.dk_qwen3vl_resume_on_gpu(
             self._handle,
             int(headroom_bytes),

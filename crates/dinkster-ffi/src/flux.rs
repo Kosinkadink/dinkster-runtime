@@ -144,9 +144,10 @@ unsafe fn sample(
             let granted = granted?;
             let name = cstr_to_str(sampler)?;
             let sampled = SampledLatent::Image { height, width };
-            let running = h.execution.run_sample(&granted, steps, name, sampled)?;
+            let call = h.execution.sample(&granted, steps, name, sampled)?;
+            let running = call.running.as_ref();
             ensure!(
-                h.engine.family_kind() == DiffusionFamilyKind::Flux1,
+                call.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
             let mode = MultiGpuDiffusionMode::parse(strategy)?;
@@ -171,7 +172,7 @@ unsafe fn sample(
                 ..Default::default()
             };
             let sigmas = simple_sample_schedule(steps, guider.sampler)?;
-            let channels = h.engine.out_channels();
+            let channels = call.engine.out_channels();
             let shape = [1, channels, height, width];
             ensure!(
                 !latent.is_null()
@@ -180,11 +181,11 @@ unsafe fn sample(
                         == Some(latent_len),
                 "Invalid latent output buffer"
             );
-            let dim = h.engine.context_dim();
+            let dim = call.engine.context_dim();
             // The grant's admission counts each text copy until it is made, and again
             // once this call lets it go.
             let pos = conditioning(positive, dim)?;
-            let _positive = conditioning_copied(running.as_ref(), &pos);
+            let _positive = conditioning_copied(running, &pos);
             let neg = if !crate::sampling::runs_negative(cfg) {
                 None
             } else {
@@ -193,12 +194,12 @@ unsafe fn sample(
                     dim,
                 )?)
             };
-            let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
+            let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running, neg));
             let noise =
                 prepare_multistream_seed_noise_f32(&[&shape], seed, guider.seed_mode, None)?
                     .pop()
                     .context("Missing seeded noise")?;
-            let out = h.engine.sample_f32(
+            let out = call.engine.sample_f32(
                 &granted,
                 mode,
                 &guider,
