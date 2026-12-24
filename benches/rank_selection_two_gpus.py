@@ -308,10 +308,12 @@ class Small:
     compare outputs and do not time."""
 
     def __init__(self, name: str, sampler: Any, path: Path, weights: list[dict[str, Any]],
-                 schedule: tuple[int, str], conditioning: int, sample: Any) -> None:
+                 schedule: tuple[int, str], conditioning: dict[str, Any], latent: Any,
+                 sample: Any) -> None:
         self.name, self.sampler, self.path, self.weights = name, sampler, path, weights
-        # The steps and sampler of the sample, and the bytes of the conditioning it copies.
-        self.schedule, self.conditioning = schedule, conditioning
+        # What a managed call declares of the sample: its steps and sampler, the prompts
+        # it is given and the shape of the latent it starts from.
+        self.schedule, self.conditioning, self.latent = schedule, conditioning, latent
         self.sample = sample
 
 
@@ -335,15 +337,19 @@ def small_samples(args: argparse.Namespace) -> list[Small]:
             dispatch=timed.dispatch, progress=timed.progress,
         )
 
+    def given_text(cfg: float, positive: memoryview, negative: memoryview) -> dict[str, Any]:
+        return {"cfg": cfg, "positive": {"shape": list(positive.shape)},
+                "negative": {"shape": list(negative.shape)}}
+
     h3, dev = models / args.minimax_model, models / args.flux_model
-    prompts = sum(part.nbytes for prompt in (positive, negative) for part in prompt)
     return [
         Small("minimax_h3", runtime.DinksterDiffusionSampler, h3,
               [{"kind": "minimax_h3.diffusion", "path": str(h3), "adapters": [],
                 "controls": [], "windowed": False}],
-              (4, "res_multistep"), 2 * text.nbytes, minimax),
+              (4, "res_multistep"), given_text(3.0, text, text),
+              {"video": [1, 24, 5, 24, 40], "audio": [1, 32, 2, 31]}, minimax),
         Small("flux1", DinksterFluxSampler, dev, [{"kind": "flux1.diffusion", "path": str(dev)}],
-              (4, "euler"), prompts, flux1),
+              (4, "euler"), given_text(3.5, positive[0], negative[0]), [1, 16, 64, 64], flux1),
     ]
 
 
@@ -407,7 +413,8 @@ def managed_devices(args: argparse.Namespace, results: list[dict[str, Any]]) -> 
                 loaded = () if engine is None else (engine,)
                 with runtime.managed_grant(
                     small.weights, models=loaded, factors=loaded, ranks=len(assigned),
-                    extra=small.conditioning, schedule=small.schedule,
+                    schedule=small.schedule, conditioning=small.conditioning,
+                    latent=small.latent,
                 ) as grant:
                     for backend in assigned:
                         grant.assign(backend, capacity)
