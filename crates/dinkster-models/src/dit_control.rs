@@ -3239,7 +3239,10 @@ impl ParkableStage for NextDiTFunControlEngine {
 // ============================================================================
 
 const H3_HIDDEN: usize = 5376;
-const H3_PATCH_DIM: usize = 49 * 4; // 196
+/// Channels of a control latent, and of the largest hint: `[control, visibility, masked]`.
+const H3_CONTROL_CHANNELS: usize = 24;
+const H3_HINT_CHANNELS: usize = 2 * H3_CONTROL_CHANNELS + 1;
+const H3_PATCH_DIM: usize = H3_HINT_CHANNELS * 4; // 196
 
 struct H3ControlCurves(Vec<(Vec<f32>, Vec<f32>)>);
 
@@ -3356,7 +3359,25 @@ pub struct MiniMaxH3FunControlEngine {
 unsafe impl Send for MiniMaxH3FunControlEngine {}
 
 impl MiniMaxH3FunControlEngine {
-    pub fn host_capacity(path: &Path) -> Result<(usize, usize, usize, usize)> {
+    /// Patch rows of a hint for a video of `vid_t` latent frames, `lat_h` high and
+    /// `lat_w` wide: one for each 2x2 patch of each frame.
+    fn patch_rows(vid_t: usize, lat_h: usize, lat_w: usize) -> usize {
+        vid_t * lat_h.div_ceil(2) * lat_w.div_ceil(2)
+    }
+
+    /// The host layout of the control checkpoint at `path`, applied to a sampled video of
+    /// `latent` frames, height and width from a hint of `channels` channels (the control
+    /// latent's when the caller names none), and the bytes of the one buffer a rank needs
+    /// for it: the modulation, or the hint crop of a call sampled in context windows.
+    pub fn host_demand(
+        path: &Path,
+        [frames, height, width]: [usize; 3],
+        channels: Option<usize>,
+        windowed: bool,
+    ) -> Result<(crate::host_demand::HostDemand, usize)> {
+        let channels = channels.unwrap_or(H3_CONTROL_CHANNELS);
+        anyhow::ensure!(frames > 0 && height > 0 && width > 0, "Invalid control latent shape");
+        anyhow::ensure!((1..=H3_HINT_CHANNELS).contains(&channels), "Invalid control hint channels");
         let st = SafetensorsFile::open(path)?;
         let (count, curves) = H3ControlCurves::layout(&st);
         let caps = Self::block_capacities(&st, count)?;
@@ -3367,7 +3388,17 @@ impl MiniMaxH3FunControlEngine {
         // Native AV uses video/audio timesteps and their two conditioning
         // floors. Each parallel block also has one raw projection row.
         let modulation = (count * 18 * H3_HIDDEN * (4 + 1) + 4 * 8) * size_of::<f32>();
-        Ok((fixed + blocks, blocks, crate::host_layout::mapped_blocks(&[*largest]), modulation))
+        // The caller keeps the hint, and each rank its patch rows.
+        let hint = channels * frames * height * width * size_of::<f32>();
+        let rows = Self::patch_rows(frames, height, width) * H3_PATCH_DIM * size_of::<f32>();
+        let demand = crate::host_demand::HostDemand {
+            total: fixed + blocks + hint,
+            streamed: blocks,
+            largest: crate::host_layout::mapped_blocks(&[*largest]),
+            per_rank: rows,
+            ..Default::default()
+        };
+        Ok((demand, modulation.max(if windowed { hint } else { 0 })))
     }
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
@@ -3519,8 +3550,8 @@ impl MiniMaxH3FunControlEngine {
 
     pub(crate) fn check_hint(len: usize, shape: [usize; 4]) -> Result<()> {
         crate::controlnet::check_input("MiniMax H3 Fun hint", len, &shape)?;
-        if shape[0] > 49 {
-            bail!("MiniMax H3 Fun accepts at most 49 channels");
+        if shape[0] > H3_HINT_CHANNELS {
+            bail!("MiniMax H3 Fun accepts at most {H3_HINT_CHANNELS} channels");
         }
         Ok(())
     }
@@ -3536,11 +3567,9 @@ impl MiniMaxH3FunControlEngine {
         lat_w: usize,
     ) -> Result<()> {
         Self::check_hint(control_cthw_f32.len(), [c_in, vid_t, lat_h, lat_w])?;
-        let h_pad = (lat_h + 1) & !1;
-        let w_pad = (lat_w + 1) & !1;
-        let h_tok = h_pad / 2;
-        let w_tok = w_pad / 2;
-        let target_rows = vid_t * h_tok * w_tok;
+        let h_tok = lat_h.div_ceil(2);
+        let w_tok = lat_w.div_ceil(2);
+        let target_rows = Self::patch_rows(vid_t, lat_h, lat_w);
         self.prepared_target_rows_f32 = None;
         let mut rows = vec![0.0f32; target_rows * H3_PATCH_DIM];
 

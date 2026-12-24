@@ -1,24 +1,48 @@
 //! What running a model needs on the host, read from its checkpoint.
 //!
-//! A caller names the weights it is about to run (`WeightSpec`); the sizes and the
-//! arithmetic stay here. A model family is added with one variant and one arm of
-//! `WeightSpec::demand`, which returns the family's own layout.
+//! A caller names the weights it is about to run (`WeightSpec`); the sizes stay with the
+//! code that allocates them. A model family is added with one variant and one arm of
+//! `WeightSpec::demand`, which returns the layout the family's own code works out.
 use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::MiniMaxH3FunControlEngine;
 use crate::flux::FluxEngine;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
-use crate::minimax_h3::{lora_host_capacity, MiniMaxH3Model};
+use crate::minimax_h3::MiniMaxH3Model;
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
 use crate::minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder;
 use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
-use anyhow::{ensure, Result};
+use anyhow::Result;
+use dinkster_nn::shared_host::DiskSourceStamp;
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// The sampling schedule of a call, as its caller names it.
+#[derive(Clone, Copy)]
+pub struct SampleSchedule<'a> {
+    pub steps: usize,
+    pub sampler: &'a str,
+}
+
+/// Rows that weights compute from their checkpoint for a call and that a store keeps
+/// (`dinkster_nn::computed_store`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputedDemand {
+    /// The store: the kind of row, and the checkpoint the rows are computed from.
+    pub kind: &'static str,
+    pub source: DiskSourceStamp,
+    /// The rows the call will ask for. None when the call names no schedule.
+    pub keys: Vec<u64>,
+    /// Host bytes of one row, as the store allocates it.
+    pub row_bytes: usize,
+    /// Checkpoint bytes read once to compute rows the store lacks: all of them, and the
+    /// largest that is read at a time.
+    pub staging: (usize, usize),
+}
+
 /// The host layout of weights that are about to run, with none of them on a device.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostDemand {
     /// Everything kept on the host while the model runs.
     pub total: usize,
@@ -34,14 +58,14 @@ pub struct HostDemand {
     pub factors: usize,
     /// Host bytes one call uses and returns.
     pub transient: usize,
-    /// Checkpoint bytes read once for a sampling schedule the model has not run: all of
-    /// them, and the largest that is read at a time.
-    pub schedule: (usize, usize),
+    /// Rows the weights compute for the call beside all of the above.
+    pub computed: Vec<ComputedDemand>,
 }
 
 impl HostDemand {
     /// Weights that run in one call: their sizes add, and they pack one block at a time.
-    pub fn beside(self, other: Self) -> Self {
+    pub fn beside(mut self, other: Self) -> Self {
+        self.computed.extend(other.computed);
         Self {
             total: self.total + other.total,
             streamed: self.streamed + other.streamed,
@@ -49,11 +73,16 @@ impl HostDemand {
             per_rank: self.per_rank + other.per_rank,
             factors: self.factors + other.factors,
             transient: self.transient + other.transient,
-            schedule: (
-                self.schedule.0 + other.schedule.0,
-                self.schedule.1.max(other.schedule.1),
-            ),
+            computed: self.computed,
         }
+    }
+
+    /// Checkpoint bytes read once to compute rows no store has: all of them, and the
+    /// largest that is read at a time.
+    pub fn staging(&self) -> (usize, usize) {
+        self.computed.iter().fold((0, 0), |(total, largest), rows| {
+            (total + rows.staging.0, largest.max(rows.staging.1))
+        })
     }
 
     /// Host bytes kept while `ranks` run, with nothing on a device.
@@ -90,6 +119,9 @@ impl HostDemand {
 pub struct H3ControlSpec {
     pub path: PathBuf,
     pub latent: [usize; 3],
+    /// Channels of the hint the caller keeps for the patch, for a hint that carries more
+    /// than the control latent.
+    pub channels: Option<usize>,
 }
 
 /// Weights a caller is about to run, by family and role.
@@ -127,43 +159,27 @@ pub enum WeightSpec {
     Flux1Diffusion { path: PathBuf },
 }
 
-const H3_LATENT_CHANNELS: usize = 24;
-/// Bytes of control activations a rank keeps for each 2x2 patch of the sampled latent.
-const H3_CONTROL_ROW_BYTES: usize = 196 * 4;
-
 impl WeightSpec {
-    pub fn demand(&self) -> Result<HostDemand> {
+    /// The host layout of the weights, and the rows they compute for a call that samples
+    /// `schedule`.
+    pub fn demand(&self, schedule: Option<SampleSchedule>) -> Result<HostDemand> {
         Ok(match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
-                let (total, projections, projection, streamed, largest) =
-                    MiniMaxH3Model::host_weight_capacity(path)?;
-                let mut demand = HostDemand {
-                    total,
-                    streamed,
-                    largest,
-                    schedule: (projections, projection),
-                    ..Default::default()
-                };
-                for adapter in adapters {
-                    demand.factors += lora_host_capacity(adapter)?;
-                }
-                // A rank keeps the rows of every control, and one buffer the largest
+                let mut demand = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
+                // A rank keeps the rows of every control, and one buffer that the largest
                 // hint crop or modulation fits in.
-                let mut scratch = 0;
+                let mut buffer = 0;
                 for control in controls {
-                    let [frames, height, width] = control.latent;
-                    ensure!(frames > 0 && height > 0 && width > 0, "Invalid control latent shape");
-                    let (size, blocks, block, modulation) =
-                        MiniMaxH3FunControlEngine::host_capacity(&control.path)?;
-                    let hint = H3_LATENT_CHANNELS * frames * height * width * size_of::<f32>();
-                    demand.total += size + hint;
-                    demand.streamed += blocks;
-                    demand.largest = demand.largest.max(block);
-                    demand.per_rank +=
-                        frames * height.div_ceil(2) * width.div_ceil(2) * H3_CONTROL_ROW_BYTES;
-                    scratch = scratch.max(modulation.max(if *windowed { hint } else { 0 }));
+                    let (weights, scratch) = MiniMaxH3FunControlEngine::host_demand(
+                        &control.path,
+                        control.latent,
+                        control.channels,
+                        *windowed,
+                    )?;
+                    demand = demand.beside(weights);
+                    buffer = buffer.max(scratch);
                 }
-                demand.per_rank += scratch;
+                demand.per_rank += buffer;
                 demand
             }
             Self::H3FrameEncoder { path } => {
@@ -175,14 +191,7 @@ impl WeightSpec {
                     MiniMaxVideoVaeDecoder::host_weight_capacity(path, *frames, *height, *width)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
-            Self::H3AudioDecoder { path, steps } => {
-                ensure!(*steps > 0, "Invalid audio latent length");
-                let (total, streamed, largest) = MiniMaxAudioVaeDecoder::host_weight_capacity(path)?;
-                // Input copy, permuted latent, planar download, interleaved result and
-                // caller output.
-                let transient = steps * 2 * (2 * 32 + 3 * 800) * 4;
-                HostDemand { total, streamed, largest, transient, ..Default::default() }
-            }
+            Self::H3AudioDecoder { path, steps } => MiniMaxAudioVaeDecoder::host_demand(path, *steps)?,
             Self::Qwen3VlText { path } => {
                 let (total, streamed, largest) = Qwen3VlEncoder::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
@@ -229,7 +238,7 @@ mod tests {
             per_rank: 5,
             factors: 4,
             transient: 7,
-            schedule: (0, 0),
+            computed: Vec::new(),
         };
         // Two ranks keep 118 bytes in all, 38 of them outside the blocks.
         assert_eq!(demand.persistent(2), 118);
@@ -273,7 +282,7 @@ mod tests {
             panic!("parsed another kind");
         };
         assert!(adapters.is_empty() && !windowed);
-        assert_eq!(controls[0].latent, [5, 30, 52]);
+        assert_eq!((controls[0].latent, controls[0].channels), ([5, 30, 52], None));
         assert!(serde_json::from_str::<WeightSpec>(r#"{"kind": "unknown", "path": "x"}"#).is_err());
     }
 }
