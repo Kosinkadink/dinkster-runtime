@@ -212,6 +212,12 @@ impl DiffusionModel for UnifiedFluxModel {
     fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
         Some(self)
     }
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.control_slots.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
+    }
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {

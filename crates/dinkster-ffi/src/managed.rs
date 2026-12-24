@@ -165,7 +165,7 @@ impl Execution {
     /// copied for the call. A handle the ungranted API loaded samples what it is asked.
     pub(crate) fn run_sample(
         &self,
-        ranks: usize,
+        ranks: &[usize],
         steps: usize,
         sampler: &str,
         latent: SampledLatent,
@@ -177,32 +177,39 @@ impl Execution {
         Ok(running)
     }
 
-    /// `run` for a call that samples on the first `ranks` devices of a managed handle,
-    /// each of which the bound grant has to be assigned.
-    fn run_on_ranks(&self, ranks: usize) -> Result<Option<Running>> {
+    /// `run` for a call that samples on the `ranks` of a managed handle, each of whose
+    /// devices the bound grant has to be assigned.
+    fn run_on_ranks(&self, ranks: &[usize]) -> Result<Option<Running>> {
         let running = self.run()?;
         if let (Some(running), Some(bound)) = (&running, &self.0) {
-            let devices = bound
-                .backends
-                .get(..ranks)
-                .context("The call samples on more devices than the model is loaded on")?;
-            running.ensure_assigned(devices)?;
+            let device = |&rank: &usize| bound.backends.get(rank).cloned();
+            let devices: Vec<_> = ranks
+                .iter()
+                .map(device)
+                .collect::<Option<_>>()
+                .context("The call samples on a rank the model is not loaded on")?;
+            running.ensure_assigned(&devices)?;
         }
         Ok(running)
     }
 
     /// Binds a later call's grant for the calls the binding thread makes. The grant has
-    /// to declare every checkpoint the handle was created from and be assigned its
-    /// first device. A call may sample on fewer devices than the model is loaded on, so
-    /// the rest are checked when it samples. A call already running on the handle keeps
-    /// the grant it started under.
+    /// to declare every checkpoint the handle was created from and be assigned one of
+    /// its devices. A call may sample on some of the devices the model is loaded on,
+    /// whichever they are, so each is checked when it samples. A call already running
+    /// on the handle keeps the grant it started under.
     fn bind(&self, grant: &Arc<ManagedGrant>) -> Result<()> {
         let bound = self
             .0
             .as_ref()
             .context("This model was loaded without a grant and cannot run under one")?;
+        let is_assigned = |backend: &&Arc<CudaBackend>| {
+            grant.ensure_assigned(std::slice::from_ref(*backend)).is_ok()
+        };
+        let device = bound.backends.iter().find(is_assigned).unwrap_or(&bound.backends[0]);
         for loaded in &bound.loaded {
-            grant.authorize(loaded.role, &loaded.path, &bound.backends[..1], loaded.kind)?;
+            let device = std::slice::from_ref(device);
+            grant.authorize(loaded.role, &loaded.path, device, loaded.kind)?;
         }
         let mut grants = bound.grants.lock().unwrap();
         grants.retain(|_, held| held.upgrade().is_some_and(|held| held.is_live()));
@@ -385,8 +392,7 @@ pub(crate) fn conditioning_copied(
     let running = running?;
     let grants = grants().lock().unwrap();
     let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
-    let copies: Vec<_> = stream.host_buffers().cloned().collect();
-    Some(grant.admission.conditioning_copied(&copies))
+    Some(grant.admission.conditioning_copied(&stream.host_copies()))
 }
 
 unsafe fn granted_backends(
@@ -763,13 +769,25 @@ mod tests {
         // A model loaded on two devices runs for a call that was assigned the first, on
         // that device alone.
         let second = CudaBackend::new(BUDGET).unwrap();
-        let wide =
-            Execution::managed(&next, vec![backend.clone(), second], vec![flux_weights()]);
+        let both = vec![backend.clone(), second.clone()];
+        let wide = Execution::managed(&next, both, vec![flux_weights()]);
         wide.bind(&next).unwrap();
-        assert!(wide.run_on_ranks(1).unwrap().is_some());
-        let unassigned = refusal(wide.run_on_ranks(2));
+        assert!(wide.run_on_ranks(&[0]).unwrap().is_some());
+        for ranks in [&[0, 1][..], &[1], &[1, 0]] {
+            let unassigned = refusal(wide.run_on_ranks(ranks));
+            assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
+        }
+        assert!(wide.run_on_ranks(&[0, 2]).is_err());
+
+        // A call that was assigned the second runs it there alone, and one that was
+        // assigned neither cannot be bound to it.
+        let other = declared_flux("flux.safetensors");
+        assert!(wide.bind(&other).is_err());
+        other.assign_device(&second).unwrap();
+        wide.bind(&other).unwrap();
+        assert!(wide.run_on_ranks(&[1]).unwrap().is_some());
+        let unassigned = refusal(wide.run_on_ranks(&[0]));
         assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
-        assert!(wide.run_on_ranks(3).is_err());
 
         // A handle the ungranted API loaded needs no grant and cannot take one.
         let ungranted = Execution::default();
@@ -792,7 +810,7 @@ mod tests {
 
         first.close();
         assert!(backend.has_live_grant(), "the other call's grant is still live");
-        let stale = refusal(handle.run_on_ranks(1));
+        let stale = refusal(handle.run_on_ranks(&[0]));
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
         // The live grant did not declare the model, so it cannot be bound to it either.
         let undeclared = handle.bind(&other).unwrap_err().to_string();
@@ -833,10 +851,10 @@ mod tests {
 
         let (number, flux) =
             sampler(r#", "schedule": {"steps": 20, "sampler": "euler"}, "latent": [1, 16, 96, 128]"#);
-        assert!(flux.run_sample(1, 20, "euler", image(96, 128)).unwrap().is_some());
-        let longer = refusal(flux.run_sample(1, 30, "euler", image(96, 128)));
+        assert!(flux.run_sample(&[0], 20, "euler", image(96, 128)).unwrap().is_some());
+        let longer = refusal(flux.run_sample(&[0], 30, "euler", image(96, 128)));
         assert!(longer.contains("declared 20 steps of euler and samples 30 steps of euler"), "{longer}");
-        let turned = refusal(flux.run_sample(1, 20, "euler", image(128, 96)));
+        let turned = refusal(flux.run_sample(&[0], 20, "euler", image(128, 96)));
         assert!(turned.contains("declared a sample from Tensor([1, 16, 96, 128])"), "{turned}");
         dk_managed_grant_close(number);
 
@@ -845,18 +863,18 @@ mod tests {
             r#", "schedule": {"steps": 8, "sampler": "heun"},
                 "latent": {"video": [1, 24, 7, 30, 52], "audio": [1, 32, 2, 11]}"#,
         );
-        assert!(h3.run_sample(1, 8, "heun", av).unwrap().is_some());
-        assert!(h3.run_sample(1, 8, "heun", image(30, 52)).is_err());
+        assert!(h3.run_sample(&[0], 8, "heun", av).unwrap().is_some());
+        assert!(h3.run_sample(&[0], 8, "heun", image(30, 52)).is_err());
         dk_managed_grant_close(number);
 
         // A call that named no sample draws none, whatever it is asked for.
         let (number, silent) = sampler("");
-        let unnamed = refusal(silent.run_sample(1, 20, "euler", image(96, 128)));
+        let unnamed = refusal(silent.run_sample(&[0], 20, "euler", image(96, 128)));
         assert!(unnamed.contains("declared no sampling schedule"), "{unnamed}");
         assert!(silent.run().unwrap().is_some(), "the grant still runs what is no sample");
         dk_managed_grant_close(number);
 
-        assert!(Execution::default().run_sample(1, 30, "heun", image(1, 1)).unwrap().is_none());
+        assert!(Execution::default().run_sample(&[0], 30, "heun", image(1, 1)).unwrap().is_none());
     }
 
     /// Two callers share a model, each with its own grant. Whichever binds last, each
@@ -975,6 +993,20 @@ mod tests {
         let held = conditioning_copied(Some(&call), &pooled);
         assert_eq!(counted(), (36, 115 - 36));
         drop((held, pooled, call));
+        assert_eq!(counted(), (0, 115));
+
+        // So are the vectors an import counted for the stream's tags and latents.
+        let call = run(guided).unwrap();
+        let mut tagged = stream(6).with_h3_ext(dinkster_models::unified::H3UnifiedCondExt {
+            token_tags: Some(Arc::new(vec![1; 2])),
+            ..Default::default()
+        });
+        assert_eq!(counted(), (24, 115), "vectors of its own are not counted until the import says so");
+        tagged.count_owned_copies();
+        assert_eq!(counted(), (24 + 16, 115));
+        let held = conditioning_copied(Some(&call), &tagged);
+        assert_eq!(counted(), (40, 115 - 40));
+        drop((held, tagged, call));
         assert_eq!(counted(), (0, 115));
 
         // The call is made again and copies both. What stays counted is the caller's own.

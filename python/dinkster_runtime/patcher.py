@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from math import prod
 from pathlib import Path
 from threading import Lock, local
-from typing import Any
+from typing import Any, NamedTuple
 
 _LIB_CACHE: ctypes.CDLL | None = None
 _DINKSTER_HOOK_REF_PATHS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
@@ -90,7 +90,7 @@ def _find_ffi_library() -> Path:
 _HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
 _CANCEL_PROBE = ctypes.CFUNCTYPE(ctypes.c_bool)
 _STEP_PROGRESS = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_size_t)
-_DISPATCH = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_char_p)
+_DISPATCH = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p)
 
 
 class _H3Image(ctypes.Structure):
@@ -849,15 +849,14 @@ def _get_ffi() -> ctypes.CDLL:
         windows.restype = ctypes.c_int32
     lib.dk_diffusion_add_replica.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_diffusion_add_replica.restype = ctypes.c_int32
-    lib.dk_h3_sampling_ranks_v2.argtypes = [
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float,
-        ctypes.c_char_p, ctypes.c_bool, ctypes.c_char_p,
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+    lib.dk_diffusion_sampling_devices.argtypes = [
+        ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), _DISPATCH
     ]
-    lib.dk_h3_sampling_ranks_v2.restype = ctypes.c_size_t
+    lib.dk_diffusion_sampling_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
-    lib.dk_sample_conditioned_av_f32_with_events_v10.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
+    lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+        ctypes.c_uint64, ctypes.c_size_t, ctypes.c_float,
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(_H3Prompt), ctypes.POINTER(_H3Prompt),
         ctypes.POINTER(_FrameGuide), ctypes.c_size_t,
@@ -866,7 +865,7 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH,
     ]
-    lib.dk_sample_conditioned_av_f32_with_events_v10.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_events_v11.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5459,6 +5458,168 @@ def host_demand(weights: Sequence[dict[str, Any]]) -> dict[str, int]:
     return dict(zip(_HOST_DEMAND_FIELDS, sizes, strict=True))
 
 
+class RankPlan(NamedTuple):
+    """The devices a sample runs on and its split. `devices` are their places among the
+    devices the sample was offered, in rank order, and `ranks` how many there are.
+    `reason` says why the requested split or some offered devices are not used, and is
+    empty when they all are."""
+
+    ranks: int
+    split: str
+    reason: str
+    devices: tuple[int, ...]
+
+
+def sampling_ranks(
+    weights: Sequence[dict[str, Any]], budgets: Sequence[int], steps: int, cfg: float,
+    shapes: Sequence[Sequence[int]], *,
+    windows: dict[str, Any] | None = None, strategy: str = "auto",
+    ordinals: Sequence[int] | None = None,
+) -> RankPlan:
+    """Choose a sample's split and devices before opening a backend or reading sample data.
+
+    `weights` names what the call runs, as for `host_demand`; `budgets` are the bytes each
+    offered device may map; `shapes` are the latent stream shapes in the model's order,
+    the sampled latent first. `ordinals` are the CUDA ordinals of the offered devices
+    when they are not their places in `budgets`; the reason names devices by them.
+
+    The devices chosen are the same whatever order they are offered in: those that are
+    granted enough for the whole model, or, when none is, as much as the one granted
+    the most. The sampler takes the devices it is granted in their order.
+    """
+    lib = _get_ffi()
+    chosen: list[tuple[int, str, str]] = []
+
+    def report(ranks: int, split: bytes, reason: bytes) -> bool:
+        chosen.append((ranks, split.decode(), reason.decode()))
+        return True
+
+    spec = _host_spec(
+        weights, budgets=list(budgets), steps=steps, cfg=cfg,
+        shapes=[list(shape) for shape in shapes], windows=windows or {}, strategy=strategy,
+        ordinals=list(ordinals or ()),
+    )
+    devices = (ctypes.c_size_t * len(budgets))()
+    count = lib.dk_diffusion_sampling_devices(spec, devices, _DISPATCH(report))
+    if not count:
+        _raise_last_err(lib, "dk_diffusion_sampling_devices")
+    return RankPlan(*chosen[0], tuple(devices[:count]))
+
+
+class _SampleEvents:
+    """The callbacks of one sampling call. ctypes cannot propagate an exception across
+    the callback boundary: the first one a callback raises stops the call and is kept
+    in `error` for the caller to raise."""
+
+    def __init__(
+        self, cancelled: Callable[[], bool] | None, progress: Callable[[int, int], None] | None,
+        dispatch: Callable[[RankPlan], None] | None,
+    ) -> None:
+        self.error: BaseException | None = None
+
+        def check_cancelled() -> bool:
+            try:
+                return cancelled is not None and cancelled()
+            except BaseException as exc:
+                self.error = exc
+                return True
+
+        def report(call: Callable[[], None]) -> bool:
+            try:
+                call()
+                return True
+            except BaseException as exc:
+                self.error = exc
+                return False
+
+        self.cancelled = _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE()
+        self.progress = _STEP_PROGRESS() if progress is None else _STEP_PROGRESS(
+            lambda step, total: report(lambda: progress(step, total))
+        )
+        # A sampler takes the first of the devices it is granted.
+        self.dispatch = _DISPATCH() if dispatch is None else _DISPATCH(
+            lambda ranks, split, reason: report(
+                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode(), tuple(range(ranks))))
+            )
+        )
+
+
+class _DiffusionRanks:
+    """The ranks of one resident diffusion handle, in the order of its backends."""
+
+    _lib: Any
+    _lock: Any
+    _handle: int | None
+    backends: tuple[DinksterBackend, ...]
+
+    def mapped_bytes_by_rank(self) -> tuple[int, ...]:
+        with self._lock:
+            if not self._handle:
+                return ()
+            sizes = (ctypes.c_size_t * len(self.backends))()
+            if self._lib.dk_diffusion_mapped_bytes(self._handle, sizes, len(sizes)):
+                _raise_last_err(self._lib, "dk_diffusion_mapped_bytes")
+            return tuple(sizes)
+
+    def park_rank(self, rank: int) -> int:
+        with self._lock:
+            if not self._handle:
+                return 0
+            freed = self._lib.dk_diffusion_park_rank(self._handle, rank)
+            if freed == ctypes.c_size_t(-1).value:
+                _raise_last_err(self._lib, "dk_diffusion_park_rank")
+            return freed
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls this thread makes next under `grant`. A sampler loaded with
+        `grant=` runs only while the grant its caller bound is open, so each call binds
+        its own first."""
+        with self._lock:
+            _bind(self._lib, "diffusion", grant, self._handle)
+
+    def ensure_backends(
+        self, backends: Sequence[DinksterBackend], grant: ManagedGrant | None = None
+    ) -> None:
+        """Load a replica on each of `backends` the sampler has no rank on, under `grant`
+        for a sampler that was loaded with one. Existing ranks keep their places."""
+        with self._lock:
+            if not self._handle:
+                raise ValueError("The sampler is closed")
+            for backend in backends:
+                if any(loaded is backend for loaded in self.backends):
+                    continue
+                if grant is not None:
+                    name = "dk_managed_diffusion_add_replica"
+                    failed = getattr(self._lib, name)(grant.number, self._handle, backend._handle)
+                else:
+                    name = "dk_diffusion_add_replica"
+                    failed = getattr(self._lib, name)(self._handle, backend._handle)
+                if failed != 0:
+                    _raise_last_err(self._lib, name)
+                self.backends += (backend,)
+                self._ranks_added()
+
+    def _ranks_added(self) -> None:
+        pass
+
+    def _granted_ranks(
+        self, granted_devices: int | None, backends: Sequence[DinksterBackend] | None
+    ) -> Any:
+        """The ranks a sample may run on, as the runtime reads them: the ranks loaded on
+        `backends`, in that order, or else the first `granted_devices` ranks, or all."""
+        if backends is None:
+            count = len(self.backends) if granted_devices is None else granted_devices
+            ranks = list(range(count))
+        elif granted_devices is not None:
+            raise ValueError("Name the sampling devices by their backends or by a count")
+        else:
+            loaded = {id(backend): rank for rank, backend in enumerate(self.backends)}
+            if any(id(backend) not in loaded for backend in backends):
+                raise ValueError("The sampler has no rank on one of the sampling backends")
+            ranks = [loaded[id(backend)] for backend in backends]
+        return (ctypes.c_size_t * len(ranks))(*ranks)
+
+
 def _weight_groups(models: Sequence[object], vision: bool) -> list[int]:
     groups = [group for model in models if (group := getattr(model, "_weight_owners", None))]
     if vision:
@@ -5640,29 +5801,10 @@ def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant, handle: int) -> Non
         _raise_last_err(lib, name)
 
 
-class DinksterDiffusionSampler(_AssignedDiffusionEngine):
+class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
     """Sample empty MiniMax-H3 AV latents on the host's assigned backends."""
 
     _family = "diffusion"
-
-    @staticmethod
-    def sampling_ranks(
-        devices: int, steps: int, cfg: float, windows: dict[str, Any] | None,
-        video: Sequence[int], audio: Sequence[int],
-        *, strategy: str = "auto", controlled: bool = False,
-    ) -> int:
-        """Plan from latent shapes before opening a backend or reading sample data."""
-        if (len(video) != 5 or tuple(video[:2]) != (1, 24) or len(audio) != 4
-                or tuple(audio[:3]) != (1, 32, 2) or min(*video[2:], audio[3]) < 1):
-            raise ValueError("Expected MiniMax H3 AV shapes")
-        lib = _get_ffi()
-        count = lib.dk_h3_sampling_ranks_v2(
-            devices, steps, cfg, strategy.encode(), controlled,
-            json.dumps(windows or {}).encode(), *video[2:], audio[3],
-        )
-        if not count:
-            _raise_last_err(lib, "dk_h3_sampling_ranks_v2")
-        return count
 
     def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
                  adapters: Sequence[tuple[str | Path, float]] = (),
@@ -5676,24 +5818,6 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         if adapters:
             self._track_factors()
 
-    def mapped_bytes_by_rank(self) -> tuple[int, ...]:
-        with self._lock:
-            if not self._handle:
-                return ()
-            sizes = (ctypes.c_size_t * self.num_gpus)()
-            if self._lib.dk_diffusion_mapped_bytes(self._handle, sizes, self.num_gpus):
-                _raise_last_err(self._lib, "dk_diffusion_mapped_bytes")
-            return tuple(sizes)
-
-    def park_rank(self, rank: int) -> int:
-        with self._lock:
-            if not self._handle:
-                return 0
-            freed = self._lib.dk_diffusion_park_rank(self._handle, rank)
-            if freed == ctypes.c_size_t(-1).value:
-                _raise_last_err(self._lib, "dk_diffusion_park_rank")
-            return freed
-
     def _track_factors(self) -> None:
         for rank in range(len(self._factor_owners), self.num_gpus):
             group = self._lib.dk_diffusion_factor_owners(self._handle, rank)
@@ -5702,34 +5826,10 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             weakref.finalize(self, self._lib.dk_weight_owners_destroy, group)
             self._factor_owners.append(group)
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. A sampler loaded with
-        `grant=` runs only while the grant its caller bound is open, so each call binds
-        its own first."""
-        with self._lock:
-            _bind(self._lib, "diffusion", grant, self._handle)
-
-    def ensure_backends(
-        self, backends: tuple[DinksterBackend, ...], grant: ManagedGrant | None = None
-    ) -> None:
-        """Keep existing ranks and load only newly admitted replicas, under `grant` for
-        a sampler that was loaded with one."""
-        with self._lock:
-            if not self._handle or any(a is not b for a, b in zip(self.backends, backends)):
-                raise ValueError("Resident diffusion ranks require the original backends")
-            for backend in backends[self.num_gpus:]:
-                if grant is not None:
-                    name = "dk_managed_diffusion_add_replica"
-                    failed = getattr(self._lib, name)(grant.number, self._handle, backend._handle)
-                else:
-                    name = "dk_diffusion_add_replica"
-                    failed = getattr(self._lib, name)(self._handle, backend._handle)
-                if failed != 0:
-                    _raise_last_err(self._lib, name)
-                self.backends += (backend,)
-                self.num_gpus += 1
-            if self._factor_owners:
-                self._track_factors()
+    def _ranks_added(self) -> None:
+        self.num_gpus = len(self.backends)
+        if self._factor_owners:
+            self._track_factors()
 
     def close(self) -> None:
         with self._lock:
@@ -5740,6 +5840,7 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
         granted_devices: int | None = None,
+        backends: Sequence[DinksterBackend] | None = None,
         attention: str | None = None,
         strategy: str = "auto",
         windows: dict[str, Any] | None = None,
@@ -5752,9 +5853,15 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         prefix: tuple[memoryview, memoryview] | None = None,
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
-        dispatch: Callable[[int, str], None] | None = None,
+        dispatch: Callable[[RankPlan], None] | None = None,
     ) -> tuple[memoryview, memoryview]:
-        """Return owned float32 video and audio buffers using the simple schedule."""
+        """Return owned float32 video and audio buffers using the simple schedule.
+
+        The sample may run on the ranks loaded on `backends`, the first of them as its
+        rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
+        split from `strategy`, takes the first of those ranks the split uses, and
+        reports its choice to `dispatch`.
+        """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
 
@@ -5824,46 +5931,22 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
                 raise ValueError("Expected a shorter float32 AV prefix at the target resolution")
             vp = (ctypes.c_float * (v.nbytes // 4)).from_buffer_copy(v)
             ap = (ctypes.c_float * (a.nbytes // 4)).from_buffer_copy(a)
-        probe_error = None
-
-        def check_cancelled() -> bool:
-            nonlocal probe_error
-            try:
-                return cancelled is not None and cancelled()
-            except BaseException as exc:
-                # ctypes cannot propagate an exception across the callback boundary.
-                probe_error = exc
-                return True
-
-        def report(index: int, value: int | bytes) -> bool:
-            nonlocal probe_error
-            try:
-                if isinstance(value, bytes):
-                    if dispatch is not None:
-                        dispatch(index, value.decode())
-                elif progress is not None:
-                    progress(index, value)
-                return True
-            except BaseException as exc:
-                probe_error = exc
-                return False
-
+        events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
-            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v10(
-                self._handle, self.num_gpus if granted_devices is None else granted_devices,
+            ranks = self._granted_ranks(granted_devices, backends)
+            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(
+                self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
                 pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
-                _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
-                _STEP_PROGRESS(report) if progress is not None else _STEP_PROGRESS(),
-                _DISPATCH(report) if dispatch is not None else _DISPATCH(),
+                events.cancelled, events.progress, events.dispatch,
             )
-            if probe_error is not None:
-                raise probe_error
+            if events.error is not None:
+                raise events.error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v10")
+                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v11")
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),

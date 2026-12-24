@@ -4,6 +4,7 @@
 //! `T5EncoderEngine`, the universal diffusion engine, and `AutoencoderKlEngine`. Nothing here
 //! takes a memory figure from the caller or reports one for it to plan with.
 
+use crate::sampling::{report_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, into_handle,
     managed::{conditioning_copied, Execution},
@@ -117,16 +118,15 @@ unsafe fn conditioning(prompt: &DkFluxPrompt, width: usize) -> Result<DiffusionC
     .with_guidance(prompt.guidance))
 }
 
-/// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
-/// schedule, as KSampler runs it. `latent` receives the result in the VAE's own space.
-/// The cancellation probe may run on the sampling thread until the call returns.
-#[no_mangle]
-pub unsafe extern "C" fn dk_flux_sample_f32(
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample(
     handle: *mut DkDiffusionHandle,
+    granted: Result<Vec<usize>>,
     seed: u64,
     steps: usize,
     cfg: f32,
     sampler: *const c_char,
+    strategy: &str,
     positive: &DkFluxPrompt,
     negative: *const DkFluxPrompt,
     height: usize,
@@ -135,18 +135,21 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     latent_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
 ) -> i32 {
     status(dinkster_hal::with_cancel_probe(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
+            let granted = granted?;
             let name = cstr_to_str(sampler)?;
-            let running =
-                h.execution.run_sample(1, steps, name, SampledLatent::Image { height, width })?;
+            let sampled = SampledLatent::Image { height, width };
+            let running = h.execution.run_sample(&granted, steps, name, sampled)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
+            let mode = MultiGpuDiffusionMode::parse(strategy)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
             ensure!(
                 SamplerKind::default_sde_eta(name) == 0.0,
@@ -196,8 +199,8 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                     .pop()
                     .context("Missing seeded noise")?;
             let out = h.engine.sample_f32(
-                1,
-                MultiGpuDiffusionMode::Auto,
+                &granted,
+                mode,
                 &guider,
                 noise,
                 Vec::new(),
@@ -208,7 +211,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
                 neg.as_ref(),
                 &[],
                 &[],
-                |_, _| Ok(()),
+                |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
             )?;
             ensure!(
                 out.final_video_latent.len() == latent_len,
@@ -221,6 +224,64 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
             Ok(())
         },
     ))
+}
+
+/// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
+/// schedule, as KSampler runs it, on the `rank_count` ranks of the handle that `ranks`
+/// names, the first of them as its rank zero, or on the first of those that its split
+/// uses. `strategy` is the requested split. `latent` receives the result in the VAE's
+/// own space. The cancellation probe may run on any sampling rank until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sample_f32_v2(
+    handle: *mut DkDiffusionHandle,
+    ranks: *const usize,
+    rank_count: usize,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    strategy: *const c_char,
+    positive: &DkFluxPrompt,
+    negative: *const DkFluxPrompt,
+    height: usize,
+    width: usize,
+    latent: *mut f32,
+    latent_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
+) -> i32 {
+    let Ok(strategy) = cstr_to_str(strategy).map_err(|e| crate::set_err(&e)) else {
+        return -1;
+    };
+    let granted = crate::sampling::granted_ranks(ranks, rank_count);
+    sample(
+        handle, granted, seed, steps, cfg, sampler, strategy, positive, negative, height,
+        width, latent, latent_len, cancelled, progress, dispatch,
+    )
+}
+
+/// `dk_flux_sample_f32_v2` on the handle's first rank, with nothing reported.
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_sample_f32(
+    handle: *mut DkDiffusionHandle,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    positive: &DkFluxPrompt,
+    negative: *const DkFluxPrompt,
+    height: usize,
+    width: usize,
+    latent: *mut f32,
+    latent_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+) -> i32 {
+    sample(
+        handle, Ok(vec![0]), seed, steps, cfg, sampler, "auto", positive, negative, height,
+        width, latent, latent_len, cancelled, progress, None,
+    )
 }
 
 pub struct DkFluxTextEncoderHandle {
@@ -487,10 +548,7 @@ mod tests {
             assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
             assert_eq!(held, 4 * (rows * WIDTH + FLUX1_POOLED_DIM));
             // The buffers the admission is told of are all of them.
-            let told: usize = imported
-                .host_buffers()
-                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
-                .sum();
+            let told: usize = imported.host_copies().iter().map(|copy| copy.counted_bytes()).sum();
             assert_eq!(told, held);
             drop(imported);
             assert_eq!(pool.held_bytes(), before);
