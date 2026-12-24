@@ -2079,8 +2079,10 @@ fn sample_with_ranks(
                         .then(H3UnifiedCondExt::default);
                     let cropped_cond_holder = if let Some(ext) = cond.h3_ext.as_deref().or(carry_ext.as_ref()) {
                         if sub_f < self.full_frames || warmup_carry.is_some() {
-                            let mut c_ext = ext.clone();
-                            if sub_f < self.full_frames {
+                            // The window's conditioning is cropped from the prompt's in
+                            // place. Only a window of the whole clip that carries earlier
+                            // frames copies it, to change its masks.
+                            let h3_cond = if sub_f < self.full_frames {
                                 let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
                                     video_indices: window.t_indices.clone(),
                                     causal_anchor: if window.t_skip_front > 0 {
@@ -2092,13 +2094,22 @@ fn sample_with_ranks(
                                     audio_indices: window.secondary_t_indices.clone(),
                                     audio_overlap: 0,
                                 };
-                                c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                    &c_ext.h3_cond,
+                                crate::minimax_h3::crop_conditioning_for_window(
+                                    &ext.h3_cond,
                                     &pw,
                                     self.full_frames,
                                     self.full_aud_t,
-                                );
-                            }
+                                )
+                            } else {
+                                ext.h3_cond.clone()
+                            };
+                            let mut c_ext = H3UnifiedCondExt {
+                                refined_text_bf16: ext.refined_text_bf16.clone(),
+                                token_tags: ext.token_tags.clone(),
+                                h3_cond,
+                                attn: ext.attn.clone(),
+                                counted: None,
+                            };
                             if let Some(carry) = warmup_carry {
                                 let mut ev = x_win_primary.to_vec();
                                 let mut ea = x_win_secondary.to_vec();
