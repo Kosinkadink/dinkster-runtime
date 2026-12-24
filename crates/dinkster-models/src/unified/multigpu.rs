@@ -534,13 +534,19 @@ pub struct UniversalMultiGpuEngine {
 
 type HostWeights = Vec<Arc<dyn dinkster_hal::HostWeightOwner>>;
 
-/// Whether a rank holds exactly the host weights `admitted` names, and so adds nothing
-/// to what an admission that counted those once has to count.
+/// Whether a rank holds exactly the host weights `admitted` names, in any order, and so
+/// adds nothing to what an admission that counted those once has to count.
 fn same_backing(admitted: &HostWeights, rank: &HostWeights) -> bool {
-    admitted.len() == rank.len() && admitted.iter().zip(rank).all(|(a, b)| Arc::ptr_eq(a, b))
+    let within = |owners: &HostWeights, owner: &Arc<dyn dinkster_hal::HostWeightOwner>| {
+        owners.iter().any(|held| Arc::ptr_eq(held, owner))
+    };
+    rank.iter().all(|owner| within(admitted, owner))
+        && admitted.iter().all(|owner| within(rank, owner))
 }
 
-/// The host weights the ranks hold between them, each owner once, in rank order.
+/// The owners that answer for the host weights of a group of ranks: every owner a rank
+/// holds, each once, in rank order. A rank that holds a copy of its own is counted and
+/// kept with the rest.
 fn distinct_backing(ranks: &[&mut UniversalDiffusionRank]) -> HostWeights {
     let mut owners = HostWeights::new();
     for owner in ranks.iter().flat_map(|rank| rank.model.host_weight_owners()) {
@@ -655,6 +661,8 @@ impl UniversalMultiGpuEngine {
             rank.model.backend().bind_thread();
             Self::load_adapters(&mut *rank.model, &adapters)
         })?;
+        // The group's owners are what its ranks hold once every load has been made.
+        self.host_weights = self.workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
         Ok(self)
     }
 
@@ -718,7 +726,10 @@ impl UniversalMultiGpuEngine {
             let admitted = ranks[0].model.host_weight_owners();
             for (index, rank) in ranks.iter().enumerate() {
                 if !same_backing(&admitted, &rank.model.host_weight_owners()) {
-                    bail!("Rank {index} did not reuse the admitted checkpoint backing");
+                    bail!(
+                        "Rank {index} holds host weights other than the admitted checkpoint \
+                         backing, which no owner the admission counted answers for"
+                    );
                 }
             }
             Ok(())

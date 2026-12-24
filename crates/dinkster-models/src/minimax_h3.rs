@@ -51,6 +51,7 @@ use dinkster_samplers::{
 };
 use half::bf16;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -419,6 +420,145 @@ impl Default for H3Conditioning {
             denoise_mask_w: 0,
             audio_denoise_mask: None,
             spatial_tile_view: None,
+        }
+    }
+}
+
+fn vec_host_bytes<T>(values: &Option<Vec<T>>) -> usize {
+    values.as_ref().map_or(0, |values| values.capacity() * size_of::<T>())
+}
+
+impl H3Keyframe {
+    fn host_bytes(&self) -> usize {
+        vec_host_bytes(&self.video_latent) + vec_host_bytes(&self.audio_latent)
+    }
+}
+
+impl H3RefBlock {
+    fn host_bytes(&self) -> usize {
+        vec_host_bytes(&self.video_latent)
+            + vec_host_bytes(&self.audio_latent)
+            + vec_host_bytes(&self.keep_token_indices)
+    }
+}
+
+impl H3Conditioning {
+    /// Host bytes of the latents and kept indices of the references and frame guides.
+    pub(crate) fn latent_host_bytes(&self) -> usize {
+        self.refs.iter().map(H3RefBlock::host_bytes).sum::<usize>()
+            + self.keyframes.iter().map(H3Keyframe::host_bytes).sum::<usize>()
+    }
+
+    /// Host bytes of every vector the conditioning owns: its latents, kept indices and
+    /// denoise masks.
+    pub(crate) fn owned_host_bytes(&self) -> usize {
+        self.latent_host_bytes()
+            + vec_host_bytes(&self.denoise_mask)
+            + vec_host_bytes(&self.audio_denoise_mask)
+    }
+}
+
+/// The reference blocks a pass reads: a prompt's own, or a window's, which borrows the
+/// prompt's blocks that the window leaves whole.
+#[derive(Clone, Copy)]
+enum H3Refs<'a> {
+    Prompt(&'a [H3RefBlock]),
+    Window(&'a [Cow<'a, H3RefBlock>]),
+}
+
+impl<'a> H3Refs<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Prompt(blocks) => blocks.len(),
+            Self::Window(blocks) => blocks.len(),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a H3RefBlock> {
+        (0..self.len()).map(move |i| match self {
+            Self::Prompt(blocks) => &blocks[i],
+            Self::Window(blocks) => &*blocks[i],
+        })
+    }
+}
+
+/// A conditioning as one forward pass reads it. The keyframes, references and masks are
+/// read where their owner holds them. The spatial tile view and the two conditioning
+/// noise levels are the pass's own, so a pass sets them without copying or changing the
+/// conditioning it reads.
+#[derive(Clone, Copy)]
+pub(crate) struct H3CondView<'a> {
+    keyframes: &'a [H3Keyframe],
+    refs: H3Refs<'a>,
+    pub(crate) visual_cond_noise_aug: f32,
+    pub(crate) audio_cond_noise_aug: f32,
+    seed: u64,
+    denoise_mask: Option<&'a [f32]>,
+    denoise_mask_h: usize,
+    denoise_mask_w: usize,
+    audio_denoise_mask: Option<&'a [f32]>,
+    pub(crate) spatial_tile_view: Option<((usize, usize), (usize, usize))>,
+}
+
+impl<'a> From<&'a H3Conditioning> for H3CondView<'a> {
+    fn from(cond: &'a H3Conditioning) -> Self {
+        Self {
+            keyframes: &cond.keyframes,
+            refs: H3Refs::Prompt(&cond.refs),
+            visual_cond_noise_aug: cond.visual_cond_noise_aug,
+            audio_cond_noise_aug: cond.audio_cond_noise_aug,
+            seed: cond.seed,
+            denoise_mask: cond.denoise_mask.as_deref(),
+            denoise_mask_h: cond.denoise_mask_h,
+            denoise_mask_w: cond.denoise_mask_w,
+            audio_denoise_mask: cond.audio_denoise_mask.as_deref(),
+            spatial_tile_view: cond.spatial_tile_view,
+        }
+    }
+}
+
+/// One context window's part of a conditioning. It owns the slices the window cuts out
+/// of the frame guides, masks and clip-long references, and borrows every reference the
+/// window leaves whole. The host pool counts what it owns for as long as it lives.
+struct H3WindowCond<'a> {
+    keyframes: Vec<H3Keyframe>,
+    refs: Vec<Cow<'a, H3RefBlock>>,
+    denoise_mask: Option<Vec<f32>>,
+    audio_denoise_mask: Option<Vec<f32>>,
+    /// The conditioning the window was cut from, for everything a window does not change.
+    whole: H3CondView<'a>,
+    _counted: Arc<crate::unified::OwnedHostCopies>,
+}
+
+impl H3WindowCond<'_> {
+    fn view(&self) -> H3CondView<'_> {
+        H3CondView {
+            keyframes: &self.keyframes,
+            refs: H3Refs::Window(&self.refs),
+            denoise_mask: self.denoise_mask.as_deref(),
+            audio_denoise_mask: self.audio_denoise_mask.as_deref(),
+            ..self.whole
+        }
+    }
+
+    /// The window's conditioning with every vector its own. The copies made here and the
+    /// slices are the caller's to count from now on.
+    fn into_owned(self) -> H3Conditioning {
+        H3Conditioning {
+            keyframes: self.keyframes,
+            refs: self.refs.into_iter().map(Cow::into_owned).collect(),
+            visual_cond_noise_aug: self.whole.visual_cond_noise_aug,
+            audio_cond_noise_aug: self.whole.audio_cond_noise_aug,
+            seed: self.whole.seed,
+            denoise_mask: self.denoise_mask,
+            denoise_mask_h: self.whole.denoise_mask_h,
+            denoise_mask_w: self.whole.denoise_mask_w,
+            audio_denoise_mask: self.audio_denoise_mask,
+            spatial_tile_view: self.whole.spatial_tile_view,
         }
     }
 }
@@ -900,6 +1040,18 @@ fn build_general_packed_geometry(
     cond: &H3Conditioning,
     inv_freq: &[f32],
 ) -> PackedGeometry {
+    build_packed_geometry(text_len, vid_t, orig_h, orig_w, aud_t, cond.into(), inv_freq)
+}
+
+fn build_packed_geometry(
+    text_len: usize,
+    vid_t: usize,
+    orig_h: usize,
+    orig_w: usize,
+    aud_t: usize,
+    cond: H3CondView<'_>,
+    inv_freq: &[f32],
+) -> PackedGeometry {
     let lat_h_pad = ((orig_h + 1) / 2) * 2;
     let lat_w_pad = ((orig_w + 1) / 2) * 2;
     let (frame, w_low, w_high) = frame_grid_windowed(lat_h_pad, lat_w_pad, cond.spatial_tile_view);
@@ -916,7 +1068,7 @@ fn build_general_packed_geometry(
     row += text_len;
 
     let mut target_cursor = text_len as f64;
-    for blk in &cond.refs {
+    for blk in cond.refs.iter() {
         target_cursor += ref_t_span(blk);
     }
 
@@ -924,7 +1076,7 @@ fn build_general_packed_geometry(
     let mut cond_audio_rows = Vec::new();
 
     // 1. Keyframes (`I2VA` / `FL2VA` / `AddGuide`)
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         let cond_t = target_cursor + FRAME_RESCALE * kf.resolved_frame_index;
         if let Some(ref vlat) = kf.video_latent {
             let n = kf.vt * frame_rows;
@@ -963,7 +1115,7 @@ fn build_general_packed_geometry(
     // 2. Reference blocks (`Ref2VA`)
     if !cond.refs.is_empty() {
         let mut ref_cursor = text_len as f64;
-        for blk in &cond.refs {
+        for blk in cond.refs.iter() {
             match blk.kind {
                 H3RefKind::Image => {
                     let (r_frame, _, _) = frame_grid(blk.latent_h, blk.latent_w);
@@ -1141,7 +1293,7 @@ fn build_general_packed_geometry(
         }
     }
 
-    let pooled_video_mask = cond.denoise_mask.as_deref().and_then(|m| {
+    let pooled_video_mask = cond.denoise_mask.and_then(|m| {
         pool_video_mask_rows(
             m,
             vid_t,
@@ -1153,7 +1305,6 @@ fn build_general_packed_geometry(
     });
     let pooled_audio_mask = cond
         .audio_denoise_mask
-        .as_deref()
         .and_then(|m| pool_audio_mask_rows(m, aud_t));
 
     let total_video_embed_rows = (cond_video_rows.len() / VIDEO_PATCH_DIM) + target_video_rows;
@@ -1352,6 +1503,17 @@ pub fn crop_conditioning_for_window(
     vid_total: usize,
     aud_total: usize,
 ) -> H3Conditioning {
+    crop_window(cond.into(), win, vid_total, aud_total).into_owned()
+}
+
+/// `crop_conditioning_for_window` without the copies: a reference the window leaves
+/// whole is borrowed from `cond`.
+fn crop_window<'a>(
+    cond: H3CondView<'a>,
+    win: &PreparedMultimodalWindow,
+    vid_total: usize,
+    aud_total: usize,
+) -> H3WindowCond<'a> {
     let starts = latent_pixel_starts(vid_total);
     let first = win.video_indices[0];
     let last = *win.video_indices.last().unwrap();
@@ -1363,7 +1525,7 @@ pub fn crop_conditioning_for_window(
     let a1 = win.audio_indices.last().map(|&x| x + 1).unwrap_or(0);
 
     let mut keyframes = Vec::new();
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         let f = kf.resolved_frame_index;
         if let Some(ref vlat) = kf.video_latent {
             let vt = kf.vt;
@@ -1423,7 +1585,8 @@ pub fn crop_conditioning_for_window(
     }
 
     let mut refs = Vec::with_capacity(cond.refs.len());
-    for blk in &cond.refs {
+    let mut owned_bytes = keyframes.iter().map(H3Keyframe::host_bytes).sum::<usize>();
+    for blk in cond.refs.iter() {
         if matches!(blk.kind, H3RefKind::Video | H3RefKind::VideoAudio) && blk.latent_t == vid_total
         {
             let sliced_v = blk.video_latent.as_ref().map(|vlat| {
@@ -1468,7 +1631,7 @@ pub fn crop_conditioning_for_window(
                 }
                 out
             });
-            refs.push(H3RefBlock {
+            let sliced = H3RefBlock {
                 kind: blk.kind,
                 video_latent: sliced_v,
                 latent_t: win.eval_video_indices.len(),
@@ -1478,13 +1641,15 @@ pub fn crop_conditioning_for_window(
                 ref_audio_t: new_rt,
                 keep_token_indices: remapped_keep,
                 sparse_prune_ratio: blk.sparse_prune_ratio,
-            });
+            };
+            owned_bytes += sliced.host_bytes();
+            refs.push(Cow::Owned(sliced));
         } else {
-            refs.push(blk.clone());
+            refs.push(Cow::Borrowed(blk));
         }
     }
 
-    let denoise_mask = cond.denoise_mask.as_ref().map(|m| {
+    let denoise_mask = cond.denoise_mask.map(|m| {
         ContextWindowScheduler::slice_5d_temporal(
             m,
             1,
@@ -1493,7 +1658,7 @@ pub fn crop_conditioning_for_window(
             &win.eval_video_indices,
         )
     });
-    let audio_denoise_mask = cond.audio_denoise_mask.as_ref().and_then(|m| {
+    let audio_denoise_mask = cond.audio_denoise_mask.and_then(|m| {
         if aud_total == 0 || win.audio_indices.is_empty() {
             None
         } else if m.len() == 2 * aud_total {
@@ -1515,17 +1680,14 @@ pub fn crop_conditioning_for_window(
         }
     });
 
-    H3Conditioning {
+    owned_bytes += vec_host_bytes(&denoise_mask) + vec_host_bytes(&audio_denoise_mask);
+    H3WindowCond {
         keyframes,
         refs,
-        visual_cond_noise_aug: cond.visual_cond_noise_aug,
-        audio_cond_noise_aug: cond.audio_cond_noise_aug,
-        seed: cond.seed,
         denoise_mask,
-        denoise_mask_h: cond.denoise_mask_h,
-        denoise_mask_w: cond.denoise_mask_w,
         audio_denoise_mask,
-        spatial_tile_view: cond.spatial_tile_view,
+        whole: cond,
+        _counted: crate::unified::OwnedHostCopies::counted(owned_bytes),
     }
 }
 
@@ -2654,7 +2816,7 @@ fn h3_cond_fingerprint(
     orig_h: usize,
     orig_w: usize,
     aud_t: usize,
-    cond: &H3Conditioning,
+    cond: H3CondView<'_>,
 ) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -2665,14 +2827,14 @@ fn h3_cond_fingerprint(
     cond.audio_cond_noise_aug.to_bits().hash(&mut h);
     cond.spatial_tile_view.hash(&mut h);
     cond.keyframes.len().hash(&mut h);
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         kf.resolved_frame_index.to_bits().hash(&mut h);
         (kf.vt, kf.lat_h, kf.lat_w, kf.rt).hash(&mut h);
         key(&kf.video_latent).hash(&mut h);
         key(&kf.audio_latent).hash(&mut h);
     }
     cond.refs.len().hash(&mut h);
-    for r in &cond.refs {
+    for r in cond.refs.iter() {
         (r.kind as u8).hash(&mut h);
         (r.latent_t, r.latent_h, r.latent_w, r.ref_audio_t).hash(&mut h);
         r.sparse_prune_ratio.map(f32::to_bits).hash(&mut h);
@@ -2681,8 +2843,8 @@ fn h3_cond_fingerprint(
         key(&r.audio_latent).hash(&mut h);
     }
     (cond.denoise_mask_h, cond.denoise_mask_w).hash(&mut h);
-    key(&cond.denoise_mask).hash(&mut h);
-    key(&cond.audio_denoise_mask).hash(&mut h);
+    cond.denoise_mask.map(crate::conditioning_key).hash(&mut h);
+    cond.audio_denoise_mask.map(crate::conditioning_key).hash(&mut h);
     h.finish()
 }
 
@@ -5020,6 +5182,33 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
+        self.forward_raw_velocity_device_view(
+            refined_text_bf16, token_tags, vx_dev, ax_dev, in_dtype, out_vx_dev, out_ax_dev,
+            out_dtype, vid_t, orig_h, orig_w, aud_t, sigma, cond.into(), attn_cfg, caller_stream,
+        )
+    }
+
+    /// `forward_raw_velocity_device` on a view of the conditioning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn forward_raw_velocity_device_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        vx_dev: *const c_void,
+        ax_dev: *const c_void,
+        in_dtype: DType,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: H3CondView<'_>,
+        attn_cfg: &AttentionConfig,
+        caller_stream: *mut c_void,
+    ) -> Result<()> {
         self.evaluate_velocity(
             refined_text_bf16,
             token_tags,
@@ -5046,7 +5235,7 @@ impl MiniMaxH3Model {
         orig_w: usize,
         aud_t: usize,
         sigma: f32,
-        cond: &H3Conditioning,
+        cond: H3CondView<'_>,
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
@@ -5054,7 +5243,7 @@ impl MiniMaxH3Model {
         let text_len = token_tags.len();
         let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
         if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
-            let g = build_general_packed_geometry(
+            let g = build_packed_geometry(
                 text_len,
                 vid_t,
                 orig_h,
@@ -5321,6 +5510,28 @@ impl MiniMaxH3Model {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_raw_velocity_view(
+            refined_text_bf16, token_tags, video_x, audio_carried, vid_t, orig_h, orig_w, aud_t,
+            sigma, cond.into(), attn_cfg,
+        )
+    }
+
+    /// `forward_raw_velocity` on a view of the conditioning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_raw_velocity_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: H3CondView<'_>,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
         anyhow::ensure!(video_x.len() == v_elems && audio_carried.len() == a_elems,
@@ -5381,7 +5592,7 @@ impl MiniMaxH3Model {
         let align256 = |x: usize| (x + 255) & !255;
 
         let text_len = token_tags.len();
-        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond.into());
         let geo = build_general_packed_geometry(
             text_len,
             vid_t,
@@ -6075,7 +6286,7 @@ impl MiniMaxH3Model {
         let align256 = |x: usize| (x + 255) & !255;
 
         let text_len = token_tags.len();
-        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond.into());
         let geo = build_general_packed_geometry(
             text_len,
             vid_t,
@@ -7039,9 +7250,34 @@ impl MiniMaxH3Model {
         cw_cfg: &ContextWindowConfig,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_windowed_velocity_view(
+            refined_text_bf16, token_tags, video_x, audio_carried, vid_t, orig_h, orig_w, aud_t,
+            sigma, step_idx, cond.into(), cw_cfg, attn_cfg,
+        )
+    }
+
+    /// `forward_windowed_velocity` on a view of the conditioning. Each window reads the
+    /// references it leaves whole where `cond` has them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_windowed_velocity_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        step_idx: usize,
+        cond: H3CondView<'_>,
+        cw_cfg: &ContextWindowConfig,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         if !ContextWindowScheduler::should_use_context(cw_cfg, vid_t) {
-            return self.forward_raw_velocity(
+            return self.forward_raw_velocity_view(
                 refined_text_bf16,
                 token_tags,
                 video_x,
@@ -7104,14 +7340,14 @@ impl MiniMaxH3Model {
         let mut max_t_slots = 0usize;
 
         for w in &windows {
-            let win_cond = crop_conditioning_for_window(cond, w, vid_t, aud_t);
-            let geo = build_general_packed_geometry(
+            let win_cond = crop_window(cond, w, vid_t, aud_t);
+            let geo = build_packed_geometry(
                 text_len,
                 w.eval_video_indices.len(),
                 orig_h,
                 orig_w,
                 w.audio_indices.len(),
-                &win_cond,
+                win_cond.view(),
                 &self.inv_freq,
             );
             let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
@@ -7119,8 +7355,8 @@ impl MiniMaxH3Model {
                 token_tags,
                 sigma_v,
                 sigma_a,
-                win_cond.visual_cond_noise_aug,
-                win_cond.audio_cond_noise_aug,
+                cond.visual_cond_noise_aug,
+                cond.audio_cond_noise_aug,
             );
             let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
             max_s_len = max_s_len.max(geo.seq_len);
@@ -8383,6 +8619,160 @@ mod tests {
             })
             .collect();
         assert_eq!(positions, [vec![16., 17., 19., 21.], vec![0., 2., 4., 5.]]);
+    }
+
+    fn test_inv_freq() -> Vec<f32> {
+        (0..16).map(|i| (1.0f64 / 10000.0f64.powf((2 * i) as f64 / 32.0)) as f32).collect()
+    }
+
+    /// Everything of a packed geometry that a conditioning decides.
+    fn packed(text: usize, [t, h, w, audio]: [usize; 4], cond: H3CondView<'_>) -> impl PartialEq {
+        let geo = build_packed_geometry(text, t, h, w, audio, cond, &test_inv_freq());
+        (
+            (geo.seq_len, geo.segments.len(), geo.target_video_start, geo.target_audio_start),
+            (geo.cos_tab, geo.sin_tab, geo.cond_video_rows, geo.cond_audio_rows),
+            (geo.pooled_video_mask, geo.pooled_audio_mask),
+        )
+    }
+
+    /// A pass that sets a tile view and noise levels of its own reads the prompt's
+    /// keyframes, references and masks where the prompt holds them, sees what a copy of
+    /// the prompt with those settings would show, and leaves the prompt as it was.
+    #[test]
+    fn a_pass_sets_its_tile_view_and_noise_levels_on_a_view_and_reads_the_prompt_in_place() {
+        let prompt = H3Conditioning {
+            keyframes: vec![H3Keyframe {
+                resolved_frame_index: 0.0,
+                video_latent: Some(vec![0.5; VIDEO_CHANNELS * 4 * 4]),
+                vt: 1,
+                lat_h: 4,
+                lat_w: 4,
+                audio_latent: None,
+                rt: 0,
+            }],
+            refs: vec![H3RefBlock {
+                video_latent: Some(vec![0.75; VIDEO_CHANNELS * 4 * 4]),
+                latent_h: 4,
+                latent_w: 4,
+                ..Default::default()
+            }],
+            denoise_mask: Some(vec![1.0, 0.0, 1.0]),
+            denoise_mask_h: 1,
+            denoise_mask_w: 1,
+            ..Default::default()
+        };
+        let tile = Some(((1, 2), (8, 12)));
+        let key = |cond: H3CondView<'_>| h3_cond_fingerprint(10, 3, 4, 4, 0, cond);
+        let shape = [3, 4, 4, 0];
+        for (tile, visual, audio) in [
+            (tile, VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP),
+            (None, 0.5, AUDIO_COND_TIMESTEP),
+            (tile, 0.5, 0.25),
+        ] {
+            let mut pass = H3CondView::from(&prompt);
+            pass.spatial_tile_view = tile;
+            pass.visual_cond_noise_aug = visual;
+            pass.audio_cond_noise_aug = audio;
+            assert!(std::ptr::eq(pass.keyframes, &prompt.keyframes[..]));
+            assert!(matches!(pass.refs, H3Refs::Prompt(blocks) if std::ptr::eq(blocks, &prompt.refs[..])));
+            assert!(std::ptr::eq(pass.denoise_mask.unwrap(), &prompt.denoise_mask.as_ref().unwrap()[..]));
+
+            let copy = H3Conditioning {
+                spatial_tile_view: tile,
+                visual_cond_noise_aug: visual,
+                audio_cond_noise_aug: audio,
+                ..prompt.clone()
+            };
+            assert_eq!(key(pass), key((&copy).into()));
+            assert_ne!(key(pass), key((&prompt).into()));
+            assert!(packed(10, shape, pass) == packed(10, shape, (&copy).into()));
+            assert!(packed(10, shape, pass) != packed(10, shape, (&prompt).into()));
+        }
+
+        assert_eq!(prompt.spatial_tile_view, None);
+        assert_eq!(
+            (prompt.visual_cond_noise_aug, prompt.audio_cond_noise_aug),
+            (VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP)
+        );
+    }
+
+    /// A window owns only what it cuts: slices of the frame guides, the masks and a
+    /// clip-long reference. A reference it leaves whole is read where the prompt holds
+    /// it. The pool counts exactly what the window owns, and a pass reads the window as
+    /// it would read a full copy of it.
+    #[test]
+    fn a_window_borrows_the_references_it_leaves_whole_and_counts_what_it_cuts() {
+        use crate::unified::HostCopy;
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        // The second frame guide lies past the first window.
+        let guide = |frame: f64| H3Keyframe {
+            resolved_frame_index: frame,
+            video_latent: Some(vec![0.5; VIDEO_CHANNELS * 2 * 2]),
+            vt: 1,
+            lat_h: 2,
+            lat_w: 2,
+            audio_latent: None,
+            rt: 0,
+        };
+        let prompt = H3Conditioning {
+            keyframes: vec![guide(0.0), guide(22.0)],
+            refs: vec![
+                H3RefBlock {
+                    video_latent: Some(vec![0.75; VIDEO_CHANNELS * 4 * 4]),
+                    latent_h: 4,
+                    latent_w: 4,
+                    ..Default::default()
+                },
+                H3RefBlock {
+                    kind: H3RefKind::Video,
+                    video_latent: Some((0..VIDEO_CHANNELS * 12 * 2 * 2).map(|i| i as f32 / 1e3).collect()),
+                    latent_t: 12,
+                    latent_h: 2,
+                    latent_w: 2,
+                    ..Default::default()
+                },
+            ],
+            denoise_mask: Some((0..12).map(|i| (i % 2) as f32).collect()),
+            denoise_mask_h: 1,
+            denoise_mask_w: 1,
+            ..Default::default()
+        };
+        let cw = ContextWindowConfig {
+            schedule: ContextScheduleKind::StandardStatic,
+            fuse_method: ContextFuseKind::Pyramid,
+            context_length: 7,
+            context_overlap: 2,
+            context_stride: 1,
+            closed_loop: false,
+            causal_window_fix: false,
+        };
+        let wins = ContextWindowScheduler::prepare_multimodal_windows(
+            &cw,
+            12,
+            65,
+            0,
+            ContextWindowScheduler::map_h3_window_to_audio,
+        );
+        let window = &wins[0];
+        let frames = window.eval_video_indices.len();
+        assert!(frames < 12);
+
+        let cut = crop_window((&prompt).into(), window, 12, 65);
+        assert!(matches!(&cut.refs[0], Cow::Borrowed(whole) if std::ptr::eq(*whole, &prompt.refs[0])));
+        assert!(matches!(&cut.refs[1], Cow::Owned(sliced) if sliced.latent_t == frames));
+        assert_eq!(cut.keyframes.len(), 1);
+        let owned = cut.keyframes[0].host_bytes()
+            + cut.refs[1].host_bytes()
+            + vec_host_bytes(&cut.denoise_mask);
+        assert!(cut.refs[1].host_bytes() >= VIDEO_CHANNELS * frames * 2 * 2 * size_of::<f32>());
+        assert_eq!(cut._counted.counted_bytes(), owned);
+
+        let copy = crop_conditioning_for_window(&prompt, window, 12, 65);
+        assert_eq!(copy.owned_host_bytes(), owned + prompt.refs[0].host_bytes());
+        let shape = [frames, 2, 2, window.audio_indices.len()];
+        assert!(packed(10, shape, cut.view()) == packed(10, shape, (&copy).into()));
+        assert!(packed(10, shape, cut.view()) != packed(10, shape, (&prompt).into()));
     }
 
     #[test]
