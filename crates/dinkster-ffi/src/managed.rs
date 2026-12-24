@@ -425,7 +425,6 @@ unsafe fn granted_backends(
     crate::backends_of(handles, count, any)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Refuses a managed load on a device that could hold the model's weights only outside
 /// a weight arena (`ManagedBackingUnavailable`), once the grant has been checked and
 /// before anything of the model is read or allocated. The device stays the call's.
@@ -433,6 +432,7 @@ fn ensure_backing(backends: &[Arc<CudaBackend>]) -> Result<()> {
     backends.iter().try_for_each(BlockStreamer::ensure_managed_backing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diffusion(
     grant: u64,
     backends: Result<Vec<Arc<CudaBackend>>>,
