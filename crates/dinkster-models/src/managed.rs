@@ -570,6 +570,7 @@ fn layout_fits(used: &HostDemand, declared: &HostDemand) -> bool {
         && used.per_rank <= declared.per_rank
         && used.factors <= declared.factors
         && used.transient <= declared.transient
+        && used.hints <= declared.hints
 }
 
 /// Checks that each adapter a load attaches is one the call listed, as often as listed.

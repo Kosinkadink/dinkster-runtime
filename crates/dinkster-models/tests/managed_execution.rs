@@ -4,6 +4,7 @@
 use anyhow::Result;
 use dinkster_hal::pool::{ManagedGrantRequired, ManagedUseUnstated, PoolUse};
 use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
+use dinkster_models::dit_control::MiniMaxH3FunControlEngine;
 use dinkster_models::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use dinkster_models::managed::{
     family_declaration, verify_declaration, verify_declaration_for, verify_declarations,
@@ -164,6 +165,53 @@ fn a_decode_is_held_to_what_its_call_declared_for_that_decoder() {
     assert!(refused.contains("audio steps of [93] and was handed [94]"), "{refused}");
     // A checkpoint declared as one kind is not declared as another.
     assert!(call(WeightSpec::H3AudioDecoder { path: "video.safetensors".into(), steps: 1 }).is_err());
+}
+
+/// A control patch's layout counts the hint the sampler copies apart from the patch: the
+/// hint's own bytes, at 24 channels or 49, are no part of what the patch keeps on the
+/// host or of what a rank makes of the hint. A hint of any other channel count, of an
+/// empty video or of no size a buffer holds has no layout.
+#[test]
+fn a_control_hint_is_counted_apart_from_the_patch_it_is_handed_to() {
+    let patch = write_tiny_control_patch("hint-bytes");
+    let layout = |latent, channels, windowed| {
+        MiniMaxH3FunControlEngine::host_demand(&patch, latent, channels, windowed)
+    };
+    let video = [5, 30, 52];
+    let positions = 5 * 30 * 52;
+    let (narrow, modulation) = layout(video, None, false).unwrap();
+    let (wide, _) = layout(video, Some(49), false).unwrap();
+    assert_eq!((narrow.hints, wide.hints), (4 * 24 * positions, 4 * 49 * positions));
+    assert_eq!(layout(video, Some(24), false).unwrap().0, narrow);
+    // The patch is the same whichever hint it is handed, and so are a rank's patch rows:
+    // one of 196 values for each 2 by 2 patch of each frame.
+    assert_eq!((narrow.total, narrow.per_rank), (wide.total, wide.per_rank));
+    assert_eq!(narrow.per_rank, 4 * 196 * 5 * 15 * 26);
+    let (short, _) = layout([1, 30, 52], None, false).unwrap();
+    assert_eq!((short.total, short.hints), (narrow.total, narrow.hints / 5));
+    // Sampled in context windows, a rank's one buffer also has to hold a crop of the hint.
+    let long = [40, 30, 52];
+    let (whole, _) = layout(long, Some(49), false).unwrap();
+    assert!(whole.hints > modulation);
+    assert_eq!(layout(long, Some(49), false).unwrap().1, modulation);
+    assert_eq!(layout(long, Some(49), true).unwrap(), (whole.clone(), whole.hints));
+
+    for channels in [0, 1, 23, 25, 48, 50] {
+        let refused = layout(video, Some(channels), false).unwrap_err().to_string();
+        assert!(refused.contains("has 24 or 49 channels"), "{channels}: {refused}");
+    }
+    assert!(layout([0, 30, 52], None, false).is_err());
+    // More values than any size, a hint no buffer holds whose rows are a size, and a
+    // hint a buffer holds whose rows are none.
+    for (huge, channels) in [
+        ([usize::MAX, 2, 2], None),
+        ([1 << 20, 1 << 20, 1 << 16], Some(49)),
+        ([isize::MAX as usize / 96, 1, 1], None),
+    ] {
+        let refused = layout(huge, channels, false).unwrap_err().to_string();
+        assert!(refused.contains("Invalid control hint size"), "{huge:?}: {refused}");
+    }
+    std::fs::remove_file(&patch).unwrap();
 }
 
 /// A sampling call is held to the control hints its call declared: each hint takes a
