@@ -2458,20 +2458,38 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn only_pages_whole_within_the_ranges_are_given_up() {
-        const P: usize = 4096;
-        let len = 10 * P + 100;
-        let pages = |ranges: &[std::ops::Range<usize>]| file_cache::whole_pages(ranges, len, P);
-        assert_eq!(pages(&[1..2 * P]), [P..2 * P]);
-        assert_eq!(pages(&[P..2 * P - 1, 0..0]), []);
-        // Ranges that touch are one run, in whatever order they come; one byte between
-        // two ranges keeps its page.
-        assert_eq!(pages(&[5000..3 * P + 1, 100..5000]), [P..3 * P]);
-        assert_eq!(pages(&[2 * P - 1..3 * P, 0..P + 10, P..2 * P]), [0..3 * P]);
-        assert_eq!(pages(&[100..5000, 5001..3 * P]), [2 * P..3 * P]);
-        // The last page of the file is whole once a range reaches the end of the file.
-        assert_eq!(pages(&[9 * P + 1..len]), [10 * P..11 * P]);
-        assert_eq!(pages(&[9 * P..len - 1]), [9 * P..10 * P]);
-        assert_eq!(pages(&[10 * P..usize::MAX]), [10 * P..11 * P]);
+        // A page is as large as the system says: 4, 16 and 64 KiB are all in use.
+        for p in [4096, 16384, 65536] {
+            let len = 10 * p + 100;
+            let pages = |ranges: &[std::ops::Range<usize>]| file_cache::whole_pages(ranges, len, p);
+            assert_eq!(pages(&[1..2 * p]), [p..2 * p]);
+            assert_eq!(pages(&[p..2 * p - 1, 0..0]), []);
+            // Ranges that touch are one run, in whatever order they come; one byte between
+            // two ranges keeps its page.
+            assert_eq!(pages(&[p + 904..3 * p + 1, 100..p + 904]), [p..3 * p]);
+            assert_eq!(pages(&[2 * p - 1..3 * p, 0..p + 10, p..2 * p]), [0..3 * p]);
+            assert_eq!(pages(&[100..p + 904, p + 905..3 * p]), [2 * p..3 * p]);
+            // The last page of the file is whole once a range reaches the end of the file.
+            assert_eq!(pages(&[9 * p + 1..len]), [10 * p..11 * p]);
+            assert_eq!(pages(&[9 * p..len - 1]), [9 * p..10 * p]);
+            assert_eq!(pages(&[10 * p..usize::MAX]), [10 * p..11 * p]);
+        }
+    }
+
+    /// A directory of a test's own under the system's temporary directory, made new. A
+    /// directory that is already there is someone else's, whatever its name says: it is
+    /// left as it is and another name is taken.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn fresh_test_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        (0u32..)
+            .map(|n| std::env::temp_dir().join(format!("dk_{tag}_test_{pid}_{n}")))
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", dir.display()),
+            })
+            .unwrap()
     }
 
     /// The file cache of an open weight file is that of the file its mapping was made
@@ -2480,7 +2498,7 @@ mod tests {
     /// (`release_open_file_pages`) does not do. Nothing is given up of a range with a
     /// page that is not on the disk yet, and nothing once the file is closed.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn the_file_cache_given_up_is_that_of_the_file_that_was_mapped() {
         use std::os::unix::io::AsRawFd;
         extern "C" {
@@ -2488,16 +2506,15 @@ mod tests {
             fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
         }
         const POSIX_FADV_DONTNEED: i32 = 4;
+        let page = file_cache::page_size().unwrap();
         // How many pages of `file` the file cache holds, found without bringing any in.
         let cached = |file: &File| -> usize {
             let map = unsafe { MmapOptions::new().map(file).unwrap() };
-            let mut pages = vec![0u8; map.len().div_ceil(4096)];
+            let mut pages = vec![0u8; map.len().div_ceil(page)];
             assert_eq!(unsafe { mincore(map.as_ptr() as *mut _, map.len(), pages.as_mut_ptr()) }, 0);
             pages.iter().filter(|p| *p & 1 == 1).count()
         };
-        let dir = std::env::temp_dir().join(format!("dk_file_cache_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = fresh_test_dir("file_cache");
         let (path, other_path) = (dir.join("weights.safetensors"), dir.join("other.safetensors"));
         let data: Vec<u8> = (0..8usize << 20).map(|j| (j * 31 + j / 4093) as u8).collect();
         let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
@@ -2510,7 +2527,7 @@ mod tests {
         let st = SafetensorsFile::open(&path).unwrap();
         let cache = FileCachePages::at(st.mapped_addresses().start);
         let len = st.mapped_addresses().len();
-        let all = len.div_ceil(4096);
+        let all = len.div_ceil(page);
         // Not every file system gives pages up when asked, and not every system says
         // which pages are on the disk. Where both do, the pages must go.
         std::fs::read(&other_path).unwrap();
@@ -2521,7 +2538,7 @@ mod tests {
 
         // Brings every page into the cache and into this process.
         let bring_in = |st: &SafetensorsFile| {
-            let read = st.mapped_range(0..len).unwrap().iter().step_by(4096).fold(0u8, |a, b| a ^ b);
+            let read = st.mapped_range(0..len).unwrap().iter().step_by(page).fold(0u8, |a, b| a ^ b);
             std::hint::black_box(read);
         };
         std::fs::read(&path).unwrap();
@@ -2551,7 +2568,9 @@ mod tests {
         assert_eq!(cached(&mapped), all);
         cache.release(&[0..len]);
         assert_eq!(cached(&mapped), all, "a closed file lost pages");
-        std::fs::remove_dir_all(&dir).unwrap();
+        // What the test made, and nothing else: the one file left, then its directory.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
@@ -3594,7 +3613,8 @@ impl FileCachePages {
     /// is in memory is left as it is, and so is every range where the system does not
     /// say. Pages another process has mapped stay. This process's mappings of the file
     /// give the pages up first, and read them from the file again when asked for them.
-    /// Linux only; nothing elsewhere, and nothing once the file is closed.
+    /// Linux on x86_64 and aarch64 only; nothing elsewhere, and nothing once the file is
+    /// closed.
     pub fn release(&self, ranges: &[std::ops::Range<usize>]) {
         #[cfg(target_os = "linux")]
         if let Some(used) = self.0.upgrade() {
@@ -3608,20 +3628,28 @@ impl FileCachePages {
 #[cfg(target_os = "linux")]
 mod file_cache {
     use super::{MappingUse, OPEN_MAPPINGS};
-    use std::ffi::c_void;
+    use std::ffi::{c_long, c_void};
     use std::ops::Range;
     use std::os::fd::AsRawFd;
 
     extern "C" {
         fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        /// Called only where `SYS_CACHESTAT` is known: file offsets are 64-bit there.
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-        fn syscall(number: i64, ...) -> i64;
-        fn sysconf(name: i32) -> i64;
+        fn syscall(number: c_long, ...) -> c_long;
+        fn sysconf(name: i32) -> c_long;
     }
     const MADV_DONTNEED: i32 = 4;
     const POSIX_FADV_DONTNEED: i32 = 4;
     const SC_PAGESIZE: i32 = 30;
-    const SYS_CACHESTAT: i64 = 451;
+    /// The number of `cachestat`, which the C library has no function for. Zero on a
+    /// system where that number, the advice values above and 64-bit file offsets are not
+    /// known to hold together: the system then does not say which pages are on the disk,
+    /// and nothing is given up.
+    #[cfg(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_CACHESTAT: c_long = 451;
+    #[cfg(not(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    const SYS_CACHESTAT: c_long = 0;
 
     #[repr(C)]
     struct CachestatRange {
@@ -3660,14 +3688,25 @@ mod file_cache {
         joined.into_iter().map(whole).filter(|r| r.start < r.end).collect()
     }
 
+    /// The size of a page of memory on this system. None when the system does not say.
+    pub(super) fn page_size() -> Option<usize> {
+        usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).ok().filter(|&page| page > 0)
+    }
+
     /// Whether every page the cache holds of `pages` of the file is on the disk as it is
-    /// in memory. False where the system does not say: before Linux 6.5, and for a file
-    /// that is another user's and not this one's to write.
+    /// in memory. False where the system does not say: before Linux 6.5, where the call
+    /// is not let through, for a file that is another user's and not this one's to write,
+    /// and on a system `SYS_CACHESTAT` is not known for.
     pub(super) fn on_disk(fd: i32, pages: &Range<usize>) -> bool {
+        if SYS_CACHESTAT == 0 {
+            return false;
+        }
         let range = CachestatRange { off: pages.start as u64, len: pages.len() as u64 };
         let mut stat = Cachestat::default();
+        // Every argument is passed as wide as a register: the call takes them as such.
+        let (fd, flags): (c_long, c_long) = (fd.into(), 0);
         let rc = unsafe {
-            syscall(SYS_CACHESTAT, fd, &range as *const CachestatRange, &mut stat as *mut Cachestat, 0u32)
+            syscall(SYS_CACHESTAT, fd, &range as *const CachestatRange, &mut stat as *mut Cachestat, flags)
         };
         rc == 0 && stat.dirty == 0 && stat.writeback == 0
     }
@@ -3676,12 +3715,11 @@ mod file_cache {
         let Some(file) = &used.mapped_from else {
             return;
         };
-        let page = unsafe { sysconf(SC_PAGESIZE) };
-        if page <= 0 {
+        let Some(page) = page_size() else {
             return;
-        }
+        };
         let fd = file.as_raw_fd();
-        let mut runs = whole_pages(ranges, used.len, page as usize);
+        let mut runs = whole_pages(ranges, used.len, page);
         runs.retain(|run| on_disk(fd, run));
         if runs.is_empty() {
             return;

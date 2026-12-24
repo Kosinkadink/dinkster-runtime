@@ -2687,13 +2687,19 @@ mod tests {
         })
     }
 
+    /// Writes a checkpoint of `num_blocks` blocks into a directory of its own, made new: a
+    /// directory that is already there is someone else's, whatever its name says, and is
+    /// left as it is. `remove_ckpt` removes the two again.
     fn make_temp_ckpt(tag: &str, num_blocks: usize, block_bytes: usize, salt: u8) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "dk_shared_host_test_{}_{}",
-            std::process::id(),
-            tag
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let dir = (0u32..)
+            .map(|n| std::env::temp_dir().join(format!("dk_shared_host_test_{pid}_{tag}_{n}")))
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", dir.display()),
+            })
+            .unwrap();
         let path = dir.join("weights.safetensors");
         let names: Vec<String> = (0..num_blocks).map(|i| format!("blk.{i}.raw")).collect();
         let blobs: Vec<Vec<u8>> = (0..num_blocks)
@@ -3462,19 +3468,19 @@ mod tests {
 
     /// The size of a page of memory, and which pages of `file` the system's file cache
     /// holds, found without bringing any in.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn pages_in_file_cache(file: &Path) -> (usize, Vec<bool>) {
         use std::os::fd::AsRawFd;
         extern "C" {
             fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
             fn munmap(addr: *mut c_void, len: usize) -> i32;
             fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
-            fn sysconf(name: i32) -> i64;
+            fn sysconf(name: i32) -> std::ffi::c_long;
         }
         const PROT_READ: i32 = 1;
         const MAP_SHARED: i32 = 1;
         const SC_PAGESIZE: i32 = 30;
-        let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
+        let page = usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).unwrap();
         let file = std::fs::File::open(file).unwrap();
         let len = file.metadata().unwrap().len() as usize;
         let mut pages = vec![0u8; len.div_ceil(page)];
@@ -3487,6 +3493,19 @@ mod tests {
         (page, pages.iter().map(|p| p & 1 == 1).collect())
     }
 
+    /// The most bytes the file cache holds as one unit where a page of memory has `page`
+    /// bytes. It keeps a unit that reaches past either end of what it is asked to give
+    /// up, so only pages this far inside can be told to have gone. A unit is at most what
+    /// the system maps as one huge page, and at most 2048 pages; 256 pages on a system
+    /// that maps no huge pages.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn largest_file_cache_unit(page: usize) -> usize {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+            .ok()
+            .and_then(|size| size.trim().parse::<usize>().ok())
+            .map_or(256 * page, |huge| huge.min(2048 * page))
+    }
+
     /// Once a host copy of a block stays, the system's file cache gives up the pages that
     /// hold bytes of that copy alone, and nothing else of the checkpoint: not a block the
     /// device holds, which comes back from the file; not a block whose copy the pool
@@ -3494,7 +3513,7 @@ mod tests {
     /// host holds no copy of; and not the pages a block shares with the blocks beside it.
     /// A block whose copy was dropped is read from the file again as it is there. A copy
     /// stays the same way whether a load made it or a later read.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn the_file_cache_gives_up_only_what_a_host_copy_that_stays_holds() {
         let _device = dinkster_hal::device_test_guard();
@@ -3502,9 +3521,6 @@ mod tests {
         pool.set_explicit_cap_bytes(None);
         let _fast = OnFastStorage::new();
         let len = 12 << 20;
-        // The cache can hold a run of pages as one unit, and keeps a unit that reaches
-        // past either end of what it is asked to give up.
-        let unit = 2 << 20;
         let ckpt = make_temp_ckpt("file_cache", 4, len, 0x51);
         // Pages that are not on the disk yet are never given up.
         std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
@@ -3548,6 +3564,7 @@ mod tests {
         // `given_up`, and that it holds none of the pages a unit or more inside of one.
         let check = |given_up: &[Range<usize>], what: &str| {
             let (page, cached) = pages_in_file_cache(&ckpt);
+            let unit = largest_file_cache_unit(page);
             assert!(given_up.iter().all(|r| r.start % page != 0 && r.end % page != 0));
             for (p, &cached) in cached.iter().enumerate() {
                 // The last page of the file ends where the file does.
@@ -4889,7 +4906,7 @@ mod tests {
         be.set_budget_bytes(be.allocated_vram_bytes() + 4 * block);
         // Whether the file cache gives pages up at all: not every file system does when
         // asked, and not every system says which pages are on the disk.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         let gives_up = {
             let file_len = watch.mapped_addresses().len();
             std::fs::read(&ckpt).unwrap();
@@ -4907,19 +4924,24 @@ mod tests {
         // The file cache has given up the blocks the host keeps copies of, and holds the
         // blocks the device holds whole, which come back from the file. It can hold a run
         // of pages as one unit, and keeps a unit that reaches past the end of a block.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         if gives_up {
             let (page, cached) = pages_in_file_cache(&ckpt);
-            let unit = 2 << 20;
+            let unit = largest_file_cache_unit(page);
             for i in 0..blocks {
                 let raw = watch.bytes(&format!("blk.{i}.raw")).unwrap();
                 let start = raw.as_ptr() as usize - watch.mapped_addresses().start;
                 let on_host = host.holds_range(i, 0, block);
-                let within = |margin: usize| (start + margin).div_ceil(page)..(start + block - margin) / page;
+                // The pages `margin` bytes or more inside the block; none when a unit is
+                // as large as the block.
+                let within = |margin: usize| {
+                    let pages = (start + margin).div_ceil(page)..(start + block).saturating_sub(margin) / page;
+                    cached.get(pages).unwrap_or(&[])
+                };
                 if on_host {
-                    assert!(cached[within(unit)].iter().all(|&c| !c), "block {i}, copied to stay, is in the file cache");
+                    assert!(within(unit).iter().all(|&c| !c), "block {i}, copied to stay, is in the file cache");
                 } else {
-                    assert!(cached[within(0)].iter().all(|&c| c), "block {i}, which stays in the file, left the file cache");
+                    assert!(within(0).iter().all(|&c| c), "block {i}, which stays in the file, left the file cache");
                 }
             }
         }
