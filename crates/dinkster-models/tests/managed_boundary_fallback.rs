@@ -16,37 +16,37 @@ use std::sync::Arc;
 const MIB: usize = 1 << 20;
 const GIB: usize = 1 << 30;
 
-#[repr(C)]
-struct Limit {
-    soft: u64,
-    hard: u64,
-}
-
-const RLIMIT_AS: i32 = 9;
-
-extern "C" {
-    fn getrlimit(resource: i32, limit: *mut Limit) -> i32;
-    fn setrlimit(resource: i32, limit: *const Limit) -> i32;
-}
-
-/// Address space the process has mapped now.
+/// Address space the process has mapped now, as the kernel reports it in kibibytes.
 fn mapped_address_space() -> u64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
-    pages * 4096
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let size = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .expect("/proc/self/status has no VmSize");
+    let kib: u64 = size
+        .trim()
+        .strip_suffix("kB")
+        .expect("VmSize is not in kB")
+        .trim()
+        .parse()
+        .unwrap();
+    kib * 1024
 }
 
 /// Runs `call` with room for `room` more bytes of address space and no more.
 fn with_address_space_for<T>(room: usize, call: impl FnOnce() -> T) -> T {
-    let mut was = Limit { soft: 0, hard: 0 };
-    assert_eq!(unsafe { getrlimit(RLIMIT_AS, &mut was) }, 0);
-    let lowered = Limit {
-        soft: mapped_address_space() + room as u64,
-        hard: was.hard,
+    let mut was = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     };
-    assert_eq!(unsafe { setrlimit(RLIMIT_AS, &lowered) }, 0);
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut was) }, 0);
+    let lowered = libc::rlimit {
+        rlim_cur: (mapped_address_space() + room as u64) as libc::rlim_t,
+        rlim_max: was.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &lowered) }, 0);
     let result = call();
-    assert_eq!(unsafe { setrlimit(RLIMIT_AS, &was) }, 0);
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &was) }, 0);
     result
 }
 
