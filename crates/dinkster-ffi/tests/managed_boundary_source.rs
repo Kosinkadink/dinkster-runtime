@@ -1,0 +1,1199 @@
+//! Source rules for managed execution, read from every file the port crates compile.
+//!
+//! A port supplies math, layouts, lifetimes and valid splits. Allocation, placement,
+//! eviction and device choice belong to the shared runtime. These rules hold a file to
+//! that whether or not anyone listed it: the census follows the `mod` declarations of
+//! `dinkster-models` and `dinkster-ffi` from their crate roots, so a file is covered from
+//! the commit that compiles it.
+//!
+//! The names below are the managed surface as the source spells it. They change only when
+//! the source renames what they refer to. The rules and their assertions do not.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Traits whose implementors managed execution runs.
+const MANAGED_MODEL_TRAITS: &[&str] = &["DiffusionModel"];
+
+/// What an implementor says about its own memory. A managed implementor states each one
+/// itself; an inherited default cannot tell "holds nothing" from "forgot to say".
+const RESOURCE_DECLARATIONS: &[&str] = &["host_weight_owners", "leave_workspace_idle"];
+
+/// The type an export receives when its call was admitted.
+const ADMISSION_TYPES: &[&str] = &["DkHostAdmission"];
+
+/// Crates whose files are port code: the models and the exports that load them.
+const PORT_CRATES: &[&str] = &["crates/dinkster-models", "crates/dinkster-ffi"];
+
+/// The crate that owns device and host memory.
+const MEMORY_CRATE: &str = "crates/dinkster-hal";
+
+/// Ports that run managed today. They must be found, and found conforming to the rule
+/// about declarations, or the census is not reading what it claims to.
+const MANAGED_PORTS: &[&str] = &["UnifiedMiniMaxH3Model", "UnifiedFluxModel"];
+
+/// Module files, relative to the workspace, that are no part of managed execution.
+///
+/// A file named here is exempt from the port rules and in exchange may not be named by
+/// any file that is not: unported code stays where managed loading cannot reach it. The
+/// files of `MANAGED_PORTS` can never be named here.
+const UNMANAGED_MODULES: &[&str] = &[];
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Finding {
+    file: String,
+    line: usize,
+    what: String,
+}
+
+fn report(findings: &[Finding]) -> String {
+    let mut out = format!("{} finding(s)\n", findings.len());
+    for f in findings {
+        out.push_str(&format!("  {}:{}: {}\n", f.file, f.line, f.what));
+    }
+    out
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `source` with comments and the insides of string and character literals replaced by
+/// spaces. Line breaks stay, so an offset still names its line.
+fn without_comments_and_literals(source: &str) -> Vec<u8> {
+    let src = source.as_bytes();
+    let mut out = src.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from..to.min(src.len())] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < src.len() {
+        let rest = &src[i..];
+        if rest.starts_with(b"//") {
+            let end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |n| i + n);
+            blank(&mut out, i, end);
+            i = end;
+        } else if rest.starts_with(b"/*") {
+            let (mut depth, mut j) = (1, i + 2);
+            while j < src.len() && depth > 0 {
+                if src[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if src[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+        } else if let Some((open, hashes)) = raw_string_start(src, i) {
+            let mut close = vec![b'"'];
+            close.resize(1 + hashes, b'#');
+            let body = open + 1;
+            let end = (body..src.len())
+                .find(|&j| src[j..].starts_with(&close))
+                .unwrap_or(src.len());
+            blank(&mut out, body, end);
+            i = (end + close.len()).min(src.len());
+        } else if src[i] == b'"' {
+            let mut j = i + 1;
+            while j < src.len() && src[j] != b'"' {
+                j += if src[j] == b'\\' { 2 } else { 1 };
+            }
+            blank(&mut out, i + 1, j);
+            i = j + 1;
+        } else if src[i] == b'\'' {
+            // A character literal closes within a few bytes; a lifetime never closes.
+            let end = if src.get(i + 1) == Some(&b'\\') {
+                (i + 3..src.len().min(i + 12)).find(|&j| src[j] == b'\'')
+            } else {
+                let width = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+                (src.get(i + 1 + width) == Some(&b'\'')).then_some(i + 1 + width)
+            };
+            match end {
+                Some(end) => {
+                    blank(&mut out, i + 1, end);
+                    i = end + 1;
+                }
+                None => i += 1,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The opening quote of a raw string that starts at `i`, and its number of hashes.
+fn raw_string_start(src: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident(src[i - 1]) {
+        return None;
+    }
+    let mut j = i;
+    if src.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if src.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = src[j..].iter().take_while(|&&b| b == b'#').count();
+    (src.get(j + hashes) == Some(&b'"')).then_some((j + hashes, hashes))
+}
+
+/// The offset just past the bracket that closes the one at `open`.
+fn matching(text: &[u8], open: usize) -> usize {
+    let (left, right) = match text[open] {
+        b'{' => (b'{', b'}'),
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        other => panic!("not a bracket: {}", other as char),
+    };
+    let mut depth = 0usize;
+    for (j, &b) in text.iter().enumerate().skip(open) {
+        if b == left {
+            depth += 1;
+        } else if b == right {
+            depth -= 1;
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+    }
+    text.len()
+}
+
+/// The end of the item that starts at `from`: past its closing brace, or past the
+/// semicolon when it has no body.
+fn item_end(text: &[u8], from: usize) -> usize {
+    let mut j = from;
+    while j < text.len() {
+        match text[j] {
+            b'(' | b'[' => j = matching(text, j),
+            b'{' => return matching(text, j),
+            b';' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    text.len()
+}
+
+fn is_test_attribute(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact == "test" || compact.ends_with("::test") {
+        return true;
+    }
+    compact.starts_with("cfg(")
+        && !compact.contains("not(test")
+        && compact
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "test")
+}
+
+/// What the compiler builds outside tests: `source` without comments, literal contents,
+/// or any item under `#[test]` or `#[cfg(test)]`.
+fn production_text(source: &str) -> String {
+    let mut text = without_comments_and_literals(source);
+    let mut i = 0;
+    while i + 1 < text.len() {
+        if text[i] == b'#' && text[i + 1] == b'[' {
+            let close = matching(&text, i + 1);
+            let attribute = String::from_utf8_lossy(&text[i + 2..close - 1]).into_owned();
+            if is_test_attribute(&attribute) {
+                // Further attributes belong to the same item.
+                let mut body = close;
+                loop {
+                    while body < text.len() && text[body].is_ascii_whitespace() {
+                        body += 1;
+                    }
+                    if text[body..].starts_with(b"#[") {
+                        body = matching(&text, body + 1);
+                    } else {
+                        break;
+                    }
+                }
+                let end = item_end(&text, body);
+                for b in &mut text[i..end] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = end;
+                continue;
+            }
+            i = close;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(text).expect("blanking keeps the source valid UTF-8")
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Offsets where `word` stands as a whole identifier.
+fn occurrences<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let bytes = text.as_bytes();
+    text.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            (at == 0 || !is_ident(bytes[at - 1]))
+                && bytes.get(at + word.len()).is_none_or(|&b| !is_ident(b))
+        })
+}
+
+fn skip_space(text: &[u8], mut at: usize) -> usize {
+    while at < text.len() && text[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+fn ident_at(text: &str, at: usize) -> &str {
+    let bytes = text.as_bytes();
+    let end = (at..bytes.len())
+        .find(|&j| !is_ident(bytes[j]))
+        .unwrap_or(bytes.len());
+    &text[at..end]
+}
+
+/// One production source file of a crate, with the text the rules read.
+struct SourceFile {
+    /// Path relative to the workspace, with forward slashes.
+    path: String,
+    text: String,
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Every file `krate` compiles outside tests, found by following `mod` declarations from
+/// its root. A module declared only under `#[cfg(test)]` is not followed.
+fn production_files(root: &Path, krate: &str) -> Vec<SourceFile> {
+    let src = root.join(krate).join("src");
+    let mut queue: Vec<PathBuf> = ["lib.rs", "main.rs"]
+        .iter()
+        .map(|name| src.join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::new();
+    while let Some(path) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let text = production_text(&source);
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let own_dir = path.parent().unwrap().to_path_buf();
+        let children = if matches!(stem.as_str(), "lib" | "main" | "mod") {
+            own_dir
+        } else {
+            own_dir.join(&stem)
+        };
+        for at in occurrences(&text, "mod") {
+            let name_at = skip_space(text.as_bytes(), at + 3);
+            let name = ident_at(&text, name_at);
+            let after = skip_space(text.as_bytes(), name_at + name.len());
+            if name.is_empty() || text.as_bytes().get(after) != Some(&b';') {
+                continue;
+            }
+            let flat = children.join(format!("{name}.rs"));
+            let nested = children.join(name).join("mod.rs");
+            if flat.is_file() {
+                queue.push(flat);
+            } else if nested.is_file() {
+                queue.push(nested);
+            }
+        }
+        files.push(SourceFile {
+            path: relative(root, &path),
+            text,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+struct ImplBlock {
+    /// The trait's last path segment, or `None` for an inherent block.
+    trait_name: Option<String>,
+    type_name: String,
+    at: usize,
+    /// Functions defined directly in the block: name, offset, and text from the name to
+    /// the body.
+    functions: Vec<(String, usize, String)>,
+}
+
+fn last_segment(path: &str) -> String {
+    let path = path.split('<').next().unwrap_or(path);
+    path.rsplit("::").next().unwrap_or(path).trim().to_string()
+}
+
+fn impl_blocks(text: &str) -> Vec<ImplBlock> {
+    let bytes = text.as_bytes();
+    let mut blocks = Vec::new();
+    for at in occurrences(text, "impl") {
+        let Some(open) = (at..bytes.len()).find(|&j| bytes[j] == b'{' || bytes[j] == b';') else {
+            continue;
+        };
+        if bytes[open] != b'{' {
+            continue;
+        }
+        let mut header = text[at + 4..open].trim();
+        if header.starts_with('<') {
+            // Generic parameters of the block itself.
+            let mut depth = 0;
+            let close = header
+                .char_indices()
+                .find(|&(_, c)| {
+                    depth += match c {
+                        '<' => 1,
+                        '>' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .map_or(0, |(j, _)| j + 1);
+            header = header[close..].trim();
+        }
+        let header = header.split(" where ").next().unwrap_or(header);
+        let (trait_name, type_name) = match header.split_once(" for ") {
+            Some((trait_path, ty)) => (Some(last_segment(trait_path)), last_segment(ty)),
+            None => (None, last_segment(header)),
+        };
+        let end = matching(bytes, open);
+        let mut functions = Vec::new();
+        let mut j = open + 1;
+        while j < end - 1 {
+            match bytes[j] {
+                b'{' | b'(' | b'[' => j = matching(bytes, j),
+                b'f' if text[j..].starts_with("fn")
+                    && !is_ident(bytes[j - 1])
+                    && bytes.get(j + 2).is_some_and(|b| b.is_ascii_whitespace()) =>
+                {
+                    let name_at = skip_space(bytes, j + 2);
+                    let name = ident_at(text, name_at).to_string();
+                    let body = item_end(bytes, name_at);
+                    let open_body = (name_at..body).find(|&k| bytes[k] == b'{').unwrap_or(body);
+                    functions.push((name, name_at, text[name_at..open_body].to_string()));
+                    j = body;
+                }
+                _ => j += 1,
+            }
+        }
+        blocks.push(ImplBlock {
+            trait_name,
+            type_name,
+            at,
+            functions,
+        });
+    }
+    blocks
+}
+
+/// An exported C function: its name, where it is, and its parameters as written.
+struct Export {
+    name: String,
+    at: usize,
+    parameters: Vec<String>,
+    returns: String,
+}
+
+fn exports(text: &str) -> Vec<Export> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for at in occurrences(text, "extern") {
+        // The ABI string was blanked to its quotes.
+        let mut j = skip_space(bytes, at + 6);
+        if bytes.get(j) != Some(&b'"') {
+            continue;
+        }
+        j = (j + 1..bytes.len())
+            .find(|&k| bytes[k] == b'"')
+            .map_or(bytes.len(), |k| k + 1);
+        j = skip_space(bytes, j);
+        if !text[j..].starts_with("fn") {
+            continue;
+        }
+        let name_at = skip_space(bytes, j + 2);
+        let name = ident_at(text, name_at);
+        let open = skip_space(bytes, name_at + name.len());
+        if name.is_empty() || bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let close = matching(bytes, open);
+        let mut parameters = Vec::new();
+        let (mut depth, mut start) = (0i32, open + 1);
+        for k in open + 1..close {
+            match bytes[k] {
+                b'(' | b'[' | b'<' => depth += 1,
+                b'>' if bytes[k - 1] == b'-' => {}
+                b']' | b'>' => depth -= 1,
+                b')' if k + 1 < close => depth -= 1,
+                b',' | b')' if depth == 0 => {
+                    let parameter = text[start..k]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !parameter.is_empty() {
+                        parameters.push(parameter);
+                    }
+                    start = k + 1;
+                }
+                _ => {}
+            }
+        }
+        let body = (close..bytes.len())
+            .find(|&k| bytes[k] == b'{' || bytes[k] == b';')
+            .unwrap_or(close);
+        let returns = text[close..body]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        found.push(Export {
+            name: name.to_string(),
+            at: name_at,
+            parameters,
+            returns,
+        });
+    }
+    found
+}
+
+/// What the memory crate offers that hands out memory or reports how much is left.
+struct MemoryApi {
+    /// `Type::function` pairs that return freshly allocated or reserved memory.
+    raw_allocators: BTreeSet<(String, String)>,
+    /// Methods of the backend and its pool that report device budget or free memory.
+    budget_readers: BTreeSet<String>,
+}
+
+/// The types that know how much memory a device or the host has left.
+const MEMORY_OWNERS: &[&str] = &["CudaBackend", "PhysicalVmmPool", "HostRamPool"];
+
+const BUDGET_WORDS: &[&str] = &[
+    "budget",
+    "free",
+    "reachable",
+    "headroom",
+    "deficit",
+    "allocated",
+    "reclaimable",
+    "waiting",
+];
+
+/// The crate whose files are models. The exports beside them apply grants and report
+/// telemetry, which reads the same figures without deciding anything for a model.
+const MODEL_CRATE: &str = "crates/dinkster-models";
+
+/// Words that mark a statement as memory policy: how much to leave free, hold back or
+/// give up.
+const POLICY_WORDS: &[&str] = &["headroom", "reserve", "budget", "park", "margin"];
+
+fn memory_api(root: &Path) -> MemoryApi {
+    let mut api = MemoryApi {
+        raw_allocators: BTreeSet::new(),
+        budget_readers: BTreeSet::new(),
+    };
+    for file in production_files(root, MEMORY_CRATE) {
+        for block in impl_blocks(&file.text) {
+            for (name, _, signature) in &block.functions {
+                let returns = signature.rsplit_once("->").map_or("", |(_, r)| r);
+                let hands_out = block.trait_name.is_none()
+                    && ["alloc", "reserve", "map_"]
+                        .iter()
+                        .any(|p| name.starts_with(p))
+                    && (returns.contains("Self") || returns.contains("*mut"));
+                if hands_out {
+                    api.raw_allocators
+                        .insert((block.type_name.clone(), name.clone()));
+                }
+                // `ensure_host_ram_budget` asks the pool for room; it reports nothing to
+                // do arithmetic with.
+                let reports = MEMORY_OWNERS.contains(&block.type_name.as_str())
+                    && returns.trim() == "usize"
+                    && !name.starts_with("ensure_")
+                    && BUDGET_WORDS.iter().any(|word| name.contains(word));
+                if reports {
+                    api.budget_readers.insert(name.clone());
+                }
+            }
+        }
+    }
+    api
+}
+
+struct Census {
+    files: Vec<SourceFile>,
+    api: MemoryApi,
+    unmanaged: BTreeSet<String>,
+}
+
+impl Census {
+    fn of(root: &Path, unmanaged: &[&str]) -> Self {
+        let files = PORT_CRATES
+            .iter()
+            .flat_map(|krate| production_files(root, krate))
+            .collect();
+        Self {
+            files,
+            api: memory_api(root),
+            unmanaged: unmanaged.iter().map(|path| path.to_string()).collect(),
+        }
+    }
+
+    fn managed_files(&self) -> impl Iterator<Item = &SourceFile> {
+        self.files
+            .iter()
+            .filter(|file| !self.unmanaged.contains(&file.path))
+    }
+
+    /// Implementations of a managed trait in managed files: type, file and line, and the
+    /// declarations each leaves to the trait's default.
+    fn managed_models(&self) -> Vec<(String, String, usize, Vec<&'static str>)> {
+        let mut models = Vec::new();
+        for file in self.managed_files() {
+            for block in impl_blocks(&file.text) {
+                let managed = block
+                    .trait_name
+                    .as_deref()
+                    .is_some_and(|name| MANAGED_MODEL_TRAITS.contains(&name));
+                if !managed {
+                    continue;
+                }
+                let inherited = RESOURCE_DECLARATIONS
+                    .iter()
+                    .copied()
+                    .filter(|wanted| !block.functions.iter().any(|(name, ..)| name == wanted))
+                    .collect();
+                models.push((
+                    block.type_name,
+                    file.path.clone(),
+                    line_of(&file.text, block.at),
+                    inherited,
+                ));
+            }
+        }
+        models
+    }
+
+    fn undeclared_resources(&self) -> Vec<Finding> {
+        self.managed_models()
+            .into_iter()
+            .filter(|(.., inherited)| !inherited.is_empty())
+            .map(|(model, file, line, inherited)| Finding {
+                file,
+                line,
+                what: format!(
+                    "{model} inherits {} instead of stating it",
+                    inherited.join(" and ")
+                ),
+            })
+            .collect()
+    }
+
+    fn raw_allocations(&self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for file in self.managed_files() {
+            let bytes = file.text.as_bytes();
+            for (ty, function) in &self.api.raw_allocators {
+                for at in occurrences(&file.text, ty) {
+                    let mut j = skip_space(bytes, at + ty.len());
+                    if file.text[j..].starts_with("as ") || file.text[j..].starts_with("as\n") {
+                        findings.push(Finding {
+                            file: file.path.clone(),
+                            line: line_of(&file.text, at),
+                            what: format!(
+                                "renames {ty}, which hides its allocations from this census"
+                            ),
+                        });
+                        continue;
+                    }
+                    if !file.text[j..].starts_with("::") {
+                        continue;
+                    }
+                    j = skip_space(bytes, j + 2);
+                    let called = ident_at(&file.text, j);
+                    let open = skip_space(bytes, j + called.len());
+                    if called == function && bytes.get(open) == Some(&b'(') {
+                        findings.push(Finding {
+                            file: file.path.clone(),
+                            line: line_of(&file.text, at),
+                            what: format!("calls {ty}::{function} itself"),
+                        });
+                    }
+                }
+            }
+        }
+        findings.sort();
+        findings.dedup();
+        findings
+    }
+
+    fn budget_arithmetic(&self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for file in self
+            .managed_files()
+            .filter(|file| file.path.starts_with(MODEL_CRATE))
+        {
+            let bytes = file.text.as_bytes();
+            for reader in &self.api.budget_readers {
+                for at in occurrences(&file.text, reader) {
+                    let called = bytes.get(skip_space(bytes, at + reader.len())) == Some(&b'(');
+                    let on_value = at > 0
+                        && bytes[..at].iter().rev().find(|b| !b.is_ascii_whitespace())
+                            == Some(&b'.');
+                    if called && on_value {
+                        findings.push(Finding {
+                            file: file.path.clone(),
+                            line: line_of(&file.text, at),
+                            what: format!("reads device memory with {reader}()"),
+                        });
+                    }
+                }
+            }
+            // A literal count of mebibytes or gibibytes in a statement about memory
+            // policy: `let headroom = (1280 << 20).min(..)`, `avail < (2560 << 20)`.
+            for (at, _) in file.text.match_indices("<<") {
+                let ends = |b: &u8| matches!(b, b';' | b'{' | b'}');
+                let from = bytes[..at].iter().rposition(ends).map_or(0, |j| j + 1);
+                let to = bytes[at..]
+                    .iter()
+                    .position(ends)
+                    .map_or(bytes.len(), |j| at + j);
+                let statement = file.text[from..to].to_ascii_lowercase();
+                if !POLICY_WORDS.iter().any(|word| statement.contains(word)) {
+                    continue;
+                }
+                let amount = file.text[at + 2..].trim_start();
+                let unit = ident_at(amount, 0);
+                let before = file.text[..at].trim_end();
+                let digits = before.len()
+                    - before
+                        .bytes()
+                        .rev()
+                        .take_while(|b| b.is_ascii_digit() || *b == b'_')
+                        .count();
+                let count = &before[digits..];
+                let literal =
+                    !count.is_empty() && (digits == 0 || !is_ident(before.as_bytes()[digits - 1]));
+                if literal && matches!(unit, "20" | "30") {
+                    findings.push(Finding {
+                        file: file.path.clone(),
+                        line: line_of(&file.text, at),
+                        what: format!("fixes {count} << {unit} bytes of memory policy"),
+                    });
+                }
+            }
+        }
+        findings.sort();
+        findings
+    }
+
+    /// Exports that can load a weight file: they take its path, and either return a handle
+    /// or are given one to load on.
+    fn weight_loading_exports(&self) -> Vec<(String, String, usize, bool)> {
+        const PATH_NAMES: &[&str] = &[
+            "ckpt",
+            "checkpoint",
+            "path",
+            "file",
+            "weights",
+            "adapter",
+            "lora",
+            "model",
+        ];
+        let mut loaders = Vec::new();
+        for file in self.managed_files() {
+            for export in exports(&file.text) {
+                if !export.name.starts_with("dk_") {
+                    continue;
+                }
+                let takes_path = export.parameters.iter().any(|parameter| {
+                    let (name, ty) = parameter.split_once(':').unwrap_or((parameter, ""));
+                    ty.contains("c_char") && PATH_NAMES.iter().any(|word| name.contains(word))
+                });
+                // A probe that only reads a header names no device and returns no handle.
+                let can_load = export.returns.contains("*mut")
+                    || export
+                        .parameters
+                        .iter()
+                        .any(|parameter| parameter.contains("Handle"));
+                if !takes_path || !can_load {
+                    continue;
+                }
+                let admitted = export
+                    .parameters
+                    .iter()
+                    .any(|parameter| ADMISSION_TYPES.iter().any(|ty| parameter.contains(ty)));
+                loaders.push((
+                    export.name,
+                    file.path.clone(),
+                    line_of(&file.text, export.at),
+                    admitted,
+                ));
+            }
+        }
+        loaders
+    }
+
+    fn unadmitted_loads(&self) -> Vec<Finding> {
+        self.weight_loading_exports()
+            .into_iter()
+            .filter(|(.., admitted)| !admitted)
+            .map(|(name, file, line, _)| Finding {
+                file,
+                line,
+                what: format!("{name} opens weights without the call's admission"),
+            })
+            .collect()
+    }
+
+    /// Managed files that name an unmanaged module, and managed ports named as unmanaged.
+    fn reached_unmanaged_code(&self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        let ours = ["crate", "super", "self", "dinkster_models", "dinkster_ffi"];
+        for path in &self.unmanaged {
+            let Some(file) = self.files.iter().find(|file| &file.path == path) else {
+                findings.push(Finding {
+                    file: path.clone(),
+                    line: 0,
+                    what: "is named unmanaged but is not a compiled port file".into(),
+                });
+                continue;
+            };
+            for block in impl_blocks(&file.text) {
+                if MANAGED_PORTS.contains(&block.type_name.as_str()) {
+                    findings.push(Finding {
+                        file: path.clone(),
+                        line: line_of(&file.text, block.at),
+                        what: format!("holds the managed port {}", block.type_name),
+                    });
+                }
+            }
+            let stem = Path::new(path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let module = if stem == "mod" {
+                Path::new(path)
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                stem
+            };
+            for user in self.managed_files() {
+                let bytes = user.text.as_bytes();
+                for at in occurrences(&user.text, &module) {
+                    let after = skip_space(bytes, at + module.len());
+                    let imported = user.text[..at].trim_end().ends_with("::")
+                        || user.text[after..].starts_with("::");
+                    if !imported {
+                        continue;
+                    }
+                    // The path this name ends: `crate::wan`, `dinkster_nn::llm`, or bare.
+                    let mut start = at;
+                    while start >= 2 && &user.text[start - 2..start] == "::" {
+                        let head = bytes[..start - 2]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| is_ident(b))
+                            .count();
+                        start -= 2 + head;
+                    }
+                    let first = ident_at(&user.text, start);
+                    if start == at || ours.contains(&first) {
+                        findings.push(Finding {
+                            file: user.path.clone(),
+                            line: line_of(&user.text, at),
+                            what: format!("names the unmanaged module {module} ({path})"),
+                        });
+                    }
+                }
+            }
+        }
+        findings.sort();
+        findings.dedup();
+        findings
+    }
+}
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn census() -> Census {
+    Census::of(&workspace(), UNMANAGED_MODULES)
+}
+
+#[test]
+fn the_census_reads_the_ports_and_the_memory_api_it_judges_them_by() {
+    let census = census();
+    let models = census.managed_models();
+    for port in MANAGED_PORTS {
+        let found = models.iter().find(|(name, ..)| name == port);
+        let (_, file, line, inherited) = found.unwrap_or_else(|| panic!("{port} was not found"));
+        assert!(
+            inherited.is_empty(),
+            "{port} at {file}:{line} inherits {inherited:?}"
+        );
+    }
+    let allocator = |ty: &str, function: &str| {
+        census
+            .api
+            .raw_allocators
+            .contains(&(ty.to_string(), function.to_string()))
+    };
+    assert!(
+        allocator("VmmAllocation", "alloc"),
+        "{:?}",
+        census.api.raw_allocators
+    );
+    assert!(
+        allocator("PinnedHostBuffer", "alloc"),
+        "{:?}",
+        census.api.raw_allocators
+    );
+    assert!(
+        census.api.budget_readers.contains("vram_budget_bytes"),
+        "{:?}",
+        census.api.budget_readers
+    );
+    let loaders = census.weight_loading_exports();
+    for name in [
+        "dk_flux_sampler_create",
+        "dk_mgpu_diffusion_engine_create_with_adapters",
+    ] {
+        assert!(
+            loaders.iter().any(|(export, ..)| export == name),
+            "{name} was not found"
+        );
+    }
+    let compiled = |path: &str| census.files.iter().any(|file| file.path == path);
+    assert!(compiled("crates/dinkster-models/src/minimax_h3.rs"));
+    assert!(compiled("crates/dinkster-models/src/flux.rs"));
+    assert!(compiled("crates/dinkster-ffi/src/host_admission.rs"));
+    // The test double of the engine's own tests is not a port.
+    assert!(!compiled(
+        "crates/dinkster-models/src/unified/multigpu/tests.rs"
+    ));
+    assert!(!models.iter().any(|(name, ..)| name == "Rank"));
+}
+
+#[test]
+fn every_managed_model_states_its_weight_owners_and_idle_scratch() {
+    let findings = census().undeclared_resources();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn port_code_takes_memory_only_from_the_shared_arena_and_workspace() {
+    let findings = census().raw_allocations();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn models_do_no_arithmetic_on_memory_budgets_and_fix_no_reserves() {
+    let findings = census().budget_arithmetic();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn every_export_that_opens_weights_carries_the_calls_admission() {
+    let findings = census().unadmitted_loads();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+#[test]
+fn managed_code_does_not_reach_unmanaged_modules() {
+    let findings = census().reached_unmanaged_code();
+    assert!(findings.is_empty(), "{}", report(&findings));
+}
+
+/// A workspace on disk with the three crates the census reads.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("managed-boundary-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tree = Self(root);
+        tree.write(
+            "crates/dinkster-hal/src/lib.rs",
+            r#"
+            pub struct CudaBackend;
+            impl CudaBackend {
+                pub fn vram_budget_bytes(&self) -> usize { 0 }
+                pub fn device_ordinal(&self) -> usize { 0 }
+            }
+            pub struct VmmAllocation;
+            impl VmmAllocation {
+                pub fn alloc(backend: &CudaBackend, bytes: usize) -> Result<Self> { todo!() }
+                pub fn bytes(&self) -> usize { 0 }
+            }
+            pub struct ManagedWorkspace;
+            impl ManagedWorkspace {
+                pub fn new(backend: &CudaBackend) -> Self { Self }
+                pub fn fit(&mut self, bytes: usize) -> Result<bool> { Ok(false) }
+            }
+            "#,
+        );
+        tree.write("crates/dinkster-ffi/src/lib.rs", "");
+        tree
+    }
+
+    fn write(&self, path: &str, source: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
+    fn census(&self, unmanaged: &[&str]) -> Census {
+        Census::of(&self.0, unmanaged)
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const CONFORMING_PORT: &str = r#"
+    use dinkster_hal::ManagedWorkspace;
+    pub struct NewModel { scratch: ManagedWorkspace }
+    impl DiffusionModel for NewModel {
+        fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> { Vec::new() }
+        fn leave_workspace_idle(&mut self) { self.scratch.leave_idle() }
+        fn forward(&mut self, bytes: usize) -> Result<()> {
+            // VmmAllocation::alloc(&be, 64 << 20) would bypass the pool's accounting.
+            let message = "backend.vram_budget_bytes() / 3 and 1280 << 20";
+            // Page alignment is a fact of the layout, not a reserve.
+            self.scratch.fit(bytes.next_multiple_of(2 << 20))?;
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        fn fixture(be: &CudaBackend) { let _ = VmmAllocation::alloc(be, 4 << 20); }
+    }
+    #[test]
+    fn a_test_beside_the_code(be: &CudaBackend) { let _ = be.vram_budget_bytes() / 2; }
+"#;
+
+#[test]
+fn a_conforming_port_in_a_new_file_passes_every_rule() {
+    let tree = Tree::new("conforming");
+    tree.write(
+        "crates/dinkster-models/src/lib.rs",
+        "pub mod new_family;\n#[cfg(test)]\nmod probes;\n",
+    );
+    tree.write("crates/dinkster-models/src/new_family.rs", CONFORMING_PORT);
+    // Compiled only for tests: free to allocate as it likes.
+    tree.write(
+        "crates/dinkster-models/src/probes.rs",
+        "impl DiffusionModel for Probe { fn f(&self) { VmmAllocation::alloc(be, 1 << 20); } }",
+    );
+    tree.write(
+        "crates/dinkster-ffi/src/lib.rs",
+        r#"
+        #[no_mangle]
+        pub unsafe extern "C" fn dk_new_family_create(
+            admission: &DkHostAdmission,
+            backend: &DkBackendHandle,
+            checkpoint: *const c_char,
+        ) -> *mut DkNewFamilyHandle { todo!() }
+        #[no_mangle]
+        pub unsafe extern "C" fn dk_new_family_set_prompt(h: &mut DkNewFamilyHandle, text: *const c_char) -> i32 { 0 }
+        "#,
+    );
+    let census = tree.census(&[]);
+    let models = census.managed_models();
+    assert_eq!(models.len(), 1, "the new file was not read as a port");
+    assert_eq!(models[0].0, "NewModel");
+    assert_eq!(census.weight_loading_exports().len(), 1);
+    for findings in [
+        census.undeclared_resources(),
+        census.raw_allocations(),
+        census.budget_arithmetic(),
+        census.unadmitted_loads(),
+        census.reached_unmanaged_code(),
+    ] {
+        assert!(findings.is_empty(), "{}", report(&findings));
+    }
+}
+
+#[test]
+fn a_new_file_that_bypasses_the_shared_runtime_is_reported_rule_by_rule() {
+    let tree = Tree::new("bypassing");
+    tree.write("crates/dinkster-models/src/lib.rs", "pub mod families;\n");
+    tree.write(
+        "crates/dinkster-models/src/families/mod.rs",
+        "mod new_family;\n",
+    );
+    tree.write(
+        "crates/dinkster-models/src/families/new_family.rs",
+        r#"
+        use dinkster_hal::VmmAllocation as Device;
+        pub struct NewModel { weights: VmmAllocation }
+        impl<'a> crate::unified::DiffusionModel for NewModel<'a> {
+            fn forward(&mut self, be: &CudaBackend) -> Result<()> {
+                let headroom = (1280 << 20).min(be.vram_budget_bytes() / 3);
+                let activations = VmmAllocation::alloc(be, headroom)?;
+                Ok(())
+            }
+        }
+        "#,
+    );
+    tree.write(
+        "crates/dinkster-ffi/src/lib.rs",
+        r#"
+        #[no_mangle]
+        pub unsafe extern "C" fn dk_new_family_create(
+            backend: &DkBackendHandle,
+            ckpt_path: *const c_char,
+        ) -> *mut DkNewFamilyHandle { todo!() }
+        "#,
+    );
+    let census = tree.census(&[]);
+    let file = "crates/dinkster-models/src/families/new_family.rs";
+    let whats = |findings: Vec<Finding>| -> Vec<(String, usize, String)> {
+        findings
+            .into_iter()
+            .map(|f| (f.file, f.line, f.what))
+            .collect()
+    };
+    assert_eq!(
+        whats(census.undeclared_resources()),
+        [(
+            file.to_string(),
+            4,
+            "NewModel inherits host_weight_owners and leave_workspace_idle instead of stating it"
+                .to_string()
+        )]
+    );
+    assert_eq!(
+        whats(census.raw_allocations()),
+        [
+            (
+                file.to_string(),
+                2,
+                "renames VmmAllocation, which hides its allocations from this census".to_string()
+            ),
+            (
+                file.to_string(),
+                7,
+                "calls VmmAllocation::alloc itself".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        whats(census.budget_arithmetic()),
+        [
+            (
+                file.to_string(),
+                6,
+                "fixes 1280 << 20 bytes of memory policy".to_string()
+            ),
+            (
+                file.to_string(),
+                6,
+                "reads device memory with vram_budget_bytes()".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        whats(census.unadmitted_loads()),
+        [(
+            "crates/dinkster-ffi/src/lib.rs".to_string(),
+            3,
+            "dk_new_family_create opens weights without the call's admission".to_string()
+        )]
+    );
+}
+
+#[test]
+fn an_unmanaged_module_is_exempt_only_while_managed_code_cannot_reach_it() {
+    let tree = Tree::new("unmanaged");
+    let legacy = "crates/dinkster-models/src/legacy_family.rs";
+    tree.write(
+        "crates/dinkster-models/src/lib.rs",
+        "pub mod legacy_family;\npub mod registry;\n",
+    );
+    tree.write(
+        legacy,
+        "impl DiffusionModel for LegacyModel { fn f(&self, be: &CudaBackend) { VmmAllocation::alloc(be, 1 << 20); } }",
+    );
+    tree.write(
+        "crates/dinkster-models/src/registry.rs",
+        "pub fn load() {}\n",
+    );
+
+    // Not named: the port rules apply to it like to any other file.
+    let census = tree.census(&[]);
+    assert_eq!(census.undeclared_resources().len(), 1);
+    assert_eq!(census.raw_allocations().len(), 1);
+
+    // Named and unreachable: exempt.
+    let census = tree.census(&[legacy]);
+    assert!(census.undeclared_resources().is_empty());
+    assert!(census.raw_allocations().is_empty());
+    assert!(
+        census.reached_unmanaged_code().is_empty(),
+        "{}",
+        report(&census.reached_unmanaged_code())
+    );
+
+    // Named but loaded by managed code: the exemption is refused.
+    tree.write(
+        "crates/dinkster-models/src/registry.rs",
+        "use crate::legacy_family::LegacyModel;\nuse dinkster_nn::legacy_family::Unrelated;\n",
+    );
+    let reached = tree.census(&[legacy]).reached_unmanaged_code();
+    assert_eq!(reached.len(), 1, "{}", report(&reached));
+    assert_eq!(
+        (reached[0].file.as_str(), reached[0].line),
+        ("crates/dinkster-models/src/registry.rs", 1)
+    );
+
+    // A managed port cannot be named unmanaged.
+    tree.write(legacy, "impl DiffusionModel for UnifiedFluxModel {}");
+    tree.write("crates/dinkster-models/src/registry.rs", "");
+    let reached = tree
+        .census(&[legacy, "crates/dinkster-models/src/gone.rs"])
+        .reached_unmanaged_code();
+    assert_eq!(reached.len(), 2, "{}", report(&reached));
+}
