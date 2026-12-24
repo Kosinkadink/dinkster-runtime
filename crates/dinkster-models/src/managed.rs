@@ -53,10 +53,12 @@ use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, ThreadId};
 
 /// What a managed port states about one class of resource: what it holds, or why it
 /// holds none. An inherited default cannot stand in for either.
@@ -218,33 +220,82 @@ struct State {
     /// Calls running under the grant now.
     running: usize,
     devices: Vec<Arc<CudaBackend>>,
-    /// Keeps loads without a grant out of the whole process until the grant has closed.
+    /// Keeps loads without a grant out of the whole process until the grant has ended.
     call: Option<ManagedCall>,
+    /// The grant was closed, every call under it has returned and its devices take no
+    /// model memory for it.
+    ended: bool,
+}
+
+impl State {
+    /// Ends a closed grant once no call runs under it.
+    fn end_if_idle(&mut self) {
+        if self.live || self.running > 0 || self.ended {
+            return;
+        }
+        for backend in self.devices.drain(..) {
+            backend.close_managed_grant();
+        }
+        self.call = None;
+        self.ended = true;
+    }
+}
+
+/// How many managed calls each thread has started that have not returned, under any
+/// grant. A thread listed here is inside a call when it runs anything else.
+fn calls_started() -> &'static Mutex<HashMap<ThreadId, usize>> {
+    static STARTED: OnceLock<Mutex<HashMap<ThreadId, usize>>> = OnceLock::new();
+    STARTED.get_or_init(Default::default)
+}
+
+/// Whether the calling thread acts from inside a managed call: in a callback of a call
+/// it started, or in the cancellation check a rank of a call asks on its own thread.
+/// Whoever waits for such a thread may itself be waited for by it, so it waits for no
+/// call.
+fn inside_a_call() -> bool {
+    dinkster_hal::in_cancel_probe()
+        || calls_started().lock().unwrap().contains_key(&thread::current().id())
 }
 
 /// One call running under a grant. The grant stays open, with its devices, until every
 /// call running under it has returned.
-pub struct Running(Arc<ManagedGrant>);
+pub struct Running {
+    grant: Arc<ManagedGrant>,
+    started_on: ThreadId,
+}
 
 impl Deref for Running {
     type Target = ManagedGrant;
 
     fn deref(&self) -> &ManagedGrant {
-        &self.0
+        &self.grant
     }
 }
 
 impl Running {
     /// The grant the call runs under.
     pub fn grant(&self) -> &Arc<ManagedGrant> {
-        &self.0
+        &self.grant
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().running -= 1;
-        self.0.returned.notify_all();
+        {
+            let mut started = calls_started().lock().unwrap();
+            if let Entry::Occupied(mut calls) = started.entry(self.started_on) {
+                *calls.get_mut() -= 1;
+                if *calls.get() == 0 {
+                    calls.remove();
+                }
+            }
+        }
+        let mut state = self.grant.state.lock().unwrap();
+        state.running -= 1;
+        // A grant closed while this call ran ends here, with the last of its calls.
+        state.end_if_idle();
+        drop(state);
+        self.grant.returned.notify_all();
     }
 }
 
@@ -260,6 +311,7 @@ impl ManagedGrant {
                 running: 0,
                 devices: Vec::new(),
                 call: Some(ManagedCall::open()),
+                ended: false,
             }),
             returned: Condvar::new(),
         }
@@ -286,7 +338,16 @@ impl ManagedGrant {
         let mut state = self.state.lock().unwrap();
         ensure!(state.live, "The managed grant has been closed");
         state.running += 1;
-        Ok(Running(Arc::clone(self)))
+        drop(state);
+        let started_on = thread::current().id();
+        *calls_started().lock().unwrap().entry(started_on).or_default() += 1;
+        Ok(Running { grant: Arc::clone(self), started_on })
+    }
+
+    /// Whether the grant was closed, every call under it has returned and its devices
+    /// have stopped taking model memory for it.
+    pub fn has_ended(&self) -> bool {
+        self.state.lock().unwrap().ended
     }
 
     /// Gives the call `backend`, which takes model memory from then until the grant
@@ -321,22 +382,24 @@ impl ManagedGrant {
         Ok(())
     }
 
-    /// Ends the grant. Nothing is authorized by it from now on. Calls already running
-    /// under it finish first, and this waits for them before the devices stop taking
-    /// model memory for it, so it must not be called from inside such a call.
+    /// Closes the grant. Nothing is authorized by it from now on. Calls already running
+    /// under it finish first: the grant ends, and its devices stop taking model memory
+    /// for it, when the last of them has returned. This waits until the grant has ended,
+    /// also when the grant was closed before, by whoever.
+    ///
+    /// A close made from inside a managed call does not wait: in a callback of a call
+    /// the thread started, under this grant or another, or in the cancellation check a
+    /// rank asks on its own thread. The call it is made in could never return to it,
+    /// and two calls that each close the other's grant would wait for each other. The
+    /// grant then ends when its last call returns, and `has_ended` says whether it has.
     pub fn close(&self) {
+        let waits = !inside_a_call();
         let mut state = self.state.lock().unwrap();
-        if !state.live {
-            return;
-        }
         state.live = false;
-        while state.running > 0 {
+        state.end_if_idle();
+        while waits && !state.ended {
             state = self.returned.wait(state).unwrap();
         }
-        for backend in state.devices.drain(..) {
-            backend.close_managed_grant();
-        }
-        state.call = None;
     }
 
     /// Checks that every one of `backends` is a device the call was assigned.
@@ -536,14 +599,38 @@ fn adapters_within(declared: &[PathBuf], used: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Gives `hint` a declaration that covers it and that no other hint keeps: a free one,
+/// or one whose hint can move to another declaration that covers that hint. `keeps` is
+/// the hint each declaration covers now, and `tried` the declarations this search has
+/// asked. With every hint placed this way, in any order, as many are covered as any
+/// assignment of hints to declarations covers.
+fn cover(hint: usize, covers: &[Vec<bool>], keeps: &mut [Option<usize>], tried: &mut [bool]) -> bool {
+    for stated in 0..keeps.len() {
+        if !covers[hint][stated] || std::mem::replace(&mut tried[stated], true) {
+            continue;
+        }
+        let is_free = match keeps[stated] {
+            Some(other) => cover(other, covers, keeps, tried),
+            None => true,
+        };
+        if is_free {
+            keeps[stated] = Some(hint);
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks that each control hint a sampling call hands over has a declaration of its own
 /// that it stays within: one for the same patch and the same channels, with at least
 /// its video's frames, height and width, whose layout the hint's fits in. A hint of 24
 /// channels and one of 49 are different inputs of the patch, not sizes of one, so
 /// neither takes the other's declaration. A declaration covers one hint, so a patch
 /// applied twice has to be declared twice. Hints handed exactly as declared take their
-/// declarations first. A call that declared context windows and samples whole keeps no
-/// crop of a hint, which is less than it declared.
+/// declarations first, which reads no layout. The others are then given declarations so
+/// that every hint has one whenever some assignment gives every hint one, in whatever
+/// order the hints and the declarations come. A call that declared context windows and
+/// samples whole keeps no crop of a hint, which is less than it declared.
 fn controls_within(
     (declared, declared_windowed): (&[H3ControlSpec], bool),
     (used, windowed): (&[H3ControlSpec], bool),
@@ -562,51 +649,54 @@ fn controls_within(
                 && channels(stated) == channels(hint)
         });
         match exact {
-            Some(stated) => drop(free.remove(stated)),
+            Some(stated) => {
+                free.remove(stated);
+            }
             None => smaller.push(hint),
         }
     }
-    for hint in smaller {
-        let mut found = None;
-        for (index, stated) in free.iter().enumerate() {
+    // Which of the declarations left covers which of the hints left.
+    let mut covers = vec![vec![false; free.len()]; smaller.len()];
+    for (hint, covered) in smaller.iter().zip(&mut covers) {
+        for (stated, covered) in free.iter().zip(covered) {
             let within = same_file(&stated.path, &hint.path)
                 && channels(hint) == channels(stated)
                 && hint.latent.iter().zip(stated.latent).all(|(handed, stated)| *handed <= stated);
             if within {
                 let ((used, scratch), (counted, room)) =
                     (layout(hint, windowed)?, layout(stated, declared_windowed)?);
-                if layout_fits(&used, &counted) && scratch <= room {
-                    found = Some(index);
-                    break;
-                }
+                *covered = layout_fits(&used, &counted) && scratch <= room;
             }
         }
-        let Some(stated) = found else {
-            let sampled = |windowed| if windowed { " sampled in context windows" } else { "" };
-            let stated: Vec<String> = declared
-                .iter()
-                .filter(|stated| same_file(&stated.path, &hint.path))
-                .map(|stated| {
-                    format!("a hint of {} channels for a {:?} video", channels(stated), stated.latent)
-                })
-                .collect();
-            ensure!(
-                !stated.is_empty(),
-                "The call did not declare {} as a control patch of its weights",
-                hint.path.display()
-            );
-            anyhow::bail!(
-                "The call declared {} for {}{}, none of which is left to cover this call's \
-                 hint of {} channels for a {:?} video{}",
-                hint.path.display(),
-                stated.join(" and "),
-                sampled(declared_windowed),
-                channels(hint),
-                hint.latent,
-                sampled(windowed),
-            );
-        };
-        free.remove(stated);
+    }
+    let mut keeps = vec![None; free.len()];
+    for (index, hint) in smaller.iter().enumerate() {
+        if cover(index, &covers, &mut keeps, &mut vec![false; free.len()]) {
+            continue;
+        }
+        let sampled = |windowed| if windowed { " sampled in context windows" } else { "" };
+        let stated: Vec<String> = declared
+            .iter()
+            .filter(|stated| same_file(&stated.path, &hint.path))
+            .map(|stated| {
+                format!("a hint of {} channels for a {:?} video", channels(stated), stated.latent)
+            })
+            .collect();
+        ensure!(
+            !stated.is_empty(),
+            "The call did not declare {} as a control patch of its weights",
+            hint.path.display()
+        );
+        anyhow::bail!(
+            "The call declared {} for {}{}, none of which is left to cover this call's \
+             hint of {} channels for a {:?} video{}",
+            hint.path.display(),
+            stated.join(" and "),
+            sampled(declared_windowed),
+            channels(hint),
+            hint.latent,
+            sampled(windowed),
+        );
     }
     Ok(())
 }

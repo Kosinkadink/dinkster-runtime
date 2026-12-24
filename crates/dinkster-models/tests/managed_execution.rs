@@ -271,6 +271,31 @@ fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
         mismatched(Some(24), Some(49), latent);
     }
 
+    // A patch declared twice covers two hints whenever each can have a declaration of
+    // its own, in whatever order the declarations and the hints come: the hint that
+    // fits in either leaves the larger one to the hint that needs it.
+    let hints = |latents: [[usize; 3]; 2]| Vec::from(latents.map(|latent| hint(&patch, latent, None)));
+    let frames = |count| [count, 30, 52];
+    for (stated, handed) in [
+        ([frames(12), frames(6)], [frames(5), frames(10)]),
+        ([frames(12), frames(6)], [frames(10), frames(5)]),
+        ([frames(6), frames(12)], [frames(5), frames(10)]),
+        ([frames(6), frames(12)], [frames(10), frames(5)]),
+        // Neither declaration is the larger: the second hint fits in the wider alone.
+        ([[6, 8, 8], [12, 4, 4]], [[5, 4, 4], [6, 6, 6]]),
+        ([[12, 4, 4], [6, 8, 8]], [[5, 4, 4], [6, 6, 6]]),
+        ([[6, 8, 8], [12, 4, 4]], [[6, 6, 6], [5, 4, 4]]),
+    ] {
+        let twice = declared(vec![h3(&[], hints(stated), false)]);
+        assert_eq!(twice(h3(&[], hints(handed), false)), Ok(()), "{stated:?} for {handed:?}");
+    }
+    // Two hints that both need the larger declaration do not share it.
+    let twice = declared(vec![h3(&[], hints([frames(12), frames(6)]), false)]);
+    for handed in [[frames(10), frames(11)], [frames(7), frames(7)], [frames(7), frames(13)]] {
+        let refused = twice(h3(&[], hints(handed), false)).unwrap_err();
+        assert!(refused.contains("none of which is left to cover"), "{refused}");
+    }
+
     // Each declaration covers one hint.
     for more in [vec![wide(), wide(), narrow()], vec![narrow(), narrow(), wide()]] {
         let refused = sampled(more).unwrap_err();
@@ -633,6 +658,94 @@ fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
     closing.join().unwrap();
     assert!(!device.has_live_grant());
     assert!(scratch(&device).is_err());
+}
+
+/// A close made from inside a managed call waits for nothing: the call it is made in
+/// could never return to it. The grant refuses new work from that moment and ends, with
+/// its device, when the last call under it returns. A close from outside waits for that
+/// end, also when the grant was closed before it asked.
+#[test]
+fn a_close_from_inside_a_call_waits_for_nothing_and_one_from_outside_waits_for_the_end() {
+    let _device = dinkster_hal::device_test_guard();
+    let device = backend();
+    let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    grant.assign_device(&device).unwrap();
+    let elsewhere = grant.run().unwrap();
+
+    // A call closes its own grant while a call another thread started runs under it too.
+    let (closed_inside, inside) = mpsc::channel();
+    let (leave, may_leave) = mpsc::channel::<()>();
+    let caller = {
+        let (grant, device) = (Arc::clone(&grant), Arc::clone(&device));
+        std::thread::spawn(move || {
+            let own = grant.run().unwrap();
+            grant.close();
+            let found = (grant.run().is_err(), grant.has_ended(), device.has_live_grant());
+            closed_inside.send(found).unwrap();
+            may_leave.recv().unwrap();
+            drop(own);
+        })
+    };
+    let found = inside.recv_timeout(Duration::from_secs(20)).expect("the close waits for a call");
+    assert_eq!(found, (true, false, true), "starts nothing, has not ended, keeps its device");
+
+    // A thread that is in no call closes the grant that is already closed.
+    let (closed, outside) = mpsc::channel();
+    let closing = {
+        let (grant, device) = (Arc::clone(&grant), Arc::clone(&device));
+        std::thread::spawn(move || {
+            grant.close();
+            closed.send((grant.has_ended(), device.has_live_grant())).unwrap();
+        })
+    };
+    assert!(outside.recv_timeout(Duration::from_millis(50)).is_err());
+    leave.send(()).unwrap();
+    caller.join().unwrap();
+    // The call that closed it has returned and the other still runs.
+    assert!(outside.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(device.has_live_grant() && !grant.has_ended());
+    drop(scratch(&device).unwrap());
+    drop(elsewhere);
+    assert_eq!(outside.recv_timeout(Duration::from_secs(20)), Ok((true, false)));
+    closing.join().unwrap();
+    assert!(scratch(&device).is_err());
+}
+
+/// Two calls on two threads that each close the other's grant from inside do not wait
+/// for each other: both closes return while both calls run, and each grant ends when
+/// its call returns.
+#[test]
+fn calls_that_close_each_others_grants_from_inside_do_not_wait_for_each_other() {
+    let _device = dinkster_hal::device_test_guard();
+    let grants = [(); 2].map(|_| Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1)));
+    let both_run = Arc::new(std::sync::Barrier::new(2));
+    let (closed, returned) = mpsc::channel();
+    let calls: Vec<_> = [(0, 1), (1, 0)]
+        .into_iter()
+        .map(|(own, other)| {
+            let (own, other) = (Arc::clone(&grants[own]), Arc::clone(&grants[other]));
+            let (both_run, closed) = (Arc::clone(&both_run), closed.clone());
+            let (leave, may_leave) = mpsc::channel::<()>();
+            let call = std::thread::spawn(move || {
+                let running = own.run().unwrap();
+                both_run.wait();
+                other.close();
+                closed.send(()).unwrap();
+                may_leave.recv().unwrap();
+                drop(running);
+            });
+            (call, leave)
+        })
+        .collect();
+    for _ in 0..2 {
+        returned.recv_timeout(Duration::from_secs(20)).expect("the two closes wait for each other");
+    }
+    assert!(grants.iter().all(|grant| !grant.is_live() && !grant.has_ended()));
+    for (call, leave) in calls {
+        leave.send(()).unwrap();
+        call.join().unwrap();
+    }
+    assert!(grants.iter().all(|grant| grant.has_ended()));
 }
 
 #[test]
