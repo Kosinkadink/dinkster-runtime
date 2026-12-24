@@ -135,6 +135,17 @@ extern "C" {
         graph: *const c_char,
         checkpoint: *const c_char,
     ) -> *mut std::ffi::c_void;
+    fn dk_block_graph_run(
+        graph: *mut std::ffi::c_void,
+        batch: usize,
+        seq_names: *const *const c_char,
+        seq_lens: *const usize,
+        n_seqs: usize,
+        io_names: *const *const c_char,
+        io_ptrs: *const *mut std::ffi::c_void,
+        n_io: usize,
+        caller_stream: *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 /// What each export that opens weights without a grant on a backend it is handed says
@@ -252,6 +263,61 @@ unsafe fn loads_on_their_own_backends(path: *const c_char) -> Vec<(&'static str,
         "dk_h3_set_static_lora_merge",
         dk_h3_set_static_lora_merge(none(), mode.as_ptr(), empty.as_ptr(), matched) == 0,
     );
+    // Clearing the merge reads the engine's weights back from its checkpoint.
+    note("dk_h3_clear_static_lora_merge", dk_h3_clear_static_lora_merge(none()) == 0);
+    said
+}
+
+/// What each export that starts work on an engine only a load without a grant returns
+/// says when it is called with no engine, by export name: a pass, an encode, a decode, a
+/// generation, a schedule's rows, and bringing weights back to the device. An export
+/// that reports nothing wrong with no engine says nothing.
+#[rustfmt::skip]
+unsafe fn calls_on_engines_loaded_without_a_grant() -> Vec<(&'static str, String)> {
+    use std::ptr::{null, null_mut};
+    let mut said = Vec::new();
+    macro_rules! call {
+        ($export:ident($($argument:expr),*)) => {
+            let status = $export($($argument),*);
+            said.push((stringify!($export), if status == 0 { String::new() } else { last_error() }));
+        };
+    }
+    call!(dk_block_graph_run(null_mut(), 0, null(), null(), 0, null(), null(), 0, null_mut()));
+    call!(dk_h3_prehoist_sigmas(null_mut(), null(), 0));
+    call!(dk_h3_refine_text(null(), null(), 0, null_mut()));
+    call!(dk_h3_forward_velocity(null_mut(), null(), 0, null(), 0, null(), null(), 0, 0, 0, 0, 0.0, 0, null(), null(), null(), 0, null(), null(), null_mut(), null_mut()));
+    call!(dk_h3_forward_velocity_device(null_mut(), null(), 0, null(), 0, null(), null(), 0, 0, 0, 0, 0, 0.0, null(), null(), null(), 0, null(), null_mut(), null_mut(), 0, null_mut()));
+    call!(dk_ltx2_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_ltx2_prehoist_sigmas(null_mut(), null(), 0));
+    call!(dk_ltx2_preprocess_text(null(), null(), 0, null_mut(), null_mut(), null_mut()));
+    call!(dk_ltx2_forward_velocity(null_mut(), null(), null(), 0, null(), null(), 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null_mut(), null_mut()));
+    call!(dk_ltx2_forward_velocity_device(null_mut(), null(), null(), 0, null(), null(), 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null_mut(), null_mut(), 0, null_mut()));
+    call!(dk_ltx2_forward_velocity_device_lanes(null_mut(), 0, null(), null(), 0, null(), null(), 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null(), null(), 0, null_mut()));
+    call!(dk_llm_generate(null_mut(), null(), 0, 0, 0, 0.0, 0, 0.0, 0, null_mut(), null_mut()));
+    call!(dk_llm_generate_with_penalties(null_mut(), null(), 0, 0, 0, 0.0, 0, 0.0, 0, null_mut(), null_mut(), 0.0, 0.0, 0.0));
+    call!(dk_unet_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, 0, 0, null(), null_mut(), 0, 0, 0, 0, null_mut()));
+    call!(dk_flux_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, null(), null(), 0, null_mut(), 0, 0, 0, 0, null_mut()));
+    call!(dk_wan_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, 0, 0, null(), 0, null_mut(), 0, 0, 0, 0, 0, null_mut()));
+    call!(dk_h3_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_unet_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_flux_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_wan_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_mgpu_llm_generate(null_mut(), null(), 0, 0, 0, 0.0, 0, 0.0, 0, null_mut(), null_mut(), null_mut()));
+    call!(dk_mgpu_flux_forward_f32(null_mut(), null(), null(), 0, 0.0, 0, null(), 0, 0, null(), 0, 0.0, 0, null(), 0, 0, null(), 0, 0.0, 0, 0, 0, null_mut(), 0));
+    call!(dk_mgpu_wan_forward_f32(null_mut(), null(), null(), 0, 0.0, 0, null(), 0, 0, null(), 0, 0, 0.0, 0, 0, 0, 0, null_mut(), 0));
+    call!(dk_nextdit_forward_device(null_mut(), null(), 0, 0, 0, 0, 0, null(), 0, null(), 0, 0, null_mut(), 0, null_mut()));
+    call!(dk_nextdit_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_qwen_image_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, null_mut(), 0, 0, 0, 0, null_mut()));
+    call!(dk_qwen_image_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_wan_vae_decode_device(null_mut(), null(), 0, null_mut(), 0, 0, 0, 0, 0, null_mut()));
+    call!(dk_wan_vae_encode_device(null_mut(), null(), 0, null_mut(), 0, 0, 0, 0, 0, null_mut()));
+    call!(dk_wan_vae_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_clip_text_encode_ids(null_mut(), null(), 0, 0, null_mut(), null_mut(), null_mut(), null_mut()));
+    call!(dk_clip_text_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_t5_encoder_encode_ids(null_mut(), null(), 0, 0, null_mut()));
+    call!(dk_t5_encoder_resume_on_gpu(null_mut(), 0, null_mut()));
+    call!(dk_h3_refine_text_with_ctx(null(), null(), null(), 0, null_mut()));
+    call!(dk_h3_forward_velocity_with_ctx(null(), null(), null(), 0, null(), 0, null(), null(), 0, 0, 0, 0, 0.0, null(), null(), null(), 0, null(), null_mut(), null_mut()));
     said
 }
 
@@ -657,6 +723,14 @@ fn no_call_on_a_model_loaded_without_a_grant_starts_while_a_managed_call_is_open
         // A call that was given no device yet, and one that runs on another backend.
         refused_while_open(open("[]"));
         refused_while_open(open_on(&decoder_call(&path), managed));
+
+        // The families that have no managed form start nothing either: every export
+        // that would start work on an engine of theirs asks before it reads the engine.
+        assert!(none(&calls_on_engines_loaded_without_a_grant()));
+        let grant = open("[]");
+        assert!(all(&calls_on_engines_loaded_without_a_grant(), CALL_WHILE_A_MANAGED_CALL_IS_OPEN));
+        dk_managed_grant_close(grant);
+        assert!(none(&calls_on_engines_loaded_without_a_grant()));
 
         // The decoder leaves its device and is destroyed while a call is open.
         let grant = open("[]");

@@ -35,6 +35,7 @@ pub const LOADS_WITHOUT_A_GRANT: &[(&str, ManagedForm)] = &[
     ("dk_h3_engine_create", NewerStages),
     ("dk_h3_attach_adapter_hooks", NewerStages),
     ("dk_h3_set_static_lora_merge", NewerStages),
+    ("dk_h3_clear_static_lora_merge", NewerStages),
     ("dk_h3_refine_text_standalone", NewerStages),
     ("dk_h3_refine_text_with_hooks", NewerStages),
     ("dk_minimax_image_vae_decode_f32", NewerStages),
