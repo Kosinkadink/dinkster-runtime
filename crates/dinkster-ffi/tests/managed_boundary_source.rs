@@ -52,13 +52,17 @@ const OPEN_CALL_CHECKS: &[&str] = &[
     "ungranted_backend(",
 ];
 
-/// How a body gives a model's device memory back and leaves the weights to the host.
-const PARKS: &[&str] = &[
-    "park_to_host(",
-    "park_to_pinned_host(",
-    "park_rank(",
-    ".park(",
+/// Where the stores of a model's weights take them off a device and may copy them to the
+/// host, by file and function. A park export asks nothing about an open managed call:
+/// each of these does, for a model loaded without a grant, before it copies.
+const STORES_THAT_PARK: &[(&str, &str)] = &[
+    ("crates/dinkster-nn/src/streamer.rs", "park_to_pinned_host"),
+    ("crates/dinkster-nn/src/weight_arena.rs", "save_to_host"),
+    ("crates/dinkster-nn/src/resident_weights.rs", "unload"),
 ];
+
+/// How a store asks whether a copy to the host would be counted by no admission.
+const UNCOUNTED_COPY_CHECK: &str = "host_copy_is_uncounted(";
 
 /// Exports that take a handle a managed load returns and answer to no grant, by what
 /// each does. A name is listed for what its body does today: the rule reports a name here
@@ -127,9 +131,9 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
 /// Exports that take an engine only loads without a grant return and do not ask whether
 /// a managed call is open, by what each does. As with `NEEDS_NO_GRANT`, a name is listed
 /// for what its body does today, and being listed says the export starts no work on the
-/// model as the source stands, not that it takes no memory. No park is listed: weights
-/// whose host copy was given up are copied to the host again as they leave the device,
-/// into memory no admission counted, and a store that is not paged builds a mirror.
+/// model as the source stands, not that it takes no memory. A park is listed for what
+/// the stores of its weights do beside an open call (`STORES_THAT_PARK`), not for
+/// anything its own body asks.
 const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
     (
         "frees the engine",
@@ -149,6 +153,23 @@ const NEEDS_NO_OPEN_CALL_CHECK: &[(&str, &[&str])] = &[
             "dk_unet_engine_destroy",
             "dk_wan_engine_destroy",
             "dk_wan_vae_engine_destroy",
+        ],
+    ),
+    (
+        "gives device memory back; beside an open call the stores of its weights leave \
+         blocks to their checkpoint or refuse the copy to the host themselves",
+        &[
+            "dk_block_graph_park",
+            "dk_clip_text_park_to_host",
+            "dk_flux_park_to_host",
+            "dk_h3_park_to_host",
+            "dk_ltx2_park_to_host",
+            "dk_nextdit_park_to_host",
+            "dk_qwen_image_park_to_host",
+            "dk_t5_encoder_park_to_host",
+            "dk_unet_park_to_host",
+            "dk_wan_park_to_host",
+            "dk_wan_vae_park_to_host",
         ],
     ),
     (
@@ -1194,12 +1215,6 @@ impl Census {
         &self.handles_returned(false) - &self.managed_handles()
     }
 
-    /// The handle types both kinds of load return: a handle of one of them is a managed
-    /// call's or a direct caller's, and an export that takes it serves both.
-    fn handles_of_either_load(&self) -> BTreeSet<String> {
-        &self.handles_returned(false) & &self.managed_handles()
-    }
-
     /// Exports that take one of `handles`: name, file, line, the handle, and whether the
     /// export answers to a grant. It does when it takes the number of one, or when its
     /// body or a function of its crate that the body calls holds a check.
@@ -1287,34 +1302,6 @@ impl Census {
                  a grant",
             ],
         )
-    }
-
-    /// Exports that park a model a direct caller may hold through a handle managed loads
-    /// return as well, and do not ask whether a managed call is open. A park of the
-    /// call's own model gives memory back and needs no grant; the same export on a
-    /// direct caller's handle may copy weights to the host that no admission counted.
-    /// The parks of engines only loads without a grant return are judged with the other
-    /// exports on those engines, by `exports_that_do_not_ask`.
-    fn parks_that_do_not_ask(&self) -> Vec<Finding> {
-        let handles = self.handles_of_either_load();
-        let parks: BTreeSet<String> = self
-            .exports_checking(&handles, PARKS)
-            .into_iter()
-            .filter(|(.., parks)| *parks)
-            .map(|(name, ..)| name)
-            .collect();
-        self.exports_checking(&handles, OPEN_CALL_CHECKS)
-            .into_iter()
-            .filter(|(name, .., asks)| parks.contains(name) && !asks)
-            .map(|(name, file, line, handle, _)| Finding {
-                file,
-                line,
-                what: format!(
-                    "{name} parks a {handle}, which a load without a grant returns too, \
-                     and does not ask whether a managed call is open"
-                ),
-            })
-            .collect()
     }
 
     /// `exports` judged against `listed`. `says` words the three findings: an export
@@ -1814,16 +1801,37 @@ fn every_export_on_an_engine_loaded_without_a_grant_asks_about_an_open_call_or_i
 }
 
 /// A park gives device memory back, which a managed call may do with its own models at
-/// any time. On a direct caller's handle the same export can take host memory while a
-/// call is open: weights whose host copy was given up are copied to the host again, and
-/// a store that is not paged builds a mirror. So a park export that takes a handle both
-/// kinds of load return asks whether a call is open, as it would for an engine only a
-/// load without a grant returns. A diagnostic: whether a park refuses, and what a
-/// refusal leaves, is seen by calling it.
+/// any time. On a direct caller's model it can also copy weights to the host that no
+/// admission counted: weights whose host copy was given up, and a store that is not
+/// paged, which builds a mirror. The exports that park ask nothing, so every store named
+/// in `STORES_THAT_PARK` has to ask before it copies. A diagnostic that the checks are
+/// still spelled where the weights leave: what a park takes beside an open call, and
+/// what a refused one leaves, is seen by calling it.
 #[test]
-fn every_park_on_a_handle_either_load_returns_asks_about_an_open_call() {
-    let findings = census().parks_that_do_not_ask();
-    assert!(findings.is_empty(), "{}", report(&findings));
+fn every_store_that_parks_asks_whether_its_host_copy_would_be_uncounted() {
+    let mut silent = Vec::new();
+    for (file, function) in STORES_THAT_PARK {
+        let path = workspace().join(file);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+        let text = production_text(&source);
+        let bodies: Vec<&str> = functions(&text)
+            .into_iter()
+            .filter(|(name, _)| name == function)
+            .map(|(_, body)| body)
+            .collect();
+        if bodies.is_empty() {
+            silent.push(format!("{file} has no function `{function}`"));
+        } else if !bodies
+            .iter()
+            .all(|body| body.contains(UNCOUNTED_COPY_CHECK))
+        {
+            silent.push(format!(
+                "`{function}` in {file} does not ask `{UNCOUNTED_COPY_CHECK}..)`"
+            ));
+        }
+    }
+    assert!(silent.is_empty(), "{silent:#?}");
 }
 
 #[test]
@@ -2232,23 +2240,7 @@ const EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT: &str = r#"
     ) -> *mut DkNewHandle { load(0, backend, ckpt_path) }
     #[no_mangle]
     pub unsafe extern "C" fn dk_new_decode(h: *mut DkNewHandle) -> i32 { (*h).engine.decode() }
-    // Parks whatever caller the handle belongs to.
-    #[no_mangle]
-    pub unsafe extern "C" fn dk_new_park(h: *mut DkNewHandle) -> usize { (*h).engine.park_to_host() }
-    // Through a function of the crate.
-    #[no_mangle]
-    pub unsafe extern "C" fn dk_new_park_rank(h: *mut DkNewHandle, rank: usize) -> usize { parked(h, rank) }
-    unsafe fn parked(h: *mut DkNewHandle, rank: usize) -> usize { (*h).engine.park_rank(rank) }
-    // Asks for a direct caller's handle before it gives anything back.
-    #[no_mangle]
-    pub unsafe extern "C" fn dk_new_park_to_host(h: *mut DkNewHandle) -> usize {
-        if !(*h).execution.is_managed() { ensure_no_managed_call()?; }
-        (*h).engine.park_to_host()
-    }
-    // Says whether the weights are parked, and parks nothing.
-    #[no_mangle]
-    pub unsafe extern "C" fn dk_new_is_parked(h: *const DkNewHandle) -> i32 { (*h).engine.is_parked() }
-    // A park of an engine only a load without a grant returns is judged with its other exports.
+    // A park is reported like any other export until it is listed for what it does.
     #[no_mangle]
     pub unsafe extern "C" fn dk_old_park(h: *mut DkOldEngineHandle) -> usize { (*h).engine.park_to_host() }
 "#;
@@ -2284,7 +2276,7 @@ fn an_export_on_an_engine_loaded_without_a_grant_is_reported_unless_it_asks_or_i
         [
             unasked("dk_old_forward", 21),
             unasked("dk_old_clear_merge", 24),
-            unasked("dk_old_park", 60),
+            unasked("dk_old_park", 44),
         ]
     );
     // Nothing is exempt by its name, and a list cannot name what asks or what is gone.
@@ -2306,42 +2298,8 @@ fn an_export_on_an_engine_loaded_without_a_grant_is_reported_unless_it_asks_or_i
             unasked("dk_old_forward", 21),
             unasked("dk_old_clear_merge", 24),
             unasked("dk_old_engine_destroy", 26),
-            unasked("dk_old_park", 60),
+            unasked("dk_old_park", 44),
         ]
-    );
-}
-
-#[test]
-fn a_park_on_a_handle_either_load_returns_is_reported_unless_it_asks_about_an_open_call() {
-    let tree = Tree::new("parks");
-    tree.write("crates/dinkster-models/src/lib.rs", "");
-    tree.write("crates/dinkster-ffi/src/lib.rs", "mod old_family;\n");
-    tree.write(
-        "crates/dinkster-ffi/src/old_family.rs",
-        EXPORTS_ON_AN_ENGINE_LOADED_WITHOUT_A_GRANT,
-    );
-    let census = tree.census(&[]);
-    assert_eq!(
-        census.handles_of_either_load().iter().collect::<Vec<_>>(),
-        ["DkNewHandle"]
-    );
-    let unasked = |name: &str, line: usize| {
-        (
-            line,
-            format!(
-                "{name} parks a DkNewHandle, which a load without a grant returns too, and \
-                 does not ask whether a managed call is open"
-            ),
-        )
-    };
-    let found: Vec<(usize, String)> = census
-        .parks_that_do_not_ask()
-        .into_iter()
-        .map(|f| (f.line, f.what))
-        .collect();
-    assert_eq!(
-        found,
-        [unasked("dk_new_park", 44), unasked("dk_new_park_rank", 47)]
     );
 }
 

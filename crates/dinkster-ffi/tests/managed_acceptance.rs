@@ -48,6 +48,9 @@ extern "C" {
         t5_checkpoint: *const c_char,
     ) -> *mut c_void;
     fn dk_flux_vae_park(vae: *mut DkVaeEngineHandle) -> usize;
+    fn dk_block_graph_park(graph: *mut c_void) -> i32;
+    fn dk_block_graph_destroy(graph: *mut c_void);
+    fn dk_block_graph_num_resident(graph: *const c_void) -> usize;
     fn dk_mgpu_diffusion_engine_create_with_adapters(
         backends: *const *const DkBackendHandle,
         count: usize,
@@ -1657,6 +1660,172 @@ fn no_park_on_a_text_encoder_loaded_without_a_grant_takes_host_memory_while_a_ca
             &|_, _| Vec::new(),
         )
     };
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Writes a block graph of four blocks, each one linear layer of 512 by 512 weights, to
+/// a new file in the system's temporary directory: the checkpoint's path and the graph
+/// `dk_block_graph_create` loads it with, which reserves the working memory of a run so
+/// that the loaded engine holds a workspace beside its weights.
+fn write_tiny_block_graph(name: &str) -> (PathBuf, CString) {
+    const WIDTH: usize = 512;
+    const BLOCKS: usize = 4;
+    let mut header = String::from("{");
+    let mut data = Vec::new();
+    for block in 0..BLOCKS {
+        let start = data.len();
+        for i in 0..WIDTH * WIDTH {
+            data.extend_from_slice(&(((i + block) % 13) as f32 / 130.0).to_le_bytes());
+        }
+        header += &format!(
+            r#""blocks.{block}.proj.weight":{{"dtype":"F32","shape":[{WIDTH},{WIDTH}],"data_offsets":[{start},{}]}},"#,
+            data.len()
+        );
+    }
+    header.pop();
+    header.push('}');
+    // The data starts at a multiple of eight bytes, as writers of the format leave it.
+    while (8 + header.len()) % 8 != 0 {
+        header.push(' ');
+    }
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header.as_bytes());
+    file.extend_from_slice(&data);
+    let path = std::env::temp_dir().join(format!(
+        "dinkster-tiny-graph-{}-{name}.safetensors",
+        std::process::id()
+    ));
+    std::fs::write(&path, file).unwrap();
+    let graph = c(&format!(
+        r#"{{"tensors": {{"x": {{"width": {WIDTH}, "seq": "S"}}, "y": {{"width": {WIDTH}, "seq": "S"}}}}, "inputs": ["x"], "outputs": ["y"], "num_blocks": {BLOCKS}, "block": [{{"op": "linear", "x": "x", "out": "y", "weights": ["blocks.{{i}}.proj"]}}], "reserve": {{"batch": 1, "seqs": {{"S": 256}}}}}}"#
+    ));
+    (path, graph)
+}
+
+/// A park that is refused beside an open call is refused whole. A block graph loaded
+/// without a grant holds a workspace, the weights of its stem and head and the weights
+/// of its blocks, and its park gives them back one after another. Beside an open call
+/// the park takes no host memory, and when it is refused for the call it has given
+/// nothing back first: the device and the host hold what they held and the same blocks
+/// are resident. That is held for a graph as it was loaded and for one whose host copy
+/// the pool gave up. Between calls a graph in either state parks, and the graph that
+/// was refused parks once the call has closed and gives back all it held.
+#[test]
+fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
+    let _device = dinkster_hal::device_test_guard();
+    let (path, graph) = write_tiny_block_graph("refused-whole");
+    let checkpoint = c(path.to_str().unwrap());
+    let mut wrong = Vec::new();
+    unsafe {
+        for (state, gave_up) in [
+            ("as it was loaded", false),
+            ("once the host gave up its copy of the weights", true),
+        ] {
+            let (direct, call) = (dk_backend_create(BUDGET), dk_backend_create(BUDGET));
+            assert!(!direct.is_null() && !call.is_null(), "{}", last_error());
+            let device = &(*direct).backend;
+            let held = || {
+                (
+                    device.allocated_vram_bytes(),
+                    HostRamPool::global().held_bytes(),
+                )
+            };
+            let unloaded = held().0;
+            let load = || {
+                let graph = dk_block_graph_create(direct, graph.as_ptr(), checkpoint.as_ptr());
+                assert!(!graph.is_null(), "a direct caller: {}", last_error());
+                graph
+            };
+            // How a park ended, what the device and the host held before and after it,
+            // and the most the host held during it over what it held before.
+            let park = |graph: *mut c_void| {
+                if gave_up {
+                    dk_host_ram_pool_release(usize::MAX);
+                }
+                HostRamPool::global().reset_stats();
+                let before = held();
+                let refused = (dk_block_graph_park(graph) != 0).then(last_error);
+                let after = held();
+                let most = HostRamPool::global().stats().peak_held_host_bytes;
+                (
+                    refused,
+                    before,
+                    after,
+                    most.max(after.1).saturating_sub(before.1),
+                )
+            };
+
+            // Between calls the park serves its caller.
+            let alone = load();
+            let (refused, before, after, took_alone) = park(alone);
+            if let Some(said) = refused {
+                wrong.push(format!(
+                    "between calls a park of a graph {state} was refused: {said}"
+                ));
+            } else if after.0 >= before.0 {
+                wrong.push(format!(
+                    "between calls a park of a graph {state} left the device holding {} of {}",
+                    after.0, before.0
+                ));
+            }
+            dk_block_graph_destroy(alone);
+
+            let beside = load();
+            let resident = dk_block_graph_num_resident(beside);
+            let grant = open_grant();
+            assign(grant, call, GRANTED);
+            let (refused, before, after, took) = park(beside);
+            let still_resident = dk_block_graph_num_resident(beside);
+            dk_managed_grant_close(grant);
+            match refused {
+                Some(said) => {
+                    if !said.contains("grant") && !said.contains("managed call") {
+                        wrong.push(format!(
+                            "a park of a graph {state} beside an open call failed otherwise: {said}"
+                        ));
+                    }
+                    if after != before || took != 0 || still_resident != resident {
+                        wrong.push(format!(
+                            "a park of a graph {state} was refused beside an open call after it \
+                             gave back {} device bytes: the device and the host held {before:?} \
+                             before and {after:?} after, with {took} host bytes taken at the most \
+                             and {still_resident} of {resident} blocks resident. It said: {said}",
+                            before.0.saturating_sub(after.0)
+                        ));
+                    }
+                }
+                None => {
+                    if took != 0 || after.0 > before.0 {
+                        wrong.push(format!(
+                            "a park of a graph {state} ran beside an open call and took {took} \
+                             host bytes ({took_alone} between calls), with {before:?} held before \
+                             and {after:?} after"
+                        ));
+                    }
+                }
+            }
+            // The call is over: the graph parks, and gives back all it held.
+            let (refused, _, after, _) = park(beside);
+            if let Some(said) = refused {
+                wrong.push(format!(
+                    "after the call closed a park of a graph {state} was refused: {said}"
+                ));
+            } else if after.0 != unloaded {
+                wrong.push(format!(
+                    "after the call closed a park of a graph {state} left the device holding {} \
+                     over the {unloaded} it held with nothing loaded",
+                    after.0
+                ));
+            }
+            dk_block_graph_destroy(beside);
+            if device.is_managed() {
+                wrong.push("the direct caller's backend came under managed execution".into());
+            }
+            dk_backend_destroy(direct);
+            dk_backend_destroy(call);
+        }
+    }
+    support::remove(&path);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
