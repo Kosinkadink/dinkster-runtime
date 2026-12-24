@@ -48,6 +48,13 @@ struct Control {
 // them.
 #[allow(improper_ctypes)]
 extern "C" {
+    fn dk_flux_vae_image_shape(
+        handle: *const DkVaeEngineHandle,
+        n: usize,
+        height: usize,
+        width: usize,
+        shape: &mut [usize; 4],
+    ) -> i32;
     fn dk_flux_vae_decode_f32(
         handle: *mut DkVaeEngineHandle,
         latent: *const f32,
@@ -119,22 +126,63 @@ unsafe fn open_on(weights: &str, backend: *const DkBackendHandle, budget: usize)
     grant
 }
 
-/// The weights a call declares to decode `[n, 4, side, side]` with the decoder at `path`.
-fn decoder_call(path: &std::path::Path, n: usize, side: usize) -> String {
+/// What became of the calls that handed a managed handle more than their grant declared.
+/// Such a call has to be refused for the declaration, with the pools as they were.
+#[derive(Default)]
+struct Judge {
+    accepted: Vec<String>,
+}
+
+impl Judge {
+    fn larger<T>(&mut self, what: String, outcome: Result<T, String>, held: [(usize, usize); 2]) {
+        match outcome {
+            Ok(_) => self.accepted.push(what),
+            Err(error) => {
+                // A call that breaks for another reason is not a refusal.
+                assert!(
+                    error.contains("declare"),
+                    "{what} failed otherwise: {error}"
+                );
+                assert_eq!(held[0], held[1], "{what} took memory before {error}");
+            }
+        }
+    }
+
+    fn verdict(self) {
+        assert!(self.accepted.is_empty(), "accepted: {:#?}", self.accepted);
+    }
+}
+
+/// The weights a call declares to decode `[n, z, side, side]` with the decoder at `path`.
+fn decoder(path: &std::path::Path, n: usize, side: usize) -> String {
     format!(
-        r#"[{{"kind": "autoencoder_kl.decoder", "path": {:?}, "latent": [{n}, {side}, {side}]}}]"#,
+        r#"{{"kind": "autoencoder_kl.decoder", "path": {:?}, "latent": [{n}, {side}, {side}]}}"#,
         path.to_str().unwrap()
     )
 }
 
-/// One way a worker decodes `[n, 4, side, side]` on a handle: the pixels, or the error
+/// One way a worker decodes `[n, z, side, side]` on a handle: the pixels, or the error
 /// the export left. A decode that fails has to leave the image as it was.
 type Decode = unsafe fn(*mut DkVaeEngineHandle, usize, usize) -> Result<Vec<f32>, String>;
 
-fn latent(n: usize, side: usize) -> Vec<f32> {
-    (0..n * support::TINY_VAE_LATENT_CHANNELS * side * side)
+/// A latent of `[n, z, side, side]` for `handle`, and an unwritten image of the shape it
+/// decodes to.
+unsafe fn latent_and_image(
+    handle: *mut DkVaeEngineHandle,
+    n: usize,
+    side: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let latent = (0..n * dk_vae_z_channels(handle) * side * side)
         .map(|i| (i % 17) as f32 / 17.0 - 0.5)
-        .collect()
+        .collect();
+    let mut shape = [0; 4];
+    assert_eq!(
+        dk_flux_vae_image_shape(handle, n, side, side, &mut shape),
+        0,
+        "{}",
+        last_error()
+    );
+    (latent, vec![f32::NAN; shape.iter().product()])
 }
 
 fn judged(status: i32, image: Vec<f32>) -> Result<Vec<f32>, String> {
@@ -158,8 +206,7 @@ unsafe fn decode_host(
     n: usize,
     side: usize,
 ) -> Result<Vec<f32>, String> {
-    let latent = latent(n, side);
-    let mut image = vec![f32::NAN; n * 3 * side * side];
+    let (latent, mut image) = latent_and_image(handle, n, side);
     let status = dk_flux_vae_decode_f32(
         handle,
         latent.as_ptr(),
@@ -179,8 +226,7 @@ unsafe fn decode_device(
     n: usize,
     side: usize,
 ) -> Result<Vec<f32>, String> {
-    let latent = latent(n, side);
-    let mut image = vec![f32::NAN; n * 3 * side * side];
+    let (latent, mut image) = latent_and_image(handle, n, side);
     let status = dk_vae_decode_device(
         handle,
         latent.as_ptr().cast(),
@@ -195,91 +241,175 @@ unsafe fn decode_device(
     judged(status, image)
 }
 
-/// A call declared one 8 by 8 latent, and its admission counted the pixels of one. Four
-/// times that, as one larger latent or as four of them, is refused by every export that
-/// decodes, with nothing taken, and the handle goes on decoding what was declared. The
-/// same decode runs under a grant that declared it, so the refusal is the declaration's.
+/// The exports that decode on `backend`.
+unsafe fn decodes(backend: *const DkBackendHandle) -> Vec<(&'static str, Decode)> {
+    let mut exports: Vec<(&str, Decode)> = vec![("dk_flux_vae_decode_f32", decode_host)];
+    if (*backend).backend.kind() != BackendKind::Cuda {
+        exports.push(("dk_vae_decode_device", decode_device));
+    }
+    exports
+}
+
+/// A call declared one latent of `side` by `side`, and its admission counted the pixels
+/// of one. Four times that, as one latent of twice the side or as four latents, is
+/// refused by every export that decodes, with nothing taken, and the handle goes on
+/// decoding what was declared and a latent of half the side. The larger decodes run
+/// under a grant that declared them, and are refused again once a call that declared
+/// the small latent is bound: the grant bound for the call decides, not the one the
+/// decoder was loaded under or the last one it ran under.
+unsafe fn a_decoder_is_held_to_what_its_call_declared(path: &std::path::Path, side: usize) {
+    let checkpoint = c(path.to_str().unwrap());
+    let mut judge = Judge::default();
+    let backend = dk_backend_create(BUDGET);
+    assert!(!backend.is_null(), "{}", last_error());
+    let device = &(*backend).backend;
+    let exports = decodes(backend);
+    let held = || {
+        (
+            device.pool().stats().held_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+    let larger = [
+        ("one latent of twice the side", 1, 2 * side),
+        ("four latents", 4, side),
+    ];
+    let call = |n, side| format!("[{}]", decoder(path, n, side));
+
+    let small = open_on(&call(1, side), backend, GRANTED);
+    let handle = dk_managed_vae_engine_create(small, backend, checkpoint.as_ptr());
+    assert!(!handle.is_null(), "{}", last_error());
+    let mut refuses_the_larger = |when: &str| {
+        for (export, decode) in &exports {
+            let declared = decode(handle, 1, side)
+                .unwrap_or_else(|error| panic!("{export} of the declared latent {when}: {error}"));
+            for (what, n, side) in larger {
+                let before = held();
+                let outcome = decode(handle, n, side);
+                judge.larger(
+                    format!("{export} decoded {what} for a call that declared one, {when}"),
+                    outcome,
+                    [before, held()],
+                );
+            }
+            let after = decode(handle, 1, side)
+                .unwrap_or_else(|error| panic!("{export} of the declared latent again: {error}"));
+            assert!(
+                after == declared,
+                "{export} decodes differently after the larger decodes"
+            );
+            decode(handle, 1, side / 2).unwrap_or_else(|error| {
+                panic!("{export} of a latent of half the declared side: {error}")
+            });
+        }
+    };
+    refuses_the_larger("under the grant the decoder was loaded with");
+    dk_managed_grant_close(small);
+
+    // A call that declares the larger decodes runs them on the same handle.
+    for (_, n, side) in larger {
+        let large = open_on(&call(n, side), backend, GRANTED);
+        assert_eq!(
+            dk_managed_vae_engine_bind(large, handle),
+            0,
+            "{}",
+            last_error()
+        );
+        for (export, decode) in &exports {
+            decode(handle, n, side).unwrap_or_else(|error| {
+                panic!("{export} of the [{n}, {side}, {side}] its call declared: {error}")
+            });
+        }
+        dk_managed_grant_close(large);
+    }
+
+    let small = open_on(&call(1, side), backend, GRANTED);
+    assert_eq!(
+        dk_managed_vae_engine_bind(small, handle),
+        0,
+        "{}",
+        last_error()
+    );
+    refuses_the_larger("bound after calls that declared more");
+    dk_managed_grant_close(small);
+
+    dk_vae_engine_destroy(handle);
+    dk_backend_destroy(backend);
+    judge.verdict();
+}
+
 #[test]
 fn a_decode_larger_than_the_call_declared_is_refused_before_it_takes_memory() {
     let _device = dinkster_hal::device_test_guard();
     let path = support::write_tiny_autoencoder_kl("declared-shapes");
-    let checkpoint = c(path.to_str().unwrap());
-    let mut accepted = Vec::new();
+    unsafe { a_decoder_is_held_to_what_its_call_declared(&path, 8) };
+    support::remove(&path);
+}
+
+/// The same with a Flux autoencoder, whose latents decode to eight times their side.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint"]
+fn a_flux_decode_larger_than_the_call_declared_is_refused_before_it_takes_memory() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    unsafe { a_decoder_is_held_to_what_its_call_declared(path.as_ref(), 4) };
+}
+
+/// A call that runs two decoders declares a latent for each. A decoder is held to the
+/// declaration of its own checkpoint: the larger latent the call declared for the other
+/// decoder, which is weights of the same kind, is not its to decode.
+#[test]
+fn a_decoder_is_held_to_the_declaration_of_its_own_checkpoint() {
+    let _device = dinkster_hal::device_test_guard();
+    let (small, large) = (
+        support::write_tiny_autoencoder_kl("declared-small"),
+        support::write_tiny_autoencoder_kl("declared-large"),
+    );
+    let mut judge = Judge::default();
     unsafe {
         let backend = dk_backend_create(BUDGET);
         assert!(!backend.is_null(), "{}", last_error());
         let device = &(*backend).backend;
-        let mut exports: Vec<(&str, Decode)> = vec![("dk_flux_vae_decode_f32", decode_host)];
-        if device.kind() != BackendKind::Cuda {
-            exports.push(("dk_vae_decode_device", decode_device));
-        }
         let held = || {
             (
                 device.pool().stats().held_bytes(),
                 HostRamPool::global().held_bytes(),
             )
         };
-
-        let small = open_on(&decoder_call(&path, 1, 8), backend, GRANTED);
-        let handle = dk_managed_vae_engine_create(small, backend, checkpoint.as_ptr());
-        assert!(!handle.is_null(), "{}", last_error());
-        for (export, decode) in &exports {
-            let declared = decode(handle, 1, 8)
-                .unwrap_or_else(|error| panic!("{export} of the declared latent: {error}"));
-            let loaded = held();
-            for (what, n, side) in [
-                ("one 16 by 16 latent", 1, 16),
-                ("four 8 by 8 latents", 4, 8),
-            ] {
-                match decode(handle, n, side) {
-                    Ok(_) => accepted.push(format!(
-                        "{export} decoded {what} for a call that declared one 8 by 8 latent"
-                    )),
-                    Err(error) => {
-                        // A decode that breaks for another reason is not a refusal.
-                        assert!(
-                            error.contains("declare"),
-                            "{export} of {what} failed otherwise: {error}"
-                        );
-                        assert_eq!(
-                            held(),
-                            loaded,
-                            "{export} of {what} took memory before {error}"
-                        );
-                    }
-                }
-            }
-            let after = decode(handle, 1, 8)
-                .unwrap_or_else(|error| panic!("{export} of the declared latent again: {error}"));
-            assert!(
-                after == declared,
-                "{export} decodes differently after the larger decodes"
-            );
-        }
-        dk_managed_grant_close(small);
-
-        // A call that declares the larger decodes runs them on the same handle.
-        for (n, side) in [(1, 16), (4, 8)] {
-            let large = open_on(&decoder_call(&path, n, side), backend, GRANTED);
-            assert_eq!(
-                dk_managed_vae_engine_bind(large, handle),
-                0,
-                "{}",
-                last_error()
-            );
-            for (export, decode) in &exports {
-                decode(handle, n, side).unwrap_or_else(|error| {
-                    panic!("{export} of the [{n}, {side}, {side}] its call declared: {error}")
+        let both = format!("[{}, {}]", decoder(&small, 1, 8), decoder(&large, 1, 16));
+        let grant = open_on(&both, backend, GRANTED);
+        let load = |path: &std::path::Path| {
+            let handle =
+                dk_managed_vae_engine_create(grant, backend, c(path.to_str().unwrap()).as_ptr());
+            assert!(!handle.is_null(), "{}", last_error());
+            handle
+        };
+        let (on_small, on_large) = (load(&small), load(&large));
+        for (export, decode) in decodes(backend) {
+            for (handle, side) in [(on_small, 8), (on_large, 16)] {
+                decode(handle, 1, side).unwrap_or_else(|error| {
+                    panic!("{export} of the latent declared for its decoder: {error}")
                 });
             }
-            dk_managed_grant_close(large);
+            let before = held();
+            let outcome = decode(on_small, 1, 16);
+            judge.larger(
+                format!(
+                    "{export} decoded on the decoder declared for 8 by 8 the 16 by 16 latent \
+                     declared for the call's other decoder"
+                ),
+                outcome,
+                [before, held()],
+            );
         }
-
-        dk_vae_engine_destroy(handle);
+        dk_managed_grant_close(grant);
+        dk_vae_engine_destroy(on_small);
+        dk_vae_engine_destroy(on_large);
         dk_backend_destroy(backend);
     }
-    support::remove(&path);
-    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+    support::remove(&small);
+    support::remove(&large);
+    judge.verdict();
 }
 
 /// Writes a control patch of one block whose layers are two by two: enough for the
@@ -358,26 +488,33 @@ fn the_hint_channels_a_call_declares_are_host_bytes_of_its_admission() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// What the sample export said to one control hint of `channels` channels for a video of
-/// `latent` frames, height and width, on a sampler whose grant declared the patch at
-/// `patch`. The prompt is empty, so a call that gets past its controls stops at its
-/// conditioning, before it samples.
-unsafe fn sample_with_hint(
+/// What the sample export said to control hints of `channels` channels each, one for
+/// every entry, for a video of `latent` frames, height and width, on a sampler whose
+/// grant declared the patch at `patch`. The prompt is empty, so a call that gets past
+/// its controls stops at its conditioning, before it samples.
+unsafe fn sample_with_hints(
     handle: *mut DkDiffusionHandle,
     patch: &CStr,
-    channels: usize,
+    channels: &[usize],
     [frames, height, width]: [usize; 3],
 ) -> String {
-    let hint = vec![0.0f32; channels * frames * height * width];
-    let control = Control {
-        checkpoint: patch.as_ptr(),
-        data: hint.as_ptr(),
-        len: hint.len(),
-        channels,
-        strength: 1.0,
-        start: 0.0,
-        end: 1.0,
-    };
+    let hints: Vec<Vec<f32>> = channels
+        .iter()
+        .map(|channels| vec![0.0f32; channels * frames * height * width])
+        .collect();
+    let controls: Vec<Control> = hints
+        .iter()
+        .zip(channels)
+        .map(|(hint, &channels)| Control {
+            checkpoint: patch.as_ptr(),
+            data: hint.as_ptr(),
+            len: hint.len(),
+            channels,
+            strength: 1.0,
+            start: 0.0,
+            end: 1.0,
+        })
+        .collect();
     let empty = Prompt {
         data: std::ptr::null(),
         len: 0,
@@ -405,8 +542,8 @@ unsafe fn sample_with_hint(
         std::ptr::null(),
         std::ptr::null(),
         0,
-        &control,
-        1,
+        controls.as_ptr(),
+        controls.len(),
         std::ptr::null(),
         0,
         std::ptr::null(),
@@ -434,25 +571,47 @@ unsafe fn sample_with_hint(
 /// The error of a call that got past its controls: its empty prompt.
 const PAST_THE_CONTROLS: &str = "Expected nonempty text rows";
 
-/// A call declared a control hint of the control latent's 24 channels, and its admission
-/// counted the copy of one. The sample export copies the hint it is handed, so a hint of
-/// 49 channels for that call, or one for a longer video than it declared, is refused
-/// where the patch is checked against the grant. The hints a call did declare, of 24 and
-/// of 49 channels, get past the controls.
+/// A MiniMax H3 fixture named by the environment, and the budget of the device it loads
+/// on.
+fn h3_fixture(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+fn h3_budget() -> usize {
+    std::env::var("DINKSTER_H3_DEVICE_GIB")
+        .map_or(16, |gib| gib.parse::<usize>().expect("a number of GiB"))
+        << 30
+}
+
+/// A call declared one control hint of the control latent's 24 channels, and its
+/// admission counted the copy of one. The sample export copies the hints it is handed,
+/// so a hint of 49 channels for that call, one for a longer video than it declared, or
+/// two hints for the patch it declared once are refused where the patch is checked
+/// against the grant. The hints a call did declare, of 24 channels, of 49, and two of
+/// them, get past the controls.
 #[test]
 #[ignore = "needs DINKSTER_H3_DIFFUSION and DINKSTER_H3_CONTROL, the paths of a MiniMax H3 checkpoint and of a Fun control patch for it"]
 fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied() {
     let _device = dinkster_hal::device_test_guard();
-    let named = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let (diffusion, patch) = (named("DINKSTER_H3_DIFFUSION"), named("DINKSTER_H3_CONTROL"));
-    let budget = std::env::var("DINKSTER_H3_DEVICE_GIB")
-        .map_or(16, |gib| gib.parse::<usize>().expect("a number of GiB"))
-        << 30;
+    let (diffusion, patch) = (
+        h3_fixture("DINKSTER_H3_DIFFUSION"),
+        h3_fixture("DINKSTER_H3_CONTROL"),
+    );
+    let budget = h3_budget();
     const LATENT: [usize; 3] = [5, 30, 52];
-    let call = |channels: Option<usize>| {
-        let channels = channels.map_or(String::new(), |c| format!(r#", "channels": {c}"#));
+    // The weights of a call with one control for each entry, of those channels: the
+    // control latent's when the call names none.
+    let call = |controls: &[Option<usize>]| {
+        let controls: Vec<String> = controls
+            .iter()
+            .map(|channels| {
+                let channels = channels.map_or(String::new(), |c| format!(r#", "channels": {c}"#));
+                format!(r#"{{"path": {patch:?}, "latent": {LATENT:?}{channels}}}"#)
+            })
+            .collect();
         format!(
-            r#"[{{"kind": "minimax_h3.diffusion", "path": {diffusion:?}, "controls": [{{"path": {patch:?}, "latent": {LATENT:?}{channels}}}]}}]"#
+            r#"[{{"kind": "minimax_h3.diffusion", "path": {diffusion:?}, "controls": [{}]}}]"#,
+            controls.join(", ")
         )
     };
     let (checkpoint, patch_path, no_adapters) = (c(&diffusion), c(&patch), c("[]"));
@@ -461,8 +620,9 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
         let backend = dk_backend_create(budget);
         assert!(!backend.is_null(), "{}", last_error());
 
-        // The call that loads the sampler declares a hint of the control latent's channels.
-        let narrow = open_on(&call(None), backend, budget);
+        // The call that loads the sampler declares one hint of the control latent's
+        // channels.
+        let narrow = open_on(&call(&[None]), backend, budget);
         let handle = dk_managed_h3_sampler_create(
             narrow,
             &(backend as *const DkBackendHandle),
@@ -472,19 +632,20 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
         );
         assert!(!handle.is_null(), "{}", last_error());
         let host = HostRamPool::global().held_bytes();
-        let said = sample_with_hint(handle, &patch_path, 24, LATENT);
+        let said = sample_with_hints(handle, &patch_path, &[24], LATENT);
         assert!(
             said.contains(PAST_THE_CONTROLS),
             "the declared hint: {said}"
         );
         for (what, channels, latent) in [
-            ("a hint of 49 channels", 49, LATENT),
-            ("a hint for 9 frames", 24, [9, 30, 52]),
+            ("a hint of 49 channels", &[49][..], LATENT),
+            ("a hint for 9 frames", &[24], [9, 30, 52]),
+            ("two hints", &[24, 24], LATENT),
         ] {
-            let said = sample_with_hint(handle, &patch_path, channels, latent);
+            let said = sample_with_hints(handle, &patch_path, channels, latent);
             if said.contains(PAST_THE_CONTROLS) {
                 accepted.push(format!(
-                    "{what} for a call that declared 24 channels and 5 frames"
+                    "{what} for a call that declared one hint of 24 channels and 5 frames"
                 ));
             } else {
                 assert!(said.contains("declare"), "{what} failed otherwise: {said}");
@@ -497,20 +658,22 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
         }
         dk_managed_grant_close(narrow);
 
-        // A call that declares the 49 channels hands them over.
-        let wide = open_on(&call(Some(49)), backend, budget);
-        assert_eq!(
-            dk_managed_diffusion_bind(wide, handle),
-            0,
-            "{}",
-            last_error()
-        );
-        let said = sample_with_hint(handle, &patch_path, 49, LATENT);
-        assert!(
-            said.contains(PAST_THE_CONTROLS),
-            "the declared hint of 49 channels: {said}"
-        );
-        dk_managed_grant_close(wide);
+        // A call that declares the 49 channels, or the two hints, hands them over.
+        for (declared, channels) in [(&[Some(49)][..], &[49][..]), (&[None, None], &[24, 24])] {
+            let grant = open_on(&call(declared), backend, budget);
+            assert_eq!(
+                dk_managed_diffusion_bind(grant, handle),
+                0,
+                "{}",
+                last_error()
+            );
+            let said = sample_with_hints(handle, &patch_path, channels, LATENT);
+            assert!(
+                said.contains(PAST_THE_CONTROLS),
+                "the declared hints of {channels:?} channels: {said}"
+            );
+            dk_managed_grant_close(grant);
+        }
 
         dk_mgpu_diffusion_engine_destroy(handle);
         dk_backend_destroy(backend);
@@ -518,10 +681,201 @@ fn a_control_hint_larger_than_the_call_declared_is_refused_before_it_is_copied()
     assert!(accepted.is_empty(), "accepted: {accepted:#?}");
 }
 
+/// One decode of a MiniMax H3 decoder at a size: `Ok`, or the error the export left.
+type H3Decode<'a, H> = &'a dyn Fn(*mut H, usize) -> Result<(), String>;
+
+/// Holds a MiniMax H3 decoder to what its call declared, as the autoencoder is held: the
+/// call that loads it declares `small`, every export decodes that and is refused
+/// `large`, with nothing taken, and a call that declared `large` runs it.
+unsafe fn an_h3_decoder_is_held_to_what_its_call_declared<H>(
+    declares: &dyn Fn(usize) -> String,
+    [small, large]: [usize; 2],
+    load: &dyn Fn(u64, *const DkBackendHandle) -> *mut H,
+    bind: &dyn Fn(u64, *mut H) -> i32,
+    decodes: &dyn Fn(
+        *const DkBackendHandle,
+    ) -> Vec<(
+        &'static str,
+        Box<dyn Fn(*mut H, usize) -> Result<(), String>>,
+    )>,
+) {
+    let budget = h3_budget();
+    let mut judge = Judge::default();
+    let backend = dk_backend_create(budget);
+    assert!(!backend.is_null(), "{}", last_error());
+    let device = &(*backend).backend;
+    let held = || {
+        (
+            device.pool().stats().held_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+    let grant = open_on(&declares(small), backend, budget);
+    let handle = load(grant, backend);
+    assert!(!handle.is_null(), "{}", last_error());
+    let exports = decodes(backend);
+    for (export, decode) in &exports {
+        let decode: H3Decode<H> = decode;
+        decode(handle, small)
+            .unwrap_or_else(|error| panic!("{export} of what was declared: {error}"));
+        let before = held();
+        let outcome = decode(handle, large);
+        judge.larger(
+            format!("{export} decoded {large} for a call that declared {small}"),
+            outcome,
+            [before, held()],
+        );
+        decode(handle, small)
+            .unwrap_or_else(|error| panic!("{export} of what was declared, again: {error}"));
+    }
+    dk_managed_grant_close(grant);
+
+    let grant = open_on(&declares(large), backend, budget);
+    assert_eq!(bind(grant, handle), 0, "{}", last_error());
+    for (export, decode) in &exports {
+        decode(handle, large)
+            .unwrap_or_else(|error| panic!("{export} of the {large} its call declared: {error}"));
+    }
+    dk_managed_grant_close(grant);
+    judge.verdict();
+}
+
+/// A lane of `backend` for the exports that decode in one.
+unsafe fn lane(backend: *const DkBackendHandle) -> *const DkExecutionContextHandle {
+    let lane = dk_execution_context_create(backend);
+    assert!(!lane.is_null(), "{}", last_error());
+    lane
+}
+
+/// A call declared the decode of one latent frame of 8 by 8, and its admission counted
+/// the frames, tiles and plans of one. A frame of 16 by 16 is refused by both exports
+/// that decode video.
+#[test]
+#[ignore = "needs DINKSTER_H3_VIDEO_VAE, the path of a MiniMax H3 video autoencoder checkpoint"]
+fn an_h3_video_decode_larger_than_the_call_declared_is_refused_before_it_takes_memory() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = h3_fixture("DINKSTER_H3_VIDEO_VAE");
+    let checkpoint = c(&path);
+    unsafe fn decode(
+        handle: *mut DkMiniMaxVideoVaeHandle,
+        lane: *const DkExecutionContextHandle,
+        side: usize,
+    ) -> Result<(), String> {
+        let latent = vec![0.0f32; 24 * side * side];
+        let mut shape = [0usize; 5];
+        assert_eq!(
+            dk_minimax_video_vae_output_shape(handle, 1, side, side, shape.as_mut_ptr()),
+            0
+        );
+        let mut frames = vec![f32::NAN; shape.iter().product()];
+        let (z, len, out, out_len) = (
+            latent.as_ptr(),
+            latent.len(),
+            frames.as_mut_ptr(),
+            frames.len(),
+        );
+        let status = if lane.is_null() {
+            dk_minimax_video_vae_decode_f32(handle, z, len, 1, side, side, out, out_len)
+        } else {
+            dk_minimax_video_vae_decode_f32_with_ctx(
+                handle, lane, z, len, 1, side, side, out, out_len,
+            )
+        };
+        judged(status, frames).map(drop)
+    }
+    unsafe {
+        an_h3_decoder_is_held_to_what_its_call_declared(
+            &|side| {
+                format!(
+                    r#"[{{"kind": "minimax_h3.video_decoder", "path": {path:?}, "latent": [1, {side}, {side}]}}]"#
+                )
+            },
+            [8, 16],
+            &|grant, backend| {
+                dk_managed_minimax_video_vae_create(grant, backend, checkpoint.as_ptr())
+            },
+            &|grant, handle| dk_managed_minimax_video_vae_bind(grant, handle),
+            &|backend| {
+                let lane = lane(backend);
+                vec![
+                    (
+                        "dk_minimax_video_vae_decode_f32",
+                        Box::new(|handle, side| decode(handle, std::ptr::null(), side)),
+                    ),
+                    (
+                        "dk_minimax_video_vae_decode_f32_with_ctx",
+                        Box::new(move |handle, side| decode(handle, lane, side)),
+                    ),
+                ]
+            },
+        );
+    }
+}
+
+/// A call declared the decode of 4 latent steps of audio, and its admission counted the
+/// waveform of 4. Sixteen steps are refused by both exports that decode audio.
+#[test]
+#[ignore = "needs DINKSTER_H3_AUDIO_VAE, the path of a MiniMax H3 audio autoencoder checkpoint"]
+fn an_h3_audio_decode_longer_than_the_call_declared_is_refused_before_it_takes_memory() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = h3_fixture("DINKSTER_H3_AUDIO_VAE");
+    let checkpoint = c(&path);
+    /// Stereo samples the decoder writes for one latent step: its upsample rates multiply
+    /// to 800.
+    const SAMPLES_PER_STEP: usize = 2 * 800;
+    unsafe fn decode(
+        handle: *mut DkMiniMaxAudioVaeHandle,
+        lane: *const DkExecutionContextHandle,
+        steps: usize,
+    ) -> Result<(), String> {
+        let latent = vec![0.0f32; 32 * 2 * steps];
+        let mut waveform = vec![f32::NAN; SAMPLES_PER_STEP * steps];
+        let (z, len, out, out_len) = (
+            latent.as_ptr(),
+            latent.len(),
+            waveform.as_mut_ptr(),
+            waveform.len(),
+        );
+        let status = if lane.is_null() {
+            dk_minimax_audio_vae_decode_f32(handle, z, len, steps, out, out_len)
+        } else {
+            dk_minimax_audio_vae_decode_f32_with_ctx(handle, lane, z, len, steps, out, out_len)
+        };
+        judged(status, waveform).map(drop)
+    }
+    unsafe {
+        an_h3_decoder_is_held_to_what_its_call_declared(
+            &|steps| {
+                format!(
+                    r#"[{{"kind": "minimax_h3.audio_decoder", "path": {path:?}, "steps": {steps}}}]"#
+                )
+            },
+            [4, 16],
+            &|grant, backend| {
+                dk_managed_minimax_audio_vae_create(grant, backend, checkpoint.as_ptr())
+            },
+            &|grant, handle| dk_managed_minimax_audio_vae_bind(grant, handle),
+            &|backend| {
+                let lane = lane(backend);
+                vec![
+                    (
+                        "dk_minimax_audio_vae_decode_f32",
+                        Box::new(|handle, steps| decode(handle, std::ptr::null(), steps)),
+                    ),
+                    (
+                        "dk_minimax_audio_vae_decode_f32_with_ctx",
+                        Box::new(move |handle, steps| decode(handle, lane, steps)),
+                    ),
+                ]
+            },
+        );
+    }
+}
+
 /// The sample export as this file declares it reaches the runtime: with no handle it
 /// says so, whatever else it was handed.
 #[test]
 fn the_sample_export_is_declared_as_the_runtime_exports_it() {
-    let said = unsafe { sample_with_hint(std::ptr::null_mut(), &c("patch"), 24, [1, 2, 2]) };
+    let said = unsafe { sample_with_hints(std::ptr::null_mut(), &c("patch"), &[24], [1, 2, 2]) };
     assert!(said.contains("Null diffusion handle"), "{said}");
 }
