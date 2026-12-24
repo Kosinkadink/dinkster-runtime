@@ -5,8 +5,8 @@
 //! takes a memory figure from the caller or reports one for it to plan with.
 
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, set_err, DkBackendHandle, DkDiffusionHandle,
-    DkVaeEngineHandle, DkWeightOwners,
+    assigned_backends, cstr_to_str, diffusion_handle, into_handle, managed::Execution, set_err,
+    ungranted_backend, DkBackendHandle, DkDiffusionHandle, DkVaeEngineHandle, DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_models::{
@@ -19,6 +19,7 @@ use dinkster_models::{
         DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape, UniversalMultiGpuEngine,
     },
 };
+use dinkster_hal::CudaBackend;
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_samplers::{
     multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
@@ -128,6 +129,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
+            h.execution.grant_on_ranks(1)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
@@ -210,6 +212,7 @@ pub struct DkFluxTextEncoderHandle {
     clip_tokenizer: ClipTokenizer,
     t5: T5EncoderEngine,
     t5_tokenizer: T5FastTokenizer,
+    pub(crate) execution: Execution,
 }
 
 /// Opens the CLIP-L and T5-XXL encoders a Flux.1 prompt is encoded with.
@@ -219,31 +222,32 @@ pub unsafe extern "C" fn dk_flux_text_encoder_create(
     clip_checkpoint: *const c_char,
     t5_checkpoint: *const c_char,
 ) -> *mut DkFluxTextEncoderHandle {
-    let result = (|| -> Result<DkFluxTextEncoderHandle> {
-        let backend = &backend.as_ref().context("Null DkBackendHandle")?.backend;
-        let clip = ClipTextEngine::load(backend, cstr_to_str(clip_checkpoint)?)?;
-        ensure!(
-            clip.hidden_size() == FLUX1_POOLED_DIM,
-            "Expected a CLIP-L text encoder"
-        );
-        let t5 = T5EncoderEngine::open(backend, cstr_to_str(t5_checkpoint)?)?;
-        if t5.is_umt5() {
-            bail!("Expected a T5-XXL text encoder");
-        }
-        Ok(DkFluxTextEncoderHandle {
-            clip,
-            clip_tokenizer: ClipTokenizer::auto_discover()?,
-            t5,
-            t5_tokenizer: T5FastTokenizer::auto_discover()?,
-        })
-    })();
-    match result {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
-            std::ptr::null_mut()
-        }
+    into_handle(ungranted_backend(backend).and_then(|backend| {
+        load_text_encoder(backend, cstr_to_str(clip_checkpoint)?, cstr_to_str(t5_checkpoint)?)
+    }))
+}
+
+pub(crate) fn load_text_encoder(
+    backend: &Arc<CudaBackend>,
+    clip_checkpoint: &str,
+    t5_checkpoint: &str,
+) -> Result<DkFluxTextEncoderHandle> {
+    let clip = ClipTextEngine::load(backend, clip_checkpoint)?;
+    ensure!(
+        clip.hidden_size() == FLUX1_POOLED_DIM,
+        "Expected a CLIP-L text encoder"
+    );
+    let t5 = T5EncoderEngine::open(backend, t5_checkpoint)?;
+    if t5.is_umt5() {
+        bail!("Expected a T5-XXL text encoder");
     }
+    Ok(DkFluxTextEncoderHandle {
+        clip,
+        clip_tokenizer: ClipTokenizer::auto_discover()?,
+        t5,
+        t5_tokenizer: T5FastTokenizer::auto_discover()?,
+        execution: Execution::default(),
+    })
 }
 
 #[no_mangle]
@@ -286,6 +290,7 @@ pub unsafe extern "C" fn dk_flux_text_encode(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
+        h.execution.grant()?;
         ensure!(
             !text.is_null() && !pooled.is_null(),
             "Null text output buffer"
@@ -382,6 +387,7 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
+        h.execution.grant()?;
         let latent_len = [n, h.engine.z_channels(), height, width]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)

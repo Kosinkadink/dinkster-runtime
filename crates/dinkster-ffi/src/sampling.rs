@@ -41,7 +41,10 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     handle: &mut DkDiffusionHandle,
     backend: &DkBackendHandle,
 ) -> i32 {
-    match handle.engine.add_replica(backend.backend.clone()) {
+    let added = crate::managed::ensure_ungranted(handle)
+        .and_then(|()| crate::ungranted_backend(backend))
+        .and_then(|backend| handle.engine.add_replica(backend.clone()));
+    match added {
         Ok(()) => 0,
         Err(e) => {
             set_err(&e);
@@ -267,6 +270,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
+        let grant = h.execution.grant_on_ranks(granted)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
@@ -326,8 +330,12 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                         && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
                     "Invalid MiniMax control hint"
                 );
+                let patch = cstr_to_str(control.checkpoint)?;
+                if let Some(grant) = &grant {
+                    grant.authorize_attached(patch.as_ref())?;
+                }
                 let mut slot = ControlSlotSpec {
-                    ckpt_path: Some(cstr_to_str(control.checkpoint)?.into()),
+                    ckpt_path: Some(patch.into()),
                     hint_shape: shape,
                     hint_f32: Some(ConditioningBuffer::shared(
                         std::slice::from_raw_parts(control.data, control.len).to_vec(),

@@ -235,6 +235,29 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_host_admit.restype = ctypes.c_void_p
         lib.dk_host_demand.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
         lib.dk_host_demand.restype = ctypes.c_int32
+    if hasattr(lib, "dk_managed_grant_open"):
+        grant, handle, path, size = ctypes.c_uint64, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
+        owners = ctypes.POINTER(ctypes.c_void_p)
+        signatures = {
+            "grant_open": ([path, owners, size, owners, size, ctypes.POINTER(size)], grant),
+            "grant_loaded": ([grant, owners, size], size),
+            "grant_assign_device": ([grant, handle, size], size),
+            "grant_close": ([grant], None),
+            "flux_sampler_create": ([grant, ctypes.POINTER(handle), size, path], handle),
+            "h3_sampler_create": ([grant, ctypes.POINTER(handle), size, path, path], handle),
+            "diffusion_add_replica": ([grant, handle, handle], ctypes.c_int32),
+            "flux_text_encoder_create": ([grant, handle, path, path], handle),
+        }
+        for stage in ("vae_engine", "qwen3vl_encoder", "h3_frame_encoder",
+                      "minimax_video_vae", "minimax_audio_vae"):
+            signatures[f"{stage}_create"] = ([grant, handle, path], handle)
+        for stage in ("diffusion", "flux_text_encoder", "vae_engine", "qwen3vl_encoder",
+                      "minimax_video_vae", "minimax_audio_vae"):
+            signatures[f"{stage}_bind"] = ([grant, handle], ctypes.c_int32)
+        for name, (argtypes, restype) in signatures.items():
+            function = getattr(lib, f"dk_managed_{name}")
+            function.argtypes = argtypes
+            function.restype = restype
 
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
@@ -5352,6 +5375,7 @@ class _AssignedDiffusionEngine:
         num_gpus: int | None = None,
         per_gpu_budget_gib: float | None = None,
         _adapters: bytes | None = None,
+        _grant: ManagedGrant | None = None,
     ) -> None:
         self._lib = _get_ffi()
         if backends is None:
@@ -5366,7 +5390,12 @@ class _AssignedDiffusionEngine:
         suffix = "with_adapters" if _adapters is not None else "on_backends"
         name = f"dk_mgpu_{self._family}_engine_create_{suffix}"
         extra = () if _adapters is None else (_adapters,)
-        self._handle = getattr(self._lib, name)(handles, len(handles), str(checkpoint_path).encode(), *extra)
+        call: tuple[Any, ...] = ()
+        if _grant is not None:
+            name, call = "dk_managed_h3_sampler_create", (_grant.number,)
+        self._handle = getattr(self._lib, name)(
+            *call, handles, len(handles), str(checkpoint_path).encode(), *extra
+        )
         if not self._handle:
             _raise_last_err(self._lib, name)
 
@@ -5502,6 +5531,88 @@ def admit_host(
         lib.dk_host_admission_release(handle)
 
 
+class ManagedGrant:
+    """What a call runs under in a worker that manages memory: its host admission (the
+    `required` and `persistent` figures of `admit_host`), the weights it declared and the
+    devices it was assigned. A load made with `grant=` is refused before a weight is read
+    unless the grant is open, declared the checkpoint and was assigned the device, and a
+    model loaded that way runs only while a grant bound to it is open."""
+
+    def __init__(self, number: int, required: int, persistent: int, ranks: int, vision: bool) -> None:
+        self.number = number
+        self._ranks = ranks
+        self._vision = vision
+        self.required = required
+        self.persistent = persistent
+
+    def loaded(self, model: object) -> None:
+        """`HostAdmission.loaded` for the grant's admission."""
+        lib = _get_ffi()
+        groups = _weight_groups((model,), self._vision) + _factor_groups((model,), self._ranks)
+        if lib.dk_managed_grant_loaded(self.number, *_owner_array(groups)) == ctypes.c_size_t(-1).value:
+            _raise_last_err(lib, "dk_managed_grant_loaded")
+
+    def assign(self, backend: DinksterBackend, nbytes: int) -> int:
+        """Give the call `backend` with a total limit of `nbytes`, set as `resize_budget`
+        sets it, and return the limit. The backend is under managed execution from then
+        on: it takes model memory only while a grant it was assigned to is open, and
+        loads without a grant are refused on it."""
+        # A budget the device's live allocations do not fit is a MemoryError, as it is
+        # for a direct caller. The grant then sets the same limit and takes the device.
+        limit = backend.resize_budget(nbytes)
+        lib = _get_ffi()
+        if not lib.dk_managed_grant_assign_device(self.number, backend._handle, limit):
+            _raise_last_err(lib, "dk_managed_grant_assign_device")
+        return limit
+
+
+@contextmanager
+def managed_grant(
+    weights: Sequence[dict[str, Any]], *, models: Sequence[object] = (),
+    factors: Sequence[object] = (), ranks: int = 1, extra: int = 0,
+    schedule: tuple[int, str] | None = None, vision: bool = False,
+) -> Iterator[ManagedGrant]:
+    """Open a call's grant for as long as the context is open. The arguments are those
+    of `admit_host`, which the grant's admission is made with; `weights` is also what the
+    call may load, and `ranks` how many devices it may be assigned."""
+    call: dict[str, Any] = {"ranks": ranks, "extra": extra}
+    if schedule is not None:
+        call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
+    lib = _get_ffi()
+    sizes = (ctypes.c_size_t * 2)()
+    number = lib.dk_managed_grant_open(
+        _host_spec(weights, **call), *_owner_array(_weight_groups(models, vision)),
+        *_owner_array(_factor_groups(factors, ranks)), sizes,
+    )
+    if not number:
+        _raise_last_err(lib, "dk_managed_grant_open")
+    try:
+        yield ManagedGrant(number, sizes[0], sizes[1], ranks, vision)
+    finally:
+        lib.dk_managed_grant_close(number)
+
+
+def _load(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any) -> int:
+    """Load a stage through `dk_<stage>_create`, or under `grant` through its managed
+    counterpart, and return the handle."""
+    if grant is None:
+        name = f"dk_{stage}_create"
+        handle = getattr(lib, name)(*args)
+    else:
+        name = f"dk_managed_{stage}_create"
+        handle = getattr(lib, name)(grant.number, *args)
+    if not handle:
+        _raise_last_err(lib, name)
+    return handle
+
+
+def _bind(lib: ctypes.CDLL, stage: str, grant: ManagedGrant, handle: int) -> None:
+    """Bind a later call's grant to a handle that was loaded under one."""
+    name = f"dk_managed_{stage}_bind"
+    if getattr(lib, name)(grant.number, handle) != 0:
+        _raise_last_err(lib, name)
+
+
 class DinksterDiffusionSampler(_AssignedDiffusionEngine):
     """Sample empty MiniMax-H3 AV latents on the host's assigned backends."""
 
@@ -5527,10 +5638,11 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
         return count
 
     def __init__(self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
-                 adapters: Sequence[tuple[str | Path, float]] = ()) -> None:
+                 adapters: Sequence[tuple[str | Path, float]] = (),
+                 grant: ManagedGrant | None = None) -> None:
         self._lock = Lock()
         files = json.dumps([(str(path), strength) for path, strength in adapters], allow_nan=False)
-        super().__init__(checkpoint_path, backends=backends, _adapters=files.encode())
+        super().__init__(checkpoint_path, backends=backends, _adapters=files.encode(), _grant=grant)
         self._weight_owners = self._lib.dk_diffusion_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
         self._factor_owners: list[int] = []
@@ -5563,14 +5675,29 @@ class DinksterDiffusionSampler(_AssignedDiffusionEngine):
             weakref.finalize(self, self._lib.dk_weight_owners_destroy, group)
             self._factor_owners.append(group)
 
-    def ensure_backends(self, backends: tuple[DinksterBackend, ...]) -> None:
-        """Keep existing ranks and load only newly admitted replicas."""
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls that follow under `grant`. A sampler loaded with `grant=` runs
+        only while the grant bound to it is open, so each call binds its own first."""
+        with self._lock:
+            _bind(self._lib, "diffusion", grant, self._handle)
+
+    def ensure_backends(
+        self, backends: tuple[DinksterBackend, ...], grant: ManagedGrant | None = None
+    ) -> None:
+        """Keep existing ranks and load only newly admitted replicas, under `grant` for
+        a sampler that was loaded with one."""
         with self._lock:
             if not self._handle or any(a is not b for a, b in zip(self.backends, backends)):
                 raise ValueError("Resident diffusion ranks require the original backends")
             for backend in backends[self.num_gpus:]:
-                if self._lib.dk_diffusion_add_replica(self._handle, backend._handle) != 0:
-                    _raise_last_err(self._lib, "dk_diffusion_add_replica")
+                if grant is not None:
+                    name = "dk_managed_diffusion_add_replica"
+                    failed = getattr(self._lib, name)(grant.number, self._handle, backend._handle)
+                else:
+                    name = "dk_diffusion_add_replica"
+                    failed = getattr(self._lib, name)(self._handle, backend._handle)
+                if failed != 0:
+                    _raise_last_err(self._lib, name)
                 self.backends += (backend,)
                 self.num_gpus += 1
             if self._factor_owners:
@@ -5902,18 +6029,26 @@ class DinksterMiniMaxAudioVaeDecoder:
     put it on the device ahead of the text encoder and the diffusion model, which then push
     it off again."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
+                 grant: ManagedGrant | None = None) -> None:
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
+        self._grant = grant
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls that follow, the first load included, under `grant`."""
+        self._grant = grant
+        if self._handle:
+            _bind(self._lib, "minimax_audio_vae", grant, self._handle)
 
     def _ensure_loaded(self) -> None:
         if self._handle:
             return
-        self._handle = self._lib.dk_minimax_audio_vae_create(self.backend._handle, self._ckpt_b)
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_minimax_audio_vae_create")
+        self._handle = _load(
+            self._lib, "minimax_audio_vae", self._grant, self.backend._handle, self._ckpt_b
+        )
         self._weight_owners = self._lib.dk_h3_audio_weight_owners(self._handle)
 
     _weight_owners: int | None = None
@@ -5984,15 +6119,20 @@ class DinksterMiniMaxFrameEncoder:
             _raise_last_err(self._lib, "dk_minimax_video_vae_park_to_host")
         return freed.value
 
-    def __init__(self, backend: DinksterBackend, checkpoint: str | Path) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint: str | Path, *,
+                 grant: ManagedGrant | None = None) -> None:
         self.backend = backend
         self._lib = _get_ffi()
-        self._handle = self._lib.dk_h3_frame_encoder_create(backend._handle, str(checkpoint).encode())
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_h3_frame_encoder_create")
+        self._handle = _load(
+            self._lib, "h3_frame_encoder", grant, backend._handle, str(checkpoint).encode()
+        )
         self.close = weakref.finalize(self, self._lib.dk_minimax_video_vae_destroy, self._handle)
         self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls that follow under `grant`."""
+        _bind(self._lib, "minimax_video_vae", grant, self._handle)
 
     def encode_buffer(self, pixels: memoryview) -> memoryview:
         if not self.close.alive:
@@ -6018,18 +6158,26 @@ class DinksterMiniMaxVideoVaeDecoder:
     put it on the device ahead of the text encoder and the diffusion model, which then push
     it off again."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
+                 grant: ManagedGrant | None = None) -> None:
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
+        self._grant = grant
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls that follow, the first load included, under `grant`."""
+        self._grant = grant
+        if self._handle:
+            _bind(self._lib, "minimax_video_vae", grant, self._handle)
 
     def _ensure_loaded(self) -> None:
         if self._handle:
             return
-        self._handle = self._lib.dk_minimax_video_vae_create(self.backend._handle, self._ckpt_b)
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_minimax_video_vae_create")
+        self._handle = _load(
+            self._lib, "minimax_video_vae", self._grant, self.backend._handle, self._ckpt_b
+        )
         self._weight_owners = self._lib.dk_h3_frame_weight_owners(self._handle)
 
     _weight_owners: int | None = None
@@ -6131,15 +6279,14 @@ class DinksterQwen3VlPrefixCache:
 class DinksterQwen3VlEncoder:
     """Qwen3-VL encoder with reusable prefixes bound to this encoder instance."""
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
+                 grant: ManagedGrant | None = None) -> None:
         self._lib = _get_ffi()
         self.backend = backend
-        self._handle = self._lib.dk_qwen3vl_encoder_create(
-            backend._handle,
+        self._handle = _load(
+            self._lib, "qwen3vl_encoder", grant, backend._handle,
             str(checkpoint_path).encode("utf-8"),
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_qwen3vl_encoder_create")
         self.hidden_size = int(self._lib.dk_qwen3vl_encoder_hidden_size(self._handle))
         self._weight_owners = self._lib.dk_qwen3vl_weight_owners(self._handle)
         self._vision_owners = None
@@ -6152,6 +6299,11 @@ class DinksterQwen3VlEncoder:
 
     def __del__(self) -> None:
         self.close()
+
+    def bind(self, grant: ManagedGrant) -> None:
+        """Run the calls that follow under `grant`. The vision tower loads with the first
+        prompt that has images, under a grant that declared it."""
+        _bind(self._lib, "qwen3vl_encoder", grant, self._handle)
 
     @staticmethod
     def _token_buffers(ids: list[int], tags: list[int] | None) -> tuple[Any, Any]:

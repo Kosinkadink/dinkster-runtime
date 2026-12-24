@@ -469,6 +469,12 @@ impl UniversalMultiGpuEngine {
         })
     }
 
+    /// Runs `check` on each rank's model in rank order and stops at the first error.
+    pub fn check_models(&mut self, check: impl Fn(&dyn DiffusionModel) -> Result<()>) -> Result<()> {
+        self.workgroup
+            .with_ranks(|ranks| ranks.iter().try_for_each(|rank| check(&*rank.model)))
+    }
+
     /// Replicas share checkpoint backing. Rank zero describes it once.
     pub fn host_weight_owners(&self) -> &[Arc<dyn dinkster_hal::HostWeightOwner>] {
         &self.host_weights
