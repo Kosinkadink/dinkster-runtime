@@ -986,7 +986,8 @@ unsafe fn loaded_without_a_grant(
 /// no grant afterwards. A call that is open is open: a grant that was opened and given
 /// nothing yet, or one left open by a thread that has ended, stops a load without a grant
 /// on every backend, takes nothing for the refusal and leaves the backend free to load
-/// once the grant has closed.
+/// once the grant has closed. Of two calls that overlap, the one that closes first ends
+/// nothing: the process is under managed execution until the last grant has closed.
 #[test]
 fn between_calls_a_load_without_a_grant_runs_only_on_a_backend_no_grant_was_given() {
     let _device = dinkster_hal::device_test_guard();
@@ -1108,11 +1109,140 @@ fn between_calls_a_load_without_a_grant_runs_only_on_a_backend_no_grant_was_give
         wrong.extend(ran(second, "after the call that was given nothing closed"));
         wrong.extend(ran(third, "after the call whose thread had ended closed"));
 
+        // Two calls that overlap: the process is under managed execution from the first
+        // grant's opening until the last one has closed, whichever closes first.
+        let (first, last) = (
+            open_grant_for_decoder(path.to_str().unwrap()),
+            open_grant_for_decoder(path.to_str().unwrap()),
+        );
+        let mut overlapping = refused(second, "while two calls are open");
+        dk_managed_grant_close(first);
+        overlapping.extend(refused(
+            second,
+            "after the first of two calls closed, with the other open",
+        ));
+        dk_managed_grant_close(last);
+        wrong.extend(overlapping);
+        wrong.extend(ran(second, "after the last of two calls closed"));
+
         for backend in [managed, fresh, second, third] {
             dk_backend_destroy(backend);
         }
     }
     support::remove(&path);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What went wrong with a decoder loaded without a grant, between calls, when a managed
+/// call opened in the process beside it. The handles are the direct caller's: they decode
+/// before the call and after it. While the call is open a new decode on it is refused as
+/// a load without a grant is, since it would run on memory the call's admission never
+/// counted, and the refusal takes none, even for a moment. Reading the handle and
+/// freeing another like it are not refused, and the handle is as it was once the call
+/// has closed. `budget` is the limit of each backend and `decode` decodes one latent.
+unsafe fn used_beside_an_open_call(
+    checkpoint: &CStr,
+    budget: usize,
+    decode: unsafe fn(*mut DkVaeEngineHandle) -> Result<Vec<f32>, String>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let (own, call) = (dk_backend_create(budget), dk_backend_create(budget));
+    assert!(!own.is_null() && !call.is_null(), "{}", last_error());
+    let direct = dk_vae_engine_create(own, checkpoint.as_ptr());
+    assert!(!direct.is_null(), "a direct caller: {}", last_error());
+    let spare = dk_vae_engine_create(own, checkpoint.as_ptr());
+    assert!(!spare.is_null(), "a direct caller: {}", last_error());
+    // The caller decodes with one of its handles before the call. The other has yet to
+    // run, so its first decode is the one that puts its weights on the device.
+    let image = decode(spare).unwrap_or_else(|error| panic!("a direct caller: {error}"));
+    let channels = dk_vae_z_channels(direct);
+    let device = &(*own).backend;
+    let held = || {
+        (
+            device.allocated_vram_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+
+    let grant = open_grant();
+    let limit = dk_managed_grant_assign_device(grant, call, GRANTED);
+    HostRamPool::global().reset_stats();
+    device.reset_peak_stats();
+    let before = held();
+    match decode(direct) {
+        Ok(_) => wrong.push(format!(
+            "a decode on a handle loaded without a grant ran beside an open call, with peaks \
+             of {} device and {} host bytes over the {before:?} held before it",
+            device.peak_vram_bytes(),
+            HostRamPool::global().stats().peak_held_host_bytes
+        )),
+        Err(said) => {
+            if !said.contains("grant") {
+                wrong.push(format!(
+                    "the decode beside an open call failed otherwise: {said}"
+                ));
+            }
+            let peaks = (
+                device.peak_vram_bytes(),
+                HostRamPool::global().stats().peak_held_host_bytes,
+            );
+            if held() != before || peaks != before {
+                wrong.push(format!(
+                    "the decode refused beside an open call took memory: {before:?} held \
+                     before, {:?} after, peaks of {peaks:?}",
+                    held()
+                ));
+            }
+        }
+    }
+    // Reading the handle and freeing one are not uses that take memory.
+    if dk_vae_z_channels(direct) != channels {
+        wrong.push("the handle could not be read beside an open call".into());
+    }
+    let with_spare = held();
+    dk_vae_engine_destroy(spare);
+    if held().0 > with_spare.0 || held().1 > with_spare.1 {
+        wrong.push("freeing a handle beside an open call took memory".into());
+    }
+    dk_managed_grant_close(grant);
+    if limit == 0 || limit == usize::MAX {
+        wrong.push("the call was not given its device".into());
+    }
+
+    // The call is over: the handle serves its caller as before.
+    match decode(direct) {
+        Ok(after) if after == image => {}
+        Ok(_) => wrong.push("after the call closed the handle decoded otherwise".into()),
+        Err(said) => wrong.push(format!(
+            "after the call closed the handle was refused: {said}"
+        )),
+    }
+    if device.is_managed() {
+        wrong.push("the direct caller's backend came under managed execution".into());
+    }
+    dk_vae_engine_destroy(direct);
+    dk_backend_destroy(own);
+    dk_backend_destroy(call);
+    wrong
+}
+
+#[test]
+fn a_handle_loaded_without_a_grant_is_not_used_anew_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("used-beside");
+    let checkpoint = c(path.to_str().unwrap());
+    let wrong = unsafe { used_beside_an_open_call(&checkpoint, BUDGET, decode_tiny) };
+    support::remove(&path);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same with a Flux autoencoder, whose decode takes memory by the hundred megabytes.
+#[test]
+#[ignore = "needs DINKSTER_FLUX_VAE, the path of a Flux autoencoder checkpoint, and the CPU device"]
+fn a_real_decoder_loaded_without_a_grant_is_not_used_anew_while_a_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = std::env::var("DINKSTER_FLUX_VAE").expect("DINKSTER_FLUX_VAE names the checkpoint");
+    let wrong = unsafe { used_beside_an_open_call(&c(&path), 4 << 30, decode) };
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
