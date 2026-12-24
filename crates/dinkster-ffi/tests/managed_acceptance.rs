@@ -400,6 +400,18 @@ unsafe fn outcome(
     }
 }
 
+/// Gives the call of `grant` the device behind `backend` with a limit of `budget` bytes.
+/// The export answers a refusal with `usize::MAX` and a limit the device's memory does
+/// not fit in with `0`, so a test that goes on has seen neither.
+unsafe fn assign(grant: u64, backend: *const DkBackendHandle, budget: usize) {
+    let limit = dk_managed_grant_assign_device(grant, backend, budget);
+    assert!(
+        limit != 0 && limit != usize::MAX,
+        "the call was not given its device: {}",
+        last_error()
+    );
+}
+
 /// Opens a grant for a call that declares no weights on one device.
 fn open_grant() -> u64 {
     let spec = c(r#"{"weights": []}"#);
@@ -450,12 +462,7 @@ unsafe fn reached_a_managed_device(load: Load, files: &Files) -> Vec<String> {
     let backend = dk_backend_create(BUDGET);
     assert!(!backend.is_null(), "{}", last_error());
     let grant = open_grant();
-    assert_ne!(
-        dk_managed_grant_assign_device(grant, backend, GRANTED),
-        0,
-        "{}",
-        last_error()
-    );
+    assign(grant, backend, GRANTED);
     for moment in ["while a grant is live", "after its grant closed"] {
         let outcome = outcome(load, 0, backend, files);
         if outcome.read_its_checkpoint() {
@@ -529,12 +536,18 @@ unsafe fn reached_without_authority(load: Load, files: &Files) -> Vec<String> {
     );
 
     let live = open_grant();
-    assert_ne!(
-        dk_managed_grant_assign_device(live, backend, GRANTED),
-        0,
-        "{}",
-        last_error()
-    );
+    let limit = dk_managed_grant_assign_device(live, backend, GRANTED);
+    if limit == 0 || limit == usize::MAX {
+        // A load that authorized nothing still claimed the backend for loads without a
+        // grant, so no call can be given it.
+        reached.push(format!(
+            "left its backend unfit to be given to a call: {}",
+            last_error()
+        ));
+        dk_managed_grant_close(live);
+        dk_backend_destroy(backend);
+        return reached;
+    }
     judge(live, backend, "a live grant that did not declare it", true);
     // The live grant lends nothing to a number that is not its own.
     for (number, which) in [
@@ -595,12 +608,12 @@ fn a_load_that_carries_a_grant_and_ignores_it_is_caught() {
             "not caught under {which}: {reached:#?}"
         );
     }
-    // While another call's grant is live, a load that looks at no grant is stopped all
-    // the same, by the rule that nothing loads without one beside a managed call.
+    // Having loaded as a load without a grant does, it has claimed the backend, which
+    // no call can be given afterwards.
     assert!(
         reached
             .iter()
-            .all(|what| !what.contains("is live on the device")),
+            .any(|what| what.starts_with("left its backend unfit to be given to a call")),
         "{reached:#?}"
     );
 }
@@ -661,12 +674,7 @@ fn no_load_opens_a_backend_of_its_own_in_a_process_under_managed_execution() {
             );
         }
         let grant = open_grant();
-        assert_ne!(
-            dk_managed_grant_assign_device(grant, backend, GRANTED),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(grant, backend, GRANTED);
         for (name, load) in LOADS_ON_THEIR_OWN_BACKENDS {
             let outcome = outcome(*load, 0, backend, &files);
             if outcome.read_its_checkpoint() {
@@ -709,12 +717,7 @@ fn a_load_is_authorized_by_its_own_grants_number_and_by_no_other() {
             open_grant_for_decoder(declared),
         );
         for grant in [expired, live] {
-            assert_ne!(
-                dk_managed_grant_assign_device(grant, backend, GRANTED),
-                0,
-                "{}",
-                last_error()
-            );
+            assign(grant, backend, GRANTED);
         }
         dk_managed_grant_close(expired);
         let before = held();
@@ -873,12 +876,7 @@ fn a_backend_opened_afresh_in_a_managed_worker_loads_nothing_past_the_calls_gran
         let assigned = dk_backend_create(BUDGET);
         assert!(!assigned.is_null(), "{}", last_error());
         let grant = open_grant_for_decoder(path.to_str().unwrap());
-        assert_ne!(
-            dk_managed_grant_assign_device(grant, assigned, GRANTED),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(grant, assigned, GRANTED);
         for (which, fresh) in opened_afresh(assigned) {
             let device = &(*fresh).backend;
             let held = || {
@@ -957,6 +955,167 @@ fn a_backend_opened_afresh_in_a_managed_worker_loads_nothing_past_the_calls_gran
     assert!(got_past.is_empty(), "{got_past:#?}");
 }
 
+/// A load of the decoder at `checkpoint` without a grant on `backend` and one decode on
+/// it: the image, or what the load said and whether the refusal took memory.
+unsafe fn loaded_without_a_grant(
+    backend: *const DkBackendHandle,
+    checkpoint: &CStr,
+) -> Result<Vec<f32>, (String, bool)> {
+    let device = &(*backend).backend;
+    let held = || {
+        (
+            device.pool().stats().held_bytes(),
+            HostRamPool::global().held_bytes(),
+        )
+    };
+    let before = held();
+    let handle = dk_vae_engine_create(backend, checkpoint.as_ptr());
+    if handle.is_null() {
+        let said = last_error();
+        return Err((said, held() != before));
+    }
+    let image = decode_tiny(handle);
+    dk_vae_engine_destroy(handle);
+    image.map_err(|said| (said, false))
+}
+
+/// Between calls, with no grant open in the process, the exports that take no grant load
+/// for their caller on a backend no grant was ever given. That is the whole of the direct
+/// path. A backend a grant was given stays under managed execution after the grant closed
+/// and loads nothing without one, and a backend that loaded without a grant is given to
+/// no grant afterwards. A call that is open is open: a grant that was opened and given
+/// nothing yet, or one left open by a thread that has ended, stops a load without a grant
+/// on every backend, takes nothing for the refusal and leaves the backend free to load
+/// once the grant has closed.
+#[test]
+fn between_calls_a_load_without_a_grant_runs_only_on_a_backend_no_grant_was_given() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = support::write_tiny_autoencoder_kl("between-calls");
+    let checkpoint = c(path.to_str().unwrap());
+    let mut wrong = Vec::new();
+    unsafe {
+        // A managed call runs and ends.
+        let managed = dk_backend_create(BUDGET);
+        assert!(!managed.is_null(), "{}", last_error());
+        let grant = open_grant_for_decoder(path.to_str().unwrap());
+        let assigned = dk_managed_grant_assign_device(grant, managed, GRANTED);
+        let handle = dk_managed_vae_engine_create(grant, managed, checkpoint.as_ptr());
+        let image = (!handle.is_null())
+            .then(|| decode_tiny(handle))
+            .unwrap_or_else(|| Err(last_error()));
+        if !handle.is_null() {
+            dk_vae_engine_destroy(handle);
+        }
+        dk_managed_grant_close(grant);
+        assert!(
+            assigned != 0 && assigned != usize::MAX,
+            "the managed call was not given its device"
+        );
+        let image = image.unwrap_or_else(|error| panic!("the managed call: {error}"));
+        assert!(
+            !dinkster_hal::managed_call_open(),
+            "a call is open after the only grant closed"
+        );
+
+        // What went wrong with a load that has to run, and with one that has to be refused.
+        let ran = |backend: *const DkBackendHandle, when: &str| -> Vec<String> {
+            let mut wrong = Vec::new();
+            match loaded_without_a_grant(backend, &checkpoint) {
+                Ok(direct) if direct == image => {}
+                Ok(_) => wrong.push(format!("{when}: decoded otherwise than the managed call")),
+                Err((said, _)) => wrong.push(format!("{when}: refused: {said}")),
+            }
+            if (*backend).backend.is_managed() {
+                wrong.push(format!(
+                    "{when}: the load put its backend under managed execution"
+                ));
+            }
+            wrong
+        };
+        let refused = |backend: *const DkBackendHandle, when: &str| -> Vec<String> {
+            let mut wrong = Vec::new();
+            match loaded_without_a_grant(backend, &checkpoint) {
+                Ok(_) => wrong.push(format!("{when}: a load without a grant ran")),
+                Err((said, took_memory)) => {
+                    if !said.contains("grant") {
+                        wrong.push(format!("{when}: failed otherwise: {said}"));
+                    }
+                    if took_memory {
+                        wrong.push(format!("{when}: the refused load took memory"));
+                    }
+                }
+            }
+            wrong
+        };
+
+        // Between calls, on a backend no grant was given.
+        let fresh = dk_backend_create(BUDGET);
+        assert!(!fresh.is_null(), "{}", last_error());
+        wrong.extend(ran(fresh, "between calls on a backend opened afresh"));
+        wrong.extend(ran(fresh, "between calls on that backend again"));
+        // Between calls still, on the backend the closed grant was given.
+        wrong.extend(refused(
+            managed,
+            "between calls on a backend a closed grant was given",
+        ));
+
+        // A backend that loaded without a grant is given to no grant afterwards.
+        let next = open_grant_for_decoder(path.to_str().unwrap());
+        let given = dk_managed_grant_assign_device(next, fresh, GRANTED);
+        let said = last_error();
+        dk_managed_grant_close(next);
+        if given != usize::MAX {
+            wrong.push("a backend that loaded without a grant was given to a grant".into());
+        } else if !said.contains("grant") {
+            wrong.push(format!(
+                "giving a grant a backend that loaded without one failed otherwise: {said}"
+            ));
+        }
+
+        // A call that is open and was given nothing yet, and one whose thread has ended.
+        let (second, third) = (dk_backend_create(BUDGET), dk_backend_create(BUDGET));
+        assert!(!second.is_null() && !third.is_null(), "{}", last_error());
+        let pending = open_grant_for_decoder(path.to_str().unwrap());
+        let mut while_open = refused(
+            second,
+            "on a backend opened afresh while a call is open that was given nothing",
+        );
+        while_open.extend(refused(
+            fresh,
+            "on a backend that loaded between calls while a call is open",
+        ));
+        if (*second).backend.is_managed() {
+            while_open.push("a refused load put its backend under managed execution".into());
+        }
+        dk_managed_grant_close(pending);
+        wrong.extend(while_open);
+        let stale = {
+            let path = path.to_str().unwrap().to_string();
+            std::thread::spawn(move || open_grant_for_decoder(&path))
+                .join()
+                .unwrap()
+        };
+        let while_open = refused(
+            third,
+            "on a backend opened afresh while a call is open whose thread has ended",
+        );
+        dk_managed_grant_close(stale);
+        wrong.extend(while_open);
+        if dinkster_hal::managed_call_open() {
+            wrong.push("a call is open after every grant closed".into());
+        }
+        // The refusals left both backends free to load once no call was open.
+        wrong.extend(ran(second, "after the call that was given nothing closed"));
+        wrong.extend(ran(third, "after the call whose thread had ended closed"));
+
+        for backend in [managed, fresh, second, third] {
+            dk_backend_destroy(backend);
+        }
+    }
+    support::remove(&path);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Names a checkpoint for the direct caller below, in the process started for it.
 const DIRECT_CALLER: &str = "DINKSTER_ACCEPTANCE_DIRECT_CALLER";
 
@@ -998,12 +1157,7 @@ fn a_direct_caller_in_another_process_is_not_stopped_by_this_workers_grants() {
         let backend = dk_backend_create(BUDGET);
         assert!(!backend.is_null(), "{}", last_error());
         let grant = open_grant_for_decoder(path.to_str().unwrap());
-        assert_ne!(
-            dk_managed_grant_assign_device(grant, backend, GRANTED),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(grant, backend, GRANTED);
         let handle = dk_managed_vae_engine_create(grant, backend, checkpoint.as_ptr());
         assert!(!handle.is_null(), "{}", last_error());
         let image = decode_tiny(handle).unwrap();
@@ -1077,12 +1231,7 @@ fn a_call_is_left_as_it_was_by_loads_refused_and_run_beside_it() {
             last_error()
         );
         let our_grant = open_grant_for_decoder(ours.to_str().unwrap());
-        assert_ne!(
-            dk_managed_grant_assign_device(our_grant, our_backend, GRANTED),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(our_grant, our_backend, GRANTED);
         let our_handle = dk_managed_vae_engine_create(our_grant, our_backend, our_file.as_ptr());
         assert!(!our_handle.is_null(), "{}", last_error());
         let alone = decode_tiny(our_handle).unwrap();
@@ -1109,12 +1258,7 @@ fn a_call_is_left_as_it_was_by_loads_refused_and_run_beside_it() {
 
             // The other call: its own grant, device and decoder.
             let their_grant = open_grant_for_decoder(theirs.to_str().unwrap());
-            assert_ne!(
-                dk_managed_grant_assign_device(their_grant, their_backend, GRANTED),
-                0,
-                "{}",
-                last_error()
-            );
+            assign(their_grant, their_backend, GRANTED);
             let their_handle =
                 dk_managed_vae_engine_create(their_grant, their_backend, their_file.as_ptr());
             match (!their_handle.is_null())
@@ -1226,12 +1370,7 @@ fn a_real_handle_runs_only_under_a_live_grant_its_caller_bound_to_it() {
 
         // The call that loads the decoder runs it.
         let first = open_grant_for_decoder(&path);
-        assert_ne!(
-            dk_managed_grant_assign_device(first, backend, 2 << 30),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(first, backend, 2 << 30);
         let handle = dk_managed_vae_engine_create(first, backend, checkpoint.as_ptr());
         assert!(!handle.is_null(), "{}", last_error());
         let image = decode(handle).unwrap_or_else(|error| panic!("under its own grant: {error}"));
@@ -1239,12 +1378,7 @@ fn a_real_handle_runs_only_under_a_live_grant_its_caller_bound_to_it() {
 
         // Another call is given the device, for no weights, and the first call ends.
         let other = open_grant();
-        assert_ne!(
-            dk_managed_grant_assign_device(other, backend, 2 << 30),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(other, backend, 2 << 30);
         dk_managed_grant_close(first);
 
         let mut challenge = |what: &'static str, outcome: Result<(), String>| match outcome {
@@ -1287,12 +1421,7 @@ fn a_real_handle_runs_only_under_a_live_grant_its_caller_bound_to_it() {
 
         // A later call that declares the checkpoint takes the handle over as it is.
         let later = open_grant_for_decoder(&path);
-        assert_ne!(
-            dk_managed_grant_assign_device(later, backend, 2 << 30),
-            0,
-            "{}",
-            last_error()
-        );
+        assign(later, backend, 2 << 30);
         assert_eq!(
             dk_managed_vae_engine_bind(later, handle),
             0,
