@@ -3133,6 +3133,118 @@ fn a_call_ends_its_own_grant_from_inside_and_another_thread_waits_for_the_call()
     Ok(())
 }
 
+/// A grant its own call has closed is still a grant a call is running under. Another
+/// thread that closes it then, as an application ends an invocation it thinks is over,
+/// is told so only when the call has returned and the device is released: its close
+/// waits for the call, although the grant was closed before it asked, and does not
+/// wait for ever. The call is not disturbed by either close.
+#[test]
+fn another_threads_close_of_a_grant_its_own_call_closed_waits_for_that_call() -> Result<()> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("closed-twice", &UNEVEN);
+    let backend = cpu(128 * MIB);
+    let before = held(&backend);
+    let x = latent();
+
+    let mut first = managed::admit_weights(&backend, &[&checkpoint.path]);
+    let mut port = managed::load_kept(&first, &checkpoint.path, || {
+        plain_port(&backend, &checkpoint, "valid.closed-twice")
+    })?;
+    let expected = managed::sample_kept(&first, &mut port, &x, SHAPE, &SIGMAS)?;
+    first.end();
+
+    // The call closes its own grant in its callback and stays in the callback.
+    let grant = managed::admit_weights(&backend, &[&checkpoint.path]);
+    let (inner, outer) = (grant.remote(), grant.remote());
+    let (entered, is_inside) = channel();
+    let (leave, may_leave) = channel::<()>();
+    let (done, returned) = channel();
+    let input = x.clone();
+    let call = std::thread::spawn(move || {
+        let sampled =
+            managed::sample_kept_around(&grant, &mut port, &input, SHAPE, &SIGMAS, || {
+                inner.close();
+                let _ = entered.send(inner.starts_nothing());
+                let _ = may_leave.recv_timeout(STUCK);
+            });
+        let _ = done.send((port, grant, sampled));
+    });
+    let closed_inside = match is_inside.recv_timeout(STUCK) {
+        Ok(starts_nothing) => starts_nothing,
+        Err(_) => panic!(
+            "a call that closed its own grant from inside had not gone on after {STUCK:?}: \
+             the close waits for the call it was made in"
+        ),
+    };
+
+    // Another thread closes the same grant while the call is still in its callback.
+    let (closed, close_returned) = channel();
+    let device = Arc::clone(&backend);
+    let closer = std::thread::spawn(move || {
+        outer.close();
+        let _ = closed.send(device.has_live_grant());
+    });
+    let waited = close_returned.recv_timeout(std::time::Duration::from_millis(300));
+    let still_granted = backend.has_live_grant();
+    leave.send(()).unwrap();
+    let (mut port, mut grant, sampled) = returned
+        .recv_timeout(STUCK)
+        .expect("the call returned once its callback did");
+    call.join().unwrap();
+    let after = match waited {
+        Err(RecvTimeoutError::Timeout) => close_returned.recv_timeout(STUCK),
+        early => early,
+    };
+
+    let mut wrong = Vec::new();
+    if !closed_inside {
+        wrong.push("the grant still started calls after its own call closed it".to_string());
+    }
+    match waited {
+        Err(RecvTimeoutError::Timeout) => {}
+        Ok(granted) => wrong.push(format!(
+            "another thread's close of a grant its own call had closed returned while \
+             that call was still running, with the device {} the grant's",
+            if granted { "still" } else { "no longer" }
+        )),
+        Err(RecvTimeoutError::Disconnected) => wrong.push("the closing thread died".to_string()),
+    }
+    if !still_granted {
+        wrong.push("the device was taken from the running call".to_string());
+    }
+    match after {
+        Ok(false) => {}
+        Ok(true) => wrong
+            .push("another thread's close returned with the device still the grant's".to_string()),
+        Err(_) => wrong.push(format!(
+            "another thread's close had not returned {STUCK:?} after the call did"
+        )),
+    }
+    if after.is_ok() {
+        closer.join().unwrap();
+    }
+    let sampled = sampled?;
+    if sampled[0] != expected || sampled[1] != expected {
+        wrong.push("the call whose grant was closed twice sampled otherwise".to_string());
+    }
+    if backend.has_live_grant() {
+        wrong.push("the device is still the grant's after the call returned".to_string());
+    }
+    grant.end();
+
+    // The port outlives the grant.
+    let mut later = managed::admit_weights(&backend, &[&checkpoint.path]);
+    if managed::sample_kept(&later, &mut port, &x, SHAPE, &SIGMAS)? != expected {
+        wrong.push("a later call on the port sampled otherwise".to_string());
+    }
+    later.end();
+    drop(port);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(held(&backend), before);
+    Ok(())
+}
+
 /// One pass of `model`, asked for by a caller that goes through no managed entry.
 fn pass_outside_any_call(model: &mut dyn DiffusionModel) -> Result<Vec<f32>> {
     let cond = DiffusionConditioning::default();
