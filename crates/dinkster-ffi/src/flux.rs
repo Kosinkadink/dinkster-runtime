@@ -485,10 +485,7 @@ mod tests {
             assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
             assert_eq!(held, 4 * (rows * WIDTH + FLUX1_POOLED_DIM));
             // The buffers the admission is told of are all of them.
-            let told: usize = imported
-                .host_buffers()
-                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
-                .sum();
+            let told: usize = imported.host_copies().iter().map(|copy| copy.counted_bytes()).sum();
             assert_eq!(told, held);
             drop(imported);
             assert_eq!(pool.held_bytes(), before);

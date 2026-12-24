@@ -257,6 +257,29 @@ pub struct H3UnifiedCondExt {
     pub token_tags: Option<Arc<Vec<i64>>>,
     pub h3_cond: H3Conditioning,
     pub attn: AttentionConfig,
+    /// The host pool's count of the vectors the extension owned when its conditioning
+    /// was imported. Clones share it, so a deep copy of the vectors is not counted again.
+    pub counted: Option<Arc<OwnedHostCopies>>,
+}
+
+impl H3UnifiedCondExt {
+    /// Host bytes of the vectors the extension owns for what a caller gave it: its tags
+    /// and refined text, and the latents and kept indices of its references and frame
+    /// guides. The denoise masks a sampling call derives for a clean prefix, one value
+    /// for each latent frame, are not part of it.
+    pub fn owned_host_bytes(&self) -> usize {
+        fn of<T>(values: &Option<Vec<T>>) -> usize {
+            values.as_ref().map_or(0, |values| values.capacity() * size_of::<T>())
+        }
+        let h3 = &self.h3_cond;
+        self.refined_text_bf16.as_ref().map_or(0, |text| text.capacity())
+            + self.token_tags.as_ref().map_or(0, |tags| tags.capacity() * size_of::<i64>())
+            + h3.refs
+                .iter()
+                .map(|r| of(&r.video_latent) + of(&r.audio_latent) + of(&r.keep_token_indices))
+                .sum::<usize>()
+            + h3.keyframes.iter().map(|k| of(&k.video_latent) + of(&k.audio_latent)).sum::<usize>()
+    }
 }
 
 /// Optional `LTX-2.5` (`22B AV` + `Video`) conditioning extension carried inside `DiffusionConditioning`.
@@ -276,6 +299,44 @@ impl Default for Ltx2UnifiedCondExt {
             frame_rate: 25.0,
             attn: AttentionConfig::default(),
         }
+    }
+}
+
+/// A host copy of a call's conditioning that the host pool counts for as long as it
+/// lives.
+pub trait HostCopy: Send + Sync {
+    /// Bytes the pool counts for the copy.
+    fn counted_bytes(&self) -> usize;
+}
+
+/// Host bytes a conditioning holds in vectors of its own, outside any
+/// `ConditioningBuffer`: counted in the host pool from the moment this is made until it
+/// is dropped.
+#[derive(Debug)]
+pub struct OwnedHostCopies {
+    bytes: usize,
+}
+
+impl OwnedHostCopies {
+    pub fn counted(bytes: usize) -> Arc<Self> {
+        let pool = dinkster_hal::HostRamPool::global();
+        if bytes != 0 {
+            pool.ensure_host_ram_budget(bytes, usize::MAX);
+            pool.note_alloc(bytes);
+        }
+        Arc::new(Self { bytes })
+    }
+}
+
+impl HostCopy for OwnedHostCopies {
+    fn counted_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for OwnedHostCopies {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.bytes);
     }
 }
 
@@ -310,6 +371,12 @@ impl ConditioningBuffer {
         *self
             .fingerprint
             .get_or_init(|| crate::conditioning_key(&self.values))
+    }
+}
+
+impl HostCopy for ConditioningBuffer {
+    fn counted_bytes(&self) -> usize {
+        Self::host_bytes(self.values.capacity())
     }
 }
 
@@ -374,17 +441,33 @@ impl DiffusionConditioning {
         }
     }
 
-    /// The buffers that hold the conditioning's values, each counted in the host pool
-    /// from the moment it was made.
-    pub fn host_buffers(&self) -> impl Iterator<Item = &Arc<ConditioningBuffer>> {
-        [
+    /// The copies of the conditioning that the host pool counts: its buffers, and the
+    /// vectors of its extension once `count_owned_copies` has counted them.
+    pub fn host_copies(&self) -> Vec<Arc<dyn HostCopy>> {
+        let buffers = [
             Some(&self.context_f32),
             self.pooled_f32.as_ref(),
             self.clip_fea_f32.as_ref(),
             self.vace_context_f32.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        ];
+        let owned = self.h3_ext.as_ref().and_then(|ext| ext.counted.clone());
+        buffers
+            .into_iter()
+            .flatten()
+            .map(|buffer| Arc::clone(buffer) as Arc<dyn HostCopy>)
+            .chain(owned.map(|owned| owned as Arc<dyn HostCopy>))
+            .collect()
+    }
+
+    /// Counts in the host pool the vectors the conditioning's extension owns, such as
+    /// the tags, reference latents and frame guides an import copied. For an import to
+    /// call once it has copied everything; the count is let go with the extension.
+    pub fn count_owned_copies(&mut self) {
+        let Some(ext) = self.h3_ext.as_mut().map(Arc::make_mut) else {
+            return;
+        };
+        let bytes = ext.owned_host_bytes();
+        ext.counted = (bytes != 0).then(|| OwnedHostCopies::counted(bytes));
     }
 
     pub fn with_pooled(mut self, pooled_f32: Vec<f32>) -> Self {

@@ -82,11 +82,56 @@ pub struct DkH3Prompt {
     audio_count: usize,
 }
 
-/// Host bytes `conditioning` holds in the host pool for a prompt with `text` values of
-/// text rows: its copy of the rows. A prompt's tags, reference latents and frame guides
-/// are copied into plain vectors, which the pool does not count.
-pub(crate) fn prompt_host_bytes(text: usize) -> usize {
-    ConditioningBuffer::host_bytes(text)
+/// Host bytes `imported` holds in the host pool for a prompt with `text` values of text
+/// rows, `tags` tagged rows, and reference and guide latents of `latents` values each:
+/// its copy of the rows as `f32`, a 64-bit tag for each tagged row and its copy of every
+/// latent. `None` when the figure does not fit a `usize`.
+pub(crate) fn prompt_host_bytes(text: usize, tags: usize, latents: &[usize]) -> Option<usize> {
+    let values = latents.iter().try_fold(text, |values, &latent| values.checked_add(latent))?;
+    values
+        .checked_mul(size_of::<f32>())?
+        .checked_add(tags.checked_mul(size_of::<i64>())?)
+}
+
+/// One prompt of a call with the frame guides that go with it, as the sampler holds it:
+/// the text rows in a host buffer, and the tags, reference latents and guides in vectors
+/// of the conditioning's own that the host pool counts with it.
+unsafe fn imported(
+    prompt: &DkH3Prompt,
+    guides: &[DkFrameGuide],
+    dim: usize,
+    seed: u64,
+    [frames, height, width]: [usize; 3],
+) -> Result<DiffusionConditioning> {
+    let mut cond = conditioning(prompt, dim, seed)?;
+    if !guides.is_empty() {
+        let end = latent_pixel_starts(frames)[frames];
+        let mut keyframes = Vec::with_capacity(guides.len());
+        for guide in guides {
+            ensure!(
+                (guide.frame as f64) < end
+                    && !guide.data.is_null()
+                    && Some(guide.len) == 24usize.checked_mul(height).and_then(|n| n.checked_mul(width)),
+                "Invalid MiniMax frame guide at frame {}",
+                guide.frame
+            );
+            keyframes.push(H3Keyframe {
+                resolved_frame_index: guide.frame as f64,
+                video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
+                vt: 1,
+                lat_h: height,
+                lat_w: width,
+                audio_latent: None,
+                rt: 0,
+            });
+        }
+        let ext = cond.h3_ext.get_or_insert_with(Default::default);
+        let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+        h3.keyframes = keyframes;
+        h3.seed = seed;
+    }
+    cond.count_owned_copies();
+    Ok(cond)
 }
 
 unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<DiffusionConditioning> {
@@ -385,46 +430,24 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
             slots.push(slot);
         }
         let dim = h.engine.context_dim();
-        // The grant's admission counts each text copy until it is made, and again once
-        // this call lets it go. It counts the negative only when the sampler runs it.
-        let mut pos = conditioning(positive, dim, seed)?;
-        let _positive = conditioning_copied(running.as_ref(), &pos);
-        if guide_count != 0 {
+        let guides = if guide_count == 0 {
+            &[][..]
+        } else {
             ensure!(!guides.is_null(), "Missing frame guides");
-            let end = latent_pixel_starts(frames)[frames];
-            let mut keyframes = Vec::with_capacity(guide_count);
-            for guide in std::slice::from_raw_parts(guides, guide_count) {
-                ensure!(
-                    (guide.frame as f64) < end
-                        && !guide.data.is_null()
-                        && guide.len == video_len / frames,
-                    "Invalid MiniMax frame guide at frame {}",
-                    guide.frame
-                );
-                keyframes.push(H3Keyframe {
-                    resolved_frame_index: guide.frame as f64,
-                    video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
-                    vt: 1,
-                    lat_h: height,
-                    lat_w: width,
-                    audio_latent: None,
-                    rt: 0,
-                });
-            }
-            let ext = pos.h3_ext.get_or_insert_with(Default::default);
-            let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
-            h3.keyframes = keyframes;
-            h3.seed = seed;
-        }
+            std::slice::from_raw_parts(guides, guide_count)
+        };
+        // The grant's admission counts the copies of each prompt until they are made, and
+        // again once this call lets them go.
+        let latent = [frames, height, width];
+        let mut pos = imported(positive, guides, dim, seed, latent)?;
+        let _positive = conditioning_copied(running.as_ref(), &pos);
         let mut neg = if negative.is_null() && !runs_negative(cfg) {
             None
         } else {
-            Some(conditioning(
-                negative.as_ref().context("Missing negative prompt")?,
-                dim,
-                seed,
-            )?)
+            let negative = negative.as_ref().context("Missing negative prompt")?;
+            Some(imported(negative, &[], dim, seed, latent)?)
         };
+        // The admission counted the negative only when the sampler runs it.
         let _negative = neg
             .as_ref()
             .filter(|_| runs_negative(cfg))
@@ -529,49 +552,70 @@ mod tests {
     use super::*;
 
     /// The bytes counted for a prompt are the bytes the host pool holds once the prompt
-    /// is imported, with and without tags, a picture and an audio clip to go with it.
+    /// is imported: the text alone, and the text with tags, a picture, a video, an audio
+    /// clip and two frame guides.
     #[test]
     fn a_prompt_is_counted_at_what_its_import_holds_in_the_host_pool() {
         let _turn = dinkster_hal::device_test_guard();
         let pool = dinkster_hal::HostRamPool::global();
         const WIDTH: usize = 8;
-        let picture = vec![0.5f32; 24 * 2 * 3];
-        let images = [DkH3Image {
-            data: picture.as_ptr(),
-            len: picture.len(),
+        // A latent of 5 frames, 2 high and 3 wide.
+        let latent = [5, 2, 3];
+        let (picture, video) = (vec![0.5f32; 24 * 2 * 3], vec![0.5f32; 24 * 4 * 2 * 3]);
+        let image = |latent: &Vec<f32>, ticks| DkH3Image {
+            data: latent.as_ptr(),
+            len: latent.len(),
             height: 2,
             width: 3,
-            ticks: 1,
+            ticks,
             prune_ratio: 0.0,
-        }];
+        };
+        let images = [image(&picture, 1), image(&video, 4)];
         let clip = vec![0.5f32; 64 * 5];
         let audio = [DkH3Audio { data: clip.as_ptr(), len: clip.len() }];
+        let guide = vec![0.5f32; 24 * 2 * 3];
+        let guides = [0, 9].map(|frame| DkFrameGuide { frame, data: guide.as_ptr(), len: guide.len() });
         for (rows, with_references) in [(1, false), (3, false), (77, true)] {
             let (text, tags) = (vec![0.5f32; rows * WIDTH], vec![1u8; rows]);
-            let none = std::ptr::null::<u8>();
-            let prompt = DkH3Prompt {
+            let mut prompt = DkH3Prompt {
                 data: text.as_ptr(),
                 len: text.len(),
-                tags: if with_references { tags.as_ptr() } else { none.cast() },
-                tag_count: if with_references { rows } else { 0 },
-                images: if with_references { images.as_ptr() } else { none.cast() },
-                image_count: usize::from(with_references),
-                audio: if with_references { audio.as_ptr() } else { none.cast() },
-                audio_count: usize::from(with_references),
+                tags: std::ptr::null(),
+                tag_count: 0,
+                images: std::ptr::null(),
+                image_count: 0,
+                audio: std::ptr::null(),
+                audio_count: 0,
             };
+            let mut described: (usize, Vec<usize>, &[DkFrameGuide]) = (0, Vec::new(), &[]);
+            if with_references {
+                (prompt.tags, prompt.tag_count) = (tags.as_ptr(), rows);
+                (prompt.images, prompt.image_count) = (images.as_ptr(), images.len());
+                (prompt.audio, prompt.audio_count) = (audio.as_ptr(), audio.len());
+                let latents = vec![picture.len(), video.len(), clip.len(), guide.len(), guide.len()];
+                described = (rows, latents, &guides);
+            }
+            let (tagged, latents, guides) = described;
             let before = pool.held_bytes();
-            let imported = unsafe { conditioning(&prompt, WIDTH, 7) }.unwrap();
+            let imported = unsafe { imported(&prompt, guides, WIDTH, 7, latent) }.unwrap();
             let held = pool.held_bytes() - before;
-            assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
-            assert_eq!(held, 4 * rows * WIDTH);
-            // The buffers the admission is told of are all of them.
-            let told: usize = imported
-                .host_buffers()
-                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
-                .sum();
+            assert_eq!(prompt_host_bytes(text.len(), tagged, &latents), Some(held), "{rows} rows");
+            let values = text.len() + latents.iter().sum::<usize>();
+            assert_eq!(held, 4 * values + 8 * tagged);
+            // The copies the admission is told of are all of them.
+            let told: usize = imported.host_copies().iter().map(|copy| copy.counted_bytes()).sum();
             assert_eq!(told, held);
+            // A clone shares the copies and their count, and a prompt counted again is
+            // counted once.
+            let mut shared = imported.clone();
+            assert_eq!(pool.held_bytes() - before, held);
             drop(imported);
+            shared.count_owned_copies();
+            assert_eq!(pool.held_bytes() - before, held);
+            drop(shared);
             assert_eq!(pool.held_bytes(), before);
         }
+        assert_eq!(prompt_host_bytes(usize::MAX / 4, 0, &[1]), None);
+        assert_eq!(prompt_host_bytes(1, usize::MAX / 8 + 1, &[]), None);
     }
 }

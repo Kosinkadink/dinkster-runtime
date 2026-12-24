@@ -353,8 +353,7 @@ pub(crate) fn conditioning_copied(
     let running = running?;
     let grants = grants().lock().unwrap();
     let grant = grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant()))?;
-    let copies: Vec<_> = stream.host_buffers().cloned().collect();
-    Some(grant.admission.conditioning_copied(&copies))
+    Some(grant.admission.conditioning_copied(&stream.host_copies()))
 }
 
 unsafe fn granted_backends(
@@ -895,6 +894,20 @@ mod tests {
         let held = conditioning_copied(Some(&call), &pooled);
         assert_eq!(counted(), (36, 115 - 36));
         drop((held, pooled, call));
+        assert_eq!(counted(), (0, 115));
+
+        // So are the vectors an import counted for the stream's tags and latents.
+        let call = run(guided).unwrap();
+        let mut tagged = stream(6).with_h3_ext(dinkster_models::unified::H3UnifiedCondExt {
+            token_tags: Some(Arc::new(vec![1; 2])),
+            ..Default::default()
+        });
+        assert_eq!(counted(), (24, 115), "vectors of its own are not counted until the import says so");
+        tagged.count_owned_copies();
+        assert_eq!(counted(), (24 + 16, 115));
+        let held = conditioning_copied(Some(&call), &tagged);
+        assert_eq!(counted(), (40, 115 - 40));
+        drop((held, tagged, call));
         assert_eq!(counted(), (0, 115));
 
         // The call is made again and copies both. What stays counted is the caller's own.
