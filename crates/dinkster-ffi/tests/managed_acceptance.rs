@@ -13,7 +13,7 @@ use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
 use dinkster_hal::{BackendKind, ComputeBackend, HostRamPool};
 use dinkster_models::host_demand::WeightSpec;
-use dinkster_models::managed::{diffusion_family, ManagedResources};
+use dinkster_models::managed::{diffusion_family, family_declaration, ManagedResources};
 use dinkster_models::unified::{
     DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel, UnifiedMiniMaxH3Model,
 };
@@ -587,10 +587,12 @@ fn a_load_that_skips_the_device_check_is_caught() {
     );
 }
 
-/// On a GPU a managed call holds, an export that opens a backend of its own on that GPU
-/// is as much a load without a grant as one handed the managed backend.
+/// Managed execution covers the worker process and every backend it creates. In a
+/// process that has given a GPU to a managed call, an export that opens backends of its
+/// own is a load without a grant like any other. A separate process that never opens a
+/// grant is not judged here.
 #[test]
-fn no_load_opens_a_backend_of_its_own_on_a_gpu_under_managed_execution() {
+fn no_load_opens_a_backend_of_its_own_in_a_process_under_managed_execution() {
     let _device = dinkster_hal::device_test_guard();
     let files = Files::new("own-backend");
     let mut reached = Vec::new();
@@ -598,7 +600,8 @@ fn no_load_opens_a_backend_of_its_own_on_a_gpu_under_managed_execution() {
         let backend = dk_backend_create(BUDGET);
         assert!(!backend.is_null(), "{}", last_error());
         if (*backend).backend.kind() != BackendKind::Cuda {
-            // The CPU device is not shared between backends: each has memory of its own.
+            // These exports open GPUs by index and fail on a host without one before they
+            // reach a checkpoint, so there is nothing to judge.
             dk_backend_destroy(backend);
             return;
         }
@@ -622,7 +625,7 @@ fn no_load_opens_a_backend_of_its_own_on_a_gpu_under_managed_execution() {
             let outcome = outcome(*load, 0, backend, &files);
             if outcome.read_its_checkpoint() {
                 reached.push(format!(
-                    "{name} read its checkpoint on GPU 0 while a grant was live there: {}",
+                    "{name} read its checkpoint in a process with a live grant: {}",
                     outcome.said[1]
                 ));
             }
@@ -733,6 +736,17 @@ fn every_family_a_grant_can_name_samples_with_a_model_that_states_its_resources(
     );
     let unstated = registered_without_stating(diffusion_family);
     assert!(unstated.is_empty(), "{unstated:#?}");
+    // The runtime agrees with the compiler: it has a statement for each, to hold a load
+    // to before a weight is read.
+    for weights in declarations() {
+        if let Some(family) = diffusion_family(&weights) {
+            assert!(
+                family_declaration(family).is_some(),
+                "{} is registered and the runtime has no statement of what it holds",
+                family.as_str()
+            );
+        }
+    }
 }
 
 /// A registration added for a family whose model shares a file with a managed one and
