@@ -61,6 +61,30 @@ impl StreamSpec {
         ensure!(elements <= isize::MAX as usize / size_of::<f32>(), "Invalid conditioning size");
         Ok(elements)
     }
+
+    /// What a sampler copies of the stream.
+    fn copies(&self) -> Result<ConditioningStream> {
+        Ok(ConditioningStream::new(self.elements()?, self.tags, self.latents.clone()))
+    }
+}
+
+/// What a sampler copies of one conditioning stream: the values of its text, the rows it
+/// is passed a tag for, and the values of each reference latent and frame guide passed
+/// with it. An admission counts a declared stream by these, and they are what a prompt a
+/// call hands over is compared with. Two are equal when the same is copied for both, in
+/// whatever order the latents were named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConditioningStream {
+    text: usize,
+    tags: usize,
+    latents: Vec<usize>,
+}
+
+impl ConditioningStream {
+    pub(crate) fn new(text: usize, tags: usize, mut latents: Vec<usize>) -> Self {
+        latents.sort_unstable();
+        Self { text, tags, latents }
+    }
 }
 
 /// Host bytes a sampling call of `family` on `ranks` devices holds for `stream`: what
@@ -71,9 +95,9 @@ impl StreamSpec {
 fn copied_bytes(
     family: Option<DiffusionFamilyKind>,
     ranks: usize,
-    stream: &StreamSpec,
+    stream: &ConditioningStream,
 ) -> Result<usize> {
-    let text = stream.elements()?;
+    let text = stream.text;
     let imported = match family {
         Some(DiffusionFamilyKind::Flux1) => {
             ensure!(
@@ -107,17 +131,23 @@ struct ConditioningSpec {
 }
 
 impl ConditioningSpec {
+    /// The streams a sampler runs at this CFG, in the order it copies them: the positive,
+    /// then the negative when the CFG is not one.
+    fn streams(&self) -> Result<Vec<ConditioningStream>> {
+        let mut streams = vec![self.positive.copies()?];
+        if crate::sampling::runs_negative(self.cfg) {
+            let negative = self.negative.as_ref().context("CFG requires negative conditioning")?;
+            streams.push(negative.copies()?);
+        }
+        Ok(streams)
+    }
+
     /// Host bytes of the copies a sampler of `family` on `ranks` devices makes of each
     /// stream it runs.
     fn copied_bytes(&self, family: Option<DiffusionFamilyKind>, ranks: usize) -> Result<usize> {
-        let mut bytes = copied_bytes(family, ranks, &self.positive)?;
-        if crate::sampling::runs_negative(self.cfg) {
-            let negative = self.negative.as_ref().context("CFG requires negative conditioning")?;
-            bytes = bytes
-                .checked_add(copied_bytes(family, ranks, negative)?)
-                .context("Invalid conditioning size")?;
-        }
-        Ok(bytes)
+        self.streams()?.iter().try_fold(0usize, |bytes, stream| {
+            bytes.checked_add(copied_bytes(family, ranks, stream)?).context("Invalid conditioning size")
+        })
     }
 }
 
@@ -138,6 +168,13 @@ pub(crate) struct AdmissionSpec {
 }
 
 impl AdmissionSpec {
+    /// The conditioning streams the call's sampler runs, in the order it copies them, as
+    /// the admission counts them. None for a call that declared no conditioning.
+    #[cfg_attr(not(test), expect(dead_code, reason = "holding a sample to these is the managed entry's to do"))]
+    pub(crate) fn declared_streams(&self) -> Result<Vec<ConditioningStream>> {
+        self.conditioning.as_ref().map_or_else(|| Ok(Vec::new()), ConditioningSpec::streams)
+    }
+
     /// Host bytes of the copies the call's sampler makes of its conditioning. The sampler
     /// is the diffusion family among the call's weights; a call that declares several is
     /// counted at the most any of them copies.
@@ -672,18 +709,33 @@ mod tests {
         assert_eq!(prompt(1, "[5121]")?, 4 * 5121 + 2 * row);
         // Tags and latents the call passes with a stream are copied with its text: a
         // 64-bit tag for each tagged row, and each latent as it is.
-        let attached = |weights: &str, cfg: f32| -> Result<usize> {
-            let spec: AdmissionSpec = serde_json::from_str(&format!(
+        let with_attached = |weights: &str, cfg: f32| -> Result<AdmissionSpec> {
+            Ok(serde_json::from_str(&format!(
                 r#"{{"weights": [{weights}], "conditioning": {{"cfg": {cfg:?},
                     "positive": {{"shape": [3, 2], "tags": 3, "latents": [48, 5]}},
                     "negative": {{"storage_bytes": 16, "latents": [7]}}}}}}"#
-            ))?;
-            spec.conditioning_bytes()
+            ))?)
         };
+        let attached = |weights: &str, cfg: f32| with_attached(weights, cfg)?.conditioning_bytes();
         assert_eq!(attached(h3, 1.0)?, 4 * (6 + 48 + 5) + 8 * 3 + row);
         assert_eq!(attached(h3, 3.5)?, 4 * (6 + 48 + 5) + 8 * 3 + 4 * (4 + 7) + 2 * row);
         assert_eq!(attached(encoder, 1.0)?, 4 * (6 + 48 + 5) + 8 * 3);
         assert!(attached(flux, 1.0).is_err(), "Flux.1 copies no tags or latents");
+        // The streams an admission says the sampler runs are the ones it counted, in the
+        // order they are copied: the positive, then the negative when the CFG is not
+        // one. The latents of a stream are in no order, and their sizes are not summed.
+        let stream = ConditioningStream::new;
+        let positive = stream(6, 3, vec![5, 48]);
+        assert_eq!(with_attached(h3, 1.0)?.declared_streams()?, [positive.clone()]);
+        assert_eq!(with_attached(h3, 3.5)?.declared_streams()?, [positive.clone(), stream(4, 0, vec![7])]);
+        for other in [stream(7, 3, vec![5, 48]), stream(6, 2, vec![5, 48]), stream(6, 3, vec![53]), stream(6, 3, vec![5, 47])] {
+            assert_ne!(other, positive);
+        }
+        let none: AdmissionSpec = serde_json::from_str(r#"{"weights": []}"#)?;
+        assert_eq!(none.declared_streams()?, []);
+        let unguided: AdmissionSpec =
+            serde_json::from_str(r#"{"weights": [], "conditioning": {"cfg": 3.5, "positive": {"shape": [6]}}}"#)?;
+        assert!(unguided.declared_streams().is_err(), "the CFG runs a negative the call did not declare");
         let huge = format!(r#"{{"weights": [{h3}], "conditioning": {{"cfg": 1.0,
             "positive": {{"shape": [3, 2], "latents": [{}, {}]}}}}}}"#, usize::MAX / 4, usize::MAX / 4);
         assert!(serde_json::from_str::<AdmissionSpec>(&huge)?.conditioning_bytes().is_err());
