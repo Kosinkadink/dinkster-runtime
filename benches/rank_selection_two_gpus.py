@@ -123,7 +123,8 @@ class Cases:
         return {
             "model": self.name, "pair": pair, "case": case["label"], "strategy": strategy,
             "cfg": case["cfg"], "budgets": budgets, "selection": choice,
-            # Whether the selection runs the split this case times on both devices.
+            # Whether the selection runs the split this case times on both devices. A
+            # sample that ran replaces this guess with the split it ran.
             "kept": choice["ranks"] == 2 and strategy in ("auto", choice["split"]),
         }
 
@@ -168,6 +169,10 @@ def run_cases(
                 results.append(emit({**record, "error": f"{type(exc).__name__}: {exc}"[:400]}))
                 continue
             record.update(timed.record())
+            if granted == 2:
+                # A request the model cannot run falls back to another split on both devices.
+                choice = chosen["selection"]
+                record["kept"] = choice["ranks"] == 2 and choice["split"] == record["ran"]["split"]
             record["finite"] = bool(np.isfinite(out).all())
             record["sha256"] = hashlib.sha256(out.tobytes()).hexdigest()[:16]
             if granted == 1:
