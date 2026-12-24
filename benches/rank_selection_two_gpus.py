@@ -243,6 +243,9 @@ def minimax(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     cases: list[dict[str, Any]] = [
         {"label": "cfg", "cfg": 3.0, "steps": args.steps},
         {"label": "ulysses", "cfg": 1.0, "steps": args.steps, "strategy": "sequence"},
+        # With CFG a sequence request that cannot run falls back to split CFG on both
+        # devices, which is how two devices without a direct link answer it.
+        {"label": "ulysses_with_cfg", "cfg": 3.0, "steps": args.steps, "strategy": "sequence"},
         {"label": "ring", "cfg": 1.0, "steps": args.steps, "strategy": "ring"},
         {"label": "ring_fp8", "cfg": 1.0, "steps": args.steps, "strategy": "ring_fp8"},
         {"label": "windows", "cfg": 1.0, "steps": args.steps, "windows": windows},

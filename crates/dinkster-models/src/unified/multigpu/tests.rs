@@ -530,11 +530,15 @@ fn a_group_names_each_host_copy_its_ranks_hold_once_and_tells_a_second_copy_apar
     assert_eq!(named([&one, &one, &vec![own.clone()]])?, (2, false));
     assert_eq!(named([&one, &one, &two])?, (2, false));
     assert_eq!(named([&two, &two, &one])?, (2, false));
+    // The same copies named in another order are the same backing.
+    let reordered = vec![own.clone(), shared.clone()];
+    assert_eq!(named([&two, &reordered, &two])?, (2, true));
     // A family that names no host weights has none to tell apart.
     assert_eq!(named([&vec![], &vec![], &vec![]])?, (0, true));
 
-    assert!(same_backing(&two, &two.clone()));
-    assert!(!same_backing(&two, &vec![own, shared]), "owners are compared in their order");
+    assert!(same_backing(&two, &reordered) && same_backing(&reordered, &two));
+    assert!(!same_backing(&two, &one) && !same_backing(&one, &two));
+    assert!(!same_backing(&one, &vec![own]));
     Ok(())
 }
 

@@ -534,54 +534,27 @@ pub struct UniversalMultiGpuEngine {
 
 type HostWeights = Vec<Arc<dyn dinkster_hal::HostWeightOwner>>;
 
-/// Whether a rank holds exactly the host weights `admitted` names, and so adds nothing
-/// to what an admission that counted those once has to count.
+/// Whether a rank holds exactly the host weights `admitted` names, in any order, and so
+/// adds nothing to what an admission that counted those once has to count.
 fn same_backing(admitted: &HostWeights, rank: &HostWeights) -> bool {
-    admitted.len() == rank.len() && admitted.iter().zip(rank).all(|(a, b)| Arc::ptr_eq(a, b))
+    let within = |owners: &HostWeights, owner: &Arc<dyn dinkster_hal::HostWeightOwner>| {
+        owners.iter().any(|held| Arc::ptr_eq(held, owner))
+    };
+    rank.iter().all(|owner| within(admitted, owner))
+        && admitted.iter().all(|owner| within(rank, owner))
 }
 
 /// The owners that answer for the host weights of a group of ranks: every owner a rank
-/// holds, each once, in rank order. The engine lists these for the group it loads, so
-/// a rank that holds a copy of its own is counted and kept with the rest.
-pub fn group_host_weights(
-    ranks: &[&dyn DiffusionModel],
-) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+/// holds, each once, in rank order. A rank that holds a copy of its own is counted and
+/// kept with the rest.
+fn distinct_backing(ranks: &[&mut UniversalDiffusionRank]) -> HostWeights {
     let mut owners = HostWeights::new();
-    for owner in ranks.iter().flat_map(|rank| rank.host_weight_owners()) {
+    for owner in ranks.iter().flat_map(|rank| rank.model.host_weight_owners()) {
         if !owners.iter().any(|held| Arc::ptr_eq(held, &owner)) {
             owners.push(owner);
         }
     }
     owners
-}
-
-/// Refuses a group in which a rank holds host weights that rank zero does not. An
-/// admission made before the load counts a checkpoint's host weights once for all of
-/// its ranks, so a rank with a copy of its own holds bytes it did not count. The
-/// engine applies this to every group a managed call loads, before the group runs.
-pub fn ensure_one_backing(ranks: &[&dyn DiffusionModel]) -> Result<()> {
-    let Some(first) = ranks.first() else {
-        return Ok(());
-    };
-    let admitted = first.host_weight_owners();
-    for (index, rank) in ranks.iter().enumerate() {
-        if !same_backing(&admitted, &rank.host_weight_owners()) {
-            bail!(
-                "Rank {index} holds host weights other than the admitted checkpoint backing, \
-                 which no owner the admission counted answers for"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn models<'a>(ranks: &'a [&mut UniversalDiffusionRank]) -> Vec<&'a dyn DiffusionModel> {
-    ranks.iter().map(|rank| &*rank.model as &dyn DiffusionModel).collect()
-}
-
-/// `group_host_weights` of the engine's ranks.
-fn distinct_backing(ranks: &[&mut UniversalDiffusionRank]) -> HostWeights {
-    group_host_weights(&models(ranks))
 }
 
 impl UniversalMultiGpuEngine {
@@ -745,9 +718,22 @@ impl UniversalMultiGpuEngine {
         })
     }
 
-    /// `ensure_one_backing` of the engine's ranks.
+    /// Refuses a group in which a rank holds host weights that rank zero does not. An
+    /// admission made before the load counts a checkpoint's host weights once for all
+    /// of its ranks, so a rank with a copy of its own holds bytes it did not count.
     pub fn ensure_one_backing(&mut self) -> Result<()> {
-        self.workgroup.with_ranks(|ranks| ensure_one_backing(&models(ranks)))
+        self.workgroup.with_ranks(|ranks| {
+            let admitted = ranks[0].model.host_weight_owners();
+            for (index, rank) in ranks.iter().enumerate() {
+                if !same_backing(&admitted, &rank.model.host_weight_owners()) {
+                    bail!(
+                        "Rank {index} holds host weights other than the admitted checkpoint \
+                         backing, which no owner the admission counted answers for"
+                    );
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Runs `check` on each rank's model in rank order and stops at the first error.
