@@ -5703,7 +5703,9 @@ class ManagedGrant:
     model loaded that way runs a call only when the call passes its own `grant=`, and
     only while that grant is open: calls that share a model each run under the grant
     they pass, in whatever order they take turns. Leaving the grant's context waits for
-    the calls running under it."""
+    the calls running under it. A callback of such a call that leaves the context does
+    not wait for the call it runs in: the grant refuses new calls at once and is
+    released when that call returns."""
 
     def __init__(self, number: int, required: int, persistent: int, ranks: int, vision: bool) -> None:
         self.number = number

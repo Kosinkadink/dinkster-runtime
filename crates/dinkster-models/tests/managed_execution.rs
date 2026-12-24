@@ -635,6 +635,49 @@ fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
     assert!(scratch(&device).is_err());
 }
 
+/// A call that closes its own grant, from a callback on the thread it runs on, cannot be
+/// waited for by that thread. The close still waits for the calls other threads started
+/// under the grant, and the grant ends, with its device, when the closing thread's own
+/// call returns.
+#[test]
+fn a_grant_closed_from_inside_one_of_its_calls_waits_for_the_others_and_ends_with_its_own() {
+    let _device = dinkster_hal::device_test_guard();
+    let device = backend();
+    let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    grant.assign_device(&device).unwrap();
+    let elsewhere = grant.run().unwrap();
+
+    let (started, has_started) = mpsc::channel();
+    let (closed, waited) = mpsc::channel();
+    let (finish, finishing) = mpsc::channel::<()>();
+    let caller = {
+        let (grant, device) = (Arc::clone(&grant), Arc::clone(&device));
+        std::thread::spawn(move || {
+            let own = grant.run().unwrap();
+            started.send(()).unwrap();
+            grant.close();
+            // It returned with this thread's call still running under the grant.
+            let held = (device.has_live_grant(), grant.run().is_err());
+            closed.send(held).unwrap();
+            finishing.recv().unwrap();
+            drop(own);
+            device.has_live_grant()
+        })
+    };
+    has_started.recv().unwrap();
+    while grant.is_live() {
+        std::thread::yield_now();
+    }
+    // The close waits for the call this thread started.
+    assert!(waited.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(elsewhere);
+    assert_eq!(waited.recv_timeout(Duration::from_secs(30)).unwrap(), (true, true));
+    drop(scratch(&device).unwrap());
+    finish.send(()).unwrap();
+    assert!(!caller.join().unwrap(), "the grant outlived its last call");
+    assert!(scratch(&device).is_err());
+}
+
 #[test]
 fn a_backend_serves_loads_without_a_grant_or_managed_execution_and_never_both() {
     let _device = dinkster_hal::device_test_guard();

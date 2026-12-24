@@ -17,7 +17,9 @@
 //! own grant, in whatever order they bind and call. The call holds its grant from the
 //! moment it is checked until it returns, and `dk_managed_grant_close` waits for the
 //! calls running under the grant, so a grant cannot close under a call or be replaced
-//! under one. Destroying, parking and reading the sizes of a model need no grant.
+//! under one. A call that closes its own grant from a callback is not waited for by the
+//! thread it runs on: the grant refuses new work at once and ends when that call
+//! returns. Destroying, parking and reading the sizes of a model need no grant.
 //!
 //! A diffusion handle keeps its engine where only a call it has started reaches it
 //! (`dinkster_models::managed::Managed`), so an export that starts no call on a managed
@@ -464,15 +466,21 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
 
 /// Closes a grant: its number is refused from then on, and once the calls running under
 /// it have returned its devices take no model memory for it and its admission is
-/// released. This waits for those calls, so it must not be called from a callback of one.
-/// Closing a number that is not live does nothing.
+/// released. This waits for those calls. Closing a number that is not live does nothing.
+///
+/// A call may close its own grant from a callback it makes on the thread that started
+/// it, such as a progress callback. That thread cannot wait for its own call, so this
+/// then returns once the calls other threads started have returned: the number is
+/// refused from that moment, and the devices and the admission are released when the
+/// call that closed it returns. A cancellation probe may run on another thread and must
+/// not close the grant of the call that asks it.
 #[no_mangle]
 pub extern "C" fn dk_managed_grant_close(grant: u64) {
     let closing = grants().lock().unwrap().get(&grant).cloned();
     if let Some(closing) = closing {
+        // The calls running under it find its admission here until they have returned.
+        closing.core.when_closed(move || drop(grants().lock().unwrap().remove(&grant)));
         closing.core.close();
-        // The calls that ran under it found its admission here until they returned.
-        grants().lock().unwrap().remove(&grant);
     }
 }
 
@@ -975,6 +983,95 @@ mod tests {
         assert!(handle.bind(&a).is_err());
         assert!(Arc::ptr_eq(run_under(&handle, &b).unwrap().unwrap().grant(), &b));
         b.close();
+    }
+
+    /// Runs `scenario` on a thread of its own and fails if it has not returned in time,
+    /// so a call that waits for itself fails its test and does not hang the run.
+    fn returns(scenario: impl FnOnce() + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        let run = std::thread::spawn(move || {
+            scenario();
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(30)).expect("the scenario waits for itself");
+        run.join().unwrap();
+    }
+
+    /// A call makes its callbacks on the thread it runs on, and a callback may start a
+    /// call on the same model. That call needs a binding of its own, as any call does:
+    /// the call it is nested in holds a live grant that this thread bound, and it takes
+    /// nothing from it. A callback may also end an invocation. Closing the grant of a
+    /// call that has returned waits for nothing. Closing the grant of the call the
+    /// callback runs in cannot wait for that call: the grant refuses new work at once,
+    /// goes on covering the call that is running and ends, with its device, when the
+    /// call returns.
+    #[test]
+    fn a_callback_of_a_running_call_starts_calls_under_their_own_grants_and_can_close_a_grant() {
+        let _device = dinkster_hal::device_test_guard();
+        returns(|| {
+            let backend = CudaBackend::new(BUDGET).unwrap();
+            let (a, b) = (declared_flux("flux.safetensors"), declared_flux("flux.safetensors"));
+            a.assign_device(&backend).unwrap();
+            b.assign_device(&backend).unwrap();
+            let handle = stage(&a, vec![backend.clone()], vec![flux_weights()]);
+            let outer = run_under(&handle, &a).unwrap().unwrap();
+
+            // From here on, the thread is in a callback of the call running under A.
+            let unbound = refusal(handle.run());
+            assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
+            let nested = run_under(&handle, &b).unwrap().unwrap();
+            assert!(Arc::ptr_eq(nested.grant(), &b) && Arc::ptr_eq(outer.grant(), &a));
+            drop(nested);
+            // The nested invocation ends inside the callback, and takes nothing from A.
+            b.close();
+            assert!(handle.bind(&b).is_err());
+            assert!(refusal(handle.run()).contains("no grant was bound to it"));
+            // The callback runs the model again for the invocation it belongs to.
+            let again = run_under(&handle, &a).unwrap().unwrap();
+            assert!(Arc::ptr_eq(again.grant(), &a));
+
+            // It closes that invocation's grant with two of its calls still running.
+            a.close();
+            assert!(!a.is_live());
+            assert!(handle.bind(&a).is_err() && a.run().is_err());
+            assert!(a.assign_device(&backend).is_err());
+            outer.ensure_assigned(std::slice::from_ref(&backend)).unwrap();
+            assert!(backend.has_live_grant(), "the device was taken from a running call");
+            drop(again);
+            assert!(backend.has_live_grant(), "the grant ended before its first call returned");
+            drop(outer);
+            assert!(!backend.has_live_grant());
+            assert!(handle.run().is_err());
+        });
+    }
+
+    /// The same through the exports. A grant closed from inside its own call is refused
+    /// by number at once, and its admission is still found for the call that is running
+    /// and is released when that call returns.
+    #[test]
+    fn a_grant_closed_from_inside_its_call_keeps_its_admission_until_the_call_returns() {
+        let _device = dinkster_hal::device_test_guard();
+        returns(|| {
+            let spec = std::ffi::CString::new(r#"{"weights": []}"#).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            let registered = |number| grants().lock().unwrap().contains_key(&number);
+
+            let running = run(number).unwrap();
+            dk_managed_grant_close(number);
+            let closed = run(number).map(drop).unwrap_err().to_string();
+            assert!(closed.contains("is not live"), "{closed}");
+            assert!(dinkster_hal::managed_call_open());
+            assert!(granted(&running).is_some() && registered(number));
+            drop(running);
+            assert!(!registered(number));
+
+            // A grant no call runs under is released by the close itself.
+            let idle = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            dk_managed_grant_close(idle);
+            assert!(!registered(idle));
+        });
     }
 
     /// Two calls hold grants on one device. The model one of them loaded stops running
