@@ -2100,6 +2100,10 @@ fn valid_port_passes_a_layout_the_device_refuses_on_to_the_next_and_no_other_fai
     // one the device has just run in.
     backend.set_budget_bytes(usize::MAX);
     let mut other = ManagedWorkspace::new(&backend);
+    assert!(
+        other.could_fit(1 << 60),
+        "the pool rules the layout out by arithmetic, so the system is never asked"
+    );
     let before = held(&backend);
     let failed = other
         .place(&[
