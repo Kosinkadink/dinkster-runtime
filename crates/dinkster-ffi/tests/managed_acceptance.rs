@@ -1373,6 +1373,27 @@ struct Direct<'a> {
     destroy: &'a dyn Fn(*mut c_void),
 }
 
+/// Writes down one park for whoever reads the run: how it ended, and what the device and
+/// the host held before and after it, in bytes, with the most the host held during it
+/// over what it held before. A test passes or fails by its checks, not by this.
+fn note_park(
+    what: &str,
+    ended: &dyn std::fmt::Debug,
+    before: (usize, usize),
+    after: (usize, usize),
+    took: usize,
+) {
+    eprintln!(
+        "PARK {what}: ended {ended:?}; device {} -> {} ({} left it); host {} -> {}, \
+         {took} over at the most",
+        before.0,
+        after.0,
+        before.0.saturating_sub(after.0),
+        before.1,
+        after.1
+    );
+}
+
 /// What a model is parked from, and whether the host pool was first asked for all it can
 /// give back, as an application asks it when memory runs short. Weights the host still
 /// holds a copy of leave the device without a copy being made. Weights whose host copy
@@ -1444,6 +1465,13 @@ unsafe fn parked_beside_an_open_call(
     let mut took_alone = [0usize; PARKED_FROM.len()];
     for ((which, gave_up), took_alone) in PARKED_FROM.into_iter().zip(&mut took_alone) {
         let (ended, before, after, took) = park(alone, gave_up);
+        note_park(
+            &format!("between calls, {which}"),
+            &ended,
+            before,
+            after,
+            took,
+        );
         match ended {
             Ok(_) if after.0 < before.0 => {}
             Ok(freed) => wrong.push(format!(
@@ -1471,6 +1499,13 @@ unsafe fn parked_beside_an_open_call(
         PARKED_FROM.into_iter().zip(handles).zip(took_alone)
     {
         let (ended, before, after, took) = park(handle, gave_up);
+        note_park(
+            &format!("beside an open call, {which}"),
+            &ended,
+            before,
+            after,
+            took,
+        );
         match ended {
             Err(said) => {
                 if !said.contains("grant") && !said.contains("managed call") {
@@ -1504,7 +1539,15 @@ unsafe fn parked_beside_an_open_call(
     // model parked all the same, so each model is parked again as it stands, with no
     // run in between, and that park takes off what stayed.
     for ((which, _), handle) in PARKED_FROM.into_iter().zip(handles) {
-        if let (Err(said), ..) = park(handle, false) {
+        let (ended, before, after, took) = park(handle, false);
+        note_park(
+            &format!("again after the call closed, with no run in between, the model of {which}"),
+            &ended,
+            before,
+            after,
+            took,
+        );
+        if let Err(said) = ended {
             wrong.push(format!(
                 "after the call closed a second park of the model of {which}, with no run \
                  in between, was refused: {said}"
@@ -1524,7 +1567,15 @@ unsafe fn parked_beside_an_open_call(
                 "after the call closed the model of {which} was refused: {said}"
             )),
         }
-        if let (Err(said), ..) = park(handle, false) {
+        let (ended, before, after, took) = park(handle, false);
+        note_park(
+            &format!("afresh after the call closed, once it ran again, the model of {which}"),
+            &ended,
+            before,
+            after,
+            took,
+        );
+        if let Err(said) = ended {
             wrong.push(format!(
                 "after the call closed a park of the model of {which} was refused: {said}"
             ));
@@ -1533,6 +1584,10 @@ unsafe fn parked_beside_an_open_call(
     // Every model has now run and parked with no call open. The parks made straight
     // after the call left the device no more than these do.
     let parked_afresh = device.allocated_vram_bytes();
+    eprintln!(
+        "PARK the device held {parked_again} bytes with every model parked again straight \
+         after the call, and {parked_afresh} with every model parked afresh"
+    );
     if parked_again > parked_afresh {
         wrong.push(format!(
             "after the call closed, parks with no run in between left the device holding \
@@ -1834,6 +1889,13 @@ fn block_graph_off_its_device_beside_an_open_call(name: &str, way: Leaves) -> Ve
             // Between calls the park serves its caller.
             let alone = load();
             let (refused, before, after, took_alone) = leave(alone, way);
+            note_park(
+                &format!("between calls, {how} a graph {state}"),
+                &refused,
+                before,
+                after,
+                took_alone,
+            );
             if let Some(said) = refused {
                 wrong.push(format!(
                     "between calls {how} a graph {state} was refused: {said}"
@@ -1852,6 +1914,16 @@ fn block_graph_off_its_device_beside_an_open_call(name: &str, way: Leaves) -> Ve
             assign(grant, call, GRANTED);
             let (refused, before, after, took) = leave(beside, way);
             let still_resident = dk_block_graph_num_resident(beside);
+            note_park(
+                &format!(
+                    "beside an open call, {how} a graph {state}, {still_resident} of \
+                     {resident} blocks resident afterwards"
+                ),
+                &refused,
+                before,
+                after,
+                took,
+            );
             dk_managed_grant_close(grant);
             match refused {
                 Some(said) => {
@@ -1881,7 +1953,17 @@ fn block_graph_off_its_device_beside_an_open_call(name: &str, way: Leaves) -> Ve
                 }
             }
             // The call is over: the graph parks, and gives back all it held.
-            let (refused, _, after, _) = leave(beside, Leaves::ByItsPark);
+            let (refused, before, after, took) = leave(beside, Leaves::ByItsPark);
+            note_park(
+                &format!(
+                    "after the call closed, with no run in between, a park of a graph {state}, \
+                     where the device held {unloaded} with nothing loaded"
+                ),
+                &refused,
+                before,
+                after,
+                took,
+            );
             if let Some(said) = refused {
                 wrong.push(format!(
                     "after the call closed a park of a graph {state} was refused: {said}"
