@@ -1712,10 +1712,52 @@ fn write_tiny_block_graph(name: &str) -> (PathBuf, CString) {
 /// was refused parks once the call has closed and gives back all it held.
 #[test]
 fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
+    let wrong = block_graph_off_its_device_beside_an_open_call("refused-whole", Leaves::ByItsPark);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// How a block graph loaded without a grant comes off its device: by its own park
+/// export, or by a pass on the same backend that is short of memory and asks the models
+/// idle beside it to give way, in part where a part is enough
+/// (`CudaBackend::reclaim_vram`, as an allocation that was refused asks). A pass that
+/// began before a managed call opened is left to finish, so it can ask beside the call.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    ByItsPark,
+    /// The pass is short of all the backend holds but so many bytes.
+    ForARunningPassAllBut(usize),
+}
+
+/// Ruled 2026-12-24: a model that gives way in part copies nothing to the host that no
+/// admission counted. A block graph gives way block by block. A pass on the direct
+/// caller's backend that is short of all the backend holds but 2 MiB takes the graph's
+/// idle workspace and then its blocks. Between calls the blocks leave, with a copy to
+/// the host where the host had given its own up. Beside an open call that takes no
+/// host memory, at the end or for a moment, whether the blocks leave or stay.
+#[test]
+fn no_block_graph_loaded_without_a_grant_that_gives_way_in_part_takes_host_memory_while_a_call_is_open(
+) {
+    let wrong = block_graph_off_its_device_beside_an_open_call(
+        "gives-way-in-part",
+        Leaves::ForARunningPassAllBut(2 << 20),
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What went wrong when a block graph loaded without a grant came off its device by
+/// `way`, between calls and beside an open call, as it was loaded and once the host
+/// pool gave up its copy; `name` names its checkpoint file.
+fn block_graph_off_its_device_beside_an_open_call(name: &str, way: Leaves) -> Vec<String> {
     let _device = dinkster_hal::device_test_guard();
-    let (path, graph) = write_tiny_block_graph("refused-whole");
+    let (path, graph) = write_tiny_block_graph(name);
     let checkpoint = c(path.to_str().unwrap());
     let mut wrong = Vec::new();
+    let how = match way {
+        Leaves::ByItsPark => "a park of".to_string(),
+        Leaves::ForARunningPassAllBut(keep) => {
+            format!("a pass short of all but {keep} bytes on the backend of")
+        }
+    };
     unsafe {
         for (state, gave_up) in [
             ("as it was loaded", false),
@@ -1738,13 +1780,20 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
             };
             // How a park ended, what the device and the host held before and after it,
             // and the most the host held during it over what it held before.
-            let park = |graph: *mut c_void| {
+            let leave = |graph: *mut c_void, way: Leaves| {
                 if gave_up {
                     dk_host_ram_pool_release(usize::MAX);
                 }
                 HostRamPool::global().reset_stats();
                 let before = held();
-                let refused = (dk_block_graph_park(graph) != 0).then(last_error);
+                let refused = match way {
+                    Leaves::ByItsPark => (dk_block_graph_park(graph) != 0).then(last_error),
+                    Leaves::ForARunningPassAllBut(keep) => {
+                        let short = device.allocated_vram_bytes().saturating_sub(keep);
+                        device.reclaim_vram(short, false);
+                        None
+                    }
+                };
                 let after = held();
                 let most = HostRamPool::global().stats().peak_held_host_bytes;
                 (
@@ -1757,14 +1806,14 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
 
             // Between calls the park serves its caller.
             let alone = load();
-            let (refused, before, after, took_alone) = park(alone);
+            let (refused, before, after, took_alone) = leave(alone, way);
             if let Some(said) = refused {
                 wrong.push(format!(
-                    "between calls a park of a graph {state} was refused: {said}"
+                    "between calls {how} a graph {state} was refused: {said}"
                 ));
             } else if after.0 >= before.0 {
                 wrong.push(format!(
-                    "between calls a park of a graph {state} left the device holding {} of {}",
+                    "between calls {how} a graph {state} left the device holding {} of {}",
                     after.0, before.0
                 ));
             }
@@ -1774,19 +1823,19 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
             let resident = dk_block_graph_num_resident(beside);
             let grant = open_grant();
             assign(grant, call, GRANTED);
-            let (refused, before, after, took) = park(beside);
+            let (refused, before, after, took) = leave(beside, way);
             let still_resident = dk_block_graph_num_resident(beside);
             dk_managed_grant_close(grant);
             match refused {
                 Some(said) => {
                     if !said.contains("grant") && !said.contains("managed call") {
                         wrong.push(format!(
-                            "a park of a graph {state} beside an open call failed otherwise: {said}"
+                            "{how} a graph {state} beside an open call failed otherwise: {said}"
                         ));
                     }
                     if after != before || took != 0 || still_resident != resident {
                         wrong.push(format!(
-                            "a park of a graph {state} was refused beside an open call after it \
+                            "{how} a graph {state} was refused beside an open call after it \
                              gave back {} device bytes: the device and the host held {before:?} \
                              before and {after:?} after, with {took} host bytes taken at the most \
                              and {still_resident} of {resident} blocks resident. It said: {said}",
@@ -1797,7 +1846,7 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
                 None => {
                     if took != 0 || after.0 > before.0 {
                         wrong.push(format!(
-                            "a park of a graph {state} ran beside an open call and took {took} \
+                            "{how} a graph {state} ran beside an open call and took {took} \
                              host bytes ({took_alone} between calls), with {before:?} held before \
                              and {after:?} after"
                         ));
@@ -1805,7 +1854,7 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
                 }
             }
             // The call is over: the graph parks, and gives back all it held.
-            let (refused, _, after, _) = park(beside);
+            let (refused, _, after, _) = leave(beside, Leaves::ByItsPark);
             if let Some(said) = refused {
                 wrong.push(format!(
                     "after the call closed a park of a graph {state} was refused: {said}"
@@ -1826,7 +1875,7 @@ fn a_park_refused_beside_an_open_call_has_given_nothing_back() {
         }
     }
     support::remove(&path);
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    wrong
 }
 
 /// A direct decode that was already running when a managed call opened is left to finish.
