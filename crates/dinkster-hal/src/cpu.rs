@@ -450,8 +450,7 @@ pub(crate) unsafe fn host_alloc_huge_unpinned(
 ) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        const HUGE_PAGE: usize = 2 << 20;
-        let mapped = bytes.max(1).div_ceil(HUGE_PAGE) * HUGE_PAGE;
+        let mapped = host_huge_mapped_bytes(bytes);
         let p = pages::map(mapped, true);
         if p.is_null() {
             return -1;
@@ -465,6 +464,20 @@ pub(crate) unsafe fn host_alloc_huge_unpinned(
     #[cfg(not(target_os = "linux"))]
     {
         crate::cpu_stubs::dk_host_alloc_huge_unpinned(bytes, out_ptr, out_mapped)
+    }
+}
+
+/// Bytes `host_alloc_huge_unpinned(bytes)` maps: whole huge pages on Linux, and elsewhere
+/// what the stand-in buffer holds.
+pub(crate) fn host_huge_mapped_bytes(bytes: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        bytes.max(1).div_ceil(HUGE_PAGE) * HUGE_PAGE
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::cpu_stubs::host_huge_mapped_bytes(bytes)
     }
 }
 
@@ -742,7 +755,7 @@ pub(crate) unsafe fn gemm_float(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ComputeBackend, CudaBackend, DType, GpuEvent, VmmAllocation};
+    use crate::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 
     fn reference(
         a: &[f32],
@@ -811,6 +824,21 @@ mod tests {
         assert!(refused.is::<crate::DeviceMemoryRefused>(), "{refused:#}");
         drop(mem);
         assert_eq!(be.allocated_vram_bytes(), 0);
+    }
+
+    /// A host buffer for weights maps the bytes the device said beforehand that it would,
+    /// on every system: a load's demand is worked out from that figure.
+    #[test]
+    fn a_host_buffer_maps_the_bytes_the_cpu_device_said_it_would() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let _be = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        for bytes in [1, 4096, 4097, 2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 9 * MIB] {
+            let said = PinnedHostBuffer::huge_unpinned_bytes(bytes);
+            let buf = PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap();
+            assert_eq!(buf.host_mapped_bytes(), said, "for {bytes} bytes");
+            assert!(said >= bytes);
+        }
     }
 
     /// `gemm_float` gives the same product as a plain triple loop for each element type,

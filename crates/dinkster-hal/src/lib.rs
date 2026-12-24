@@ -475,10 +475,15 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, _bytes: usize) {
         dk_host_free_pinned(ptr);
     }
+    /// Bytes `dk_host_alloc_huge_unpinned(bytes)` reports as mapped: the request, with
+    /// no rounding to pages.
+    pub fn host_huge_mapped_bytes(bytes: usize) -> usize {
+        bytes.max(64)
+    }
     pub unsafe fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32 {
         let rc = dk_host_alloc_pinned(bytes, out_ptr);
         if rc == 0 && !out_mapped.is_null() {
-            *out_mapped = bytes.max(64);
+            *out_mapped = host_huge_mapped_bytes(bytes);
         }
         rc
     }
@@ -2675,6 +2680,29 @@ impl PinnedHostBuffer {
                 });
             }
         });
+    }
+
+    /// Host bytes `alloc_huge_unpinned(bytes)` maps on the driver bound to this thread,
+    /// which is what `host_mapped_bytes` then answers and a pool counts the buffer at.
+    /// Nothing is mapped to find out. The CPU device, the Vulkan driver built into this
+    /// binary and the stand-in for a driver the process lacks answer by the rule their
+    /// allocators share with this; every other driver maps whole 2 MiB pages. A Vulkan
+    /// driver loaded from a library into a binary built without one is taken for those,
+    /// which is above what it maps by under 2 MiB.
+    pub fn huge_unpinned_bytes(bytes: usize) -> usize {
+        let bytes = bytes.max(4096);
+        let kind = active_thread_backend_kind();
+        if kind == BackendKind::Cpu {
+            return cpu::host_huge_mapped_bytes(bytes);
+        }
+        if hal_vtable_for(kind).kind == BackendKind::Cpu {
+            return cpu_stubs::host_huge_mapped_bytes(bytes);
+        }
+        #[cfg(feature = "vulkan")]
+        if kind == BackendKind::Vulkan {
+            return vulkan::host_huge_mapped_bytes(bytes);
+        }
+        bytes.next_multiple_of(2 << 20)
     }
 
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
