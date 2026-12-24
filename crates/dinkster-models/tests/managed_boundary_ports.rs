@@ -1069,14 +1069,14 @@ fn valid_port_with_skip_connections_computes_the_same_in_each_layout_the_device_
         assert!(out == expected, "layout {layout} computed something else");
 
         // The scratch is the layout the port declared, and nothing else was on the device.
-        let page = backend.pool().page_bytes(&backend);
+        let page = backend.vmm_granularity();
         let scratch = port.scratch.mapped_bytes();
         let declared = layouts[layout].device_bytes;
         assert!(
             (declared..declared + page).contains(&scratch),
             "{scratch} for {declared}"
         );
-        assert_eq!(backend.pool().stats().peak_bytes, scratch);
+        assert_eq!(backend.peak_vram_bytes(), scratch);
         assert!(scratch <= grant_bytes);
         // Host memory holds the weights and nothing else: skips kept there for the pass
         // went back with it.
@@ -1230,5 +1230,258 @@ fn valid_port_cancelled_mid_pass_leaves_nothing_behind_and_runs_again_after_a_re
     drop(port);
     grant.end();
     assert_eq!(held(&backend), before);
+    Ok(())
+}
+
+/// Loads the raw blocks of `checkpoint` and reads each block's step back from where the
+/// runtime placed it.
+fn load_steps(
+    backend: &Arc<CudaBackend>,
+    checkpoint: &Checkpoint,
+    key: &str,
+) -> Result<(BlockStreamer, Vec<(f32, f32)>)> {
+    let lens: Vec<usize> = checkpoint.blocks.iter().map(Vec::len).collect();
+    let (_, mut streamer) = BlockStreamer::build_streaming_from_checkpoint(
+        backend,
+        &checkpoint.path,
+        key,
+        &lens,
+        0,
+        |archive, i, sink| {
+            sink.push_aligned(archive.bytes(&format!("blk.{i}.raw"))?);
+            Ok(())
+        },
+    )?;
+    let longest = lens.iter().copied().max().unwrap_or(0);
+    let staging = ManagedWorkspace::with_bytes(backend, longest)?;
+    let mut read = vec![0u8; longest];
+    let mut steps = Vec::new();
+    streamer.run_all(None, |i, block, backend| {
+        unsafe {
+            dinkster_hal::d2d_copy_async(
+                staging.ptr_offset(0),
+                block,
+                lens[i],
+                backend.compute_stream(),
+            )?;
+        }
+        backend.sync_compute()?;
+        staging.copy_to_host_async(0, &mut read[..lens[i]], backend.compute_stream())?;
+        backend.sync_compute()?;
+        steps.push(block_step(&read[..lens[i]]));
+        Ok(())
+    })?;
+    Ok((streamer, steps))
+}
+
+/// Sends `values` through `scratch` at `offset` and returns what the device holds there.
+fn through_device(
+    backend: &CudaBackend,
+    scratch: &ManagedWorkspace,
+    offset: usize,
+    values: &[f32],
+) -> Result<Vec<f32>> {
+    scratch.copy_from_host_async(
+        offset,
+        bytemuck::cast_slice(values),
+        backend.compute_stream(),
+    )?;
+    backend.sync_compute()?;
+    let mut back = vec![0f32; values.len()];
+    scratch.copy_to_host_async(
+        offset,
+        bytemuck::cast_slice_mut(&mut back),
+        backend.compute_stream(),
+    )?;
+    backend.sync_compute()?;
+    Ok(back)
+}
+
+/// The two directions of a codec that works on a signal in tiles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Codec {
+    /// One output for each input, from the input and its two neighbours.
+    Decode,
+    /// One output for each two inputs, from the pair and the input before it.
+    Encode,
+}
+
+impl Codec {
+    fn outputs(self, inputs: usize) -> usize {
+        match self {
+            Codec::Decode => inputs,
+            Codec::Encode => inputs / 2,
+        }
+    }
+
+    /// The inputs outputs `from..to` are computed from. The range may leave the signal,
+    /// where an input is zero.
+    fn window(self, from: usize, to: usize) -> std::ops::Range<isize> {
+        match self {
+            Codec::Decode => from as isize - 1..to as isize + 1,
+            Codec::Encode => 2 * from as isize - 1..2 * to as isize,
+        }
+    }
+
+    /// Output `at` of a tile whose inputs are `window`, which starts where `Codec::window`
+    /// says.
+    fn output(self, (scale, bias): (f32, f32), window: &[f32], at: usize) -> f32 {
+        let first = match self {
+            Codec::Decode => at,
+            Codec::Encode => 2 * at,
+        };
+        bias * window[first] + scale * window[first + 1] - 0.5 * bias * window[first + 2]
+    }
+}
+
+/// What the codec computes for the whole signal at once, without the runtime.
+fn expected_codec(kernel: &[u8], x: &[f32], codec: Codec) -> Vec<f32> {
+    let outputs = codec.outputs(x.len());
+    let window: Vec<f32> = codec
+        .window(0, outputs)
+        .map(|i| x.get(i as usize).copied().unwrap_or(0.0))
+        .collect();
+    let step = block_step(kernel);
+    (0..outputs)
+        .map(|at| codec.output(step, &window, at))
+        .collect()
+}
+
+/// The numbers of tiles the codec can work in, in the order it prefers them.
+const TILINGS: [usize; 4] = [1, 2, 4, 8];
+
+struct TiledCodec {
+    backend: Arc<CudaBackend>,
+    _kernel: BlockStreamer,
+    step: (f32, f32),
+    scratch: ManagedWorkspace,
+    /// The entry of `TILINGS` the last pass ran in.
+    tiling_taken: Option<usize>,
+}
+
+impl TiledCodec {
+    fn load(backend: &Arc<CudaBackend>, checkpoint: &Checkpoint, key: &str) -> Result<Self> {
+        let (kernel, steps) = load_steps(backend, checkpoint, key)?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            _kernel: kernel,
+            step: steps[0],
+            scratch: ManagedWorkspace::new(backend),
+            tiling_taken: None,
+        })
+    }
+
+    /// One layout for each of `TILINGS`: a tile's inputs and its outputs on the device.
+    fn layouts(codec: Codec, inputs: usize) -> Vec<WorkspaceLayout> {
+        let outputs = codec.outputs(inputs);
+        TILINGS
+            .iter()
+            .map(|tiles| {
+                let tile = outputs / tiles;
+                WorkspaceLayout {
+                    device_bytes: (codec.window(0, tile).len() + tile) * size_of::<f32>(),
+                    host_bytes: 0,
+                }
+            })
+            .collect()
+    }
+
+    fn run(&mut self, codec: Codec, x: &[f32]) -> Result<Vec<f32>> {
+        let outputs = codec.outputs(x.len());
+        ensure!(outputs % TILINGS[TILINGS.len() - 1] == 0);
+        let placement = self.scratch.place(&Self::layouts(codec, x.len()))?;
+        self.tiling_taken = Some(placement.layout);
+        let tile = outputs / TILINGS[placement.layout];
+        let mut out = Vec::with_capacity(outputs);
+        for from in (0..outputs).step_by(tile) {
+            self.backend.check_cancelled()?;
+            let window: Vec<f32> = codec
+                .window(from, from + tile)
+                .map(|i| x.get(i as usize).copied().unwrap_or(0.0))
+                .collect();
+            let window = through_device(&self.backend, &self.scratch, 0, &window)?;
+            let computed: Vec<f32> = (0..tile)
+                .map(|at| codec.output(self.step, &window, at))
+                .collect();
+            out.extend(through_device(
+                &self.backend,
+                &self.scratch,
+                window.len() * size_of::<f32>(),
+                &computed,
+            )?);
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn valid_port_decodes_and_encodes_the_same_in_every_tile_layout_the_device_has_room_for(
+) -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("tiles", &[MIB]);
+    let x: Vec<f32> = (0..(1 << 20) - 16)
+        .map(|i| (i as f32 * 0.003).sin())
+        .collect();
+    let page = cpu(64 * MIB).vmm_granularity();
+    for codec in [Codec::Decode, Codec::Encode] {
+        let expected = expected_codec(&checkpoint.blocks[0], &x, codec);
+        let layouts = TiledCodec::layouts(codec, x.len());
+        // The smallest device grant each layout fits in, set once the kernel is loaded. Each is less than the layout
+        // before it needs, so every tiling is the first that fits somewhere.
+        let grants: Vec<usize> = layouts
+            .iter()
+            .map(|layout| layout.device_bytes.div_ceil(page) * page)
+            .collect();
+        assert!(
+            grants.windows(2).all(|pair| pair[1] < pair[0]),
+            "{grants:?}"
+        );
+
+        for (tiling, &grant_bytes) in grants.iter().enumerate() {
+            let backend = cpu(64 * MIB);
+            let mut port = TiledCodec::load(&backend, &checkpoint, "valid.tiles")?;
+            backend.set_budget_bytes(grant_bytes);
+            backend.reset_peak_stats();
+            let out = port.run(codec, &x)?;
+            assert_eq!(
+                port.tiling_taken,
+                Some(tiling),
+                "{codec:?} with a device grant of {grant_bytes} bytes"
+            );
+            assert!(
+                out == expected,
+                "{codec:?} in {} tiles computed something else",
+                TILINGS[tiling]
+            );
+            let scratch = port.scratch.mapped_bytes();
+            let declared = layouts[tiling].device_bytes;
+            assert!(
+                (declared..declared + page).contains(&scratch),
+                "{scratch} for {declared}"
+            );
+            assert_eq!(backend.peak_vram_bytes(), scratch);
+        }
+
+        // A port that ran in its smallest layout takes the largest again once the
+        // device has the room, and one with room for no layout is refused.
+        let (smallest, largest) = (grants[grants.len() - 1], grants[0]);
+        let backend = cpu(64 * MIB);
+        let mut port = TiledCodec::load(&backend, &checkpoint, "valid.tiles")?;
+        backend.set_budget_bytes(smallest);
+        assert!(port.run(codec, &x)? == expected);
+        assert_eq!(port.tiling_taken, Some(TILINGS.len() - 1));
+        backend.set_budget_bytes(largest);
+        assert!(port.run(codec, &x)? == expected);
+        assert_eq!(port.tiling_taken, Some(0));
+        drop(port);
+
+        let backend = cpu(64 * MIB);
+        let mut port = TiledCodec::load(&backend, &checkpoint, "valid.tiles")?;
+        backend.set_budget_bytes(smallest - page);
+        let before = held(&backend);
+        port.run(codec, &x)
+            .expect_err("a pass ran in less device memory than its smallest tile needs");
+        assert_eq!(held(&backend), before);
+    }
     Ok(())
 }
