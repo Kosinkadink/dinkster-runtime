@@ -830,23 +830,28 @@ mod tests {
     /// in this process maps for it: the same whatever the asking thread is bound to, never
     /// less than the buffer comes to on the driver that maps it, and reached by one of
     /// them. A driver's allocator needs no device, so each one this binary has is tried,
-    /// and the stand-in for each it lacks.
+    /// and the stand-in for each it lacks. Those are named in the test's output, because
+    /// a pass says nothing of a driver that was not there.
     #[test]
     fn a_host_buffer_is_counted_at_the_most_a_driver_of_the_process_maps_for_it() {
         const MIB: usize = 1 << 20;
         let _device = crate::device_test_guard();
         let _as_it_was = crate::ThreadBinding::keep();
+        let kinds = [
+            BackendKind::Cpu,
+            BackendKind::Cuda,
+            BackendKind::Rocm,
+            BackendKind::Metal,
+            BackendKind::Xpu,
+            BackendKind::Vulkan,
+        ];
+        let (present, absent): (Vec<_>, Vec<_>) =
+            kinds.into_iter().partition(|&kind| crate::has_compiled_hal_driver(kind));
+        println!("HOST_MAPPING drivers tried: {present:?}; not in this process, stand-in tried: {absent:?}");
         for bytes in [1, 4096, 4097, 65537, 2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 9 * MIB + 3] {
             let counted = PinnedHostBuffer::huge_unpinned_bytes(bytes);
             let mut most = 0;
-            for kind in [
-                BackendKind::Cpu,
-                BackendKind::Cuda,
-                BackendKind::Rocm,
-                BackendKind::Metal,
-                BackendKind::Xpu,
-                BackendKind::Vulkan,
-            ] {
+            for kind in kinds {
                 crate::bind_thread_backend_kind(kind);
                 assert_eq!(PinnedHostBuffer::huge_unpinned_bytes(bytes), counted, "asked on {kind:?}");
                 let mapped = PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap().host_mapped_bytes();

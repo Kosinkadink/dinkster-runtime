@@ -3240,7 +3240,7 @@ impl ParkableStage for NextDiTFunControlEngine {
 
 const H3_HIDDEN: usize = 5376;
 /// Channels of a control latent, and of the largest hint: `[control, visibility, masked]`.
-const H3_CONTROL_CHANNELS: usize = 24;
+pub(crate) const H3_CONTROL_CHANNELS: usize = 24;
 const H3_HINT_CHANNELS: usize = 2 * H3_CONTROL_CHANNELS + 1;
 const H3_PATCH_DIM: usize = H3_HINT_CHANNELS * 4; // 196
 

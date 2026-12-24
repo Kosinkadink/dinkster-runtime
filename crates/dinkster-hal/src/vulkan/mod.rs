@@ -42,13 +42,6 @@ pub(crate) fn pinned_align() -> usize {
     PINNED_ALIGN
 }
 
-/// Bytes the driver's `host_alloc_huge_unpinned(bytes)` allocates: whole multiples of the
-/// alignment host memory is imported at.
-#[inline]
-pub(crate) fn host_huge_mapped_bytes(bytes: usize) -> usize {
-    bytes.max(4096).div_ceil(PINNED_ALIGN) * PINNED_ALIGN
-}
-
 #[inline]
 pub(crate) fn pinned_host_used_bytes() -> usize {
     PINNED_HOST_BYTES.load(Ordering::Relaxed)

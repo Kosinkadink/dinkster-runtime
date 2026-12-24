@@ -1,10 +1,11 @@
 use crate::{
-    assigned_backends, cstr_to_str, diffusion_handle, parse_window_spec, set_err, window_layers,
-    DkBackendHandle, DkDiffusionHandle,
+    assigned_backends, cstr_to_str, diffusion_handle, managed::conditioning_copied,
+    parse_window_spec, set_err, window_layers, DkBackendHandle, DkDiffusionHandle,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, FamilyMediaDescriptor};
 use dinkster_models::{
+    host_demand::{H3ControlSpec, WeightSpec},
     minimax_h3::{latent_pixel_starts, simple_sample_schedule, H3Keyframe, H3RefBlock, H3RefKind, VISUAL_COND_TIMESTEP},
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
@@ -79,6 +80,13 @@ pub struct DkH3Prompt {
     image_count: usize,
     audio: *const DkH3Audio,
     audio_count: usize,
+}
+
+/// Host bytes `conditioning` holds in the host pool for a prompt with `text` values of
+/// text rows: its copy of the rows. A prompt's tags, reference latents and frame guides
+/// are copied into plain vectors, which the pool does not count.
+pub(crate) fn prompt_host_bytes(text: usize) -> usize {
+    ConditioningBuffer::host_bytes(text)
 }
 
 unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<DiffusionConditioning> {
@@ -283,6 +291,13 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         );
         ensure!(cfg.is_finite(), "Invalid CFG");
         let spec = parse_window_spec(windows)?;
+        // Sequential windows continue from a carry instead of repeating initial noise.
+        let freenoise = spec
+            .temporal
+            .as_ref()
+            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
+            .map(|tm| (tm.context_length, tm.context_overlap));
+        let layers = window_layers(spec)?;
         let name = cstr_to_str(sampler)?;
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,
@@ -318,7 +333,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 "Invalid AV output buffer"
             );
         }
-        let mut slots = Vec::new();
+        let mut applied = Vec::new();
         if control_count != 0 {
             ensure!(!controls.is_null(), "Missing MiniMax control slots");
             for control in std::slice::from_raw_parts(controls, control_count) {
@@ -330,32 +345,50 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 if control.strength == 0.0 {
                     continue;
                 }
-                let shape = vec![control.channels, frames, height, width];
+                let shape = [control.channels, frames, height, width];
                 ensure!(
                     matches!(control.channels, 24 | 49) && !control.data.is_null()
                         && shape.iter().copied().try_fold(1usize, usize::checked_mul) == Some(control.len),
                     "Invalid MiniMax control hint"
                 );
-                let patch = cstr_to_str(control.checkpoint)?;
-                if let Some(grant) = &running {
-                    grant.authorize_attached(patch.as_ref())?;
-                }
-                let mut slot = ControlSlotSpec {
-                    ckpt_path: Some(patch.into()),
-                    hint_shape: shape,
-                    hint_f32: Some(ConditioningBuffer::shared(
-                        std::slice::from_raw_parts(control.data, control.len).to_vec(),
-                    )),
-                    ..Default::default()
-                };
-                slot.envelope.strength = control.strength;
-                slot.envelope.start_percent = control.start;
-                slot.envelope.end_percent = control.end;
-                slots.push(slot);
+                applied.push((cstr_to_str(control.checkpoint)?, control));
             }
         }
+        // The grant has to declare this way of sampling and every hint the call applies,
+        // for this video, before a hint is copied.
+        h.execution.ensure_within(running.as_ref(), |path| WeightSpec::H3Diffusion {
+            path,
+            adapters: Vec::new(),
+            controls: applied
+                .iter()
+                .map(|(patch, control)| H3ControlSpec {
+                    path: patch.into(),
+                    latent: [frames, height, width],
+                    channels: Some(control.channels),
+                })
+                .collect(),
+            windowed: !layers.is_empty(),
+        })?;
+        let mut slots = Vec::with_capacity(applied.len());
+        for (patch, control) in applied {
+            let mut slot = ControlSlotSpec {
+                ckpt_path: Some(patch.into()),
+                hint_shape: vec![control.channels, frames, height, width],
+                hint_f32: Some(ConditioningBuffer::shared(
+                    std::slice::from_raw_parts(control.data, control.len).to_vec(),
+                )),
+                ..Default::default()
+            };
+            slot.envelope.strength = control.strength;
+            slot.envelope.start_percent = control.start;
+            slot.envelope.end_percent = control.end;
+            slots.push(slot);
+        }
         let dim = h.engine.context_dim();
+        // The grant's admission counts each text copy until it is made, and again once
+        // this call lets it go. It counts the negative only when the sampler runs it.
         let mut pos = conditioning(positive, dim, seed)?;
+        let _positive = conditioning_copied(running.as_ref(), &pos);
         if guide_count != 0 {
             ensure!(!guides.is_null(), "Missing frame guides");
             let end = latent_pixel_starts(frames)[frames];
@@ -392,28 +425,19 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 seed,
             )?)
         };
+        let _negative = neg
+            .as_ref()
+            .filter(|_| runs_negative(cfg))
+            .and_then(|neg| conditioning_copied(running.as_ref(), neg));
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
             seed,
             guider.seed_mode,
             None,
         )?;
-        // Sequential windows continue from a carry instead of repeating initial noise.
-        if let Some(tm) = spec
-            .temporal
-            .as_ref()
-            .filter(|tm| tm.freenoise && spec.sequential_steps == 0)
-        {
+        if let Some((length, overlap)) = freenoise {
             for (stream, count, stride) in [(0, frames, height * width), (1, audio_frames, 1)] {
-                apply_freenoise(
-                    &mut noise[stream],
-                    count,
-                    stride,
-                    frames,
-                    tm.context_length,
-                    tm.context_overlap,
-                    seed,
-                )?;
+                apply_freenoise(&mut noise[stream], count, stride, frames, length, overlap, seed)?;
             }
         }
         let mut visual_input = Vec::new();
@@ -453,7 +477,6 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
                 secondary_lanes: 64,
             });
         }
-        let layers = window_layers(spec)?;
         let (mode, granted) = dinkster_models::unified::preferred_sequence_split(
             MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?,
             granted,
@@ -497,6 +520,58 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         Err(e) => {
             set_err(&e);
             -1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes counted for a prompt are the bytes the host pool holds once the prompt
+    /// is imported, with and without tags, a picture and an audio clip to go with it.
+    #[test]
+    fn a_prompt_is_counted_at_what_its_import_holds_in_the_host_pool() {
+        let _turn = dinkster_hal::device_test_guard();
+        let pool = dinkster_hal::HostRamPool::global();
+        const WIDTH: usize = 8;
+        let picture = vec![0.5f32; 24 * 2 * 3];
+        let images = [DkH3Image {
+            data: picture.as_ptr(),
+            len: picture.len(),
+            height: 2,
+            width: 3,
+            ticks: 1,
+            prune_ratio: 0.0,
+        }];
+        let clip = vec![0.5f32; 64 * 5];
+        let audio = [DkH3Audio { data: clip.as_ptr(), len: clip.len() }];
+        for (rows, with_references) in [(1, false), (3, false), (77, true)] {
+            let (text, tags) = (vec![0.5f32; rows * WIDTH], vec![1u8; rows]);
+            let none = std::ptr::null::<u8>();
+            let prompt = DkH3Prompt {
+                data: text.as_ptr(),
+                len: text.len(),
+                tags: if with_references { tags.as_ptr() } else { none.cast() },
+                tag_count: if with_references { rows } else { 0 },
+                images: if with_references { images.as_ptr() } else { none.cast() },
+                image_count: usize::from(with_references),
+                audio: if with_references { audio.as_ptr() } else { none.cast() },
+                audio_count: usize::from(with_references),
+            };
+            let before = pool.held_bytes();
+            let imported = unsafe { conditioning(&prompt, WIDTH, 7) }.unwrap();
+            let held = pool.held_bytes() - before;
+            assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
+            assert_eq!(held, 4 * rows * WIDTH);
+            // The buffers the admission is told of are all of them.
+            let told: usize = imported
+                .host_buffers()
+                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
+                .sum();
+            assert_eq!(told, held);
+            drop(imported);
+            assert_eq!(pool.held_bytes(), before);
         }
     }
 }
