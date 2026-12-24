@@ -1952,7 +1952,7 @@ mod vulkan_vtable {
             return -1;
         }
         let align = vulkan::pinned_align();
-        let mapped = vulkan::host_huge_mapped_bytes(bytes);
+        let mapped = crate::vulkan_host_huge_mapped_bytes(bytes);
         let Ok(layout) = Layout::from_size_align(mapped, align) else {
             return -1;
         };

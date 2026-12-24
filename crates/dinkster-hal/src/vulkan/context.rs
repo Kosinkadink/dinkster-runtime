@@ -15,9 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 pub const GRANULARITY: usize = 2 << 20;
 /// Staging buffers kept for reuse after their copies retire.
 const STAGING_POOL_MAX_BYTES: usize = 256 << 20;
-/// Alignment and size rounding of pinned host allocations, a multiple of every driver's
-/// `minImportedHostPointerAlignment`.
-pub const PINNED_ALIGN: usize = 64 << 10;
+/// Alignment and size rounding of pinned host allocations.
+pub const PINNED_ALIGN: usize = crate::VULKAN_PINNED_ALIGN;
 /// Maximum size of a single `VK_EXT_external_memory_host` `VkBuffer` slice so multi-gigabyte
 /// `PinnedHostBuffer` allocations never exceed 32-bit `maxBufferSize` limits on RADV/ANV.
 const HOST_IMPORT_SLICE_BYTES: usize = 1 << 30;
