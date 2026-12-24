@@ -178,10 +178,11 @@ impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
     /// offered devices, so the first device without room ends the group.
     ///
     /// A rank has room when it is granted as much as rank zero, or enough to hold the
-    /// whole model. The selection knows the model's size but not the working memory of
-    /// the sample, so it cannot tell what a smaller grant can run: on two 96 GiB cards a
-    /// second rank granted a quarter of MiniMax-H3 ran split CFG as fast as a whole one,
-    /// was refused memory under Ring attention, and at a tenth could not load.
+    /// whole model. The selection knows the model's size but not the working memory or
+    /// the step time of the sample, so it cannot tell what a smaller grant can run.
+    /// Measured on two 96 GiB cards, a second rank granted less ran split CFG slower
+    /// than one device for Flux.1, was refused memory under Ring attention for
+    /// MiniMax-H3, or could not load.
     fn roomy(&self) -> usize {
         let Some(budgets) = self.budgets else {
             return self.group;
