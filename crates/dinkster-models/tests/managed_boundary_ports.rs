@@ -309,8 +309,15 @@ mod managed {
         let declaration = match declares {
             Declares::Resources => Some(SyntheticPort::declaration()),
             Declares::Nothing => None,
-        }
-        .context("The family states what it holds")?;
+            // The runtime has no function that takes a checkpoint's layout beside what
+            // its family states, so the layout goes nowhere.
+            Declares::NoHostWeights { layout: _ } => Some(Declaration {
+                host_weights: Declared::Absent("this port keeps no weights on the host"),
+                ..SyntheticPort::declaration()
+            }),
+        };
+        dinkster_models::managed::verify_declaration("synthetic port", declaration.as_ref())?;
+        let declaration = declaration.context("The family states what it holds")?;
         let model = build()?;
         verify_declarations(&*model, &declaration)?;
         Ok(model)
