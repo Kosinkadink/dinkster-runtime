@@ -17,9 +17,10 @@
 //! own grant, in whatever order they bind and call. The call holds its grant from the
 //! moment it is checked until it returns, and `dk_managed_grant_close` waits for the
 //! calls running under the grant, so a grant cannot close under a call or be replaced
-//! under one. A call that closes its own grant from a callback is not waited for by the
-//! thread it runs on: the grant refuses new work at once and ends when that call
-//! returns. Destroying, parking and reading the sizes of a model need no grant.
+//! under one. A close made from inside a managed call, in a callback or a cancellation
+//! probe, waits for nothing: the grant refuses new work at once and ends when its last
+//! call returns, and a close made from outside waits for that. Destroying, parking and
+//! reading the sizes of a model need no grant.
 //!
 //! A diffusion handle keeps its engine where only a call it has started reaches it
 //! (`dinkster_models::managed::Managed`), so an export that starts no call on a managed
@@ -85,12 +86,45 @@ fn live(grant: u64) -> Result<Arc<Grant>> {
     })
 }
 
+/// Takes a grant that has ended out of the registry, which releases its admission: the
+/// calls that ran under it found the admission here until they returned. The grant is
+/// let go with the registry held, so whoever asks next finds the admission released.
+fn release_ended(core: &Arc<ManagedGrant>) {
+    let mut grants = grants().lock().unwrap();
+    if core.has_ended() {
+        grants.retain(|_, grant| !Arc::ptr_eq(&grant.core, core));
+    }
+}
+
+/// A call running under a grant of the registry. A grant that was closed while the call
+/// ran ends when its last call returns, and leaves the registry then.
+pub(crate) struct Call(Option<Running>);
+
+impl std::ops::Deref for Call {
+    type Target = Running;
+
+    fn deref(&self) -> &Running {
+        self.0.as_ref().expect("a call runs until it is dropped")
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if let Some(running) = self.0.take() {
+            let core = Arc::clone(running.grant());
+            drop(running);
+            release_ended(&core);
+        }
+    }
+}
+
 /// Starts a call under the grant numbered `grant`, which has to be live. The grant stays
 /// open, with its admission and devices, until the call returns.
-fn run(grant: u64) -> Result<Running> {
-    live(grant)?.core.run().with_context(|| {
+fn run(grant: u64) -> Result<Call> {
+    let running = live(grant)?.core.run().with_context(|| {
         format!("Managed grant {grant} is not live: it was closed or never opened")
-    })
+    })?;
+    Ok(Call(Some(running)))
 }
 
 pub(crate) const NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL: &str =
@@ -128,7 +162,7 @@ impl Default for Execution {
 /// A sampling call on a handle that keeps its engine in `Execution`: the engine for as
 /// long as the call runs, and the grant the call runs under.
 pub(crate) struct Sampling<'a, T> {
-    pub(crate) running: Option<Running>,
+    pub(crate) running: Option<Call>,
     pub(crate) engine: &'a mut T,
     weights: Option<(&'static str, PathBuf)>,
 }
@@ -149,14 +183,15 @@ impl<T> Bound<T> {
     /// binding of its own. It is refused when its thread bound none and when the grant
     /// it bound has closed, whatever other grants are live on the device or bound by
     /// other threads.
-    fn begin(&self) -> Result<Running> {
+    fn begin(&self) -> Result<Call> {
         let grant = self.bound.lock().unwrap().remove(&thread::current().id()).context(
             "This model runs under managed execution: no grant was bound to it for a call on \
              this thread",
         )?;
-        grant.upgrade().and_then(|grant| grant.run().ok()).context(
+        let running = grant.upgrade().and_then(|grant| grant.run().ok()).context(
             "This model runs under managed execution and the grant bound to it has closed",
-        )
+        )?;
+        Ok(Call(Some(running)))
     }
 }
 
@@ -175,7 +210,7 @@ impl<T> Execution<T> {
     /// handle's model is loaded on. A handle the ungranted API loaded gets `None`: its
     /// backend was never given to managed execution, and its call starts only while no
     /// managed call is open (`direct`).
-    pub(crate) fn run(&self) -> Result<Option<Running>> {
+    pub(crate) fn run(&self) -> Result<Option<Call>> {
         match &self.0 {
             Kept::Ungranted(_) => {
                 Self::direct()?;
@@ -215,7 +250,7 @@ impl<T> Execution<T> {
     /// API loaded has no declaration to stay within.
     pub(crate) fn ensure_within(
         &self,
-        running: Option<&Running>,
+        running: Option<&Call>,
         used: impl FnOnce(PathBuf) -> WeightSpec,
     ) -> Result<()> {
         if let (Some(running), Kept::Managed(bound)) = (running, &self.0) {
@@ -230,7 +265,7 @@ impl<T> Execution<T> {
     pub(crate) fn run_within(
         &self,
         used: impl FnOnce(PathBuf) -> WeightSpec,
-    ) -> Result<Option<Running>> {
+    ) -> Result<Option<Call>> {
         let running = self.run()?;
         self.ensure_within(running.as_ref(), used)?;
         Ok(running)
@@ -291,7 +326,7 @@ impl<T> Execution<T> {
         path: &str,
         backend: &Arc<CudaBackend>,
         kind: Kind,
-    ) -> Result<Option<Running>> {
+    ) -> Result<Option<Call>> {
         let running = self.run()?;
         if let Some(running) = &running {
             running.authorize(role, path.as_ref(), std::slice::from_ref(backend), kind)?;
@@ -299,11 +334,11 @@ impl<T> Execution<T> {
         Ok(running)
     }
 
-    pub(crate) fn run_vision_tower(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<Option<Running>> {
+    pub(crate) fn run_vision_tower(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<Option<Call>> {
         self.run_part("a Qwen3-VL vision tower", path, backend, is_qwen3vl_vision)
     }
 
-    pub(crate) fn run_frame_encoder(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<Option<Running>> {
+    pub(crate) fn run_frame_encoder(&self, path: &str, backend: &Arc<CudaBackend>) -> Result<Option<Call>> {
         self.run_part("a MiniMax H3 frame encoder", path, backend, is_h3_frame_encoder)
     }
 }
@@ -466,21 +501,21 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
 
 /// Closes a grant: its number is refused from then on, and once the calls running under
 /// it have returned its devices take no model memory for it and its admission is
-/// released. This waits for those calls. Closing a number that is not live does nothing.
+/// released. This waits for that, also when the grant was closed before and calls are
+/// still running under it. Closing a number that is not registered does nothing.
 ///
-/// A call may close its own grant from a callback it makes on the thread that started
-/// it, such as a progress callback. That thread cannot wait for its own call, so this
-/// then returns once the calls other threads started have returned: the number is
-/// refused from that moment, and the devices and the admission are released when the
-/// call that closed it returns. A cancellation probe may run on another thread and must
-/// not close the grant of the call that asks it.
+/// A close made from inside a managed call does not wait: in a callback of a call the
+/// calling thread started, such as a progress callback, or in a cancellation probe,
+/// which a rank asks on its own thread. Such a close could be waiting for the call it
+/// is made in, or for a call that waits for it. The number is refused from that moment,
+/// and the devices and the admission are released when the last call under the grant
+/// returns.
 #[no_mangle]
 pub extern "C" fn dk_managed_grant_close(grant: u64) {
-    let closing = grants().lock().unwrap().get(&grant).cloned();
-    if let Some(closing) = closing {
-        // The calls running under it find its admission here until they have returned.
-        closing.core.when_closed(move || drop(grants().lock().unwrap().remove(&grant)));
-        closing.core.close();
+    let core = grants().lock().unwrap().get(&grant).map(|held| Arc::clone(&held.core));
+    if let Some(core) = core {
+        core.close();
+        release_ended(&core);
     }
 }
 
@@ -491,7 +526,7 @@ pub extern "C" fn dk_managed_grant_close(grant: u64) {
 /// next sample under the grant finds the room for its own. A call on a handle the
 /// ungranted API loaded has no admission to tell and gets `None`.
 pub(crate) fn conditioning_copied(
-    running: Option<&Running>,
+    running: Option<&Call>,
     stream: &DiffusionConditioning,
 ) -> Option<CopiedInputs> {
     let grant = granted(running?)?;
@@ -507,7 +542,7 @@ pub(crate) fn conditioning_copied(
 /// result is dropped, as `DkHostAdmission::hints_copied` has it. A call on a handle the
 /// ungranted API loaded has no admission to tell and gets `None`.
 pub(crate) fn hints_copied(
-    running: Option<&Running>,
+    running: Option<&Call>,
     hints: &[Arc<dyn HostCopy>],
 ) -> Option<CopiedInputs> {
     Some(granted(running?)?.admission.hints_copied(hints))
@@ -515,7 +550,7 @@ pub(crate) fn hints_copied(
 
 /// The grant a call runs under, with its admission. It is found for as long as the call
 /// runs, also while the grant is being closed.
-fn granted(running: &Running) -> Option<Arc<Grant>> {
+fn granted(running: &Call) -> Option<Arc<Grant>> {
     let grants = grants().lock().unwrap();
     grants.values().find(|grant| Arc::ptr_eq(&grant.core, running.grant())).cloned()
 }
@@ -528,7 +563,7 @@ fn granted(running: &Running) -> Option<Arc<Grant>> {
 /// call declared no conditioning. A call on a handle the ungranted API loaded has no
 /// declaration to keep to.
 pub(crate) fn ensure_declared_conditioning(
-    running: Option<&Running>,
+    running: Option<&Call>,
     handed: &[ConditioningStream],
 ) -> Result<()> {
     let Some(running) = running else { return Ok(()) };
@@ -890,12 +925,12 @@ mod tests {
     }
 
     /// Binds `grant` and starts the call it was bound for.
-    fn run_under(handle: &Execution, grant: &Arc<ManagedGrant>) -> Result<Option<Running>> {
+    fn run_under(handle: &Execution, grant: &Arc<ManagedGrant>) -> Result<Option<Call>> {
         handle.bind(grant)?;
         handle.run()
     }
 
-    fn refusal(run: Result<Option<Running>>) -> String {
+    fn refusal(run: Result<Option<Call>>) -> String {
         run.map(drop).unwrap_err().to_string()
     }
 
@@ -1045,32 +1080,97 @@ mod tests {
         });
     }
 
-    /// The same through the exports. A grant closed from inside its own call is refused
-    /// by number at once, and its admission is still found for the call that is running
-    /// and is released when that call returns.
+    /// The same through `dk_managed_grant_close`, on grants put in the registry with an
+    /// admission of 299 bytes and a device. A grant closed from inside its own call is
+    /// refused by number at once and keeps its device and its admission, which the call
+    /// still finds. Another thread that closes the number then waits: it returns when
+    /// the call has, with the device released, the admission released and the number
+    /// out of the registry. A cancellation probe that a rank asks on its own thread
+    /// closes the grant of the call it works for without waiting for that call, which
+    /// is waiting for the rank.
     #[test]
-    fn a_grant_closed_from_inside_its_call_keeps_its_admission_until_the_call_returns() {
+    fn a_grant_closed_by_number_from_inside_its_call_is_released_when_the_call_returns() {
+        static PROBED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn close_probed() -> bool {
+            dk_managed_grant_close(PROBED.load(Ordering::Relaxed));
+            true
+        }
         let _device = dinkster_hal::device_test_guard();
         returns(|| {
-            let spec = std::ffi::CString::new(r#"{"weights": []}"#).unwrap();
-            let none = std::ptr::null();
-            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
-            assert_ne!(number, 0);
+            let pool = dinkster_hal::HostRamPool::global();
+            let before = pool.required_bytes();
+            let backend = CudaBackend::new(BUDGET).unwrap();
             let registered = |number| grants().lock().unwrap().contains_key(&number);
+            // Whether the number is registered, the bytes its admission still counts and
+            // whether the device is still a grant's.
+            let held = {
+                let backend = backend.clone();
+                move |number| (registered(number), pool.required_bytes() - before, backend.has_live_grant())
+            };
+            let register = |number: u64| {
+                let demand = HostDemand { hints: 292, ..Default::default() };
+                let (admission, _) = admit_demand(&demand, 1, 7, Vec::new(), Vec::new()).unwrap();
+                let core = Arc::new(ManagedGrant::new(Vec::new(), 1));
+                core.assign_device(&backend).unwrap();
+                let grant = Grant { core, admission, streams: Vec::new() };
+                grants().lock().unwrap().insert(number, Arc::new(grant));
+            };
+            let refused = |number| run(number).map(drop).unwrap_err().to_string();
 
-            let running = run(number).unwrap();
+            let number = u64::MAX - 23_740;
+            register(number);
+            let call = run(number).unwrap();
             dk_managed_grant_close(number);
-            let closed = run(number).map(drop).unwrap_err().to_string();
-            assert!(closed.contains("is not live"), "{closed}");
-            assert!(dinkster_hal::managed_call_open());
-            assert!(granted(&running).is_some() && registered(number));
-            drop(running);
-            assert!(!registered(number));
+            assert!(refused(number).contains("is not live"));
+            assert!(granted(&call).is_some());
+            assert_eq!(held(number), (true, 299, true));
+            // A close from outside the call waits for it, although the grant is closed.
+            let (closed, close_returned) = mpsc::channel();
+            let outside = {
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    dk_managed_grant_close(number);
+                    closed.send(held(number)).unwrap();
+                })
+            };
+            assert!(
+                close_returned.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a close from outside returned while a call of the grant was running"
+            );
+            assert_eq!(held(number), (true, 299, true));
+            drop(call);
+            let after = close_returned.recv_timeout(Duration::from_secs(20));
+            assert_eq!(after, Ok((false, 0, false)), "what the close from outside found when it returned");
+            outside.join().unwrap();
+
+            // A rank of a call asks the call's cancellation probe, which closes the grant.
+            let number = number + 1;
+            register(number);
+            PROBED.store(number, Ordering::Relaxed);
+            let call = run(number).unwrap();
+            let (asked, rank_returned) = mpsc::channel();
+            let rank = {
+                let backend = backend.clone();
+                std::thread::spawn(move || {
+                    let cancelled = dinkster_hal::with_cancel_probe(Some(close_probed), || {
+                        backend.check_cancelled().is_err()
+                    });
+                    asked.send(cancelled).unwrap();
+                })
+            };
+            // The call waits for its rank, as a sample does.
+            let cancelled = rank_returned.recv_timeout(Duration::from_secs(20));
+            assert_eq!(cancelled, Ok(true), "the probe's close waited for the call that waits for it");
+            rank.join().unwrap();
+            assert!(refused(number).contains("is not live"));
+            assert_eq!(held(number), (true, 299, true));
+            drop(call);
+            assert_eq!(held(number), (false, 0, false));
 
             // A grant no call runs under is released by the close itself.
-            let idle = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
-            dk_managed_grant_close(idle);
-            assert!(!registered(idle));
+            register(number + 1);
+            dk_managed_grant_close(number + 1);
+            assert_eq!(held(number + 1), (false, 0, false));
         });
     }
 

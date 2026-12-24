@@ -660,47 +660,92 @@ fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
     assert!(scratch(&device).is_err());
 }
 
-/// A call that closes its own grant, from a callback on the thread it runs on, cannot be
-/// waited for by that thread. The close still waits for the calls other threads started
-/// under the grant, and the grant ends, with its device, when the closing thread's own
-/// call returns.
+/// A close made from inside a managed call waits for nothing: the call it is made in
+/// could never return to it. The grant refuses new work from that moment and ends, with
+/// its device, when the last call under it returns. A close from outside waits for that
+/// end, also when the grant was closed before it asked.
 #[test]
-fn a_grant_closed_from_inside_one_of_its_calls_waits_for_the_others_and_ends_with_its_own() {
+fn a_close_from_inside_a_call_waits_for_nothing_and_one_from_outside_waits_for_the_end() {
     let _device = dinkster_hal::device_test_guard();
     let device = backend();
     let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
     grant.assign_device(&device).unwrap();
     let elsewhere = grant.run().unwrap();
 
-    let (started, has_started) = mpsc::channel();
-    let (closed, waited) = mpsc::channel();
-    let (finish, finishing) = mpsc::channel::<()>();
+    // A call closes its own grant while a call another thread started runs under it too.
+    let (closed_inside, inside) = mpsc::channel();
+    let (leave, may_leave) = mpsc::channel::<()>();
     let caller = {
         let (grant, device) = (Arc::clone(&grant), Arc::clone(&device));
         std::thread::spawn(move || {
             let own = grant.run().unwrap();
-            started.send(()).unwrap();
             grant.close();
-            // It returned with this thread's call still running under the grant.
-            let held = (device.has_live_grant(), grant.run().is_err());
-            closed.send(held).unwrap();
-            finishing.recv().unwrap();
+            let found = (grant.run().is_err(), grant.has_ended(), device.has_live_grant());
+            closed_inside.send(found).unwrap();
+            may_leave.recv().unwrap();
             drop(own);
-            device.has_live_grant()
         })
     };
-    has_started.recv().unwrap();
-    while grant.is_live() {
-        std::thread::yield_now();
-    }
-    // The close waits for the call this thread started.
-    assert!(waited.recv_timeout(Duration::from_millis(50)).is_err());
-    drop(elsewhere);
-    assert_eq!(waited.recv_timeout(Duration::from_secs(30)).unwrap(), (true, true));
+    let found = inside.recv_timeout(Duration::from_secs(20)).expect("the close waits for a call");
+    assert_eq!(found, (true, false, true), "starts nothing, has not ended, keeps its device");
+
+    // A thread that is in no call closes the grant that is already closed.
+    let (closed, outside) = mpsc::channel();
+    let closing = {
+        let (grant, device) = (Arc::clone(&grant), Arc::clone(&device));
+        std::thread::spawn(move || {
+            grant.close();
+            closed.send((grant.has_ended(), device.has_live_grant())).unwrap();
+        })
+    };
+    assert!(outside.recv_timeout(Duration::from_millis(50)).is_err());
+    leave.send(()).unwrap();
+    caller.join().unwrap();
+    // The call that closed it has returned and the other still runs.
+    assert!(outside.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(device.has_live_grant() && !grant.has_ended());
     drop(scratch(&device).unwrap());
-    finish.send(()).unwrap();
-    assert!(!caller.join().unwrap(), "the grant outlived its last call");
+    drop(elsewhere);
+    assert_eq!(outside.recv_timeout(Duration::from_secs(20)), Ok((true, false)));
+    closing.join().unwrap();
     assert!(scratch(&device).is_err());
+}
+
+/// Two calls on two threads that each close the other's grant from inside do not wait
+/// for each other: both closes return while both calls run, and each grant ends when
+/// its call returns.
+#[test]
+fn calls_that_close_each_others_grants_from_inside_do_not_wait_for_each_other() {
+    let _device = dinkster_hal::device_test_guard();
+    let grants = [(); 2].map(|_| Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1)));
+    let both_run = Arc::new(std::sync::Barrier::new(2));
+    let (closed, returned) = mpsc::channel();
+    let calls: Vec<_> = [(0, 1), (1, 0)]
+        .into_iter()
+        .map(|(own, other)| {
+            let (own, other) = (Arc::clone(&grants[own]), Arc::clone(&grants[other]));
+            let (both_run, closed) = (Arc::clone(&both_run), closed.clone());
+            let (leave, may_leave) = mpsc::channel::<()>();
+            let call = std::thread::spawn(move || {
+                let running = own.run().unwrap();
+                both_run.wait();
+                other.close();
+                closed.send(()).unwrap();
+                may_leave.recv().unwrap();
+                drop(running);
+            });
+            (call, leave)
+        })
+        .collect();
+    for _ in 0..2 {
+        returned.recv_timeout(Duration::from_secs(20)).expect("the two closes wait for each other");
+    }
+    assert!(grants.iter().all(|grant| !grant.is_live() && !grant.has_ended()));
+    for (call, leave) in calls {
+        leave.send(()).unwrap();
+        call.join().unwrap();
+    }
+    assert!(grants.iter().all(|grant| grant.has_ended()));
 }
 
 #[test]

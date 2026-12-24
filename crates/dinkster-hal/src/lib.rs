@@ -40,6 +40,26 @@ thread_local! {
     // callback belongs to this call and its scoped ranks, never to the device.
     static CANCEL_PROBE: std::cell::Cell<Option<extern "C" fn() -> bool>> =
         const { std::cell::Cell::new(None) };
+    // Whether this thread is asking a call's cancellation check now.
+    static IN_CANCEL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is inside the cancellation check of a call, which a rank
+/// asks on its own thread while the thread that started the call waits for the rank.
+/// What the check does there must not wait for that call.
+pub fn in_cancel_probe() -> bool {
+    IN_CANCEL_PROBE.get()
+}
+
+fn ask_cancel_probe(cancelled: extern "C" fn() -> bool) -> bool {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_CANCEL_PROBE.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_CANCEL_PROBE.replace(true));
+    cancelled()
 }
 
 pub fn with_cancel_probe<T>(probe: Option<extern "C" fn() -> bool>, run: impl FnOnce() -> T) -> T {
@@ -952,7 +972,7 @@ impl CudaBackend {
     pub fn check_cancelled(&self) -> Result<()> {
         if !self.capturing_graph.load(Ordering::Relaxed)
             && (self.cancel_tripped.load(Ordering::Relaxed)
-                || CANCEL_PROBE.get().is_some_and(|cancelled| cancelled()))
+                || CANCEL_PROBE.get().is_some_and(ask_cancel_probe))
         {
             let _ = self.sync_all();
             return Err(RequestCancelledError.into());
