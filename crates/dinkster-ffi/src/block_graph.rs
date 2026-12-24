@@ -102,6 +102,7 @@ pub unsafe extern "C" fn dk_block_graph_run(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        crate::ensure_no_managed_call(crate::Ungranted::Call)?;
         let Some(handle) = h.as_mut() else {
             bail!("Null DkBlockGraphHandle");
         };

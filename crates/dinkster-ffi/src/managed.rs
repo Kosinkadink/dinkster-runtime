@@ -75,7 +75,7 @@ fn run(grant: u64) -> Result<Running> {
     })
 }
 
-const NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL: &str =
+pub(crate) const NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL: &str =
     "This process is under managed execution while a managed call is open: this call carries no grant";
 
 /// The kind of weights a managed load expects its grant to have declared.

@@ -105,11 +105,27 @@ unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Ar
 const NO_GRANT_IN_A_MANAGED_CALL: &str =
     "This process is under managed execution while a managed call is open: this load carries no grant";
 
-/// Refuses a load that is handed no backend to claim while a managed call is open in the
-/// process: one that opens backends of its own, or one that adds weights to an engine
-/// already loaded without a grant. It asks here before it opens a backend or reads a file.
-fn ensure_no_managed_call() -> Result<()> {
-    ensure!(!dinkster_hal::managed_call_open(), "{NO_GRANT_IN_A_MANAGED_CALL}");
+/// What an export that carries no grant and is handed no backend to claim would start.
+#[derive(Clone, Copy)]
+pub(crate) enum Ungranted {
+    /// A load that opens backends of its own, or reads weights onto an engine that was
+    /// loaded without a grant.
+    Load,
+    /// New work on an engine that was loaded without a grant: a pass, an encode, a
+    /// decode, a generation, or bringing its weights back to the device.
+    Call,
+}
+
+/// Refuses `starts` while a managed call is open in the process: what it would take, no
+/// grant counted. An export asks here before it opens a backend, reads a file or touches
+/// its engine. Work that was running when the managed call opened goes on, and freeing
+/// an engine, parking it and reading its sizes are never refused.
+pub(crate) fn ensure_no_managed_call(starts: Ungranted) -> Result<()> {
+    let refusal = match starts {
+        Ungranted::Load => NO_GRANT_IN_A_MANAGED_CALL,
+        Ungranted::Call => managed::NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL,
+    };
+    ensure!(!dinkster_hal::managed_call_open(), "{refusal}");
     Ok(())
 }
 
@@ -945,6 +961,7 @@ pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
     ts_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkH3EngineHandle");
         }
@@ -971,6 +988,7 @@ pub unsafe extern "C" fn dk_h3_refine_text(
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text");
         }
@@ -1099,6 +1117,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || refined_bf16_ptr.is_null()
             || token_tags_ptr.is_null()
@@ -1281,6 +1300,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || refined_bf16_ptr.is_null()
             || token_tags_ptr.is_null()
@@ -1488,6 +1508,10 @@ pub unsafe extern "C" fn dk_ltx2_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped: *mut usize,
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     if h.is_null() {
         return -1;
     }
@@ -1519,6 +1543,10 @@ pub unsafe extern "C" fn dk_ltx2_prehoist_sigmas(
     sigmas_ptr: *const f32,
     sigmas_len: usize,
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     if h.is_null() || sigmas_ptr.is_null() || sigmas_len == 0 {
         return 0;
     }
@@ -1537,6 +1565,7 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text(
     out_s_conn: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || raw_ctx_f32_ptr.is_null()
             || out_v_bf16_u8.is_null()
@@ -1620,6 +1649,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || v_ctx_bf16_ptr.is_null()
             || vx_f32_ptr.is_null()
@@ -1692,6 +1722,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || v_ctx_bf16_ptr.is_null()
             || vx_dev_ptr.is_null()
@@ -1774,6 +1805,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || num_lanes == 0
             || v_ctx_bf16_ptrs.is_null()
@@ -2092,6 +2124,10 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     dk_llm_generate_with_penalties(
         h, prompt_ids_ptr, prompt_len, max_new_tokens, do_sample, temperature, top_k, top_p,
         seed, out_gen_ids_ptr, out_metrics_f64_8, 0.0, 1.0, 0.0,
@@ -2117,6 +2153,7 @@ pub unsafe extern "C" fn dk_llm_generate_with_penalties(
     presence_penalty: f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
             bail!("Null pointer passed to dk_llm_generate");
         }
@@ -2234,7 +2271,7 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
 ) -> i32 {
     let res = (|| -> Result<()> {
         // The motion module loads onto the UNet's backend without a grant.
-        ensure_no_managed_call()?;
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
         }
@@ -2313,6 +2350,7 @@ pub unsafe extern "C" fn dk_unet_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2545,6 +2583,7 @@ pub unsafe extern "C" fn dk_flux_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2661,6 +2700,7 @@ pub unsafe extern "C" fn dk_wan_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2730,7 +2770,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
         ) -> i32 {
             let res = (|| -> Result<()> {
                 // The adapters load onto the engine's backend without a grant.
-                ensure_no_managed_call()?;
+                ensure_no_managed_call(Ungranted::Load)?;
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
@@ -2885,6 +2925,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             out_mapped_bytes: *mut usize,
         ) -> i32 {
             let res = (|| -> Result<()> {
+                ensure_no_managed_call(Ungranted::Call)?;
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
@@ -2957,7 +2998,7 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
 ) -> i32 {
     let res = (|| -> Result<()> {
         // The adapters load onto the engine's backend without a grant.
-        ensure_no_managed_call()?;
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null engine handle");
         }
@@ -2982,6 +3023,8 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_clear_static_lora_merge(h: *mut DkH3EngineHandle) -> i32 {
     let res = (|| -> Result<()> {
+        // The engine reads its weights back from its checkpoint, without a grant.
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null engine handle");
         }
@@ -3110,7 +3153,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
     max_prefill_len: usize,
 ) -> *mut DkMgpuLlmHandle {
     let res = (|| -> Result<DkMgpuLlmHandle> {
-        ensure_no_managed_call()?;
+        ensure_no_managed_call(Ungranted::Load)?;
         let mode_s = if mode_cstr.is_null() {
             "tp"
         } else {
@@ -3163,6 +3206,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_generate(
     out_metrics_f64: *mut f64, // [6]: [prefill_ms, decode_ms, total_ms, prefill_tps, decode_tps, eff_gbps]
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_ids_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_llm_generate");
         }
@@ -3210,7 +3254,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    flux_handle(ensure_no_managed_call().and_then(|()| {
+    flux_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
         FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
@@ -3295,6 +3339,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_flux_forward_f32");
         }
@@ -3365,7 +3410,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    wan_handle(ensure_no_managed_call().and_then(|()| {
+    wan_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
         UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
@@ -3464,6 +3509,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_wan_forward_f32");
         }
@@ -4431,6 +4477,7 @@ pub unsafe extern "C" fn dk_nextdit_forward_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev.is_null()
             || timesteps_ptr.is_null()
@@ -4501,6 +4548,7 @@ pub unsafe extern "C" fn dk_nextdit_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkNextDiTEngineHandle");
         }
@@ -4572,6 +4620,7 @@ pub unsafe extern "C" fn dk_qwen_image_forward_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev.is_null()
             || timesteps_ptr.is_null()
@@ -4640,6 +4689,7 @@ pub unsafe extern "C" fn dk_qwen_image_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkQwenImageEngineHandle");
         }
@@ -4726,6 +4776,7 @@ pub unsafe extern "C" fn dk_wan_vae_decode_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || z_dev.is_null() || out_dev.is_null() {
             bail!("Null pointer in dk_wan_vae_decode_device");
         }
@@ -4762,6 +4813,7 @@ pub unsafe extern "C" fn dk_wan_vae_encode_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_dev.is_null() || out_mu_dev.is_null() {
             bail!("Null pointer in dk_wan_vae_encode_device");
         }
@@ -4815,6 +4867,7 @@ pub unsafe extern "C" fn dk_wan_vae_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkWanVaeEngineHandle");
         }
@@ -4891,6 +4944,7 @@ pub unsafe extern "C" fn dk_clip_text_encode_ids(
     out_proj_pooled_f32: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() {
             bail!("Null pointer in dk_clip_text_encode_ids");
         }
@@ -4964,6 +5018,7 @@ pub unsafe extern "C" fn dk_clip_text_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkClipTextEngineHandle");
         }
@@ -5037,6 +5092,7 @@ pub unsafe extern "C" fn dk_t5_encoder_encode_ids(
     out_hidden_f32: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() || out_hidden_f32.is_null() {
             bail!("Null pointer in dk_t5_encoder_encode_ids");
         }
@@ -5089,6 +5145,7 @@ pub unsafe extern "C" fn dk_t5_encoder_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkT5EncoderEngineHandle");
         }
@@ -5501,6 +5558,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_with_ctx(
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || ctx_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text_with_ctx");
         }
@@ -5546,6 +5604,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_with_ctx(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || ctx_h.is_null()
             || refined_bf16_ptr.is_null()
