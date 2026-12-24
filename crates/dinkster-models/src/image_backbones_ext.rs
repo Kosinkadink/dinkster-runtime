@@ -3075,9 +3075,6 @@ impl ParkableStage for AuraFlowEngine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         self.warmed_sigs.clear();
         let mut freed = 0usize;
@@ -4476,9 +4473,6 @@ impl ParkableStage for SanaImageEngine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {

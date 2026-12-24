@@ -4011,9 +4011,11 @@ class _EngineResidency:
         self._resident_bytes = 0
 
     def loaded_size(self) -> int:
-        if getattr(self.engine, "is_parked", False):
-            return 0
+        # A parked engine can still hold weights a park left on its device, so what it has
+        # mapped is asked for where the engine can say. One that cannot holds nothing parked.
         mapped = getattr(self.engine, "mapped_vmm_bytes", None)
+        if mapped is None and getattr(self.engine, "is_parked", False):
+            return 0
         held = int(self.engine.backend.allocated_vmm_bytes) if mapped is None else int(mapped)
         self._resident_bytes = max(self._resident_bytes, held)
         return held
@@ -4614,8 +4616,8 @@ def patch_dinkster_model(
     def _park_engine_for_stock_model(device: Any) -> None:
         """The engine computes nothing while the stock model runs, so it holds no device memory
         beside it, and ComfyUI's loader is made to see the memory that frees."""
-        if hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
-            engine.park_to_host()
+        # A parked engine is asked too: an earlier park may have left weights on the device.
+        if hasattr(engine, "park_to_host") and engine.park_to_host() > 0:
             _aimdo_read_free_memory_again(device)
 
     def _stock_forward(executor: Any, *args: Any, **kwargs: Any) -> Any:

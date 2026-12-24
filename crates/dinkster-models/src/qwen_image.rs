@@ -2243,9 +2243,6 @@ impl ParkableStage for QwenImageEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.warmed_sigs.clear();

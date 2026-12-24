@@ -3028,9 +3028,6 @@ impl ParkableStage for HunyuanVideoEngine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed =
             self.stem_vmm.park()?;
@@ -4797,9 +4794,6 @@ impl ParkableStage for CosmosEngine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed =
             self.stem_vmm.park()?;
@@ -6274,9 +6268,6 @@ impl ParkableStage for Mochi1Engine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed =
             self.stem_vmm.park()?;
@@ -7508,9 +7499,6 @@ impl ParkableStage for CogVideoX15Engine {
         self.parked
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed =
             self.stem_vmm.park()?;

@@ -5505,6 +5505,180 @@ mod tests {
         Ok(())
     }
 
+    /// The stores of a stage shaped as the engines are: scratch memory and two stores of
+    /// weights, the stem and the blocks.
+    struct TwoStores {
+        scratch: dinkster_hal::ManagedWorkspace,
+        stem: BlockStreamer,
+        blocks: BlockStreamer,
+        parked: bool,
+    }
+
+    impl TwoStores {
+        /// What the scratch, the stem and the blocks each hold on the device.
+        fn on_device(&self) -> [usize; 3] {
+            [self.scratch.mapped_bytes(), self.stem.mapped_vmm_bytes(), self.blocks.mapped_vmm_bytes()]
+        }
+
+        /// Runs the stage as an engine's pass does, resuming it first when it is parked,
+        /// and checks that every block of both stores holds its weights.
+        fn run(&mut self, stem: [f32; 4], blocks: [f32; 4]) -> Result<()> {
+            if self.parked {
+                self.stem.resume_from_pinned_host(0)?;
+                self.blocks.resume_from_pinned_host(0)?;
+                self.parked = false;
+            }
+            check_four_blocks(&mut self.stem, stem)?;
+            check_four_blocks(&mut self.blocks, blocks)
+        }
+    }
+
+    /// The stage itself, parked as the engines park: scratch first, then each store, and
+    /// one flag for the whole stage.
+    struct Stage(Arc<Mutex<TwoStores>>);
+
+    impl crate::orchestrator::ParkableStage for Stage {
+        fn stage_name(&self) -> &str {
+            "two-stores"
+        }
+
+        fn is_parked(&self) -> bool {
+            self.0.lock().unwrap().parked
+        }
+
+        fn park_to_host(&mut self) -> Result<usize> {
+            let mut stage = self.0.lock().unwrap();
+            let mut freed = stage.scratch.release()?;
+            freed += stage.stem.park_to_pinned_host()?;
+            freed += stage.blocks.park_to_pinned_host()?;
+            stage.parked = true;
+            Ok(freed)
+        }
+
+        fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+            let mut stage = self.0.lock().unwrap();
+            if !stage.parked {
+                return Ok(stage.on_device().iter().sum());
+            }
+            let mapped = stage.stem.resume_from_pinned_host(0)?
+                + stage.blocks.resume_from_pinned_host(headroom_bytes)?;
+            stage.parked = false;
+            Ok(mapped)
+        }
+    }
+
+    /// A stage loaded without a grant is parked beside an open managed call, and one of
+    /// its stores can leave its device for nothing while the other could leave only by a
+    /// copy to the host: the first leaves and the second stays, whole. The park returns
+    /// exactly what left and takes no host memory. The stage is then used as it is,
+    /// which resumes the store that left and reads both. Parked the same way again, it
+    /// is parked once more after the call has closed, with no resume in between, and
+    /// that park takes off exactly what stayed. A park that finds nothing left frees
+    /// nothing. The stages are parked through `VramOrchestrator`, which asks a parked
+    /// stage too.
+    #[test]
+    fn a_park_that_left_a_store_on_its_device_is_finished_by_the_next_park() -> Result<()> {
+        use crate::orchestrator::VramOrchestrator;
+        use std::sync::atomic::Ordering;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_WEIGHT_ARENA.store(false, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore;
+        NO_WEIGHT_ARENA.store(true, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!("dk_partial_park_{}", std::process::id()));
+        let (stem_dir, blocks_dir) = (dir.join("stem"), dir.join("blocks"));
+        std::fs::create_dir_all(&stem_dir)?;
+        std::fs::create_dir_all(&blocks_dir)?;
+        let (stem_values, block_values) = ([5.0, 6.0, 7.0, 8.0], [1.0, 2.0, 3.0, 4.0]);
+        let (stem_path, block) = write_four_blocks(&stem_dir, stem_values);
+        let (blocks_path, _) = write_four_blocks(&blocks_dir, block_values);
+        let stores = Arc::new(Mutex::new(TwoStores {
+            scratch: dinkster_hal::ManagedWorkspace::new(&be),
+            stem: load_four_blocks(&be, &stem_path, block)?.1,
+            blocks: load_four_blocks(&be, &blocks_path, block)?.1,
+            parked: false,
+        }));
+        let stage = |act: &mut dyn FnMut(&mut TwoStores) -> Result<()>| act(&mut stores.lock().unwrap());
+        let on_device = || stores.lock().unwrap().on_device();
+        let mut stages = VramOrchestrator::new(be.clone());
+        stages.register_stage("two-stores", Box::new(Stage(Arc::clone(&stores))));
+        let pool = dinkster_hal::HostRamPool::global();
+
+        // The stem has been parked before, between calls, so the host holds its mirror
+        // and it leaves for nothing. The blocks have never left.
+        stage(&mut |stage| {
+            stage.run(stem_values, block_values)?;
+            assert!(stage.stem.park_to_pinned_host()? > 0);
+            stage.stem.resume_from_pinned_host(0)?;
+            stage.run(stem_values, block_values)
+        })?;
+
+        // Parks the stage beside an open managed call: the scratch and the stem leave,
+        // the blocks stay, and the host holds what it held.
+        let park_beside_a_call = |stages: &mut VramOrchestrator| -> Result<[usize; 3]> {
+            stage(&mut |stage| {
+                stage.scratch.fit(4 << 20)?;
+                Ok(())
+            })?;
+            let [scratch, stem, blocks] = on_device();
+            assert!(scratch > 0 && stem > 0 && blocks > 0);
+            pool.reset_stats();
+            let held = pool.held_bytes();
+            let call = dinkster_hal::ManagedCall::open();
+            assert_eq!(stages.park_all()?, scratch + stem, "what the park says it freed");
+            assert_eq!(on_device(), [0, 0, blocks], "what the park left on the device");
+            assert_eq!((pool.held_bytes(), pool.stats().peak_held_host_bytes), (held, held), "a park took host memory");
+            // Asked again beside the call, it finds nothing it can take.
+            assert_eq!(stages.park_all()?, 0);
+            assert_eq!(on_device(), [0, 0, blocks]);
+            drop(call);
+            Ok([scratch, stem, blocks])
+        };
+
+        // Used as the park left it: the stem is resumed and the blocks were never gone.
+        let [_, _, blocks] = park_beside_a_call(&mut stages)?;
+        stage(&mut |stage| {
+            assert!(stage.parked && stage.stem.is_parked() && !stage.blocks.is_parked());
+            stage.run(stem_values, block_values)?;
+            let [scratch, stem, still] = stage.on_device();
+            assert!(stem > 0, "the stem was not resumed");
+            assert_eq!((scratch, still), (0, blocks));
+            Ok(())
+        })?;
+
+        // Parked again once the call has closed, with no resume in between: the blocks
+        // leave, and nothing else is counted as freed.
+        let [_, _, blocks] = park_beside_a_call(&mut stages)?;
+        assert_eq!(stages.park_all()?, blocks, "what the park after the call says it freed");
+        assert_eq!(on_device(), [0, 0, 0]);
+        assert_eq!(stages.park_all()?, 0, "a park of a stage that is off its device");
+        stage(&mut |stage| {
+            assert!(stage.parked && stage.stem.is_parked() && stage.blocks.is_parked());
+            stage.run(stem_values, block_values)?;
+            let [_, stem, blocks] = stage.on_device();
+            assert!(stem > 0 && blocks > 0, "the stage was not resumed");
+            Ok(())
+        })?;
+
+        drop(stages);
+        drop(stores);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     /// Runs one pass and checks that every block, read at the address its run is given, holds
     /// the bytes it was packed with.
     #[track_caller]

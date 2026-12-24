@@ -738,9 +738,6 @@ impl ParkableStage for Qwen3VlVisionTower {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let freed = self.ws.release()? + self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
