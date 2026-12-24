@@ -399,13 +399,13 @@ fn is_h3_audio_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3AudioDecoder { .. })
 }
 
-/// A managed call's spec, read once: everything its admission reads, and the latent the
-/// call starts its sample from, which only its grant reads.
-#[derive(serde::Deserialize)]
-struct GrantSpec {
-    #[serde(flatten)]
-    admission: AdmissionSpec,
-    latent: Option<DeclaredLatent>,
+/// Reads a managed call's spec: the latent the call starts its sample from, which only
+/// its grant reads, and what its admission reads, which is everything else. The
+/// admission is handed every other key, so it refuses for a grant what it refuses alone.
+fn read_spec(spec: &str) -> Result<(AdmissionSpec, Option<DeclaredLatent>)> {
+    let mut call: serde_json::Map<String, serde_json::Value> = serde_json::from_str(spec)?;
+    let latent = call.remove("latent").map(serde_json::from_value).transpose()?.flatten();
+    Ok((serde_json::from_value(call.into())?, latent))
 }
 
 /// Opens a grant for a call and returns its number, or `0` with the error set. `spec`,
@@ -432,7 +432,7 @@ pub unsafe extern "C" fn dk_managed_grant_open(
 ) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let opened = (|| -> Result<(u64, [usize; 2])> {
-        let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
+        let (spec, latent) = read_spec(cstr_to_str(spec)?)?;
         // The schedule the admission reserves rows for is also what the call may sample.
         let sample = DeclaredSample { schedule: spec.schedule.clone(), latent };
         let streams = spec.declared_streams()?;
@@ -1208,6 +1208,24 @@ mod tests {
         let unbound = thread::scope(|scope| scope.spawn(|| refusal(handle.run())).join().unwrap());
         assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
         assert!(Arc::ptr_eq(handle.run().unwrap().unwrap().grant(), &same));
+    }
+
+    /// A grant reads `latent` from its call's spec and its admission reads the rest, so
+    /// a call that says of its schedule something neither reads is refused its grant.
+    #[test]
+    fn a_grant_is_refused_for_a_schedule_it_does_not_read_whole() {
+        let _device = dinkster_hal::device_test_guard();
+        let open = |call: &str| {
+            let spec = std::ffi::CString::new(format!(r#"{{"weights": [], "ranks": 1{call}}}"#)).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            dk_managed_grant_close(number);
+            number != 0
+        };
+        let schedule = r#", "schedule": {"steps": 20, "sampler": "euler"}"#;
+        assert!(open(&format!(r#"{schedule}, "latent": [1, 16, 96, 128]"#)));
+        assert!(open(r#", "latent": null"#));
+        assert!(!open(r#", "schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}"#));
     }
 
     /// A managed sampler draws the sample its call named when its grant was opened:
