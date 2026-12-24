@@ -197,9 +197,14 @@ mod managed {
         build()
     }
 
-    /// Hands a loaded port to the call `grant` admitted, which must have named its
-    /// weights. Nothing ties a loaded model to a grant today, so there is nothing to do.
-    pub fn rebind(_grant: &Grant, _model: &mut dyn DiffusionModel) -> Result<()> {
+    /// Hands a port loaded from `checkpoint` to the call `grant` admitted, which must
+    /// have named those weights. Nothing ties a loaded model to a grant today, so there
+    /// is nothing to do.
+    pub fn rebind(
+        _grant: &Grant,
+        _model: &mut dyn DiffusionModel,
+        _checkpoint: &std::path::Path,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -1123,8 +1128,16 @@ fn bad_port_that_allocates_past_the_workspace_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// A port whose only scratch layout is one block larger than the device grant.
-fn starved(name: &str) -> Result<(Checkpoint, Arc<CudaBackend>, Box<dyn DiffusionModel>)> {
+/// A port whose only scratch layout is one block larger than the device grant, with the
+/// grant of the call that loaded it, which the passes that follow run under.
+type Starved = (
+    Checkpoint,
+    Arc<CudaBackend>,
+    managed::Grant,
+    Box<dyn DiffusionModel>,
+);
+
+fn starved(name: &str) -> Result<Starved> {
     let checkpoint = Checkpoint::write(name, &UNEVEN);
     // The scratch needs the largest block and one activation; this is one mebibyte short.
     let backend = cpu(8 * MIB);
@@ -1138,13 +1151,13 @@ fn starved(name: &str) -> Result<(Checkpoint, Arc<CudaBackend>, Box<dyn Diffusio
             Fault::None,
         )?)
     })?;
-    Ok((checkpoint, backend, model))
+    Ok((checkpoint, backend, grant, model))
 }
 
 #[test]
 fn valid_port_with_too_small_a_device_grant_fails_cleanly_and_recovers() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
-    let (checkpoint, backend, mut model) = starved("valid.starved")?;
+    let (checkpoint, backend, _grant, mut model) = starved("valid.starved")?;
     let x = latent();
     let cond = DiffusionConditioning::default();
     let before = held(&backend);
@@ -1163,7 +1176,7 @@ fn valid_port_with_too_small_a_device_grant_fails_cleanly_and_recovers() -> Resu
 #[test]
 fn valid_port_with_too_small_a_device_grant_is_refused_by_the_pool_as_out_of_room() -> Result<()> {
     let _device = dinkster_hal::device_test_guard();
-    let (_checkpoint, backend, mut model) = starved("valid.starved-typed")?;
+    let (_checkpoint, backend, _grant, mut model) = starved("valid.starved-typed")?;
     let cond = DiffusionConditioning::default();
     let refusals = backend.pool().stats().refused;
     let error = model
@@ -2574,7 +2587,7 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
         &backend,
         &mut accepted,
         "handing the live grant a handle whose weights it was not admitted for",
-        || managed::rebind(&live, &mut *ungranted),
+        || managed::rebind(&live, &mut *ungranted, &old.path),
     );
     challenge(
         &backend,
@@ -2639,7 +2652,7 @@ fn valid_port_handed_to_a_later_grant_runs_again_and_leaves_nothing_behind() -> 
     // loaded again, and it computes what it computed before.
     for _ in 0..2 {
         let mut later = managed::admit_weights(&backend, &[&checkpoint.path]);
-        managed::rebind(&later, &mut *model)?;
+        managed::rebind(&later, &mut *model, &checkpoint.path)?;
         assert_eq!(held(&backend).host, kept.host);
         assert_eq!(
             managed::sample(Some(&later), &mut *model, &x, SHAPE, &SIGMAS)?,
