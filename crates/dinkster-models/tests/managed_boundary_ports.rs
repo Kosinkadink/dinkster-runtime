@@ -13,8 +13,8 @@
 
 use anyhow::{bail, ensure, Result};
 use dinkster_hal::{
-    BackendKind, CudaBackend, DType, DeviceMemoryRefused, HostRamPool, HostWeightOwner,
-    ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
+    BackendKind, ComputeBackend, CudaBackend, DType, DeviceMemoryRefused, HostRamPool,
+    HostWeightOwner, ManagedWorkspace, PoolStats, PoolUse, VmmAllocation, WorkspaceLayout,
 };
 use dinkster_models::unified::{
     ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind, DiffusionModel,
@@ -312,8 +312,11 @@ impl SyntheticPort {
         }
         let staging = self.block_bytes.iter().copied().max().unwrap_or(0);
         let activation = x.len() * size_of::<f32>();
-        let skips_on_device = placement.host.is_none();
-        let mut host_skips: Vec<Vec<f32>> = Vec::new();
+        ensure!(
+            activation <= staging,
+            "a skip tensor is read back through the block's staging bytes"
+        );
+        let mut host_skips = placement.host;
         let mut saved: Vec<(usize, usize)> = Vec::new();
         let mut x = x.to_vec();
         let mut read = vec![0u8; staging];
@@ -344,6 +347,28 @@ impl SyntheticPort {
             for v in &mut x {
                 *v = *v * scale + bias * time;
             }
+            if let Some(at) = saved.iter().position(|(to, _)| *to == i) {
+                let (_, slot) = saved.remove(at);
+                let mut skip = vec![0f32; x.len()];
+                // A skip kept on the host comes back through the staging bytes, which
+                // are free between blocks.
+                let offset = match &host_skips {
+                    None => staging + (1 + slot) * activation,
+                    Some(host) => {
+                        host.copy_to_device(slot * activation, activation, scratch, 0)?;
+                        0
+                    }
+                };
+                scratch.copy_to_host_async(
+                    offset,
+                    bytemuck::cast_slice_mut(&mut skip),
+                    backend.compute_stream(),
+                )?;
+                backend.sync_compute()?;
+                for (v, s) in x.iter_mut().zip(&skip) {
+                    *v += 0.5 * s;
+                }
+            }
             // The activation lives in the workspace between blocks, as a kernel would
             // leave it.
             scratch.copy_from_host_async(
@@ -352,40 +377,24 @@ impl SyntheticPort {
                 backend.compute_stream(),
             )?;
             backend.sync_compute()?;
-            if let Some(at) = saved.iter().position(|(to, _)| *to == i) {
-                let (_, slot) = saved.remove(at);
-                let mut skip = vec![0f32; x.len()];
-                if skips_on_device {
-                    let offset = staging + (1 + slot) * activation;
-                    scratch.copy_to_host_async(
-                        offset,
-                        bytemuck::cast_slice_mut(&mut skip),
-                        backend.compute_stream(),
-                    )?;
-                    backend.sync_compute()?;
-                } else {
-                    skip.copy_from_slice(&host_skips[slot]);
-                }
-                for (v, s) in x.iter_mut().zip(&skip) {
-                    *v += 0.5 * s;
-                }
-            }
             if let Some(&(_, to)) = skips.iter().find(|(from, _)| *from == i) {
                 let slot = (0..)
                     .find(|slot| !saved.iter().any(|(_, used)| used == slot))
                     .unwrap();
-                if skips_on_device {
-                    let offset = staging + (1 + slot) * activation;
-                    scratch.copy_from_host_async(
-                        offset,
-                        bytemuck::cast_slice(&x),
-                        backend.compute_stream(),
-                    )?;
-                    backend.sync_compute()?;
-                } else {
-                    host_skips.resize(host_skips.len().max(slot + 1), Vec::new());
-                    host_skips[slot] = x.clone();
+                match &mut host_skips {
+                    None => unsafe {
+                        dinkster_hal::d2d_copy_async(
+                            scratch.ptr_offset(staging + (1 + slot) * activation),
+                            scratch.ptr_offset(staging).cast_const(),
+                            activation,
+                            backend.compute_stream(),
+                        )?;
+                    },
+                    Some(host) => {
+                        host.copy_from_device(slot * activation, activation, scratch, staging)?
+                    }
                 }
+                backend.sync_compute()?;
                 saved.push((to, slot));
             }
             Ok(())
@@ -397,19 +406,10 @@ impl SyntheticPort {
             self.backend.compute_stream(),
         )?;
         self.backend.sync_compute()?;
-        // With no skip into the last block the workspace holds the result; otherwise the
-        // sum was made on the host after the upload.
-        Ok(
-            if self
-                .skips
-                .iter()
-                .any(|(_, to)| *to + 1 == self.block_bytes.len())
-            {
-                x
-            } else {
-                out
-            },
-        )
+        if let Some(host) = host_skips {
+            host.finish()?;
+        }
+        Ok(out)
     }
 
     fn owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
@@ -914,5 +914,90 @@ fn valid_port_with_too_small_a_device_grant_is_refused_by_the_pool_as_out_of_roo
         "the device had no room, and the pool reported a failed call instead: {error:#}"
     );
     assert_eq!(backend.pool().stats().refused, refusals + 1);
+    Ok(())
+}
+
+const SKIP_BLOCKS: [usize; 6] = [2 * MIB; 6];
+/// Three skip tensors are alive at once between the third and the fourth block.
+const SKIPS: [(usize, usize); 3] = [(0, 5), (1, 4), (2, 3)];
+/// One activation is one mebibyte.
+const WIDE: DiffusionTensorShape = DiffusionTensorShape {
+    b: 1,
+    c: 4,
+    f: 1,
+    h: 256,
+    w: 256,
+};
+
+#[test]
+fn valid_port_with_skip_connections_computes_the_same_in_each_layout_the_device_has_room_for(
+) -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let checkpoint = Checkpoint::write("skips", &SKIP_BLOCKS);
+    let x: Vec<f32> = (0..WIDE.numel())
+        .map(|i| (i as f32 * 0.011).cos())
+        .collect();
+    let expected = expected_forward(&checkpoint.blocks, &SKIPS, &x, 0.5);
+    let cond = DiffusionConditioning::default();
+    let host = HostRamPool::global();
+
+    // Device grants in which the first layout fits, and in which only the second does.
+    for (grant_bytes, layout) in [(64 * MIB, 0), (4 * MIB, 1)] {
+        let backend = cpu(grant_bytes);
+        let host_before = host.stats().held_host_bytes;
+        let grant = managed::admit(&backend, checkpoint.weight_bytes());
+        let mut port =
+            SyntheticPort::load(&backend, &checkpoint, "valid.skips", &SKIPS, Fault::None)?;
+        let layouts = port.scratch_layouts(x.len());
+        assert_eq!(
+            layouts,
+            [
+                WorkspaceLayout {
+                    device_bytes: 6 * MIB,
+                    host_bytes: 0
+                },
+                WorkspaceLayout {
+                    device_bytes: 3 * MIB,
+                    host_bytes: 3 * MIB
+                },
+            ]
+        );
+        backend.reset_peak_stats();
+        let out = port.forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)?;
+        assert_eq!(
+            port.layout_taken,
+            Some(layout),
+            "with a device grant of {grant_bytes} bytes"
+        );
+        assert!(out == expected, "layout {layout} computed something else");
+
+        // The scratch is the layout the port declared, and nothing else was on the device.
+        let page = backend.pool().page_bytes(&backend);
+        let scratch = port.scratch.mapped_bytes();
+        let declared = layouts[layout].device_bytes;
+        assert!(
+            (declared..declared + page).contains(&scratch),
+            "{scratch} for {declared}"
+        );
+        assert_eq!(backend.pool().stats().peak_bytes, scratch);
+        assert!(scratch <= grant_bytes);
+        // Host memory holds the weights and nothing else: skips kept there for the pass
+        // went back with it.
+        let weights: usize = port
+            .owners()
+            .iter()
+            .map(|owner| owner.held_host_bytes())
+            .sum();
+        assert_eq!(host.stats().held_host_bytes - host_before, weights);
+        drop((port, grant));
+    }
+
+    // Room for neither layout: refused, with nothing left behind.
+    let backend = cpu(2 * MIB);
+    let mut port = SyntheticPort::load(&backend, &checkpoint, "valid.skips", &SKIPS, Fault::None)?;
+    let before = held(&backend);
+    port.forward_raw_host_f32(&x, WIDE, &[0.5], &cond, (0.0, 0.0), None)
+        .expect_err("a pass ran in less device memory than its smallest layout needs");
+    assert_eq!(held(&backend), before);
     Ok(())
 }
