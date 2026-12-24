@@ -2,7 +2,7 @@
 //! under one.
 
 use anyhow::Result;
-use dinkster_hal::pool::ManagedGrantRequired;
+use dinkster_hal::pool::{ManagedGrantRequired, ManagedUseUnstated, PoolUse};
 use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
 use dinkster_models::host_demand::{H3ControlSpec, WeightSpec};
 use dinkster_models::managed::{
@@ -26,6 +26,11 @@ const MIB: usize = 1 << 20;
 fn backend() -> Arc<CudaBackend> {
     // Room for a device's own context, so the tests also open a CUDA device.
     CudaBackend::new(2048 * MIB).unwrap()
+}
+
+/// A model's scratch memory on `backend`, as a workspace takes it.
+fn scratch(backend: &Arc<CudaBackend>) -> Result<VmmAllocation> {
+    VmmAllocation::alloc_for(backend, MIB, PoolUse::Workspace)
 }
 
 fn flux(path: &str) -> WeightSpec {
@@ -142,7 +147,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     let (managed, ungranted) = (backend(), backend());
     let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     grant.assign_device(&managed).unwrap();
-    let kept = VmmAllocation::alloc(&managed, MIB).unwrap();
+    let kept = scratch(&managed).unwrap();
 
     grant.close();
     let devices = std::slice::from_ref(&managed);
@@ -155,7 +160,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     assert!(grant.authorize_attached(Path::new("flux.safetensors")).is_err());
 
     let held = managed.pool().stats().held_bytes();
-    let refused = VmmAllocation::alloc(&managed, MIB).map(drop).unwrap_err();
+    let refused = scratch(&managed).map(drop).unwrap_err();
     assert!(refused.downcast_ref::<ManagedGrantRequired>().is_some(), "{refused}");
     assert_eq!(managed.pool().stats().held_bytes(), held);
     // Giving memory back needs no grant.
@@ -167,7 +172,7 @@ fn a_closed_grant_authorizes_nothing_and_its_device_refuses_model_memory() {
     // The next call's grant opens the device again.
     let next = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
     next.assign_device(&managed).unwrap();
-    drop(VmmAllocation::alloc(&managed, MIB).unwrap());
+    drop(scratch(&managed).unwrap());
 }
 
 #[test]
@@ -222,13 +227,13 @@ fn a_grant_closes_only_when_the_calls_running_under_it_have_returned() {
     // The call that was already running keeps its device until it returns.
     assert!(waited.recv_timeout(Duration::from_millis(50)).is_err());
     assert!(device.has_live_grant());
-    drop(VmmAllocation::alloc(&device, MIB).unwrap());
+    drop(scratch(&device).unwrap());
 
     drop(running);
     waited.recv_timeout(Duration::from_secs(30)).unwrap();
     closing.join().unwrap();
     assert!(!device.has_live_grant());
-    assert!(VmmAllocation::alloc(&device, MIB).is_err());
+    assert!(scratch(&device).is_err());
 }
 
 #[test]
@@ -252,6 +257,71 @@ fn a_backend_serves_loads_without_a_grant_or_managed_execution_and_never_both() 
     assert!(!managed.claim_ungranted());
     grant.close();
     assert!(!managed.claim_ungranted());
+}
+
+#[test]
+fn no_load_without_a_grant_starts_anywhere_in_the_process_while_a_managed_call_is_open() {
+    let _device = dinkster_hal::device_test_guard();
+    // Before any call, a load without a grant claims the backend it was handed.
+    let own = backend();
+    assert!(own.claim_ungranted());
+
+    // An open call covers every backend of the process: the one that already serves
+    // loads without a grant, and one nothing has used yet. The call was given neither.
+    let fresh = backend();
+    let grant = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    assert!(dinkster_hal::managed_call_open());
+    assert!(!own.claim_ungranted());
+    assert!(!fresh.claim_ungranted());
+    assert!(!fresh.is_managed(), "a refused load claimed the backend");
+
+    // A second call keeps the process covered after the first has closed, and a call
+    // that is closed while one of its own is still running covers it until that returns.
+    let second = Arc::new(ManagedGrant::new(vec![flux("flux.safetensors")], 1));
+    grant.close();
+    assert!(!fresh.claim_ungranted());
+    let running = second.run().unwrap();
+    let closing = {
+        let second = Arc::clone(&second);
+        std::thread::spawn(move || second.close())
+    };
+    while second.is_live() {
+        std::thread::yield_now();
+    }
+    assert!(!fresh.claim_ungranted());
+    drop(running);
+    closing.join().unwrap();
+
+    // Between calls, code that was never ported loads as before.
+    assert!(!dinkster_hal::managed_call_open());
+    assert!(own.claim_ungranted());
+    assert!(fresh.claim_ungranted());
+}
+
+#[test]
+fn memory_that_states_no_use_is_refused_on_a_managed_device() {
+    let _device = dinkster_hal::device_test_guard();
+    let (managed, ungranted) = (backend(), backend());
+    let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
+    grant.assign_device(&managed).unwrap();
+    let held = managed.pool().stats();
+
+    // A managed call takes weights through an arena and scratch through a workspace.
+    // An allocation that says neither is one no plan counted, also while a grant is live.
+    let refused = VmmAllocation::alloc(&managed, 12_288).map(drop).unwrap_err();
+    assert!(refused.downcast_ref::<ManagedUseUnstated>().is_some(), "{refused}");
+    assert!(refused.to_string().contains("state no use"), "{refused}");
+    assert_eq!(managed.pool().stats(), held);
+    let stated = scratch(&managed).unwrap();
+    assert!(managed.pool().stats().held_for(PoolUse::Workspace) >= MIB);
+    drop(stated);
+
+    // It stays refused after the grant has closed, and is not taken for a missing grant.
+    grant.close();
+    let refused = VmmAllocation::alloc(&managed, 12_288).map(drop).unwrap_err();
+    assert!(refused.downcast_ref::<ManagedUseUnstated>().is_some(), "{refused}");
+    // Code that was never ported keeps allocating this way on a backend of its own.
+    drop(VmmAllocation::alloc(&ungranted, 12_288).unwrap());
 }
 
 /// A diffusion model that runs nothing, with whatever a port chose to declare.

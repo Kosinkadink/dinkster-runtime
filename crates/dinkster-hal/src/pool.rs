@@ -225,6 +225,27 @@ impl std::fmt::Display for ManagedGrantRequired {
 
 impl std::error::Error for ManagedGrantRequired {}
 
+/// The error of a request for device memory on a managed backend that does not say what
+/// the memory is for. A managed call takes weights through a weight arena and scratch
+/// through a workspace, so memory with no stated use is memory no plan counted.
+#[derive(Debug)]
+pub struct ManagedUseUnstated {
+    pub device_ordinal: usize,
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for ManagedUseUnstated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution: refused {} bytes that state no use",
+            self.device_ordinal, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ManagedUseUnstated {}
+
 /// The error of a request that returned `rc`: `DeviceMemoryRefused` when `rc` says the
 /// budget (-100), the device (-102) or the display driver's share of it (-105) has no room,
 /// and a plain error for a reservation, mapping or access call that failed.
@@ -928,14 +949,21 @@ impl PhysicalVmmPool {
         let _ = unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, bytes) };
     }
 
-    /// Refuses memory for a model on a managed backend while none of its grants is live.
-    /// This only stops a model once every grant on the backend has closed. It cannot tell
-    /// which grant a request is made for, so it is not what authorizes one: each call is
-    /// checked against its own grant where it enters, and holds that grant until it
+    /// Refuses memory for a model on a managed backend while none of its grants is live,
+    /// and memory that states no use on a managed backend at any time.
+    /// The first only stops a model once every grant on the backend has closed. It cannot
+    /// tell which grant a request is made for, so it is not what authorizes one: each call
+    /// is checked against its own grant where it enters, and holds that grant until it
     /// returns. Freeing, parking and reclaiming memory are never refused, and neither is
     /// the backend's own library workspace, which is not a model's memory.
     fn require_grant(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<()> {
-        if usage != PoolUse::Library && be.is_managed() && !be.has_live_grant() {
+        if !be.is_managed() {
+            return Ok(());
+        }
+        if usage == PoolUse::Unclassified {
+            return Err(ManagedUseUnstated { device_ordinal: self.device_ordinal, bytes }.into());
+        }
+        if usage != PoolUse::Library && !be.has_live_grant() {
             return Err(ManagedGrantRequired {
                 device_ordinal: self.device_ordinal,
                 usage,
@@ -1155,10 +1183,12 @@ impl PhysicalVmmPool {
             rc = unsafe {
                 (be.hal.vmm_alloc)(be.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
             };
-            if (rc == 0 && !ptr.is_null())
-                || attempt == 1
-                || self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) == 0
-            {
+            if (rc == 0 && !ptr.is_null()) || attempt == 1 {
+                break;
+            }
+            // A budget refusal is answered only by this backend's own holders.
+            let only_be = (rc == -100).then_some(be);
+            if self.reclaim(bytes + 2 * be.vmm_granularity(), false, only_be) == 0 {
                 break;
             }
         }
@@ -1827,6 +1857,44 @@ mod tests {
             (a.allocated_vram_bytes(), b.allocated_vram_bytes()),
             (a0, b0)
         );
+    }
+
+    /// On a device that allocates in one piece, a request past one backend's budget asks
+    /// that backend's holders for memory and no other's: what a second backend on the
+    /// device holds is counted against a budget of its own and frees no room in the
+    /// first's. A request the system cannot map says nothing of a budget, and every
+    /// holder on the device is asked as before.
+    #[test]
+    fn a_budget_refusal_of_a_whole_allocation_asks_only_its_own_backends_holders() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let a = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        let b = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        assert!(Arc::ptr_eq(a.pool(), b.pool()) && !a.pool().maps_pages(&a));
+        let idle = |be: &Arc<CudaBackend>| {
+            let mut workspace = crate::ManagedWorkspace::with_bytes(be, 32 * MIB).unwrap();
+            workspace.leave_idle();
+            workspace
+        };
+        let (_own, _other) = (idle(&a), idle(&b));
+        let held = || (a.allocated_vram_bytes() / MIB, b.allocated_vram_bytes() / MIB);
+        assert_eq!(held(), (32, 32));
+
+        // Room the backend's own idle workspace makes: the other's stays.
+        let fits = VmmAllocation::alloc(&a, 48 * MIB).unwrap();
+        assert_eq!(held(), (48, 32));
+        drop(fits);
+
+        // No room whatever gives way: refused, and the other's still stays.
+        let refused = VmmAllocation::alloc(&a, 128 * MIB).err().expect("past the budget");
+        assert!(refused.is::<DeviceMemoryRefused>(), "{refused:#}");
+        assert_eq!(held(), (0, 32));
+
+        // Within the budget, and more than a system maps: every holder is asked.
+        a.set_budget_bytes(usize::MAX);
+        let unmapped = VmmAllocation::alloc(&a, 1 << 60).err().expect("an exbibyte");
+        assert!(!unmapped.is::<DeviceMemoryRefused>(), "{unmapped:#}");
+        assert_eq!(held(), (0, 0));
     }
 
     /// Cloned execution lanes share one device budget ledger and pool without duplicating

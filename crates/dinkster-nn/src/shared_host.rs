@@ -687,9 +687,10 @@ pub struct SharedHostWeights {
 
 impl SharedHostWeights {
     /// Host bytes of blocks that pack to `block_bytes` while all of them are on the host:
-    /// each block is in a mapping of its own, of the size the driver bound to this thread
-    /// maps for it (`PinnedHostBuffer::huge_unpinned_bytes`). A model's demand for host
-    /// memory and the pool's count of what its load holds both come to this.
+    /// each block is in a mapping of its own, counted as
+    /// `PinnedHostBuffer::huge_unpinned_bytes` counts it before it exists. A load never
+    /// holds more than this, and holds exactly this wherever that figure is what the
+    /// driver maps.
     pub fn host_bytes_of(block_bytes: &[usize]) -> usize {
         block_bytes.iter().map(|&bytes| PinnedHostBuffer::huge_unpinned_bytes(bytes)).sum()
     }

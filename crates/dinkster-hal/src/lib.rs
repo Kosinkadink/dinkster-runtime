@@ -575,6 +575,33 @@ impl GrantGate {
     }
 }
 
+/// Managed calls open in the process now.
+static MANAGED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// One managed call, from its admission until it ends. Managed execution covers the
+/// process and every backend it creates: while a call is open no load starts without a
+/// grant, on a backend the call was given, on any other, or on one the load would open
+/// for itself. A load that started before the call opened is not stopped.
+pub struct ManagedCall(());
+
+impl ManagedCall {
+    pub fn open() -> Self {
+        MANAGED_CALLS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for ManagedCall {
+    fn drop(&mut self) {
+        MANAGED_CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a managed call is open in the process.
+pub fn managed_call_open() -> bool {
+    MANAGED_CALLS.load(Ordering::Acquire) > 0
+}
+
 /// Frees about the given bytes of device memory held by the application the backend shares
 /// the device with, and returns the bytes freed.
 pub type HostReclaimer = Arc<dyn Fn(usize) -> usize + Send + Sync>;
@@ -1162,10 +1189,11 @@ impl CudaBackend {
         managed
     }
 
-    /// Claims the backend for a load that carries no grant, and says whether it could be:
-    /// a backend under managed execution is refused.
+    /// Claims the backend for a load that carries no grant, and says whether it could be.
+    /// A backend under managed execution is refused, and so is every backend while a
+    /// managed call is open in the process (`ManagedCall`).
     pub fn claim_ungranted(&self) -> bool {
-        self.grant_gate.claim(GrantGate::UNGRANTED)
+        !managed_call_open() && self.grant_gate.claim(GrantGate::UNGRANTED)
     }
 
     /// Ends one grant opened with `open_managed_grant`.
@@ -2708,27 +2736,39 @@ impl PinnedHostBuffer {
         });
     }
 
-    /// Host bytes `alloc_huge_unpinned(bytes)` maps on the driver bound to this thread,
-    /// which is what `host_mapped_bytes` then answers and a pool counts the buffer at.
-    /// Nothing is mapped to find out. The CPU device, the Vulkan driver built into this
-    /// binary and the stand-in for a driver the process lacks answer by the rule their
-    /// allocators share with this; every other driver maps whole 2 MiB pages. A Vulkan
-    /// driver loaded from a library into a binary built without one is taken for those,
-    /// which is above what it maps by under 2 MiB.
+    /// Host bytes to count for a buffer before `alloc_huge_unpinned(bytes)` maps it: the
+    /// most any driver in this process maps for it. A buffer is mapped by the driver its
+    /// thread is bound to when it is made, which is not known when a load is planned, so
+    /// the figure is the same on every thread and never less than the buffer comes to.
+    /// Nothing is mapped, no device is asked and the calling thread is bound to nothing
+    /// to find out.
+    ///
+    /// The CPU device and the Vulkan driver built into this binary answer by the rule
+    /// their allocators share with this. Every other hardware driver maps whole 2 MiB
+    /// pages, and a Vulkan driver loaded from a library is counted as one of those, which
+    /// is an estimate above what it maps. The figure is exact for a process whose drivers
+    /// map alike: one with the CPU device alone, and any on Linux without Vulkan.
     pub fn huge_unpinned_bytes(bytes: usize) -> usize {
         let bytes = bytes.max(4096);
-        let kind = active_thread_backend_kind();
-        if kind == BackendKind::Cpu {
-            return cpu::host_huge_mapped_bytes(bytes);
+        let mut most = cpu::host_huge_mapped_bytes(bytes);
+        for kind in [
+            BackendKind::Cuda,
+            BackendKind::Rocm,
+            BackendKind::Metal,
+            BackendKind::Xpu,
+            BackendKind::Vulkan,
+        ] {
+            if !has_compiled_hal_driver(kind) {
+                continue;
+            }
+            #[cfg(feature = "vulkan")]
+            if kind == BackendKind::Vulkan {
+                most = most.max(vulkan::host_huge_mapped_bytes(bytes));
+                continue;
+            }
+            most = most.max(bytes.next_multiple_of(2 << 20));
         }
-        if hal_vtable_for(kind).kind == BackendKind::Cpu {
-            return cpu_stubs::host_huge_mapped_bytes(bytes);
-        }
-        #[cfg(feature = "vulkan")]
-        if kind == BackendKind::Vulkan {
-            return vulkan::host_huge_mapped_bytes(bytes);
-        }
-        bytes.next_multiple_of(2 << 20)
+        most
     }
 
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
