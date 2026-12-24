@@ -310,14 +310,30 @@ mod managed {
         let declaration = match declares {
             Declares::Resources => Some(SyntheticPort::declaration()),
             Declares::Nothing => None,
-            // The runtime has no function that takes a checkpoint's layout beside what
-            // its family states, so the layout goes nowhere.
-            Declares::NoHostWeights { layout: _ } => Some(Declaration {
+            Declares::NoHostWeights { .. } => Some(Declaration {
                 host_weights: Declared::Absent("this port keeps no weights on the host"),
                 ..SyntheticPort::declaration()
             }),
         };
-        dinkster_models::managed::verify_declaration("synthetic port", declaration.as_ref())?;
+        match declares {
+            // What the family states is held to the host layout its checkpoint's blocks
+            // give, as `spawn_diffusion` holds it to the layout the admission counted.
+            Declares::NoHostWeights { layout } => {
+                let layout = dinkster_models::host_demand::HostDemand {
+                    total: dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(layout),
+                    ..Default::default()
+                };
+                dinkster_models::managed::verify_declaration_for(
+                    "synthetic port",
+                    declaration.as_ref(),
+                    &layout,
+                )?;
+            }
+            _ => dinkster_models::managed::verify_declaration(
+                "synthetic port",
+                declaration.as_ref(),
+            )?,
+        }
         let declaration = declaration.context("The family states what it holds")?;
         let model = build()?;
         verify_declarations(&*model, &declaration)?;
