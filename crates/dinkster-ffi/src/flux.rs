@@ -129,7 +129,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
-            h.execution.grant_on_ranks(1)?;
+            let _running = h.execution.run_on_ranks(1)?;
             ensure!(
                 h.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
@@ -290,7 +290,7 @@ pub unsafe extern "C" fn dk_flux_text_encode(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
-        h.execution.grant()?;
+        let _running = h.execution.run()?;
         ensure!(
             !text.is_null() && !pooled.is_null(),
             "Null text output buffer"
@@ -387,7 +387,7 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
 ) -> i32 {
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
-        h.execution.grant()?;
+        let _running = h.execution.run()?;
         let latent_len = [n, h.engine.z_channels(), height, width]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
