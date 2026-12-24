@@ -87,10 +87,12 @@ mod managed {
     /// that layout alone, before anything is loaded. `None`: the runtime has no such
     /// figure to give.
     pub fn predicted_host_weight_bytes(
-        _backend: &Arc<CudaBackend>,
-        _blocks: &[usize],
+        backend: &Arc<CudaBackend>,
+        blocks: &[usize],
     ) -> Option<usize> {
-        None
+        // Each block's mapping is sized by the driver bound to the calling thread.
+        backend.bind_thread();
+        Some(dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(blocks))
     }
 
     /// Rows a port computed and can compute again, kept on the host between calls only
