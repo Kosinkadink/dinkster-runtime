@@ -696,7 +696,9 @@ fn write_tiny_control_patch() -> std::path::PathBuf {
 /// The channels a call declares for a control hint are bytes of its admission: the copy
 /// of the hint the sample export makes, and for a call sampled in context windows the
 /// crop of it each rank keeps. A hint of 49 channels under a declaration of 24 is 25
-/// channels of host memory that no admission counted.
+/// channels of host memory that no admission counted. A patch's layout states the copy
+/// apart from its weights (`hints`), by the rule the sampler sizes a hint with, and an
+/// admission counts it beside them; a hint is 24 channels or 49 and nothing else.
 #[test]
 fn the_hint_channels_a_call_declares_are_host_bytes_of_its_admission() {
     use dinkster_models::dit_control::MiniMaxH3FunControlEngine as Control;
@@ -712,15 +714,34 @@ fn the_hint_channels_a_call_declares_are_host_bytes_of_its_admission() {
         demand(Some(49), false),
     );
     assert_eq!(
-        unnamed.total, narrow.total,
+        unnamed.hints, narrow.hints,
         "a hint is 24 channels unless the call says"
     );
-    assert_eq!(wide.total - narrow.total, 25 * voxels * size_of::<f32>());
+    assert_eq!(narrow.hints, 24 * voxels * size_of::<f32>());
+    assert_eq!(wide.hints - narrow.hints, 25 * voxels * size_of::<f32>());
+    for (channels, counted) in [(24, narrow.hints), (49, wide.hints)] {
+        assert_eq!(
+            Control::hint_values(channels, latent).unwrap() * size_of::<f32>(),
+            counted,
+            "the admission and the sampler size a hint of {channels} channels alike"
+        );
+    }
     assert_eq!(
-        (wide.streamed, wide.largest, wide.per_rank),
-        (narrow.streamed, narrow.largest, narrow.per_rank),
-        "the hint is the caller's, and is counted once"
+        (wide.total, wide.streamed, wide.largest, wide.per_rank),
+        (
+            narrow.total,
+            narrow.streamed,
+            narrow.largest,
+            narrow.per_rank
+        ),
+        "the hint is the caller's, counted once and apart from the patch's weights"
     );
+    for channels in [0, 1, 25, 48, 50] {
+        assert!(
+            Control::host_demand(&path, latent, Some(channels), false).is_err(),
+            "a hint of {channels} channels was laid out"
+        );
+    }
     // Sampled whole, a rank's buffer is the same for both. Sampled in windows it has to
     // fit the crop of the wide hint, which is the whole of it for a video this short.
     assert_eq!(demand(Some(49), false).1, demand(Some(24), false).1);
