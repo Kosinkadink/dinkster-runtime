@@ -365,7 +365,7 @@ struct Derived {
 /// them for exactly as long as anything holds them: the count is part of what is held,
 /// so a pass that still reads them after their prompt let them go keeps them counted.
 #[derive(Debug)]
-pub struct DerivedBytes {
+pub(crate) struct DerivedBytes {
     bytes: Vec<u8>,
     counted: Arc<OwnedHostCopies>,
 }
@@ -392,7 +392,7 @@ pub trait HostCopyListener: Send + Sync {
 
 /// A number no other call returned, for a model to name itself or a state of itself in
 /// `ConditioningBuffer::derived`.
-pub fn next_derivation_id() -> u64 {
+pub(crate) fn next_derivation_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -424,7 +424,7 @@ impl ConditioningBuffer {
     /// of anything the model computed in another state. They are counted in the host
     /// pool from then until they are let go, and are let go with the buffer at the
     /// latest, so nothing computed from a prompt outlives the prompt.
-    pub fn derived(
+    pub(crate) fn derived(
         &self,
         model: u64,
         state: [u64; 3],
