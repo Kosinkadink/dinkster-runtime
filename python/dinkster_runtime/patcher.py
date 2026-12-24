@@ -5588,15 +5588,22 @@ def managed_grant(
     factors: Sequence[object] = (), ranks: int = 1, extra: int = 0,
     schedule: tuple[int, str] | None = None, vision: bool = False,
     conditioning: Mapping[str, Any] | None = None,
+    latent: Sequence[int] | Mapping[str, Sequence[int]] | None = None,
 ) -> Iterator[ManagedGrant]:
     """Open a call's grant for as long as the context is open. The arguments are those
     of `admit_host`, which the grant's admission is made with; `weights` is also what the
-    call may load, and `ranks` how many devices it may be assigned."""
+    call may load, and `ranks` how many devices it may be assigned.
+
+    A call that samples names the sample it draws, and its grant lets it draw no other:
+    `schedule`, and `latent`, the shape of the latent it starts from. That is the shape
+    of the tensor for an image, or the shape of each stream by role for MiniMax H3."""
     call: dict[str, Any] = {"ranks": ranks, "extra": extra}
     if schedule is not None:
         call["schedule"] = {"steps": schedule[0], "sampler": schedule[1]}
     if conditioning is not None:
         call["conditioning"] = conditioning
+    if latent is not None:
+        call["latent"] = latent
     lib = _get_ffi()
     sizes = (ctypes.c_size_t * 2)()
     number = lib.dk_managed_grant_open(

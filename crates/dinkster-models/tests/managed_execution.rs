@@ -7,7 +7,7 @@ use dinkster_hal::{CudaBackend, DType, HostWeightOwner, VmmAllocation};
 use dinkster_models::host_demand::{H3ControlSpec, WeightSpec};
 use dinkster_models::managed::{
     family_declaration, verify_declaration, verify_declarations, Declaration, Declared,
-    ManagedGrant, ManagedResources,
+    DeclaredSample, ManagedGrant, ManagedResources, SampledLatent,
 };
 use dinkster_models::unified::{
     DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
@@ -237,6 +237,85 @@ fn a_sampling_call_is_held_to_the_control_hints_its_call_declared() {
     assert_eq!(windowed(h3(&[], vec![hint(&patch, long, Some(49))], false)), Ok(()));
     assert_eq!(windowed(h3(&[], vec![], true)), Ok(()));
     std::fs::remove_file(&patch).unwrap();
+}
+
+/// A call that named the sample `spec` gives, as the spec of a grant names it, and what
+/// it says to a sample of some steps of a sampler from a latent.
+fn sampling(spec: &str) -> impl Fn(usize, &str, SampledLatent) -> Result<(), String> {
+    let sample: DeclaredSample = serde_json::from_str(spec).unwrap();
+    let grant = ManagedGrant::new(Vec::new(), 1).sampling(sample);
+    move |steps, sampler, latent| {
+        grant.authorize_sample(steps, sampler, latent).map_err(|refusal| refusal.to_string())
+    }
+}
+
+/// A sampling call draws the sample its call named: the same steps of the same kind of
+/// sampler, from a latent of the same size. Fewer steps are another schedule and a
+/// smaller latent another sample, so neither is within what was named. A call that left
+/// out the schedule or the latent samples nothing.
+#[test]
+fn a_sampling_call_draws_the_sample_its_call_named_and_no_other() {
+    let av = |video, audio_steps| SampledLatent::VideoAudio { video, audio_steps };
+    let image = |height, width| SampledLatent::Image { height, width };
+
+    // The spec is the admission's, whose other keys are not the grant's to read.
+    let h3 = sampling(
+        r#"{"weights": [], "ranks": 2, "extra": 5,
+            "schedule": {"steps": 8, "sampler": "euler"},
+            "latent": {"video": [1, 24, 7, 30, 52], "audio": [1, 32, 2, 11]}}"#,
+    );
+    assert_eq!(h3(8, "euler", av([7, 30, 52], 11)), Ok(()));
+    // Another name for the same kind of sampler asks for the same rows.
+    assert_eq!(h3(8, "Euler_A", av([7, 30, 52], 11)), Ok(()));
+    for (steps, sampler) in [(9, "euler"), (7, "euler"), (8, "heun")] {
+        let refused = h3(steps, sampler, av([7, 30, 52], 11)).unwrap_err();
+        let said = format!("declared 8 steps of euler and samples {steps} steps of {sampler}");
+        assert!(refused.contains(&said), "{refused}");
+    }
+    for latent in [
+        av([9, 30, 52], 11),
+        av([5, 30, 52], 11),
+        av([7, 52, 30], 11),
+        av([7, 30, 52], 12),
+        av([7, 30, 52], 2),
+        image(30, 52),
+    ] {
+        let refused = h3(8, "euler", latent).unwrap_err();
+        assert!(refused.contains("declared a sample from Streams"), "{latent:?}: {refused}");
+    }
+
+    // An image latent is named by its tensor. The sampler replaces its values, so a
+    // latent of any channel count names the same sample of its height and width.
+    for channels in [4, 16] {
+        let flux = sampling(&format!(
+            r#"{{"schedule": {{"steps": 20, "sampler": "euler"}}, "latent": [1, {channels}, 96, 128]}}"#
+        ));
+        assert_eq!(flux(20, "euler", image(96, 128)), Ok(()));
+        for latent in [image(128, 96), image(96, 64), image(112, 128), av([1, 96, 128], 1)] {
+            assert!(flux(20, "euler", latent).is_err(), "{latent:?}");
+        }
+    }
+    // Two images are not the one image a call samples, and neither is a latent with a
+    // stream more, or one whose streams are not video and audio latents.
+    let schedule = r#""schedule": {"steps": 20, "sampler": "euler"}"#;
+    for (latent, sampled) in [
+        ("[2, 16, 96, 128]", image(96, 128)),
+        ("[16, 96, 128]", image(96, 128)),
+        (r#"{"video": [1, 24, 7, 30, 52], "audio": [1, 32, 2, 11], "depth": [1]}"#, av([7, 30, 52], 11)),
+        (r#"{"video": [1, 16, 7, 30, 52], "audio": [1, 32, 2, 11]}"#, av([7, 30, 52], 11)),
+        (r#"{"video": [1, 24, 7, 30, 52]}"#, av([7, 30, 52], 11)),
+    ] {
+        let named = sampling(&format!(r#"{{{schedule}, "latent": {latent}}}"#));
+        assert!(named(20, "euler", sampled).is_err(), "{latent}");
+    }
+
+    // What a call leaves out it does not get.
+    let refused = sampling(r#"{"latent": [1, 16, 96, 128]}"#)(20, "euler", image(96, 128)).unwrap_err();
+    assert!(refused.contains("declared no sampling schedule"), "{refused}");
+    let refused = sampling(&format!("{{{schedule}}}"))(20, "euler", image(96, 128)).unwrap_err();
+    assert!(refused.contains("declared no latent to sample from"), "{refused}");
+    let grant = ManagedGrant::new(vec![flux("flux.safetensors")], 1);
+    assert!(grant.authorize_sample(20, "euler", image(96, 128)).is_err());
 }
 
 #[test]
