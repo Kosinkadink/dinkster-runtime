@@ -82,11 +82,63 @@ pub struct DkH3Prompt {
     audio_count: usize,
 }
 
-/// Host bytes `conditioning` holds in the host pool for a prompt with `text` values of
-/// text rows: its copy of the rows. A prompt's tags, reference latents and frame guides
-/// are copied into plain vectors, which the pool does not count.
-pub(crate) fn prompt_host_bytes(text: usize) -> usize {
-    ConditioningBuffer::host_bytes(text)
+/// Host bytes `imported` holds in the host pool for a prompt with `text` values of text
+/// rows, `tags` tagged rows, and reference and guide latents of `latents` values each:
+/// its copy of the rows as `f32`, a 64-bit tag for each tagged row and its copy of every
+/// latent. `None` when the figure does not fit a `usize`.
+pub(crate) fn prompt_host_bytes(text: usize, tags: usize, latents: &[usize]) -> Option<usize> {
+    let values = latents.iter().try_fold(text, |values, &latent| values.checked_add(latent))?;
+    values
+        .checked_mul(size_of::<f32>())?
+        .checked_add(tags.checked_mul(size_of::<i64>())?)
+}
+
+/// Whether a call copies its negative prompt. A call under a grant copies it when the
+/// sampler runs it, which the grant's admission counted. A call without one copies any
+/// negative it is given, and one it needs for its CFG.
+fn copies_negative(managed: bool, given: bool, cfg: f32) -> bool {
+    runs_negative(cfg) || (given && !managed)
+}
+
+/// One prompt of a call with the frame guides that go with it, as the sampler holds it:
+/// the text rows in a host buffer, and the tags, reference latents and guides in vectors
+/// of the conditioning's own that the host pool counts with it.
+unsafe fn imported(
+    prompt: &DkH3Prompt,
+    guides: &[DkFrameGuide],
+    dim: usize,
+    seed: u64,
+    [frames, height, width]: [usize; 3],
+) -> Result<DiffusionConditioning> {
+    let mut cond = conditioning(prompt, dim, seed)?;
+    if !guides.is_empty() {
+        let end = latent_pixel_starts(frames)[frames];
+        let mut keyframes = Vec::with_capacity(guides.len());
+        for guide in guides {
+            ensure!(
+                (guide.frame as f64) < end
+                    && !guide.data.is_null()
+                    && Some(guide.len) == 24usize.checked_mul(height).and_then(|n| n.checked_mul(width)),
+                "Invalid MiniMax frame guide at frame {}",
+                guide.frame
+            );
+            keyframes.push(H3Keyframe {
+                resolved_frame_index: guide.frame as f64,
+                video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
+                vt: 1,
+                lat_h: height,
+                lat_w: width,
+                audio_latent: None,
+                rt: 0,
+            });
+        }
+        let ext = cond.h3_ext.get_or_insert_with(Default::default);
+        let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
+        h3.keyframes = keyframes;
+        h3.seed = seed;
+    }
+    cond.count_owned_copies();
+    Ok(cond)
 }
 
 unsafe fn conditioning(prompt: &DkH3Prompt, width: usize, seed: u64) -> Result<DiffusionConditioning> {
@@ -215,8 +267,12 @@ struct RankSpec {
     strategy: String,
     #[serde(default)]
     windows: crate::FfiWindowPlanSpec,
-    /// Bytes each offered device may map, in rank order.
+    /// Bytes each offered device may map, in the order they are offered.
     budgets: Vec<usize>,
+    /// The device ordinal of each offered device, or empty when each is its place in
+    /// `budgets`. Peer access is read between them and the reason names them.
+    #[serde(default)]
+    ordinals: Vec<usize>,
 }
 
 /// What choosing the ranks of a sample reads of it before a backend is opened.
@@ -231,12 +287,26 @@ struct PlannedSample<'a> {
     cfg: f32,
     offered: usize,
     budgets: Option<RankBudgets<'a>>,
+    /// The device ordinal of each offered device, or empty when each is its place.
+    ordinals: &'a [usize],
 }
 
-/// The selection of a planned sample, and whether it runs context windows.
-fn plan_ranks(sample: PlannedSample) -> Result<(RankSelection, bool)> {
-    let PlannedSample { traits, steps, cfg, .. } = sample;
+/// A planned sample's devices and split.
+struct Planned {
+    selection: RankSelection,
+    split: &'static str,
+    /// Why the requested split or some offered devices are not used, by ordinal.
+    reason: String,
+}
+
+fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
+    let PlannedSample { traits, steps, cfg, ordinals, .. } = sample;
     ensure!((1..=1000).contains(&steps) && cfg.is_finite(), "Invalid steps or CFG");
+    ensure!(
+        ordinals.is_empty() || ordinals.len() == sample.offered,
+        "Expected one ordinal for each offered device"
+    );
+    let ordinal = |place: usize| ordinals.get(place).copied().unwrap_or(place);
     let layers = crate::window_layers(sample.windows)?;
     let plan = (!layers.is_empty())
         .then(|| {
@@ -257,12 +327,13 @@ fn plan_ranks(sample: PlannedSample) -> Result<(RankSelection, bool)> {
         &request,
         sample.offered,
         sample.budgets,
-        dinkster_hal::CudaBackend::can_access_peer,
+        |a, b| dinkster_hal::CudaBackend::can_access_peer(ordinal(a), ordinal(b)),
     )?;
-    Ok((selection, plan.is_some()))
+    let (split, reason) = (selection.split(plan.is_some()), selection.reason_naming(ordinal));
+    Ok(Planned { selection, split, reason })
 }
 
-fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
+fn sampling_devices(spec: RankSpec) -> Result<Planned> {
     let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
     let (Some(traits), None) = (sampled.next(), sampled.next()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
@@ -294,26 +365,35 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
         cfg: spec.cfg,
         offered: spec.budgets.len(),
         budgets: Some(RankBudgets { granted: &spec.budgets, whole }),
+        ordinals: &spec.ordinals,
     })
 }
 
-/// Chooses the split and the ranks for a sample before any backend is opened or sample
-/// data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the latent
-/// stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested split;
-/// `windows`, the window plan; and `budgets`, the bytes each offered device may map, in
-/// rank order. Returns the rank count and reports the decision to `dispatch`, or returns
-/// `0` with the error set.
+/// Chooses the split and the devices for a sample before any backend is opened or
+/// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
+/// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
+/// split; `windows`, the window plan; `budgets`, the bytes each offered device may map;
+/// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
+///
+/// The devices that run the sample are the same whatever order they are offered in.
+/// Their places in `budgets` are written to `devices`, which has room for one place
+/// for each budget, in rank order. Returns how many there are and reports the decision
+/// to `dispatch`, or returns `0` with the error set.
 #[no_mangle]
-pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
+pub unsafe extern "C" fn dk_diffusion_sampling_devices(
     spec: *const c_char,
+    devices: *mut usize,
     dispatch: Option<DkDispatch>,
 ) -> usize {
     let result = cstr_to_str(spec)
         .and_then(|json| Ok(serde_json::from_str::<RankSpec>(json)?))
-        .and_then(sampling_ranks)
-        .and_then(|(selection, windowed)| {
-            report_dispatch(dispatch, selection.ranks, selection.split(windowed), &selection.reason())?;
-            Ok(selection.ranks)
+        .and_then(sampling_devices)
+        .and_then(|planned| {
+            ensure!(!devices.is_null(), "Missing room for the chosen devices");
+            let chosen = &planned.selection.devices;
+            std::ptr::copy_nonoverlapping(chosen.as_ptr(), devices, chosen.len());
+            report_dispatch(dispatch, chosen.len(), planned.split, &planned.reason)?;
+            Ok(chosen.len())
         });
     result.unwrap_or_else(|e| {
         set_err(&e);
@@ -321,9 +401,9 @@ pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
     })
 }
 
-/// `dk_diffusion_sampling_ranks` for MiniMax-H3 by its latent sizes and without budgets:
-/// every one of the `available` devices is taken to hold the model as the first does,
-/// and the decision is not reported.
+/// `dk_diffusion_sampling_devices` for MiniMax-H3 by its latent sizes and without budgets:
+/// every one of the `available` devices is taken to hold the model, so the sample runs
+/// on the first of them that the count returned names. The decision is not reported.
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     available: usize,
@@ -340,7 +420,7 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     let result = parse_window_spec(windows).and_then(|windows| {
         let family = DiffusionFamilyKind::MiniMaxH3;
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
-        let (selection, _) = plan_ranks(PlannedSample {
+        let planned = plan_ranks(PlannedSample {
             traits: SamplingTraits { family, media, controlled },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             secondary: audio_frames,
@@ -350,8 +430,9 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
             cfg,
             offered: available,
             budgets: None,
+            ordinals: &[],
         })?;
-        Ok(selection.ranks)
+        Ok(planned.selection.ranks())
     });
     result.unwrap_or_else(|e| {
         set_err(&e);
@@ -378,10 +459,16 @@ pub struct DkH3Control {
     end: f32,
 }
 
+/// The ranks a sample was granted: the `count` rank indices at `ranks`.
+pub(crate) unsafe fn granted_ranks(ranks: *const usize, count: usize) -> Result<Vec<usize>> {
+    ensure!(!ranks.is_null() && count > 0, "Expected the ranks the sample was granted");
+    Ok(std::slice::from_raw_parts(ranks, count).to_vec())
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_conditioned_av(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    granted: Result<Vec<usize>>,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -413,7 +500,8 @@ unsafe fn sample_conditioned_av(
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
-        let running = h.execution.run_on_ranks(granted)?;
+        let granted = granted?;
+        let running = h.execution.run_on_ranks(&granted)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
@@ -514,50 +602,24 @@ unsafe fn sample_conditioned_av(
             slots.push(slot);
         }
         let dim = h.engine.context_dim();
-        // The grant's admission counts each text copy until it is made, and again once
-        // this call lets it go. It counts the negative only when the sampler runs it.
-        let mut pos = conditioning(positive, dim, seed)?;
-        let _positive = conditioning_copied(running.as_ref(), &pos);
-        if guide_count != 0 {
-            ensure!(!guides.is_null(), "Missing frame guides");
-            let end = latent_pixel_starts(frames)[frames];
-            let mut keyframes = Vec::with_capacity(guide_count);
-            for guide in std::slice::from_raw_parts(guides, guide_count) {
-                ensure!(
-                    (guide.frame as f64) < end
-                        && !guide.data.is_null()
-                        && guide.len == video_len / frames,
-                    "Invalid MiniMax frame guide at frame {}",
-                    guide.frame
-                );
-                keyframes.push(H3Keyframe {
-                    resolved_frame_index: guide.frame as f64,
-                    video_latent: Some(std::slice::from_raw_parts(guide.data, guide.len).to_vec()),
-                    vt: 1,
-                    lat_h: height,
-                    lat_w: width,
-                    audio_latent: None,
-                    rt: 0,
-                });
-            }
-            let ext = pos.h3_ext.get_or_insert_with(Default::default);
-            let h3 = &mut std::sync::Arc::make_mut(ext).h3_cond;
-            h3.keyframes = keyframes;
-            h3.seed = seed;
-        }
-        let mut neg = if negative.is_null() && !runs_negative(cfg) {
-            None
+        let guides = if guide_count == 0 {
+            &[][..]
         } else {
-            Some(conditioning(
-                negative.as_ref().context("Missing negative prompt")?,
-                dim,
-                seed,
-            )?)
+            ensure!(!guides.is_null(), "Missing frame guides");
+            std::slice::from_raw_parts(guides, guide_count)
         };
-        let _negative = neg
-            .as_ref()
-            .filter(|_| runs_negative(cfg))
-            .and_then(|neg| conditioning_copied(running.as_ref(), neg));
+        // The grant's admission counts the copies of each prompt until they are made, and
+        // again once this call lets them go.
+        let latent = [frames, height, width];
+        let mut pos = imported(positive, guides, dim, seed, latent)?;
+        let _positive = conditioning_copied(running.as_ref(), &pos);
+        let mut neg = if copies_negative(running.is_some(), !negative.is_null(), cfg) {
+            let negative = negative.as_ref().context("Missing negative prompt")?;
+            Some(imported(negative, &[], dim, seed, latent)?)
+        } else {
+            None
+        };
+        let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running.as_ref(), neg));
         let mut noise = prepare_multistream_seed_noise_f32(
             &[&video_shape, &audio_shape],
             seed,
@@ -609,7 +671,7 @@ unsafe fn sample_conditioned_av(
         let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
-            granted,
+            &granted,
             mode,
             &guider,
             noise.next().unwrap(),
@@ -645,59 +707,253 @@ mod conditioning_tests {
     use super::*;
 
     /// The bytes counted for a prompt are the bytes the host pool holds once the prompt
-    /// is imported, with and without tags, a picture and an audio clip to go with it.
+    /// is imported: the text alone, and the text with tags, a picture, a video, an audio
+    /// clip and two frame guides.
     #[test]
     fn a_prompt_is_counted_at_what_its_import_holds_in_the_host_pool() {
         let _turn = dinkster_hal::device_test_guard();
         let pool = dinkster_hal::HostRamPool::global();
         const WIDTH: usize = 8;
-        let picture = vec![0.5f32; 24 * 2 * 3];
-        let images = [DkH3Image {
-            data: picture.as_ptr(),
-            len: picture.len(),
+        // A latent of 5 frames, 2 high and 3 wide.
+        let latent = [5, 2, 3];
+        let (picture, video) = (vec![0.5f32; 24 * 2 * 3], vec![0.5f32; 24 * 4 * 2 * 3]);
+        let image = |latent: &Vec<f32>, ticks| DkH3Image {
+            data: latent.as_ptr(),
+            len: latent.len(),
             height: 2,
             width: 3,
-            ticks: 1,
+            ticks,
             prune_ratio: 0.0,
-        }];
+        };
+        let images = [image(&picture, 1), image(&video, 4)];
         let clip = vec![0.5f32; 64 * 5];
         let audio = [DkH3Audio { data: clip.as_ptr(), len: clip.len() }];
+        let guide = vec![0.5f32; 24 * 2 * 3];
+        let guides = [0, 9].map(|frame| DkFrameGuide { frame, data: guide.as_ptr(), len: guide.len() });
         for (rows, with_references) in [(1, false), (3, false), (77, true)] {
             let (text, tags) = (vec![0.5f32; rows * WIDTH], vec![1u8; rows]);
-            let none = std::ptr::null::<u8>();
-            let prompt = DkH3Prompt {
+            let mut prompt = DkH3Prompt {
                 data: text.as_ptr(),
                 len: text.len(),
-                tags: if with_references { tags.as_ptr() } else { none.cast() },
-                tag_count: if with_references { rows } else { 0 },
-                images: if with_references { images.as_ptr() } else { none.cast() },
-                image_count: usize::from(with_references),
-                audio: if with_references { audio.as_ptr() } else { none.cast() },
-                audio_count: usize::from(with_references),
+                tags: std::ptr::null(),
+                tag_count: 0,
+                images: std::ptr::null(),
+                image_count: 0,
+                audio: std::ptr::null(),
+                audio_count: 0,
             };
+            let mut described: (usize, Vec<usize>, &[DkFrameGuide]) = (0, Vec::new(), &[]);
+            if with_references {
+                (prompt.tags, prompt.tag_count) = (tags.as_ptr(), rows);
+                (prompt.images, prompt.image_count) = (images.as_ptr(), images.len());
+                (prompt.audio, prompt.audio_count) = (audio.as_ptr(), audio.len());
+                let latents = vec![picture.len(), video.len(), clip.len(), guide.len(), guide.len()];
+                described = (rows, latents, &guides);
+            }
+            let (tagged, latents, guides) = described;
             let before = pool.held_bytes();
-            let imported = unsafe { conditioning(&prompt, WIDTH, 7) }.unwrap();
+            let imported = unsafe { imported(&prompt, guides, WIDTH, 7, latent) }.unwrap();
             let held = pool.held_bytes() - before;
-            assert_eq!(prompt_host_bytes(text.len()), held, "{rows} rows");
-            assert_eq!(held, 4 * rows * WIDTH);
-            // The buffers the admission is told of are all of them.
-            let told: usize = imported
-                .host_buffers()
-                .map(|buffer| ConditioningBuffer::host_bytes(buffer.capacity()))
-                .sum();
+            assert_eq!(prompt_host_bytes(text.len(), tagged, &latents), Some(held), "{rows} rows");
+            let values = text.len() + latents.iter().sum::<usize>();
+            assert_eq!(held, 4 * values + 8 * tagged);
+            // The copies the admission is told of are all of them.
+            let told: usize = imported.host_copies().iter().map(|copy| copy.counted_bytes()).sum();
             assert_eq!(told, held);
+            // A clone shares the copies and their count, and a prompt counted again is
+            // counted once.
+            let mut shared = imported.clone();
+            assert_eq!(pool.held_bytes() - before, held);
             drop(imported);
+            shared.count_owned_copies();
+            assert_eq!(pool.held_bytes() - before, held);
+            drop(shared);
             assert_eq!(pool.held_bytes(), before);
+        }
+        assert_eq!(prompt_host_bytes(usize::MAX / 4, 0, &[1]), None);
+        assert_eq!(prompt_host_bytes(1, usize::MAX / 8 + 1, &[]), None);
+    }
+
+    /// A call under a grant copies its negative prompt only when the sampler runs it. A
+    /// call without a grant copies any negative it is given, as it did before grants.
+    #[test]
+    fn a_managed_call_copies_no_negative_its_sampler_does_not_run() {
+        for (managed, given, cfg, copied) in [
+            (true, true, 1.0, false),
+            (true, false, 1.0, false),
+            (true, true, 3.5, true),
+            // The import then fails for the missing prompt, as CFG requires one.
+            (true, false, 3.5, true),
+            (false, true, 1.0, true),
+            (false, false, 1.0, false),
+            (false, true, 3.5, true),
+            (false, false, 3.5, true),
+            (true, true, 0.0, true),
+            (true, true, 1.000_001, true),
+        ] {
+            assert_eq!(copies_negative(managed, given, cfg), copied, "{managed} {given} {cfg}");
+        }
+    }
+
+    static HELD_WHILE_SAMPLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn note_held(_step: usize, _steps: usize) -> bool {
+        let held = dinkster_hal::HostRamPool::global().held_bytes();
+        HELD_WHILE_SAMPLING.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// One two-step sample of a small clip. Returns the video and audio latents, and the
+    /// most the host pool held when a step was reported.
+    unsafe fn sample(
+        handle: *mut DkDiffusionHandle,
+        cfg: f32,
+        positive: &[f32],
+        negative: Option<&[f32]>,
+    ) -> std::result::Result<(Vec<f32>, Vec<f32>, usize), String> {
+        let [frames, height, width, audio_frames] = [2, 4, 4, 4];
+        let prompt = |text: &[f32]| DkH3Prompt {
+            data: text.as_ptr(),
+            len: text.len(),
+            tags: std::ptr::null(),
+            tag_count: 0,
+            images: std::ptr::null(),
+            image_count: 0,
+            audio: std::ptr::null(),
+            audio_count: 0,
+        };
+        let negative = negative.map(prompt);
+        let mut video = vec![0f32; 24 * frames * height * width];
+        let mut audio = vec![0f32; 32 * 2 * audio_frames];
+        HELD_WHILE_SAMPLING.store(0, std::sync::atomic::Ordering::Relaxed);
+        let rc = dk_sample_conditioned_av_f32_with_events_v10(
+            handle,
+            1,
+            2374,
+            2,
+            cfg,
+            c"euler".as_ptr(),
+            std::ptr::null(),
+            c"auto".as_ptr(),
+            c"{}".as_ptr(),
+            &prompt(positive),
+            negative.as_ref().map_or(std::ptr::null(), |negative| negative),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            frames,
+            height,
+            width,
+            audio_frames,
+            video.as_mut_ptr(),
+            video.len(),
+            audio.as_mut_ptr(),
+            audio.len(),
+            None,
+            Some(note_held),
+            None,
+        );
+        if rc != 0 {
+            return Err(std::ffi::CStr::from_ptr(crate::dk_last_error_message()).to_string_lossy().into_owned());
+        }
+        Ok((video, audio, HELD_WHILE_SAMPLING.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// With a real checkpoint, through the exports a worker calls. At a CFG of one a call
+    /// under a grant gives the same latents with a negative prompt as without one and
+    /// holds no copy of it, while a call without a grant still copies the negative it is
+    /// given and gives those latents too. At any other CFG the negative is copied and
+    /// changes the result, under a grant as without one, and a call that has none fails.
+    #[test]
+    #[ignore = "needs a GPU and DINKSTER_H3_DIFFUSION, a MiniMax H3 diffusion checkpoint"]
+    fn a_negative_the_sampler_does_not_run_changes_no_latent() {
+        let _turn = dinkster_hal::device_test_guard();
+        let path = std::env::var("DINKSTER_H3_DIFFUSION").expect("DINKSTER_H3_DIFFUSION");
+        let checkpoint = std::ffi::CString::new(path.as_str()).unwrap();
+        let said = || unsafe { std::ffi::CStr::from_ptr(crate::dk_last_error_message()) }.to_string_lossy().into_owned();
+        // The device budget of each backend, in MiB.
+        let budget = std::env::var("DINKSTER_H3_DEVICE_MIB").map_or(12 << 10, |mib| mib.parse::<usize>().unwrap()) << 20;
+        unsafe {
+            // Without a grant.
+            let backend = crate::dk_backend_create(budget);
+            assert!(!backend.is_null(), "{}", said());
+            let direct = dk_mgpu_diffusion_engine_create_with_adapters(
+                &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
+            );
+            assert!(!direct.is_null(), "{}", said());
+            let dim = (*direct).engine.context_dim();
+            let text = |rows: usize, scale: f32| -> Vec<f32> {
+                (0..rows * dim).map(|i| scale * ((i % 97) as f32 / 97.0 - 0.5)).collect()
+            };
+            let (positive, negative) = (text(3, 1.0), text(5, -0.7));
+            let copy = 4 * negative.len();
+            // The first sample leaves the rows it computed behind for the others.
+            sample(direct, 1.0, &positive, None).unwrap();
+            let alone = sample(direct, 1.0, &positive, None).unwrap();
+            let beside = sample(direct, 1.0, &positive, Some(&negative)).unwrap();
+            assert_eq!((&alone.0, &alone.1), (&beside.0, &beside.1));
+            assert_eq!(beside.2 - alone.2, copy, "a call without a grant copies the negative it is given");
+            let guided = sample(direct, 3.5, &positive, Some(&negative)).unwrap();
+            assert_ne!(guided.0, alone.0);
+            assert!(sample(direct, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            crate::dk_mgpu_diffusion_engine_destroy(direct);
+            crate::dk_backend_destroy(backend);
+
+            // Under a grant that counted the negative for a CFG of 3.5 and not for one.
+            let backend = crate::dk_backend_create(budget);
+            let open = |cfg: f32| {
+                let spec = format!(
+                    r#"{{"weights": [{{"kind": "minimax_h3.diffusion", "path": {path:?}}}],
+                        "schedule": {{"steps": 2, "sampler": "euler"}},
+                        "conditioning": {{"cfg": {cfg:?}, "positive": {{"shape": [3, {dim}]}},
+                            "negative": {{"shape": [5, {dim}]}}}}}}"#
+                );
+                let spec = std::ffi::CString::new(spec).unwrap();
+                let none = std::ptr::null();
+                let grant = crate::managed::dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
+                assert_ne!(grant, 0, "{}", said());
+                assert_ne!(crate::managed::dk_managed_grant_assign_device(grant, backend, budget), 0, "{}", said());
+                grant
+            };
+            let unguided = open(1.0);
+            let managed = crate::managed::dk_managed_h3_sampler_create(
+                unguided, &backend.cast_const(), 1, checkpoint.as_ptr(), c"[]".as_ptr(),
+            );
+            assert!(!managed.is_null(), "{}", said());
+            sample(managed, 1.0, &positive, None).unwrap();
+            let managed_alone = sample(managed, 1.0, &positive, None).unwrap();
+            let managed_beside = sample(managed, 1.0, &positive, Some(&negative)).unwrap();
+            assert_eq!((&managed_alone.0, &managed_alone.1), (&alone.0, &alone.1));
+            assert_eq!((&managed_beside.0, &managed_beside.1), (&alone.0, &alone.1));
+            assert_eq!(managed_beside.2, managed_alone.2, "a call under a grant copies no negative it does not run");
+            crate::managed::dk_managed_grant_close(unguided);
+
+            let grant = open(3.5);
+            assert_eq!(crate::managed::dk_managed_diffusion_bind(grant, managed), 0, "{}", said());
+            let managed_guided = sample(managed, 3.5, &positive, Some(&negative)).unwrap();
+            assert_eq!((&managed_guided.0, &managed_guided.1), (&guided.0, &guided.1));
+            assert!(sample(managed, 3.5, &positive, None).unwrap_err().contains("Missing negative prompt"));
+            crate::managed::dk_managed_grant_close(grant);
+            crate::dk_mgpu_diffusion_engine_destroy(managed);
+            crate::dk_backend_destroy(backend);
         }
     }
 }
 
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
+/// The sample runs on the `rank_count` ranks of the handle that `ranks` names, the
+/// first of them as its rank zero, or on the first of those that its split uses.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    ranks: *const usize,
+    rank_count: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -729,7 +985,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
 ) -> i32 {
     sample_conditioned_av(
         handle,
-        granted,
+        granted_ranks(ranks, rank_count),
         seed,
         steps,
         cfg,
@@ -761,8 +1017,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     )
 }
 
-/// `dk_sample_conditioned_av_f32_with_events_v11` for a caller whose `dispatch` takes
-/// the ranks and the split without the reason.
+/// `dk_sample_conditioned_av_f32_with_events_v11` on the handle's first `granted` ranks,
+/// for a caller whose `dispatch` takes the ranks and the split without the reason.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     handle: *mut DkDiffusionHandle,
@@ -798,7 +1054,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
 ) -> i32 {
     sample_conditioned_av(
         handle,
-        granted,
+        Ok((0..granted).collect()),
         seed,
         steps,
         cfg,

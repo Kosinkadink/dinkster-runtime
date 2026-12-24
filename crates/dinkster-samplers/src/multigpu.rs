@@ -401,16 +401,22 @@ where
     /// Lend resident models in device order for an entire sample. Exclusive access
     /// prevents another dispatch from waiting on workers while they are lent out.
     pub fn with_ranks<T>(&mut self, run: impl FnOnce(&mut [&mut E]) -> Result<T>) -> Result<T> {
-        self.with_active_ranks(self.world_size(), run)
+        let all: Vec<usize> = (0..self.world_size()).collect();
+        self.with_active_ranks(&all, run)
     }
 
+    /// Lends the `active` ranks to `run`, in the order they are named.
     pub fn with_active_ranks<T>(
         &mut self,
-        active: usize,
+        active: &[usize],
         run: impl FnOnce(&mut [&mut E]) -> Result<T>,
     ) -> Result<T> {
-        if !(1..=self.world_size()).contains(&active) {
-            bail!("Invalid active rank count {active}");
+        let named_once = |(at, rank): (usize, &usize)| !active[..at].contains(rank);
+        if active.is_empty()
+            || active.iter().any(|&rank| rank >= self.world_size())
+            || !active.iter().enumerate().all(named_once)
+        {
+            bail!("Invalid active ranks {active:?}");
         }
         struct Loans<E>(Vec<(E, Sender<E>)>);
         impl<E> Drop for Loans<E> {
@@ -421,8 +427,9 @@ where
             }
         }
 
-        let mut loans = Loans(Vec::with_capacity(active));
-        for (rank, tx) in self.senders[..active].iter().enumerate() {
+        let mut loans = Loans(Vec::with_capacity(active.len()));
+        for &rank in active {
+            let tx = &self.senders[rank];
             let (reply, model) = mpsc::channel();
             let (give_back, reclaim) = mpsc::channel();
             tx.send(WorkerTask::Lend { reply, reclaim })
