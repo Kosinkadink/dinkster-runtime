@@ -326,9 +326,11 @@ impl ComputedStore {
     }
 
     /// The rows for `keys`, in their order, computing the ones the store lacks: a step
-    /// cannot run without its rows, so nothing is asked of the pool for them. The rows of
-    /// other steps that no admission counted stay only when the pool has room for them
-    /// beside the rows this step must compute.
+    /// cannot run without its rows, so nothing is asked of the pool to compute them. The
+    /// store keeps a computed row that an admission counted. It keeps the others only
+    /// when the pool has room for them: without it they last as long as the caller
+    /// holds them. No row the store has gives way to them; the pool takes idle rows
+    /// when work it admitted needs their room (`discard_cached_results`).
     ///
     /// `fill` is called at most once, with the keys of the rows to compute, in ascending
     /// order, and a zeroed row for each. When it fails, the store is as it was.
@@ -340,17 +342,21 @@ impl ComputedStore {
         let mut rows = self.begin();
         let claims = self.live_claims();
         let missing = self.missing(&rows, keys);
-        let uncounted = missing.iter().filter(|&&key| !claims.reserves(key)).count();
-        let keep_planned = uncounted == 0 || self.has_optional_room(uncounted);
-        let hits: Vec<u64> = keys.iter().filter_map(|&key| self.near(&rows, key)).collect();
-        self.retain(&mut rows, |key| {
-            hits.contains(&key) || claims.reserves(key) || (keep_planned && claims.plans(key))
-        });
+        let uncounted: Vec<u64> =
+            missing.iter().copied().filter(|&key| !claims.reserves(key)).collect();
+        let room = uncounted.is_empty() || self.has_optional_room(uncounted.len());
         let result = self.compute(&mut rows, &missing, fill);
         self.settle(&rows);
         result?;
         let row = |&key| rows[&self.near(&rows, key).expect("a requested row was computed")].clone();
-        Ok(keys.iter().map(row).collect())
+        let found = keys.iter().map(row).collect();
+        if !room {
+            for key in &uncounted {
+                rows.remove(key);
+            }
+            self.held_bytes.fetch_sub(uncounted.len() * self.row_bytes(), Ordering::AcqRel);
+        }
+        Ok(found)
     }
 
     fn begin(&self) -> MutexGuard<'_, Rows> {
@@ -668,10 +674,13 @@ mod tests {
         // The pool has no room: nothing is computed ahead.
         store.prepare(&plan, recording(&calls)).unwrap();
         assert!(calls.borrow().is_empty());
-        // Each step computes its own row, and the row of the step before gives way to it.
+        // Each step computes its own row, which lasts as long as the step holds it.
         for key in [10, 50, 90] {
-            assert_eq!(store.rows(&[key], recording(&calls)).unwrap()[0][0], key as f32);
-            assert_eq!((store.held_host_bytes(), turn.grown().0), (ROW, ROW));
+            let row = store.rows(&[key], recording(&calls)).unwrap().remove(0);
+            assert_eq!(row[0], key as f32);
+            assert_eq!((store.held_host_bytes(), turn.grown().0), (0, ROW));
+            drop(row);
+            assert_eq!(turn.grown().0, 0);
         }
         assert_eq!(*calls.borrow(), [vec![10], vec![50], vec![90]]);
 
@@ -685,13 +694,31 @@ mod tests {
                 bail!("no memory for {} rows at once", keys.len())
             })
             .unwrap();
-        assert_eq!((tried.get(), store.held_host_bytes(), turn.grown().0), (2, ROW, ROW));
+        assert_eq!((tried.get(), store.held_host_bytes(), turn.grown().0), (3, 0, 0));
+        // With room, a step's row stays, and so do the rows computed ahead of their steps.
         assert_eq!(store.rows(&[50], recording(&calls)).unwrap()[0][0], 50.0);
-        // And with room, the rows computed ahead stay for their steps.
         store.prepare(&plan, recording(&calls)).unwrap();
-        assert_eq!(calls.borrow().last().unwrap(), &[10]);
+        assert_eq!(calls.borrow().last().unwrap(), &[10, 90]);
         store.rows(&[10, 50, 90], unasked).unwrap();
         assert_eq!(store.held_host_bytes(), 3 * ROW);
+    }
+
+    #[test]
+    fn rows_that_no_run_named_stay_while_the_pool_has_room_and_only_as_many_as_fit() {
+        let turn = PoolTurn::with_room(2 * ROW);
+        let store = store("rows no run named");
+        let calls = RefCell::new(Vec::new());
+        // A caller that names no run ahead asks for one row at a time, twice over.
+        for _ in 0..2 {
+            for key in [10, 50, 90] {
+                assert_eq!(store.rows(&[key], recording(&calls)).unwrap()[0][0], key as f32);
+            }
+        }
+        // The first two rows fit and are computed once. The third never fits beside
+        // them, and they do not give way to it.
+        assert_eq!(*calls.borrow(), [vec![10], vec![50], vec![90], vec![90]]);
+        assert_eq!((store.held_host_bytes(), turn.grown()), (2 * ROW, (2 * ROW, 0)));
+        assert_eq!(store.discard_cached_results(usize::MAX), 2 * ROW);
     }
 
     #[test]
@@ -730,9 +757,10 @@ mod tests {
         // The row that was there is the same row, and no byte of the failed ones is counted.
         assert_eq!(turn.grown(), (ROW, ROW));
         assert!(Arc::ptr_eq(&kept, &store.rows(&[10], unasked).unwrap()[0]));
-        // The store computes the row for the next caller, from zeroed memory again.
-        assert_eq!(store.rows(&[20], recording(&calls)).unwrap()[0][0], 20.0);
-        assert_eq!(turn.grown(), (2 * ROW, 0));
+        // The store computes the row for the next caller, from zeroed memory again. Of the
+        // rows that call computes, it keeps the one the admission counted.
+        assert_eq!(store.rows(&[20, 60], recording(&calls)).unwrap()[0][0], 20.0);
+        assert_eq!((store.held_host_bytes(), turn.grown()), (2 * ROW, (2 * ROW, 0)));
     }
 
     #[test]
