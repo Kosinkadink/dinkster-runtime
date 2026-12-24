@@ -116,32 +116,39 @@ impl Execution {
         Ok(())
     }
 
-    /// `run` for a call that samples on the first `ranks` devices of a managed handle,
-    /// each of which the bound grant has to be assigned.
-    pub(crate) fn run_on_ranks(&self, ranks: usize) -> Result<Option<Running>> {
+    /// `run` for a call that samples on the `ranks` of a managed handle, each of whose
+    /// devices the bound grant has to be assigned.
+    pub(crate) fn run_on_ranks(&self, ranks: &[usize]) -> Result<Option<Running>> {
         let running = self.run()?;
         if let (Some(running), Some(bound)) = (&running, &self.0) {
-            let devices = bound
-                .backends
-                .get(..ranks)
-                .context("The call samples on more devices than the model is loaded on")?;
-            running.ensure_assigned(devices)?;
+            let device = |&rank: &usize| bound.backends.get(rank).cloned();
+            let devices: Vec<_> = ranks
+                .iter()
+                .map(device)
+                .collect::<Option<_>>()
+                .context("The call samples on a rank the model is not loaded on")?;
+            running.ensure_assigned(&devices)?;
         }
         Ok(running)
     }
 
     /// Binds a later call's grant for the calls the binding thread makes. The grant has
-    /// to declare every checkpoint the handle was created from and be assigned its
-    /// first device. A call may sample on fewer devices than the model is loaded on, so
-    /// the rest are checked when it samples. A call already running on the handle keeps
-    /// the grant it started under.
+    /// to declare every checkpoint the handle was created from and be assigned one of
+    /// its devices. A call may sample on some of the devices the model is loaded on,
+    /// whichever they are, so each is checked when it samples. A call already running
+    /// on the handle keeps the grant it started under.
     fn bind(&self, grant: &Arc<ManagedGrant>) -> Result<()> {
         let bound = self
             .0
             .as_ref()
             .context("This model was loaded without a grant and cannot run under one")?;
+        let is_assigned = |backend: &&Arc<CudaBackend>| {
+            grant.ensure_assigned(std::slice::from_ref(*backend)).is_ok()
+        };
+        let device = bound.backends.iter().find(is_assigned).unwrap_or(&bound.backends[0]);
         for loaded in &bound.loaded {
-            grant.authorize(loaded.role, &loaded.path, &bound.backends[..1], loaded.kind)?;
+            let device = std::slice::from_ref(device);
+            grant.authorize(loaded.role, &loaded.path, device, loaded.kind)?;
         }
         let mut grants = bound.grants.lock().unwrap();
         grants.retain(|_, held| held.upgrade().is_some_and(|held| held.is_live()));
@@ -671,13 +678,25 @@ mod tests {
         // A model loaded on two devices runs for a call that was assigned the first, on
         // that device alone.
         let second = CudaBackend::new(BUDGET).unwrap();
-        let wide =
-            Execution::managed(&next, vec![backend.clone(), second], vec![flux_weights()]);
+        let both = vec![backend.clone(), second.clone()];
+        let wide = Execution::managed(&next, both, vec![flux_weights()]);
         wide.bind(&next).unwrap();
-        assert!(wide.run_on_ranks(1).unwrap().is_some());
-        let unassigned = refusal(wide.run_on_ranks(2));
+        assert!(wide.run_on_ranks(&[0]).unwrap().is_some());
+        for ranks in [&[0, 1][..], &[1], &[1, 0]] {
+            let unassigned = refusal(wide.run_on_ranks(ranks));
+            assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
+        }
+        assert!(wide.run_on_ranks(&[0, 2]).is_err());
+
+        // A call that was assigned the second runs it there alone, and one that was
+        // assigned neither cannot be bound to it.
+        let other = declared_flux("flux.safetensors");
+        assert!(wide.bind(&other).is_err());
+        other.assign_device(&second).unwrap();
+        wide.bind(&other).unwrap();
+        assert!(wide.run_on_ranks(&[1]).unwrap().is_some());
+        let unassigned = refusal(wide.run_on_ranks(&[0]));
         assert!(unassigned.contains("was not assigned to this call"), "{unassigned}");
-        assert!(wide.run_on_ranks(3).is_err());
 
         // A handle the ungranted API loaded needs no grant and cannot take one.
         let ungranted = Execution::default();
@@ -700,7 +719,7 @@ mod tests {
 
         first.close();
         assert!(backend.has_live_grant(), "the other call's grant is still live");
-        let stale = refusal(handle.run_on_ranks(1));
+        let stale = refusal(handle.run_on_ranks(&[0]));
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
         // The live grant did not declare the model, so it cannot be bound to it either.
         let undeclared = handle.bind(&other).unwrap_err().to_string();

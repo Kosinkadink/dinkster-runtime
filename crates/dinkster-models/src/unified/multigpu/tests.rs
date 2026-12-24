@@ -15,70 +15,82 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
     }
 }
 
-/// The split name, the rank count and the reason of a selection.
+/// The split name, the rank count and the reason of a selection without budgets,
+/// which takes the offered devices in their order.
 fn chosen(
     request: &RankRequest<'_>,
     offered: usize,
-    budgets: Option<&[usize]>,
     access: impl Fn(usize, usize) -> bool,
 ) -> (&'static str, usize, String) {
-    let budgets = budgets.map(|granted| RankBudgets { granted, whole: 100 });
-    let selection = select_ranks(request, offered, budgets, access).unwrap();
-    (selection.split(request.windows.is_some()), selection.ranks, selection.reason())
+    let selection = select_ranks(request, offered, None, access).unwrap();
+    assert!(selection.devices.iter().copied().eq(0..selection.ranks()));
+    (selection.split(request.windows.is_some()), selection.ranks(), selection.reason())
+}
+
+/// The split name, the devices and the reason of a selection among devices that are
+/// granted `budgets`, for a model that is 100 bytes whole.
+fn placed(
+    request: &RankRequest<'_>,
+    budgets: &[usize],
+    access: impl Fn(usize, usize) -> bool,
+) -> (&'static str, Vec<usize>, String) {
+    let granted = RankBudgets { granted: budgets, whole: 100 };
+    let selection = select_ranks(request, budgets.len(), Some(granted), access).unwrap();
+    (selection.split(request.windows.is_some()), selection.devices.clone(), selection.reason())
 }
 
 #[test]
 fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     let all = |_, _| true;
     let ulysses = request("sequence", H3_HEADS, 1.0);
-    assert_eq!(chosen(&ulysses, 2, None, all), ("sequence", 2, String::new()));
+    assert_eq!(chosen(&ulysses, 2, all), ("sequence", 2, String::new()));
     assert_eq!(
-        chosen(&ulysses, 3, None, all),
+        chosen(&ulysses, 3, all),
         ("sequence", 2, "56 attention heads do not divide among 3 GPUs".into())
     );
-    assert_eq!(chosen(&ulysses, 16, None, all), ("sequence", 8, "at most 8 GPUs work together".into()));
-    assert_eq!(chosen(&request("sequence", Some(24), 1.0), 3, None, all).1, 3);
+    assert_eq!(chosen(&ulysses, 16, all), ("sequence", 8, "at most 8 GPUs work together".into()));
+    assert_eq!(chosen(&request("sequence", Some(24), 1.0), 3, all).1, 3);
     // Ring partitions tokens, so it takes ranks that do not divide the heads.
-    assert_eq!(chosen(&request("ring", H3_HEADS, 1.0), 3, None, all), ("ring", 3, String::new()));
-    assert_eq!(chosen(&request("ring_fp8", H3_HEADS, 1.0), 3, None, all).0, "ring_fp8");
+    assert_eq!(chosen(&request("ring", H3_HEADS, 1.0), 3, all), ("ring", 3, String::new()));
+    assert_eq!(chosen(&request("ring_fp8", H3_HEADS, 1.0), 3, all).0, "ring_fp8");
     assert_eq!(
-        chosen(&request("sequence", Some(7), 1.0), 4, None, all),
+        chosen(&request("sequence", Some(7), 1.0), 4, all),
         ("single", 1, "7 attention heads do not divide among 4 GPUs; each step needs one prediction".into())
     );
 
     // Device 3 cannot read device 0: the first three still form a group.
     let one_way = |a, b| (a, b) != (3, 0);
     assert_eq!(
-        chosen(&request("ring", H3_HEADS, 1.0), 4, None, one_way),
+        chosen(&request("ring", H3_HEADS, 1.0), 4, one_way),
         ("ring", 3, "GPU 3 has no usable direct link to the GPUs before it".into())
     );
-    assert_eq!(chosen(&ulysses, 4, None, one_way).1, 2);
+    assert_eq!(chosen(&ulysses, 4, one_way).1, 2);
     // Device 0 cannot read device 1: no group forms, and CFG keeps its second GPU.
     let unlinked = |a, b| (a, b) != (0, 1);
     assert_eq!(
-        chosen(&request("ring", H3_HEADS, 2.0), 4, None, unlinked),
+        chosen(&request("ring", H3_HEADS, 2.0), 4, unlinked),
         ("guidance", 2, "GPU 1 has no usable direct link to the GPUs before it; split CFG uses two GPUs".into())
     );
     assert_eq!(
-        chosen(&ulysses, 2, None, unlinked),
+        chosen(&ulysses, 2, unlinked),
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
     assert_eq!(
-        chosen(&controlled, 2, None, all),
+        chosen(&controlled, 2, all),
         ("guidance", 2, "sequence splitting does not support control latents".into())
     );
     assert_eq!(
-        chosen(&request("ring", None, 3.5), 2, None, all),
+        chosen(&request("ring", None, 3.5), 2, all),
         ("guidance", 2, "this model has no sequence split".into())
     );
     assert_eq!(
-        chosen(&request("sequence", None, 1.0), 2, None, all),
+        chosen(&request("sequence", None, 1.0), 2, all),
         ("single", 1, "this model has no sequence split; each step needs one prediction".into())
     );
     assert_eq!(
-        chosen(&request("ring", H3_HEADS, 2.0), 1, None, all),
+        chosen(&request("ring", H3_HEADS, 2.0), 1, all),
         ("single", 1, "one GPU is available to this model".into())
     );
 }
@@ -91,14 +103,14 @@ fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg(
         (2, ("guidance", 2, "")),
         (3, ("guidance", 2, "split CFG uses two GPUs")),
     ] {
-        let (split, ranks, reason) = chosen(&request("auto", None, 2.0), offered, None, all);
+        let (split, ranks, reason) = chosen(&request("auto", None, 2.0), offered, all);
         assert_eq!((split, ranks, reason.as_str()), expected);
     }
-    assert_eq!(chosen(&request("auto", None, 1.0), 2, None, all), ("single", 1, "each step needs one prediction".into()));
+    assert_eq!(chosen(&request("auto", None, 1.0), 2, all), ("single", 1, "each step needs one prediction".into()));
     let unguided = RankRequest { has_negative: false, ..request("guidance", None, 2.0) };
-    assert_eq!(chosen(&unguided, 2, None, all).1, 1);
+    assert_eq!(chosen(&unguided, 2, all).1, 1);
     assert_eq!(
-        chosen(&request("window", None, 2.0), 2, None, all),
+        chosen(&request("window", None, 2.0), 2, all),
         ("guidance", 2, "no context windows are set".into())
     );
 
@@ -115,20 +127,20 @@ fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg(
     };
     let (two, sequential, whole) = (plan(39, 1), plan(39, 3), plan(56, 0));
     let windowed = |plan, requested, cfg| RankRequest { windows: Some(plan), ..request(requested, H3_HEADS, cfg) };
-    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, None, all), ("window", 2, String::new()));
+    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, all), ("window", 2, String::new()));
     assert_eq!(
-        chosen(&windowed(&two, "auto", 2.0), 4, None, all),
+        chosen(&windowed(&two, "auto", 2.0), 4, all),
         ("window", 2, "no step has more than 2 context windows".into())
     );
     for plan in [&sequential, &whole] {
         assert_eq!(
-            chosen(&windowed(plan, "auto", 2.0), 2, None, all),
+            chosen(&windowed(plan, "auto", 2.0), 2, all),
             ("single", 1, "context windows run one at a time".into())
         );
     }
     for requested in ["guidance", "ring"] {
         assert_eq!(
-            chosen(&windowed(&two, requested, 2.0), 2, None, all),
+            chosen(&windowed(&two, requested, 2.0), 2, all),
             ("window", 2, "context windows take precedence".into())
         );
     }
@@ -137,57 +149,117 @@ fn automatic_selection_shares_windows_first_and_then_the_two_predictions_of_cfg(
     // a sequence split in the model.
     let apart = |_, _| false;
     for heads in [None, H3_HEADS] {
-        assert_eq!(chosen(&request("auto", heads, 2.0), 2, None, apart), ("guidance", 2, String::new()));
+        assert_eq!(chosen(&request("auto", heads, 2.0), 2, apart), ("guidance", 2, String::new()));
     }
     assert_eq!(
-        chosen(&request("ring", None, 2.0), 2, None, apart),
+        chosen(&request("ring", None, 2.0), 2, apart),
         ("guidance", 2, "this model has no sequence split".into())
     );
-    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, None, apart), ("window", 2, String::new()));
+    assert_eq!(chosen(&windowed(&two, "auto", 1.0), 2, apart), ("window", 2, String::new()));
 }
 
 #[test]
-fn a_rank_granted_less_than_rank_zero_and_less_than_the_model_is_left_out_with_those_after_it() {
+fn the_devices_with_room_for_the_model_run_a_sample_whatever_order_they_are_offered_in() {
     let all = |_, _| true;
     // The whole model is 100 bytes on a device.
     let cfg = request("auto", H3_HEADS, 2.0);
     let ring = request("ring", H3_HEADS, 2.0);
     let ulysses = request("sequence", H3_HEADS, 2.0);
-    let small = |rank| format!("GPU {rank}'s memory grant keeps too little of the model on it");
+    let small = |device| format!("GPU {device}'s memory grant keeps too little of the model on it");
     for split in [&cfg, &ring] {
         let name = if split.requested.is_sequence() { "ring" } else { "guidance" };
-        assert_eq!(chosen(split, 2, Some(&[400, 100]), all), (name, 2, String::new()));
-        assert_eq!(chosen(split, 2, Some(&[50, 50]), all), (name, 2, String::new()));
-        assert_eq!(chosen(split, 2, Some(&[50, 400]), all), (name, 2, String::new()));
-        assert_eq!(chosen(split, 2, Some(&[400, 99]), all), ("single", 1, small(1)));
-        assert_eq!(chosen(split, 2, Some(&[50, 49]), all), ("single", 1, small(1)));
-        assert_eq!(chosen(split, 2, Some(&[400, 0]), all), ("single", 1, small(1)));
-        assert_eq!(chosen(split, 2, Some(&[0, 0]), all), ("single", 1, small(1)));
+        // Both hold the model, or neither does and they are granted alike.
+        for budgets in [[400, 100], [100, 400], [50, 50]] {
+            assert_eq!(placed(split, &budgets, all), (name, vec![0, 1], String::new()));
+        }
+        // One holds the model or is granted more: it runs alone, first or second.
+        for (larger, less) in [(400, 99), (400, 50), (50, 49), (400, 0), (1, 0)] {
+            assert_eq!(placed(split, &[larger, less], all), ("single", vec![0], small(1)));
+            assert_eq!(placed(split, &[less, larger], all), ("single", vec![1], small(0)));
+        }
+        let nothing = RankBudgets { granted: &[0, 0], whole: 100 };
+        let refused = select_ranks(split, 2, Some(nothing), all).unwrap_err().to_string();
+        assert!(refused.contains("No offered device was granted memory"), "{refused}");
     }
-    assert_eq!(chosen(&ring, 3, Some(&[100, 100, 50]), all), ("ring", 2, small(2)));
-    // The ranks after one that is left out go with it, whatever they are granted.
+    // A device between two with room is passed over, and the two still work together.
+    assert_eq!(placed(&cfg, &[100, 50, 100], all), ("guidance", vec![0, 2], small(1)));
+    assert_eq!(placed(&ring, &[100, 50, 100], all), ("ring", vec![0, 2], small(1)));
+    assert_eq!(placed(&ring, &[100, 100, 50], all), ("ring", vec![0, 1], small(2)));
+    assert_eq!(placed(&ring, &[50, 100, 100], all), ("ring", vec![1, 2], small(0)));
+    // Ring needs a link between the devices it runs on, not with the one passed over.
+    assert_eq!(placed(&ring, &[100, 50, 100], |a, b| a != 1 && b != 1).1, vec![0, 2]);
     assert_eq!(
-        chosen(&request("ring", H3_HEADS, 1.0), 3, Some(&[100, 50, 100]), all),
-        ("single", 1, format!("{}; each step needs one prediction", small(1)))
+        placed(&ring, &[100, 50, 100], |a, b| (a, b) != (2, 0)),
+        (
+            "guidance",
+            vec![0, 2],
+            format!("GPU 2 has no usable direct link to the GPUs before it; {}", small(1))
+        )
     );
-    // Work that would not use the rank is not blamed on its budget.
+    // Work that would not use a device is not blamed on its budget, unless the budget
+    // is why it runs on a later one.
+    let one = request("auto", H3_HEADS, 1.0);
+    assert_eq!(placed(&one, &[100, 5], all), ("single", vec![0], "each step needs one prediction".into()));
+    assert_eq!(placed(&one, &[5, 100], all), ("single", vec![1], small(0)));
+    assert_eq!(placed(&cfg, &[100, 100, 5], all), ("guidance", vec![0, 1], "split CFG uses two GPUs".into()));
+
+    // Ulysses needs the whole model on every device it uses, and gives the second
+    // GPU back to CFG without it.
+    assert_eq!(placed(&ulysses, &[100, 400], all), ("sequence", vec![0, 1], String::new()));
+    assert_eq!(placed(&ulysses, &[50, 50], all), ("guidance", vec![0, 1], small(0)));
+    assert_eq!(placed(&ulysses, &[99, 400], all), ("single", vec![1], small(0)));
+    assert_eq!(placed(&ulysses, &[400, 99], all), ("single", vec![0], small(1)));
+    assert_eq!(placed(&ulysses, &[100, 99, 100], all), ("sequence", vec![0, 2], small(1)));
     assert_eq!(
-        chosen(&request("auto", H3_HEADS, 1.0), 2, Some(&[100, 5]), all),
-        ("single", 1, "each step needs one prediction".into())
+        placed(&ulysses, &[100, 100, 99, 100], all),
+        ("sequence", vec![0, 1], "56 attention heads do not divide among 3 GPUs".into())
     );
 
-    // Ulysses also needs the whole model on every rank it uses, rank zero included,
-    // and gives its second GPU back to CFG without it.
-    assert_eq!(chosen(&ulysses, 2, Some(&[100, 400]), all), ("sequence", 2, String::new()));
-    assert_eq!(chosen(&ulysses, 2, Some(&[50, 50]), all), ("guidance", 2, small(0)));
-    assert_eq!(chosen(&ulysses, 2, Some(&[99, 400]), all), ("guidance", 2, small(0)));
-    assert_eq!(chosen(&ulysses, 2, Some(&[400, 99]), all), ("single", 1, small(1)));
-    assert_eq!(chosen(&ulysses, 3, Some(&[100, 100, 99]), all), ("sequence", 2, small(2)));
-    assert_eq!(chosen(&ulysses, 4, Some(&[100, 100, 99, 100]), all), ("sequence", 2, small(2)));
+    // The same physical devices run the sample in every order they can be offered in.
+    let grants = [[10usize, 40, 400], [400, 100, 99], [30, 30, 20], [0, 70, 100], [5, 0, 0]];
+    let orders = [[0usize, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    // 33 latent frames in windows of 39 real frames are more windows a step than devices.
+    let windows = CompositeWindowPlan::compile(
+        FamilyMediaDescriptor::minimax_h3_av(),
+        DiffusionTensorShape::bcfhw(1, 2, 33, 2, 2).to_canonical_5d(DiffusionFamilyKind::MiniMaxH3),
+        92,
+        vec![WindowPlanLayer::minimax_h3_real_frames(39, 22, ContextFuseKind::Pyramid, 0, 5)],
+    )
+    .unwrap();
+    let windowed = RankRequest { windows: Some(&windows), ..request("auto", H3_HEADS, 1.0) };
+    for split in [&windowed, &request("ring", H3_HEADS, 1.0)] {
+        for physical in grants {
+            let run_on = |order: [usize; 3]| {
+                let offered = order.map(|device| physical[device]);
+                let mut devices: Vec<_> =
+                    placed(split, &offered, all).1.into_iter().map(|place| order[place]).collect();
+                devices.sort_unstable();
+                devices
+            };
+            let expected = run_on(orders[0]);
+            assert!(orders.iter().all(|&order| run_on(order) == expected), "{physical:?}");
+        }
+    }
+    assert_eq!(placed(&windowed, &[10, 40, 400], all).1, vec![2]);
+    assert_eq!(placed(&windowed, &[400, 100, 99], all).1, vec![0, 1]);
+    assert_eq!(placed(&windowed, &[30, 30, 20], all).1, vec![0, 1]);
 
     let short = RankBudgets { granted: &[100], whole: 100 };
     assert!(select_ranks(&cfg, 2, Some(short), all).is_err());
     assert!(select_ranks(&cfg, 0, None, all).is_err());
+}
+
+/// A reason names a device by its place in the offer, or by what the caller calls it.
+#[test]
+fn a_reason_names_the_device_as_its_caller_does() {
+    let budgets = RankBudgets { granted: &[5, 100], whole: 100 };
+    let selection = select_ranks(&request("auto", None, 2.0), 2, Some(budgets), |_, _| true).unwrap();
+    assert_eq!(selection.reason(), "GPU 0's memory grant keeps too little of the model on it");
+    let ordinals = [2, 3];
+    assert_eq!(
+        selection.reason_naming(|place| ordinals[place]),
+        "GPU 2's memory grant keeps too little of the model on it"
+    );
 }
 
 struct Rank {
@@ -639,7 +711,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     let cond = DiffusionConditioning::default();
     let mut sample = |guider: &CFGGuider<'_>| {
         pool.sample_f32(
-            2,
+            &[0, 1],
             MultiGpuDiffusionMode::Guidance,
             guider,
             vec![0.4; 24],
@@ -690,7 +762,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     let cond = DiffusionConditioning::default();
     let mut sample = |cfg, controls: &[ControlSlotSpec]| {
         group.sample_f32(
-            2,
+            &[0, 1],
             MultiGpuDiffusionMode::Auto,
             &CFGGuider { cfg_scale: cfg, sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -711,6 +783,51 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     assert_eq!(sample(1., &[])?, base);
     assert!(sample(2., &slots).is_err());
     assert_eq!(sample(1., &[])?, base);
+    Ok(())
+}
+
+/// The second rank of this group cannot take a control, which shows whether it ran.
+#[test]
+fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
+    let mut group = engine(3)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    let slots = [ControlSlotSpec::default()];
+    let mut ran = |ranks: &[usize]| {
+        let mut count = 0;
+        group.sample_f32(
+            ranks,
+            MultiGpuDiffusionMode::Auto,
+            &CFGGuider { cfg_scale: 2., sampler: SamplerKind::Euler, ..Default::default() },
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.],
+            &cond,
+            Some(&cond),
+            &[],
+            &slots,
+            |ranks, _, _| {
+                count = ranks;
+                Ok(())
+            },
+        ).map(|_| count)
+    };
+    assert_eq!(ran(&[0, 2])?, 2);
+    assert_eq!(ran(&[2, 0])?, 2);
+    assert_eq!(ran(&[2])?, 1);
+    for second in [&[0, 1][..], &[1], &[2, 1]] {
+        let failed = ran(second).unwrap_err().to_string();
+        assert!(failed.contains("control does not fit on the second rank"), "{failed}");
+    }
+    // Split CFG takes the first two of the ranks it is given.
+    assert_eq!(ran(&[2, 0, 1])?, 2);
+    for invalid in [&[][..], &[3], &[0, 0]] {
+        assert!(ran(invalid).is_err());
+    }
     Ok(())
 }
 
@@ -739,7 +856,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
             WindowPlanLayer::minimax_h3_real_frames(length, 22, ContextFuseKind::Pyramid, warmup, 5)
         });
         group.sample_f32(
-            granted,
+            &(0..granted).collect::<Vec<_>>(),
             MultiGpuDiffusionMode::Auto,
             &CFGGuider {
                 cfg_scale: cfg,
@@ -840,7 +957,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         let reference = run(&mut [&mut single])?;
         assert_eq!(single.calls.iter().any(|call| call.3), warmup > 0);
         let sampled = resident.sample_f32(
-            2,
+            &[0, 1],
             mode,
             &guider,
             vec![0.4; 136],

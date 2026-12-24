@@ -208,8 +208,12 @@ struct RankSpec {
     strategy: String,
     #[serde(default)]
     windows: crate::FfiWindowPlanSpec,
-    /// Bytes each offered device may map, in rank order.
+    /// Bytes each offered device may map, in the order they are offered.
     budgets: Vec<usize>,
+    /// The device ordinal of each offered device, or empty when each is its place in
+    /// `budgets`. Peer access is read between them and the reason names them.
+    #[serde(default)]
+    ordinals: Vec<usize>,
 }
 
 /// What choosing the ranks of a sample reads of it before a backend is opened.
@@ -224,12 +228,26 @@ struct PlannedSample<'a> {
     cfg: f32,
     offered: usize,
     budgets: Option<RankBudgets<'a>>,
+    /// The device ordinal of each offered device, or empty when each is its place.
+    ordinals: &'a [usize],
 }
 
-/// The selection of a planned sample, and whether it runs context windows.
-fn plan_ranks(sample: PlannedSample) -> Result<(RankSelection, bool)> {
-    let PlannedSample { traits, steps, cfg, .. } = sample;
+/// A planned sample's devices and split.
+struct Planned {
+    selection: RankSelection,
+    split: &'static str,
+    /// Why the requested split or some offered devices are not used, by ordinal.
+    reason: String,
+}
+
+fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
+    let PlannedSample { traits, steps, cfg, ordinals, .. } = sample;
     ensure!((1..=1000).contains(&steps) && cfg.is_finite(), "Invalid steps or CFG");
+    ensure!(
+        ordinals.is_empty() || ordinals.len() == sample.offered,
+        "Expected one ordinal for each offered device"
+    );
+    let ordinal = |place: usize| ordinals.get(place).copied().unwrap_or(place);
     let layers = crate::window_layers(sample.windows)?;
     let plan = (!layers.is_empty())
         .then(|| {
@@ -250,12 +268,13 @@ fn plan_ranks(sample: PlannedSample) -> Result<(RankSelection, bool)> {
         &request,
         sample.offered,
         sample.budgets,
-        dinkster_hal::CudaBackend::can_access_peer,
+        |a, b| dinkster_hal::CudaBackend::can_access_peer(ordinal(a), ordinal(b)),
     )?;
-    Ok((selection, plan.is_some()))
+    let (split, reason) = (selection.split(plan.is_some()), selection.reason_naming(ordinal));
+    Ok(Planned { selection, split, reason })
 }
 
-fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
+fn sampling_devices(spec: RankSpec) -> Result<Planned> {
     let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
     let (Some(traits), None) = (sampled.next(), sampled.next()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
@@ -287,26 +306,35 @@ fn sampling_ranks(spec: RankSpec) -> Result<(RankSelection, bool)> {
         cfg: spec.cfg,
         offered: spec.budgets.len(),
         budgets: Some(RankBudgets { granted: &spec.budgets, whole }),
+        ordinals: &spec.ordinals,
     })
 }
 
-/// Chooses the split and the ranks for a sample before any backend is opened or sample
-/// data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the latent
-/// stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested split;
-/// `windows`, the window plan; and `budgets`, the bytes each offered device may map, in
-/// rank order. Returns the rank count and reports the decision to `dispatch`, or returns
-/// `0` with the error set.
+/// Chooses the split and the devices for a sample before any backend is opened or
+/// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
+/// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
+/// split; `windows`, the window plan; `budgets`, the bytes each offered device may map;
+/// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
+///
+/// The devices that run the sample are the same whatever order they are offered in.
+/// Their places in `budgets` are written to `devices`, which has room for one place
+/// for each budget, in rank order. Returns how many there are and reports the decision
+/// to `dispatch`, or returns `0` with the error set.
 #[no_mangle]
-pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
+pub unsafe extern "C" fn dk_diffusion_sampling_devices(
     spec: *const c_char,
+    devices: *mut usize,
     dispatch: Option<DkDispatch>,
 ) -> usize {
     let result = cstr_to_str(spec)
         .and_then(|json| Ok(serde_json::from_str::<RankSpec>(json)?))
-        .and_then(sampling_ranks)
-        .and_then(|(selection, windowed)| {
-            report_dispatch(dispatch, selection.ranks, selection.split(windowed), &selection.reason())?;
-            Ok(selection.ranks)
+        .and_then(sampling_devices)
+        .and_then(|planned| {
+            ensure!(!devices.is_null(), "Missing room for the chosen devices");
+            let chosen = &planned.selection.devices;
+            std::ptr::copy_nonoverlapping(chosen.as_ptr(), devices, chosen.len());
+            report_dispatch(dispatch, chosen.len(), planned.split, &planned.reason)?;
+            Ok(chosen.len())
         });
     result.unwrap_or_else(|e| {
         set_err(&e);
@@ -314,9 +342,9 @@ pub unsafe extern "C" fn dk_diffusion_sampling_ranks(
     })
 }
 
-/// `dk_diffusion_sampling_ranks` for MiniMax-H3 by its latent sizes and without budgets:
-/// every one of the `available` devices is taken to hold the model as the first does,
-/// and the decision is not reported.
+/// `dk_diffusion_sampling_devices` for MiniMax-H3 by its latent sizes and without budgets:
+/// every one of the `available` devices is taken to hold the model, so the sample runs
+/// on the first of them that the count returned names. The decision is not reported.
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     available: usize,
@@ -333,7 +361,7 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     let result = parse_window_spec(windows).and_then(|windows| {
         let family = DiffusionFamilyKind::MiniMaxH3;
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
-        let (selection, _) = plan_ranks(PlannedSample {
+        let planned = plan_ranks(PlannedSample {
             traits: SamplingTraits { family, media, controlled },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             secondary: audio_frames,
@@ -343,8 +371,9 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
             cfg,
             offered: available,
             budgets: None,
+            ordinals: &[],
         })?;
-        Ok(selection.ranks)
+        Ok(planned.selection.ranks())
     });
     result.unwrap_or_else(|e| {
         set_err(&e);
@@ -371,10 +400,16 @@ pub struct DkH3Control {
     end: f32,
 }
 
+/// The ranks a sample was granted: the `count` rank indices at `ranks`.
+pub(crate) unsafe fn granted_ranks(ranks: *const usize, count: usize) -> Result<Vec<usize>> {
+    ensure!(!ranks.is_null() && count > 0, "Expected the ranks the sample was granted");
+    Ok(std::slice::from_raw_parts(ranks, count).to_vec())
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_conditioned_av(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    granted: Result<Vec<usize>>,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -406,7 +441,8 @@ unsafe fn sample_conditioned_av(
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
-        let running = h.execution.run_on_ranks(granted)?;
+        let granted = granted?;
+        let running = h.execution.run_on_ranks(&granted)?;
         ensure!(
             h.engine.family_kind() == DiffusionFamilyKind::MiniMaxH3,
             "Expected MiniMax-H3"
@@ -587,7 +623,7 @@ unsafe fn sample_conditioned_av(
         let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
         let mut noise = noise.into_iter();
         let out = h.engine.sample_f32(
-            granted,
+            &granted,
             mode,
             &guider,
             noise.next().unwrap(),
@@ -619,11 +655,14 @@ unsafe fn sample_conditioned_av(
 }
 
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
+/// The sample runs on the `rank_count` ranks of the handle that `ranks` names, the
+/// first of them as its rank zero, or on the first of those that its split uses.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     handle: *mut DkDiffusionHandle,
-    granted: usize,
+    ranks: *const usize,
+    rank_count: usize,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -655,7 +694,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
 ) -> i32 {
     sample_conditioned_av(
         handle,
-        granted,
+        granted_ranks(ranks, rank_count),
         seed,
         steps,
         cfg,
@@ -687,8 +726,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     )
 }
 
-/// `dk_sample_conditioned_av_f32_with_events_v11` for a caller whose `dispatch` takes
-/// the ranks and the split without the reason.
+/// `dk_sample_conditioned_av_f32_with_events_v11` on the handle's first `granted` ranks,
+/// for a caller whose `dispatch` takes the ranks and the split without the reason.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     handle: *mut DkDiffusionHandle,
@@ -724,7 +763,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
 ) -> i32 {
     sample_conditioned_av(
         handle,
-        granted,
+        Ok((0..granted).collect()),
         seed,
         steps,
         cfg,
