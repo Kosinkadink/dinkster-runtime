@@ -151,10 +151,12 @@ mod managed {
         })
     }
 
-    /// The owners that answer for the host weights of a group of ranks. The engine takes
-    /// the first rank's list for the whole group when it starts one.
-    pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Vec<Arc<dyn HostWeightOwner>> {
-        ranks[0].host_weight_owners()
+    /// The owners that answer for the host weights of a group of ranks, or the refusal of
+    /// a group one of whose ranks holds host weights no owner in the list answers for.
+    /// The runtime has no function for a group: its engine takes the first rank's list
+    /// for the whole group when it starts one, and this applies that rule.
+    pub fn group_owners(ranks: &[&dyn DiffusionModel]) -> Result<Vec<Arc<dyn HostWeightOwner>>> {
+        Ok(ranks[0].host_weight_owners())
     }
 
     /// Admits a call that runs the weights in `checkpoints` on `backend`, and no others.
@@ -2303,15 +2305,41 @@ fn selection_names_an_owner_for_what_every_rank_holds() -> Result<()> {
     // The shared weights are held once and both ranks name the same owner for them.
     let both: Vec<_> = rank0.owners().into_iter().chain(rank1.owners()).collect();
     assert_eq!(owned_once(&both), held_by_group);
-    // Whoever answers for the group answers for all of it.
-    let named = owned_once(&managed::group_owners(&[&rank0, &rank1]));
-    assert_eq!(
-        named,
-        held_by_group,
-        "the group's owners answer for {named} of the {held_by_group} host bytes its ranks hold; \
-         {} bytes on the second rank have no owner in the list",
-        held_by_group - named
-    );
+    // Two ranks that hold the same weights and nothing else are a group whose owners
+    // answer for all of it.
+    let replica = SyntheticPort::load(&second, &base, "valid.ranks", &[], Fault::None)?;
+    assert_eq!(host.stats().held_host_bytes - before, held_by_group);
+    let replicas = managed::group_owners(&[&rank0, &replica])?;
+    assert_eq!(owned_once(&replicas), shared);
+    drop(replica);
+
+    // The second rank holds weights of its own. Whoever answers for the group answers
+    // for all of it, or the group is refused because of that rank before it runs. A list
+    // that leaves the second rank's bytes out, given as if it were whole, is neither:
+    // those bytes are then counted by no admission and kept by no hold.
+    match managed::group_owners(&[&rank0, &rank1]) {
+        Ok(owners) => {
+            let named = owned_once(&owners);
+            assert_eq!(
+                named,
+                held_by_group,
+                "silent undercount: the group's owners answer for {named} of the \
+                 {held_by_group} host bytes its ranks hold, and {} bytes on the second rank \
+                 have no owner in the list",
+                held_by_group - named
+            );
+        }
+        Err(refused) => {
+            // A refusal has to be about the rank's own host weights, and leaves them
+            // where they were.
+            let refused = refused.to_string();
+            assert!(
+                refused.contains("owner") || refused.contains("host weights"),
+                "the group was refused otherwise: {refused}"
+            );
+            assert_eq!(host.stats().held_host_bytes - before, held_by_group);
+        }
+    }
     drop(grant);
     Ok(())
 }
