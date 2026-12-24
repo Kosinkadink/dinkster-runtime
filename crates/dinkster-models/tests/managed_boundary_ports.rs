@@ -2623,6 +2623,45 @@ fn selection_runs_a_whole_rank_only_where_it_fits_whichever_device_is_offered_fi
             )),
         }
     }
+    // No device holds a copy. The model then runs as it does on a device too small for
+    // it, its weights read in a block at a time, and the call is not refused. The
+    // devices it runs on are the same whichever is offered first.
+    let mut streamed = Vec::new();
+    for budgets in [[12 * GIB, 10 * GIB], [10 * GIB, 12 * GIB]] {
+        let order = budgets.map(|bytes| bytes / GIB);
+        match managed::select(&guided, &budgets, linked) {
+            Ok(chosen) => {
+                let mut devices = chosen.devices.clone();
+                devices.sort_unstable();
+                devices.dedup();
+                if devices.is_empty()
+                    || devices.len() != chosen.devices.len()
+                    || devices.iter().any(|&device| device >= budgets.len())
+                {
+                    wrong.push(format!(
+                        "offered {order:?} GiB for ranks of 20 GiB: ran on devices {:?}",
+                        chosen.devices
+                    ));
+                }
+                // The devices by what they were granted, which names them in either order.
+                let mut granted: Vec<usize> = devices.iter().map(|&device| order[device]).collect();
+                granted.sort_unstable();
+                streamed.push(granted);
+            }
+            Err(refused) => wrong.push(format!(
+                "offered {order:?} GiB for ranks of 20 GiB: refused a call that runs with its \
+                 weights read in as it goes: {refused}"
+            )),
+        }
+    }
+    if let [first, second] = &streamed[..] {
+        if first != second {
+            wrong.push(format!(
+                "ranks of 20 GiB ran on the devices granted {first:?} GiB when the 12 GiB \
+                 device was offered first and on {second:?} GiB when it was offered second"
+            ));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
