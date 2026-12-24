@@ -548,48 +548,67 @@ fn a_decoder_is_held_to_the_declaration_of_its_own_checkpoint() {
     judge.verdict();
 }
 
-/// What a call with no weights and `call` in its spec has to be able to allocate, through
-/// both entries that admit a call, which have to agree: the copies of its own data. The
-/// pool counts the bytes while the grant is open and no longer once it has closed.
-unsafe fn admitted_copies(call: &str) -> Result<usize, String> {
-    let spec = c(&format!(r#"{{"weights": [], {call}}}"#));
+/// What `dk_host_admit` makes of `spec`, given whole and as written: the bytes the call
+/// has to be able to allocate, or what the entry said in refusing. The pool counts the
+/// bytes while the admission is open and nothing of it afterwards.
+unsafe fn admitted_alone(spec: &str) -> Result<usize, String> {
+    let text = c(spec);
     let pool = HostRamPool::global();
     let before = pool.required_bytes();
     let none = std::ptr::null();
     let mut sizes = [usize::MAX; 2];
-    let admission = dk_host_admit(spec.as_ptr(), none, 0, none, 0, &mut sizes);
-    if admission.is_null() {
-        let refused = last_error();
-        let mut sizes = [0; 2];
-        let grant =
-            dk_managed_grant_open(spec.as_ptr(), none.cast(), 0, none.cast(), 0, &mut sizes);
-        assert_eq!(
-            grant, 0,
-            "a grant was opened for a call that is not admitted: {call}"
-        );
-        assert_eq!(
-            pool.required_bytes(),
-            before,
-            "a refused call left bytes counted"
-        );
-        return Err(refused);
-    }
-    let admitted = sizes[0];
-    assert_eq!(pool.required_bytes() - before, admitted, "{call}");
-    dk_host_admission_release(admission);
-    assert_eq!(pool.required_bytes(), before, "{call}");
+    let admission = dk_host_admit(text.as_ptr(), none, 0, none, 0, &mut sizes);
+    let answer = if admission.is_null() {
+        Err(last_error())
+    } else {
+        assert_eq!(pool.required_bytes() - before, sizes[0], "{spec}");
+        dk_host_admission_release(admission);
+        Ok(sizes[0])
+    };
+    assert_eq!(pool.required_bytes(), before, "an admission of {spec}");
+    answer
+}
 
+/// What `dk_managed_grant_open` makes of `spec`, read and counted as `admitted_alone`
+/// reads and counts the other entry.
+unsafe fn granted(spec: &str) -> Result<usize, String> {
+    let text = c(spec);
+    let pool = HostRamPool::global();
+    let before = pool.required_bytes();
+    let none = std::ptr::null();
     let mut sizes = [usize::MAX; 2];
-    let grant = dk_managed_grant_open(spec.as_ptr(), none.cast(), 0, none.cast(), 0, &mut sizes);
-    assert_ne!(grant, 0, "{}", last_error());
-    assert_eq!(
-        sizes[0], admitted,
-        "the two entries admit {call} differently"
+    let grant = dk_managed_grant_open(text.as_ptr(), none, 0, none, 0, &mut sizes);
+    let answer = if grant == 0 {
+        Err(last_error())
+    } else {
+        assert_eq!(pool.required_bytes() - before, sizes[0], "{spec}");
+        dk_managed_grant_close(grant);
+        Ok(sizes[0])
+    };
+    assert_eq!(pool.required_bytes(), before, "a grant for {spec}");
+    answer
+}
+
+/// Whether the two entries made the same of a spec: the same bytes, or a refusal from
+/// each. What a refusal says is not compared: the entries word the same refusal apart.
+fn agree(alone: &Result<usize, String>, granted: &Result<usize, String>) -> bool {
+    match (alone, granted) {
+        (Ok(alone), Ok(granted)) => alone == granted,
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// What a call with no weights and `call` in its spec has to be able to allocate, through
+/// both entries that admit a call, which have to agree: the copies of its own data.
+unsafe fn admitted_copies(call: &str) -> Result<usize, String> {
+    let spec = format!(r#"{{"weights": [], {call}}}"#);
+    let (alone, granted) = (admitted_alone(&spec), granted(&spec));
+    assert!(
+        agree(&alone, &granted),
+        "the two entries admit {call} differently: {alone:?} alone, {granted:?} for a grant"
     );
-    assert_eq!(pool.required_bytes() - before, admitted, "{call}");
-    dk_managed_grant_close(grant);
-    assert_eq!(pool.required_bytes(), before, "{call}");
-    Ok(admitted)
+    alone
 }
 
 /// The runtime works out the copies a sampler makes of a call's conditioning from what
@@ -653,29 +672,174 @@ fn an_admission_counts_the_copies_of_each_stream_the_sampler_runs_from_the_calle
     }
 }
 
-/// A grant is opened for the call its admission would admit, and for no other. A call
-/// that says of its schedule something the admission does not read is refused by the
-/// admission alone, and a grant for the same spec is refused with it: `admitted_copies`
-/// fails if a grant opens for a call that is not admitted. The schedule both entries
-/// read is admitted by both, with the same bytes.
+/// `dk_managed_grant_open` makes of a call's spec what `dk_host_admit` makes of it,
+/// whatever the spec says: the same bytes, or a refusal from each. That holds for a
+/// spec both admit, for keys neither reads, for a schedule that says more than its
+/// steps and sampler, for a key given twice at either depth, for values of the wrong
+/// type and for text that is not a spec at all. It says nothing of which of those an
+/// admission should refuse: a stricter or looser admission passes this as long as a
+/// grant follows it.
+///
+/// `latent` is the one key the entries read apart, and the only difference allowed:
+/// the grant reads it as the sample the call may draw, and the admission, which does
+/// not read it and admits keys it does not read, answers a spec with a latent as it
+/// answers the spec without.
 #[test]
-fn a_grant_is_refused_the_call_its_admission_refuses() {
+fn a_grant_reads_a_spec_as_the_admission_alone_reads_it() {
     let _device = dinkster_hal::device_test_guard();
-    let copies = |call: &str| unsafe { admitted_copies(call) };
-    let read = r#""schedule": {"steps": 20, "sampler": "euler"}"#;
-    assert_eq!(copies(&format!(r#""extra": 9, {read}"#)), Ok(9));
-    for (unread, what) in [
-        (
-            r#""schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}"#,
-            "a schedule that says more than its steps and sampler",
-        ),
-        (r#""schedule": {"steps": 20}"#, "a schedule with no sampler"),
+    let schedule = r#""schedule": {"steps": 20, "sampler": "euler"}"#;
+    let mut differing = Vec::new();
+    for spec in [
+        r#"{"weights": []}"#.to_string(),
+        r#"{"weights": [], "extra": 9}"#.to_string(),
+        r#"{"weights": [], "ranks": 2, "extra": 9}"#.to_string(),
+        format!(r#"{{"weights": [], "extra": 9, {schedule}}}"#),
+        r#"{"weights": [], "extra": 9, "schedule": null}"#.to_string(),
+        // Keys neither entry reads, once and twice.
+        r#"{"weights": [], "extra": 9, "surprise": 1}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "surprise": 1, "surprise": 2}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "surprise": {"weights": 3, "extra": "nine"}}"#.to_string(),
+        // A schedule that says more or less than its steps and sampler.
+        r#"{"weights": [], "extra": 9, "schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "schedule": {"steps": 20}}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "schedule": {"steps": "many", "sampler": "euler"}}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "schedule": {}}"#.to_string(),
+        // A key given twice, with the same value and with another, first and last.
+        r#"{"weights": [], "extra": 9, "extra": 9}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "extra": 7}"#.to_string(),
+        r#"{"weights": [], "extra": "nine", "extra": 9}"#.to_string(),
+        r#"{"weights": [], "weights": [], "extra": 9}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "ranks": 1, "ranks": 1}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "ranks": 0, "ranks": 1}"#.to_string(),
+        format!(r#"{{"weights": [], "extra": 9, {schedule}, {schedule}}}"#),
+        format!(r#"{{"weights": [], "extra": 9, {schedule}, "schedule": null}}"#),
+        r#"{"weights": [], "extra": 9, "schedule": {"steps": 20, "steps": 20, "sampler": "euler"}}"#.to_string(),
+        r#"{"weights": [], "extra": 9, "schedule": {"steps": 20, "sampler": "euler", "sampler": "heun"}}"#.to_string(),
+        // The same inside the conditioning a call samples with.
+        r#"{"weights": [], "conditioning": {"cfg": 1.0, "positive": {"storage_bytes": 40}}}"#
+            .to_string(),
+        r#"{"weights": [], "conditioning": {"cfg": 1.0, "positive": {"storage_bytes": 40}, "surprise": 1}}"#
+            .to_string(),
+        r#"{"weights": [], "conditioning": {"cfg": 1.0, "cfg": 7.0, "positive": {"storage_bytes": 40}}}"#
+            .to_string(),
+        r#"{"weights": [], "conditioning": {"cfg": 1.0, "positive": {"storage_bytes": 40, "storage_bytes": 80}}}"#
+            .to_string(),
+        r#"{"weights": [], "conditioning": {"cfg": 1.0, "positive": {"storage_bytes": 40, "surprise": 1}}}"#
+            .to_string(),
+        // Values of the wrong type or out of range.
+        r#"{"weights": [], "ranks": 0}"#.to_string(),
+        r#"{"weights": [], "extra": "nine"}"#.to_string(),
+        r#"{"weights": [], "extra": -1}"#.to_string(),
+        r#"{"weights": [], "extra": 9.5}"#.to_string(),
+        r#"{"weights": 3}"#.to_string(),
+        r#"{"weights": [{"kind": "no.such.kind", "path": "x"}]}"#.to_string(),
+        // Not a spec.
+        r#"{"extra": 9}"#.to_string(),
+        "{}".to_string(),
+        "[]".to_string(),
+        "null".to_string(),
+        r#"{"weights": ["#.to_string(),
+        r#"{"weights": [],}"#.to_string(),
+        r#"{"weights": []} trailing"#.to_string(),
+        "not json".to_string(),
+        String::new(),
     ] {
+        let (alone, granted) = unsafe { (admitted_alone(&spec), granted(&spec)) };
+        if !agree(&alone, &granted) {
+            differing.push(format!("{spec}\n    alone:   {alone:?}\n    a grant: {granted:?}"));
+        }
+    }
+
+    // The key only the grant reads does not change what the admission alone answers.
+    let plain = r#""weights": [], "extra": 9"#;
+    let unread = unsafe { admitted_alone(&format!("{{{plain}}}")) };
+    assert_eq!(unread, Ok(9));
+    for (latent, the_grant_admits) in [
+        (r#""latent": [1, 16, 96, 128]"#, true),
+        (r#""latent": null"#, true),
+        (r#""latent": "wide""#, false),
+    ] {
+        let spec = format!("{{{plain}, {latent}}}");
+        let (alone, granted) = unsafe { (admitted_alone(&spec), granted(&spec)) };
+        let as_the_grant_reads_it = if the_grant_admits {
+            granted == unread
+        } else {
+            granted.is_err()
+        };
+        if alone != unread || !as_the_grant_reads_it {
+            differing.push(format!(
+                "{spec}\n    alone:   {alone:?}\n    a grant: {granted:?}"
+            ));
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "the two entries make different calls of the same spec:\n{}",
+        differing.join("\n")
+    );
+}
+
+/// What a caller of `dk_host_admit` could rely on before a grant read the same spec,
+/// and still can: keys the admission does not read are admitted and count nothing,
+/// at the top of a spec and inside its schedule, and a key it does read is refused
+/// when it is given twice, as a duplicate and whether or not the two values agree.
+/// Refusing more than this is a change for callers of the admission, to be ruled on
+/// and not reached as a side effect of how a grant reads its spec.
+///
+/// The grant keeps the same rule for the key only it reads.
+#[test]
+fn an_admission_admits_keys_it_does_not_read_and_refuses_a_key_given_twice() {
+    let _device = dinkster_hal::device_test_guard();
+    let alone = |call: &str| unsafe { admitted_alone(&format!(r#"{{"weights": [], {call}}}"#)) };
+
+    let schedule = r#""schedule": {"steps": 20, "sampler": "euler"}"#;
+    for (admitted, bytes) in [
+        (r#""extra": 9"#.to_string(), 9),
+        (r#""extra": 9, "surprise": 1"#.to_string(), 9),
+        (r#""surprise": {"extra": 7}, "extra": 9"#.to_string(), 9),
+        (format!(r#""extra": 9, {schedule}"#), 9),
+        (r#""extra": 9, "schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}"#.to_string(), 9),
+        (r#""extra": 9, "schedule": {"shift": 3.0, "sigmas": [1.0, 0.0], "steps": 20, "sampler": "euler"}"#.to_string(), 9),
+        (r#""extra": 9, "latent": "wide""#.to_string(), 9),
+        (r#""ranks": 2"#.to_string(), 0),
+    ] {
+        assert_eq!(alone(&admitted), Ok(bytes), "{admitted}");
+    }
+
+    for (twice, key) in [
+        (r#""extra": 9, "extra": 9"#.to_string(), "extra"),
+        (r#""extra": 9, "extra": 7"#.to_string(), "extra"),
+        (r#""weights": [], "extra": 9"#.to_string(), "weights"),
+        (r#""extra": 9, "ranks": 1, "ranks": 1"#.to_string(), "ranks"),
+        (format!(r#""extra": 9, {schedule}, {schedule}"#), "schedule"),
+        (
+            r#""extra": 9, "schedule": {"steps": 20, "steps": 20, "sampler": "euler"}"#.to_string(),
+            "steps",
+        ),
+        (
+            r#""extra": 9, "schedule": {"steps": 20, "sampler": "euler", "sampler": "heun"}"#
+                .to_string(),
+            "sampler",
+        ),
+    ] {
+        let refused = alone(&twice).expect_err(&twice);
         assert!(
-            copies(&format!(r#""extra": 9, {unread}"#)).is_err(),
-            "admitted with {what}"
+            refused.contains(&format!("duplicate field `{key}`")),
+            "{twice} was refused for another reason: {refused}"
+        );
+        // A grant refuses the same spec for the same reason.
+        let refused =
+            unsafe { granted(&format!(r#"{{"weights": [], {twice}}}"#)) }.expect_err(&twice);
+        assert!(
+            refused.contains(&format!("duplicate field `{key}`")),
+            "a grant for {twice} was refused for another reason: {refused}"
         );
     }
+
+    let latent = r#""latent": [1, 16, 96, 128]"#;
+    let twice = format!(r#"{{"weights": [], "extra": 9, {latent}, {latent}}}"#);
+    let refused = unsafe { granted(&twice) }.expect_err(&twice);
+    assert!(refused.contains("duplicate field `latent`"), "{refused}");
 }
 
 /// Writes a control patch of one block whose layers are two by two: enough for the
