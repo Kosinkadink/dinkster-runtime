@@ -189,9 +189,10 @@ mod managed {
         build()
     }
 
-    /// Loads a port through the entry that asks for no grant, for callers that manage
-    /// their own device.
+    /// Loads a port on `backend` through the entry that asks for no grant, for callers
+    /// that manage their own device.
     pub fn load_ungranted(
+        _backend: &Arc<CudaBackend>,
         build: impl FnOnce() -> Result<Box<dyn DiffusionModel>>,
     ) -> Result<Box<dyn DiffusionModel>> {
         build()
@@ -2556,7 +2557,8 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
     let (x, mut accepted) = (latent(), Vec::new());
 
     // A caller that manages its own device loads and runs without a grant.
-    let mut ungranted = managed::load_ungranted(|| plain_port(&backend, &old, "bad.ungranted"))?;
+    let mut ungranted =
+        managed::load_ungranted(&backend, || plain_port(&backend, &old, "bad.ungranted"))?;
     assert_eq!(
         pass_outside_any_call(&mut *ungranted)?,
         expected_forward(&old.blocks, &[], &x, 0.75)
@@ -2593,7 +2595,11 @@ fn bad_port_loaded_without_a_grant_is_refused_once_its_device_is_managed() -> Re
         &backend,
         &mut accepted,
         "a load without a grant on the managed device",
-        || managed::load_ungranted(|| plain_port(&backend, &old, "bad.ungranted-again")),
+        || {
+            managed::load_ungranted(&backend, || {
+                plain_port(&backend, &old, "bad.ungranted-again")
+            })
+        },
     );
     assert_eq!(
         managed::sample(Some(&live), &mut *ours, &x, SHAPE, &SIGMAS)?,
