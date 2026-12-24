@@ -13,8 +13,10 @@ use crate::minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder;
 use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
+use crate::unified::DiffusionFamilyKind;
 use anyhow::Result;
 use dinkster_nn::shared_host::DiskSourceStamp;
+use dinkster_nn::window_plan::FamilyMediaDescriptor;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -222,6 +224,33 @@ impl WeightSpec {
                 }
             }
         })
+    }
+}
+
+/// What choosing a sample's ranks reads of a diffusion model before it is loaded.
+pub struct SamplingTraits {
+    pub family: DiffusionFamilyKind,
+    pub media: FamilyMediaDescriptor,
+    /// The call attaches controls to the model.
+    pub controlled: bool,
+}
+
+impl WeightSpec {
+    /// The traits of the diffusion model these weights sample with, or `None` for
+    /// weights that do not sample.
+    pub fn sampling(&self) -> Option<SamplingTraits> {
+        let (family, media, controlled) = match self {
+            Self::H3Diffusion { controls, .. } => (
+                DiffusionFamilyKind::MiniMaxH3,
+                FamilyMediaDescriptor::minimax_h3_av(),
+                !controls.is_empty(),
+            ),
+            Self::Flux1Diffusion { .. } => {
+                (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), false)
+            }
+            _ => return None,
+        };
+        Some(SamplingTraits { family, media, controlled })
     }
 }
 

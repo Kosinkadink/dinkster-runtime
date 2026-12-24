@@ -41,6 +41,7 @@ from .patcher import (
     DinksterWanEngine,
     DinksterWanVaeEngine,
     ManagedGrant,
+    RankPlan,
     apply_dinkster_spatial_tiling,
     create_dinkster_lora_hook,
     cuda_visible_device_count,
@@ -51,6 +52,7 @@ from .patcher import (
     load_dinkster_model,
     managed_grant,
     patch_dinkster_model,
+    sampling_ranks,
 )
 
 __version__ = "0.1.7"
@@ -89,6 +91,7 @@ __all__ = [
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
     "ManagedGrant",
+    "RankPlan",
     "WireTensor",
     "__version__",
     "admit_host",
@@ -104,5 +107,6 @@ __all__ = [
     "load_dinkster_model",
     "managed_grant",
     "patch_dinkster_model",
+    "sampling_ranks",
     "spawn_dinkster_daemon",
 ]

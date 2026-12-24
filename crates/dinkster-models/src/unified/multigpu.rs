@@ -62,73 +62,259 @@ fn split_guidance<T>(
     }
 }
 
-/// Managed workers assign a prefix of visible devices. Only sequence splitting
-/// needs a direct link in both directions between every pair.
-fn direct_sequence_ranks(available: usize, access: impl Fn(usize, usize) -> bool) -> usize {
-    let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
-    for next in 1..limit {
-        if (0..next).any(|peer| !access(next, peer) || !access(peer, next)) {
-            return next;
-        }
-    }
-    limit
+/// What the offered devices may map.
+#[derive(Clone, Copy, Debug)]
+pub struct RankBudgets<'a> {
+    /// The bytes each offered device may map, in rank order.
+    pub granted: &'a [usize],
+    /// The bytes a rank maps to keep the whole model on its device: every block it
+    /// would otherwise read again each step, and its own adapter factors.
+    pub whole: usize,
 }
 
-/// Auto already prioritizes windows over guidance. Only a compatible sequence
-/// request overrides it; a hint cannot discard controls or window positions.
-pub fn preferred_sequence_split(
-    requested: MultiGpuDiffusionMode,
-    available: usize,
-    heads: usize,
-    windowed: bool,
-    controlled: bool,
-    access: impl Fn(usize, usize) -> bool,
-) -> (MultiGpuDiffusionMode, usize) {
-    if requested.is_sequence() && !windowed && !controlled {
-        let limit = direct_sequence_ranks(available, access);
-        // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
-        if matches!(requested, MultiGpuDiffusionMode::Ring { .. }) && limit >= 2 {
-            return (requested, limit);
-        }
-        if let Some(count) = (2..=limit).rev().find(|&n| heads.is_multiple_of(n)) {
-            return (requested, count);
-        }
-    }
-    // A rejected sequence hint must not take the second GPU away from CFG.
-    (MultiGpuDiffusionMode::Auto, available)
+/// What a sample asks of the ranks it is offered.
+#[derive(Clone, Copy)]
+pub struct RankRequest<'a> {
+    pub requested: MultiGpuDiffusionMode,
+    /// Attention heads the family's sequence split divides among ranks, if it has one.
+    pub sequence_heads: Option<usize>,
+    pub steps: usize,
+    pub cfg: f32,
+    pub has_negative: bool,
+    pub windows: Option<&'a CompositeWindowPlan>,
+    pub controlled: bool,
 }
 
-/// Auto selects window dispatch even when the configured window covers the clip.
-/// Only joint steps can distribute windows; sequential carry stays on rank zero.
-pub fn automatic_ranks(
-    window_plan: Option<&CompositeWindowPlan>,
-    steps: usize,
-    cfg: f32,
-    has_negative: bool,
-    available: usize,
-) -> Result<usize> {
-    let Some(plan) = window_plan else {
-        let split = split_guidance(
-            MultiGpuDiffusionMode::Auto,
-            available,
-            cfg,
-            has_negative.then_some(&()),
-            false,
-        )?;
-        return Ok(1 + usize::from(split.is_some()));
-    };
-    let mut ranks = 1;
-    if plan.is_active() && available > 1 {
-        // Window counts can change when the context schedule shifts between steps.
-        let limit = available.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
-        for step in plan.warmup_config().sequential_steps..steps {
-            ranks = ranks.max(plan.windows_for_step(step)?.len());
-            if ranks >= limit {
-                return Ok(limit);
+/// Why a sample does not run the split it asked for, or runs on fewer ranks than it
+/// was offered. `rank` is the first rank left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankReason {
+    OneDevice,
+    OnePrediction,
+    TwoPredictions,
+    WindowCount(usize),
+    WindowsFirst,
+    NoWindows,
+    Controls,
+    NoSequenceSplit,
+    PeerAccess { rank: usize },
+    Heads { heads: usize, ranks: usize },
+    Budget { rank: usize },
+    GroupSize,
+}
+
+impl std::fmt::Display for RankReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::OneDevice => write!(f, "one GPU is available to this model"),
+            Self::OnePrediction => write!(f, "each step needs one prediction"),
+            Self::TwoPredictions => write!(f, "split CFG uses two GPUs"),
+            Self::WindowCount(1) => write!(f, "context windows run one at a time"),
+            Self::WindowCount(count) => write!(f, "no step has more than {count} context windows"),
+            Self::WindowsFirst => write!(f, "context windows take precedence"),
+            Self::NoWindows => write!(f, "no context windows are set"),
+            Self::Controls => write!(f, "sequence splitting does not support control latents"),
+            Self::NoSequenceSplit => write!(f, "this model has no sequence split"),
+            Self::PeerAccess { rank } => {
+                write!(f, "GPU {rank} has no usable direct link to the GPUs before it")
             }
+            Self::Heads { heads, ranks } => {
+                write!(f, "{heads} attention heads do not divide among {ranks} GPUs")
+            }
+            Self::Budget { rank } => {
+                write!(f, "GPU {rank}'s memory grant keeps too little of the model on it")
+            }
+            Self::GroupSize => write!(
+                f,
+                "at most {} GPUs work together",
+                dinkster_hal::multigpu::MAX_WORKGROUP_RANKS
+            ),
         }
     }
-    Ok(ranks)
+}
+
+/// The split a sample runs and the ranks that run it, in device order from rank zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankSelection {
+    /// `Auto` or the accepted sequence split.
+    pub mode: MultiGpuDiffusionMode,
+    pub ranks: usize,
+    /// Why the requested split does not run.
+    pub declined: Option<RankReason>,
+    /// Why fewer ranks run than were offered.
+    pub limit: Option<RankReason>,
+}
+
+impl RankSelection {
+    pub fn split(&self, windowed: bool) -> &'static str {
+        match self.mode {
+            _ if self.ranks == 1 => "single",
+            mode if mode.is_sequence() => mode.as_str(),
+            _ if windowed => "window",
+            _ => "guidance",
+        }
+    }
+
+    /// Empty when the requested split runs on every offered rank.
+    pub fn reason(&self) -> String {
+        // One cause can both decline the request and limit what runs in its place.
+        let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
+        let parts: Vec<_> = self.declined.iter().chain(&limit).map(|r| r.to_string()).collect();
+        parts.join("; ")
+    }
+}
+
+/// The devices a sample is offered, in rank order.
+struct Offer<'a, A> {
+    /// The offered devices that one workgroup can hold.
+    group: usize,
+    /// Without budgets every device is taken to hold the model as rank zero does.
+    budgets: Option<RankBudgets<'a>>,
+    access: A,
+}
+
+impl<A: Fn(usize, usize) -> bool> Offer<'_, A> {
+    /// The ranks that have room for the work rank zero does. Ranks are a prefix of the
+    /// offered devices, so the first device without room ends the group.
+    ///
+    /// A rank has room when it is granted as much as rank zero, or enough to hold the
+    /// whole model. The selection knows the model's size but not the working memory or
+    /// the step time of the sample, so it cannot tell what a smaller grant can run.
+    /// Measured on two 96 GiB cards, a second rank granted less ran split CFG slower
+    /// than one device for Flux.1, was refused memory under Ring attention for
+    /// MiniMax-H3, or could not load.
+    fn roomy(&self) -> usize {
+        let Some(budgets) = self.budgets else {
+            return self.group;
+        };
+        let enough = budgets.granted[0].min(budgets.whole);
+        (1..self.group)
+            .find(|&rank| budgets.granted[rank] == 0 || budgets.granted[rank] < enough)
+            .unwrap_or(self.group)
+    }
+
+    /// Why the ranks from `fit` on are left out of work that could use them.
+    fn outside(&self, fit: usize) -> RankReason {
+        if fit < self.group {
+            RankReason::Budget { rank: fit }
+        } else {
+            RankReason::GroupSize
+        }
+    }
+
+    /// The ranks of a requested sequence split and why they are fewer than offered,
+    /// or why the split cannot run.
+    fn sequence(
+        &self,
+        request: &RankRequest<'_>,
+        offered: usize,
+    ) -> std::result::Result<(usize, Option<RankReason>), RankReason> {
+        use RankReason as Reason;
+        let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
+        if request.windows.is_some() {
+            return Err(Reason::WindowsFirst);
+        }
+        if request.controlled {
+            return Err(Reason::Controls);
+        }
+        if offered == 1 {
+            return Err(Reason::OneDevice);
+        }
+        let ring = matches!(request.requested, MultiGpuDiffusionMode::Ring { .. });
+        // Ulysses saves less of a step than Ring and loses that to a rank that reads
+        // weights again: with one it measured slower than a single device. The ranks
+        // with room hold as much as rank zero, so its grant decides for all of them.
+        if !ring && self.budgets.is_some_and(|b| b.granted[0] < b.whole) {
+            return Err(Reason::Budget { rank: 0 });
+        }
+        let fit = self.roomy();
+        // Sequence splitting needs a direct link in both directions between every pair.
+        let linked = (1..self.group)
+            .find(|&next| {
+                (0..next).any(|peer| !(self.access)(next, peer) || !(self.access)(peer, next))
+            })
+            .unwrap_or(self.group);
+        let group = fit.min(linked);
+        let outside = if linked < fit {
+            Reason::PeerAccess { rank: linked }
+        } else {
+            self.outside(fit)
+        };
+        // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
+        let ranks = if ring {
+            Some(group).filter(|&n| n >= 2)
+        } else {
+            (2..=group).rev().find(|&n| heads.is_multiple_of(n))
+        };
+        match ranks {
+            Some(ranks) if ranks < group => Ok((ranks, Some(Reason::Heads { heads, ranks: group }))),
+            Some(ranks) => Ok((ranks, (ranks < offered).then_some(outside))),
+            None if group >= 2 => Err(Reason::Heads { heads, ranks: group }),
+            None => Err(outside),
+        }
+    }
+}
+
+/// Choose the split and the ranks for one sample. Every caller that plans or runs a
+/// sample uses this, before devices are reserved and again when they are granted.
+///
+/// `offered` devices are in rank order. `budgets` say what each may map; without them
+/// every offered device is taken to hold the model as rank zero does. `access` says
+/// whether one device can read another's memory directly.
+///
+/// Sequence splits run only on request. Otherwise active windows are shared out first,
+/// then the two predictions of CFG. A request that cannot run falls back to that order
+/// and says why, so it never takes a second GPU away from CFG.
+pub fn select_ranks(
+    request: &RankRequest<'_>,
+    offered: usize,
+    budgets: Option<RankBudgets<'_>>,
+    access: impl Fn(usize, usize) -> bool,
+) -> Result<RankSelection> {
+    use RankReason as Reason;
+    if offered == 0 || budgets.is_some_and(|b| b.granted.len() != offered) {
+        bail!("Expected at least one device and one budget for each");
+    }
+    let offer = Offer {
+        group: offered.min(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS),
+        budgets,
+        access,
+    };
+    let declined = match request.requested {
+        MultiGpuDiffusionMode::Auto => None,
+        MultiGpuDiffusionMode::Guidance => request.windows.map(|_| Reason::WindowsFirst),
+        MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
+        mode => match offer.sequence(request, offered) {
+            Ok((ranks, limit)) => return Ok(RankSelection { mode, ranks, declined: None, limit }),
+            Err(reason) => Some(reason),
+        },
+    };
+    // Windows count as parallel work even when one covers the clip, but only joint
+    // steps can share them out; sequential carry stays on rank zero.
+    let (wanted, cause) = match request.windows {
+        Some(plan) => {
+            let mut most = 1;
+            if plan.is_active() {
+                // Window counts can change when the context schedule shifts between steps.
+                for step in plan.warmup_config().sequential_steps..request.steps {
+                    most = most.max(plan.windows_for_step(step)?.len());
+                    if most >= offer.group {
+                        break;
+                    }
+                }
+            }
+            (most, Reason::WindowCount(most))
+        }
+        None if request.has_negative && (request.cfg - 1.0).abs() > 1e-6 => {
+            (2, Reason::TwoPredictions)
+        }
+        None => (1, Reason::OnePrediction),
+    };
+    // Parallel lanes finish a step when the slowest does.
+    let lanes = offer.roomy();
+    let ranks = wanted.min(lanes);
+    let limit = (ranks < offered).then_some(if wanted <= lanes { cause } else { offer.outside(lanes) });
+    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, ranks, declined, limit })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -307,6 +493,25 @@ pub struct UniversalMultiGpuEngine {
     patch_size: usize,
 }
 
+type HostWeights = Vec<Arc<dyn dinkster_hal::HostWeightOwner>>;
+
+/// Whether a rank holds exactly the host weights `admitted` names, and so adds nothing
+/// to what an admission that counted those once has to count.
+fn same_backing(admitted: &HostWeights, rank: &HostWeights) -> bool {
+    admitted.len() == rank.len() && admitted.iter().zip(rank).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// The host weights the ranks hold between them, each owner once, in rank order.
+fn distinct_backing(ranks: &[&mut UniversalDiffusionRank]) -> HostWeights {
+    let mut owners = HostWeights::new();
+    for owner in ranks.iter().flat_map(|rank| rank.model.host_weight_owners()) {
+        if !owners.iter().any(|held| Arc::ptr_eq(held, &owner)) {
+            owners.push(owner);
+        }
+    }
+    owners
+}
+
 impl UniversalMultiGpuEngine {
     pub fn spawn(
         num_gpus: usize,
@@ -355,7 +560,7 @@ impl UniversalMultiGpuEngine {
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
-        let workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
+        let mut workgroup = PersistentDiffusionWorkgroup::spawn(count, move |rank| {
             let t0 = Instant::now();
             let be = backend(rank)?;
             be.bind_thread();
@@ -368,7 +573,6 @@ impl UniversalMultiGpuEngine {
                     (model.secondary_channels(), model.secondary_spatial_per_t()),
                     model.context_dim(),
                     model.patch_size(),
-                    model.host_weight_owners(),
                 ));
             }
             Ok(UniversalDiffusionRank::new(
@@ -376,10 +580,11 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size, host_weights) =
+        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
             meta_rx
                 .recv()
                 .context("Failed to receive Rank 0 model metadata")?;
+        let host_weights = workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
 
         Ok(Self {
             workgroup,
@@ -434,7 +639,7 @@ impl UniversalMultiGpuEngine {
 
     /// Replicate the checkpoint and its file-backed adapters without replacing the primary.
     pub fn add_replica(&mut self, backend: Arc<CudaBackend>) -> Result<()> {
-        let source = self.workgroup.with_ranks(|ranks| {
+        let (source, owners) = self.workgroup.with_ranks(|ranks| {
             let source = ranks[0].model.replica_source()
                 .context("Cannot replicate the current model state from a checkpoint")?;
             let mut devices = vec![backend.clone()];
@@ -449,9 +654,9 @@ impl UniversalMultiGpuEngine {
             }) {
                 bail!("Adding a replica requires distinct GPUs with shared paged weights");
             }
-            Ok(source.clone())
+            // A replica shares the first rank's host weights, which are counted once.
+            Ok((source.clone(), ranks[0].model.host_weight_owners()))
         })?;
-        let owners = self.host_weights.clone();
         let adapters = self.adapters.clone();
         self.workgroup.add_rank(move |_| {
             let start = Instant::now();
@@ -459,13 +664,25 @@ impl UniversalMultiGpuEngine {
             source.verify()?;
             let mut model = load_any_diffusion_model(&backend, &source.canonical_path)?;
             Self::load_adapters(&mut *model, &adapters)?;
-            let replica = model.host_weight_owners();
-            if owners.is_empty() || replica.len() != owners.len()
-                || !owners.iter().zip(&replica).all(|(a, b)| Arc::ptr_eq(a, b))
-            {
+            if owners.is_empty() || !same_backing(&owners, &model.host_weight_owners()) {
                 bail!("Replica did not reuse the admitted checkpoint backing");
             }
             Ok(UniversalDiffusionRank::new(model, start.elapsed().as_secs_f64()))
+        })
+    }
+
+    /// Refuses a group in which a rank holds host weights that rank zero does not. An
+    /// admission made before the load counts a checkpoint's host weights once for all
+    /// of its ranks, so a rank with a copy of its own holds bytes it did not count.
+    pub fn ensure_one_backing(&mut self) -> Result<()> {
+        self.workgroup.with_ranks(|ranks| {
+            let admitted = ranks[0].model.host_weight_owners();
+            for (index, rank) in ranks.iter().enumerate() {
+                if !same_backing(&admitted, &rank.model.host_weight_owners()) {
+                    bail!("Rank {index} did not reuse the admitted checkpoint backing");
+                }
+            }
+            Ok(())
         })
     }
 
@@ -475,7 +692,8 @@ impl UniversalMultiGpuEngine {
             .with_ranks(|ranks| ranks.iter().try_for_each(|rank| check(&*rank.model)))
     }
 
-    /// Replicas share checkpoint backing. Rank zero describes it once.
+    /// The host weights of every rank, each owner once. Ranks that share checkpoint
+    /// backing name the same owners; a rank that loaded with a copy of its own adds its.
     pub fn host_weight_owners(&self) -> &[Arc<dyn dinkster_hal::HostWeightOwner>] {
         &self.host_weights
     }
@@ -723,7 +941,7 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
         controls: &[ControlSlotSpec],
-        on_dispatch: impl FnOnce(usize, &str) -> Result<()>,
+        on_dispatch: impl FnOnce(usize, &str, &str) -> Result<()>,
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -731,43 +949,41 @@ impl UniversalMultiGpuEngine {
         if !(1..=self.world_size()).contains(&granted) {
             bail!("Sampling grant must select a nonempty subset of the resident ranks");
         }
-        let active = if matches!(mode, MultiGpuDiffusionMode::Auto) {
-            let plan = (!window_layers.is_empty())
-                .then(|| self.window_plan(shape, aud_t, window_layers))
-                .transpose()?;
-            automatic_ranks(
-                plan.as_ref(),
-                sigmas.len().saturating_sub(1),
-                guider.cfg_scale,
-                neg_cond.is_some(),
-                granted,
-            )?
-        } else {
-            granted
+        let plan = (!window_layers.is_empty())
+            .then(|| self.window_plan(shape, aud_t, window_layers))
+            .transpose()?;
+        let request = RankRequest {
+            requested: mode,
+            sequence_heads: self.family_kind.sequence_heads(),
+            steps: sigmas.len().saturating_sub(1),
+            cfg: guider.cfg_scale,
+            has_negative: neg_cond.is_some(),
+            windows: plan.as_ref(),
+            controlled: !controls.is_empty(),
         };
-        let mut result = self.workgroup.with_active_ranks(active, |ranks| {
-            // Direct callers may supply non-contiguous ordinals. Even when the
-            // driver advertises access, enabling it on these contexts can fail.
-            let (mode, ranks) = if mode.is_sequence() {
-                let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
-                if CudaBackend::enable_p2p_clique(&backends)? {
-                    (mode, ranks)
-                } else {
-                    (MultiGpuDiffusionMode::Auto, &mut ranks[..1])
-                }
-            } else {
-                (mode, ranks)
+        let mut result = self.workgroup.with_active_ranks(granted, |ranks| {
+            let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
+            // The caller's grant already reflects each device's budget.
+            let select = |linked: bool| {
+                select_ranks(&request, granted, None, |a, b| {
+                    linked
+                        && (backends[a].kind() != dinkster_hal::BackendKind::Cuda
+                            || CudaBackend::can_access_peer(
+                                backends[a].device_ordinal(),
+                                backends[b].device_ordinal(),
+                            ))
+                })
             };
-            let split = if ranks.len() == 1 {
-                "single"
-            } else if !window_layers.is_empty() {
-                "window"
-            } else if mode.is_sequence() {
-                mode.as_str()
-            } else {
-                "guidance"
-            };
-            on_dispatch(ranks.len(), split)?;
+            let mut selection = select(true)?;
+            // Even when the driver advertises access, enabling it on these contexts can fail.
+            if selection.mode.is_sequence()
+                && !CudaBackend::enable_p2p_clique(&backends[..selection.ranks])?
+            {
+                selection = select(false)?;
+            }
+            let mode = selection.mode;
+            let ranks = &mut ranks[..selection.ranks];
+            on_dispatch(ranks.len(), selection.split(plan.is_some()), &selection.reason())?;
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
             // Idle replicas have no grant for this job. Scope hints and control
             // weights to the same loan as the sampler, including failed loads.

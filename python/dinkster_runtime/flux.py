@@ -16,14 +16,17 @@ from threading import Lock
 
 from .patcher import (
     _CANCEL_PROBE,
+    _DISPATCH,
     _STEP_PROGRESS,
     DinksterBackend,
     ManagedGrant,
-    _bind,
+    RankPlan,
+    _DiffusionRanks,
     _f32_input,
     _get_ffi,
     _load,
     _raise_last_err,
+    _SampleEvents,
 )
 
 _FAILED = ctypes.c_size_t(-1).value
@@ -47,9 +50,10 @@ def _ffi() -> ctypes.CDLL:
     signatures = {
         "dk_flux_route_supports": ([path], ctypes.c_int32),
         "dk_flux_sampler_create": ([ctypes.POINTER(handle), size, path], handle),
-        "dk_flux_sample_f32": (
-            [handle, ctypes.c_uint64, size, ctypes.c_float, path, ctypes.POINTER(_Prompt),
-             ctypes.POINTER(_Prompt), size, size, _FLOATS, size, _CANCEL_PROBE, _STEP_PROGRESS],
+        "dk_flux_sample_f32_v2": (
+            [handle, size, ctypes.c_uint64, size, ctypes.c_float, path, path,
+             ctypes.POINTER(_Prompt), ctypes.POINTER(_Prompt), size, size, _FLOATS, size,
+             _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH],
             ctypes.c_int32,
         ),
         "dk_flux_text_encoder_create": ([handle, path, path], handle),
@@ -155,7 +159,7 @@ class DinksterFluxTextEncoder:
             return freed
 
 
-class DinksterFluxSampler:
+class DinksterFluxSampler(_DiffusionRanks):
     """Sample Flux.1 [dev] image latents on the host's assigned backends."""
 
     LATENT_CHANNELS = 16
@@ -186,30 +190,6 @@ class DinksterFluxSampler:
         if getattr(self, "_handle", None):
             self.close()
 
-    def bind(self, grant: ManagedGrant) -> None:
-        """Run the calls this thread makes next under `grant`. A sampler loaded with
-        `grant=` runs only while the grant its caller bound is open."""
-        with self._lock:
-            _bind(self._lib, "diffusion", grant, self._handle)
-
-    def mapped_bytes_by_rank(self) -> tuple[int, ...]:
-        with self._lock:
-            if not self._handle:
-                return ()
-            sizes = (ctypes.c_size_t * len(self.backends))()
-            if self._lib.dk_diffusion_mapped_bytes(self._handle, sizes, len(sizes)):
-                _raise_last_err(self._lib, "dk_diffusion_mapped_bytes")
-            return tuple(sizes)
-
-    def park_rank(self, rank: int) -> int:
-        with self._lock:
-            if not self._handle:
-                return 0
-            freed = self._lib.dk_diffusion_park_rank(self._handle, rank)
-            if freed == _FAILED:
-                _raise_last_err(self._lib, "dk_diffusion_park_rank")
-            return freed
-
     def sample(
         self,
         positive: tuple[memoryview, memoryview, float],
@@ -221,14 +201,19 @@ class DinksterFluxSampler:
         steps: int,
         cfg: float,
         sampler: str,
+        granted_devices: int | None = None,
+        strategy: str = "auto",
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
+        dispatch: Callable[[RankPlan], None] | None = None,
     ) -> memoryview:
         """Denoise one `[1, 16, height, width]` latent from seeded noise on the simple
         schedule and return it in the VAE's own space.
 
         A prompt is its `[rows, 4096]` T5 states, `[768]` CLIP-L pooled vector and
-        distilled guidance. `negative` is read only when `cfg` is not 1.
+        distilled guidance. `negative` is read only when `cfg` is not 1. The runtime
+        chooses the split and the ranks from `strategy` and the first `granted_devices`
+        backends, and reports its choice to `dispatch`.
         """
         if min(height, width) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
@@ -242,39 +227,20 @@ class DinksterFluxSampler:
         pos = prompt(*positive)
         neg = prompt(*negative) if negative is not None and cfg != 1 else None
         latent = (ctypes.c_float * (self.LATENT_CHANNELS * height * width))()
-        probe_error: BaseException | None = None
-
-        def check_cancelled() -> bool:
-            nonlocal probe_error
-            try:
-                return cancelled is not None and cancelled()
-            except BaseException as exc:
-                # ctypes cannot propagate an exception across the callback boundary.
-                probe_error = exc
-                return True
-
-        def report(step: int, total: int) -> bool:
-            nonlocal probe_error
-            try:
-                if progress is not None:
-                    progress(step, total)
-                return True
-            except BaseException as exc:
-                probe_error = exc
-                return False
-
+        events = _SampleEvents(cancelled, progress, dispatch)
         with self._lock:
-            rc = self._lib.dk_flux_sample_f32(
-                self._handle, seed, steps, cfg, sampler.encode(),
+            rc = self._lib.dk_flux_sample_f32_v2(
+                self._handle,
+                len(self.backends) if granted_devices is None else granted_devices,
+                seed, steps, cfg, sampler.encode(), strategy.encode(),
                 ctypes.byref(pos), ctypes.byref(neg) if neg is not None else None,
                 height, width, latent, len(latent),
-                _CANCEL_PROBE(check_cancelled) if cancelled is not None else _CANCEL_PROBE(),
-                _STEP_PROGRESS(report) if progress is not None else _STEP_PROGRESS(),
+                events.cancelled, events.progress, events.dispatch,
             )
-            if probe_error is not None:
-                raise probe_error
+            if events.error is not None:
+                raise events.error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_flux_sample_f32")
+                _raise_last_err(self._lib, "dk_flux_sample_f32_v2")
         return memoryview(latent).cast("B").cast("f", (1, self.LATENT_CHANNELS, height, width))
 
 
