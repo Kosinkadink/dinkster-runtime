@@ -1445,6 +1445,56 @@ fn an_export_the_acceptance_tests_do_not_name_is_reported() {
     assert_eq!(uncalled(&exports, acceptance), ["a.rs:9: dk_called"]);
 }
 
+/// An export a macro defines is spelled nowhere as `fn dk_...`. The census reads it where
+/// the macro is invoked, under the name and handle type the invocation gives it, and the
+/// lines after the invocation keep their numbers.
+#[test]
+fn an_export_a_macro_defines_is_read_under_the_name_its_invocation_gives_it() {
+    let source = r#"
+macro_rules! impl_hooks {
+    ($handle:ty, $attach:ident, $clear:ident) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $attach(h: *mut $handle, hooks_json: *const c_char) -> i32 {
+            0
+        }
+        #[no_mangle]
+        pub unsafe extern "C" fn $clear(h: *mut $handle) {}
+    };
+}
+impl_hooks!(
+    DkNewHandle,
+    dk_new_attach_adapter_hooks,
+    dk_new_clear_adapter_hooks
+);
+pub unsafe extern "C" fn dk_after(h: *mut DkNewHandle) {}
+"#;
+    let read = |text: &str| -> Vec<(String, Vec<String>, usize)> {
+        exports(text)
+            .into_iter()
+            .filter(|export| export.name.starts_with("dk_"))
+            .map(|export| (export.name, export.parameters, line_of(text, export.at)))
+            .collect()
+    };
+    let as_written = production_text(source);
+    let handle = || "h: *mut DkNewHandle".to_string();
+    assert_eq!(
+        read(&as_written),
+        [("dk_after".to_string(), vec![handle()], 17)]
+    );
+    assert_eq!(
+        read(&with_export_macros_written_out(&as_written)),
+        [
+            (
+                "dk_new_attach_adapter_hooks".to_string(),
+                vec![handle(), "hooks_json: *const c_char".to_string()],
+                12
+            ),
+            ("dk_new_clear_adapter_hooks".to_string(), vec![handle()], 12),
+            ("dk_after".to_string(), vec![handle()], 17),
+        ]
+    );
+}
+
 /// A handle a managed load returns outlives the call that loaded it, so every later
 /// export on it either answers to the worker's grants or is listed, with what it does, as
 /// needing none. What a body spells is only how it is sorted here; whether it
