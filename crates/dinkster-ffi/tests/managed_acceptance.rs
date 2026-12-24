@@ -307,8 +307,9 @@ const LOADS_ON_THEIR_OWN_BACKENDS: &[(&str, Load)] = &[
 /// the path or hooks it would read.
 type Adds = fn(*const c_char) -> i32;
 
-/// Exports that read adapter or motion files onto the backend of an engine that was
-/// loaded without a grant. They are handed no backend to claim and take no grant. No
+/// Exports that read adapter or motion files, or the engine's own checkpoint again, onto
+/// the backend of an engine that was loaded without a grant. They are handed no backend
+/// to claim and take no grant. No
 /// engine of these families loads from a checkpoint small enough to write here, so each
 /// is called with no engine: what is seen is whether it asks about an open call before it
 /// looks at anything it was given.
@@ -323,6 +324,10 @@ const ADDS_TO_A_LOADED_ENGINE: &[(&str, Adds)] = &[
             hooks,
             std::ptr::null_mut(),
         )
+    }),
+    // Takes no path: the engine reads the weights it merged over from its checkpoint.
+    ("dk_h3_clear_static_lora_merge", |_| unsafe {
+        dk_h3_clear_static_lora_merge(std::ptr::null_mut())
     }),
     ("dk_unet_attach_adapter_hooks", |hooks| unsafe {
         dk_unet_attach_adapter_hooks(std::ptr::null_mut(), hooks, std::ptr::null_mut())

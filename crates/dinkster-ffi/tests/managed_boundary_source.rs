@@ -1565,6 +1565,41 @@ fn table(acceptance: &str, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Loads without a grant that no signature shows: the export takes no path and reads
+/// the checkpoint its engine was loaded from. The census cannot find such an export, so
+/// each is named here and has to be an export on an engine loaded without a grant that
+/// asks whether a managed call is open.
+const LOADS_THAT_TAKE_NO_PATH: &[&str] = &["dk_h3_clear_static_lora_merge"];
+
+/// Every export that opens weights with no grant: those whose signatures show it, and
+/// `LOADS_THAT_TAKE_NO_PATH`.
+fn loads_without_a_grant(census: &Census) -> BTreeSet<String> {
+    let asking: BTreeSet<String> = census
+        .exports_checking(&census.ungranted_handles(), OPEN_CALL_CHECKS)
+        .into_iter()
+        .filter(|(.., asks)| *asks)
+        .map(|(name, ..)| name)
+        .collect();
+    let mut loads: BTreeSet<String> = census
+        .weight_loading_exports()
+        .into_iter()
+        .filter(|(.., admitted)| !admitted)
+        .map(|(name, ..)| name)
+        .collect();
+    for name in LOADS_THAT_TAKE_NO_PATH {
+        assert!(
+            asking.contains(*name),
+            "{name} is no export on an engine loaded without a grant that asks about an \
+             open call"
+        );
+        assert!(
+            loads.insert(name.to_string()),
+            "{name} takes a path and is found without being named"
+        );
+    }
+    loads
+}
+
 /// The whole inventory of exports that open weights, in two kinds that are judged
 /// differently and never as each other. An export that takes a grant number is a managed
 /// path: the acceptance tests call it with numbers that authorize nothing. An export
@@ -1581,21 +1616,19 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
             .flat_map(|name| table(&acceptance, name))
             .collect()
     };
-    let exports = census().weight_loading_exports();
-    let of_kind = |managed: bool| -> BTreeSet<String> {
-        exports
-            .iter()
-            .filter(|(.., admitted)| *admitted == managed)
-            .map(|(name, ..)| name.clone())
-            .collect()
-    };
+    let managed: BTreeSet<String> = census()
+        .weight_loading_exports()
+        .into_iter()
+        .filter(|(.., admitted)| *admitted)
+        .map(|(name, ..)| name)
+        .collect();
     assert_eq!(
-        of_kind(true),
+        managed,
         judged(&["LOADS_UNDER_A_GRANT"]),
         "exports that take a grant number, against those judged as managed paths"
     );
     assert_eq!(
-        of_kind(false),
+        loads_without_a_grant(&census()),
         judged(&[
             "LOADS_WITHOUT_A_GRANT",
             "LOADS_WITHOUT_A_GRANT_ON_GPUS",
@@ -1609,8 +1642,9 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
 
 /// The managed execution tests keep a list of every export that opens weights with no
 /// grant and call each one by name (`tests/support/ungranted.rs`). The census finds the
-/// same exports from their signatures, so an export added to the source is in neither
-/// until it is listed, and one listed there is called there.
+/// same exports from their signatures and from `LOADS_THAT_TAKE_NO_PATH`, so an export
+/// added to the source is in neither until it is listed, and one listed there is called
+/// there.
 #[test]
 fn the_exports_that_open_weights_with_no_grant_are_the_ones_the_shared_list_names() {
     let path = workspace().join("crates/dinkster-ffi/tests/support/ungranted.rs");
@@ -1632,14 +1666,9 @@ fn the_exports_that_open_weights_with_no_grant_are_the_ones_the_shared_list_name
         }
         rest = &rest[at + 1 + name.len()..];
     }
-    let found: BTreeSet<String> = census()
-        .weight_loading_exports()
-        .into_iter()
-        .filter(|(.., admitted)| !admitted)
-        .map(|(name, ..)| name)
-        .collect();
     assert_eq!(
-        found, listed,
+        loads_without_a_grant(&census()),
+        listed,
         "exports the census finds, against those the list names"
     );
 }
