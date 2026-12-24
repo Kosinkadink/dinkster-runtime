@@ -653,6 +653,31 @@ fn an_admission_counts_the_copies_of_each_stream_the_sampler_runs_from_the_calle
     }
 }
 
+/// A grant is opened for the call its admission would admit, and for no other. A call
+/// that says of its schedule something the admission does not read is refused by the
+/// admission alone, and a grant for the same spec is refused with it: `admitted_copies`
+/// fails if a grant opens for a call that is not admitted. The schedule both entries
+/// read is admitted by both, with the same bytes.
+#[test]
+fn a_grant_is_refused_the_call_its_admission_refuses() {
+    let _device = dinkster_hal::device_test_guard();
+    let copies = |call: &str| unsafe { admitted_copies(call) };
+    let read = r#""schedule": {"steps": 20, "sampler": "euler"}"#;
+    assert_eq!(copies(&format!(r#""extra": 9, {read}"#)), Ok(9));
+    for (unread, what) in [
+        (
+            r#""schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}"#,
+            "a schedule that says more than its steps and sampler",
+        ),
+        (r#""schedule": {"steps": 20}"#, "a schedule with no sampler"),
+    ] {
+        assert!(
+            copies(&format!(r#""extra": 9, {unread}"#)).is_err(),
+            "admitted with {what}"
+        );
+    }
+}
+
 /// Writes a control patch of one block whose layers are two by two: enough for the
 /// runtime to lay it out, which reads no weight.
 fn write_tiny_control_patch() -> std::path::PathBuf {
