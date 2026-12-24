@@ -64,6 +64,15 @@ extern "C" {
         image: *mut f32,
         image_len: usize,
     ) -> i32;
+    fn dk_host_admit(
+        spec: *const c_char,
+        owners: *const c_void,
+        count: usize,
+        factors: *const c_void,
+        factor_count: usize,
+        out: &mut [usize; 2],
+    ) -> *mut c_void;
+    fn dk_host_admission_release(admission: *mut c_void);
     fn dk_sample_conditioned_av_f32_with_events_v10(
         handle: *mut DkDiffusionHandle,
         granted: usize,
@@ -410,6 +419,111 @@ fn a_decoder_is_held_to_the_declaration_of_its_own_checkpoint() {
     support::remove(&small);
     support::remove(&large);
     judge.verdict();
+}
+
+/// What a call with no weights and `call` in its spec has to be able to allocate, through
+/// both entries that admit a call, which have to agree: the copies of its own data. The
+/// pool counts the bytes while the grant is open and no longer once it has closed.
+unsafe fn admitted_copies(call: &str) -> Result<usize, String> {
+    let spec = c(&format!(r#"{{"weights": [], {call}}}"#));
+    let pool = HostRamPool::global();
+    let before = pool.required_bytes();
+    let none = std::ptr::null();
+    let mut sizes = [usize::MAX; 2];
+    let admission = dk_host_admit(spec.as_ptr(), none, 0, none, 0, &mut sizes);
+    if admission.is_null() {
+        let refused = last_error();
+        let mut sizes = [0; 2];
+        let grant =
+            dk_managed_grant_open(spec.as_ptr(), none.cast(), 0, none.cast(), 0, &mut sizes);
+        assert_eq!(
+            grant, 0,
+            "a grant was opened for a call that is not admitted: {call}"
+        );
+        assert_eq!(
+            pool.required_bytes(),
+            before,
+            "a refused call left bytes counted"
+        );
+        return Err(refused);
+    }
+    let admitted = sizes[0];
+    assert_eq!(pool.required_bytes() - before, admitted, "{call}");
+    dk_host_admission_release(admission);
+    assert_eq!(pool.required_bytes(), before, "{call}");
+
+    let mut sizes = [usize::MAX; 2];
+    let grant = dk_managed_grant_open(spec.as_ptr(), none.cast(), 0, none.cast(), 0, &mut sizes);
+    assert_ne!(grant, 0, "{}", last_error());
+    assert_eq!(
+        sizes[0], admitted,
+        "the two entries admit {call} differently"
+    );
+    assert_eq!(pool.required_bytes() - before, admitted, "{call}");
+    dk_managed_grant_close(grant);
+    assert_eq!(pool.required_bytes(), before, "{call}");
+    Ok(admitted)
+}
+
+/// The runtime works out the copies a sampler makes of a call's conditioning from what
+/// the caller knows of each stream: the bytes it is stored in or the shape of its tensor,
+/// and its element type. A sampler holds every value as an `f32`, copies the positive
+/// stream always and the negative only when guidance runs it, and makes one copy for the
+/// call however many devices run it. The caller sums nothing.
+#[test]
+fn an_admission_counts_the_copies_of_each_stream_the_sampler_runs_from_the_callers_facts() {
+    let _device = dinkster_hal::device_test_guard();
+    let copies = |call: &str| unsafe { admitted_copies(call) };
+    let conditioning = |facts: &str| copies(&format!(r#""conditioning": {{{facts}}}"#));
+    // Ten values, stored four ways: forty bytes of `f32` each time.
+    for stored in [
+        r#""storage_bytes": 40"#,
+        r#""storage_bytes": 20, "dtype": "F16""#,
+        r#""storage_bytes": 20, "dtype": "BF16""#,
+        r#""storage_bytes": 80, "dtype": "F64""#,
+        r#""shape": [1, 2, 5]"#,
+        r#""shape": [2, 5], "dtype": "F16""#,
+    ] {
+        let positive = format!(r#""cfg": 1.0, "positive": {{{stored}}}"#);
+        assert_eq!(conditioning(&positive), Ok(40), "{stored}");
+    }
+    // Without guidance the negative is not run and not counted. With it, both are,
+    // each with its own size and type.
+    let both =
+        r#""positive": {"storage_bytes": 40}, "negative": {"shape": [3, 7], "dtype": "BF16"}"#;
+    assert_eq!(conditioning(&format!(r#""cfg": 1.0, {both}"#)), Ok(40));
+    assert_eq!(
+        conditioning(&format!(r#""cfg": 7.0, {both}"#)),
+        Ok(40 + 3 * 7 * 4)
+    );
+    assert_eq!(
+        conditioning(&format!(r#""cfg": 0.0, {both}"#)),
+        Ok(40 + 3 * 7 * 4)
+    );
+    // One copy for the call on two devices, beside the caller's other data.
+    let on_two = format!(r#""ranks": 2, "extra": 9, "conditioning": {{"cfg": 7.0, {both}}}"#);
+    assert_eq!(copies(&on_two), Ok(9 + 40 + 3 * 7 * 4));
+    assert_eq!(copies(r#""extra": 9"#), Ok(9));
+
+    // Facts that do not say what will be copied are refused, never counted as nothing.
+    for (unknown, why) in [
+        (
+            r#""cfg": 7.0, "positive": {"storage_bytes": 40}"#,
+            "guidance with no negative",
+        ),
+        (r#""cfg": 1.0, "positive": {}"#, "neither bytes nor shape"),
+        (
+            r#""cfg": 1.0, "positive": {"storage_bytes": 40, "shape": [10]}"#,
+            "both",
+        ),
+        (
+            r#""cfg": 1.0, "positive": {"storage_bytes": 40, "dtype": "I8"}"#,
+            "no float type",
+        ),
+        (r#""positive": {"storage_bytes": 40}"#, "no guidance scale"),
+    ] {
+        assert!(conditioning(unknown).is_err(), "admitted with {why}");
+    }
 }
 
 /// Writes a control patch of one block whose layers are two by two: enough for the
