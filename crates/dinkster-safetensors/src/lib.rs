@@ -182,6 +182,7 @@ impl SafetensorsFile {
                         self.mmap.len(),
                         self.path.clone(),
                         identity,
+                        &file,
                     ))
                 });
             open.push(OpenMapping {
@@ -2452,6 +2453,107 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
+    /// Only pages that lie whole within byte ranges are named to the system: a page that
+    /// also holds a byte outside them belongs to someone else as well.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_pages_whole_within_the_ranges_are_given_up() {
+        const P: usize = 4096;
+        let len = 10 * P + 100;
+        let pages = |ranges: &[std::ops::Range<usize>]| file_cache::whole_pages(ranges, len, P);
+        assert_eq!(pages(&[1..2 * P]), [P..2 * P]);
+        assert_eq!(pages(&[P..2 * P - 1, 0..0]), []);
+        // Ranges that touch are one run, in whatever order they come; one byte between
+        // two ranges keeps its page.
+        assert_eq!(pages(&[5000..3 * P + 1, 100..5000]), [P..3 * P]);
+        assert_eq!(pages(&[2 * P - 1..3 * P, 0..P + 10, P..2 * P]), [0..3 * P]);
+        assert_eq!(pages(&[100..5000, 5001..3 * P]), [2 * P..3 * P]);
+        // The last page of the file is whole once a range reaches the end of the file.
+        assert_eq!(pages(&[9 * P + 1..len]), [10 * P..11 * P]);
+        assert_eq!(pages(&[9 * P..len - 1]), [9 * P..10 * P]);
+        assert_eq!(pages(&[10 * P..usize::MAX]), [10 * P..11 * P]);
+    }
+
+    /// The file cache of an open weight file is that of the file its mapping was made
+    /// from, also once its path names another file. Pages this process has mapped are
+    /// given up with the others, which dropping them from the process alone
+    /// (`release_open_file_pages`) does not do. Nothing is given up of a range with a
+    /// page that is not on the disk yet, and nothing once the file is closed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_file_cache_given_up_is_that_of_the_file_that_was_mapped() {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        // How many pages of `file` the file cache holds, found without bringing any in.
+        let cached = |file: &File| -> usize {
+            let map = unsafe { MmapOptions::new().map(file).unwrap() };
+            let mut pages = vec![0u8; map.len().div_ceil(4096)];
+            assert_eq!(unsafe { mincore(map.as_ptr() as *mut _, map.len(), pages.as_mut_ptr()) }, 0);
+            pages.iter().filter(|p| *p & 1 == 1).count()
+        };
+        let dir = std::env::temp_dir().join(format!("dk_file_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other_path) = (dir.join("weights.safetensors"), dir.join("other.safetensors"));
+        let data: Vec<u8> = (0..8usize << 20).map(|j| (j * 31 + j / 4093) as u8).collect();
+        let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+        for path in [&path, &other_path] {
+            write_raw_safetensors(path, &[], std::slice::from_ref(&entry)).unwrap();
+            File::open(path).unwrap().sync_all().unwrap();
+        }
+        let (mapped, other) = (File::open(&path).unwrap(), File::open(&other_path).unwrap());
+        let written = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let st = SafetensorsFile::open(&path).unwrap();
+        let cache = FileCachePages::at(st.mapped_addresses().start);
+        let len = st.mapped_addresses().len();
+        let all = len.div_ceil(4096);
+        // Not every file system gives pages up when asked, and not every system says
+        // which pages are on the disk. Where both do, the pages must go.
+        std::fs::read(&other_path).unwrap();
+        let says = file_cache::on_disk(other.as_raw_fd(), &(0..len));
+        unsafe { posix_fadvise(other.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+        let gives_up = says && cached(&other) < all;
+        std::fs::rename(&other_path, &path).unwrap();
+
+        // Brings every page into the cache and into this process.
+        let bring_in = |st: &SafetensorsFile| {
+            let read = st.mapped_range(0..len).unwrap().iter().step_by(4096).fold(0u8, |a, b| a ^ b);
+            std::hint::black_box(read);
+        };
+        std::fs::read(&path).unwrap();
+        bring_in(&st);
+        release_open_file_pages();
+        assert_eq!((cached(&mapped), cached(&other)), (all, all));
+        bring_in(&st);
+        cache.release(&[0..len]);
+        let left = cached(&mapped);
+        assert_eq!(cached(&other), all, "the file the path came to name lost pages");
+        if gives_up {
+            assert_eq!(left, 0, "pages of the mapped file are still in the file cache");
+        }
+        assert!(st.bytes("w").unwrap() == data);
+
+        // A page written again, with the bytes it had, is not on the disk until synced.
+        bring_in(&st);
+        std::os::unix::fs::FileExt::write_all_at(&written, &data[..4096], (len - data.len()) as u64).unwrap();
+        cache.release(&[0..len]);
+        assert_eq!(cached(&mapped), all, "a file with a page not yet on the disk lost pages");
+        written.sync_all().unwrap();
+        cache.release(&[0..len]);
+        assert!(!gives_up || cached(&mapped) == 0);
+
+        bring_in(&st);
+        drop(st);
+        assert_eq!(cached(&mapped), all);
+        cache.release(&[0..len]);
+        assert_eq!(cached(&mapped), all, "a closed file lost pages");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
     /// come from the disk directly or from the file cache, at offsets and lengths that are
     /// not multiples of a disk block, up to the last byte of the file.
@@ -2883,6 +2985,11 @@ struct MappingUse {
     chunks: Vec<std::sync::atomic::AtomicU8>,
     /// Chunks in `CHUNK_READ_AHEAD`: read into the file cache and not yet handed to a reader.
     chunks_read_ahead: std::sync::atomic::AtomicUsize,
+    /// The handle the first of the mappings was made from, through which the system is
+    /// told which of the file's pages its cache need not hold (`FileCachePages`). `None`
+    /// when the system gave no second handle to it.
+    #[cfg(target_os = "linux")]
+    mapped_from: Option<File>,
     /// The file opened for reads that bypass the file cache; `None` once that has failed.
     #[cfg(target_os = "linux")]
     direct: std::sync::OnceLock<Option<File>>,
@@ -2897,11 +3004,19 @@ const CHUNK_READ_AHEAD: u8 = 1;
 const CHUNK_HANDED_OUT: u8 = 2;
 
 impl MappingUse {
-    fn new(len: usize, path: PathBuf, identity: Option<(u64, u128)>) -> Self {
+    /// For a file of `len` bytes that `mapped_from` was just mapped from.
+    fn new(
+        len: usize,
+        path: PathBuf,
+        identity: Option<(u64, u128)>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] mapped_from: &File,
+    ) -> Self {
         Self {
             len,
             path,
             identity,
+            #[cfg(target_os = "linux")]
+            mapped_from: mapped_from.try_clone().ok(),
             fast_storage: std::sync::OnceLock::new(),
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -3445,6 +3560,143 @@ pub fn release_open_file_pages() {
                 let _ = madvise(addr, len, MADV_COLD);
                 let _ = madvise(addr, len, MADV_DONTNEED);
             }
+        }
+    }
+}
+
+/// The system's file cache of one open weight file. It names the file by the handle its
+/// mapping was made from, never by its path, which can come to name another file while the
+/// mapping lives. It keeps nothing open: once every mapping of the file has closed it names
+/// no file.
+#[derive(Clone, Default)]
+pub struct FileCachePages(
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] std::sync::Weak<MappingUse>,
+);
+
+impl FileCachePages {
+    /// Of the open weight file whose mapping holds address `addr`; of no file when none
+    /// does.
+    pub fn at(addr: usize) -> Self {
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        open.iter()
+            .find(|m| m.addr <= addr && addr < m.addr + m.used.len)
+            .map_or_else(Self::default, |m| Self(std::sync::Arc::downgrade(&m.used)))
+    }
+
+    /// Has the system drop from its file cache the pages of byte `ranges` of the file,
+    /// for a caller that holds a copy of those bytes that stays: the cache would hold
+    /// them a second time. `release_open_file_pages` does not do this; it takes the pages
+    /// out of this process and leaves them in the cache.
+    ///
+    /// Only pages that lie whole within the ranges go, ranges that touch counting as one:
+    /// a page with bytes outside them stays, as does what the cache holds in a larger
+    /// unit across an end of a range. A range with a page that is not on the disk as it
+    /// is in memory is left as it is, and so is every range where the system does not
+    /// say. Pages another process has mapped stay. This process's mappings of the file
+    /// give the pages up first, and read them from the file again when asked for them.
+    /// Linux only; nothing elsewhere, and nothing once the file is closed.
+    pub fn release(&self, ranges: &[std::ops::Range<usize>]) {
+        #[cfg(target_os = "linux")]
+        if let Some(used) = self.0.upgrade() {
+            file_cache::release(&used, ranges);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ranges;
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod file_cache {
+    use super::{MappingUse, OPEN_MAPPINGS};
+    use std::ffi::c_void;
+    use std::ops::Range;
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        fn syscall(number: i64, ...) -> i64;
+        fn sysconf(name: i32) -> i64;
+    }
+    const MADV_DONTNEED: i32 = 4;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    const SC_PAGESIZE: i32 = 30;
+    const SYS_CACHESTAT: i64 = 451;
+
+    #[repr(C)]
+    struct CachestatRange {
+        off: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Cachestat {
+        cached: u64,
+        dirty: u64,
+        writeback: u64,
+        evicted: u64,
+        recently_evicted: u64,
+    }
+
+    /// The runs of whole pages within `ranges` of a file of `len` bytes, in file order.
+    /// Ranges that touch or overlap make one run. The file's last page counts as whole
+    /// when a range reaches the end of the file.
+    pub(super) fn whole_pages(ranges: &[Range<usize>], len: usize, page: usize) -> Vec<Range<usize>> {
+        let mut sorted: Vec<Range<usize>> =
+            ranges.iter().filter(|r| r.start < r.end).map(|r| r.start..r.end.min(len)).collect();
+        sorted.sort_by_key(|r| r.start);
+        let mut joined: Vec<Range<usize>> = Vec::new();
+        for r in sorted {
+            match joined.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => joined.push(r),
+            }
+        }
+        let whole = |r: Range<usize>| {
+            let end = if r.end >= len { len.next_multiple_of(page) } else { r.end / page * page };
+            r.start.next_multiple_of(page)..end
+        };
+        joined.into_iter().map(whole).filter(|r| r.start < r.end).collect()
+    }
+
+    /// Whether every page the cache holds of `pages` of the file is on the disk as it is
+    /// in memory. False where the system does not say: before Linux 6.5, and for a file
+    /// that is another user's and not this one's to write.
+    pub(super) fn on_disk(fd: i32, pages: &Range<usize>) -> bool {
+        let range = CachestatRange { off: pages.start as u64, len: pages.len() as u64 };
+        let mut stat = Cachestat::default();
+        let rc = unsafe {
+            syscall(SYS_CACHESTAT, fd, &range as *const CachestatRange, &mut stat as *mut Cachestat, 0u32)
+        };
+        rc == 0 && stat.dirty == 0 && stat.writeback == 0
+    }
+
+    pub(super) fn release(used: &std::sync::Arc<MappingUse>, ranges: &[Range<usize>]) {
+        let Some(file) = &used.mapped_from else {
+            return;
+        };
+        let page = unsafe { sysconf(SC_PAGESIZE) };
+        if page <= 0 {
+            return;
+        }
+        let fd = file.as_raw_fd();
+        let mut runs = whole_pages(ranges, used.len, page as usize);
+        runs.retain(|run| on_disk(fd, run));
+        if runs.is_empty() {
+            return;
+        }
+        // The cache keeps a page that any process has mapped, this one included. The lock
+        // is held across the calls so a file cannot be unmapped under them.
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        for mapping in open.iter().filter(|m| std::sync::Arc::ptr_eq(&m.used, used)) {
+            for run in &runs {
+                unsafe { madvise((mapping.addr + run.start) as *mut c_void, run.len(), MADV_DONTNEED) };
+            }
+        }
+        drop(open);
+        for run in &runs {
+            unsafe { posix_fadvise(fd, run.start as i64, run.len() as i64, POSIX_FADV_DONTNEED) };
         }
     }
 }

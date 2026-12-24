@@ -339,6 +339,9 @@ pub(crate) struct PackTrace {
     /// The ranges of the blob that are in the file as they are in the blob, in order, each
     /// with the file offset of its first byte.
     pub(crate) in_file: Vec<(std::ops::Range<usize>, usize)>,
+    /// The system's cache of that file, which need not hold what a host copy of the
+    /// blob holds to stay.
+    pub(crate) file: dinkster_safetensors::FileCachePages,
 }
 
 impl PackTrace {
@@ -521,6 +524,9 @@ impl<'a> SliceBlobWriter<'a> {
     /// the host (`shared_host::is_read_again`), and what is pushed from it is recorded as
     /// the file's.
     pub(crate) fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
+        if read_again {
+            self.trace.file = dinkster_safetensors::FileCachePages::at(mapped.start);
+        }
         self.mapped = mapped;
         self.read_again = read_again;
     }

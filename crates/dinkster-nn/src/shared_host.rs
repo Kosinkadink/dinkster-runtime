@@ -14,7 +14,7 @@
 use crate::{PackTrace, SliceBlobWriter};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, HostPageLock, HostRamPool, HostRamReclaimer, PinnedHostBuffer};
-use dinkster_safetensors::SafetensorsFile;
+use dinkster_safetensors::{FileCachePages, SafetensorsFile};
 use rayon::prelude::*;
 use std::any::Any;
 use std::collections::HashMap;
@@ -454,6 +454,37 @@ struct SharedBlockSlot {
     /// What the pack of such a block produced, kept while the pool has room, so that the
     /// block comes back from this and the checkpoint.
     packed: Option<Arc<PackedBlock>>,
+    /// Where the bytes the block's last pack pushed straight from such a checkpoint lie
+    /// in it, until a host copy of the block that stays has been made of that pack.
+    packed_from: Option<PackedFrom>,
+}
+
+/// The bytes a pack pushed straight from its checkpoint.
+struct PackedFrom {
+    file: FileCachePages,
+    /// Ranges of the block, each with the file offset of its first byte.
+    in_file: Vec<(Range<usize>, usize)>,
+}
+
+/// Bytes of a checkpoint that a host copy holds to stay from now on. Its block is read
+/// from that copy and no longer from the file, so the system's file cache need not hold
+/// the bytes a second time. A copy the pool refused, a block read through a staging
+/// buffer and a block that stays in its checkpoint have none of these: they are read from
+/// the file again, and the cache serves that.
+#[must_use]
+struct KeptFileBytes {
+    file: FileCachePages,
+    ranges: Vec<Range<usize>>,
+}
+
+impl KeptFileBytes {
+    /// Has the system drop the bytes from its file cache. Call with no block locked: the
+    /// system is asked once per run of bytes.
+    fn leave_file_cache(self) {
+        if !self.ranges.is_empty() {
+            self.file.release(&self.ranges);
+        }
+    }
 }
 
 impl SharedBlockSlot {
@@ -516,6 +547,22 @@ impl SharedBlockSlot {
     /// Records what a pack of the block showed of where its bytes come from.
     fn note_pack(&mut self, trace: &PackTrace) {
         self.in_file |= !trace.in_file.is_empty();
+        self.packed_from = (!trace.in_file.is_empty())
+            .then(|| PackedFrom { file: trace.file.clone(), in_file: trace.in_file.clone() });
+    }
+
+    /// The bytes of the checkpoint that `held` of the block was packed from as they are,
+    /// for the caller that has just put the buffer the block's last pack filled into
+    /// `pieces` to stay. None without such a pack; a later copy is made of a later pack.
+    fn kept_file_bytes(&mut self, held: Range<usize>) -> KeptFileBytes {
+        let Some(from) = self.packed_from.take() else {
+            return KeptFileBytes { file: FileCachePages::default(), ranges: Vec::new() };
+        };
+        let within = |(r, file_off): &(Range<usize>, usize)| {
+            let (start, end) = (r.start.max(held.start), r.end.min(held.end));
+            (start < end).then(|| file_off + (start - r.start)..file_off + (end - r.start))
+        };
+        KeptFileBytes { file: from.file, ranges: from.in_file.iter().filter_map(within).collect() }
     }
 
     /// Whether the block stays in its checkpoint while the device holds it whole, with
@@ -653,6 +700,7 @@ impl SharedHostWeights {
                     merge_lost: false,
                     in_file: false,
                     packed: None,
+                    packed_from: None,
                 })
             })
             .collect();
@@ -980,6 +1028,7 @@ impl SharedHostWeights {
             let mut slot = block.lock().unwrap();
             slot.in_file = false;
             slot.packed = None;
+            slot.packed_from = None;
         }
     }
 
@@ -1093,6 +1142,9 @@ impl SharedHostWeights {
             buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
+        let kept = slot.kept_file_bytes(start..start + len);
+        drop(slot);
+        kept.leave_file_cache();
     }
 
     pub fn set_host_block(&self, i: usize, len: usize, buf: PinnedHostBuffer) {
@@ -1111,6 +1163,9 @@ impl SharedHostWeights {
             buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
+        let kept = slot.kept_file_bytes(0..len);
+        drop(slot);
+        kept.leave_file_cache();
     }
 
     /// Marks block `i` as clean on disk without allocating a host copy (used when `HostRamPool`
@@ -1436,7 +1491,6 @@ impl SharedHostWeights {
                 Ok((i, need_from, part.len, tail, part.trace))
             })
             .collect();
-        drop(source);
         dinkster_safetensors::release_open_file_pages();
 
         // A piece that is replaced below may be one a stream has yet to read; it then
@@ -1459,7 +1513,12 @@ impl SharedHostWeights {
             }];
             slot.evicted_to_disk = false;
             total_reloaded += piece_len;
+            let kept = slot.kept_file_bytes(need_from..written_len);
+            drop(slot);
+            kept.leave_file_cache();
         }
+        // The checkpoint stayed open so far: its file cache is told of through it.
+        drop(source);
         HostRamPool::global().note_reload(total_reloaded);
         Ok(())
     }
@@ -1724,7 +1783,9 @@ impl SharedHostWeights {
                 slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
                 slot.evicted_to_disk = false;
                 let rest = remaining(&slot);
+                let kept = slot.kept_file_bytes(0..len);
                 drop(slot);
+                kept.leave_file_cache();
                 // The checkpoint stays open for the block that is staged next.
                 *cache = Some(StagedBlock {
                     block: i,
@@ -3399,6 +3460,156 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
+    /// The size of a page of memory, and which pages of `file` the system's file cache
+    /// holds, found without bringing any in.
+    #[cfg(target_os = "linux")]
+    fn pages_in_file_cache(file: &Path) -> (usize, Vec<bool>) {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+            fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
+            fn sysconf(name: i32) -> i64;
+        }
+        const PROT_READ: i32 = 1;
+        const MAP_SHARED: i32 = 1;
+        const SC_PAGESIZE: i32 = 30;
+        let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
+        let file = std::fs::File::open(file).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        let mut pages = vec![0u8; len.div_ceil(page)];
+        unsafe {
+            let addr = mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0);
+            assert_ne!(addr as isize, -1, "the checkpoint could not be mapped");
+            assert_eq!(mincore(addr, len, pages.as_mut_ptr()), 0);
+            munmap(addr, len);
+        }
+        (page, pages.iter().map(|p| p & 1 == 1).collect())
+    }
+
+    /// Once a host copy of a block stays, the system's file cache gives up the pages that
+    /// hold bytes of that copy alone, and nothing else of the checkpoint: not a block the
+    /// device holds, which comes back from the file; not a block whose copy the pool
+    /// refused, which is read from the file for every pass; not the part of a block the
+    /// host holds no copy of; and not the pages a block shares with the blocks beside it.
+    /// A block whose copy was dropped is read from the file again as it is there. A copy
+    /// stays the same way whether a load made it or a later read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_file_cache_gives_up_only_what_a_host_copy_that_stays_holds() {
+        let _device = dinkster_hal::device_test_guard();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let len = 12 << 20;
+        // The cache can hold a run of pages as one unit, and keeps a unit that reaches
+        // past either end of what it is asked to give up.
+        let unit = 2 << 20;
+        let ckpt = make_temp_ckpt("file_cache", 4, len, 0x51);
+        // Pages that are not on the disk yet are never given up.
+        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
+        let host = SharedHostWeights::new(&[len; 4]);
+        host.set_disk_repacker(Arc::new(DiskBlockRepacker {
+            stamp: DiskSourceStamp::capture(&ckpt).unwrap(),
+            repack_fn: Box::new(move |st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            }),
+        }));
+        (0..4).for_each(|i| host.set_packed_len(i, len));
+        let block = |i: usize| -> Vec<u8> {
+            (0..len).map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x51).collect()
+        };
+        let file_len = std::fs::metadata(&ckpt).unwrap().len() as usize;
+        // Where each block lies in the file: the header before the blocks is not a whole
+        // number of pages, so every block starts and ends inside a page. And whether the
+        // file cache gives pages up at all: not every file system does when asked, and
+        // not every system says which pages are on the disk. The checkpoint is closed
+        // again, as it is between the reads of a model.
+        let (at, gives_up) = {
+            let watch = SafetensorsFile::open(&ckpt).unwrap();
+            let at = |i: usize| {
+                let raw = watch.bytes(&format!("blk.{i}.raw")).unwrap();
+                let start = raw.as_ptr() as usize - watch.mapped_addresses().start;
+                start..start + len
+            };
+            let at: Vec<Range<usize>> = (0..4).map(at).collect();
+            std::fs::read(&ckpt).unwrap();
+            FileCachePages::at(watch.mapped_addresses().start).release(&[0..file_len]);
+            (at, pages_in_file_cache(&ckpt).1.iter().all(|&cached| !cached))
+        };
+        let read = |i: usize, keep: Keep| {
+            let staging = StagingCache::default();
+            let slices = host.staged_slices(i, 0, len, &staging, keep, None).unwrap();
+            let bytes: Vec<u8> = slices.iter().flat_map(|s| s.as_slice().iter().copied()).collect();
+            assert!(bytes == block(i), "block {i} read with {keep:?}");
+        };
+        // Checks that the cache holds every page but those that lie whole within one of
+        // `given_up`, and that it holds none of the pages a unit or more inside of one.
+        let check = |given_up: &[Range<usize>], what: &str| {
+            let (page, cached) = pages_in_file_cache(&ckpt);
+            assert!(given_up.iter().all(|r| r.start % page != 0 && r.end % page != 0));
+            for (p, &cached) in cached.iter().enumerate() {
+                // The last page of the file ends where the file does.
+                let (from, to) = (p * page, ((p + 1) * page).min(file_len));
+                let whole_within = given_up.iter().any(|r| r.start <= from && to <= r.end);
+                let deep_within = given_up.iter().any(|r| r.start + unit <= from && to + unit <= r.end);
+                assert!(cached || whole_within, "{what}: page {p}, which holds other bytes, left the file cache");
+                assert!(!(cached && deep_within), "{what}: page {p} is still in the file cache");
+            }
+        };
+
+        std::fs::read(&ckpt).unwrap();
+        // A block the device holds stays in the file, and so in the file cache.
+        read(0, Keep::Resident);
+        assert_eq!(host.held_host_bytes(), 0);
+        check(&[], "a block that stays in its checkpoint");
+        // A copy the pool has no room for does not stay.
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
+        read(1, Keep::Streamed);
+        pool.set_explicit_cap_bytes(None);
+        assert_eq!(host.held_host_bytes(), 0);
+        check(&[], "a block whose copy was refused");
+
+        read(2, Keep::Streamed);
+        assert_eq!(host.held_host_bytes(), len);
+        if !gives_up {
+            check(&[], "a file cache that gives nothing up");
+            drop(host);
+            return remove_ckpt(&ckpt);
+        }
+        check(&[at[2].clone()], "a block whose copy stays");
+
+        // Of a block the host holds the end of, only that end.
+        let from = len / 2 + 1000;
+        drop(host.host_slices(3, from, len).unwrap());
+        let tail = at[3].start + from..at[3].end;
+        check(&[at[2].clone(), tail.clone()], "the end of a block");
+
+        // A block whose copy is gone is read from the file again, and keeps its copy.
+        assert!(host.try_evict_on_park(2));
+        read(2, Keep::Streamed);
+        assert!(host.holds_range(2, 0, len));
+        check(&[at[2].clone(), tail.clone()], "a block read again");
+
+        // A load hands the buffer it packed a block in over as the block's copy.
+        let loading = SafetensorsFile::open(&ckpt).unwrap();
+        let mut buf = AccountedHostBuffer::for_repack(len).unwrap();
+        let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..len]);
+        sw.reads_from(loading.mapped_addresses(), is_read_again(&loading));
+        sw.push_aligned(loading.bytes("blk.1.raw").unwrap());
+        let trace = sw.take_trace();
+        drop(sw);
+        host.note_pack(1, &trace);
+        check(&[at[2].clone(), tail.clone()], "a block that was only packed");
+        host.set_accounted_block(1, len, buf);
+        assert!(host.holds_range(1, 0, len));
+        check(&[at[1].clone(), at[2].clone(), tail], "a block a load packed");
+
+        drop((host, loading));
+        remove_ckpt(&ckpt);
+    }
+
     /// A block its checkpoint holds still keeps an ordinary host copy where reading it
     /// again is not the course to take: when it is read for streaming, which reads it
     /// for every pass; when its checkpoint is not on storage confirmed fast; and when the
@@ -4597,7 +4808,8 @@ mod tests {
     /// checkpoint once and nothing kept. A block that is streamed is read from the
     /// checkpoint for the first pass that streams it and from its host copy for every
     /// pass after that, whether it was streamed from the load on or the device held it
-    /// whole before, and it comes back to the device from that copy.
+    /// whole before, and it comes back to the device from that copy. The system's file
+    /// cache gives up the blocks that have such a copy and holds the others.
     #[test]
     fn a_model_its_checkpoint_holds_keeps_host_copies_only_of_the_blocks_it_streams() {
         let _device = dinkster_hal::device_test_guard();
@@ -4610,6 +4822,8 @@ mod tests {
         }
         let (blocks, block) = (6usize, 16 << 20);
         let ckpt = make_temp_ckpt("in_file_managed", blocks, block, 0x4b);
+        // The file cache gives up no page that is not on the disk yet.
+        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
         be.require_host_grants();
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(None);
@@ -4673,12 +4887,42 @@ mod tests {
         // First run in less than it needs, it keeps the copies of what it streams from
         // that pass on, and reads nothing for the passes that follow.
         be.set_budget_bytes(be.allocated_vram_bytes() + 4 * block);
+        // Whether the file cache gives pages up at all: not every file system does when
+        // asked, and not every system says which pages are on the disk.
+        #[cfg(target_os = "linux")]
+        let gives_up = {
+            let file_len = watch.mapped_addresses().len();
+            std::fs::read(&ckpt).unwrap();
+            FileCachePages::at(watch.mapped_addresses().start).release(&[0..file_len]);
+            let gone = pages_in_file_cache(&ckpt).1.iter().all(|&cached| !cached);
+            std::fs::read(&ckpt).unwrap();
+            gone
+        };
         let mut tight = load("test.in_file_managed.tight");
         let host = tight.shared_host_weights().unwrap();
         assert_eq!(pass(&mut tight), blocks * block);
         let whole = tight.num_resident();
         assert!(whole < blocks, "{whole} blocks held whole");
         assert_eq!(host.held_host_bytes(), (blocks - whole) * block);
+        // The file cache has given up the blocks the host keeps copies of, and holds the
+        // blocks the device holds whole, which come back from the file. It can hold a run
+        // of pages as one unit, and keeps a unit that reaches past the end of a block.
+        #[cfg(target_os = "linux")]
+        if gives_up {
+            let (page, cached) = pages_in_file_cache(&ckpt);
+            let unit = 2 << 20;
+            for i in 0..blocks {
+                let raw = watch.bytes(&format!("blk.{i}.raw")).unwrap();
+                let start = raw.as_ptr() as usize - watch.mapped_addresses().start;
+                let on_host = host.holds_range(i, 0, block);
+                let within = |margin: usize| (start + margin).div_ceil(page)..(start + block - margin) / page;
+                if on_host {
+                    assert!(cached[within(unit)].iter().all(|&c| !c), "block {i}, copied to stay, is in the file cache");
+                } else {
+                    assert!(cached[within(0)].iter().all(|&c| c), "block {i}, which stays in the file, left the file cache");
+                }
+            }
+        }
         assert_eq!((pass(&mut tight), pass(&mut tight)), (0, 0));
         drop((host, tight, watch));
         be.set_budget_bytes(budget);
