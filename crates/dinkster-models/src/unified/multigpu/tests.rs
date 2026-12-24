@@ -466,6 +466,91 @@ fn a_group_names_each_host_copy_its_ranks_hold_once_and_tells_a_second_copy_apar
     Ok(())
 }
 
+/// What an admission counts and keeps for a group is what the group's owners hold. A
+/// group runs under an admission made before its load only when that is every host byte
+/// its ranks hold: a rank with a copy of its own is counted and kept through the group's
+/// owners, and the group is refused where its admission counted the weights once.
+#[test]
+fn a_groups_owners_answer_for_every_host_byte_its_ranks_hold_and_a_group_with_more_is_refused(
+) -> Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    const MIB: usize = 1 << 20;
+    // Host weights of a size each, so a sum says whose bytes are in it.
+    let copy = |bytes: usize| -> Result<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let weights = dinkster_nn::shared_host::SharedHostWeights::new(&[bytes]);
+        let block = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(bytes)?;
+        weights.set_host_block(0, bytes, block);
+        Ok(weights)
+    };
+    let (shared, own) = (copy(4 * MIB)?, copy(2 * MIB)?);
+    let (shared_bytes, own_bytes) = (shared.held_host_bytes(), own.held_host_bytes());
+    assert!(shared_bytes >= 4 * MIB && own_bytes >= 2 * MIB && shared_bytes > own_bytes);
+    let (one, two) = (vec![shared.clone()], vec![shared.clone(), own.clone()]);
+    let (alone, none) = (vec![own.clone()], HostWeights::new());
+
+    // Each group, the bytes its ranks hold between them, and the first rank that holds
+    // other host weights than rank zero.
+    let both = shared_bytes + own_bytes;
+    let groups: [(&str, [&HostWeights; 3], usize, Option<usize>); 7] = [
+        ("every rank on the shared weights", [&one, &one, &one], shared_bytes, None),
+        ("every rank on the same two owners", [&two, &two, &two], both, None),
+        ("no rank with host weights", [&none, &none, &none], 0, None),
+        ("the last rank on a copy of its own", [&one, &one, &alone], both, Some(2)),
+        ("the last rank with a copy beside the shared weights", [&one, &one, &two], both, Some(2)),
+        ("rank zero with a copy the others lack", [&two, &one, &one], both, Some(1)),
+        ("rank zero alone on a copy of its own", [&alone, &one, &one], both, Some(1)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, backing, held, odd) in groups {
+        let mut group = engine(3)?;
+        group.workgroup.with_ranks(|ranks| {
+            for (rank, owners) in ranks.iter_mut().zip(backing) {
+                let model: &mut dyn std::any::Any = &mut *rank.model;
+                model.downcast_mut::<Rank>().unwrap().backing = owners.clone();
+            }
+            Ok(())
+        })?;
+        // The list a group is given when its ranks have loaded.
+        let owners = group.workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
+        // An admission counts what it protects, each owner once, and keeps it while it
+        // lives.
+        let mut hold = dinkster_hal::HostWeightHold::default();
+        let counted: usize = owners.iter().map(|owner| hold.protect(owner)).sum();
+        let unkept = backing
+            .iter()
+            .flat_map(|rank| rank.iter())
+            .filter(|owner| owner.admission_holds().load(Acquire) == 0)
+            .count();
+        drop(hold);
+        if counted != held || unkept != 0 {
+            wrong.push(format!(
+                "{what}: its owners answer for {counted} of the {held} host bytes its ranks \
+                 hold, and {unkept} of the ranks' owners are kept by no hold"
+            ));
+        }
+        match (group.ensure_one_backing(), odd) {
+            (Ok(()), None) => {}
+            (Ok(()), Some(rank)) => wrong.push(format!(
+                "{what}: runs under an admission that counted rank zero's host weights once, \
+                 with other host weights on rank {rank}"
+            )),
+            (Err(refused), None) => wrong.push(format!("{what}: refused: {refused}")),
+            (Err(refused), Some(rank)) => {
+                if !refused.to_string().contains(&format!("Rank {rank} ")) {
+                    wrong.push(format!("{what}: refused without naming rank {rank}: {refused}"));
+                }
+            }
+        }
+        // A refusal takes nothing from the weights the ranks hold.
+        let after = shared.held_host_bytes() + own.held_host_bytes();
+        if after != both {
+            wrong.push(format!("{what}: left {after} of {both} host bytes"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 #[test]
 fn guidance_preserves_both_streams_on_one_and_two_workers() -> Result<()> {
     let shape = DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2);
