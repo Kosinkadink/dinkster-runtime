@@ -155,6 +155,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The steps and sampler of a sampling call, as its caller names them.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeclaredSchedule {
     pub steps: usize,
     pub sampler: String,
