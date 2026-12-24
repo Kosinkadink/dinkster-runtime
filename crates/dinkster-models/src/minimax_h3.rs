@@ -25,7 +25,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    estimate_packed_linear_bytes, exec_linear, exec_usp2d_attention_bf16,
+    exec_linear, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
     p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
     prewarm_linear_exec,
@@ -42,6 +42,7 @@ use dinkster_nn::{
     computed_store::{ComputedPlan, ComputedRow, ComputedStore},
     BlobBuilder, BlobSink, BlockStreamer, ExecutionContext, GpuLoraMerger, LinearScratch,
     LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
+    WindowBlobSink,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
@@ -1675,9 +1676,16 @@ fn projection_name(i: usize) -> String {
     }
 }
 
+/// The bytes `pack` lays out: the size of the block its weights pack into.
+fn packed_bytes<T>(pack: impl FnOnce(&mut WindowBlobSink<'_>) -> Result<T>) -> Result<usize> {
+    let mut layout = WindowBlobSink::measure();
+    pack(&mut layout)?;
+    Ok(layout.next_offset())
+}
+
 fn projection_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
     (0..=NUM_LAYERS)
-        .map(|i| Ok(estimate_packed_linear_bytes(st, &projection_name(i), DType::BF16)? + (8 << 20)))
+        .map(|i| packed_bytes(|b| pack_linear(st, &projection_name(i), DType::BF16, None, b)))
         .collect()
 }
 
@@ -2025,17 +2033,34 @@ impl AdalnBackend {
     }
 }
 
-fn token_refiner_capacity(st: &SafetensorsFile) -> Result<usize> {
-    let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
+/// The norm weights and the four projections of a token refiner block.
+type RefinerBlock = (usize, usize, usize, usize, LinearSpec, LinearSpec, LinearSpec, LinearSpec);
+
+/// Packs the text projection and the token refiner.
+fn pack_refiner(
+    st: &SafetensorsFile,
+    sw: &mut impl BlobSink,
+) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
+    let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, sw)?;
+    let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
     for i in 0..REFINER_LAYERS {
         let pfx = format!("token_refiner.blocks.{i}");
-        ref_cap += estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
-            + (2 << 20);
+        let n1 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
+        let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
+        let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
+        let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
+        let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, sw)?;
+        let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, sw)?;
+        let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, sw)?;
+        let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, sw)?;
+        ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
     }
-    Ok(ref_cap)
+    let final_norm_off = sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
+    Ok((cond_proj, ref_blocks, final_norm_off))
+}
+
+fn token_refiner_capacity(st: &SafetensorsFile) -> Result<usize> {
+    packed_bytes(|b| pack_refiner(st, b))
 }
 
 /// Releases the projection and token refiner before the denoiser needs the device memory.
@@ -2054,38 +2079,6 @@ fn run_hoisted_token_refiner(
     }
     backend.bind_thread();
     let ref_cap = token_refiner_capacity(st)?;
-    type RefinerBlock = (
-        usize,
-        usize,
-        usize,
-        usize,
-        LinearSpec,
-        LinearSpec,
-        LinearSpec,
-        LinearSpec,
-    );
-    fn pack_refiner(
-        st: &SafetensorsFile,
-        sw: &mut impl BlobSink,
-    ) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
-        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, sw)?;
-        let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
-        for i in 0..REFINER_LAYERS {
-            let pfx = format!("token_refiner.blocks.{i}");
-            let n1 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, sw)?;
-            let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, sw)?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, sw)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, sw)?;
-            ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
-        }
-        let final_norm_off =
-            sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
-        Ok((cond_proj, ref_blocks, final_norm_off))
-    }
     let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
     let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
         backend,
@@ -2763,16 +2756,29 @@ pub struct H3BatchLaneInput<'a> {
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
 
+/// The first and last layers: the patch projections, the final norm and the outputs.
+type HeadSpecs = (LinearSpec, Option<LinearSpec>, usize, LinearSpec, Option<LinearSpec>);
+
+/// Packs the layers that run before the first block and after the last.
+fn pack_head(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<HeadSpecs> {
+    let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
+    let a_patch = if st.contains("audio_patch_proj.weight") {
+        Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
+    } else {
+        None
+    };
+    let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
+    let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
+    let a_out = if st.contains("final_layer.audio_out.weight") {
+        Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
+    } else {
+        None
+    };
+    Ok((v_patch, a_patch, final_norm, v_out, a_out))
+}
+
 fn head_capacity(st: &SafetensorsFile) -> Result<usize> {
-    let mut bytes = estimate_packed_linear_bytes(st, "video_patch_proj", DType::F32)?
-        + estimate_packed_linear_bytes(st, "final_layer.video_out", DType::F32)?
-        + (2 << 20);
-    for name in ["audio_patch_proj", "final_layer.audio_out"] {
-        if st.contains(&format!("{name}.weight")) {
-            bytes += estimate_packed_linear_bytes(st, name, DType::F32)?;
-        }
-    }
-    Ok(bytes)
+    packed_bytes(|b| pack_head(st, b))
 }
 
 const BLOCK_LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
@@ -2810,16 +2816,28 @@ fn lora_host_capacity(path: &Path) -> Result<usize> {
     Ok(crate::host_layout::mapped_blocks(&[denoiser, bytes]))
 }
 
+/// Packs block `i`, with `lora` merged into its weights when one is given.
+fn pack_block(
+    st: &SafetensorsFile,
+    i: usize,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+    b: &mut impl BlobSink,
+) -> Result<DitBlockSpec> {
+    let pfx = format!("blocks.{i}");
+    let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
+    let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
+    let q_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
+    let k_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
+    let qkv_proj = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, lora, b)?;
+    let out_proj = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, lora, b)?;
+    let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora, b)?;
+    let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora, b)?;
+    Ok(DitBlockSpec { norm1_off, norm2_off, q_norm_off, k_norm_off, qkv_proj, out_proj, fc1, fc2 })
+}
+
+/// The size of each block as the checkpoint packs it.
 fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
-    let mut caps = Vec::with_capacity(NUM_LAYERS);
-    for bi in 0..NUM_LAYERS {
-        let mut bytes = 4 << 20;
-        for name in BLOCK_LINEARS {
-            bytes += estimate_packed_linear_bytes(st, &format!("blocks.{bi}.{name}"), DType::BF16)?;
-        }
-        caps.push(bytes.next_multiple_of(2 << 20));
-    }
-    Ok(caps)
+    (0..NUM_LAYERS).map(|i| packed_bytes(|b| pack_block(st, i, None, b))).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -2973,32 +2991,13 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        fn pack_dit_head(
-            st: &SafetensorsFile,
-            b: &mut impl BlobSink,
-        ) -> Result<(LinearSpec, Option<LinearSpec>, usize, LinearSpec, Option<LinearSpec>)> {
-            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
-            let a_patch = if st.contains("audio_patch_proj.weight") {
-                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
-            let a_out = if st.contains("final_layer.audio_out.weight") {
-                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            Ok((v_patch, a_patch, final_norm, v_out, a_out))
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
             &[head_capacity(st)?],
             0,
-            |st_file, _, sw| pack_dit_head(st_file, sw),
+            |st_file, _, sw| pack_head(st_file, sw),
         )
         .context("Failed to load the MiniMax H3 first and last layers")?;
         let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
@@ -3022,49 +3021,6 @@ impl MiniMaxH3Model {
         let ws = ManagedWorkspace::new(backend);
 
         let block_caps = block_capacities(st)?;
-
-        fn pack_dit_sink(
-            st: &SafetensorsFile,
-            i: usize,
-            lora_opt: Option<(&LoraArchive, &GpuLoraMerger)>,
-            b: &mut impl BlobSink,
-        ) -> Result<DitBlockSpec> {
-            let pfx = format!("blocks.{i}");
-            let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let q_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let k_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-
-            let qkv_proj = pack_linear(
-                st,
-                &format!("{pfx}.attn.qkv_proj"),
-                DType::BF16,
-                lora_opt,
-                b,
-            )?;
-            let out_proj = pack_linear(
-                st,
-                &format!("{pfx}.attn.out_proj"),
-                DType::BF16,
-                lora_opt,
-                b,
-            )?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora_opt, b)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora_opt, b)?;
-
-            Ok(DitBlockSpec {
-                norm1_off,
-                norm2_off,
-                q_norm_off,
-                k_norm_off,
-                qkv_proj,
-                out_proj,
-                fc1,
-                fc2,
-            })
-        }
 
         // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
         // a different packed layout when a LoRA is attached (notably GGUF).
@@ -3094,7 +3050,7 @@ impl MiniMaxH3Model {
                 "minimax_h3.dit_blocks",
                 &block_caps,
                 0,
-                |st_file, i, sw| pack_dit_sink(st_file, i, None, sw),
+                |st_file, i, sw| pack_block(st_file, i, None, sw),
             )
             .context("Failed to stream-build MiniMax H3 DiT blocks")?
         } else {
@@ -3104,12 +3060,12 @@ impl MiniMaxH3Model {
                 0,
                 |i, sw| {
                     backend.bind_thread();
-                    pack_dit_sink(st, i, lora_opt, sw)
+                    pack_block(st, i, lora_opt, sw)
                 },
                 |i| {
                     backend.bind_thread();
                     let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                    let sp = pack_dit_sink(st, i, lora_opt, &mut b)?;
+                    let sp = pack_block(st, i, lora_opt, &mut b)?;
                     Ok((sp, b.finish_vec()))
                 },
             )
@@ -3272,38 +3228,13 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        fn pack_dit_head_range(
-            st: &SafetensorsFile,
-            b: &mut impl BlobSink,
-        ) -> Result<(
-            LinearSpec,
-            Option<LinearSpec>,
-            usize,
-            LinearSpec,
-            Option<LinearSpec>,
-        )> {
-            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
-            let a_patch = if st.contains("audio_patch_proj.weight") {
-                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
-            let a_out = if st.contains("final_layer.audio_out.weight") {
-                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            Ok((v_patch, a_patch, final_norm, v_out, a_out))
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
             &[head_capacity(&st)?],
             0,
-            |st_file, _, sw| pack_dit_head_range(st_file, sw),
+            |st_file, _, sw| pack_head(st_file, sw),
         )
         .context("Failed to load MiniMax H3 head/final layers for block shard")?;
         let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
@@ -3325,34 +3256,6 @@ impl MiniMaxH3Model {
 
         let block_caps = block_capacities(&st)?;
 
-        fn pack_dit_range_sink(
-            st: &SafetensorsFile,
-            i: usize,
-            b: &mut impl BlobSink,
-        ) -> Result<DitBlockSpec> {
-            let pfx = format!("blocks.{i}");
-            let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let q_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let k_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv_proj = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, b)?;
-            let out_proj = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, b)?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, b)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, b)?;
-            Ok(DitBlockSpec {
-                norm1_off,
-                norm2_off,
-                q_norm_off,
-                k_norm_off,
-                qkv_proj,
-                out_proj,
-                fc1,
-                fc2,
-            })
-        }
-
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,
             &ckpt_path,
@@ -3361,7 +3264,7 @@ impl MiniMaxH3Model {
             start_block,
             end_block,
             0,
-            |st_file, i, sw| pack_dit_range_sink(st_file, i, sw),
+            |st_file, i, sw| pack_block(st_file, i, None, sw),
         )
         .context("Failed to stream-build block-sharded MiniMax H3 DiT blocks")?;
         streamer.attach_stem(head);

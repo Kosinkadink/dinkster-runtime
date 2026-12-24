@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// CPU and CUDA pack each checkpoint block in its own huge-page mapping.
+/// Host bytes of checkpoint blocks of sizes `caps`, as the loader that packs them counts them.
 pub(crate) fn mapped_blocks(caps: &[usize]) -> usize {
-    caps.iter().map(|n| n.next_multiple_of(2 << 20)).sum()
+    dinkster_nn::shared_host::SharedHostWeights::host_bytes_of(caps)
 }
 
 pub(crate) fn decoder_capacity(caps: &[usize]) -> (usize, usize, usize) {
