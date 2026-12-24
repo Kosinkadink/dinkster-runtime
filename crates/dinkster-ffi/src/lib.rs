@@ -5616,7 +5616,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let (_running, model) = (*h).execution.share()?;
+        let (_running, model) = (*h).execution.run_shared()?;
         let enc = model.engine.encode_with_context(&mut ctx, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
@@ -5834,7 +5834,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
         let (_running, decoder) = (*h)
             .execution
-            .share_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
+            .run_shared_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
         let dec = decoder.decode_with_context(&mut ctx, latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
@@ -5877,7 +5877,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let (_running, model) = (*h).execution.share_within(|path| WeightSpec::H3VideoDecoder {
+        let (_running, model) = (*h).execution.run_shared_within(|path| WeightSpec::H3VideoDecoder {
             path,
             latent: [t_lat, h_lat, w_lat],
         })?;

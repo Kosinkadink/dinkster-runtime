@@ -140,7 +140,7 @@ type Kind = fn(&WeightSpec) -> bool;
 
 /// A handle's model, and how the handle came to hold it: through the ungranted API, or
 /// under a grant, which its calls then require. The model is reached only here: lent to
-/// a call the handle has started (`run`, `share` and the calls built on them), or at
+/// a call the handle has started (`run`, `run_shared` and the calls built on them), or at
 /// rest between calls (`at_rest`), where nothing runs it.
 pub struct Execution<T>(Kept<T>);
 
@@ -258,7 +258,7 @@ impl<T> Execution<T> {
 
     /// `run` for a call that shares the model with other calls running at the same
     /// time.
-    pub(crate) fn share(&self) -> Result<Lent<&T>> {
+    pub(crate) fn run_shared(&self) -> Result<Lent<&T>> {
         match &self.0 {
             Kept::Ungranted(model) => {
                 Self::direct()?;
@@ -322,11 +322,11 @@ impl<T> Execution<T> {
 
     /// `run_within` for a call that shares the model with other calls running at the
     /// same time.
-    pub(crate) fn share_within(
+    pub(crate) fn run_shared_within(
         &self,
         used: impl FnOnce(PathBuf) -> WeightSpec,
     ) -> Result<Lent<&T>> {
-        let lent = self.share()?;
+        let lent = self.run_shared()?;
         within(&lent.0, self.declared_as(), used)?;
         Ok(lent)
     }
@@ -1035,7 +1035,7 @@ mod tests {
     /// Binds `grant` and starts the call it was bound for.
     fn run_under(handle: &Execution<()>, grant: &Arc<ManagedGrant>) -> Result<Option<Call>> {
         handle.bind(grant)?;
-        started(handle.share())
+        started(handle.run_shared())
     }
 
     fn refusal(run: Result<Option<Call>>) -> String {
@@ -1054,18 +1054,18 @@ mod tests {
         let first = declared_flux("flux.safetensors");
         first.assign_device(&backend).unwrap();
         let handle = stage(&first, vec![backend.clone()], vec![flux_weights()]);
-        let unbound = refusal(started(handle.share()));
+        let unbound = refusal(started(handle.run_shared()));
         assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
 
         assert!(run_under(&handle, &first).unwrap().is_some());
         // The call took its binding: the grant is live, and the thread bound it, yet
         // the next call starts only with a binding of its own.
-        let spent = refusal(started(handle.share()));
+        let spent = refusal(started(handle.run_shared()));
         assert!(spent.contains("no grant was bound to it for a call on this thread"), "{spent}");
 
         handle.bind(&first).unwrap();
         first.close();
-        let stale = refusal(started(handle.share()));
+        let stale = refusal(started(handle.run_shared()));
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
         assert!(handle.bind(&first).is_err());
 
@@ -1073,7 +1073,7 @@ mod tests {
         let unrelated = declared_flux("other.safetensors");
         unrelated.assign_device(&backend).unwrap();
         assert!(handle.bind(&unrelated).is_err());
-        assert!(started(handle.share()).is_err());
+        assert!(started(handle.run_shared()).is_err());
         unrelated.close();
 
         // Nor does a call that declares it and was assigned no device yet.
@@ -1086,12 +1086,12 @@ mod tests {
         // while a managed call is open, and between calls it needs no grant.
         let mut ungranted = Execution::ungranted(());
         assert!(ungranted.bind(&next).is_err());
-        let open = refusal(started(ungranted.share()));
+        let open = refusal(started(ungranted.run_shared()));
         assert!(open.contains("while a managed call is open"), "{open}");
         let open = ungranted.run_ungranted_for("refused").unwrap_err().to_string();
         assert!(open.contains("while a managed call is open"), "{open}");
         next.close();
-        assert!(started(ungranted.share()).unwrap().is_none());
+        assert!(started(ungranted.run_shared()).unwrap().is_none());
         ungranted.run_ungranted_for("refused").unwrap();
     }
 
@@ -1137,7 +1137,7 @@ mod tests {
 
         let unbound = "no grant was bound to it for a call on this thread";
         assert!(refusal(started(handle.run())).contains(unbound));
-        assert!(refusal(started(handle.share())).contains(unbound));
+        assert!(refusal(started(handle.run_shared())).contains(unbound));
         let uncovered = handle.run_ungranted_for("refused").map(drop).unwrap_err().to_string();
         assert_eq!(uncovered, "refused");
 
@@ -1146,7 +1146,7 @@ mod tests {
         assert!(Arc::ptr_eq(running.unwrap().grant(), &grant));
         model.ran += 1;
         handle.bind(&grant).unwrap();
-        let (running, model) = handle.share().unwrap();
+        let (running, model) = handle.run_shared().unwrap();
         assert!(running.is_some());
         assert_eq!(model.ran, 1);
         drop(running);
@@ -1166,7 +1166,7 @@ mod tests {
         assert!(running.is_none());
         model.ran += 1;
         direct.run_ungranted_for("refused").unwrap().ran += 1;
-        assert_eq!(direct.share().unwrap().1.ran, 2);
+        assert_eq!(direct.run_shared().unwrap().1.ran, 2);
     }
 
     /// Two calls share a model and take turns on one thread. Each call runs under the
@@ -1192,7 +1192,7 @@ mod tests {
         drop((first, nested));
         // Both grants are live and both were bound on this thread. Neither starts a call
         // that bound nothing.
-        assert!(started(handle.share()).is_err());
+        assert!(started(handle.run_shared()).is_err());
 
         // One call's grant closes while the other's stays live on the device. The model
         // goes on running for the other, and for the other alone.
@@ -1242,7 +1242,7 @@ mod tests {
             let outer = run_under(&handle, &a).unwrap().unwrap();
 
             // From here on, the thread is in a callback of the call running under A.
-            let unbound = refusal(started(handle.share()));
+            let unbound = refusal(started(handle.run_shared()));
             assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
             let nested = run_under(&handle, &b).unwrap().unwrap();
             assert!(Arc::ptr_eq(nested.grant(), &b) && Arc::ptr_eq(outer.grant(), &a));
@@ -1250,7 +1250,7 @@ mod tests {
             // The nested invocation ends inside the callback, and takes nothing from A.
             b.close();
             assert!(handle.bind(&b).is_err());
-            assert!(refusal(started(handle.share())).contains("no grant was bound to it"));
+            assert!(refusal(started(handle.run_shared())).contains("no grant was bound to it"));
             // The callback runs the model again for the invocation it belongs to.
             let again = run_under(&handle, &a).unwrap().unwrap();
             assert!(Arc::ptr_eq(again.grant(), &a));
@@ -1266,7 +1266,7 @@ mod tests {
             assert!(backend.has_live_grant(), "the grant ended before its first call returned");
             drop(outer);
             assert!(!backend.has_live_grant());
-            assert!(started(handle.share()).is_err());
+            assert!(started(handle.run_shared()).is_err());
         });
     }
 
@@ -1501,12 +1501,12 @@ mod tests {
         };
 
         assert_eq!(bind_number(number), 0);
-        assert!(Arc::ptr_eq(started(handle.share()).unwrap().unwrap().grant(), &grant));
+        assert!(Arc::ptr_eq(started(handle.run_shared()).unwrap().unwrap().grant(), &grant));
 
         // A number that was never opened.
         assert_eq!(bind_number(number), 0);
         assert_eq!(bind_number(number + 1), -1);
-        unbound(refusal(started(handle.share())));
+        unbound(refusal(started(handle.run_shared())));
 
         // A live grant the handle refuses: its call declared other weights.
         let other = declared_flux("other.safetensors");
@@ -1514,17 +1514,17 @@ mod tests {
         register_grant(number + 2, Arc::clone(&other));
         assert_eq!(bind_number(number), 0);
         assert_eq!(bind_number(number + 2), -1);
-        unbound(refusal(started(handle.share())));
+        unbound(refusal(started(handle.run_shared())));
 
         // A grant that has closed.
         assert_eq!(bind_number(number), 0);
         dk_managed_grant_close(number + 2);
         assert_eq!(bind_number(number + 2), -1);
-        unbound(refusal(started(handle.share())));
+        unbound(refusal(started(handle.run_shared())));
 
         // The thread's next binding runs its call as before.
         assert_eq!(bind_number(number), 0);
-        assert!(started(handle.share()).unwrap().is_some());
+        assert!(started(handle.run_shared()).unwrap().is_some());
         dk_managed_grant_close(number);
     }
 
@@ -1544,12 +1544,12 @@ mod tests {
         handle.bind(&first).unwrap();
         first.close();
         assert!(backend.has_live_grant(), "the other call's grant is still live");
-        let stale = refusal(started(handle.share()));
+        let stale = refusal(started(handle.run_shared()));
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
         // The live grant did not declare the model, so it cannot be bound to it either.
         let undeclared = handle.bind(&other).unwrap_err().to_string();
         assert!(undeclared.contains("did not declare flux.safetensors"), "{undeclared}");
-        assert!(started(handle.share()).is_err());
+        assert!(started(handle.run_shared()).is_err());
 
         // A call that did declare it runs it, under its own grant.
         let same = declared_flux("flux.safetensors");
@@ -1559,9 +1559,9 @@ mod tests {
         // A binding is its thread's. A caller on another thread that bound nothing does
         // not run the model on it, and leaves it for the call it was made for.
         handle.bind(&same).unwrap();
-        let unbound = thread::scope(|scope| scope.spawn(|| refusal(started(handle.share()))).join().unwrap());
+        let unbound = thread::scope(|scope| scope.spawn(|| refusal(started(handle.run_shared()))).join().unwrap());
         assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
-        assert!(Arc::ptr_eq(started(handle.share()).unwrap().unwrap().grant(), &same));
+        assert!(Arc::ptr_eq(started(handle.run_shared()).unwrap().unwrap().grant(), &same));
     }
 
     /// A managed sampler draws the sample its call named when its grant was opened:
@@ -1634,16 +1634,16 @@ mod tests {
         thread::scope(|scope| {
             let other = scope.spawn(|| {
                 handle.bind(&theirs).unwrap();
-                assert!(Arc::ptr_eq(started(handle.share()).unwrap().unwrap().grant(), &theirs));
+                assert!(Arc::ptr_eq(started(handle.run_shared()).unwrap().unwrap().grant(), &theirs));
             });
             other.join().unwrap();
         });
-        assert!(Arc::ptr_eq(started(handle.share()).unwrap().unwrap().grant(), &mine));
+        assert!(Arc::ptr_eq(started(handle.run_shared()).unwrap().unwrap().grant(), &mine));
 
         handle.bind(&mine).unwrap();
         mine.close();
         assert!(backend.has_live_grant());
-        let stale = refusal(started(handle.share()));
+        let stale = refusal(started(handle.run_shared()));
         assert!(stale.contains("the grant bound to it has closed"), "{stale}");
     }
 
@@ -1685,10 +1685,10 @@ mod tests {
         drop(running);
         waiting.recv_timeout(Duration::from_secs(10)).expect("the grant closes once its call returned");
         closing.join().unwrap();
-        assert!(Arc::ptr_eq(started(handle.share()).unwrap().unwrap().grant(), &next));
+        assert!(Arc::ptr_eq(started(handle.run_shared()).unwrap().unwrap().grant(), &next));
         handle.bind(&next).unwrap();
         next.close();
-        assert!(started(handle.share()).is_err());
+        assert!(started(handle.run_shared()).is_err());
         assert!(!backend.has_live_grant());
     }
 
