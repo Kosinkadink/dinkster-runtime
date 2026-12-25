@@ -2415,3 +2415,28 @@ impl ParkableStage for QwenImageEngine {
         Ok(mapped)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_schedule_matches_comfyui_model_sampling_aura_flow() {
+        // ComfyUI `simple_scheduler` over `ModelSamplingDiscreteFlow` at shift 3.1 with a
+        // multiplier of one, as `ModelSamplingAuraFlow` patches a Qwen-Image model, 7 steps.
+        let expected = [
+            0x3f800000u32,
+            0x3f730686,
+            0x3f62d560,
+            0x3f4e3938,
+            0x3f331a08,
+            0x3f0dcd86,
+            0x3eae8d3e,
+            0,
+        ];
+        let shift = QwenImageShift::DiscreteFlow(3.1);
+        let sigmas = simple_sample_schedule(7, SamplerKind::Euler, shift).unwrap();
+        let bits: Vec<u32> = sigmas.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(bits, expected);
+    }
+}
