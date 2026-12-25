@@ -176,7 +176,7 @@ impl QwenImageTextEncoder {
             "Expected a final norm of {QWEN_IMAGE_TEXT_WIDTH} weights"
         );
         Ok(Self {
-            encoder: Qwen3VlEncoder::load(backend, path)?,
+            encoder: Qwen3VlEncoder::load_full_precision(backend, path)?,
             final_norm,
         })
     }
