@@ -181,7 +181,10 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
             "dk_minimax_audio_vae_destroy",
             "dk_minimax_video_vae_destroy",
             "dk_qwen3vl_encoder_destroy",
+            "dk_qwen_image_text_encoder_destroy",
             "dk_vae_engine_destroy",
+            "dk_wan_text_encoder_destroy",
+            "dk_wan_video_vae_destroy",
         ],
     ),
     (
@@ -194,6 +197,9 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
             "dk_minimax_audio_vae_park_to_host",
             "dk_minimax_video_vae_park_to_host",
             "dk_qwen3vl_park_to_host",
+            "dk_qwen_image_text_encoder_park",
+            "dk_wan_text_encoder_park",
+            "dk_wan_video_vae_park",
         ],
     ),
     (
@@ -212,7 +218,15 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
             "dk_minimax_video_vae_output_shape",
             "dk_qwen3vl_encoder_hidden_size",
             "dk_qwen3vl_mapped_vmm_bytes",
+            "dk_qwen_image_text_encoder_mapped_bytes",
+            "dk_qwen_image_text_rows",
             "dk_vae_z_channels",
+            "dk_wan_text_encoder_mapped_bytes",
+            "dk_wan_text_rows",
+            "dk_wan_text_width",
+            "dk_wan_video_vae_decoded_shape",
+            "dk_wan_video_vae_latent_channels",
+            "dk_wan_video_vae_mapped_bytes",
         ],
     ),
     (
@@ -226,6 +240,9 @@ const NEEDS_NO_GRANT: &[(&str, &[&str])] = &[
             "dk_h3_frame_weight_owners",
             "dk_qwen3vl_vision_owners",
             "dk_qwen3vl_weight_owners",
+            "dk_qwen_image_text_encoder_weight_owners",
+            "dk_wan_text_encoder_weight_owners",
+            "dk_wan_video_vae_weight_owners",
         ],
     ),
 ];
@@ -346,7 +363,12 @@ const MEMORY_CRATE: &str = "crates/dinkster-hal";
 
 /// Ports that run managed today. They must be found, and found conforming to the rule
 /// about declarations, or the census is not reading what it claims to.
-const MANAGED_PORTS: &[&str] = &["UnifiedMiniMaxH3Model", "UnifiedFluxModel"];
+const MANAGED_PORTS: &[&str] = &[
+    "UnifiedMiniMaxH3Model",
+    "UnifiedFluxModel",
+    "UnifiedQwenImageModel",
+    "UnifiedWanModel",
+];
 
 /// Module files, relative to the workspace, that are no part of managed execution.
 ///
@@ -1566,6 +1588,11 @@ fn the_census_reads_the_ports_and_the_memory_api_it_judges_them_by() {
     for name in [
         "dk_flux_sampler_create",
         "dk_mgpu_diffusion_engine_create_with_adapters",
+        "dk_wan_sampler_create",
+        "dk_wan_video_vae_create",
+        "dk_managed_wan_sampler_create",
+        "dk_managed_qwen_image_sampler_create",
+        "dk_managed_qwen_image_text_encoder_create",
     ] {
         assert!(
             loaders.iter().any(|(export, ..)| export == name),
@@ -1576,6 +1603,17 @@ fn the_census_reads_the_ports_and_the_memory_api_it_judges_them_by() {
     assert!(compiled("crates/dinkster-models/src/minimax_h3.rs"));
     assert!(compiled("crates/dinkster-models/src/flux.rs"));
     assert!(compiled("crates/dinkster-ffi/src/host_admission.rs"));
+    for port_file in [
+        "crates/dinkster-models/src/wan.rs",
+        "crates/dinkster-models/src/wan_vae.rs",
+        "crates/dinkster-models/src/qwen_image.rs",
+        "crates/dinkster-models/src/qwen_image_text.rs",
+        "crates/dinkster-ffi/src/wan.rs",
+        "crates/dinkster-ffi/src/wan_vae.rs",
+        "crates/dinkster-ffi/src/qwen_image.rs",
+    ] {
+        assert!(compiled(port_file), "{port_file} is not read");
+    }
     // The test double of the engine's own tests is not a port.
     assert!(!compiled(
         "crates/dinkster-models/src/unified/multigpu/tests.rs"
@@ -1881,12 +1919,22 @@ fn the_census_reads_the_handles_managed_loads_return_and_the_exports_that_take_t
     assert!(answers("dk_minimax_video_vae_encode_frame_f32"));
     assert!(answers("dk_vae_encode_host_f32"));
     assert!(answers("dk_managed_diffusion_add_replica"));
+    // The exports of the Wan and Qwen-Image ports that start work on a model.
+    for starts_work in [
+        "dk_wan_sample_f32",
+        "dk_wan_text_encode",
+        "dk_wan_video_vae_decode_f32",
+        "dk_qwen_image_sample_f32",
+        "dk_qwen_image_text_encode",
+    ] {
+        assert!(answers(starts_work), "{starts_work}");
+    }
     assert!(!answers("dk_vae_engine_destroy"));
     let unanswering = exports.iter().filter(|(.., answers)| !answers).count();
     let named: usize = NEEDS_NO_GRANT.iter().map(|(_, names)| names.len()).sum();
     assert_eq!(
         (exports.len(), unanswering, named),
-        (62, 34, 34),
+        (87, 51, 51),
         "exports on managed handles, those that answer to no grant, and those named"
     );
 }

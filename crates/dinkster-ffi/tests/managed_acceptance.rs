@@ -19,6 +19,7 @@ use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::managed::{diffusion_family, family_declaration, ManagedResources};
 use dinkster_models::unified::{
     DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel, UnifiedMiniMaxH3Model,
+    UnifiedQwenImageModel, UnifiedWanModel,
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
@@ -47,6 +48,19 @@ extern "C" {
         backend: *const DkBackendHandle,
         clip_checkpoint: *const c_char,
         t5_checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_wan_sampler_create(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_wan_text_encoder_create(
+        backend: *const DkBackendHandle,
+        checkpoint: *const c_char,
+    ) -> *mut c_void;
+    fn dk_wan_video_vae_create(
+        backend: *const DkBackendHandle,
+        checkpoint: *const c_char,
     ) -> *mut c_void;
     fn dk_flux_vae_park(vae: *mut DkVaeEngineHandle) -> usize;
     fn dk_block_graph_park(graph: *mut c_void) -> i32;
@@ -113,6 +127,18 @@ const LOADS_WITHOUT_A_GRANT: &[(&str, Load)] = &[
     (
         "dk_flux_text_encoder_create",
         load!(|g, b, p| dk_flux_text_encoder_create(b, p, p)),
+    ),
+    (
+        "dk_wan_sampler_create",
+        load!(|g, b, p| dk_wan_sampler_create(&b, 1, p)),
+    ),
+    (
+        "dk_wan_text_encoder_create",
+        load!(|g, b, p| dk_wan_text_encoder_create(b, p)),
+    ),
+    (
+        "dk_wan_video_vae_create",
+        load!(|g, b, p| dk_wan_video_vae_create(b, p)),
     ),
     (
         "dk_h3_engine_create",
@@ -287,6 +313,26 @@ const LOADS_UNDER_A_GRANT: &[(&str, Load)] = &[
     (
         "dk_managed_minimax_audio_vae_create",
         load!(|g, b, p| dk_managed_minimax_audio_vae_create(g, b, p)),
+    ),
+    (
+        "dk_managed_qwen_image_sampler_create",
+        load!(|g, b, p| dk_managed_qwen_image_sampler_create(g, &b, 1, p)),
+    ),
+    (
+        "dk_managed_qwen_image_text_encoder_create",
+        load!(|g, b, p| dk_managed_qwen_image_text_encoder_create(g, b, p)),
+    ),
+    (
+        "dk_managed_wan_sampler_create",
+        load!(|g, b, p| dk_managed_wan_sampler_create(g, &b, 1, p)),
+    ),
+    (
+        "dk_managed_wan_text_encoder_create",
+        load!(|g, b, p| dk_managed_wan_text_encoder_create(g, b, p)),
+    ),
+    (
+        "dk_managed_wan_video_vae_create",
+        load!(|g, b, p| dk_managed_wan_video_vae_create(g, b, p)),
     ),
 ];
 
@@ -2711,9 +2757,11 @@ fn stated_by(family: DiffusionFamilyKind) -> Option<Stated> {
     match family {
         Flux1 => Some(states::<UnifiedFluxModel>()),
         MiniMaxH3 => Some(states::<UnifiedMiniMaxH3Model>()),
-        Flux2 | Chroma | Sd3 | HiDream | AuraFlow | Sana | StableCascade | NextDiT | QwenImage
-        | Wan | HunyuanVideo | Cosmos | Mochi | CogVideoX | ConvUNet | Ltx2 | StableAudio
-        | AceStepV1 | AceStepV15 | Trellis2 | Hunyuan3D | TripoSplat => None,
+        QwenImage => Some(states::<UnifiedQwenImageModel>()),
+        Wan => Some(states::<UnifiedWanModel>()),
+        Flux2 | Chroma | Sd3 | HiDream | AuraFlow | Sana | StableCascade | NextDiT
+        | HunyuanVideo | Cosmos | Mochi | CogVideoX | ConvUNet | Ltx2 | StableAudio | AceStepV1
+        | AceStepV15 | Trellis2 | Hunyuan3D | TripoSplat => None,
     }
 }
 
@@ -2731,6 +2779,10 @@ fn declared_as(weights: &WeightSpec) -> &'static str {
         WeightSpec::T5Text { .. } => "t5.text",
         WeightSpec::AutoencoderKlDecoder { .. } => "autoencoder_kl.decoder",
         WeightSpec::Flux1Diffusion { .. } => "flux1.diffusion",
+        WeightSpec::QwenImageDiffusion { .. } => "qwen_image.diffusion",
+        WeightSpec::Qwen25VlText { .. } => "qwen25_vl.text",
+        WeightSpec::WanDiffusion { .. } => "wan.diffusion",
+        WeightSpec::WanVideoDecoder { .. } => "wan.video_decoder",
     }
 }
 
@@ -2745,6 +2797,10 @@ const DECLARED_KINDS: &[&str] = &[
     "t5.text",
     "autoencoder_kl.decoder",
     "flux1.diffusion",
+    "qwen_image.diffusion",
+    "qwen25_vl.text",
+    "wan.diffusion",
+    "wan.video_decoder",
 ];
 
 /// One declaration of each kind, as a worker writes it.
@@ -2791,7 +2847,12 @@ fn every_family_a_grant_can_name_samples_with_a_model_that_states_its_resources(
         .collect();
     assert_eq!(
         registered,
-        ["minimax_h3.diffusion", "flux1.diffusion"],
+        [
+            "minimax_h3.diffusion",
+            "flux1.diffusion",
+            "qwen_image.diffusion",
+            "wan.diffusion"
+        ],
         "the registration this file was written against"
     );
     let unstated = registered_without_stating(diffusion_family);
@@ -2810,13 +2871,13 @@ fn every_family_a_grant_can_name_samples_with_a_model_that_states_its_resources(
 }
 
 /// A registration added for a family whose model shares a file with a managed one and
-/// states nothing: `UnifiedWanModel` is declared in `unified/video_unet_av.rs`, beside
-/// `UnifiedMiniMaxH3Model`. The file a model lives in says nothing of it; the
-/// registration does.
+/// states nothing: `UnifiedHunyuanVideoModel` is declared in `unified/video_unet_av.rs`,
+/// beside `UnifiedMiniMaxH3Model` and `UnifiedWanModel`. The file a model lives in says
+/// nothing of it; the registration does.
 #[test]
 fn a_family_registered_without_a_model_that_states_its_resources_is_caught() {
     let with_one_more = |weights: &WeightSpec| match weights {
-        WeightSpec::ClipText { .. } => Some(DiffusionFamilyKind::Wan),
+        WeightSpec::ClipText { .. } => Some(DiffusionFamilyKind::HunyuanVideo),
         _ => diffusion_family(weights),
     };
     let unstated = registered_without_stating(with_one_more);

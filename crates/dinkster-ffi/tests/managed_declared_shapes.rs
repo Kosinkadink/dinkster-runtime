@@ -5,8 +5,9 @@
 //! and a call that hands it what it declared has to run.
 //!
 //! The decoder is the 60,000-weight AutoencoderKL that `support` writes, loaded and run
-//! by the production exports. The control patch needs a MiniMax H3 checkpoint, which no
-//! test can write, and is named by the environment.
+//! by the production exports. The control patch needs a MiniMax H3 checkpoint, and the
+//! Wan and Qwen-Image samplers and the Wan decoder need theirs, which no test can write:
+//! each is named by the environment.
 
 #[allow(dead_code)]
 mod support;
@@ -44,10 +45,76 @@ struct Control {
     end: f32,
 }
 
+/// `DkWanPrompt` and `DkQwenImagePrompt` as a C caller declares them: rows of text states.
+#[repr(C)]
+struct TextRows {
+    text: *const f32,
+    text_len: usize,
+}
+
 // Exports of modules the crate does not open to Rust, declared as a C caller declares
 // them.
 #[allow(improper_ctypes)]
 extern "C" {
+    fn dk_wan_sample_f32(
+        handle: *mut DkDiffusionHandle,
+        ranks: *const usize,
+        rank_count: usize,
+        seed: u64,
+        steps: usize,
+        cfg: f32,
+        shift: f64,
+        sampler: *const c_char,
+        strategy: *const c_char,
+        positive: *const TextRows,
+        negative: *const TextRows,
+        frames: usize,
+        height: usize,
+        width: usize,
+        latent: *mut f32,
+        latent_len: usize,
+        cancelled: Option<extern "C" fn() -> bool>,
+        progress: Option<extern "C" fn(usize, usize) -> bool>,
+        dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
+    ) -> i32;
+    fn dk_qwen_image_sample_f32(
+        handle: *mut DkDiffusionHandle,
+        ranks: *const usize,
+        rank_count: usize,
+        seed: u64,
+        steps: usize,
+        cfg: f32,
+        sampler: *const c_char,
+        strategy: *const c_char,
+        shift: f64,
+        positive: *const TextRows,
+        negative: *const TextRows,
+        height: usize,
+        width: usize,
+        latent: *mut f32,
+        latent_len: usize,
+        cancelled: Option<extern "C" fn() -> bool>,
+        progress: Option<extern "C" fn(usize, usize) -> bool>,
+        dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
+    ) -> i32;
+    fn dk_wan_video_vae_latent_channels(handle: *const c_void) -> usize;
+    fn dk_wan_video_vae_decoded_shape(
+        handle: *const c_void,
+        frames: usize,
+        height: usize,
+        width: usize,
+        shape: &mut [usize; 4],
+    ) -> i32;
+    fn dk_wan_video_vae_decode_f32(
+        handle: *mut c_void,
+        latent: *const f32,
+        frames: usize,
+        height: usize,
+        width: usize,
+        video: *mut f32,
+        video_len: usize,
+    ) -> i32;
+    fn dk_wan_video_vae_destroy(handle: *mut c_void);
     fn dk_flux_vae_image_shape(
         handle: *const DkVaeEngineHandle,
         n: usize,
@@ -1050,8 +1117,8 @@ fn past_the_controls(said: &str) -> bool {
         || said.contains("The call declared conditioning of")
 }
 
-/// A MiniMax H3 fixture named by the environment, and the budget of the device it loads
-/// on.
+/// A checkpoint no test can write, named by the environment, and the budget of the device
+/// it loads on.
 fn h3_fixture(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -1252,13 +1319,13 @@ fn a_windowed_sample_for_a_call_that_declared_none_is_refused_before_it_is_copie
     assert!(accepted.is_empty(), "accepted: {accepted:#?}");
 }
 
-/// One decode of a MiniMax H3 decoder at a size: `Ok`, or the error the export left.
+/// One decode of a family's own decoder at a size: `Ok`, or the error the export left.
 type H3Decode<'a, H> = &'a dyn Fn(*mut H, usize) -> Result<(), String>;
 
-/// Holds a MiniMax H3 decoder to what its call declared, as the autoencoder is held: the
+/// Holds a family's own decoder to what its call declared, as the autoencoder is held: the
 /// call that loads it declares `small`, every export decodes that and is refused
 /// `large`, with nothing taken, and a call that declared `large` runs it.
-unsafe fn an_h3_decoder_is_held_to_what_its_call_declared<H>(
+unsafe fn a_stage_decoder_is_held_to_what_its_call_declared<H>(
     declares: &dyn Fn(usize) -> String,
     [small, large]: [usize; 2],
     load: &dyn Fn(u64, *const DkBackendHandle) -> *mut H,
@@ -1360,7 +1427,7 @@ fn an_h3_video_decode_larger_than_the_call_declared_is_refused_before_it_takes_m
         judged(status, frames).map(drop)
     }
     unsafe {
-        an_h3_decoder_is_held_to_what_its_call_declared(
+        a_stage_decoder_is_held_to_what_its_call_declared(
             &|side| {
                 format!(
                     r#"[{{"kind": "minimax_h3.video_decoder", "path": {path:?}, "latent": [1, {side}, {side}]}}]"#
@@ -1420,7 +1487,7 @@ fn an_h3_audio_decode_longer_than_the_call_declared_is_refused_before_it_takes_m
         judged(status, waveform).map(drop)
     }
     unsafe {
-        an_h3_decoder_is_held_to_what_its_call_declared(
+        a_stage_decoder_is_held_to_what_its_call_declared(
             &|steps| {
                 format!(
                     r#"[{{"kind": "minimax_h3.audio_decoder", "path": {path:?}, "steps": {steps}}}]"#
@@ -1446,6 +1513,366 @@ fn an_h3_audio_decode_longer_than_the_call_declared_is_refused_before_it_takes_m
             },
         );
     }
+}
+
+/// A Wan decoder is held to the latent its call declared, in each of its three sizes: a
+/// call that declared one latent frame of 8 by 8 decodes that and is refused a frame of
+/// 16 by 16, and a call that declared one frame is refused two.
+#[test]
+#[ignore = "needs DINKSTER_WAN_VAE, the path of a Wan 2.1 or Wan 2.2 autoencoder checkpoint"]
+fn a_wan_decode_larger_than_the_call_declared_is_refused_before_it_takes_memory() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = h3_fixture("DINKSTER_WAN_VAE");
+    let checkpoint = c(&path);
+    unsafe fn decode(handle: *mut c_void, [frames, side]: [usize; 2]) -> Result<(), String> {
+        let channels = dk_wan_video_vae_latent_channels(handle);
+        let latent = vec![0.0f32; channels * frames * side * side];
+        let mut shape = [0usize; 4];
+        assert_eq!(
+            dk_wan_video_vae_decoded_shape(handle, frames, side, side, &mut shape),
+            0
+        );
+        let mut video = vec![f32::NAN; shape.iter().product()];
+        let status = dk_wan_video_vae_decode_f32(
+            handle,
+            latent.as_ptr(),
+            frames,
+            side,
+            side,
+            video.as_mut_ptr(),
+            video.len(),
+        );
+        judged(status, video).map(drop)
+    }
+    // The sizes of each run are `[frames, side]` with one of the two held still.
+    type Sized = fn(usize) -> [usize; 2];
+    let runs: [(Sized, [usize; 2]); 2] =
+        [(|side| [1, side], [8, 16]), (|frames| [frames, 8], [1, 2])];
+    for (sized, sizes) in runs {
+        unsafe {
+            a_stage_decoder_is_held_to_what_its_call_declared(
+                &|size| {
+                    let [frames, side] = sized(size);
+                    format!(
+                        r#"[{{"kind": "wan.video_decoder", "path": {path:?}, "latent": [{frames}, {side}, {side}]}}]"#
+                    )
+                },
+                sizes,
+                &|grant, backend| {
+                    dk_managed_wan_video_vae_create(grant, backend, checkpoint.as_ptr())
+                },
+                &|grant, handle| dk_managed_wan_video_vae_bind(grant, handle),
+                &|_| {
+                    vec![(
+                        "dk_wan_video_vae_decode_f32",
+                        Box::new(move |handle, size| decode(handle.cast(), sized(size))),
+                    )]
+                },
+            );
+        }
+    }
+}
+
+/// One sample of a text-to-video or text-to-image sampler with no prompt, of `steps`
+/// steps of `sampler` from a latent of `size`, under `grant`: what the export said in
+/// refusing it. A call with no prompt never samples.
+type TextSample<'a> = &'a dyn Fn(u64, *mut DkDiffusionHandle, usize, &str, &[usize]) -> String;
+
+/// Whether a sample with no prompt got past the sample its call declared: it stopped at
+/// its output buffer or at its conditioning, both of which are read after the sample is
+/// held to the grant.
+fn past_the_declared_sample(said: &str) -> bool {
+    said.contains("Invalid latent output buffer") || past_the_controls(said)
+}
+
+/// Holds a sampler that reads text alone to the sample its call declared: `steps` steps
+/// of euler from a latent of `declared`. That sample gets as far as its conditioning.
+/// More steps, another sampler, and each latent of `others` are refused for the sample,
+/// with no host memory taken, and a call that declared the first of `others` draws it.
+unsafe fn a_text_sampler_is_held_to_the_sample_its_call_declared(
+    kind: &str,
+    path: &str,
+    latent: &dyn Fn(&[usize]) -> String,
+    declared: &[usize],
+    others: &[&[usize]],
+    load: &dyn Fn(u64, *const DkBackendHandle) -> *mut DkDiffusionHandle,
+    sample: TextSample,
+) {
+    let budget = h3_budget();
+    let call = |size: &[usize]| {
+        format!(
+            r#"{{"weights": [{{"kind": {kind:?}, "path": {path:?}}}], "schedule": {{"steps": 2, "sampler": "euler"}}, "latent": {}}}"#,
+            latent(size)
+        )
+    };
+    let mut accepted = Vec::new();
+    let backend = dk_backend_create(budget);
+    assert!(!backend.is_null(), "{}", last_error());
+    let grant = open_spec(&call(declared), backend, budget);
+    let handle = load(grant, backend);
+    assert!(!handle.is_null(), "{}", last_error());
+    let host = HostRamPool::global().held_bytes();
+    let said = sample(grant, handle, 2, "euler", declared);
+    assert!(
+        past_the_declared_sample(&said),
+        "the declared sample: {said}"
+    );
+    let mut undeclared: Vec<(String, usize, &str, &[usize])> = vec![
+        (
+            "3 steps for a call that declared 2".into(),
+            3,
+            "euler",
+            declared,
+        ),
+        (
+            "1 step for a call that declared 2".into(),
+            1,
+            "euler",
+            declared,
+        ),
+        (
+            "heun for a call that declared euler".into(),
+            2,
+            "heun",
+            declared,
+        ),
+    ];
+    for other in others {
+        undeclared.push((
+            format!("a latent of {other:?} for a call that declared {declared:?}"),
+            2,
+            "euler",
+            other,
+        ));
+    }
+    for (what, steps, sampler, size) in undeclared {
+        let said = sample(grant, handle, steps, sampler, size);
+        if past_the_declared_sample(&said) {
+            accepted.push(what.clone());
+        } else {
+            assert!(about_the_sample(&said), "{what} failed otherwise: {said}");
+        }
+        assert_eq!(
+            HostRamPool::global().held_bytes(),
+            host,
+            "{what} left host memory held"
+        );
+    }
+    let said = sample(grant, handle, 2, "euler", declared);
+    assert!(
+        past_the_declared_sample(&said),
+        "the declared sample, again: {said}"
+    );
+    dk_managed_grant_close(grant);
+
+    let grant = open_spec(&call(others[0]), backend, budget);
+    let said = sample(grant, handle, 2, "euler", others[0]);
+    assert!(
+        past_the_declared_sample(&said),
+        "the other sample, declared: {said}"
+    );
+    dk_managed_grant_close(grant);
+    dk_mgpu_diffusion_engine_destroy(handle);
+    dk_backend_destroy(backend);
+    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+}
+
+/// No prompt: a sample handed it stops at its conditioning at the latest.
+const NO_TEXT: TextRows = TextRows {
+    text: std::ptr::null(),
+    text_len: 0,
+};
+
+/// A call declared two steps of euler from a Wan latent of two frames of 8 by 8. A sample
+/// of another length, of another sampler, or of more or fewer frames, rows or columns is
+/// refused before a prompt is copied for it.
+#[test]
+#[ignore = "needs DINKSTER_WAN_DIFFUSION, the path of a Wan checkpoint that samples from text alone"]
+fn a_wan_sample_other_than_the_call_declared_is_refused_before_its_text_is_copied() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = h3_fixture("DINKSTER_WAN_DIFFUSION");
+    let checkpoint = c(&path);
+    unsafe {
+        a_text_sampler_is_held_to_the_sample_its_call_declared(
+            "wan.diffusion",
+            &path,
+            // The channels are the model's: a declaration matches a sample in the rest.
+            &|size| format!("[1, 48, {}, {}, {}]", size[0], size[1], size[2]),
+            &[2, 8, 8],
+            &[&[3, 8, 8], &[1, 8, 8], &[2, 16, 8], &[2, 8, 16], &[2, 4, 8]],
+            &|grant, backend| {
+                dk_managed_wan_sampler_create(grant, &backend, 1, checkpoint.as_ptr())
+            },
+            &|grant, handle, steps, sampler, size| {
+                if dk_managed_diffusion_bind(grant, handle) != 0 {
+                    return last_error();
+                }
+                let (sampler, strategy) = (c(sampler), c("auto"));
+                // One value: no model's latent of these sizes, so a call that gets past
+                // its declaration stops at its output buffer.
+                let mut latent = [f32::NAN];
+                let status = dk_wan_sample_f32(
+                    handle,
+                    &0,
+                    1,
+                    0,
+                    steps,
+                    1.0,
+                    8.0,
+                    sampler.as_ptr(),
+                    strategy.as_ptr(),
+                    &NO_TEXT,
+                    std::ptr::null(),
+                    size[0],
+                    size[1],
+                    size[2],
+                    latent.as_mut_ptr(),
+                    latent.len(),
+                    None,
+                    None,
+                    None,
+                );
+                assert_ne!(status, 0, "a call with no prompt sampled");
+                assert!(latent[0].is_nan(), "a call that failed wrote to its output");
+                last_error()
+            },
+        );
+    }
+}
+
+/// A call declared two steps of euler from a Qwen-Image latent of 8 by 8. A sample of
+/// another length, of another sampler, or of another height or width is refused before a
+/// prompt is copied for it.
+#[test]
+#[ignore = "needs DINKSTER_QWEN_IMAGE_DIFFUSION, the path of a Qwen-Image checkpoint"]
+fn a_qwen_image_sample_other_than_the_call_declared_is_refused_before_its_text_is_copied() {
+    let _device = dinkster_hal::device_test_guard();
+    let path = h3_fixture("DINKSTER_QWEN_IMAGE_DIFFUSION");
+    let checkpoint = c(&path);
+    unsafe {
+        a_text_sampler_is_held_to_the_sample_its_call_declared(
+            "qwen_image.diffusion",
+            &path,
+            &|size| format!("[1, 16, {}, {}]", size[0], size[1]),
+            &[8, 8],
+            &[&[16, 8], &[8, 16], &[4, 8], &[16, 16]],
+            &|grant, backend| {
+                dk_managed_qwen_image_sampler_create(grant, &backend, 1, checkpoint.as_ptr())
+            },
+            &|grant, handle, steps, sampler, size| {
+                if dk_managed_diffusion_bind(grant, handle) != 0 {
+                    return last_error();
+                }
+                let (sampler, strategy) = (c(sampler), c("auto"));
+                let mut latent = [f32::NAN];
+                let status = dk_qwen_image_sample_f32(
+                    handle,
+                    &0,
+                    1,
+                    0,
+                    steps,
+                    1.0,
+                    sampler.as_ptr(),
+                    strategy.as_ptr(),
+                    0.0,
+                    &NO_TEXT,
+                    std::ptr::null(),
+                    size[0],
+                    size[1],
+                    latent.as_mut_ptr(),
+                    latent.len(),
+                    None,
+                    None,
+                    None,
+                );
+                assert_ne!(status, 0, "a call with no prompt sampled");
+                assert!(latent[0].is_nan(), "a call that failed wrote to its output");
+                last_error()
+            },
+        );
+    }
+}
+
+/// The Wan and Qwen-Image exports as this file declares them reach the runtime: with no
+/// handle each says so, whatever else it was handed.
+#[test]
+fn the_wan_and_qwen_image_exports_are_declared_as_the_runtime_exports_them() {
+    let (sampler, strategy) = (c("euler"), c("auto"));
+    let mut out = [f32::NAN];
+    let none = std::ptr::null_mut();
+    unsafe {
+        let status = dk_wan_sample_f32(
+            none,
+            &0,
+            1,
+            0,
+            2,
+            1.0,
+            8.0,
+            sampler.as_ptr(),
+            strategy.as_ptr(),
+            &NO_TEXT,
+            std::ptr::null(),
+            2,
+            8,
+            8,
+            out.as_mut_ptr(),
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_ne!(status, 0);
+        assert!(
+            last_error().contains("Null diffusion handle"),
+            "{}",
+            last_error()
+        );
+        let status = dk_qwen_image_sample_f32(
+            none,
+            &0,
+            1,
+            0,
+            2,
+            1.0,
+            sampler.as_ptr(),
+            strategy.as_ptr(),
+            0.0,
+            &NO_TEXT,
+            std::ptr::null(),
+            8,
+            8,
+            out.as_mut_ptr(),
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_ne!(status, 0);
+        assert!(
+            last_error().contains("Null diffusion handle"),
+            "{}",
+            last_error()
+        );
+        let status = dk_wan_video_vae_decode_f32(
+            std::ptr::null_mut(),
+            out.as_ptr(),
+            1,
+            8,
+            8,
+            out.as_mut_ptr(),
+            1,
+        );
+        assert_ne!(status, 0);
+        assert!(
+            last_error().contains("Null Wan VAE handle"),
+            "{}",
+            last_error()
+        );
+        // Freeing no handle does nothing.
+        dk_wan_video_vae_destroy(std::ptr::null_mut());
+    }
+    assert!(out[0].is_nan());
 }
 
 /// The sample export as this file declares it reaches the runtime: with no handle it
