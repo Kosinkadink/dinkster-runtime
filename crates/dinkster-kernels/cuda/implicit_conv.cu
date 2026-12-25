@@ -237,13 +237,17 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
         }
     }
 
+    // Temporal taps before `kt_lo` read only the zero frames ahead of the input at every
+    // output frame and add nothing, so the sum starts at `kt_lo`.
+    const int kt_lo = IS_2D ? 0 : max(0, min(kt - 1, t_pad_zeros - (t_out - 1) * st));
+    const int tap_lo = kt_lo * kh * kw;
     const int c_steps = c_in / BK;
-    const int total_steps = k_vol * c_steps;
-    int cur_kti = 0, cur_khi = 0, cur_kwi = 0;
-    int cur_tap = 0;
+    const int total_steps = (k_vol - tap_lo) * c_steps;
+    int cur_kti = kt_lo, cur_khi = 0, cur_kwi = 0;
+    int cur_tap = tap_lo;
     int cur_ci = 0;
 
-    update_tap_pointers(0, 0, 0);
+    update_tap_pointers(kt_lo, 0, 0);
 
     auto issue_stage_loads = [&](int stage, int tap_idx, int ci_off) {
         int64_t w_col_off = static_cast<int64_t>(tap_idx) * c_in + ci_off + vec_col;
@@ -271,7 +275,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     };
 
     // Prefetch step 0 into stage 0
-    issue_stage_loads(0, 0, 0);
+    issue_stage_loads(0, tap_lo, 0);
 
     const int t0 = lane & 3;
     const int t1 = lane >> 2;
