@@ -2756,6 +2756,12 @@ mod tests {
         path
     }
 
+    /// Has the system write the file at `path` to its disk. The handle is one that may
+    /// write: Windows flushes a file through no other.
+    fn write_to_disk(path: &std::path::Path) {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().sync_all().unwrap();
+    }
+
     /// Places a model that a managed load laid out, as its first pass does.
     fn place(model: &mut BlockStreamer) {
         model.resume_from_pinned_host(0).unwrap();
@@ -3554,7 +3560,7 @@ mod tests {
         let len = 12 << 20;
         let ckpt = make_temp_ckpt("file_cache", 4, len, 0x51);
         // Pages that are not on the disk yet are never given up.
-        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
+        write_to_disk(&ckpt);
         let host = SharedHostWeights::new(&[len; 4]);
         host.set_disk_repacker(Arc::new(DiskBlockRepacker {
             stamp: DiskSourceStamp::capture(&ckpt).unwrap(),
@@ -4174,6 +4180,12 @@ mod tests {
     /// No host buffer is freed while the test holds the stream: the Linux driver was seen
     /// to wait for the held stream before it unlocked a page-locked buffer, one that no
     /// queued copy read included.
+    ///
+    /// A device under Windows video memory management (WDDM) may keep every stream waiting
+    /// while one stands in the hold, as its driver does without hardware-accelerated
+    /// scheduling. What it holds cannot be read then before the copy has run. There the
+    /// stream standing in the hold, with the copy queued behind it, is what shows that the
+    /// copy was still to run; everything else is checked as on any device.
     #[test]
     fn a_device_copy_still_to_run_reads_the_tail_another_handle_replaced_meanwhile() {
         const MIB: usize = 1 << 20;
@@ -4286,14 +4298,40 @@ mod tests {
             hold.holds(),
             "the copy was not still to run when the half it reads had been replaced"
         );
-        unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
-        assert!(
-            on_device == before_the_copy,
-            "the device no longer holds what it held before the copy, which was still to run"
-        );
-        assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
-
-        drop(hold);
+        // Read on another stream, which only a WDDM device may keep waiting for the one
+        // that stands still, and so on a thread of its own. A read that has not returned
+        // in this time, many times what it takes, waits for the hold. The thread reads
+        // device memory of the first handle: it has returned before these checks end,
+        // however they end, with the hold let go of first so that it can.
+        std::thread::scope(|scope| {
+            use std::sync::mpsc::RecvTimeoutError;
+            let hold = hold;
+            let (read, bytes) = std::sync::mpsc::channel();
+            scope.spawn({
+                let (be, at) = (&be, at as usize);
+                move || {
+                    let mut on_device = vec![0u8; len];
+                    unsafe { be.d2h_copy_sync(&mut on_device, at as *const c_void).unwrap() };
+                    let _ = read.send(on_device);
+                }
+            });
+            match bytes.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(on_device) => assert!(
+                    on_device == before_the_copy,
+                    "the device no longer holds what it held before the copy, which was still to run \
+                     (it holds the first block as the checkpoint has it: {}; the stream stands in the hold: {})",
+                    on_device == expected[0],
+                    hold.holds()
+                ),
+                Err(RecvTimeoutError::Timeout) => assert!(
+                    be.pool().is_wddm(&be),
+                    "the device could not be read on one stream while another stood in a hold"
+                ),
+                Err(RecvTimeoutError::Disconnected) => panic!("the device could not be read"),
+            }
+            assert!(hold.holds(), "the copy was not still to run when the device had been read");
+            assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
+        });
         be.sync_dma().unwrap();
         unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
         assert!(
@@ -4888,7 +4926,7 @@ mod tests {
         let (blocks, block) = (6usize, 16 << 20);
         let ckpt = make_temp_ckpt("in_file_managed", blocks, block, 0x4b);
         // The file cache gives up no page that is not on the disk yet.
-        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
+        write_to_disk(&ckpt);
         be.require_host_grants();
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(None);
@@ -5893,12 +5931,20 @@ mod tests {
 
         let ref_blocks = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
         // With host memory to spare the load leaves a host copy of every block, so the park
-        // makes none.
+        // makes none. A device under Windows video memory management (WDDM) keeps no copy
+        // from a load of what it holds: there the first park makes them.
         let held_after_load = HostRamPool::global().stats().held_host_bytes;
-        assert!(
-            held_after_load >= num_blocks * block_bytes,
-            "expected host copies from the load in HostRamPool, got {held_after_load}"
-        );
+        if be0.pool().is_wddm(&be0) {
+            assert_eq!(
+                held_after_load, 0,
+                "a load on a WDDM device left host copies of blocks the device holds"
+            );
+        } else {
+            assert!(
+                held_after_load >= num_blocks * block_bytes,
+                "expected host copies from the load in HostRamPool, got {held_after_load}"
+            );
+        }
         // Copies of what the device holds are given back first when host memory is asked
         // for, and the next park makes them again.
         HostRamPool::global().release(usize::MAX >> 1);
