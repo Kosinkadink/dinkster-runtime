@@ -13,7 +13,7 @@ use crate::autoencoder_kl::{
     exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, Conv2dNhwcSpec, IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, WorkspaceLayout};
 use dinkster_kernels::{
     dk_bias_add_residual_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
     dk_upsample2x_nearest_nhwc_bf16, dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16,
@@ -357,6 +357,107 @@ impl WanDecoderSpec {
         };
         (is_wan22, patch_size, 1 << spatial_upsamples)
     }
+
+    /// The stage a Wan 2.2 decode may split at: the last that upsamples, when it upsamples
+    /// height and width alone and adds its input back frame for frame. From that upsample
+    /// on every layer takes a chunk's frames one at a time beside what its causal
+    /// convolutions keep, so those layers give the same values run on fewer frames at
+    /// once, in less memory.
+    fn wan22_split_stage(stages: &[Wan22UpBlockSpec]) -> Option<usize> {
+        let at = stages.iter().rposition(|stage| stage.resample.is_some())?;
+        let stage = &stages[at];
+        let spatial = stage.resample.as_ref().is_some_and(|rs| rs.time_conv.is_none());
+        let adds_by_frame = stage.dup_up.is_none_or(|(factor_t, _)| factor_t == 1);
+        let plain_after = stages[at + 1..].iter().all(|later| later.dup_up.is_none());
+        (spatial && adds_by_frame && plain_after).then_some(at)
+    }
+
+    /// Elements of the largest value a Wan 2.2 decode of a `h_lat` by `w_lat` latent holds
+    /// between two layers, for a chunk of a video or for an image, and of the largest from
+    /// the upsample of stage `split.0` on when those layers run `split.1` frames at a time.
+    fn wan22_sizes(
+        &self,
+        stages: &[Wan22UpBlockSpec],
+        video: bool,
+        h_lat: usize,
+        w_lat: usize,
+        split: Option<(usize, usize)>,
+    ) -> Wan22Sizes {
+        let (mut t, mut h, mut w) = (1, h_lat, w_lat);
+        let mut level = h * w * self.max_channels;
+        let mut tail = 0;
+        // The frames the layers after the split run at once, once the walk is past it.
+        let mut tail_frames = None;
+        let mut hold = |frames: Option<usize>, elems: usize| match frames {
+            Some(_) => tail = tail.max(elems),
+            None => level = level.max(elems),
+        };
+        for (at, stage) in stages.iter().enumerate() {
+            let frames = tail_frames.map_or(t, |frames: usize| frames.min(t));
+            for block in &stage.res_blocks {
+                hold(tail_frames, frames * h * w * block.in_dim.max(block.out_dim));
+            }
+            if let Some(resample) = &stage.resample {
+                let c_in = resample.conv2d.c_in;
+                if resample.time_conv.is_some() && video {
+                    // The convolution writes twice the channels, which become twice the
+                    // frames.
+                    hold(tail_frames, 2 * frames * h * w * c_in);
+                    t *= 2;
+                }
+                if split.is_some_and(|(stage, _)| stage == at) {
+                    tail_frames = split.map(|(_, frames)| frames);
+                }
+                let frames = tail_frames.map_or(t, |frames| frames.min(t));
+                (h, w) = (2 * h, 2 * w);
+                hold(tail_frames, frames * h * w * c_in.max(resample.conv2d.c_out));
+            }
+        }
+        let frames = tail_frames.map_or(t, |frames| frames.min(t));
+        hold(tail_frames, frames * h * w * self.head_conv.c_in.max(self.head_conv.c_out));
+        Wan22Sizes { level: level.max(tail), tail }
+    }
+
+    /// Bytes of one frame of the input each causal convolution of a Wan 2.2 decode keeps
+    /// from chunk to chunk, in the order a chunk reaches them, and zero for one that keeps
+    /// none.
+    fn wan22_cache_frames(
+        &self,
+        stages: &[Wan22UpBlockSpec],
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Vec<usize> {
+        let kept = |conv: &CausalConv3dSpec, h: usize, w: usize| {
+            if conv.kt / 2 > 0 { h * w * conv.c_in * 2 } else { 0 }
+        };
+        let (mut h, mut w) = (h_lat, w_lat);
+        let mut frames = vec![kept(&self.conv1, h, w)];
+        for block in [&self.mid_res0, &self.mid_res2] {
+            frames.extend([kept(&block.conv1, h, w), kept(&block.conv2, h, w)]);
+        }
+        for stage in stages {
+            for block in &stage.res_blocks {
+                frames.extend([kept(&block.conv1, h, w), kept(&block.conv2, h, w)]);
+            }
+            if let Some(resample) = &stage.resample {
+                if resample.time_conv.is_some() {
+                    frames.push(h * w * resample.conv2d.c_in * 2);
+                }
+                (h, w) = (2 * h, 2 * w);
+            }
+        }
+        frames.push(kept(&self.head_conv, h, w));
+        frames
+    }
+}
+
+/// What a Wan 2.2 decode sizes its buffers by, in elements.
+struct Wan22Sizes {
+    /// The largest value between two layers: each buffer any layer may use holds one.
+    level: usize,
+    /// The largest value of the layers a split decode runs on fewer frames, which have one
+    /// buffer more, or zero for a decode that does not split.
+    tail: usize,
 }
 
 /// The latents of a decode: `[b, z_dim, t_lat, h_lat, w_lat]` at a device address in the
@@ -378,6 +479,9 @@ enum Decoded<'a> {
 /// convolution's input, and holds nothing once the encode or decode is over.
 struct GpuCausalCacheSlot {
     memory: ManagedWorkspace,
+    /// The address of the kept frames when the pass placed them in its own scratch, whose
+    /// one size then covers them, or zero for a slot that holds its own memory.
+    placed: usize,
     /// Bytes of one cached frame, or zero before the first chunk.
     frame_bytes: usize,
     t_len: usize,
@@ -392,12 +496,21 @@ impl GpuCausalCacheSlot {
     fn new(backend: &Arc<CudaBackend>, with_deferred: bool) -> Self {
         Self {
             memory: ManagedWorkspace::new(backend),
+            placed: 0,
             frame_bytes: 0,
             t_len: 0,
             is_rep: false,
             with_deferred,
             has_deferred: false,
         }
+    }
+
+    /// Starts the slot empty with its two frames of `frame_bytes` at `address`, which the
+    /// pass keeps valid until it ends.
+    fn place_at(&mut self, address: usize, frame_bytes: usize) {
+        self.leave_idle();
+        self.placed = address;
+        self.frame_bytes = frame_bytes;
     }
 
     /// Bytes of the slot's two kept frames.
@@ -421,7 +534,10 @@ impl GpuCausalCacheSlot {
 
     /// The kept frames, oldest first.
     fn kept(&self) -> CacheBuf {
-        CacheBuf(self.memory.ptr_offset(0) as usize)
+        match self.placed {
+            0 => CacheBuf(self.memory.ptr_offset(0) as usize),
+            address => CacheBuf(address),
+        }
     }
 
     fn deferred(&self) -> CacheBuf {
@@ -464,6 +580,7 @@ impl GpuCausalCacheSlot {
 
     /// Empties the slot and lets the pool take its memory back.
     fn leave_idle(&mut self) {
+        self.placed = 0;
         self.frame_bytes = 0;
         self.t_len = 0;
         self.is_rep = false;
@@ -1975,17 +2092,8 @@ impl WanVaeEngine {
             cur += align(held_frames * out_frame_elems * 4);
         }
 
-        let per_level_bytes = align(max_chunk_elems * 2);
-        let off_buf_pool = cur;
-        cur += pool_levels * per_level_bytes;
         let off_stage_in = cur;
         cur += align(stage_in_elems * 2);
-        let off_mid_buf = cur;
-        cur += mid_levels * per_level_bytes;
-        let off_tmp_a = cur;
-        cur += per_level_bytes;
-        let off_tmp_b = cur;
-        cur += per_level_bytes;
 
         let off_q = cur;
         cur += align(2 * mid_s * mid_c * 2);
@@ -1998,9 +2106,65 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
+        // The ways to run the same decode, the faster first: every chunk whole, and for a
+        // Wan 2.2 video the last stages one frame at a time, which gives the same values
+        // from smaller buffers. Each is sized with the frames its causal convolutions keep,
+        // which a Wan 2.2 video places beside its buffers, and which way runs is the
+        // workspace's choice.
+        let wan22_video = match &self.decoder.stages {
+            WanDecoderStages::Wan22(stages) if t_lat > 1 => Some(stages),
+            _ => None,
+        };
+        let cache_frames = wan22_video
+            .map_or(Vec::new(), |stages| self.decoder.wan22_cache_frames(stages, h_lat, w_lat));
+        let cache_bytes: usize = cache_frames
+            .iter()
+            .filter(|frame| **frame > 0)
+            .map(|frame| GpuCausalCacheSlot::buffer_bytes(*frame))
+            .sum();
+        // A way: the stage it splits at with the frames it runs at once, the bytes of a
+        // buffer every layer may use, and the bytes of the one the split layers add.
+        let mut ways = vec![(None, align(max_chunk_elems * 2), 0)];
+        if let Some(stages) = wan22_video {
+            if let Some(stage) = WanDecoderSpec::wan22_split_stage(stages) {
+                let split = Some((stage, 1));
+                let sizes = self.decoder.wan22_sizes(stages, true, h_lat, w_lat, split);
+                let level = sizes.level.max(t_lat * h_lat * w_lat * self.z_dim);
+                ways.push((split, align(level * 2), align(sizes.tail * 2)));
+            }
+        }
+        let level_count = pool_levels + mid_levels + 2;
+        let layouts: Vec<WorkspaceLayout> = ways
+            .iter()
+            .map(|(_, level, tail)| WorkspaceLayout {
+                device_bytes: cur + level_count * level + tail + cache_bytes,
+                host_bytes: 0,
+            })
+            .collect();
+
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let weights = self.weights.hold_all()?;
-        self.scratch.fit(cur)?;
+        let placed = self.scratch.place(&layouts)?.layout;
+        let (split, per_level_bytes, tail_bytes) = ways[placed];
+        if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "wan vae decode: layouts of {:?} MiB, took {placed}; a buffer is {} MiB, kept frames {} MiB",
+                layouts.iter().map(|layout| layout.device_bytes >> 20).collect::<Vec<_>>(),
+                per_level_bytes >> 20,
+                cache_bytes >> 20,
+            );
+        }
+        let off_buf_pool = cur;
+        cur += pool_levels * per_level_bytes;
+        let off_mid_buf = cur;
+        cur += mid_levels * per_level_bytes;
+        let off_tmp_a = cur;
+        cur += per_level_bytes;
+        let off_tmp_b = cur;
+        cur += per_level_bytes;
+        let off_tail = cur;
+        cur += tail_bytes;
+        let off_caches = cur;
         let s_base = self.scratch.ptr_offset(0) as *mut u8;
         let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
@@ -2067,6 +2231,20 @@ impl WanVaeEngine {
                 let use_dec_caches = t_lat > 1;
                 if use_dec_caches {
                     self.start_caches(self.decoder.num_cache_slots, false);
+                    if cache_frames.len() > self.caches.len() {
+                        bail!(
+                            "A Wan 2.2 decode has {} causal caches for {} convolutions",
+                            self.caches.len(),
+                            cache_frames.len()
+                        );
+                    }
+                    let mut address = s_base as usize + off_caches;
+                    for (slot, &frame) in self.caches.iter_mut().zip(&cache_frames) {
+                        if frame > 0 {
+                            slot.place_at(address, frame);
+                            address += GpuCausalCacheSlot::buffer_bytes(frame);
+                        }
+                    }
                 }
                 let backend = Arc::clone(&self.backend);
                 let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_dec_caches {
@@ -2092,6 +2270,7 @@ impl WanVaeEngine {
                 let buf_stage_in = s_base.add(off_stage_in) as *mut c_void;
                 let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
                 let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
+                let tail_buf = s_base.add(off_tail) as *mut c_void;
                 let im2col = s_base.add(off_im2col) as *mut c_void;
 
                 for i in 0..t_lat {
@@ -2167,7 +2346,12 @@ impl WanVaeEngine {
 
                     let mut cur_in = buf0;
                     let mut cur_out = buf1;
-                    for stg in &stages {
+                    let held_at = if streamed { 0 } else { out_frame_cursor };
+                    let video_frame_bytes = h_dec * w_dec * dec_out_c * 2;
+                    let video_at = s_base.add(off_vid_nthwc + held_at * video_frame_bytes);
+                    let head_gamma = w_base.add(dec_hg) as *const f32;
+                    let mut tail_ran = false;
+                    for (at, stg) in stages.iter().enumerate() {
                         let stg_in_t = cur_t;
                         let stg_in_h = cur_h;
                         let stg_in_w = cur_w;
@@ -2197,6 +2381,106 @@ impl WanVaeEngine {
                                 true,
                             )?;
                             std::mem::swap(&mut cur_in, &mut cur_out);
+                        }
+                        let tail_frames = match split {
+                            Some((stage, frames)) if stage == at && frames < cur_t => Some(frames),
+                            _ => None,
+                        };
+                        if let (Some(frames), Some(rs)) = (tail_frames, stg.resample.as_ref()) {
+                            // The rest of the decoder, a few frames of the chunk at a time:
+                            // each run starts at the same causal caches, which hold what
+                            // the run before it kept.
+                            let chunk_frame_bytes = cur_h * cur_w * rs.conv2d.c_in * 2;
+                            let stage_frame_bytes = stg_in_h * stg_in_w * stg.in_dim * 2;
+                            let tail_slots = c_idx;
+                            for first in (0..cur_t).step_by(frames) {
+                                let count = frames.min(cur_t - first);
+                                c_idx = tail_slots;
+                                let (_, tail_h, tail_w) = Self::exec_resample_up(
+                                    &backend,
+                                    rs,
+                                    w_base,
+                                    (cur_in as *const u8).add(first * chunk_frame_bytes)
+                                        as *const c_void,
+                                    tmp_a,
+                                    tmp_b,
+                                    im2col,
+                                    cur_out,
+                                    count,
+                                    cur_h,
+                                    cur_w,
+                                    caches_opt.as_deref_mut(),
+                                    &mut c_idx,
+                                    true,
+                                )?;
+                                if let Some((ft, fs)) = stg.dup_up {
+                                    dk_wan_dup_up_3d_bf16(
+                                        (buf_stage_in as *mut u8).add(first * stage_frame_bytes)
+                                            as *mut c_void,
+                                        cur_out,
+                                        1,
+                                        count as i32,
+                                        stg_in_h as i32,
+                                        stg_in_w as i32,
+                                        stg.in_dim as i32,
+                                        stg.out_dim as i32,
+                                        ft as i32,
+                                        fs as i32,
+                                        i32::from(first_chunk),
+                                        1,
+                                        stream,
+                                    );
+                                }
+                                let (mut tail_in, mut tail_out) = (cur_out, tail_buf);
+                                for later in &stages[at + 1..] {
+                                    for rb in &later.res_blocks {
+                                        Self::exec_resblock(
+                                            &backend,
+                                            rb,
+                                            w_base,
+                                            tail_in,
+                                            tmp_a,
+                                            tmp_b,
+                                            im2col,
+                                            tail_out,
+                                            count,
+                                            tail_h,
+                                            tail_w,
+                                            caches_opt.as_deref_mut(),
+                                            &mut c_idx,
+                                            true,
+                                        )?;
+                                        std::mem::swap(&mut tail_in, &mut tail_out);
+                                    }
+                                }
+                                dk_wan_rms_norm_nthwc_bf16(
+                                    tail_in,
+                                    head_gamma,
+                                    tmp_a,
+                                    (count * tail_h * tail_w) as i64,
+                                    dec_hc.c_in as i32,
+                                    1,
+                                    stream,
+                                );
+                                Self::exec_cached_conv3d(
+                                    &backend,
+                                    &dec_hc,
+                                    w_base,
+                                    tmp_a,
+                                    count,
+                                    tail_h,
+                                    tail_w,
+                                    im2col,
+                                    video_at.add(first * video_frame_bytes) as *mut c_void,
+                                    std::ptr::null(),
+                                    0.0,
+                                    caches_opt.as_deref_mut(),
+                                    &mut c_idx,
+                                    true,
+                                )?;
+                            }
+                            tail_ran = true;
+                            break;
                         }
                         if let Some(ref rs) = stg.resample {
                             let (nt, nh, nw) = Self::exec_resample_up(
@@ -2239,33 +2523,39 @@ impl WanVaeEngine {
                         }
                     }
 
-                    dk_wan_rms_norm_nthwc_bf16(
-                        cur_in,
-                        w_base.add(dec_hg) as *const f32,
-                        tmp_a,
-                        (cur_t * cur_h * cur_w) as i64,
-                        dec_hc.c_in as i32,
-                        1,
-                        stream,
-                    );
-                    let held_at = if streamed { 0 } else { out_frame_cursor };
-                    let dst_off = held_at * h_dec * w_dec * dec_out_c * 2;
-                    Self::exec_cached_conv3d(
-                        &backend,
-                        &dec_hc,
-                        w_base,
-                        tmp_a,
-                        cur_t,
-                        cur_h,
-                        cur_w,
-                        im2col,
-                        s_base.add(off_vid_nthwc + dst_off) as *mut c_void,
-                        std::ptr::null(),
-                        0.0,
-                        caches_opt.as_deref_mut(),
-                        &mut c_idx,
-                        true,
-                    )?;
+                    if !tail_ran {
+                        dk_wan_rms_norm_nthwc_bf16(
+                            cur_in,
+                            head_gamma,
+                            tmp_a,
+                            (cur_t * cur_h * cur_w) as i64,
+                            dec_hc.c_in as i32,
+                            1,
+                            stream,
+                        );
+                        Self::exec_cached_conv3d(
+                            &backend,
+                            &dec_hc,
+                            w_base,
+                            tmp_a,
+                            cur_t,
+                            cur_h,
+                            cur_w,
+                            im2col,
+                            video_at as *mut c_void,
+                            std::ptr::null(),
+                            0.0,
+                            caches_opt.as_deref_mut(),
+                            &mut c_idx,
+                            true,
+                        )?;
+                    }
+                    if use_dec_caches && c_idx != cache_frames.len() {
+                        bail!(
+                            "A Wan 2.2 decode reached {c_idx} causal convolutions and placed the caches of {}",
+                            cache_frames.len()
+                        );
+                    }
                     if let (true, Decoded::Host(out)) = (streamed, &mut decoded) {
                         let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
                         dk_wan_nthwc_unpatchify_to_ncthw(
