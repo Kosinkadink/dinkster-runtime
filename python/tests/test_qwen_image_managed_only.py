@@ -24,7 +24,7 @@ class MissingGrant(unittest.TestCase):
         with mock.patch.object(qwen_image, "_ffi", side_effect=AssertionError("read the library")):
             for stage, load in loads.items():
                 with self.subTest(stage), self.assertRaisesRegex(
-                    ValueError, f"^{stage} loads only under a managed grant"
+                    RuntimeError, f"^{stage} loads only under a managed grant"
                 ):
                     load()
 

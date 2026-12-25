@@ -84,7 +84,7 @@ def _load_under_grant(stage: str, export: str, grant: ManagedGrant | None, *args
     """Load `stage` through `export`, which the runtime has only under a grant. A caller
     without one is refused here by the stage's name, before the library is read."""
     if grant is None:
-        raise ValueError(
+        raise RuntimeError(
             f"{stage} loads only under a managed grant. Pass the grant of the call "
             "that declared its checkpoint."
         )
