@@ -260,14 +260,20 @@ impl StagedSource {
     }
 
     /// Packs block `i`: from what its pack left (`packed`) and the checkpoint when there
-    /// is that, and by its pack function otherwise.
+    /// is that, and by its pack function otherwise. With `resident`, the device holds the
+    /// block from here on: when its checkpoint is one that is read again, no host copy
+    /// of it stays, and what the pack pushes from the file is read through the system's
+    /// file cache, which holds it for the next time the device lacks the block.
     fn pack(
         &self,
         i: usize,
         packed: Option<&PackedBlock>,
+        resident: bool,
         sw: &mut SliceBlobWriter<'_>,
     ) -> Result<()> {
-        sw.reads_from(self.mapped(), self.file.as_ref().is_some_and(is_read_again));
+        let read_again = self.file.as_ref().is_some_and(is_read_again);
+        sw.reads_from(self.mapped(), read_again);
+        sw.stays_in_file(resident && read_again && file_keeps_blocks());
         match (self.repacker.as_ref(), &self.file, packed) {
             (HostRepacker::Checkpoint(_), Some(file), Some(packed)) => packed.pack(file, sw),
             (HostRepacker::Checkpoint(rep), Some(file), None) => (rep.repack_fn)(file, i, sw),
@@ -275,6 +281,12 @@ impl StagedSource {
             (HostRepacker::Checkpoint(_), None, _) => bail!("staged checkpoint is not open"),
         }
     }
+}
+
+/// Whether a block the device holds whole stays in a checkpoint that is read again, with
+/// no host copy. A pool told that memory is to spare keeps the copy.
+fn file_keeps_blocks() -> bool {
+    !HostRamPool::global().high_ram()
 }
 
 /// Whether what a pack pushes straight from `file` is read from the file again instead of
@@ -568,9 +580,9 @@ impl SharedBlockSlot {
     }
 
     /// Whether the block stays in its checkpoint while the device holds it whole, with
-    /// no host copy. A pool told that memory is to spare keeps the copy.
+    /// no host copy.
     fn stays_in_file(&self) -> bool {
-        self.in_file && !HostRamPool::global().high_ram()
+        self.in_file && file_keeps_blocks()
     }
 
     #[inline]
@@ -1493,7 +1505,7 @@ impl SharedHostWeights {
                     Vec::new(),
                 );
                 let packed = self.blocks[i].lock().unwrap().packed.clone();
-                source.pack(i, packed.as_deref(), &mut sw)?;
+                source.pack(i, packed.as_deref(), false, &mut sw)?;
                 let part = sw.finish_part();
                 if part.len > end {
                     bail!("repacked block {i} is {} bytes and was mapped as {end}", part.len);
@@ -1699,7 +1711,9 @@ impl SharedHostWeights {
             }
             None => StagedSource::open(repacker)?,
         };
-        let pack = |i: usize, sw: &mut SliceBlobWriter<'_>| source.pack(i, packed.as_deref(), sw);
+        let pack = |i: usize, sw: &mut SliceBlobWriter<'_>| {
+            source.pack(i, packed.as_deref(), keep == Keep::Resident, sw)
+        };
         let whole = from == 0 && to == len;
         let mut upload = upload.filter(|_| whole);
         let buf = &mut tmp.buf.as_mut_slice()[..cap];
@@ -3545,7 +3559,8 @@ mod tests {
     /// refused, which is read from the file for every pass; not the part of a block the
     /// host holds no copy of; and not the pages a block shares with the blocks beside it.
     /// A block whose copy was dropped is read from the file again as it is there. A copy
-    /// stays the same way whether a load made it or a later read.
+    /// stays the same way whether a load made it or a later read. A block the device holds
+    /// is in the file cache after it was read, whether or not the cache held it before.
     ///
     /// What the system is asked to give up is checked to the byte, and on every system:
     /// a file cache that holds a block as one unit, or gives nothing up when asked, shows
@@ -3618,8 +3633,20 @@ mod tests {
             }
         };
 
+        // A block the device holds stays in the file, with no host copy, and is read from
+        // it again each time the device lacks it. The read that finds none of it in the
+        // file cache leaves all of it there for the next.
+        if gives_up {
+            read(0, Keep::Resident);
+            assert_eq!(host.held_host_bytes(), 0);
+            asked_for(&[], "a block read while the file cache holds none of it");
+            let (page, cached) = pages_in_file_cache(&ckpt);
+            let pages = at[0].start.div_ceil(page)..at[0].end / page;
+            let missing = pages.clone().filter(|&p| !cached[p]).count();
+            assert_eq!(missing, 0, "of the {} pages of a block that stays in its checkpoint", pages.len());
+        }
         std::fs::read(&ckpt).unwrap();
-        // A block the device holds stays in the file, and so in the file cache.
+        // Such a block stays in a file cache that holds it.
         read(0, Keep::Resident);
         assert_eq!(host.held_host_bytes(), 0);
         asked_for(&[], "a block that stays in its checkpoint");
