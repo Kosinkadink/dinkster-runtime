@@ -14,11 +14,12 @@ same pins and the same isolated installation as the comparison:
 1. Does the job give the same output as the first job of a fresh server? Yes, on both
    systems, byte for byte. Nothing carried over from the first job.
 2. Is the difference from stock particular to this machine's placement? Not isolated.
-   The retained X570 series differs from stock in the same way, but it differs from this
-   run in GPU, placement, runtime and engine revisions and stock's Torch at once.
-   No run here used the same build under another placement.
+   The retained X570 series shows similar cuts on a different revision; it also differs
+   from this run in GPU, placement, engine revision and stock's Torch. It is not a
+   same-build placement control, and no run here used another placement.
 3. At which stage does Dinkster first leave stock? At the diffusion model's prediction
-   in step 0, from bit-identical noise and sigma and, in the control, the same text rows.
+   in step 0, from bit-identical noise and sigma and, in the control, stock's recorded
+   text rows rounded to BF16. Measured on RipperPC only.
 
 ## Revisions
 
@@ -110,7 +111,7 @@ Stages, seed 1065, relative RMS against stock:
 | initial noise | bit-identical, video and audio |
 | solver update | each side follows its own predictions to 7.6e-8 |
 | step 0 prediction, own text | 19.2 percent video, 31.1 percent audio |
-| step 0 prediction, stock's text rows | 17.5 percent video, 17.5 percent audio |
+| step 0 prediction, stock's recorded text rows rounded to BF16 | 17.5 percent video, 17.5 percent audio |
 
 With stock's text rows the step 0 video prediction differs by 6 to 8 percent in latent
 frames 0 to 5 and by 23 to 54 percent in latent frames 7 to 10, the frames of the cut.
@@ -128,7 +129,7 @@ The analysis stopped at the first material mismatch. The decoders were not compa
 from a common latent, and what inside the diffusion model causes the step 0 difference
 was not measured.
 
-## Weight precision in the two loaders
+## Weight precision in the two loaders: an unconfirmed hypothesis
 
 From source and retained records only; nothing was run for it. comfy-vibe-station#2374
 comment 7939770027 found for seed 1064 at runtime 82adde6 that stock's loader rounds the
@@ -155,7 +156,8 @@ run:
   (1741 to 1754, identical at 82adde6 and 0abbbd4d) keeps a weight stored as F32 in F32
   in a mixed checkpoint.
 
-Whether this accounts for the step 0 difference of seed 1065 was not measured. On seed
+That this accounts for the step 0 difference of seed 1065 is a hypothesis and is
+unconfirmed: it was not measured. On seed
 1064, one step with only the diffusion model routed, rounding those weights moved the
 runtime's first velocity from 8.8 percent video and 3.2 percent audio to 2.2 and 2.1
 percent of stock's. The step 0 distance here is larger than seed 1064's in the full run
