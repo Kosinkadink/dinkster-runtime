@@ -2506,44 +2506,6 @@ mod tests {
         }
     }
 
-    /// A read of device memory on a thread of its own, for a test that holds a stream: a
-    /// device may keep its other streams waiting too while one stands in a hold.
-    struct DeviceRead {
-        bytes: std::sync::mpsc::Receiver<Vec<u8>>,
-        reader: std::thread::JoinHandle<()>,
-    }
-
-    impl DeviceRead {
-        /// Starts reading the `len` bytes that `be`'s device holds at `at`.
-        fn start(be: &Arc<CudaBackend>, at: *const c_void, len: usize) -> Self {
-            let (be, at) = (Arc::clone(be), at as usize);
-            let (read, bytes) = std::sync::mpsc::channel();
-            let reader = std::thread::spawn(move || {
-                let mut on_device = vec![0u8; len];
-                unsafe { be.d2h_copy_sync(&mut on_device, at as *const c_void).unwrap() };
-                let _ = read.send(on_device);
-            });
-            Self { bytes, reader }
-        }
-
-        /// The bytes, when the device has given them within `wait`. `None` while it has
-        /// yet to answer.
-        fn within(&self, wait: std::time::Duration) -> Option<Vec<u8>> {
-            use std::sync::mpsc::RecvTimeoutError;
-            match self.bytes.recv_timeout(wait) {
-                Ok(on_device) => Some(on_device),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => panic!("the device could not be read"),
-            }
-        }
-
-        /// Waits for the read to return, whatever it read. Called once nothing holds the
-        /// device's streams any more.
-        fn end(self) {
-            self.reader.join().unwrap();
-        }
-    }
-
     /// The driver context this thread is in, as an address, and whether work in it can be
     /// waited for. `None` where there is no driver to ask.
     fn driver_context_of_this_thread() -> Option<(usize, bool)> {
@@ -4508,27 +4470,39 @@ mod tests {
             "the copy was not still to run when the half it reads had been replaced"
         );
         // Read on another stream, which only a WDDM device may keep waiting for the one
-        // that stands still. A read that has not returned in this time, many times what
-        // it takes, waits for the hold.
-        let read = DeviceRead::start(&be, at, len);
-        match read.within(std::time::Duration::from_secs(10)) {
-            Some(on_device) => assert!(
-                on_device == before_the_copy,
-                "the device no longer holds what it held before the copy, which was still to run \
-                 (it holds the first block as the checkpoint has it: {}; the stream stands in the hold: {})",
-                on_device == expected[0],
-                hold.holds()
-            ),
-            None => assert!(
-                be.pool().is_wddm(&be),
-                "the device could not be read on one stream while another stood in a hold"
-            ),
-        }
-        assert!(hold.holds(), "the copy was not still to run when the device had been read");
-        assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
-
-        drop(hold);
-        read.end();
+        // that stands still, and so on a thread of its own. A read that has not returned
+        // in this time, many times what it takes, waits for the hold. The thread reads
+        // device memory of the first handle: it has returned before these checks end,
+        // however they end, with the hold let go of first so that it can.
+        std::thread::scope(|scope| {
+            use std::sync::mpsc::RecvTimeoutError;
+            let hold = hold;
+            let (read, bytes) = std::sync::mpsc::channel();
+            scope.spawn({
+                let (be, at) = (&be, at as usize);
+                move || {
+                    let mut on_device = vec![0u8; len];
+                    unsafe { be.d2h_copy_sync(&mut on_device, at as *const c_void).unwrap() };
+                    let _ = read.send(on_device);
+                }
+            });
+            match bytes.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(on_device) => assert!(
+                    on_device == before_the_copy,
+                    "the device no longer holds what it held before the copy, which was still to run \
+                     (it holds the first block as the checkpoint has it: {}; the stream stands in the hold: {})",
+                    on_device == expected[0],
+                    hold.holds()
+                ),
+                Err(RecvTimeoutError::Timeout) => assert!(
+                    be.pool().is_wddm(&be),
+                    "the device could not be read on one stream while another stood in a hold"
+                ),
+                Err(RecvTimeoutError::Disconnected) => panic!("the device could not be read"),
+            }
+            assert!(hold.holds(), "the copy was not still to run when the device had been read");
+            assert!(old.upgrade().is_some(), "the half a copy still to run reads was freed");
+        });
         be.sync_dma().unwrap();
         unsafe { be.d2h_copy_sync(&mut on_device, at).unwrap() };
         assert!(
