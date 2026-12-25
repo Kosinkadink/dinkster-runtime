@@ -10,6 +10,7 @@ mod flux;
 mod host_admission;
 pub mod managed;
 mod sampling;
+mod wan;
 mod wan_vae;
 
 use anyhow::{bail, ensure, Context, Result};

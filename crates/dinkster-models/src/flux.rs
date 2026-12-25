@@ -633,13 +633,13 @@ pub struct KontextRefDeviceSlot {
 /// Tiles and lanes of one pass ask for different sizes in turn. The workspace is fitted to
 /// the largest request since it was last left idle, so that a smaller request in between
 /// does not move it and discard the device work recorded against its address.
-struct PassWorkspace {
-    mem: ManagedWorkspace,
+pub(crate) struct PassWorkspace {
+    pub(crate) mem: ManagedWorkspace,
     needed: usize,
 }
 
 impl PassWorkspace {
-    fn new(backend: &Arc<CudaBackend>) -> Self {
+    pub(crate) fn new(backend: &Arc<CudaBackend>) -> Self {
         Self {
             mem: ManagedWorkspace::new(backend),
             needed: 0,
@@ -647,17 +647,17 @@ impl PassWorkspace {
     }
 
     /// Returns whether the address changed, in which case the contents are gone.
-    fn fit(&mut self, bytes: usize) -> Result<bool> {
+    pub(crate) fn fit(&mut self, bytes: usize) -> Result<bool> {
         self.needed = self.needed.max(bytes);
         self.mem.fit(self.needed)
     }
 
-    fn leave_idle(&mut self) {
+    pub(crate) fn leave_idle(&mut self) {
         self.needed = 0;
         self.mem.leave_idle();
     }
 
-    fn release(&mut self) -> Result<usize> {
+    pub(crate) fn release(&mut self) -> Result<usize> {
         self.needed = 0;
         self.mem.release()
     }

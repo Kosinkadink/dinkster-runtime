@@ -1804,7 +1804,7 @@ pub struct T5EncoderEngine {
     blocks: Vec<T5BlockSpec>,
     rel_tables_off: usize,
     final_ln_off: usize,
-    embedded_spiece: Option<SpieceUnigramTokenizer>,
+    embedded_spiece: Option<Arc<SpieceUnigramTokenizer>>,
     /// Mapped while an encode runs and idle between encodes, when it goes to whoever asks
     /// for device memory.
     scratch: ManagedWorkspace,
@@ -2056,9 +2056,9 @@ impl T5EncoderEngine {
         let is_umt5 = has_per_block_rel_bias || vocab_size > 100_000;
 
         let embedded_spiece = if st.contains("spiece_model") {
-            Some(SpieceUnigramTokenizer::from_proto_bytes(
+            Some(Arc::new(SpieceUnigramTokenizer::from_proto_bytes(
                 st.bytes("spiece_model")?,
-            )?)
+            )?))
         } else if let Some(pcs) = st.gguf_spiece_vocab() {
             let add_space = st
                 .metadata_str("tokenizer.ggml.add_space_prefix")
@@ -2069,9 +2069,9 @@ impl T5EncoderEngine {
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(true);
             let has_bytes = pcs.iter().filter(|(_, _, pt)| *pt == 6).count() == 256;
-            Some(SpieceUnigramTokenizer::from_pieces(
+            Some(Arc::new(SpieceUnigramTokenizer::from_pieces(
                 pcs, has_bytes, add_space, rem_ws,
-            )?)
+            )?))
         } else {
             None
         };
@@ -2147,7 +2147,13 @@ impl T5EncoderEngine {
     }
 
     pub fn embedded_spiece(&self) -> Option<&SpieceUnigramTokenizer> {
-        self.embedded_spiece.as_ref()
+        self.embedded_spiece.as_deref()
+    }
+
+    /// The tokenizer the checkpoint carries, for a holder that tokenizes while the
+    /// engine is lent to no call.
+    pub fn shared_spiece(&self) -> Option<Arc<SpieceUnigramTokenizer>> {
+        self.embedded_spiece.clone()
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {

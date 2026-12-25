@@ -14,6 +14,7 @@ use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use crate::unified::DiffusionFamilyKind;
+use crate::wan::WanEngine;
 use crate::wan_vae::WanVaeEngine;
 use anyhow::{Context, Result};
 use dinkster_nn::shared_host::DiskSourceStamp;
@@ -167,6 +168,8 @@ pub enum WeightSpec {
     AutoencoderKlDecoder { path: PathBuf, latent: [usize; 3] },
     #[serde(rename = "flux1.diffusion")]
     Flux1Diffusion { path: PathBuf },
+    #[serde(rename = "wan.diffusion")]
+    WanDiffusion { path: PathBuf },
     /// A Wan VAE that decodes a latent of `latent` frames, height and width.
     #[serde(rename = "wan.video_decoder")]
     WanVideoDecoder { path: PathBuf, latent: [usize; 3] },
@@ -236,6 +239,10 @@ impl WeightSpec {
                     ..Default::default()
                 }
             }
+            Self::WanDiffusion { path } => {
+                let (total, streamed, largest) = WanEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
             Self::WanVideoDecoder { path, latent } => {
                 let (total, streamed, largest, transient) = WanVaeEngine::host_weight_capacity(path, *latent)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
@@ -264,6 +271,9 @@ impl WeightSpec {
             ),
             Self::Flux1Diffusion { .. } => {
                 (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), false)
+            }
+            Self::WanDiffusion { .. } => {
+                (DiffusionFamilyKind::Wan, FamilyMediaDescriptor::wan_video_dit(), false)
             }
             _ => return None,
         };

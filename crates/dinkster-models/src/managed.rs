@@ -48,7 +48,7 @@ use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
-    UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
+    UnifiedMiniMaxH3Model, UnifiedWanModel, UniversalMultiGpuEngine,
 };
 use crate::wan_vae::WanVaeEngine;
 use anyhow::{ensure, Context, Result};
@@ -116,6 +116,7 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
     match weights {
         WeightSpec::H3Diffusion { .. } => Some(DiffusionFamilyKind::MiniMaxH3),
         WeightSpec::Flux1Diffusion { .. } => Some(DiffusionFamilyKind::Flux1),
+        WeightSpec::WanDiffusion { .. } => Some(DiffusionFamilyKind::Wan),
         WeightSpec::WanVideoDecoder { .. }
         | WeightSpec::H3FrameEncoder { .. }
         | WeightSpec::H3VideoDecoder { .. }
@@ -134,6 +135,7 @@ pub fn family_declaration(family: DiffusionFamilyKind) -> Option<Declaration> {
     match family {
         DiffusionFamilyKind::MiniMaxH3 => Some(UnifiedMiniMaxH3Model::declaration()),
         DiffusionFamilyKind::Flux1 => Some(UnifiedFluxModel::declaration()),
+        DiffusionFamilyKind::Wan => Some(UnifiedWanModel::declaration()),
         _ => None,
     }
 }
@@ -150,6 +152,7 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::T5Text { path }
         | WeightSpec::AutoencoderKlDecoder { path, .. }
         | WeightSpec::Flux1Diffusion { path }
+        | WeightSpec::WanDiffusion { path }
         | WeightSpec::WanVideoDecoder { path, .. } => path,
     }
 }
@@ -191,6 +194,10 @@ pub enum SampledLatent {
     Image { height: usize, width: usize },
     /// MiniMax H3 video of `[frames, height, width]` with this many steps of audio.
     VideoAudio { video: [usize; 3], audio_steps: usize },
+    /// One video latent of this many frames, height and width. The sampler replaces
+    /// every value of it, so its channel count is the model's and no part of what the
+    /// call hands over.
+    Video { frames: usize, height: usize, width: usize },
 }
 
 impl DeclaredLatent {
@@ -199,6 +206,9 @@ impl DeclaredLatent {
         match (self, sampled) {
             (Self::Tensor(shape), SampledLatent::Image { height, width }) => {
                 matches!(shape[..], [1, _, h, w] if (h, w) == (height, width))
+            }
+            (Self::Tensor(shape), SampledLatent::Video { frames, height, width }) => {
+                matches!(shape[..], [1, _, f, h, w] if (f, h, w) == (frames, height, width))
             }
             (Self::Streams(streams), SampledLatent::VideoAudio { video: [frames, height, width], audio_steps }) => {
                 streams.len() == 2
