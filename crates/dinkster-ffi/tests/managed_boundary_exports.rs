@@ -801,6 +801,146 @@ pub const AFTER: &[&str] = &["dk_not_in_the_list"];
     );
 }
 
+/// The function of the bridge that loads a stage by name, and the export it looks up for
+/// each kind of caller: `_load(lib, "stage", grant, ...)` calls `dk_<stage>_create` for a
+/// caller with no grant and `dk_managed_<stage>_create` under one. The names are put
+/// together when it runs, so the rule about bindings reads neither.
+const STAGE_LOADER: &str = "_load(";
+const STAGE_LOADS: [(&str, &str); 2] = [
+    ("dk_", "a caller with no grant"),
+    ("dk_managed_", "a call under a grant"),
+];
+
+/// The stages `code`, the Python of one file with its comments blanked, loads by name:
+/// each with its line, or `None` for a load whose stage is not written out.
+fn stages_loaded_by_name(code: &str) -> Vec<(Option<&str>, usize)> {
+    let bytes = code.as_bytes();
+    let mut stages = Vec::new();
+    for (at, _) in code.match_indices(STAGE_LOADER) {
+        let defined = code[..at].trim_end().ends_with("def");
+        if defined || (at > 0 && (is_ident(bytes[at - 1]) || bytes[at - 1] == b'.')) {
+            continue;
+        }
+        let (arguments, _) = bracketed(code, at + STAGE_LOADER.len() - 1);
+        let stage = arguments.get(1).map(|argument| argument.trim());
+        let written = stage.and_then(|stage| {
+            let name = stage.strip_prefix('"')?.strip_suffix('"')?;
+            (!name.is_empty() && name.bytes().all(is_ident)).then_some(name)
+        });
+        stages.push((written, line_of(code, at)));
+    }
+    stages
+}
+
+/// Stage loads Python can ask for that the runtime does not export, and loads whose
+/// stage cannot be read.
+fn stage_loads_never_exported(root: &Path, runtime: &Runtime) -> Vec<String> {
+    let mut sources = Vec::new();
+    files(&root.join(BRIDGE), "py", &mut sources);
+    sources.sort();
+    let mut findings = Vec::new();
+    for path in sources {
+        let code = python_code(&fs::read_to_string(&path).unwrap_or_default());
+        let file = relative(root, &path);
+        for (stage, line) in stages_loaded_by_name(&code) {
+            let Some(stage) = stage else {
+                findings.push(format!(
+                    "{file}:{line} loads a stage whose name is not written out"
+                ));
+                continue;
+            };
+            for (prefix, caller) in STAGE_LOADS {
+                let name = format!("{prefix}{stage}_create");
+                if !runtime.exports.contains_key(&name) {
+                    findings.push(format!(
+                        "{file}:{line} loads {stage} with {name} for {caller}, which the runtime does not export"
+                    ));
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// A stage Python loads by name is loaded by either kind of caller: the helper every
+/// family's handle shares passes a direct caller's `None` straight through. So both
+/// exports exist for every stage loaded that way, or a caller of one kind ends in a
+/// failed symbol lookup instead of a load or a refusal the runtime words. A diagnostic:
+/// it reads names, and what a caller is told is seen by calling.
+#[test]
+fn python_loads_every_stage_by_name_through_exports_the_runtime_has_for_both_callers() {
+    let root = workspace();
+    let runtime = runtime(&root);
+    let read: BTreeSet<String> = {
+        let mut sources = Vec::new();
+        files(&root.join(BRIDGE), "py", &mut sources);
+        sources
+            .iter()
+            .flat_map(|path| {
+                let code = python_code(&fs::read_to_string(path).unwrap_or_default());
+                stages_loaded_by_name(&code)
+                    .into_iter()
+                    .filter_map(|(stage, _)| stage.map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    for stage in ["flux_sampler", "vae_engine", "qwen3vl_encoder"] {
+        assert!(read.contains(stage), "{stage} is not among {read:?}");
+    }
+    let findings = stage_loads_never_exported(&root, &runtime);
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+#[test]
+fn a_stage_loaded_by_a_name_the_runtime_lacks_for_one_caller_is_reported() {
+    let tree = Tree::new(
+        "stage-loads",
+        r#"
+def _load(lib, stage, grant, *args):
+    name = f"dk_{stage}_create" if grant is None else f"dk_managed_{stage}_create"
+    return getattr(lib, name)(*args)
+
+class Both:
+    def __init__(self, lib, grant, path):
+        self._handle = _load(
+            lib, "new_family", grant, path
+        )
+
+class GrantOnly:
+    def __init__(self, lib, grant, path):
+        self._handle = _load(lib, "new_stage", grant, path)
+
+class Unread:
+    def __init__(self, lib, grant, path):
+        self._handle = _load(lib, self.stage, grant, path)
+        self.other = self.cache._load(lib, "elsewhere", grant)
+"#,
+        r#"
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_new_family_create(be: *mut DkBackendHandle, checkpoint: *const c_char) -> *mut DkNewFamilyHandle {
+        std::ptr::null_mut()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_managed_new_family_create(grant: u64, be: *mut DkBackendHandle, checkpoint: *const c_char) -> *mut DkNewFamilyHandle {
+        std::ptr::null_mut()
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn dk_managed_new_stage_create(grant: u64, be: *mut DkBackendHandle, checkpoint: *const c_char) -> *mut DkNewFamilyHandle {
+        std::ptr::null_mut()
+    }
+"#,
+    );
+    let runtime = runtime(&tree.0);
+    assert_eq!(
+        stage_loads_never_exported(&tree.0, &runtime),
+        [
+            "python/dinkster_runtime/new_family.py:14 loads new_stage with dk_new_stage_create for a caller with no grant, which the runtime does not export",
+            "python/dinkster_runtime/new_family.py:18 loads a stage whose name is not written out",
+        ]
+    );
+}
+
 #[test]
 fn python_fixes_no_size_of_native_memory() {
     let findings: Vec<String> = bridge(&workspace())
