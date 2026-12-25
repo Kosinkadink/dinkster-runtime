@@ -1,0 +1,27 @@
+stock-1 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.102 samples 1332
+    cold: tree RSS peak 4.00 end 3.82 GiB, device peak 61.19 end 60.17 GiB, least available RAM 490.7 GiB, swap used peak 0
+    warm: tree RSS peak 4.68 end 4.49 GiB, device peak 61.61 end 60.17 GiB, least available RAM 490.1 GiB, swap used peak 0
+dinkster-1 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.101 samples 1310
+    cold: tree RSS peak 5.20 end 4.64 GiB, device peak 48.65 end 48.65 GiB, least available RAM 489.3 GiB, swap used peak 0
+    warm: tree RSS peak 6.11 end 5.31 GiB, device peak 50.21 end 48.65 GiB, least available RAM 488.3 GiB, swap used peak 0
+    job 0 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    job 1 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    engine gpus ['GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d']
+stock-2 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.102 samples 1298
+    cold: tree RSS peak 3.93 end 3.71 GiB, device peak 61.16 end 60.17 GiB, least available RAM 490.8 GiB, swap used peak 0
+    warm: tree RSS peak 4.62 end 4.37 GiB, device peak 61.61 end 60.17 GiB, least available RAM 490.0 GiB, swap used peak 0
+dinkster-2 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.101 samples 1301
+    cold: tree RSS peak 5.19 end 4.56 GiB, device peak 48.65 end 48.65 GiB, least available RAM 489.6 GiB, swap used peak 0
+    warm: tree RSS peak 6.04 end 5.23 GiB, device peak 50.21 end 48.65 GiB, least available RAM 486.4 GiB, swap used peak 0
+    job 0 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    job 1 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    engine gpus ['GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d']
+stock-3 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.137 samples 1306
+    cold: tree RSS peak 3.93 end 3.76 GiB, device peak 61.19 end 60.17 GiB, least available RAM 488.1 GiB, swap used peak 0
+    warm: tree RSS peak 4.62 end 4.42 GiB, device peak 61.61 end 60.17 GiB, least available RAM 487.2 GiB, swap used peak 0
+dinkster-3 | before jobs device 0.64 | last sample: tree RSS 0.00 device 0.64 | max gap s 0.102 samples 1301
+    cold: tree RSS peak 5.18 end 4.56 GiB, device peak 48.65 end 48.65 GiB, least available RAM 486.5 GiB, swap used peak 0
+    warm: tree RSS peak 6.04 end 5.24 GiB, device peak 50.21 end 48.65 GiB, least available RAM 485.3 GiB, swap used peak 0
+    job 0 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    job 1 | Rust MiniMax H3: res_multistep, 1 of 1 allowed GPUs, single GPU, CFG 1, attention policy auto_exact. | deviceOrdinals [0] actualSplit single
+    engine gpus ['GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d']

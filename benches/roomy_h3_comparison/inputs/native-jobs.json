@@ -1,0 +1,429 @@
+{
+ "api_sha256": "c5611d3f5862f5a2cbf5d05dc0eacaf91ae0c1684390a683b66380faa6ec4641",
+ "origin": "hand-built native job requests: the retained checked CubePC H3 requests with the four model references set to the X570 files (make_requests.py)",
+ "bindings": {
+  "noise.noise_seed": "sampler.seed",
+  "cond.prompt": "cond.text"
+ },
+ "jobs": [
+  {
+   "seed": 1064,
+   "source_graph_sha256": "ee0c994ff0f39ca1b9b29b49645afb5fb865321dc9d124e504ddb77522cd7761",
+   "request": {
+    "graph": {
+     "nodes": {
+      "unet": {
+       "nodeType": "dinkster.models.unet_loader",
+       "inputs": {
+        "unet_name": {
+         "digest": "blake3:62765781ea110681a51be859a0b93e4b2fdf26478d67c29ef0ad5883edb9b9a7",
+         "name": "minimax_h3_fl2va_int8_convrot.safetensors",
+         "size": 34038892334,
+         "mediaType": "application/octet-stream",
+         "virtualPath": ""
+        },
+        "weight_dtype": "default"
+       }
+      },
+      "clip": {
+       "nodeType": "dinkster.models.clip_loader",
+       "inputs": {
+        "clip_name": {
+         "digest": "blake3:8f0310d55387b528c47d03af87ff3084e80b28bfb3a0c6decae4414d81fbeee4",
+         "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+         "size": 27141342152,
+         "mediaType": "application/octet-stream",
+         "virtualPath": ""
+        },
+        "type": "minimax",
+        "device": "default"
+       }
+      },
+      "video_vae": {
+       "nodeType": "dinkster.models.vae_loader",
+       "inputs": {
+        "vae_name": {
+         "$typed": {
+          "type": "ASSET",
+          "value": {
+           "digest": "blake3:2ee6ea136bb5b5be69487d6c3593361e7a4bb26aa49a9b87a315e6888ece93eb",
+           "name": "minimax_h3_video_vae_int8_convrot.safetensors",
+           "size": 3171670912,
+           "mediaType": "application/octet-stream",
+           "virtualPath": ""
+          }
+         }
+        }
+       }
+      },
+      "audio_vae": {
+       "nodeType": "dinkster.models.vae_loader",
+       "inputs": {
+        "vae_name": {
+         "$typed": {
+          "type": "ASSET",
+          "value": {
+           "digest": "blake3:b39ce3a80299ac3f58297ee773a6d25b97693127dad9bd80de18dc6919816543",
+           "name": "minimax_h3_audio_vae_fp32.safetensors",
+           "size": 605254808,
+           "mediaType": "application/octet-stream",
+           "virtualPath": ""
+          }
+         }
+        }
+       }
+      },
+      "cond": {
+       "nodeType": "dinkster.conditioning.clip_text_encode",
+       "inputs": {
+        "clip": {
+         "$link": {
+          "node": "clip",
+          "output": "CLIP"
+         }
+        },
+        "text": "Vaporwave title sequence look: pink and blue gradient palette, VHS tracking artifacts, Greek statue motifs, chrome palm trees, RGB chromatic aberration, lo-fi retro atmosphere, mood languid and nostalgic.\n\nTimeline:\n[0s-1s] VHS static opens the frame, the title \"COMFYUI\" appears with RGB split and a slight horizontal jitter.\n[1s-2.5s] Hard cut, a Greek plaster bust close-up, pink-purple gradient sky, a pixelated sun.\n[2.5s-4s] Clean \"STARRING\" credits appear, \"LATENT\" and \"CONTROLNET\" each shown exactly once.\n[4s-5s] Final card \"DIRECTED BY COMFYUI\" holds, one VHS tracking glitch settling into stability.\n\nHard cuts only, transitions landing with tape jumps, no push-ins, no dissolves.\n\nAudio: lo-fi vaporwave score, slow drum machine with soft bass, VHS tape-noise sample joins at 2.5s, melody fading for the last 1s.\n\nAll text must be clearly legible, do not misspell English, no Chinese characters, do not repeat names or job titles, no soft dissolves, no subtitle bars."
+       }
+      },
+      "latent": {
+       "nodeType": "dinkster.minimax.empty_mini_max_h3_latent_av",
+       "inputs": {
+        "width": 1344,
+        "height": 768,
+        "length": 56
+       }
+      },
+      "sampler": {
+       "nodeType": "dinkster.sampling.k_sampler",
+       "inputs": {
+        "model": {
+         "$link": {
+          "node": "preferences",
+          "output": "MODEL"
+         }
+        },
+        "seed": 1064,
+        "steps": 20,
+        "cfg": 1.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "simple",
+        "positive": {
+         "$link": {
+          "node": "cond",
+          "output": "CONDITIONING"
+         }
+        },
+        "latent_image": {
+         "$link": {
+          "node": "latent",
+          "output": "LATENT"
+         }
+        },
+        "denoise": 1.0
+       }
+      },
+      "decode_video": {
+       "nodeType": "dinkster.latent.vae_decode",
+       "inputs": {
+        "samples": {
+         "$link": {
+          "node": "sampler",
+          "output": "LATENT"
+         }
+        },
+        "vae": {
+         "$link": {
+          "node": "video_vae",
+          "output": "VAE"
+         }
+        }
+       }
+      },
+      "decode_audio": {
+       "nodeType": "dinkster.latent.vae_decode_audio",
+       "inputs": {
+        "samples": {
+         "$link": {
+          "node": "sampler",
+          "output": "LATENT"
+         }
+        },
+        "vae": {
+         "$link": {
+          "node": "audio_vae",
+          "output": "VAE"
+         }
+        }
+       }
+      },
+      "video": {
+       "nodeType": "dinkster.video.create_video",
+       "inputs": {
+        "images": {
+         "$link": {
+          "node": "decode_video",
+          "output": "IMAGE"
+         }
+        },
+        "audio": {
+         "$link": {
+          "node": "decode_audio",
+          "output": "AUDIO"
+         }
+        },
+        "fps": 24.0
+       }
+      },
+      "save": {
+       "nodeType": "dinkster.video.save_video",
+       "inputs": {
+        "video": {
+         "$link": {
+          "node": "video",
+          "output": "video"
+         }
+        },
+        "filename_prefix": "x570-h3-0",
+        "mount": "benchmark-output"
+       },
+       "slotVariants": {
+        "video": "video",
+        "format": "auto"
+       }
+      },
+      "preferences": {
+       "nodeType": "dinkster.models.execution_preferences",
+       "inputs": {
+        "model": {
+         "$link": {
+          "node": "unet",
+          "output": "MODEL"
+         }
+        },
+        "backend": "rust",
+        "gpu_count": "auto",
+        "strategy": "auto",
+        "allow_approximate": false,
+        "transfer": "uncompressed",
+        "attention": "default"
+       }
+      }
+     }
+    },
+    "targets": [
+     "save"
+    ]
+   }
+  },
+  {
+   "seed": 1065,
+   "source_graph_sha256": "da22cbfb7704f6c87912820638aa26f935d37f274f29c69441eea16640e6f653",
+   "request": {
+    "graph": {
+     "nodes": {
+      "unet": {
+       "nodeType": "dinkster.models.unet_loader",
+       "inputs": {
+        "unet_name": {
+         "digest": "blake3:62765781ea110681a51be859a0b93e4b2fdf26478d67c29ef0ad5883edb9b9a7",
+         "name": "minimax_h3_fl2va_int8_convrot.safetensors",
+         "size": 34038892334,
+         "mediaType": "application/octet-stream",
+         "virtualPath": ""
+        },
+        "weight_dtype": "default"
+       }
+      },
+      "clip": {
+       "nodeType": "dinkster.models.clip_loader",
+       "inputs": {
+        "clip_name": {
+         "digest": "blake3:8f0310d55387b528c47d03af87ff3084e80b28bfb3a0c6decae4414d81fbeee4",
+         "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+         "size": 27141342152,
+         "mediaType": "application/octet-stream",
+         "virtualPath": ""
+        },
+        "type": "minimax",
+        "device": "default"
+       }
+      },
+      "video_vae": {
+       "nodeType": "dinkster.models.vae_loader",
+       "inputs": {
+        "vae_name": {
+         "$typed": {
+          "type": "ASSET",
+          "value": {
+           "digest": "blake3:2ee6ea136bb5b5be69487d6c3593361e7a4bb26aa49a9b87a315e6888ece93eb",
+           "name": "minimax_h3_video_vae_int8_convrot.safetensors",
+           "size": 3171670912,
+           "mediaType": "application/octet-stream",
+           "virtualPath": ""
+          }
+         }
+        }
+       }
+      },
+      "audio_vae": {
+       "nodeType": "dinkster.models.vae_loader",
+       "inputs": {
+        "vae_name": {
+         "$typed": {
+          "type": "ASSET",
+          "value": {
+           "digest": "blake3:b39ce3a80299ac3f58297ee773a6d25b97693127dad9bd80de18dc6919816543",
+           "name": "minimax_h3_audio_vae_fp32.safetensors",
+           "size": 605254808,
+           "mediaType": "application/octet-stream",
+           "virtualPath": ""
+          }
+         }
+        }
+       }
+      },
+      "cond": {
+       "nodeType": "dinkster.conditioning.clip_text_encode",
+       "inputs": {
+        "clip": {
+         "$link": {
+          "node": "clip",
+          "output": "CLIP"
+         }
+        },
+        "text": "Vaporwave title sequence look: pink and blue gradient palette, VHS tracking artifacts, Greek statue motifs, chrome palm trees, RGB chromatic aberration, lo-fi retro atmosphere, mood languid and nostalgic.\n\nTimeline:\n[0s-1s] VHS static opens the frame, the title \"COMFYUI\" appears with RGB split and a slight horizontal jitter.\n[1s-2.5s] Hard cut, a Greek plaster bust close-up, pink-purple gradient sky, a pixelated sun.\n[2.5s-4s] Clean \"STARRING\" credits appear, \"LATENT\" and \"CONTROLNET\" each shown exactly once.\n[4s-5s] Final card \"DIRECTED BY COMFYUI\" holds, one VHS tracking glitch settling into stability.\n\nHard cuts only, transitions landing with tape jumps, no push-ins, no dissolves.\n\nAudio: lo-fi vaporwave score, slow drum machine with soft bass, VHS tape-noise sample joins at 2.5s, melody fading for the last 1s.\n\nAll text must be clearly legible, do not misspell English, no Chinese characters, do not repeat names or job titles, no soft dissolves, no subtitle bars.\nThe Greek statue wears a small blue ribbon."
+       }
+      },
+      "latent": {
+       "nodeType": "dinkster.minimax.empty_mini_max_h3_latent_av",
+       "inputs": {
+        "width": 1344,
+        "height": 768,
+        "length": 56
+       }
+      },
+      "sampler": {
+       "nodeType": "dinkster.sampling.k_sampler",
+       "inputs": {
+        "model": {
+         "$link": {
+          "node": "preferences",
+          "output": "MODEL"
+         }
+        },
+        "seed": 1065,
+        "steps": 20,
+        "cfg": 1.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "simple",
+        "positive": {
+         "$link": {
+          "node": "cond",
+          "output": "CONDITIONING"
+         }
+        },
+        "latent_image": {
+         "$link": {
+          "node": "latent",
+          "output": "LATENT"
+         }
+        },
+        "denoise": 1.0
+       }
+      },
+      "decode_video": {
+       "nodeType": "dinkster.latent.vae_decode",
+       "inputs": {
+        "samples": {
+         "$link": {
+          "node": "sampler",
+          "output": "LATENT"
+         }
+        },
+        "vae": {
+         "$link": {
+          "node": "video_vae",
+          "output": "VAE"
+         }
+        }
+       }
+      },
+      "decode_audio": {
+       "nodeType": "dinkster.latent.vae_decode_audio",
+       "inputs": {
+        "samples": {
+         "$link": {
+          "node": "sampler",
+          "output": "LATENT"
+         }
+        },
+        "vae": {
+         "$link": {
+          "node": "audio_vae",
+          "output": "VAE"
+         }
+        }
+       }
+      },
+      "video": {
+       "nodeType": "dinkster.video.create_video",
+       "inputs": {
+        "images": {
+         "$link": {
+          "node": "decode_video",
+          "output": "IMAGE"
+         }
+        },
+        "audio": {
+         "$link": {
+          "node": "decode_audio",
+          "output": "AUDIO"
+         }
+        },
+        "fps": 24.0
+       }
+      },
+      "save": {
+       "nodeType": "dinkster.video.save_video",
+       "inputs": {
+        "video": {
+         "$link": {
+          "node": "video",
+          "output": "video"
+         }
+        },
+        "filename_prefix": "x570-h3-1",
+        "mount": "benchmark-output"
+       },
+       "slotVariants": {
+        "video": "video",
+        "format": "auto"
+       }
+      },
+      "preferences": {
+       "nodeType": "dinkster.models.execution_preferences",
+       "inputs": {
+        "model": {
+         "$link": {
+          "node": "unet",
+          "output": "MODEL"
+         }
+        },
+        "backend": "rust",
+        "gpu_count": "auto",
+        "strategy": "auto",
+        "allow_approximate": false,
+        "transfer": "uncompressed",
+        "attention": "default"
+       }
+      }
+     }
+    },
+    "targets": [
+     "save"
+    ]
+   }
+  }
+ ],
+ "step_node": "sampler"
+}

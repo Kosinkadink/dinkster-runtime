@@ -1,0 +1,209 @@
+{
+  "cold_client_wall_seconds": {
+    "comfyui": {
+      "median": 56.98558366999987,
+      "samples": [
+        57.719138552000004,
+        56.753838063999865,
+        56.98558366999987
+      ]
+    },
+    "comfyui_spread": 0.01693938055614446,
+    "dinkster": {
+      "median": 59.59164591099989,
+      "samples": [
+        59.93901421999999,
+        59.58168062599998,
+        59.59164591099989
+      ]
+    },
+    "ratio": 1.0457319566311993
+  },
+  "cold_step_median_seconds": {
+    "comfyui": {
+      "median": 2.377698815000258,
+      "samples": [
+        2.357984457000157,
+        2.377698815000258,
+        2.380931989999681
+      ]
+    },
+    "comfyui_spread": 0.009651152136996547,
+    "dinkster": {
+      "median": 2.23724627494812,
+      "samples": [
+        2.2311649322509766,
+        2.23724627494812,
+        2.238612174987793
+      ]
+    },
+    "ratio": 0.9409292130836501
+  },
+  "device": {
+    "driver": "595.99.02",
+    "kind": "cuda",
+    "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d"
+  },
+  "execution_order": [
+    "comfyui",
+    "dinkster",
+    "comfyui",
+    "dinkster",
+    "comfyui",
+    "dinkster"
+  ],
+  "host_memory": {
+    "comfyui": [
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 2.7,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 526242680832,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      },
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 2.7,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 526183067648,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      },
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 3.2,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 523127541760,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      }
+    ],
+    "dinkster": [
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 3.0,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 524272644096,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      },
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 3.4,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 522246025216,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      },
+      {
+        "pages_out": 0.0,
+        "peak_ram_percent": 3.6,
+        "peak_rolling_pages_out": 0.0,
+        "sampled_minimum_available_bytes": 521138552832,
+        "sampled_peak_swap_used_bytes": 0,
+        "swap_in_bytes": 0,
+        "swap_out_bytes": 0
+      }
+    ]
+  },
+  "notes": [
+    "Ratios are Dinkster / ComfyUI medians; a warm sample is one report's warm median.",
+    "comfyui_spread is (max - min) / median of the ComfyUI samples.",
+    "Cold means first job in a fresh server, not cold disk/page caches.",
+    "Complete HTTP graphs include output saving and polling.",
+    "Memory peaks are sampled lower bounds. Host RAM, swap and pages written out are host-wide readings per report in run order, null in reports that did not sample them.",
+    "Outputs are not compared; this is not a parity verdict.",
+    "A step sample is one job's median time between progress ticks, timed in-process for ComfyUI and at the engine's progress events for Dinkster; a warm sample is the median over one report's warm jobs."
+  ],
+  "report_kind": "workflow_http",
+  "runs_per_side": 3,
+  "sampled_peak_tree_rss_bytes": {
+    "comfyui": {
+      "median": 4964876288,
+      "samples": [
+        5030383616,
+        4956848128,
+        4964876288
+      ]
+    },
+    "comfyui_spread": 0.014811142057604478,
+    "dinkster": {
+      "median": 6490161152,
+      "samples": [
+        6562664448,
+        6489808896,
+        6490161152
+      ]
+    },
+    "ratio": 1.3072150795955542
+  },
+  "sources": {
+    "comfyui": {
+      "clean": true,
+      "commit": "3c786618c44d24ee483cc5a5ca9f943e10a8ee3a",
+      "root": "/mnt/data2/agent-lanes/shared-rank-planning-2374-20261224T1031Z/comfy-reference",
+      "tree": "82a76a5587336079adbba9911e007ad6bde7e0fc"
+    },
+    "dinkster": {
+      "clean": true,
+      "commit": "a1ff09e066f74b73a5275f55ef92676b1a81aa5a",
+      "root": "/mnt/data2/agent-lanes/shared-rank-planning-2374-20261224T1031Z/roomy/Dinkster",
+      "tree": "5589b42158056c2c136541ba8e56c87d7e8f1618"
+    },
+    "harness": {
+      "clean": true,
+      "commit": "d2f644c108bbd7c05e9ab4c623edaea0392416e8",
+      "root": "/mnt/data2/agent-lanes/shared-rank-planning-2374-20261224T1031Z/roomy/harness",
+      "tree": "be9dc6998a5aad417107ad630d947256b1f228ef"
+    }
+  },
+  "warm_client_wall_seconds": {
+    "comfyui": {
+      "median": 53.02567135800018,
+      "samples": [
+        52.852815212999985,
+        53.02567135800018,
+        53.232709008000256
+      ]
+    },
+    "comfyui_spread": 0.007164337296843202,
+    "dinkster": {
+      "median": 51.66128194200019,
+      "samples": [
+        52.038625515999684,
+        51.621748669000226,
+        51.66128194200019
+      ]
+    },
+    "ratio": 0.9742692665447197
+  },
+  "warm_jobs_change": "seed and text",
+  "warm_step_median_seconds": {
+    "comfyui": {
+      "median": 2.4539055179998286,
+      "samples": [
+        2.433182710999972,
+        2.4539055179998286,
+        2.456290978999732
+      ]
+    },
+    "comfyui_spread": 0.009416934690539891,
+    "dinkster": {
+      "median": 2.3171579837799072,
+      "samples": [
+        2.313016414642334,
+        2.3173210620880127,
+        2.3171579837799072
+      ]
+    },
+    "ratio": 0.9442735128892069
+  },
+  "workflow_sha256": "ee0c994ff0f39ca1b9b29b49645afb5fb865321dc9d124e504ddb77522cd7761"
+}
