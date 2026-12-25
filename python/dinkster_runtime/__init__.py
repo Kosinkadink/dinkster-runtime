@@ -54,6 +54,7 @@ from .patcher import (
     patch_dinkster_model,
     sampling_ranks,
 )
+from .wan_vae import DinksterWanVideoVae
 
 __version__ = "0.1.7"
 
@@ -90,6 +91,7 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "DinksterWanVideoVae",
     "ManagedGrant",
     "RankPlan",
     "WireTensor",
