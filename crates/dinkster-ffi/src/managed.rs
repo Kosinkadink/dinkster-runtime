@@ -39,6 +39,7 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
+use crate::qwen_image::{load_qwen_image_text_encoder, DkQwenImageTextEncoderHandle};
 use crate::host_admission::{
     admit, live_owners, AdmissionSpec, ConditioningStream, CopiedInputs, DkHostAdmission,
 };
@@ -473,6 +474,9 @@ fn is_clip_text(weights: &WeightSpec) -> bool {
 fn is_t5_text(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::T5Text { .. })
 }
+fn is_qwen25vl_text(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::Qwen25VlText { .. })
+}
 fn is_kl_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::AutoencoderKlDecoder { .. })
 }
@@ -875,6 +879,22 @@ pub unsafe extern "C" fn dk_managed_flux_text_encoder_create(
     )
 }
 
+/// Opens the Qwen2.5-VL language model a Qwen-Image prompt is encoded with, under a
+/// grant that declared `checkpoint` as `qwen25_vl.text`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_create(
+    grant: u64,
+    backend: *const DkBackendHandle,
+    checkpoint: *const c_char,
+) -> *mut DkQwenImageTextEncoderHandle {
+    stage(
+        grant,
+        backend,
+        vec![("a Qwen2.5-VL text encoder", checkpoint, is_qwen25vl_text as Kind)],
+        |backend, paths, keep| load_qwen_image_text_encoder(backend, paths[0], keep),
+    )
+}
+
 /// `dk_vae_engine_create` under a grant that declared `checkpoint` as
 /// `autoencoder_kl.decoder`.
 #[no_mangle]
@@ -990,6 +1010,14 @@ pub unsafe extern "C" fn dk_managed_diffusion_bind(grant: u64, handle: *mut DkDi
 pub unsafe extern "C" fn dk_managed_flux_text_encoder_bind(
     grant: u64,
     handle: *mut DkFluxTextEncoderHandle,
+) -> i32 {
+    bind(grant, handle.as_ref().map(|handle| &handle.execution))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_bind(
+    grant: u64,
+    handle: *mut DkQwenImageTextEncoderHandle,
 ) -> i32 {
     bind(grant, handle.as_ref().map(|handle| &handle.execution))
 }

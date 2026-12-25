@@ -120,7 +120,9 @@ impl QwenEncoderArch {
         let has_visual = st.contains("model.visual.patch_embed.proj.weight")
             || st.contains("visual.patch_embed.proj.weight")
             || num_layers == 50;
-        let rope_theta = if has_visual { 5_000_000.0 } else { 1_000_000.0 };
+        // Qwen3-VL rotates with a base of five million. Qwen2.5-VL, which has no norm on its
+        // queries and keys, keeps the base of the text models.
+        let rope_theta = if has_visual && has_qk_norm { 5_000_000.0 } else { 1_000_000.0 };
         Ok(Self {
             key_prefix,
             vocab_size,
@@ -146,6 +148,18 @@ struct QwenBlockSpec {
     o_proj: LinearSpec,
     gate_up: LinearSpec,
     down_proj: LinearSpec,
+}
+
+impl QwenBlockSpec {
+    /// The epsilon of the RMS norm over each head of the queries and keys. Zero for a
+    /// model that has no such norm, which leaves the heads as the projection made them.
+    fn qk_norm_eps(&self) -> f32 {
+        if self.q_norm_off.is_some() {
+            RMS_EPS
+        } else {
+            0.0
+        }
+    }
 }
 
 pub struct TextEncodeOutput {
@@ -775,7 +789,7 @@ unsafe fn run_layer_f32(
         arch.num_kv_heads as i32,
         arch.head_dim as i32,
         arch.head_dim as i32,
-        RMS_EPS,
+        sp.qk_norm_eps(),
         0,
         s_ptr,
     );
@@ -1363,7 +1377,7 @@ impl Qwen3VlEncoder {
                     arch_ref.num_kv_heads as i32,
                     arch_ref.head_dim as i32,
                     arch_ref.head_dim as i32,
-                    RMS_EPS,
+                    sp.qk_norm_eps(),
                     0,
                     s_ptr,
                 );
@@ -1711,7 +1725,7 @@ impl Qwen3VlEncoder {
                     local_kv_heads as i32,
                     head_dim as i32,
                     head_dim as i32,
-                    RMS_EPS,
+                    sp.qk_norm_eps(),
                     0,
                     s_ptr,
                 );
@@ -2105,7 +2119,7 @@ impl Qwen3VlEncoder {
                         arch_ref.num_kv_heads as i32,
                         arch_ref.head_dim as i32,
                         arch_ref.head_dim as i32,
-                        RMS_EPS,
+                        sp.qk_norm_eps(),
                         0,
                         s_ptr,
                     );
@@ -2829,7 +2843,7 @@ impl Qwen3VlEncoder {
                     arch_ref.num_kv_heads as i32,
                     arch_ref.head_dim as i32,
                     arch_ref.head_dim as i32,
-                    RMS_EPS,
+                    sp.qk_norm_eps(),
                     0,
                     s_ptr,
                 );

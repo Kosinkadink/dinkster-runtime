@@ -20,6 +20,7 @@ pub mod nextdit;
 pub mod qwen3_vl;
 pub mod qwen3_vl_vision;
 pub mod qwen_image;
+pub mod qwen_image_text;
 pub mod sd3_hidream;
 pub mod structural_concat;
 pub mod tae;
