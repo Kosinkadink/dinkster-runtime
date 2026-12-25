@@ -106,6 +106,13 @@ fn copied_bytes(
             );
             Some(crate::flux::prompt_host_bytes(text))
         }
+        Some(DiffusionFamilyKind::Wan) => {
+            ensure!(
+                stream.tags == 0 && stream.latents.is_empty(),
+                "Wan takes no tags or latents with its text"
+            );
+            Some(crate::wan::prompt_host_bytes(text))
+        }
         _ => crate::sampling::prompt_host_bytes(text, stream.tags, &stream.latents),
     };
     // A MiniMax H3 model refines the text it is given and keeps the refined text with

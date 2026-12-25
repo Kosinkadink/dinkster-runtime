@@ -964,15 +964,18 @@ impl DiffusionModel for Port {
 
 #[test]
 fn a_family_states_what_it_holds_before_a_weight_is_read() {
-    // The two ported families state it. Every other family states nothing, and a load
-    // is refused on that alone.
-    for family in [DiffusionFamilyKind::Flux1, DiffusionFamilyKind::MiniMaxH3] {
+    // The ported families state it. Every other family states nothing, and a load is
+    // refused on that alone.
+    for family in [
+        DiffusionFamilyKind::Flux1,
+        DiffusionFamilyKind::MiniMaxH3,
+        DiffusionFamilyKind::Wan,
+    ] {
         verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap();
     }
     for family in [
         DiffusionFamilyKind::Flux2,
         DiffusionFamilyKind::Chroma,
-        DiffusionFamilyKind::Wan,
         DiffusionFamilyKind::Ltx2,
         DiffusionFamilyKind::ConvUNet,
     ] {

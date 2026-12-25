@@ -10,6 +10,7 @@ mod flux;
 mod host_admission;
 pub mod managed;
 mod sampling;
+mod wan;
 
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};

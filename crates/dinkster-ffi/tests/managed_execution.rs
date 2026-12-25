@@ -55,6 +55,8 @@ unsafe fn managed_loads(
     note("h3_frame_encoder", !dk_managed_h3_frame_encoder_create(grant, backend, path).is_null());
     note("minimax_video_vae", !dk_managed_minimax_video_vae_create(grant, backend, path).is_null());
     note("minimax_audio_vae", !dk_managed_minimax_audio_vae_create(grant, backend, path).is_null());
+    note("wan_sampler", !dk_managed_wan_sampler_create(grant, &backend, 1, path).is_null());
+    note("wan_text_encoder", !dk_managed_wan_text_encoder_create(grant, backend, path).is_null());
     loads
 }
 
@@ -130,6 +132,15 @@ extern "C" {
         checkpoint: *const c_char,
         adapters: *const c_char,
     ) -> *mut DkDiffusionHandle;
+    fn dk_wan_sampler_create(
+        backends: *const *const DkBackendHandle,
+        count: usize,
+        checkpoint: *const c_char,
+    ) -> *mut DkDiffusionHandle;
+    fn dk_wan_text_encoder_create(
+        backend: *const DkBackendHandle,
+        checkpoint: *const c_char,
+    ) -> *mut std::ffi::c_void;
     fn dk_block_graph_create(
         backend: *const DkBackendHandle,
         graph: *const c_char,
@@ -150,8 +161,8 @@ extern "C" {
 
 /// What each export that opens weights without a grant on a backend it is handed says
 /// of a checkpoint that is not there, by export name: the forms without a grant of the
-/// stages a call can run under one, the older entry points of Flux.1 and MiniMax H3, and
-/// the families that have no managed form.
+/// stages a call can run under one, the older entry points of Flux.1, MiniMax H3 and Wan,
+/// and the families that have no managed form.
 unsafe fn loads_without_a_grant(
     backend: *const DkBackendHandle,
     path: *const c_char,
@@ -173,11 +184,13 @@ unsafe fn loads_without_a_grant(
     note("dk_h3_frame_encoder_create", !dk_h3_frame_encoder_create(backend, path).is_null());
     note("dk_flux_sampler_create", !dk_flux_sampler_create(&backend, 1, path).is_null());
     note("dk_flux_text_encoder_create", !dk_flux_text_encoder_create(backend, path, path).is_null());
+    note("dk_wan_sampler_create", !dk_wan_sampler_create(&backend, 1, path).is_null());
+    note("dk_wan_text_encoder_create", !dk_wan_text_encoder_create(backend, path).is_null());
     note(
         "dk_mgpu_diffusion_engine_create_with_adapters",
         !dk_mgpu_diffusion_engine_create_with_adapters(&backend, 1, path, empty.as_ptr()).is_null(),
     );
-    // The older entry points of Flux.1 and MiniMax H3.
+    // The older entry points of Flux.1, MiniMax H3 and Wan.
     note("dk_flux_engine_create", !dk_flux_engine_create(backend, path).is_null());
     note(
         "dk_mgpu_flux_engine_create_on_backends",
@@ -201,15 +214,15 @@ unsafe fn loads_without_a_grant(
         "dk_minimax_image_vae_decode_f32",
         dk_minimax_image_vae_decode_f32(backend, path, text.as_ptr(), 0, 0, 0, pixels.as_mut_ptr(), 0) == 0,
     );
-    // Families that have no managed form.
-    note("dk_block_graph_create", !dk_block_graph_create(backend, empty.as_ptr(), path).is_null());
-    note("dk_unet_engine_create", !dk_unet_engine_create(backend, path).is_null());
     note("dk_wan_engine_create", !dk_wan_engine_create(backend, path).is_null());
-    note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
     note(
         "dk_mgpu_wan_engine_create_on_backends",
         !dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null(),
     );
+    // Families that have no managed form.
+    note("dk_block_graph_create", !dk_block_graph_create(backend, empty.as_ptr(), path).is_null());
+    note("dk_unet_engine_create", !dk_unet_engine_create(backend, path).is_null());
+    note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
     note("dk_ltx2_engine_create", !dk_ltx2_engine_create(backend, path, 0, 0, 0, null).is_null());
     note(
         "dk_ltx2_preprocess_text_standalone",

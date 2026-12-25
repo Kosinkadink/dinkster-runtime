@@ -54,6 +54,7 @@ from .patcher import (
     patch_dinkster_model,
     sampling_ranks,
 )
+from .wan import DinksterWanSampler, DinksterWanTextEncoder, wan_route_supports
 
 __version__ = "0.1.7"
 
@@ -89,6 +90,8 @@ __all__ = [
     "DinksterUnetEngine",
     "DinksterVaeEngine",
     "DinksterWanEngine",
+    "DinksterWanSampler",
+    "DinksterWanTextEncoder",
     "DinksterWanVaeEngine",
     "ManagedGrant",
     "RankPlan",
@@ -109,4 +112,5 @@ __all__ = [
     "patch_dinkster_model",
     "sampling_ranks",
     "spawn_dinkster_daemon",
+    "wan_route_supports",
 ]

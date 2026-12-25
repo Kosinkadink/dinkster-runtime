@@ -244,15 +244,16 @@ def _get_ffi() -> ctypes.CDLL:
             "grant_assign_device": ([grant, handle, size], size),
             "grant_close": ([grant], None),
             "flux_sampler_create": ([grant, ctypes.POINTER(handle), size, path], handle),
+            "wan_sampler_create": ([grant, ctypes.POINTER(handle), size, path], handle),
             "h3_sampler_create": ([grant, ctypes.POINTER(handle), size, path, path], handle),
             "diffusion_add_replica": ([grant, handle, handle], ctypes.c_int32),
             "flux_text_encoder_create": ([grant, handle, path, path], handle),
         }
         for stage in ("vae_engine", "qwen3vl_encoder", "h3_frame_encoder",
-                      "minimax_video_vae", "minimax_audio_vae"):
+                      "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder"):
             signatures[f"{stage}_create"] = ([grant, handle, path], handle)
         for stage in ("diffusion", "flux_text_encoder", "vae_engine", "qwen3vl_encoder",
-                      "minimax_video_vae", "minimax_audio_vae"):
+                      "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder"):
             signatures[f"{stage}_bind"] = ([grant, handle], ctypes.c_int32)
         for name, (argtypes, restype) in signatures.items():
             function = getattr(lib, f"dk_managed_{name}")
