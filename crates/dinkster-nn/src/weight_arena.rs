@@ -1246,6 +1246,9 @@ impl WeightArena {
         }
         let _active = self.host.enter_active();
         let _save_guard = self.host.lock_save();
+        if !matches!(reason, SaveReason::PreserveBeforeMerge) {
+            self.note_leaving_device(&keep);
+        }
         let is_parking_all = matches!(reason, SaveReason::Park | SaveReason::ParkForOwnPass);
         let drops_parts = matches!(reason, SaveReason::Refit { drops_parts: true });
         if matches!(reason, SaveReason::Park) && host_copy_is_uncounted(&self.backend) {
@@ -1390,6 +1393,21 @@ impl WeightArena {
             self.host.prepend_accounted_piece(i, from, len, buf);
         }
         Ok(())
+    }
+
+    /// Tells the host of each block the device is about to give up weights of: those it
+    /// holds past `keep(i)` bytes. The host keeps no copy of a block its checkpoint holds
+    /// while the device has it, and a park that may take no host memory makes none. Once
+    /// told, the host keeps a copy when the block is next read for the device
+    /// (`SharedHostWeights::note_left_device`), so a model that takes turns on the
+    /// device with another is read from its checkpoint once more and not every time.
+    /// The arena is not parked: what its blocks have mapped holds their weights.
+    fn note_leaving_device(&self, keep: impl Fn(usize) -> usize) {
+        for i in 0..self.dev.len() {
+            if keep(i) < self.prefix[i].min(self.dev[i].1) {
+                self.host.note_left_device(i);
+            }
+        }
     }
 
     /// What the host lacks of block `i` and the device holds.
@@ -2409,6 +2427,7 @@ impl WeightArena {
                 return 0;
             }
             let held = self.held_bytes();
+            self.note_leaving_device(|_| 0);
             self.release_all();
             held
         } else {
