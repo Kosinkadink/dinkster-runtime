@@ -209,13 +209,17 @@ pub(crate) fn pack_qwen_image_block(
         None,
         builder,
     )?;
-    let img_mlp_0 = pack_linear(
+    let mut img_mlp_0 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.0.proj"),
         DType::BF16,
         None,
         builder,
     )?;
+    // Of a block's layers this is the one whose FP8 product costs the most accuracy. At
+    // full precision a step is as close to float32 as ComfyUI's default arithmetic is.
+    // Without it UniPC at CFG 4 leaves ComfyUI's picture.
+    img_mlp_0.multiply_fp8_at_full_precision();
     let img_mlp_2 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.2"),
@@ -494,7 +498,8 @@ impl QwenImageEngine {
         // These read the latent, text and timestep and write the prediction, so rounding
         // their activations to FP8 costs far more than in a block: one 1328 x 1328 step
         // at CFG 4 then lands 10% of its norm from ComfyUI's, against 6% without. They
-        // are a small part of a step, and the blocks keep the checkpoint's FP8 product.
+        // are a small part of a step. The other layers of a block keep the checkpoint's
+        // FP8 product except its first MLP projection (`pack_qwen_image_block`).
         for linear in [
             &mut img_in,
             &mut txt_in,
