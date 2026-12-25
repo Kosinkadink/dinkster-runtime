@@ -66,10 +66,23 @@ fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
 }
 
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
+    par_copy_bytes_of(dst, src, false)
+}
+
+/// `par_copy_bytes`. With `reread`, `src` is of a weight file that is read again for these
+/// bytes, no copy of them being kept: they come through the system's file cache, which
+/// holds them for the next read.
+fn par_copy_bytes_of(dst: &mut [u8], src: &[u8], reread: bool) {
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
-    // Bytes of a weight file's mapping that are not in memory yet come straight from the disk.
-    if dinkster_safetensors::read_mapped_bytes_direct(dst, src) {
+    // Bytes of a weight file's mapping that are not in memory yet come straight from the
+    // disk, and stay out of the file cache, unless they are read from the file again.
+    let read = if reread {
+        dinkster_safetensors::read_mapped_bytes_cached(dst, src)
+    } else {
+        dinkster_safetensors::read_mapped_bytes_direct(dst, src)
+    };
+    if read {
         return;
     }
     if src.len() >= (2 << 20) {
@@ -156,7 +169,7 @@ pub trait BlobSink {
     fn push_joined(&mut self, len: usize, parts: &[&[u8]]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(len);
         if !dst.is_empty() {
-            copy_joined(dst, 0, len, parts);
+            copy_joined(dst, 0, len, parts, false);
         }
         off
     }
@@ -198,14 +211,14 @@ fn in_file_of<'a>(
 }
 
 /// Copies into `dst` the bytes from `at` on of `parts` laid end to end, which are `len`
-/// bytes together.
-fn copy_joined(dst: &mut [u8], at: usize, len: usize, parts: &[&[u8]]) {
+/// bytes together. `reread` as for `par_copy_bytes_of`.
+fn copy_joined(dst: &mut [u8], at: usize, len: usize, parts: &[&[u8]], reread: bool) {
     let end = at + dst.len();
     let mut start = 0usize;
     for part in parts {
         let (from, to) = (start.max(at), (start + part.len()).min(end));
         if from < to {
-            par_copy_bytes(&mut dst[from - at..to - at], &part[from - start..to - start]);
+            par_copy_bytes_of(&mut dst[from - at..to - at], &part[from - start..to - start], reread);
         }
         start += part.len();
     }
@@ -457,6 +470,9 @@ pub struct SliceBlobWriter<'a> {
     /// The file is one whose bytes are read from it again instead of being kept: what is
     /// pushed from it is recorded as the file's.
     read_again: bool,
+    /// No host copy stays of what this pack pushes from the file, which is read again
+    /// for it: those bytes are read through the system's file cache.
+    reread: bool,
     trace: PackTrace,
 }
 
@@ -472,6 +488,7 @@ impl<'a> SliceBlobWriter<'a> {
             part: None,
             mapped: 0..0,
             read_again: false,
+            reread: false,
             trace: PackTrace::default(),
         }
     }
@@ -530,6 +547,15 @@ impl<'a> SliceBlobWriter<'a> {
         }
         self.mapped = mapped;
         self.read_again = read_again;
+    }
+
+    /// Says whether the block this pack fills stays in its file, no host copy of it being
+    /// kept: the file is then read again for what the pack pushes from it, and the pack
+    /// reads those bytes through the system's file cache, which holds them for the next
+    /// read. Bytes of a block whose host copy stays are read past the cache, which would
+    /// hold them a second time.
+    pub(crate) fn stays_in_file(&mut self, stays: bool) {
+        self.reread = stays;
     }
 
     /// Ends a pack started with `for_part`.
@@ -606,10 +632,12 @@ impl<'a> SliceBlobWriter<'a> {
     /// byte `off` of the blob.
     fn part_copy(&mut self, off: usize, src: &[u8], r: std::ops::Range<usize>) {
         if let Some(held) = self.part_held(&r) {
+            let reread = self.reread;
             let part = self.part.as_mut().unwrap();
-            par_copy_bytes(
+            par_copy_bytes_of(
                 &mut self.buf[held.start - part.base..held.end - part.base],
                 &src[held.start - off..held.end - off],
+                reread,
             );
             add_range(&mut part.made, held);
         }
@@ -737,9 +765,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
 
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         if self.part.is_none() {
+            let reread = self.reread;
             let (off, dst) = self.alloc_aligned_slice(bytes.len());
             if !dst.is_empty() {
-                par_copy_bytes(dst, bytes);
+                par_copy_bytes_of(dst, bytes, reread);
             }
             self.note_pushed(off, &[bytes]);
             return off;
@@ -758,9 +787,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
 
     fn push_joined(&mut self, len: usize, parts: &[&[u8]]) -> usize {
         if self.part.is_none() {
+            let reread = self.reread;
             let (off, dst) = self.alloc_aligned_slice(len);
             if !dst.is_empty() {
-                copy_joined(dst, 0, len, parts);
+                copy_joined(dst, 0, len, parts, reread);
             }
             self.note_pushed(off, parts);
             return off;
@@ -768,12 +798,14 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         let (off, need) = self.part_advance(len);
         let kept = need.as_ref().map_or(0, |need| need.len());
         if let Some(held) = need.and_then(|need| self.part_held(&need)) {
+            let reread = self.reread;
             let part = self.part.as_mut().unwrap();
             copy_joined(
                 &mut self.buf[held.start - part.base..held.end - part.base],
                 held.start - off,
                 len,
                 parts,
+                reread,
             );
             add_range(&mut part.made, held);
         }

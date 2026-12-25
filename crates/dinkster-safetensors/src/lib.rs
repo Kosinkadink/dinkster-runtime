@@ -3111,7 +3111,7 @@ impl MappingUse {
 pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
-        direct_read::read(dst, src)
+        direct_read::read(dst, src, true)
     }
     #[cfg(windows)]
     {
@@ -3137,6 +3137,21 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     {
         let _ = (dst, src);
         false
+    }
+}
+
+/// `read_mapped_bytes_direct` for bytes the caller keeps no copy of and reads from the file
+/// again: every one of them comes through the system's file cache, which then holds them
+/// for the next read. A read past the cache leaves nothing there, and the disk is read
+/// each time. On false the caller must overwrite the whole destination from the mapping.
+pub fn read_mapped_bytes_cached(dst: &mut [u8], src: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        direct_read::read(dst, src, false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_mapped_bytes_direct(dst, src)
     }
 }
 
@@ -3328,7 +3343,10 @@ mod direct_read {
         ok
     }
 
-    pub(super) fn read(dst: &mut [u8], src: &[u8]) -> bool {
+    /// Reads `src`, bytes of an open weight file's mapping, into `dst`. With `past_cache`,
+    /// what the file cache does not hold comes straight from the disk and stays out of
+    /// the cache; without it, everything comes through the cache and stays there.
+    pub(super) fn read(dst: &mut [u8], src: &[u8], past_cache: bool) -> bool {
         if dst.len() != src.len() || src.len() < SMALL {
             return false;
         }
@@ -3360,12 +3378,19 @@ mod direct_read {
             }
             return read;
         }
-        let Some(file) = direct_file(&mapping) else {
-            return false;
+        let file = if past_cache {
+            let Some(file) = direct_file(&mapping) else {
+                return false;
+            };
+            // Bytes the reader fetches itself: reading them ahead into the file cache
+            // too would have the disk read them twice.
+            mapping
+                .reader_fetched_bytes
+                .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(file)
+        } else {
+            None
         };
-        mapping
-            .reader_fetched_bytes
-            .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
         // Bytes neither read delivers are copied from the mapping, so a file system that
         // refuses such reads part way through still gives the right bytes.
         dst.par_chunks_mut(CHUNK)
@@ -3373,7 +3398,7 @@ mod direct_read {
             .enumerate()
             .for_each(|(i, (d, s))| {
                 let off = file_off + i * CHUNK;
-                let direct = !in_file_cache(s) && read_chunk(file, off, d);
+                let direct = file.is_some_and(|file| !in_file_cache(s) && read_chunk(file, off, d));
                 if direct || read_cached(&mapping, off, d) {
                     copied(d.len());
                 } else {
