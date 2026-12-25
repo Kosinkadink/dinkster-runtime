@@ -1151,7 +1151,8 @@ impl WeightArena {
             // An arena that is giving memory back keeps nothing. Otherwise a block that
             // has been read whole may stay on the host. Bytes read into the block's
             // resident part are the device's from here on, and a block its checkpoint
-            // holds then stays there; bytes past it are read again for every pass.
+            // holds that gets no copy then comes back from there; bytes past it are read
+            // again for every pass.
             let keep = if self.yielding {
                 Keep::Nothing
             } else if to <= self.prefix[i] {
