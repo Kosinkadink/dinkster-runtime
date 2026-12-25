@@ -482,15 +482,29 @@ impl QwenImageEngine {
             },
         )?;
         let (
-            img_in,
+            mut img_in,
             txt_norm_off,
-            txt_in,
-            time_linear_1,
-            time_linear_2,
+            mut txt_in,
+            mut time_linear_1,
+            mut time_linear_2,
             addition_t_emb_off,
-            norm_out_linear,
-            proj_out,
+            mut norm_out_linear,
+            mut proj_out,
         ) = specs.pop().context("missing Qwen-Image stem")?;
+        // These read the latent, text and timestep and write the prediction, so rounding
+        // their activations to FP8 costs far more than in a block: one 1328 x 1328 step
+        // at CFG 4 then lands 10% of its norm from ComfyUI's, against 6% without. They
+        // are a small part of a step, and the blocks keep the checkpoint's FP8 product.
+        for linear in [
+            &mut img_in,
+            &mut txt_in,
+            &mut time_linear_1,
+            &mut time_linear_2,
+            &mut norm_out_linear,
+            &mut proj_out,
+        ] {
+            linear.multiply_fp8_at_full_precision();
+        }
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
 

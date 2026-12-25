@@ -15,8 +15,8 @@ use dinkster_nn::{
     estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp, prewarm_linear_row_tp,
     linear_f32_acts_scratch_bytes, linear_runs_over_f32_activations, p2p_handoff_bf16_activation,
     pack_combined_linears, pack_combined_linears_sharded, pack_linear_sharded, prewarm_linear,
-    BlobSink, BlockStreamer, ExecutionContext, LinearEncoding, LinearScratch, LinearShardMode,
-    LinearSpec, TpShardConfig,
+    BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearShardMode, LinearSpec,
+    TpShardConfig,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::{bf16, f16};
@@ -139,16 +139,6 @@ impl QwenEncoderArch {
             rope_theta,
             full_precision_fp8: false,
         })
-    }
-}
-
-fn multiply_fp8_at_full_precision(spec: &mut LinearSpec) {
-    match &mut spec.encoding {
-        LinearEncoding::Fp8E4M3 { full_precision_mm, .. } => *full_precision_mm = true,
-        LinearEncoding::MixedSiblings { parts } => parts
-            .iter_mut()
-            .for_each(|part| multiply_fp8_at_full_precision(&mut part.spec)),
-        _ => {}
     }
 }
 
@@ -524,7 +514,7 @@ fn pack_qwen_block_sharded(
     };
     if arch.full_precision_fp8 {
         for linear in [&mut spec.qkv, &mut spec.o_proj, &mut spec.gate_up, &mut spec.down_proj] {
-            multiply_fp8_at_full_precision(linear);
+            linear.multiply_fp8_at_full_precision();
         }
     }
     Ok(spec)
