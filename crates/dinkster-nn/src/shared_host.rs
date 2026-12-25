@@ -2756,6 +2756,12 @@ mod tests {
         path
     }
 
+    /// Has the system write the file at `path` to its disk. The handle is one that may
+    /// write: Windows flushes a file through no other.
+    fn write_to_disk(path: &std::path::Path) {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().sync_all().unwrap();
+    }
+
     /// Places a model that a managed load laid out, as its first pass does.
     fn place(model: &mut BlockStreamer) {
         model.resume_from_pinned_host(0).unwrap();
@@ -3554,7 +3560,7 @@ mod tests {
         let len = 12 << 20;
         let ckpt = make_temp_ckpt("file_cache", 4, len, 0x51);
         // Pages that are not on the disk yet are never given up.
-        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
+        write_to_disk(&ckpt);
         let host = SharedHostWeights::new(&[len; 4]);
         host.set_disk_repacker(Arc::new(DiskBlockRepacker {
             stamp: DiskSourceStamp::capture(&ckpt).unwrap(),
@@ -4888,7 +4894,7 @@ mod tests {
         let (blocks, block) = (6usize, 16 << 20);
         let ckpt = make_temp_ckpt("in_file_managed", blocks, block, 0x4b);
         // The file cache gives up no page that is not on the disk yet.
-        std::fs::File::open(&ckpt).unwrap().sync_all().unwrap();
+        write_to_disk(&ckpt);
         be.require_host_grants();
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(None);
