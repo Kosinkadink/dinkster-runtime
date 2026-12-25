@@ -13,7 +13,7 @@ use crate::autoencoder_kl::{
     exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, Conv2dNhwcSpec, IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_bias_add_residual_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
     dk_upsample2x_nearest_nhwc_bf16, dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16,
@@ -326,62 +326,156 @@ struct WanEncoderSpec {
     num_cache_slots: usize,
 }
 
+/// One buffer of a causal cache, by its device address in the cache's workspace.
+#[derive(Clone, Copy)]
+struct CacheBuf(usize);
+
+impl CacheBuf {
+    fn as_ptr(&self) -> *const c_void {
+        self.0 as *const c_void
+    }
+
+    fn ptr_offset(&self, byte_offset: usize) -> *mut c_void {
+        (self.0 + byte_offset) as *mut c_void
+    }
+}
+
+impl WanDecoderSpec {
+    /// Whether the decoder is Wan 2.2's, the side of the pixel patch its head unfolds,
+    /// and the factor its stages upscale height and width by before that.
+    fn geometry(&self) -> (bool, usize, usize) {
+        let is_wan22 = matches!(self.stages, WanDecoderStages::Wan22(_));
+        let patch_size = if is_wan22 && self.head_conv.c_out >= 12 { 2 } else { 1 };
+        let spatial_upsamples = match &self.stages {
+            WanDecoderStages::Wan22(stages) => {
+                stages.iter().filter(|s| s.resample.is_some()).count()
+            }
+            WanDecoderStages::Wan21(ops) => ops
+                .iter()
+                .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
+                .count(),
+        };
+        (is_wan22, patch_size, 1 << spatial_upsamples)
+    }
+}
+
+/// The latents of a decode: `[b, z_dim, t_lat, h_lat, w_lat]` at a device address in the
+/// given element type, or as `f32` on the host.
+enum Latents<'a> {
+    Device(*const c_void, DType),
+    Host(&'a [f32]),
+}
+
+/// Where a decode leaves its `[b, channels, t_vid, h_vid, w_vid]` pixels: at a device
+/// address in the given element type, or as `f32` on the host.
+enum Decoded<'a> {
+    Device(*mut c_void, DType),
+    Host(&'a mut [f32]),
+}
+
+/// The frames one causal convolution keeps of its input from one chunk to the next. Its
+/// memory is fitted with the first chunk that reaches it, to the frames of that
+/// convolution's input, and holds nothing once the encode or decode is over.
 struct GpuCausalCacheSlot {
-    bufs: [VmmAllocation; 2],
-    active: usize,
+    memory: ManagedWorkspace,
+    /// Bytes of one cached frame, or zero before the first chunk.
+    frame_bytes: usize,
     t_len: usize,
     is_rep: bool,
-    // Optional 1-frame deferred buffer for `Wan 2.1` encoder `downsample3d`
-    deferred: Option<VmmAllocation>,
+    /// Whether the slot holds one more frame beside the two it keeps, which the
+    /// `Wan 2.1` encoder `downsample3d` defers.
+    with_deferred: bool,
     has_deferred: bool,
 }
 
 impl GpuCausalCacheSlot {
-    fn alloc(
-        backend: &Arc<CudaBackend>,
-        max_two_frame_bytes: usize,
-        with_deferred: bool,
-    ) -> Result<Self> {
-        let cap = max_two_frame_bytes.max(4096);
-        let b0 = VmmAllocation::alloc(backend, cap)?;
-        let b1 = VmmAllocation::alloc(backend, cap)?;
-        let deferred = if with_deferred {
-            Some(VmmAllocation::alloc(backend, (cap / 2).max(4096))?)
-        } else {
-            None
-        };
-        Ok(Self {
-            bufs: [b0, b1],
-            active: 0,
+    fn new(backend: &Arc<CudaBackend>, with_deferred: bool) -> Self {
+        Self {
+            memory: ManagedWorkspace::new(backend),
+            frame_bytes: 0,
             t_len: 0,
             is_rep: false,
-            deferred,
+            with_deferred,
             has_deferred: false,
-        })
+        }
     }
 
-    fn reset(&mut self) {
-        self.active = 0;
+    /// Bytes of the slot's two kept frames.
+    fn buffer_bytes(frame_bytes: usize) -> usize {
+        (2 * frame_bytes).max(4096).next_multiple_of(4096)
+    }
+
+    /// Makes room for frames of `frame_bytes`, which every chunk of one pass gives the
+    /// slot's convolution at the same size.
+    fn fit(&mut self, frame_bytes: usize) -> Result<()> {
+        if self.frame_bytes == 0 {
+            let deferred = if self.with_deferred { frame_bytes.next_multiple_of(4096) } else { 0 };
+            self.memory.fit(Self::buffer_bytes(frame_bytes) + deferred)?;
+            self.frame_bytes = frame_bytes;
+        }
+        if self.frame_bytes != frame_bytes {
+            bail!("A causal cache was given frames of {frame_bytes} bytes after {}", self.frame_bytes);
+        }
+        Ok(())
+    }
+
+    /// The kept frames, oldest first.
+    fn kept(&self) -> CacheBuf {
+        CacheBuf(self.memory.ptr_offset(0) as usize)
+    }
+
+    fn deferred(&self) -> CacheBuf {
+        CacheBuf(self.memory.ptr_offset(Self::buffer_bytes(self.frame_bytes)) as usize)
+    }
+
+    /// Keeps the last frames of the `t_x` frames at `x_ptr` for the next chunk, once the
+    /// convolution has read what the slot kept of the chunk before: the last two, or for
+    /// a Wan 2.2 chunk of one frame the last kept frame and that one. A Wan 2.2 chunk of
+    /// one frame after a temporal upsample that only repeated has a frame of zeros before
+    /// it.
+    unsafe fn keep(
+        &mut self,
+        x_ptr: *const c_void,
+        t_x: usize,
+        frame_bytes: usize,
+        is_wan22: bool,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.fit(frame_bytes)?;
+        let kept = self.kept();
+        let take_x = t_x.min(2);
+        let x_tail = (x_ptr as *const u8).add((t_x - take_x) * frame_bytes) as *const c_void;
+        if is_wan22 && take_x < 2 && (self.is_rep || self.t_len > 0) {
+            if self.is_rep {
+                dinkster_hal::memset_async(kept.ptr_offset(0), 0, frame_bytes, stream)?;
+            } else if self.t_len == 2 {
+                let last = kept.ptr_offset(frame_bytes) as *const c_void;
+                dinkster_hal::d2d_copy_async(kept.ptr_offset(0), last, frame_bytes, stream)?;
+            }
+            dinkster_hal::d2d_copy_async(kept.ptr_offset(frame_bytes), x_tail, frame_bytes, stream)?;
+            self.t_len = 2;
+        } else {
+            dinkster_hal::d2d_copy_async(kept.ptr_offset(0), x_tail, take_x * frame_bytes, stream)?;
+            self.t_len = take_x;
+        }
+        self.is_rep = false;
+        Ok(())
+    }
+
+    /// Empties the slot and lets the pool take its memory back.
+    fn leave_idle(&mut self) {
+        self.frame_bytes = 0;
         self.t_len = 0;
         self.is_rep = false;
         self.has_deferred = false;
-    }
-
-    fn mapped_bytes(&self) -> usize {
-        self.bufs[0].mapped_bytes()
-            + self.bufs[1].mapped_bytes()
-            + self
-                .deferred
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+        self.memory.leave_idle();
     }
 
     fn cur_ptr(&self) -> *const c_void {
         if self.t_len == 0 {
             std::ptr::null()
         } else {
-            self.bufs[self.active].as_ptr()
+            self.kept().as_ptr()
         }
     }
 }
@@ -403,10 +497,9 @@ pub struct WanVaeEngine {
     encoder: Option<WanEncoderSpec>,
 
     scratch: ManagedWorkspace,
-    dec_caches: Vec<GpuCausalCacheSlot>,
-    dec_cache_cap: usize,
-    enc_caches: Vec<GpuCausalCacheSlot>,
-    enc_cache_cap: usize,
+    /// The causal caches of the last encode or decode, which hold memory only while one
+    /// is running.
+    caches: Vec<GpuCausalCacheSlot>,
 }
 
 impl WanVaeEngine {
@@ -415,6 +508,33 @@ impl WanVaeEngine {
             format!("Failed to open WanVAE checkpoint {:?}", ckpt_path.as_ref())
         })?;
         Self::from_archive(backend, &st)
+    }
+
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them a device holds instead when it has room, the block they pack in, and the
+    /// host bytes that one decode of a latent of `[frames, height, width]` uses and
+    /// returns.
+    pub fn host_weight_capacity(
+        path: &Path,
+        [t_lat, h_lat, w_lat]: [usize; 3],
+    ) -> Result<(usize, usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let mut layout = WindowBlobSink::measure();
+        let (_, _, decoder, _) = Self::pack(&st, &mut layout)?;
+        let (_, patch_size, upscale) = decoder.geometry();
+        let channels = decoder.head_conv.c_out / (patch_size * patch_size);
+        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * t_lat.saturating_sub(1) };
+        let scale = upscale * patch_size;
+        // The caller owns the latent. The decoded pixels are copied from the device
+        // into the destination the binding provides, and nowhere else on the host.
+        let transient = [channels, t_vid, h_lat, scale, w_lat, scale, size_of::<f32>()]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&bytes| bytes > 0)
+            .context("Invalid decoder output shape")?;
+        let (total, streamed, largest) =
+            crate::host_layout::decoder_capacity(&[layout.next_offset()]);
+        Ok((total, streamed, largest, transient))
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
@@ -428,21 +548,7 @@ impl WanVaeEngine {
                 layout,
                 |st, writer| Self::pack(st, writer),
             )?;
-        let is_wan22 = matches!(decoder.stages, WanDecoderStages::Wan22(_));
-        let patch_size = if is_wan22 && decoder.head_conv.c_out >= 12 {
-            2
-        } else {
-            1
-        };
-        let num_spatial_upsamples = match &decoder.stages {
-            WanDecoderStages::Wan22(stages) => {
-                stages.iter().filter(|s| s.resample.is_some()).count()
-            }
-            WanDecoderStages::Wan21(ops) => ops
-                .iter()
-                .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
-                .count(),
-        };
+        let (is_wan22, patch_size, spatial_upscale_factor) = decoder.geometry();
         Ok(Self {
             backend: Arc::clone(backend),
             weights,
@@ -451,16 +557,13 @@ impl WanVaeEngine {
             z_dim: conv2.c_in,
             image_channels: decoder.head_conv.c_out / (patch_size * patch_size),
             patch_size,
-            spatial_upscale_factor: 1 << num_spatial_upsamples,
+            spatial_upscale_factor,
             conv1,
             conv2,
             decoder,
             encoder,
             scratch: ManagedWorkspace::new(backend),
-            dec_caches: Vec::new(),
-            dec_cache_cap: 0,
-            enc_caches: Vec::new(),
-            enc_cache_cap: 0,
+            caches: Vec::new(),
         })
     }
 
@@ -726,66 +829,29 @@ impl WanVaeEngine {
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights.mapped_vmm_bytes()
             + self.scratch.mapped_bytes()
-            + self
-                .dec_caches
-                .iter()
-                .map(|c| c.mapped_bytes())
-                .sum::<usize>()
-            + self
-                .enc_caches
-                .iter()
-                .map(|c| c.mapped_bytes())
-                .sum::<usize>()
+            + self.caches.iter().map(|slot| slot.memory.mapped_bytes()).sum::<usize>()
     }
 
-    fn ensure_dec_caches(&mut self, max_two_frame_bytes: usize) -> Result<()> {
-        let count = self.decoder.num_cache_slots;
-        if self.dec_caches.len() != count || self.dec_cache_cap < max_two_frame_bytes {
-            if !self.dec_caches.is_empty() {
-                self.backend.sync_compute()?;
-            }
-            self.dec_caches.clear();
-            for _ in 0..count {
-                self.dec_caches.push(GpuCausalCacheSlot::alloc(
-                    &self.backend,
-                    max_two_frame_bytes,
-                    false,
-                )?);
-            }
-            self.dec_cache_cap = max_two_frame_bytes;
-        } else {
-            for slot in &mut self.dec_caches {
-                slot.reset();
-            }
-        }
-        Ok(())
+    /// The host copies of the checkpoint this engine reads its weights from.
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
     }
 
-    fn ensure_enc_caches(
-        &mut self,
-        count: usize,
-        max_two_frame_bytes: usize,
-        with_deferred: bool,
-    ) -> Result<()> {
-        if self.enc_caches.len() != count || self.enc_cache_cap < max_two_frame_bytes {
-            if !self.enc_caches.is_empty() {
-                self.backend.sync_compute()?;
-            }
-            self.enc_caches.clear();
-            for _ in 0..count {
-                self.enc_caches.push(GpuCausalCacheSlot::alloc(
-                    &self.backend,
-                    max_two_frame_bytes,
-                    with_deferred,
-                )?);
-            }
-            self.enc_cache_cap = max_two_frame_bytes;
-        } else {
-            for slot in &mut self.enc_caches {
-                slot.reset();
-            }
+    /// Starts `count` empty causal caches for one encode or decode.
+    fn start_caches(&mut self, count: usize, with_deferred: bool) {
+        let reusable = self.caches.len() == count
+            && self.caches.iter().all(|slot| slot.with_deferred == with_deferred);
+        if !reusable {
+            let backend = &self.backend;
+            self.caches =
+                (0..count).map(|_| GpuCausalCacheSlot::new(backend, with_deferred)).collect();
         }
-        Ok(())
+    }
+
+    /// Lets the pool take the scratch and cache memory back once a pass has ended.
+    fn leave_idle(&mut self) {
+        self.caches.iter_mut().for_each(GpuCausalCacheSlot::leave_idle);
+        self.scratch.leave_idle();
     }
 }
 
@@ -978,56 +1044,14 @@ impl WanVaeEngine {
         let pad_h = (spec.kh / 2) as i32;
         let pad_w = (spec.kw / 2) as i32;
 
-        let (c_ptr, c_len, pad_zeros) = if let Some(slots) = caches {
+        // The convolution reads what the slot kept of the chunk before, and the slot then
+        // keeps the end of this one. Neither writes `x_ptr`.
+        let slot = caches.map(|slots| {
             let idx = *cache_idx;
             *cache_idx += 1;
-            let slot = &mut slots[idx];
-            let prev_ptr = slot.cur_ptr();
-            let prev_len = slot.t_len;
-            let pz = pad_t_total.saturating_sub(prev_len);
-
-            // Stage next cache into `slot.bufs[1 - slot.active]` BEFORE `x_ptr` can be reused!
-            if pad_t_total > 0 {
-                let next_act = 1 - slot.active;
-                let frame_bytes = h * w * spec.c_in * 2;
-                let take_x = t_x.min(2);
-                let x_tail =
-                    (x_ptr as *const u8).add((t_x - take_x) * frame_bytes) as *const c_void;
-                let next_len = if is_wan22 && take_x < 2 && prev_len > 0 {
-                    // Prepend last frame of previous cache (`vae2_2.py:184-193`)
-                    let prev_last =
-                        (prev_ptr as *const u8).add((prev_len - 1) * frame_bytes) as *const c_void;
-                    dinkster_hal::d2d_copy_async(
-                        slot.bufs[next_act].ptr_offset(0),
-                        prev_last,
-                        frame_bytes,
-                        stream,
-                    )?;
-                    dinkster_hal::d2d_copy_async(
-                        slot.bufs[next_act].ptr_offset(frame_bytes),
-                        x_tail,
-                        frame_bytes,
-                        stream,
-                    )?;
-                    2usize
-                } else {
-                    dinkster_hal::d2d_copy_async(
-                        slot.bufs[next_act].ptr_offset(0),
-                        x_tail,
-                        take_x * frame_bytes,
-                        stream,
-                    )?;
-                    take_x
-                };
-                slot.active = next_act;
-                slot.t_len = next_len;
-                slot.is_rep = false;
-            }
-            (prev_ptr, prev_len, pz)
-        } else {
-            (std::ptr::null(), 0, pad_t_total)
-        };
-
+            &mut slots[idx]
+        });
+        let (c_ptr, c_len) = slot.as_ref().map_or((std::ptr::null(), 0), |slot| (slot.cur_ptr(), slot.t_len));
         CausalConv3dSpec::exec_causal_conv3d_raw(
             backend,
             spec,
@@ -1036,7 +1060,7 @@ impl WanVaeEngine {
             t_x,
             c_ptr,
             c_len,
-            pad_zeros,
+            pad_t_total.saturating_sub(c_len),
             im2col_buf,
             out_ptr,
             resid_ptr,
@@ -1051,7 +1075,11 @@ impl WanVaeEngine {
             1,
             pad_h,
             pad_w,
-        )
+        )?;
+        if let (Some(slot), true) = (slot, pad_t_total > 0) {
+            slot.keep(x_ptr, t_x, h * w * spec.c_in * 2, is_wan22, stream)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1337,71 +1365,20 @@ impl WanVaeEngine {
                 slot.is_rep = true;
                 slot.t_len = 0;
             } else {
-                let prev_is_rep = slot.is_rep;
-                let prev_ptr = slot.cur_ptr();
-                let prev_len = slot.t_len;
+                // A slot that only repeated so far kept nothing for the convolution to
+                // read (`vae2_2.py:80-88`).
                 let frame_bytes = h_in * w_in * c_in * 2;
-
-                // Prepare next 2-frame cache in `slot.bufs[1 - slot.active]`
-                let next_act = 1 - slot.active;
-                let take_x = t_in.min(2);
-                let x_tail =
-                    (x_in as *const u8).add((t_in - take_x) * frame_bytes) as *const c_void;
-                let next_len = if is_wan22 && take_x < 2 {
-                    if prev_is_rep {
-                        // `torch.cat([torch.zeros_like(cache_x), cache_x], dim=2)` (`vae2_2.py:80-88`)
-                        dinkster_hal::memset_async(
-                            slot.bufs[next_act].ptr_offset(0),
-                            0,
-                            frame_bytes,
-                            stream,
-                        )?;
-                    } else if prev_len > 0 {
-                        let prev_last = (prev_ptr as *const u8).add((prev_len - 1) * frame_bytes)
-                            as *const c_void;
-                        dinkster_hal::d2d_copy_async(
-                            slot.bufs[next_act].ptr_offset(0),
-                            prev_last,
-                            frame_bytes,
-                            stream,
-                        )?;
-                    }
-                    dinkster_hal::d2d_copy_async(
-                        slot.bufs[next_act].ptr_offset(frame_bytes),
-                        x_tail,
-                        frame_bytes,
-                        stream,
-                    )?;
-                    2usize
-                } else {
-                    dinkster_hal::d2d_copy_async(
-                        slot.bufs[next_act].ptr_offset(0),
-                        x_tail,
-                        take_x * frame_bytes,
-                        stream,
-                    )?;
-                    take_x
-                };
-
                 let pad_tc = 2 * (tc.kt / 2);
-                let (tc_cache_ptr, tc_cache_len, tc_pad_zeros) = if prev_is_rep {
-                    (std::ptr::null(), 0, pad_tc)
-                } else {
-                    (
-                        prev_ptr,
-                        prev_len.min(pad_tc),
-                        pad_tc.saturating_sub(prev_len),
-                    )
-                };
+                let tc_cache_len = slot.t_len.min(pad_tc);
                 CausalConv3dSpec::exec_causal_conv3d_raw(
                     backend,
                     tc,
                     w_base,
                     x_in,
                     t_in,
-                    tc_cache_ptr,
+                    slot.cur_ptr(),
                     tc_cache_len,
-                    tc_pad_zeros,
+                    pad_tc - tc_cache_len,
                     im2col_buf,
                     tmp_a,
                     std::ptr::null(),
@@ -1417,9 +1394,7 @@ impl WanVaeEngine {
                     0,
                     0,
                 )?;
-                slot.active = next_act;
-                slot.t_len = next_len;
-                slot.is_rep = false;
+                slot.keep(x_in, t_in, frame_bytes, is_wan22, stream)?;
 
                 dk_wan_time_upsample2x_interleave_bf16(
                     tmp_a,
@@ -1521,11 +1496,12 @@ impl WanVaeEngine {
             *cache_idx += 1;
             let slot = &mut slots[idx];
             let frame_bytes = h_out * w_out * c * 2;
+            slot.fit(frame_bytes)?;
+            let last_ptr =
+                (spatial_dst as *const u8).add((t_in - 1) * frame_bytes) as *const c_void;
             if slot.t_len == 0 {
-                let last_ptr =
-                    (spatial_dst as *const u8).add((t_in - 1) * frame_bytes) as *const c_void;
                 dinkster_hal::d2d_copy_async(
-                    slot.bufs[slot.active].ptr_offset(0),
+                    slot.kept().ptr_offset(0),
                     last_ptr,
                     frame_bytes,
                     stream,
@@ -1534,16 +1510,6 @@ impl WanVaeEngine {
                 dinkster_hal::d2d_copy_async(out_ptr, spatial_dst, t_in * frame_bytes, stream)?;
                 Ok(Some((t_in, h_out, w_out)))
             } else {
-                let prev_ptr = slot.cur_ptr();
-                let next_act = 1 - slot.active;
-                let last_ptr =
-                    (spatial_dst as *const u8).add((t_in - 1) * frame_bytes) as *const c_void;
-                dinkster_hal::d2d_copy_async(
-                    slot.bufs[next_act].ptr_offset(0),
-                    last_ptr,
-                    frame_bytes,
-                    stream,
-                )?;
                 let prev_used = if tc.kt >= 3 { 1usize } else { 0usize };
                 let tc_t_out = (prev_used + t_in).saturating_sub(tc.kt) / 2 + 1;
                 let has_def = !is_wan22 && slot.has_deferred;
@@ -1559,7 +1525,7 @@ impl WanVaeEngine {
                     spatial_dst,
                     t_in,
                     if prev_used > 0 {
-                        prev_ptr
+                        slot.cur_ptr()
                     } else {
                         std::ptr::null()
                     },
@@ -1580,18 +1546,25 @@ impl WanVaeEngine {
                     0,
                     0,
                 )?;
-                slot.active = next_act;
+                // The convolution has read the frame kept before, and the last of this
+                // chunk's takes its place.
+                dinkster_hal::d2d_copy_async(
+                    slot.kept().ptr_offset(0),
+                    last_ptr,
+                    frame_bytes,
+                    stream,
+                )?;
                 slot.t_len = 1;
 
                 let mut total_t = tc_t_out;
                 if has_def {
-                    let def_vmm = slot.deferred.as_ref().unwrap();
+                    let def_vmm = slot.deferred();
                     dinkster_hal::d2d_copy_async(out_ptr, def_vmm.as_ptr(), frame_bytes, stream)?;
                     slot.has_deferred = false;
                     total_t += 1;
                 }
                 if !is_wan22 && total_t == 1 && !final_chunk {
-                    let def_vmm = slot.deferred.as_ref().unwrap();
+                    let def_vmm = slot.deferred();
                     dinkster_hal::d2d_copy_async(
                         def_vmm.ptr_offset(0),
                         out_ptr,
@@ -1874,18 +1847,22 @@ impl WanVaeEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        let result = self.decode_inner(z_dev, in_dtype, out_dev, out_dtype, b, t_lat, h_lat, w_lat);
-        self.scratch.leave_idle();
+        let result = self.decode_inner(
+            Latents::Device(z_dev, in_dtype),
+            Decoded::Device(out_dev, out_dtype),
+            b,
+            t_lat,
+            h_lat,
+            w_lat,
+        );
+        self.leave_idle();
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn decode_inner(
         &mut self,
-        z_dev: *const c_void,
-        in_dtype: DType,
-        out_dev: *mut c_void,
-        out_dtype: DType,
+        latents: Latents<'_>,
+        mut decoded: Decoded<'_>,
         b: usize,
         t_lat: usize,
         h_lat: usize,
@@ -1947,19 +1924,64 @@ impl WanVaeEngine {
         let mid_c = self.decoder.mid_attn.dim;
         let align = |v: usize| (v + 255) & !255;
 
+        let z_elems = self.z_dim * t_lat * h_lat * w_lat;
+        let out_frame_elems = self.image_channels * h_vid * w_vid;
+        // A Wan 2.2 decode to the host hands over each chunk's frames as they are made.
+        // Every other decode keeps the whole video on the device until its end.
+        let streamed = self.is_wan22 && matches!(decoded, Decoded::Host(_));
+        let held_frames = if streamed { max_t_chunk } else { t_vid };
+        // The buffers a chunk passes through between its layers, each of the largest
+        // chunk: two that alternate, and for Wan 2.1 two more for each split of a chunk
+        // after a temporal upsample, with one for the middle block. Wan 2.2 keeps the
+        // input of a stage that adds it back to its output beside them.
+        let (pool_levels, mid_levels, stage_in_elems) = match &self.decoder.stages {
+            WanDecoderStages::Wan22(stages) => {
+                let (mut t, mut h, mut w, mut kept) = (1, h_lat, w_lat, 0);
+                for stage in stages {
+                    if stage.dup_up.is_some() {
+                        kept = kept.max(t * h * w * stage.in_dim);
+                    }
+                    if let Some(resample) = &stage.resample {
+                        if resample.time_conv.is_some() && t_lat > 1 {
+                            t *= 2;
+                        }
+                        (h, w) = (2 * h, 2 * w);
+                    }
+                }
+                (2, 0, kept)
+            }
+            WanDecoderStages::Wan21(ops) => {
+                let temporal = |op: &&Wan21OpSpec| {
+                    matches!(op, Wan21OpSpec::Resample(rs) if rs.time_conv.is_some())
+                };
+                let splits = if t_lat > 1 { ops.iter().filter(temporal).count() } else { 0 };
+                (2 * (splits + 1), 1, 0)
+            }
+        };
+
         let mut cur = 0usize;
+        let off_z_in = cur;
+        if matches!(latents, Latents::Host(_)) {
+            cur += align(b * z_elems * 4);
+        }
         let off_z_nthwc = cur;
         cur += align(t_lat * h_lat * w_lat * self.z_dim * 2);
         let off_z_conv2 = cur;
         cur += align(t_lat * h_lat * w_lat * self.z_dim * 2);
         let off_vid_nthwc = cur;
-        cur += align(t_vid * h_dec * w_dec * dec_out_c * 2);
+        cur += align(held_frames * h_dec * w_dec * dec_out_c * 2);
+        let off_out = cur;
+        if matches!(decoded, Decoded::Host(_)) {
+            cur += align(held_frames * out_frame_elems * 4);
+        }
 
         let per_level_bytes = align(max_chunk_elems * 2);
         let off_buf_pool = cur;
-        cur += 8 * per_level_bytes; // up to 4 recursion levels x 2 ping-pong slots
+        cur += pool_levels * per_level_bytes;
+        let off_stage_in = cur;
+        cur += align(stage_in_elems * 2);
         let off_mid_buf = cur;
-        cur += per_level_bytes;
+        cur += mid_levels * per_level_bytes;
         let off_tmp_a = cur;
         cur += per_level_bytes;
         let off_tmp_b = cur;
@@ -1983,24 +2005,23 @@ impl WanVaeEngine {
         let w_base = weights[0] as *const u8;
         let stream = self.backend.compute_stream();
 
-        let in_code = match in_dtype {
+        let code = |dtype: DType| match dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
             _ => 0,
         };
-        let out_code = match out_dtype {
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            _ => 0,
+        let (z_dev, in_dtype) = match latents {
+            Latents::Device(z_dev, dtype) => (z_dev, dtype),
+            Latents::Host(z) => {
+                self.scratch.copy_from_host_async(off_z_in, bytemuck::cast_slice(z), stream)?;
+                (s_base.add(off_z_in) as *const c_void, DType::F32)
+            }
         };
-        let z_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * in_dtype.byte_size();
-        let out_batch_bytes = self.image_channels * t_vid * h_vid * w_vid * out_dtype.byte_size();
-
-        let max_two_frame_cache_bytes = align(2 * peak_hw_ch * 2);
+        let in_code = code(in_dtype);
+        let z_batch_bytes = z_elems * in_dtype.byte_size();
 
         for bi in 0..b {
             let z_bi_dev = (z_dev as *const u8).add(bi * z_batch_bytes) as *const c_void;
-            let out_bi_dev = (out_dev as *mut u8).add(bi * out_batch_bytes) as *mut c_void;
 
             // 1. `[1, z_dim, t_lat, h_lat, w_lat]` -> `[t_lat, h_lat, w_lat, z_dim]` BF16 -> `self.conv2`
             dk_wan_ncthw_to_nthwc_patchify_bf16(
@@ -2045,11 +2066,11 @@ impl WanVaeEngine {
                 // When `t_lat == 1` (e.g. Qwen-Image 2D or single-frame decode), causal temporal caches are never read!
                 let use_dec_caches = t_lat > 1;
                 if use_dec_caches {
-                    self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                    self.start_caches(self.decoder.num_cache_slots, false);
                 }
                 let backend = Arc::clone(&self.backend);
                 let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_dec_caches {
-                    Some(&mut self.dec_caches[..])
+                    Some(&mut self.caches[..])
                 } else {
                     None
                 };
@@ -2068,7 +2089,7 @@ impl WanVaeEngine {
                 let z_frame_bytes = h_lat * w_lat * self.z_dim * 2;
                 let buf0 = s_base.add(off_buf_pool) as *mut c_void;
                 let buf1 = s_base.add(off_buf_pool + per_level_bytes) as *mut c_void;
-                let buf_stage_in = s_base.add(off_buf_pool + 2 * per_level_bytes) as *mut c_void;
+                let buf_stage_in = s_base.add(off_stage_in) as *mut c_void;
                 let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
                 let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
                 let im2col = s_base.add(off_im2col) as *mut c_void;
@@ -2227,7 +2248,8 @@ impl WanVaeEngine {
                         1,
                         stream,
                     );
-                    let dst_off = out_frame_cursor * h_dec * w_dec * dec_out_c * 2;
+                    let held_at = if streamed { 0 } else { out_frame_cursor };
+                    let dst_off = held_at * h_dec * w_dec * dec_out_c * 2;
                     Self::exec_cached_conv3d(
                         &backend,
                         &dec_hc,
@@ -2244,6 +2266,34 @@ impl WanVaeEngine {
                         &mut c_idx,
                         true,
                     )?;
+                    if let (true, Decoded::Host(out)) = (streamed, &mut decoded) {
+                        let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
+                        dk_wan_nthwc_unpatchify_to_ncthw(
+                            s_base.add(off_vid_nthwc) as *const c_void,
+                            s_base.add(off_out) as *mut c_void,
+                            1,
+                            self.image_channels as i32,
+                            cur_t as i32,
+                            h_dec as i32,
+                            w_dec as i32,
+                            p as i32,
+                            0,
+                            stream,
+                        );
+                        // The chunk is `[channels, cur_t, h_vid, w_vid]` and the video
+                        // `[channels, t_vid, h_vid, w_vid]`: each channel's frames go to
+                        // their place among that channel's.
+                        let plane = h_vid * w_vid;
+                        for channel in 0..self.image_channels {
+                            let frames = &mut video[(channel * t_vid + out_frame_cursor) * plane..]
+                                [..cur_t * plane];
+                            self.scratch.copy_to_host_async(
+                                off_out + channel * cur_t * plane * 4,
+                                bytemuck::cast_slice_mut(frames),
+                                stream,
+                            )?;
+                        }
+                    }
                     out_frame_cursor += cur_t;
                 }
             } else {
@@ -2254,7 +2304,7 @@ impl WanVaeEngine {
                     1 + (t_lat - 1).div_ceil(2)
                 };
                 if iter_count > 1 {
-                    self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                    self.start_caches(self.decoder.num_cache_slots, false);
                 }
                 let backend = Arc::clone(&self.backend);
                 let ops = match &self.decoder.stages {
@@ -2268,7 +2318,7 @@ impl WanVaeEngine {
                 let dec_hg = self.decoder.head_gamma_f32_off;
                 let dec_hc = self.decoder.head_conv.clone();
                 let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if iter_count > 1 {
-                    Some(&mut self.dec_caches[..])
+                    Some(&mut self.caches[..])
                 } else {
                     None
                 };
@@ -2391,7 +2441,17 @@ impl WanVaeEngine {
                 }
             }
 
+            if streamed {
+                continue;
+            }
             // Unpatchify `[1, t_vid, h_dec, w_dec, dec_out_c]` -> `[1, 3, t_vid, h_vid, w_vid]`.
+            let (out_bi_dev, out_code) = match &decoded {
+                Decoded::Device(out_dev, dtype) => {
+                    let batch_bytes = t_vid * out_frame_elems * dtype.byte_size();
+                    ((*out_dev as *mut u8).add(bi * batch_bytes) as *mut c_void, code(*dtype))
+                }
+                Decoded::Host(_) => (s_base.add(off_out) as *mut c_void, 0),
+            };
             dk_wan_nthwc_unpatchify_to_ncthw(
                 s_base.add(off_vid_nthwc) as *const c_void,
                 out_bi_dev,
@@ -2404,6 +2464,10 @@ impl WanVaeEngine {
                 out_code,
                 stream,
             );
+            if let Decoded::Host(out) = &mut decoded {
+                let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
+                self.scratch.copy_to_host_async(off_out, bytemuck::cast_slice_mut(video), stream)?;
+            }
         }
         Ok(())
     }
@@ -2425,7 +2489,7 @@ impl WanVaeEngine {
         let result = self.encode_inner(
             x_dev, in_dtype, out_mu_dev, out_dtype, b, t_vid_raw, h_vid, w_vid,
         );
-        self.scratch.leave_idle();
+        self.leave_idle();
         result
     }
 
@@ -2567,7 +2631,6 @@ impl WanVaeEngine {
         };
         let x_batch_bytes = self.image_channels * t_vid_raw * h_vid * w_vid * in_dtype.byte_size();
         let mu_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * out_dtype.byte_size();
-        let max_two_frame_cache_bytes = align(2 * peak_enc_hw_ch * 2);
 
         for bi in 0..b {
             let x_bi_dev = (x_dev as *const u8).add(bi * x_batch_bytes) as *const c_void;
@@ -2597,11 +2660,11 @@ impl WanVaeEngine {
             let is_wan22 = self.is_wan22;
             let z_dim = self.z_dim;
             if use_caches {
-                self.ensure_enc_caches(enc.num_cache_slots, max_two_frame_cache_bytes, !is_wan22)?;
+                self.start_caches(enc.num_cache_slots, !is_wan22);
             }
             let backend = Arc::clone(&self.backend);
             let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_caches {
-                Some(&mut self.enc_caches[..])
+                Some(&mut self.caches[..])
             } else {
                 None
             };
@@ -2934,34 +2997,46 @@ impl WanVaeEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<Vec<f32>> {
+        let [_, t_vid, h_vid, w_vid] = self.decoded_shape(t_lat, h_lat, w_lat);
+        let mut out = vec![0.0f32; b * self.image_channels * t_vid * h_vid * w_vid];
+        self.decode_host_into_f32(z_bcthw, b, t_lat, h_lat, w_lat, &mut out)?;
+        Ok(out)
+    }
+
+    /// The `[channels, frames, height, width]` a `[t_lat, h_lat, w_lat]` latent decodes to.
+    pub fn decoded_shape(&self, t_lat: usize, h_lat: usize, w_lat: usize) -> [usize; 4] {
+        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
+        let sp = self.spatial_scale_factor();
+        [self.image_channels, t_vid, h_lat * sp, w_lat * sp]
+    }
+
+    /// `decode_host_f32` into pixels the caller owns.
+    pub fn decode_host_into_f32(
+        &mut self,
+        z_bcthw: &[f32],
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
         let expected = b * self.z_dim * t_lat * h_lat * w_lat;
         if z_bcthw.len() != expected {
             bail!("z len {} != expected {}", z_bcthw.len(), expected);
         }
-        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
-        let sp = self.spatial_scale_factor();
-        let h_vid = h_lat * sp;
-        let w_vid = w_lat * sp;
-        let out_elems = b * self.image_channels * t_vid * h_vid * w_vid;
-
-        let stream = self.backend.compute_stream();
-        let z_vmm = VmmAllocation::alloc(&self.backend, (expected * 4).max(256))?;
-        z_vmm.copy_from_host_async(0, bytemuck::cast_slice(z_bcthw), stream)?;
-        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(256))?;
-        unsafe {
-            self.decode_device(
-                z_vmm.as_ptr(),
-                DType::F32,
-                out_vmm.ptr_offset(0),
-                DType::F32,
-                b,
-                t_lat,
-                h_lat,
-                w_lat,
-            )?;
+        let [channels, t_vid, h_vid, w_vid] = self.decoded_shape(t_lat, h_lat, w_lat);
+        let out_elems = b * channels * t_vid * h_vid * w_vid;
+        if out.len() != out_elems {
+            bail!("decoded pixels len {} != expected {}", out.len(), out_elems);
         }
-        self.backend.sync_compute()?;
-        out_vmm.download_vec::<f32>(0, out_elems)
+
+        let result = unsafe {
+            self.decode_inner(Latents::Host(z_bcthw), Decoded::Host(out), b, t_lat, h_lat, w_lat)
+        };
+        // The copies to `out` are queued behind the decode.
+        let finished = self.backend.sync_compute();
+        self.leave_idle();
+        result.and(finished)
     }
 
     /// Overlap-feathered 3D tiled decode (`tile = (tile_t, tile_h, tile_w)` in latent space,
@@ -3077,15 +3152,16 @@ impl WanVaeEngine {
         let w_lat = w_vid / sp;
         let out_elems = b * self.z_dim * t_lat * h_lat * w_lat;
 
+        // The pixels and the latent share one workspace for the call.
         let stream = self.backend.compute_stream();
-        let x_vmm = VmmAllocation::alloc(&self.backend, (expected * 4).max(256))?;
-        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcthw), stream)?;
-        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(256))?;
+        let off_out = (expected * 4).max(256).next_multiple_of(256);
+        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
+        io.copy_from_host_async(0, bytemuck::cast_slice(x_bcthw), stream)?;
         unsafe {
             self.encode_device(
-                x_vmm.as_ptr(),
+                io.as_ptr(),
                 DType::F32,
-                out_vmm.ptr_offset(0),
+                io.ptr_offset(off_out),
                 DType::F32,
                 b,
                 t_vid,
@@ -3094,7 +3170,7 @@ impl WanVaeEngine {
             )?;
         }
         self.backend.sync_compute()?;
-        out_vmm.download_vec::<f32>(0, out_elems)
+        io.download_vec::<f32>(off_out, out_elems)
     }
 
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
@@ -3119,14 +3195,10 @@ impl ParkableStage for WanVaeEngine {
     fn park_to_host(&mut self) -> Result<usize> {
         self.backend.sync_compute()?;
         let mut freed = self.scratch.release()?;
-        for c in self.dec_caches.drain(..) {
-            freed += c.mapped_bytes();
+        for slot in &mut self.caches {
+            slot.leave_idle();
+            freed += slot.memory.release()?;
         }
-        self.dec_cache_cap = 0;
-        for c in self.enc_caches.drain(..) {
-            freed += c.mapped_bytes();
-        }
-        self.enc_cache_cap = 0;
         freed += self.weights.park_to_pinned_host()?;
         Ok(freed)
     }

@@ -1504,6 +1504,18 @@ pub struct LinearSpec {
 }
 
 impl LinearSpec {
+    /// Multiplies FP8 weights as BF16 without rounding the activations to FP8, as ComfyUI
+    /// does unless its FP8 matrix option is on.
+    pub fn multiply_fp8_at_full_precision(&mut self) {
+        match &mut self.encoding {
+            LinearEncoding::Fp8E4M3 { full_precision_mm, .. } => *full_precision_mm = true,
+            LinearEncoding::MixedSiblings { parts } => parts
+                .iter_mut()
+                .for_each(|part| part.spec.multiply_fp8_at_full_precision()),
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn needs_quant_scratch(&self) -> bool {
         match &self.encoding {

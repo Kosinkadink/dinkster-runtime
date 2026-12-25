@@ -39,9 +39,12 @@
 //! grant is refused and reaches no memory.
 
 use crate::flux::{load_text_encoder, DkFluxTextEncoderHandle};
+use crate::qwen_image::{load_qwen_image_text_encoder, DkQwenImageTextEncoderHandle};
 use crate::host_admission::{
     admit, live_owners, AdmissionSpec, ConditioningStream, CopiedInputs, DkHostAdmission,
 };
+use crate::wan::{load_wan_text_encoder, DkWanTextEncoderHandle, TEXT_ALONE};
+use crate::wan_vae::{load_wan_video_vae, DkWanVideoVaeHandle};
 use crate::{
     cstr_to_str, into_handle, load_audio_vae, load_qwen3vl, load_vae, load_video_vae,
     resize_budget, set_err, DkBackendHandle, DkDiffusionHandle, DkMiniMaxAudioVaeHandle,
@@ -59,6 +62,7 @@ use dinkster_models::unified::{
     DiffusionConditioning, DiffusionFamilyKind, UniversalMultiGpuEngine,
 };
 use dinkster_models::unified::HostCopy;
+use dinkster_models::wan::samples_from_text_alone;
 use dinkster_nn::BlockStreamer;
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -461,6 +465,9 @@ impl Execution<UniversalMultiGpuEngine> {
 fn is_flux1_diffusion(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::Flux1Diffusion { .. })
 }
+fn is_qwen_image_diffusion(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::QwenImageDiffusion { .. })
+}
 fn is_h3_diffusion(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3Diffusion { .. })
 }
@@ -469,6 +476,9 @@ fn is_clip_text(weights: &WeightSpec) -> bool {
 }
 fn is_t5_text(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::T5Text { .. })
+}
+fn is_qwen25vl_text(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::Qwen25VlText { .. })
 }
 fn is_kl_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::AutoencoderKlDecoder { .. })
@@ -487,6 +497,12 @@ fn is_h3_video_decoder(weights: &WeightSpec) -> bool {
 }
 fn is_h3_audio_decoder(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3AudioDecoder { .. })
+}
+fn is_wan_diffusion(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::WanDiffusion { .. })
+}
+fn is_wan_video_decoder(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::WanVideoDecoder { .. })
 }
 
 /// A managed call's spec, read once: everything its admission reads, and the latent the
@@ -748,6 +764,52 @@ pub unsafe extern "C" fn dk_managed_flux_sampler_create(
     ))
 }
 
+/// Opens a Qwen-Image checkpoint under a grant that declared `checkpoint` as
+/// `qwen_image.diffusion`, on devices assigned to it. The handle is a diffusion handle:
+/// the `dk_diffusion_*` and `dk_mgpu_diffusion_engine_destroy` exports apply.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_sampler_create(
+    grant: u64,
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    checkpoint: *const c_char,
+) -> *mut DkDiffusionHandle {
+    into_handle(diffusion(
+        grant,
+        granted_backends(handles, count),
+        cstr_to_str(checkpoint),
+        Vec::new(),
+        DiffusionFamilyKind::QwenImage,
+        "Qwen-Image diffusion weights",
+        is_qwen_image_diffusion,
+        |_| Ok(()),
+    ))
+}
+
+/// `dk_wan_sampler_create` under a grant that declared `checkpoint` as `wan.diffusion`,
+/// on devices assigned to it.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_wan_sampler_create(
+    grant: u64,
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    checkpoint: *const c_char,
+) -> *mut DkDiffusionHandle {
+    into_handle(diffusion(
+        grant,
+        granted_backends(handles, count),
+        cstr_to_str(checkpoint),
+        Vec::new(),
+        DiffusionFamilyKind::Wan,
+        "Wan diffusion weights",
+        is_wan_diffusion,
+        |path| {
+            ensure!(samples_from_text_alone(path)?, TEXT_ALONE);
+            Ok(())
+        },
+    ))
+}
+
 /// `dk_mgpu_diffusion_engine_create_with_adapters` under a grant that declared
 /// `checkpoint` as `minimax_h3.diffusion` with every file in `adapters`, on devices
 /// assigned to it.
@@ -850,6 +912,22 @@ pub unsafe extern "C" fn dk_managed_flux_text_encoder_create(
     )
 }
 
+/// Opens the Qwen2.5-VL language model a Qwen-Image prompt is encoded with, under a
+/// grant that declared `checkpoint` as `qwen25_vl.text`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_create(
+    grant: u64,
+    backend: *const DkBackendHandle,
+    checkpoint: *const c_char,
+) -> *mut DkQwenImageTextEncoderHandle {
+    stage(
+        grant,
+        backend,
+        vec![("a Qwen2.5-VL text encoder", checkpoint, is_qwen25vl_text as Kind)],
+        |backend, paths, keep| load_qwen_image_text_encoder(backend, paths[0], keep),
+    )
+}
+
 /// `dk_vae_engine_create` under a grant that declared `checkpoint` as
 /// `autoencoder_kl.decoder`.
 #[no_mangle]
@@ -931,6 +1009,37 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_create(
     )
 }
 
+/// `dk_wan_text_encoder_create` under a grant that declared `checkpoint` as `t5.text`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_wan_text_encoder_create(
+    grant: u64,
+    backend: *const DkBackendHandle,
+    checkpoint: *const c_char,
+) -> *mut DkWanTextEncoderHandle {
+    stage(
+        grant,
+        backend,
+        vec![("a UMT5 text encoder", checkpoint, is_t5_text as Kind)],
+        |backend, paths, keep| load_wan_text_encoder(backend, paths[0], keep),
+    )
+}
+
+/// `dk_wan_video_vae_create` under a grant that declared `checkpoint` as
+/// `wan.video_decoder`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_wan_video_vae_create(
+    grant: u64,
+    backend: *const DkBackendHandle,
+    checkpoint: *const c_char,
+) -> *mut DkWanVideoVaeHandle {
+    stage(
+        grant,
+        backend,
+        vec![("a Wan video decoder", checkpoint, is_wan_video_decoder as Kind)],
+        |backend, paths, keep| load_wan_video_vae(backend, paths[0], keep),
+    )
+}
+
 unsafe fn bind<T>(grant: u64, execution: Option<&Execution<T>>) -> i32 {
     status((|| {
         let execution = execution.context("Null model handle")?;
@@ -970,6 +1079,14 @@ pub unsafe extern "C" fn dk_managed_flux_text_encoder_bind(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_bind(
+    grant: u64,
+    handle: *mut DkQwenImageTextEncoderHandle,
+) -> i32 {
+    bind(grant, handle.as_ref().map(|handle| &handle.execution))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_managed_vae_engine_bind(grant: u64, handle: *mut DkVaeEngineHandle) -> i32 {
     bind(grant, handle.as_ref().map(|handle| &handle.execution))
 }
@@ -986,6 +1103,22 @@ pub unsafe extern "C" fn dk_managed_qwen3vl_encoder_bind(
 pub unsafe extern "C" fn dk_managed_minimax_video_vae_bind(
     grant: u64,
     handle: *mut DkMiniMaxVideoVaeHandle,
+) -> i32 {
+    bind(grant, handle.as_ref().map(|handle| &handle.execution))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_wan_text_encoder_bind(
+    grant: u64,
+    handle: *mut DkWanTextEncoderHandle,
+) -> i32 {
+    bind(grant, handle.as_ref().map(|handle| &handle.execution))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_wan_video_vae_bind(
+    grant: u64,
+    handle: *mut DkWanVideoVaeHandle,
 ) -> i32 {
     bind(grant, handle.as_ref().map(|handle| &handle.execution))
 }
