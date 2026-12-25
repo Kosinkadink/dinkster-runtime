@@ -3524,7 +3524,10 @@ mod tests {
         let start = copied();
         assert_eq!(staged(0, 0, len), blocks[0]);
         assert_eq!((copied() - start, packs_run()), (in_file, 4));
-        assert_eq!(host.held_host_bytes(), held + next_pack);
+        // The copy counts as the buffer the block was read into does, which each system
+        // maps in units of its own.
+        let copy = AccountedHostBuffer::for_repack(len).unwrap().accounted_bytes();
+        assert_eq!(host.held_host_bytes(), held + copy);
         reuse_staging();
         assert_eq!(staged(0, 0, len), blocks[0]);
         assert_eq!((copied() - start, packs_run()), (in_file, 4));
