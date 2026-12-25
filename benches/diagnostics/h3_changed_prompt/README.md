@@ -13,9 +13,10 @@ same pins and the same isolated installation as the comparison:
 
 1. Does the job give the same output as the first job of a fresh server? Yes, on both
    systems, byte for byte. Nothing carried over from the first job.
-2. Is the difference from stock particular to this machine's placement? No. The retained
-   X570 series (24 GiB card, other placement, runtime fd7ee93) differs from stock in the
-   same way.
+2. Is the difference from stock particular to this machine's placement? Not isolated.
+   The retained X570 series differs from stock in the same way, but it differs from this
+   run in GPU, placement, runtime, nodes and engine revisions and stock's Torch at once.
+   No run here used the same build under another placement.
 3. At which stage does Dinkster first leave stock? At the diffusion model's prediction
    in step 0, from bit-identical noise and sigma and, in the control, the same text rows.
 
@@ -82,7 +83,11 @@ Fresh against warm, MP4 sha256:
 | stock ComfyUI | `e134aef43c8d80d7fd28e6d414b557fd89db1383e5953e3d39595095c561e48a` | the same |
 
 Across machines, second job, median frame PSNR and waveform correlation
-(`results/machines-job1.json`; X570 videos from its retained series `cmp5`, run `s1`):
+(`results/machines-job1.json`; X570 videos from its retained series `cmp5`, run `s1`).
+This comparison is indirect: X570 ran an RTX 4090 that cannot hold the model whole,
+runtime fd7ee93 (307 commits before 0abbbd4d), engine 26305428 and stock on Torch
+2.14.1, against an RTX PRO 6000 with the model resident, engine a1ff09e0 and stock on
+Torch 2.15.0 here. Stock ComfyUI and the diffusion checkpoint are the same on both.
 
 | pair | PSNR | correlation |
 | --- | --- | --- |
@@ -122,3 +127,37 @@ falls.
 The analysis stopped at the first material mismatch. The decoders were not compared
 from a common latent, and what inside the diffusion model causes the step 0 difference
 was not measured.
+
+## Weight precision in the two loaders
+
+From source and retained records only; nothing was run for it. comfy-vibe-station#2374
+comment 7939770027 found for seed 1064 at runtime 82adde6 that stock's loader rounds the
+checkpoint's float32 time embedder, patch projections and output heads to BF16 while the
+runtime uses them as stored. That difference is still present in both loaders of this
+run:
+
+- The checkpoint (sha256 `7ad4c73e...96a5`, the file X570 used) stores
+  `time_embedder.proj_in`, `time_embedder.proj_out`, `video_patch_proj`,
+  `audio_patch_proj`, `final_layer.video_out` and `final_layer.audio_out`, weights and
+  biases, as F32 with no quantization entry.
+- Stock 3c786618: `comfy/ldm/minimax/model.py` asks for float32 on these layers (lines
+  346, 349, 541, 543, 549). With a quantized checkpoint `pick_operations` returns the
+  mixed precision operations (`comfy/ops.py` 2011 to 2016), whose Linear takes the
+  compute type whatever was asked (1577) and casts an unquantized weight to it on load
+  (1400). The stock log of these runs says `Using mixed precision operations` and
+  `model weight dtype torch.bfloat16, manual cast: torch.bfloat16`. This is by source
+  and log; it was shown by bits on X570 only.
+- Runtime 0abbbd4d: `fill_rows` in `crates/dinkster-models/src/minimax_h3.rs` reads the
+  time embedder with `read_f32_vec` and evaluates both layers on the host in float32
+  (lines 1941 to 1975), textually identical at 82adde6, 26d7118, 7bdc31f, fd7ee93 and
+  0abbbd4d. `pack_head` packs the patch projections and output heads as `DType::F32`
+  (2926 to 2935), and `effective_unquantized_dtype` in `crates/dinkster-nn/src/lib.rs`
+  (1741 to 1754, identical at 82adde6 and 0abbbd4d) keeps a weight stored as F32 in F32
+  in a mixed checkpoint.
+
+Whether this accounts for the step 0 difference of seed 1065 was not measured. On seed
+1064, one step with only the diffusion model routed, rounding those weights moved the
+runtime's first velocity from 8.8 percent video and 3.2 percent audio to 2.2 and 2.1
+percent of stock's. The step 0 distance here is larger than seed 1064's in the full run
+(10.1 and 17.3 percent), and the other differences that comment records were not
+rechecked against these revisions.
