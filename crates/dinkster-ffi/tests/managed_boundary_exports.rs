@@ -938,8 +938,8 @@ fn every_stage_python_loads_by_name_has_both_exports_or_is_listed_as_under_a_gra
 
 /// What the bridge does with one load: `python3` constructs the handle of each stage
 /// below over a library that records every name looked up on it and has none of them.
-/// One line a load: the stage, whether it was given a grant, the names looked up, and
-/// what was raised.
+/// One line a load: the stage, the class of its handle, whether it was given a grant,
+/// the names looked up, and what was raised.
 const LOADS_OVER_A_RECORDING_LIBRARY: &str = r#"
 import sys
 from types import SimpleNamespace
@@ -960,30 +960,34 @@ for module in (qwen_image, wan):
     module._ffi = lambda: Library()
 backend = SimpleNamespace(_handle=1)
 loads = {
-    "qwen_image_text_encoder": lambda grant: qwen_image.DinksterQwenImageTextEncoder(
-        backend, "w.safetensors", grant=grant
+    "qwen_image_text_encoder": (
+        qwen_image.DinksterQwenImageTextEncoder,
+        lambda made, grant: made(backend, "w.safetensors", grant=grant),
     ),
-    "qwen_image_sampler": lambda grant: qwen_image.DinksterQwenImageSampler(
-        "w.safetensors", backends=(backend,), grant=grant
+    "qwen_image_sampler": (
+        qwen_image.DinksterQwenImageSampler,
+        lambda made, grant: made("w.safetensors", backends=(backend,), grant=grant),
     ),
-    "wan_text_encoder": lambda grant: wan.DinksterWanTextEncoder(
-        backend, "w.safetensors", grant=grant
+    "wan_text_encoder": (
+        wan.DinksterWanTextEncoder,
+        lambda made, grant: made(backend, "w.safetensors", grant=grant),
     ),
 }
-for stage, load in loads.items():
+for stage, (made, load) in loads.items():
     for grant in (None, SimpleNamespace(number=7)):
         looked.clear()
         try:
-            load(grant)
+            load(made, grant)
             said = "loaded"
         except Exception as error:
             said = f"{type(error).__name__}: {error}"
         granted = "no grant" if grant is None else "a grant"
-        print("\t".join([stage, granted, ",".join(looked), " ".join(said.split())]))
+        fields = [stage, made.__name__, granted, ",".join(looked), " ".join(said.split())]
+        print("\t".join(fields))
 "#;
 
 /// The lines `LOADS_OVER_A_RECORDING_LIBRARY` prints for the bridge under `root`.
-fn loads_over_a_recording_library(root: &Path) -> Vec<[String; 4]> {
+fn loads_over_a_recording_library(root: &Path) -> Vec<[String; 5]> {
     let python = std::process::Command::new("python3")
         .args(["-c", LOADS_OVER_A_RECORDING_LIBRARY])
         .env("PYTHONPATH", root.join("python"))
@@ -999,29 +1003,29 @@ fn loads_over_a_recording_library(root: &Path) -> Vec<[String; 4]> {
         .lines()
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
-            assert_eq!(fields.len(), 4, "{line}");
-            [fields[0], fields[1], fields[2], fields[3]].map(String::from)
+            assert_eq!(fields.len(), 5, "{line}");
+            [fields[0], fields[1], fields[2], fields[3], fields[4]].map(String::from)
         })
         .collect()
 }
 
 /// Ruled on issue 2374: a stage that loads under a grant alone refuses a caller with no
 /// grant by name, before any export is looked up for it. The bridge is run, not read:
-/// with no grant each such stage raises a `RuntimeError` that names the grant and looks
-/// up nothing, where today's lookup of an export that does not exist ends in an
-/// `AttributeError`. Under a grant the same handle goes on to its managed load, and a
+/// with no grant each such stage raises a `RuntimeError` that names the class the
+/// caller constructed and the grant it lacks, and looks up nothing. A lookup of an
+/// export that does not exist would end in an `AttributeError` naming a symbol instead. Under a grant the same handle goes on to its managed load, and a
 /// stage that has a load without a grant goes on to that one, so the refusal is of this
 /// caller and no other. Every stage the list names is called here.
 #[test]
 fn a_stage_that_loads_under_a_grant_alone_refuses_a_caller_with_no_grant_by_name() {
     let root = workspace();
     let loads = loads_over_a_recording_library(&root);
-    let said = |stage: &str, granted: &str| -> (String, String) {
+    let said = |stage: &str, granted: &str| -> (String, String, String) {
         let load = loads
             .iter()
-            .find(|load| load[0] == stage && load[1] == granted)
+            .find(|load| load[0] == stage && load[2] == granted)
             .unwrap_or_else(|| panic!("{stage} with {granted} was not called"));
-        (load[2].clone(), load[3].clone())
+        (load[3].clone(), load[4].clone(), load[1].clone())
     };
     // The recording library is what the bridge reaches: a load goes as far as the
     // export it would call.
@@ -1045,7 +1049,7 @@ fn a_stage_that_loads_under_a_grant_alone_refuses_a_caller_with_no_grant_by_name
             format!("dk_managed_{stage}_create"),
             "{stage} under a grant"
         );
-        let (looked_up, raised) = said(stage, "no grant");
+        let (looked_up, raised, class) = said(stage, "no grant");
         if !looked_up.is_empty() {
             findings.push(format!(
                 "{stage} looked up {looked_up} for a caller with no grant"
@@ -1054,6 +1058,10 @@ fn a_stage_that_loads_under_a_grant_alone_refuses_a_caller_with_no_grant_by_name
         if !(raised.starts_with("RuntimeError: ") && raised.contains("grant")) {
             findings.push(format!(
                 "{stage} did not refuse a caller with no grant by name: {raised}"
+            ));
+        } else if !raised.contains(&class) {
+            findings.push(format!(
+                "{stage} refused a caller with no grant without naming {class}: {raised}"
             ));
         }
     }

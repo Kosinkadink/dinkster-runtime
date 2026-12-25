@@ -2691,6 +2691,279 @@ fn a_park_kept_from_a_parked_stage_is_reported() {
     );
 }
 
+/// The methods a stage is parked by outside the stores: `ParkableStage::park_to_host`,
+/// and `AtRest::park` for a stage a handle keeps.
+const PARKS_OF_A_STAGE: &[&str] = &[PARK_OF_A_STAGE, "park"];
+
+/// The crates that build stages over the stores of weights.
+const STAGES_OVER_THE_STORES: &[&str] = &["crates/dinkster-models", "crates/dinkster-ffi"];
+
+/// What the park of a stage does outside the stores, by kind, with the names it calls
+/// for it. Its weights leave the device only by the first kind, where the stores ask
+/// whether a copy to the host would be counted (`PATHS_OFF_A_DEVICE`). A name is listed
+/// for what the parks that call it do with it today.
+const WHAT_A_STAGES_PARK_CALLS: &[(&str, &[&str])] = &[
+    (
+        "parks a store of weights, or a stage it holds, which asks on its way off the device",
+        &["park_to_pinned_host", "park", "park_to_host"],
+    ),
+    (
+        "gives device memory back with nothing copied: scratch, caches and workspaces",
+        &[
+            "release",
+            "unmap",
+            "take",
+            "clear",
+            "leave_idle",
+            "invalidate_graphs",
+        ],
+    ),
+    (
+        "waits for the device to finish what it was given",
+        &["sync_compute", "sync_all"],
+    ),
+    (
+        "counts the device memory it gave back",
+        &["mapped_bytes", "mapped_vmm_bytes"],
+    ),
+    (
+        "walks its parts or reads a field",
+        &["iter_mut", "chain", "as_mut", "map_or", "as_path"],
+    ),
+];
+
+/// Files the rule has to find a park in, by whose it is: the stages the acceptance tests
+/// park beside an open call, and the stages of the Flux, Wan and Qwen-Image ports. They
+/// are read by the same rule because they are parked by the same stores.
+const STAGES_WHOSE_PARK_IS_READ: &[(&str, &str)] = &[
+    (
+        "crates/dinkster-models/src/autoencoder_kl.rs",
+        "the decoder the acceptance tests park",
+    ),
+    (
+        "crates/dinkster-models/src/text_encoders.rs",
+        "the CLIP encoder the acceptance tests park, and the T5 encoder of Flux and Wan",
+    ),
+    ("crates/dinkster-models/src/flux.rs", "the Flux sampler"),
+    ("crates/dinkster-models/src/wan.rs", "the Wan sampler"),
+    ("crates/dinkster-models/src/wan_vae.rs", "the Wan VAE"),
+    (
+        "crates/dinkster-models/src/qwen_image.rs",
+        "the Qwen-Image sampler",
+    ),
+    (
+        "crates/dinkster-models/src/qwen_image_text.rs",
+        "the Qwen-Image text encoder",
+    ),
+    (
+        "crates/dinkster-models/src/qwen3_vl.rs",
+        "the language model the Qwen-Image text encoder parks",
+    ),
+    (
+        "crates/dinkster-ffi/src/wan.rs",
+        "the Wan text encoder as its handle keeps it",
+    ),
+    (
+        "crates/dinkster-models/src/unified/video_unet_av.rs",
+        "the Wan sampler with its control models, as a rank parks it",
+    ),
+    (
+        "crates/dinkster-models/src/unified/image_dit.rs",
+        "the Flux and Qwen-Image samplers with their control models, as a rank parks them",
+    ),
+];
+
+/// Words that stand before a parenthesis without calling anything.
+const NOT_A_CALL: &[&str] = &[
+    "let", "if", "match", "while", "for", "in", "return", "mut", "ref", "move", "as", "else",
+];
+
+/// Every name `body` calls, as a function or as a method. A type or a variant, which
+/// starts with a capital, is not one.
+fn every_call(body: &str) -> BTreeSet<&str> {
+    let bytes = body.as_bytes();
+    let mut names = BTreeSet::new();
+    let mut j = 0;
+    while j < bytes.len() {
+        if !is_ident(bytes[j]) {
+            j += 1;
+            continue;
+        }
+        let name = ident_at(body, j);
+        let after = skip_space(bytes, j + name.len());
+        let lower = bytes[j].is_ascii_lowercase() || bytes[j] == b'_';
+        if lower && bytes.get(after) == Some(&b'(') && !NOT_A_CALL.contains(&name) {
+            names.insert(name);
+        }
+        j += name.len();
+    }
+    names
+}
+
+/// The parks of stages in `text`, the production text of a file: the method's name and
+/// every name it calls.
+fn parks_of_stages(text: &str) -> Vec<(&str, BTreeSet<&str>)> {
+    functions(text)
+        .into_iter()
+        .filter(|(name, _)| PARKS_OF_A_STAGE.contains(name))
+        .map(|(name, body)| (name, every_call(body)))
+        .collect()
+}
+
+/// The calls the parks of stages in `text`, the production text of `file`, make that
+/// `does` lists under no kind.
+fn park_calls_of_no_listed_kind(file: &str, text: &str, does: &[(&str, &[&str])]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (park, calls) in parks_of_stages(text) {
+        for call in calls {
+            if !does.iter().any(|(_, names)| names.contains(&call)) {
+                wrong.push(format!(
+                    "`{park}` in {file} calls `{call}`, which is listed as nothing the park of \
+                     a stage does"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// Whether a park takes host memory no admission counted is asked in the stores, on the
+/// paths weights leave a device through. A stage reaches those paths by parking its
+/// stores, so a control that parks one stage beside an open call holds for every stage
+/// whose own park adds only what copies nothing: scratch and caches given back, a wait
+/// for the device, a count. A stage that copied its weights off the device itself, or
+/// by a function of its own, would be seen by none of the checks in the stores. Every
+/// call the park of a stage makes is therefore of a listed kind, in the crates that
+/// build stages over the stores, and anything else is reported to be judged. A
+/// diagnostic: it reads names, and a listed name that came to mean something else would
+/// pass. What a park takes beside an open call is seen by calling it.
+#[test]
+fn a_stage_takes_its_weights_off_a_device_only_by_parking_its_stores() {
+    let root = workspace();
+    let mut wrong = Vec::new();
+    let mut read = BTreeSet::new();
+    let mut made = BTreeSet::new();
+    for krate in STAGES_OVER_THE_STORES {
+        for file in production_files(&root, krate) {
+            let parks = parks_of_stages(&file.text);
+            if parks.is_empty() {
+                continue;
+            }
+            made.extend(
+                parks
+                    .iter()
+                    .flat_map(|(_, calls)| calls.iter().map(|call| call.to_string())),
+            );
+            wrong.extend(park_calls_of_no_listed_kind(
+                &file.path,
+                &file.text,
+                WHAT_A_STAGES_PARK_CALLS,
+            ));
+            read.insert(file.path);
+        }
+    }
+    for (file, whose) in STAGES_WHOSE_PARK_IS_READ {
+        if !read.contains(*file) {
+            wrong.push(format!("the rule read no park in {file}, of {whose}"));
+        }
+    }
+    // A name no park calls any more would stay a permission nobody judged.
+    for (kind, names) in WHAT_A_STAGES_PARK_CALLS {
+        for name in *names {
+            if !made.contains(*name) {
+                wrong.push(format!(
+                    "`{name}` is listed for the park of a stage ({kind}) and no park calls it"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} found:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const PARKS_THAT_MOVE_WEIGHTS: &str = r#"
+    impl ParkableStage for ThroughItsStores {
+        fn park_to_host(&mut self) -> Result<usize> {
+            self.backend.sync_compute()?;
+            let mut freed = self.scratch.release()?;
+            if let Some(window) = self.window.take() {
+                freed += window.mapped_bytes();
+            }
+            for (_, part) in self.parts.iter_mut() {
+                freed += part.park_to_host()?;
+            }
+            freed += self.weights.park_to_pinned_host()?;
+            self.parked = true;
+            Ok(freed)
+        }
+    }
+    impl AtRest for ThroughItsStores {
+        fn park(&mut self) -> Result<usize> {
+            self.park_to_host()
+        }
+    }
+    impl ParkableStage for CopiesItself {
+        fn park_to_host(&mut self) -> Result<usize> {
+            let mut host = vec![0u8; self.weights.len_bytes()];
+            self.weights.copy_to_host(&mut host)?;
+            self.host = Some(host);
+            Ok(self.weights.unmap())
+        }
+    }
+    impl ParkableStage for ByAFunctionOfItsOwn {
+        fn park_to_host(&mut self) -> Result<usize> {
+            let freed = self.scratch.release()?;
+            Ok(freed + self.keep_on_the_host()?)
+        }
+    }
+    impl AtRest for KeptByItsHandle {
+        fn park(&mut self) -> Result<usize> {
+            save_weights(&self.backend, &mut self.blocks)
+        }
+    }
+    impl ByAFunctionOfItsOwn {
+        fn keep_on_the_host(&mut self) -> Result<usize> {
+            self.weights.copy_to_host(&mut self.host)?;
+            Ok(self.weights.unmap())
+        }
+    }
+"#;
+
+#[test]
+fn a_park_that_moves_weights_by_a_way_of_its_own_is_reported() {
+    let file = "crates/dinkster-models/src/new_stage.rs";
+    let text = production_text(PARKS_THAT_MOVE_WEIGHTS);
+    let nothing = "which is listed as nothing the park of a stage does";
+    assert_eq!(
+        park_calls_of_no_listed_kind(file, &text, WHAT_A_STAGES_PARK_CALLS),
+        [
+            format!("`park_to_host` in {file} calls `copy_to_host`, {nothing}"),
+            format!("`park_to_host` in {file} calls `len_bytes`, {nothing}"),
+            format!("`park_to_host` in {file} calls `keep_on_the_host`, {nothing}"),
+            format!("`park` in {file} calls `save_weights`, {nothing}"),
+        ]
+    );
+    // A function that is no park is not read by this rule, whatever it copies.
+    let parks: Vec<&str> = parks_of_stages(&text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        parks,
+        [
+            "park_to_host",
+            "park",
+            "park_to_host",
+            "park_to_host",
+            "park"
+        ]
+    );
+}
+
 /// The census sorts an export by what its body spells. A spelling the runtime no longer
 /// uses sorts nothing, and a list that keeps it reads as if it still did, so each one
 /// is found in the production text of the ports.
