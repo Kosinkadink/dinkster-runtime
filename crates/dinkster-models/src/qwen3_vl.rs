@@ -15,8 +15,8 @@ use dinkster_nn::{
     estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp, prewarm_linear_row_tp,
     linear_f32_acts_scratch_bytes, linear_runs_over_f32_activations, p2p_handoff_bf16_activation,
     pack_combined_linears, pack_combined_linears_sharded, pack_linear_sharded, prewarm_linear,
-    BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearShardMode, LinearSpec,
-    TpShardConfig,
+    BlobSink, BlockStreamer, ExecutionContext, LinearEncoding, LinearScratch, LinearShardMode,
+    LinearSpec, TpShardConfig,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::{bf16, f16};
@@ -75,6 +75,9 @@ pub struct QwenEncoderArch {
     pub head_dim: usize,
     pub has_qk_norm: bool,
     pub rope_theta: f32,
+    /// Multiply FP8 weights as BF16 without rounding the activations to FP8, as ComfyUI
+    /// does unless its FP8 matrix option is on.
+    pub full_precision_fp8: bool,
 }
 
 impl QwenEncoderArch {
@@ -134,7 +137,18 @@ impl QwenEncoderArch {
             head_dim,
             has_qk_norm,
             rope_theta,
+            full_precision_fp8: false,
         })
+    }
+}
+
+fn multiply_fp8_at_full_precision(spec: &mut LinearSpec) {
+    match &mut spec.encoding {
+        LinearEncoding::Fp8E4M3 { full_precision_mm, .. } => *full_precision_mm = true,
+        LinearEncoding::MixedSiblings { parts } => parts
+            .iter_mut()
+            .for_each(|part| multiply_fp8_at_full_precision(&mut part.spec)),
+        _ => {}
     }
 }
 
@@ -498,7 +512,7 @@ fn pack_qwen_block_sharded(
         b,
     )?;
 
-    Ok(QwenBlockSpec {
+    let mut spec = QwenBlockSpec {
         in_norm_off,
         post_norm_off,
         q_norm_off,
@@ -507,7 +521,13 @@ fn pack_qwen_block_sharded(
         o_proj,
         gate_up,
         down_proj,
-    })
+    };
+    if arch.full_precision_fp8 {
+        for linear in [&mut spec.qkv, &mut spec.o_proj, &mut spec.gate_up, &mut spec.down_proj] {
+            multiply_fp8_at_full_precision(linear);
+        }
+    }
+    Ok(spec)
 }
 
 fn pack_qwen_block(
@@ -1021,10 +1041,28 @@ impl Qwen3VlEncoder {
     }
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_with(backend, ckpt_path, false)
+    }
+
+    /// Loads the encoder to multiply any FP8 weights it has at full precision
+    /// (`QwenEncoderArch::full_precision_fp8`).
+    pub fn load_full_precision(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::load_with(backend, ckpt_path, true)
+    }
+
+    fn load_with(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        full_precision_fp8: bool,
+    ) -> Result<Self> {
         backend.bind_thread();
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_buf)?;
-        let arch = QwenEncoderArch::detect(&st)?;
+        let mut arch = QwenEncoderArch::detect(&st)?;
+        arch.full_precision_fp8 = full_precision_fp8;
         let num_layers = arch.num_layers;
         let block_caps = estimate_qwen_block_caps(&st, &arch)?;
         let arch_for_pack = arch.clone();
