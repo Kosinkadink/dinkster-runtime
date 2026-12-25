@@ -15,7 +15,7 @@ same pins and the same isolated installation as the comparison:
    systems, byte for byte. Nothing carried over from the first job.
 2. Is the difference from stock particular to this machine's placement? Not isolated.
    The retained X570 series differs from stock in the same way, but it differs from this
-   run in GPU, placement, runtime, nodes and engine revisions and stock's Torch at once.
+   run in GPU, placement, runtime and engine revisions and stock's Torch at once.
    No run here used the same build under another placement.
 3. At which stage does Dinkster first leave stock? At the diffusion model's prediction
    in step 0, from bit-identical noise and sigma and, in the control, the same text rows.
