@@ -1,0 +1,8 @@
+{
+ "template_commit": "accb2837ce072976c1b169c556838dc82c7d1db8",
+ "template_path": "benches/comfy_server/workflows/minimax_h3_whole_workflow.json",
+ "template_sha256": "855f597a70240a85fd3343d3d28df9c106798a1025f058e578bfc0d709f8ecd5",
+ "api_sha256": "519443772fca05ceef967689a5248928c75075f366766703028978ce0d6bcc48",
+ "exporter": "prepare_workload.py: prompt graph of the template with these literals set: unet.unet_name: 'ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors' -> 'minimax_h3_fl2va_int8_convrot.safetensors'; clip.clip_name: 'ComfyUI2/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors' -> 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'; video_vae.vae_name: 'minimax_h3_video_vae_fp16.safetensors' -> 'minimax_h3_video_vae_int8_convrot.safetensors'; noise.noise_seed: 1 -> 1064; then cond.prompt set to the series' changed text",
+ "native_jobs_sha256": "2f5c7327b89959646451c6bd5813ae7e44c90b8564f7ffcedece981b39a6e630"
+}

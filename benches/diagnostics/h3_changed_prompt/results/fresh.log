@@ -1,0 +1,26 @@
+claimed CUDA_VISIBLE_DEVICES=GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d
+2026-12-25T21:12:28Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       14104      342230          27      163382      501455
+Swap:           8191           0        8191
+2026-12-25T21:12:28Z start native-fresh
+2026-12-25T21:15:00Z end native-fresh rc=0
+936340fe9c213eb743843c43c0fb88dbb29e373ef7a751012dda7d2ebf6f8cf2  /mnt/data2/agent-lanes/shared-rank-planning-2374-20261224T1031Z/roomy/fidelity/runs/native-fresh/outputs/0/benchmark-output/x570-h3-1_00004.mp4
+2026-12-25T21:15:00Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       12040      343607          27      164069      503520
+Swap:           8191           0        8191
+2026-12-25T21:15:30Z start stock-fresh
+2026-12-25T21:18:27Z end stock-fresh rc=0
+e134aef43c8d80d7fd28e6d414b557fd89db1383e5953e3d39595095c561e48a  /mnt/data2/agent-lanes/shared-rank-planning-2374-20261224T1031Z/roomy/fidelity/runs/stock-fresh/outputs/0/minimax_h3_00001_.mp4
+2026-12-25T21:18:27Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       11884      343719          27      164113      503676
+Swap:           8191           0        8191
+2026-12-25T21:18:57Z DONE

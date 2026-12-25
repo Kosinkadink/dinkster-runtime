@@ -1,0 +1,17 @@
+{
+ "shape": [
+  265,
+  5120
+ ],
+ "dtype": "float32 little-endian, every value BF16-representable",
+ "bytes": 5427200,
+ "sha256_injected": "56e713203489e5d7fa9cdb07526e636c6c0f5ec0b09090931f710ad2aff71097",
+ "sha256_stock_recorded_f32": "7d227a0161348db136fee4079a2eb279d20b88da89c84ffdf1f4953b45762221",
+ "sha256_native_fid1_encoder_output": "491a592d49bfb6c1362a821e0354d5acaa997023f8a112323b03f7402cad2379",
+ "torch_and_integer_rounding_bit_identical": true,
+ "relative_rms_injected_vs_stock_recorded": 0.001877995501984457,
+ "relative_rms_injected_vs_native": 0.029329747637032774,
+ "values_changed_by_rounding_fraction": 0.9999447228773585,
+ "torch": "2.15.0+cu132",
+ "numpy": "2.5.5"
+}

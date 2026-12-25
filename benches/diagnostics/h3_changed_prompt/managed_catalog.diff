@@ -1,0 +1,8 @@
+5a6,12
+> # Lane-only fidelity capture: observes return values, changes none (see the module).
+> from . import _lane_fidelity_tap
+> _lane_fidelity_tap.install()
+> # Lane-only control: does nothing unless the worker's temporary directory holds
+> # lane-h3-inject; then it replaces the text encoder's output, fail closed (see the module).
+> from . import _lane_conditioning_control
+> _lane_conditioning_control.install()

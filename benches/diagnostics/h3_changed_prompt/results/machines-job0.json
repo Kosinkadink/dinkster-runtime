@@ -1,0 +1,84 @@
+{
+ "cuts": {
+  "ripper-stock": [
+   1,
+   2,
+   27
+  ],
+  "ripper-dinkster": [
+   1,
+   2,
+   27
+  ],
+  "x570-stock": [
+   1,
+   27
+  ],
+  "x570-dinkster": [
+   1,
+   2,
+   10,
+   27
+  ]
+ },
+ "pairs": {
+  "ripper-stock | ripper-dinkster": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 19.4,
+   "frame_psnr_db_least": 10.4,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.972
+  },
+  "ripper-stock | x570-stock": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 21.1,
+   "frame_psnr_db_least": 14.0,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.87
+  },
+  "ripper-stock | x570-dinkster": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 18.6,
+   "frame_psnr_db_least": 10.6,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.961
+  },
+  "ripper-dinkster | x570-stock": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 18.6,
+   "frame_psnr_db_least": 10.7,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.868
+  },
+  "ripper-dinkster | x570-dinkster": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 22.5,
+   "frame_psnr_db_least": 20.3,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.994
+  },
+  "x570-stock | x570-dinkster": {
+   "identical_frames": false,
+   "frame_psnr_db_median": 18.1,
+   "frame_psnr_db_least": 10.7,
+   "frames_below_8_db": [],
+   "wave_correlation": 0.858
+  }
+ },
+ "sheet_rows": [
+  "ripper-stock",
+  "ripper-dinkster",
+  "x570-stock",
+  "x570-dinkster"
+ ],
+ "sheet_frames": [
+  0,
+  8,
+  16,
+  24,
+  31,
+  39,
+  47,
+  55
+ ]
+}
