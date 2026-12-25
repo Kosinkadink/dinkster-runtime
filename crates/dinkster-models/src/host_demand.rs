@@ -16,6 +16,7 @@ use crate::qwen_image_text::QwenImageTextEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use crate::unified::DiffusionFamilyKind;
+use crate::wan::WanEngine;
 use crate::wan_vae::WanVaeEngine;
 use anyhow::{Context, Result};
 use dinkster_nn::shared_host::DiskSourceStamp;
@@ -173,6 +174,8 @@ pub enum WeightSpec {
     QwenImageDiffusion { path: PathBuf },
     #[serde(rename = "qwen25_vl.text")]
     Qwen25VlText { path: PathBuf },
+    #[serde(rename = "wan.diffusion")]
+    WanDiffusion { path: PathBuf },
     /// A Wan VAE that decodes a latent of `latent` frames, height and width.
     #[serde(rename = "wan.video_decoder")]
     WanVideoDecoder { path: PathBuf, latent: [usize; 3] },
@@ -250,6 +253,10 @@ impl WeightSpec {
                 let (total, streamed, largest) = QwenImageTextEncoder::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
+            Self::WanDiffusion { path } => {
+                let (total, streamed, largest) = WanEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
             Self::WanVideoDecoder { path, latent } => {
                 let (total, streamed, largest, transient) = WanVaeEngine::host_weight_capacity(path, *latent)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
@@ -284,6 +291,9 @@ impl WeightSpec {
                 FamilyMediaDescriptor::qwen_image_mmdit(),
                 false,
             ),
+            Self::WanDiffusion { .. } => {
+                (DiffusionFamilyKind::Wan, FamilyMediaDescriptor::wan_video_dit(), false)
+            }
             _ => return None,
         };
         Some(SamplingTraits { family, media, controlled })

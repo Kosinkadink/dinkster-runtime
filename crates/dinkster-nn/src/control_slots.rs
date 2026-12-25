@@ -73,6 +73,27 @@ pub fn wan_process_latent_in_inplace(
     Ok(())
 }
 
+/// Returns one sampled `Wan 2.1` (`channels == 16`) or `Wan 2.2` (`channels == 48`) latent
+/// `[C, T, H, W]` to the space its VAE decodes, in place, via `z * latents_std + latents_mean`
+/// (`comfy.latent_formats.Wan21/Wan22.process_out`).
+pub fn wan_process_latent_out_inplace(latent: &mut [f32], channels: usize) -> Result<()> {
+    let (mean, std): (&[f32], &[f32]) = match channels {
+        16 => (&WAN21_LATENTS_MEAN, &WAN21_LATENTS_STD),
+        48 => (&WAN22_LATENTS_MEAN, &WAN22_LATENTS_STD),
+        other => bail!("Unsupported Wan latent_channels={other} (expected 16 or 48)"),
+    };
+    if latent.is_empty() || latent.len() % channels != 0 {
+        bail!("Expected a nonempty latent of {channels} channels");
+    }
+    let thw = latent.len() / channels;
+    for (values, (&mean, &std)) in latent.chunks_exact_mut(thw).zip(mean.iter().zip(std)) {
+        for value in values {
+            *value = *value * std + mean;
+        }
+    }
+    Ok(())
+}
+
 /// Architecture-agnostic structural `ControlWeights` generalizing `Advanced-ControlNet`:
 /// - `Default`: `1.0` across all blocks.
 /// - `ScaledSoftUniversal { base_multiplier, flip_weights }`:

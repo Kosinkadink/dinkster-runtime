@@ -5,7 +5,9 @@
 //! zero-copy strided `V` `CuTe FlashAttention-2`, fused `[1, 6, dim]` `self.modulation + e` AdaLN
 //! (supporting both uniform `[B]` and `Wan 2.2 TI2V` per-token `[B, L]` timesteps), and hoisted static cross-attention `K/V`.
 
-use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::flux::{
+    build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16, PassWorkspace,
+};
 use crate::unet::UnetModulatedResidualOp;
 use crate::wan_ext::{
     encode_wan_animate_face_pre_proj_bf16, encode_wan_s2v_audio_pre_final_bf16,
@@ -17,7 +19,7 @@ use crate::wan_ext::{
     WanS2vSpec,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
     dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
@@ -36,6 +38,7 @@ use dinkster_nn::{
     BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::SamplerKind;
 use half::bf16;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -95,6 +98,174 @@ fn detect_wan_prefix(st: &SafetensorsFile) -> Result<&'static str> {
         }
     }
     bail!("Checkpoint does not match Wan 2.1 / 2.2 architecture (missing head.modulation / patch_embedding)")
+}
+
+/// Whether the checkpoint is a Wan model that samples a video from its text alone, as
+/// Wan 2.1 T2V and Wan 2.2 TI2V 5B do: the latent it reads has the channels of the latent
+/// it predicts, and it has no module for an image, VACE, camera, audio or motion input.
+pub fn samples_from_text_alone(ckpt_path: impl AsRef<Path>) -> Result<bool> {
+    const CONDITIONED: &[&str] = &[
+        "img_emb.",
+        "vace_",
+        "control_adapter.",
+        "trainable_cond_mask.",
+        "cond_encoder.",
+        "frame_packer.",
+        "casual_audio_encoder.",
+        "audio_injector.",
+        "pose_patch_embedding.",
+        "motion_encoder.",
+        "face_encoder.",
+        "face_adapter.",
+    ];
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    let Ok(pfx) = detect_wan_prefix(&st) else {
+        return Ok(false);
+    };
+    let conditioned = st
+        .tensor_names()
+        .filter_map(|name| name.strip_prefix(pfx))
+        .any(|name| CONDITIONED.iter().any(|module| name.starts_with(module)));
+    let patch = &st.meta(&format!("{pfx}patch_embedding.weight"))?.shape;
+    let head = format!("{pfx}head.head");
+    if conditioned || patch.len() != 5 || !st.contains(&format!("{head}.weight")) {
+        return Ok(false);
+    }
+    let (predicted, _) = st.linear_logical_shape(&head)?;
+    Ok(predicted == patch[1..].iter().product::<usize>())
+}
+
+/// ComfyUI's `simple` scheduler over the table of `ModelSamplingDiscreteFlow` at `shift`:
+/// 1000 sigmas `shift * t / (1 + (shift - 1) * t)`, sampled at `steps` evenly spaced
+/// points from the last one, then zero. The table is computed in `f32` in the order
+/// PyTorch computes it, timestep scaling included, so the sigmas match ComfyUI's bit for
+/// bit.
+fn shifted_simple_sigmas(shift: f64, steps: usize) -> Vec<f32> {
+    const TABLE_LEN: usize = 1000;
+    const MULTIPLIER: f32 = 1000.0;
+    let (alpha, slope) = (shift as f32, (shift - 1.0) as f32);
+    let sigma = |index: usize| {
+        let t = (index + 1) as f32 / TABLE_LEN as f32 * MULTIPLIER / MULTIPLIER;
+        if shift == 1.0 {
+            t
+        } else {
+            alpha * t / (1.0 + slope * t)
+        }
+    };
+    let stride = TABLE_LEN as f64 / steps as f64;
+    let mut sigmas: Vec<f32> = (0..steps)
+        .map(|x| sigma(TABLE_LEN - 1 - (x as f64 * stride) as usize))
+        .collect();
+    sigmas.push(0.0);
+    sigmas
+}
+
+/// The sigmas KSampler runs a Wan model at with the `simple` scheduler and the model's
+/// sampling shift, which `ModelSamplingSD3` sets.
+pub fn simple_sample_schedule(shift: f64, steps: usize, sampler: SamplerKind) -> Result<Vec<f32>> {
+    if !(shift.is_finite() && shift > 0.0) {
+        bail!("Invalid Wan sampling shift");
+    }
+    if !(1..=1000).contains(&steps) {
+        bail!("Invalid Wan step count");
+    }
+    let sigmas = sampler.schedule(steps, |steps| shifted_simple_sigmas(shift, steps));
+    if sigmas[0] == sigmas[1] {
+        bail!("Wan UniPC needs an extra scheduler interval; use at most 999 steps");
+    }
+    Ok(sigmas)
+}
+
+/// Modules of a Wan checkpoint outside its attention blocks.
+const STEM_HEAD_MODULES: &[&str] = &[
+    "patch_embedding.",
+    "text_embedding.",
+    "time_embedding.",
+    "time_projection.",
+    "img_emb.",
+    "head.",
+    "vace_patch_embedding.",
+    "control_adapter.",
+    "trainable_cond_mask.",
+    "cond_encoder.",
+    "frame_packer.",
+    "casual_audio_encoder.encoder.final_linear.",
+    "audio_injector.",
+    "pose_patch_embedding.",
+    "face_encoder.out_proj.",
+    "face_adapter.fuser_blocks.",
+];
+
+/// How many attention blocks the checkpoint has, and how many VACE blocks beside them.
+fn block_depths(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize)> {
+    let mut num_layers = 0usize;
+    while st.contains(&format!("{pfx}blocks.{num_layers}.self_attn.o.weight")) {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        bail!("Wan checkpoint contains 0 blocks");
+    }
+    let mut vace_layers = 0usize;
+    if st.contains(&format!("{pfx}vace_patch_embedding.weight")) {
+        while st.contains(&format!("{pfx}vace_blocks.{vace_layers}.after_proj.weight")) {
+            vace_layers += 1;
+        }
+    }
+    Ok((num_layers, vace_layers))
+}
+
+/// The VACE block that is packed and run with attention block `idx`, if one is.
+fn vace_index(num_layers: usize, vace_layers: usize, idx: usize) -> Option<usize> {
+    if vace_layers == 0 {
+        return None;
+    }
+    let step = (num_layers / vace_layers).max(1);
+    (idx % step == 0 && idx / step < vace_layers).then_some(idx / step)
+}
+
+/// Packed bytes of each attention block, with the VACE block packed beside it.
+fn block_capacities(
+    st: &SafetensorsFile,
+    pfx: &str,
+    num_layers: usize,
+    vace_layers: usize,
+) -> Result<Vec<usize>> {
+    let linears = |module: &str, names: &[&str]| -> Result<usize> {
+        let mut sum = 0;
+        for name in names {
+            sum += estimate_packed_linear_bytes(st, &format!("{module}.{name}"), DType::BF16)?;
+        }
+        Ok(sum)
+    };
+    const ATTENTION_BLOCK: &[&str] = &[
+        "self_attn.q",
+        "self_attn.k",
+        "self_attn.v",
+        "self_attn.o",
+        "cross_attn.q",
+        "cross_attn.k",
+        "cross_attn.v",
+        "cross_attn.o",
+        "ffn.0",
+        "ffn.2",
+    ];
+    let mut block_caps = Vec::with_capacity(num_layers);
+    for idx in 0..num_layers {
+        let bp = format!("{pfx}blocks.{idx}");
+        let mut sum = linears(&bp, ATTENTION_BLOCK)?;
+        if st.contains(&format!("{bp}.cross_attn.k_img.weight")) {
+            sum += linears(&bp, &["cross_attn.k_img", "cross_attn.v_img"])?;
+        }
+        if let Some(vi) = vace_index(num_layers, vace_layers, idx) {
+            let vp = format!("{pfx}vace_blocks.{vi}");
+            sum += linears(&vp, ATTENTION_BLOCK)? + linears(&vp, &["after_proj"])?;
+            if st.contains(&format!("{vp}.before_proj.weight")) {
+                sum += linears(&vp, &["before_proj"])?;
+            }
+        }
+        block_caps.push(sum + (4 << 20));
+    }
+    Ok(block_caps)
 }
 
 fn pack_bf16_tensor(st: &SafetensorsFile, key: &str, builder: &mut impl BlobSink) -> Result<usize> {
@@ -329,6 +500,7 @@ struct WanBlockHookIds {
 
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
+    source: crate::DiskSourceStamp,
     stem_head: BlockStreamer,
     parked: bool,
     in_dim: usize,
@@ -366,30 +538,27 @@ pub struct WanEngine {
 
     window_layers: Vec<WindowPlanLayer>,
     window_ws: Option<GpuWindowMergeWorkspace>,
-    window_sub_vmm: Option<VmmAllocation>,
-    window_sub_cap: usize,
+    window_sub: PassWorkspace,
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // Cached 3D RoPE `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` (growth-only capacity for stable CUgraph ptrs)
-    pe_vmm: Option<VmmAllocation>,
-    pe_cap_bytes: usize,
-    pe_key: (usize, usize, usize, u32, u32),
+    // 3D RoPE table `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` on the device for
+    // `(f_p, h_p, w_p, y_off_bits, x_off_bits)`.
+    pe: PassWorkspace,
+    pe_key: Option<(usize, usize, usize, u32, u32)>,
 
     // Hoisted static `ctx_emb` (`text_embedding(context)`) + optional per-layer `(K_ctx, V_ctx)` when all resident!
-    ctx_cache_vmm: Option<VmmAllocation>,
-    ctx_cache_cap: usize,
+    ctx_cache: PassWorkspace,
     cached_ctx_fp: u64,
     cached_b_ctx: usize,
     cached_s_txt: usize,
     cached_s_clip: usize,
     hoisted_all_kv: bool,
 
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    scratch: PassWorkspace,
     warmed_sigs: HashSet<u64>,
     pv_skip_eps: Option<f32>,
-    pv_skip_counts_vmm: Option<VmmAllocation>,
+    pv_skip_counts: Option<ManagedWorkspace>,
 
     /// Optional per-stream `ControlScheduleDeviceTable` pointers for `Wan VACE` + per-block ops for `WanUni3CControlEngine`.
     vace_schedule_tables: Vec<*const ControlScheduleDeviceTable>,
@@ -415,30 +584,21 @@ impl WanEngine {
         Self::from_archive(backend, &st)
     }
 
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them in the attention blocks, and the largest of those blocks.
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let pfx = detect_wan_prefix(&st)?;
+        let (num_layers, vace_layers) = block_depths(&st, pfx)?;
+        let caps = block_capacities(&st, pfx, num_layers, vace_layers)?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
+        let stem = crate::stem_capacity(&st, pfx, STEM_HEAD_MODULES)?;
+        Ok((crate::host_layout::mapped_blocks(&[stem]) + total, streamed, largest))
+    }
+
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_wan_prefix(st)?;
-        let cap = crate::stem_capacity(
-            st,
-            pfx,
-            &[
-                "patch_embedding.",
-                "text_embedding.",
-                "time_embedding.",
-                "time_projection.",
-                "img_emb.",
-                "head.",
-                "vace_patch_embedding.",
-                "control_adapter.",
-                "trainable_cond_mask.",
-                "cond_encoder.",
-                "frame_packer.",
-                "casual_audio_encoder.encoder.final_linear.",
-                "audio_injector.",
-                "pose_patch_embedding.",
-                "face_encoder.out_proj.",
-                "face_adapter.fuser_blocks.",
-            ],
-        )?;
+        let cap = crate::stem_capacity(st, pfx, STEM_HEAD_MODULES)?;
         let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
@@ -582,90 +742,17 @@ impl WanEngine {
         let patch_vol = patch_size.0 * patch_size.1 * patch_size.2;
         let out_dim = head_linear.out_features / patch_vol;
 
-        let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}blocks.{num_layers}.self_attn.o.weight")) {
-            num_layers += 1;
-        }
-        if num_layers == 0 {
-            bail!("Wan checkpoint contains 0 blocks");
-        }
+        let (num_layers, vace_layers) = block_depths(st, pfx)?;
         let ffn_dim = st.linear_logical_shape(&format!("{pfx}blocks.0.ffn.0"))?.0;
-
-        let mut vace_layers = 0usize;
-        if vace_patch_embedding.is_some() {
-            while st.contains(&format!("{pfx}vace_blocks.{vace_layers}.after_proj.weight")) {
-                vace_layers += 1;
-            }
-        }
-        let vace_step = if vace_layers > 0 {
-            (num_layers / vace_layers).max(1)
-        } else {
-            usize::MAX
-        };
-        let vace_idx_for_layer = move |idx: usize| -> Option<usize> {
-            if vace_layers > 0 && idx % vace_step == 0 && (idx / vace_step) < vace_layers {
-                Some(idx / vace_step)
-            } else {
-                None
-            }
-        };
-
-        let mut block_caps = Vec::with_capacity(num_layers);
-        for idx in 0..num_layers {
-            let bp = format!("{pfx}blocks.{idx}");
-            let mut sum =
-                estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.q"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.k"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.v"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.o"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.q"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.o"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.0"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.2"), DType::BF16)?;
-            if st.contains(&format!("{bp}.cross_attn.k_img.weight")) {
-                sum += estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.cross_attn.k_img"),
-                    DType::BF16,
-                )? + estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.cross_attn.v_img"),
-                    DType::BF16,
-                )?;
-            }
-            if let Some(vi) = vace_idx_for_layer(idx) {
-                let vp = format!("{pfx}vace_blocks.{vi}");
-                sum += estimate_packed_linear_bytes(st, &format!("{vp}.self_attn.q"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.self_attn.k"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.self_attn.v"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.self_attn.o"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.cross_attn.q"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.cross_attn.k"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.cross_attn.v"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.cross_attn.o"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.ffn.0"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.ffn.2"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{vp}.after_proj"), DType::BF16)?;
-                if st.contains(&format!("{vp}.before_proj.weight")) {
-                    sum += estimate_packed_linear_bytes(
-                        st,
-                        &format!("{vp}.before_proj"),
-                        DType::BF16,
-                    )?;
-                }
-            }
-            block_caps.push(sum + (4 << 20));
-        }
-        let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
+        let block_caps = block_capacities(st, pfx, num_layers, vace_layers)?;
+        let vace_idx_for_layer = move |idx: usize| vace_index(num_layers, vace_layers, idx);
 
         let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
             "wan.blocks",
             &block_caps,
-            headroom,
+            0,
             move |st, idx, writer| pack_wan_block(st, pfx, idx, vace_idx_for_layer(idx), writer),
         )?;
 
@@ -874,6 +961,7 @@ impl WanEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
+            source: crate::DiskSourceStamp::capture(st.path())?,
             stem_head,
             parked: false,
             in_dim,
@@ -907,25 +995,21 @@ impl WanEngine {
             hook_rt: None,
             window_layers: Vec::new(),
             window_ws: None,
-            window_sub_vmm: None,
-            window_sub_cap: 0,
+            window_sub: PassWorkspace::new(backend),
             window_step_idx: 0,
             window_last_t: None,
-            pe_vmm: None,
-            pe_cap_bytes: 0,
-            pe_key: (0, 0, 0, 0, 0),
-            ctx_cache_vmm: None,
-            ctx_cache_cap: 0,
+            pe: PassWorkspace::new(backend),
+            pe_key: None,
+            ctx_cache: PassWorkspace::new(backend),
             cached_ctx_fp: 0,
             cached_b_ctx: 0,
             cached_s_txt: 0,
             cached_s_clip: 0,
             hoisted_all_kv: false,
-            scratch_vmm: None,
-            scratch_cap: 0,
+            scratch: PassWorkspace::new(backend),
             warmed_sigs: HashSet::new(),
             pv_skip_eps: None,
-            pv_skip_counts_vmm: None,
+            pv_skip_counts: None,
             vace_schedule_tables: Vec::new(),
             modulated_block_ops: Vec::new(),
             camera_adapter,
@@ -945,23 +1029,24 @@ impl WanEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
         }
-        if eps.is_some() && self.pv_skip_counts_vmm.is_none() {
-            let v = VmmAllocation::alloc(&self.backend, 4096)?;
+        if eps.is_some() && self.pv_skip_counts.is_none() {
+            // The counters accumulate across passes, so they are never left idle.
+            let v = ManagedWorkspace::with_bytes(&self.backend, 4096)?;
             v.zero_async(self.backend.compute_stream())?;
-            self.pv_skip_counts_vmm = Some(v);
+            self.pv_skip_counts = Some(v);
         }
         Ok(())
     }
 
     pub fn reset_pv_skip_stats(&self) -> Result<()> {
-        if let Some(ref v) = self.pv_skip_counts_vmm {
+        if let Some(ref v) = self.pv_skip_counts {
             v.zero_async(self.backend.compute_stream())?;
         }
         Ok(())
     }
 
     pub fn read_pv_skip_stats(&self) -> Result<(u64, u64)> {
-        if let Some(ref v) = self.pv_skip_counts_vmm {
+        if let Some(ref v) = self.pv_skip_counts {
             self.backend.sync_compute()?;
             let c = v.download_vec::<u64>(0, 2)?;
             Ok((c[0], c[1]))
@@ -1096,30 +1181,47 @@ impl WanEngine {
         self.active_animate_face_f32 = face_f32;
     }
 
+    /// The checkpoint, while a fresh load of it on another device would predict what
+    /// this engine does: nothing attached since loading changes its output.
+    pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        let plain = self.hook_rt.is_none()
+            && self.window_layers.is_empty()
+            && self.pv_skip_eps.is_none()
+            && self.vace_schedule_tables.is_empty()
+            && self.modulated_block_ops.iter().all(Vec::is_empty)
+            && self.active_camera_nhwc_bf16.is_none()
+            && self.active_s2v_audio_f32.is_none()
+            && self.active_s2v_control_video_f32.is_none()
+            && self.active_animate_pose_f32.is_none()
+            && self.active_animate_face_f32.is_none();
+        plain.then_some(&self.source)
+    }
+
+    /// The host copies of the checkpoint this engine reads its weights from.
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.stem_head
+            .host_weight_owners()
+            .chain(self.streamer.host_weight_owners())
+            .map(|host| host as Arc<_>)
+            .collect()
+    }
+
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
-            + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self.pe.mem.mapped_bytes()
+            + self.ctx_cache.mem.mapped_bytes()
+            + self.scratch.mem.mapped_bytes()
             + self
-                .ctx_cache_vmm
+                .pv_skip_counts
                 .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
-            + self
-                .scratch_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+                .map_or(0, ManagedWorkspace::mapped_bytes)
             + self
                 .window_ws
                 .as_ref()
                 .map(|w| w.mapped_vmm_bytes())
                 .unwrap_or(0)
-            + self
-                .window_sub_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+            + self.window_sub.mem.mapped_bytes()
             + self
                 .hook_rt
                 .as_ref()
@@ -1193,13 +1295,12 @@ impl WanEngine {
     }
 
     pub fn clear_window_plan(&mut self) {
-        if self.window_ws.is_some() || self.window_sub_vmm.is_some() {
+        if self.window_ws.is_some() {
             let _ = self.backend.sync_compute();
         }
         self.window_layers.clear();
         self.window_ws = None;
-        self.window_sub_vmm = None;
-        self.window_sub_cap = 0;
+        let _ = self.window_sub.release();
         self.window_step_idx = 0;
         self.window_last_t = None;
     }
@@ -1243,8 +1344,12 @@ impl WanEngine {
         x_patch_off: f32,
     ) -> Result<*const f32> {
         let full_key = (f_p, h_p, w_p, y_patch_off.to_bits(), x_patch_off.to_bits());
-        if self.pe_key == full_key && self.pe_vmm.is_some() {
-            return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
+        // Taken back before the key is trusted: a table that gave way while idle is gone.
+        if !self.pe.mem.take_active() {
+            self.pe_key = None;
+        }
+        if self.pe_key == Some(full_key) {
+            return Ok(self.pe.mem.as_ptr() as *const f32);
         }
         let d = self.head_dim;
         let axes_dim = [d - 4 * (d / 6), 2 * (d / 6), 2 * (d / 6)];
@@ -1261,41 +1366,41 @@ impl WanEngine {
         }
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, num_tok, &axes_dim, 10000.0);
         let needed_bytes = (pe_f32.len() * 4).max(256);
-        if self.pe_cap_bytes < needed_bytes || self.pe_vmm.is_none() {
-            if self.pe_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        // Block graphs replay with the table's address, which stays put across the windows
+        // of a pass and changes only when the table outgrows its memory or gave way while
+        // idle.
+        self.pe_key = None;
+        if self.pe.fit(needed_bytes)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.pe_vmm = None;
-            self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
-            self.pe_cap_bytes = needed_bytes;
         }
-        let vmm_ref = self.pe_vmm.as_ref().unwrap();
-        vmm_ref.copy_from_host_async(
+        self.pe.mem.copy_from_host_async(
             0,
             bytemuck::cast_slice(&pe_f32),
             self.backend.compute_stream(),
         )?;
-        let ptr = vmm_ref.as_ptr() as *const f32;
-        self.pe_key = full_key;
-        Ok(ptr)
+        self.pe_key = Some(full_key);
+        Ok(self.pe.mem.as_ptr() as *const f32)
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        let aligned = (needed + 4095) & !4095;
-        if self.scratch_cap < aligned {
-            if self.scratch_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        if self.scratch.fit((needed + 4095) & !4095)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.scratch_vmm = None;
-            let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
-            self.scratch_cap = aligned;
-            self.scratch_vmm = Some(alloc);
         }
-        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+        Ok(self.scratch.mem.as_ptr() as *mut u8)
+    }
+
+    /// Lets the pool take the scratch memory back between passes. The next pass fits it
+    /// again, and encodes the text again if its cache gave way.
+    pub fn leave_workspace_idle(&mut self) {
+        self.scratch.leave_idle();
+        self.pe.leave_idle();
+        self.ctx_cache.leave_idle();
+        self.window_sub.leave_idle();
+        if let Some(ws) = &mut self.window_ws {
+            ws.leave_idle();
+        }
     }
 
     /// Hoists static `text_embedding(context)` (+ optional `img_emb(clip_fea)`) AND, when all blocks reside in VMM,
@@ -1316,6 +1421,11 @@ impl WanEngine {
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
+        // Taken back before the fingerprint is trusted: a cache that gave way while idle
+        // is gone.
+        if !self.ctx_cache.mem.take_active() {
+            self.cached_ctx_fp = 0;
+        }
         let active_cross_hooks = self.has_active_cross_kv_hooks();
         let active_text_emb_hooks = self
             .hook_rt
@@ -1332,7 +1442,6 @@ impl WanEngine {
             && self.cached_b_ctx == b_ctx
             && self.cached_s_txt == s_txt
             && self.cached_s_clip == s_clip
-            && self.ctx_cache_vmm.is_some()
         {
             return Ok(());
         }
@@ -1345,7 +1454,6 @@ impl WanEngine {
             && self.cached_b_ctx == b_ctx
             && self.cached_s_txt == s_txt
             && self.cached_s_clip == s_clip
-            && self.ctx_cache_vmm.is_some()
         {
             if self.hoisted_all_kv {
                 self.hoisted_all_kv = false;
@@ -1373,18 +1481,14 @@ impl WanEngine {
         };
         let total_needed =
             (txt_bytes + clip_bytes + self.num_layers * per_layer_kv_bytes).max(4096);
-        if self.ctx_cache_cap < total_needed {
-            if self.ctx_cache_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        // What the cache held is replaced below, whether or not it moves.
+        self.cached_ctx_fp = 0;
+        if self.ctx_cache.fit(total_needed)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.ctx_cache_vmm = None;
-            self.ctx_cache_vmm = Some(VmmAllocation::alloc(&self.backend, total_needed)?);
-            self.ctx_cache_cap = total_needed;
         }
 
-        let c_base = self.ctx_cache_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let c_base = self.ctx_cache.mem.as_ptr() as *mut u8;
         let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
@@ -1745,7 +1849,7 @@ impl WanEngine {
         w_orig: usize,
     ) -> Result<()> {
         if self.parked {
-            self.resume_on_gpu(512 << 20)?;
+            self.resume_on_gpu(0)?;
         }
         if !self.window_layers.is_empty() {
             let in_shape = Canonical5DShape::bcthw(b, self.in_dim, f_orig, h_orig, w_orig);
@@ -1767,14 +1871,7 @@ impl WanEngine {
                 let off_sub_out = align(b * self.in_dim * max_tf * max_th * max_tw * in_eb);
                 let sub_needed =
                     off_sub_out + align(b * self.out_dim * max_tf * max_th * max_tw * 2);
-                if self.window_sub_cap < sub_needed || self.window_sub_vmm.is_none() {
-                    if self.window_sub_vmm.is_some() {
-                        self.backend.sync_compute()?;
-                    }
-                    self.window_sub_vmm = None;
-                    self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, sub_needed)?);
-                    self.window_sub_cap = sub_needed;
-                }
+                self.window_sub.fit(sub_needed)?;
                 let need_ws = self
                     .window_ws
                     .as_ref()
@@ -1787,6 +1884,8 @@ impl WanEngine {
                     self.window_ws = None;
                     self.window_ws =
                         Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                } else {
+                    self.window_ws.as_mut().unwrap().activate()?;
                 }
                 let t0 = timesteps_host.first().copied().unwrap_or(0.0);
                 let step_i = match self.window_last_t {
@@ -1809,11 +1908,11 @@ impl WanEngine {
                 };
                 let windows = plan.windows_for_step(step_i)?;
                 self.window_ws.as_ref().unwrap().reset_accumulators()?;
-                let sub_base = self.window_sub_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+                let sub_base = self.window_sub.mem.as_ptr() as *mut u8;
                 let (pt, ph, pw) = self.patch_size;
                 let full_fp = f_orig.div_ceil(pt);
-                // Pre-size `pe_vmm` to `max_tf` up front so variable-length causal windows (`6` -> `7`)
-                // never reallocate `pe_vmm` mid-step!
+                // Size the RoPE table for `max_tf` up front so variable-length causal windows (`6` -> `7`)
+                // never move it mid-step.
                 let _ = self.ensure_pe_table(
                     max_tf.div_ceil(pt),
                     max_th.div_ceil(ph),
@@ -1927,7 +2026,7 @@ impl WanEngine {
         w_orig: usize,
     ) -> Result<()> {
         if self.parked {
-            self.resume_on_gpu(512 << 20)?;
+            self.resume_on_gpu(0)?;
         }
         if !self.has_vace() {
             bail!("WanEngine::forward_vace_device called on non-VACE Wan checkpoint");
@@ -2981,7 +3080,7 @@ impl WanEngine {
             (&self.camera_adapter, &self.active_camera_nhwc_bf16)
         {
             if cam_nhwc.len() == b * f_orig * h_orig * w_orig * 1536 {
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                self.scratch.mem.copy_from_host_async(
                     off_cam_in,
                     bytemuck::cast_slice(cam_nhwc),
                     stream,
@@ -3009,7 +3108,7 @@ impl WanEngine {
                 (&s2v.cond_encoder, &self.active_s2v_control_video_f32)
             {
                 if cv_f32.len() == b * 16 * f_orig * h_orig * w_orig {
-                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    self.scratch.mem.copy_from_host_async(
                         off_norm_buf,
                         bytemuck::cast_slice(cv_f32),
                         stream,
@@ -3062,12 +3161,12 @@ impl WanEngine {
             if let Some(ref aud_f32) = self.active_s2v_audio_f32 {
                 let (loc_bf16, glob_pre_bf16) =
                     encode_wan_s2v_audio_pre_final_bf16(s2v, aud_f32, b, f_p, d)?;
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                self.scratch.mem.copy_from_host_async(
                     off_s2v_local,
                     bytemuck::cast_slice(&loc_bf16),
                     stream,
                 )?;
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                self.scratch.mem.copy_from_host_async(
                     off_s2v_mod,
                     bytemuck::cast_slice(&glob_pre_bf16),
                     stream,
@@ -3089,7 +3188,7 @@ impl WanEngine {
                 (&anim.pose_patch_embedding, &self.active_animate_pose_f32)
             {
                 if pose_f32.len() == b * 16 * (*f_pose) * h_orig * w_orig {
-                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    self.scratch.mem.copy_from_host_async(
                         off_norm_buf,
                         bytemuck::cast_slice(pose_f32),
                         stream,
@@ -3117,18 +3216,18 @@ impl WanEngine {
                 let (pre_bf16, t3) =
                     encode_wan_animate_face_pre_proj_bf16(anim, face_f32, b, t_px, feat_dim)?;
                 let zero_mot = vec![0u8; b * f_p * 5 * d * 2];
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                self.scratch.mem.copy_from_host_async(
                     off_s2v_local,
                     &zero_mot,
                     stream,
                 )?;
                 if !pre_bf16.is_empty() {
-                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    self.scratch.mem.copy_from_host_async(
                         off_norm_buf,
                         bytemuck::cast_slice(&pre_bf16),
                         stream,
                     )?;
-                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    self.scratch.mem.copy_from_host_async(
                         off_s2v_mod,
                         bytemuck::cast_slice(&anim.face_padding_bf16),
                         stream,
@@ -3213,7 +3312,7 @@ impl WanEngine {
 
         // 3. `e = time_embedding(sinusoidal_1d(t))` -> `e0 = time_projection(silu(e))` (`[B, mod_s, 6 * dim]`)
         let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_expanded, WAN_FREQ_DIM, 1.0);
-        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+        self.scratch.mem.copy_from_host_async(
             off_t_sin,
             bytemuck::cast_slice(&t_sin_bf16),
             stream,
@@ -3361,7 +3460,7 @@ impl WanEngine {
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let hoisted_all_kv = self.hoisted_all_kv;
-        let c_base = self.ctx_cache_vmm.as_ref().unwrap().as_ptr() as *const u8;
+        let c_base = self.ctx_cache.mem.as_ptr() as *const u8;
         let txt_bytes = align(b_ctx * s_txt * d * 2);
         let clip_bytes = align(b_ctx * s_clip * d * 2);
         let per_layer_kv_bytes = if hoisted_all_kv {
@@ -3383,7 +3482,7 @@ impl WanEngine {
         let v_stream_ptr = s_base.add(off_v_stream) as *mut c_void;
         let attn_out_ptr = s_base.add(off_attn_out) as *mut c_void;
         let pv_skip_eps = self.pv_skip_eps;
-        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts_vmm {
+        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts {
             (v.ptr_offset(0) as *mut u64, v.ptr_offset(8) as *mut u64)
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
@@ -3731,29 +3830,30 @@ impl WanEngine {
         w_orig: usize,
     ) -> Result<Vec<f32>> {
         let stream = self.backend.compute_stream();
-        let x_vmm = VmmAllocation::alloc(&self.backend, x_bcfhw.len() * 4)?;
-        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
-
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let fp = crate::conditioning_key(&ctx_bf16);
-        let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
-        ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
-
         let out_elems = b * self.out_dim * f_orig * h_orig * w_orig;
-        let out_vmm = VmmAllocation::alloc(&self.backend, out_elems * 4)?;
+
+        // Input, text and output share one workspace for the call.
+        let align = |v: usize| (v + 255) & !255;
+        let off_ctx = align(x_bcfhw.len() * 4);
+        let off_out = off_ctx + align(ctx_bf16.len() * 2);
+        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
+        io.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
+        io.copy_from_host_async(off_ctx, bytemuck::cast_slice(&ctx_bf16), stream)?;
 
         unsafe {
             self.forward_device(
-                x_vmm.as_ptr(),
+                io.as_ptr(),
                 DType::F32,
                 timesteps,
-                ctx_vmm.as_ptr(),
+                io.ptr_offset(off_ctx),
                 b_ctx,
                 s_txt,
                 fp,
                 std::ptr::null(),
                 0,
-                out_vmm.ptr_offset(0),
+                io.ptr_offset(off_out),
                 DType::F32,
                 b,
                 f_orig,
@@ -3763,7 +3863,7 @@ impl WanEngine {
         }
 
         let mut out = vec![0.0f32; out_elems];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        io.copy_to_host_async(off_out, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
     }
@@ -3796,35 +3896,35 @@ impl WanEngine {
             );
         }
         let stream = self.backend.compute_stream();
-        let x_vmm = VmmAllocation::alloc(&self.backend, x_bcfhw.len() * 4)?;
-        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
-
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let fp = crate::conditioning_key(&ctx_bf16);
-        let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
-        ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
-
-        let vace_vmm = VmmAllocation::alloc(&self.backend, (vace_context_f32.len() * 4).max(256))?;
-        vace_vmm.copy_from_host_async(0, bytemuck::cast_slice(vace_context_f32), stream)?;
-
         let out_elems = b * self.out_dim * f_orig * h_orig * w_orig;
-        let out_vmm = VmmAllocation::alloc(&self.backend, out_elems * 4)?;
+
+        // Input, text, VACE context and output share one workspace for the call.
+        let align = |v: usize| (v + 255) & !255;
+        let off_ctx = align(x_bcfhw.len() * 4);
+        let off_vace = off_ctx + align(ctx_bf16.len() * 2);
+        let off_out = off_vace + align(vace_context_f32.len() * 4);
+        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
+        io.copy_from_host_async(0, bytemuck::cast_slice(x_bcfhw), stream)?;
+        io.copy_from_host_async(off_ctx, bytemuck::cast_slice(&ctx_bf16), stream)?;
+        io.copy_from_host_async(off_vace, bytemuck::cast_slice(vace_context_f32), stream)?;
 
         unsafe {
             self.forward_vace_device(
-                x_vmm.as_ptr(),
+                io.as_ptr(),
                 DType::F32,
                 timesteps,
-                ctx_vmm.as_ptr(),
+                io.ptr_offset(off_ctx),
                 b_ctx,
                 s_txt,
                 fp,
                 std::ptr::null(),
                 0,
-                vace_vmm.as_ptr(),
+                io.ptr_offset(off_vace),
                 DType::F32,
                 vace_strengths,
-                out_vmm.ptr_offset(0),
+                io.ptr_offset(off_out),
                 DType::F32,
                 b,
                 f_orig,
@@ -3834,7 +3934,7 @@ impl WanEngine {
         }
 
         let mut out = vec![0.0f32; out_elems];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        io.copy_to_host_async(off_out, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
     }
@@ -3862,28 +3962,16 @@ impl ParkableStage for WanEngine {
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.warmed_sigs.clear();
-        if let Some(v) = self.scratch_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.scratch_cap = 0;
-        if let Some(v) = self.pe_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.pe_cap_bytes = 0;
-        self.pe_key = (0, 0, 0, 0, 0);
-        if let Some(v) = self.ctx_cache_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.ctx_cache_cap = 0;
+        freed += self.scratch.release()?;
+        freed += self.pe.release()?;
+        self.pe_key = None;
+        freed += self.ctx_cache.release()?;
         self.cached_ctx_fp = 0;
         self.hoisted_all_kv = false;
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        if let Some(v) = self.window_sub_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.window_sub_cap = 0;
+        freed += self.window_sub.release()?;
         freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
@@ -3899,5 +3987,34 @@ impl ParkableStage for WanEngine {
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(shift: f64, steps: usize, sampler: SamplerKind) -> Vec<u32> {
+        let sigmas = simple_sample_schedule(shift, steps, sampler).unwrap();
+        sigmas.iter().map(|sigma| sigma.to_bits()).collect()
+    }
+
+    /// ComfyUI's KSampler sigmas for the `simple` scheduler behind `ModelSamplingSD3`,
+    /// read from ComfyUI at shift 8: 20 steps of `uni_pc`, as the Wan 2.2 TI2V template
+    /// samples, and 4 steps of `euler`. UniPC is given one more interval and loses its
+    /// last nonzero sigma.
+    #[test]
+    fn simple_schedule_matches_comfyui_model_sampling_discrete_flow() {
+        let uni_pc = [
+            0x3f800000u32, 0x3f7e6e77, 0x3f7caf34, 0x3f7acfb1, 0x3f78b528, 0x3f76617c,
+            0x3f73d9a2, 0x3f70f661, 0x3f6dc863, 0x3f6a1a9a, 0x3f65e53c, 0x3f6124a4,
+            0x3f5b7bbe, 0x3f54c957, 0x3f4cec37, 0x3f431cd3, 0x3f371dfa, 0x3f276163,
+            0x3f125bdc, 0x3eeb2d53, 0,
+        ];
+        assert_eq!(bits(8.0, 20, SamplerKind::UniPc), uni_pc);
+        let euler = [0x3f800000u32, 0x3f75c28f, 0x3f638e39, 0x3f3a2e8c, 0];
+        assert_eq!(bits(8.0, 4, SamplerKind::Euler), euler);
+        // A shift of one leaves the table linear in the timestep.
+        assert_eq!(bits(1.0, 4, SamplerKind::Euler), [1.0f32, 0.75, 0.5, 0.25, 0.0].map(f32::to_bits));
     }
 }
