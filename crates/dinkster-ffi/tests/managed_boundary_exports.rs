@@ -833,8 +833,13 @@ fn stages_loaded_by_name(code: &str) -> Vec<(Option<&str>, usize)> {
 }
 
 /// Stage loads Python can ask for that the runtime does not export, and loads whose
-/// stage cannot be read.
-fn stage_loads_never_exported(root: &Path, runtime: &Runtime) -> Vec<String> {
+/// stage cannot be read. A stage in `under_a_grant_alone` has no load for a caller with
+/// no grant, by the list that says so.
+fn stage_loads_never_exported(
+    root: &Path,
+    runtime: &Runtime,
+    under_a_grant_alone: &BTreeSet<String>,
+) -> Vec<String> {
     let mut sources = Vec::new();
     files(&root.join(BRIDGE), "py", &mut sources);
     sources.sort();
@@ -851,7 +856,8 @@ fn stage_loads_never_exported(root: &Path, runtime: &Runtime) -> Vec<String> {
             };
             for (prefix, caller) in STAGE_LOADS {
                 let name = format!("{prefix}{stage}_create");
-                if !runtime.exports.contains_key(&name) {
+                let listed = prefix == "dk_" && under_a_grant_alone.contains(stage);
+                if !runtime.exports.contains_key(&name) && !listed {
                     findings.push(format!(
                         "{file}:{line} loads {stage} with {name} for {caller}, which the runtime does not export"
                     ));
@@ -862,33 +868,195 @@ fn stage_loads_never_exported(root: &Path, runtime: &Runtime) -> Vec<String> {
     findings
 }
 
+/// The stages `tests/support/ungranted.rs` lists as loading under a grant alone, by the
+/// name Python loads each with.
+fn stages_under_a_grant_alone(list: &str) -> BTreeSet<String> {
+    let Some(start) = list.find("const LOADS_UNDER_A_GRANT_ALONE") else {
+        return BTreeSet::new();
+    };
+    let table = &list[start..];
+    let table = &table[..table.find("];").expect("the list ends")];
+    table
+        .match_indices("\"dk_managed_")
+        .filter_map(|(at, _)| {
+            let name = &table[at + "\"dk_managed_".len()..];
+            name[..name.find('"')?]
+                .strip_suffix("_create")
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn listed_under_a_grant_alone(root: &Path) -> BTreeSet<String> {
+    let list = root.join("crates/dinkster-ffi/tests/support/ungranted.rs");
+    stages_under_a_grant_alone(
+        &fs::read_to_string(&list)
+            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", list.display())),
+    )
+}
+
+/// The stages the bridge loads by name, with a written-out name.
+fn stages_read(root: &Path) -> BTreeSet<String> {
+    let mut sources = Vec::new();
+    files(&root.join(BRIDGE), "py", &mut sources);
+    sources
+        .iter()
+        .flat_map(|path| {
+            let code = python_code(&fs::read_to_string(path).unwrap_or_default());
+            stages_loaded_by_name(&code)
+                .into_iter()
+                .filter_map(|(stage, _)| stage.map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// A stage Python loads by name is loaded by either kind of caller: the helper every
 /// family's handle shares passes a direct caller's `None` straight through. So both
-/// exports exist for every stage loaded that way, or a caller of one kind ends in a
-/// failed symbol lookup instead of a load or a refusal the runtime words. A diagnostic:
-/// it reads names, and what a caller is told is seen by calling.
+/// exports exist for every stage loaded that way, unless the shared list says the stage
+/// loads under a grant alone, and then the bridge has to refuse a caller with no grant
+/// itself (the test below calls it). A diagnostic: it reads names.
 #[test]
-fn python_loads_every_stage_by_name_through_exports_the_runtime_has_for_both_callers() {
+fn every_stage_python_loads_by_name_has_both_exports_or_is_listed_as_under_a_grant_alone() {
     let root = workspace();
     let runtime = runtime(&root);
-    let read: BTreeSet<String> = {
-        let mut sources = Vec::new();
-        files(&root.join(BRIDGE), "py", &mut sources);
-        sources
-            .iter()
-            .flat_map(|path| {
-                let code = python_code(&fs::read_to_string(path).unwrap_or_default());
-                stages_loaded_by_name(&code)
-                    .into_iter()
-                    .filter_map(|(stage, _)| stage.map(str::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    };
+    let read = stages_read(&root);
     for stage in ["flux_sampler", "vae_engine", "qwen3vl_encoder"] {
         assert!(read.contains(stage), "{stage} is not among {read:?}");
     }
-    let findings = stage_loads_never_exported(&root, &runtime);
+    let alone = listed_under_a_grant_alone(&root);
+    // A stage is listed as loading under a grant alone only while that is so.
+    for stage in &alone {
+        assert!(
+            !runtime.exports.contains_key(&format!("dk_{stage}_create")),
+            "{stage} is listed as loading under a grant alone and has a load without one"
+        );
+    }
+    let findings = stage_loads_never_exported(&root, &runtime, &alone);
+    assert!(findings.is_empty(), "{}", listing(&findings));
+}
+
+/// What the bridge does with one load: `python3` constructs the handle of each stage
+/// below over a library that records every name looked up on it and has none of them.
+/// One line a load: the stage, whether it was given a grant, the names looked up, and
+/// what was raised.
+const LOADS_OVER_A_RECORDING_LIBRARY: &str = r#"
+import sys
+from types import SimpleNamespace
+
+import dinkster_runtime.qwen_image as qwen_image
+import dinkster_runtime.wan as wan
+
+looked = []
+
+
+class Library:
+    def __getattr__(self, name):
+        looked.append(name)
+        raise AttributeError(f"undefined symbol: {name}")
+
+
+for module in (qwen_image, wan):
+    module._ffi = lambda: Library()
+backend = SimpleNamespace(_handle=1)
+loads = {
+    "qwen_image_text_encoder": lambda grant: qwen_image.DinksterQwenImageTextEncoder(
+        backend, "w.safetensors", grant=grant
+    ),
+    "qwen_image_sampler": lambda grant: qwen_image.DinksterQwenImageSampler(
+        "w.safetensors", backends=(backend,), grant=grant
+    ),
+    "wan_text_encoder": lambda grant: wan.DinksterWanTextEncoder(
+        backend, "w.safetensors", grant=grant
+    ),
+}
+for stage, load in loads.items():
+    for grant in (None, SimpleNamespace(number=7)):
+        looked.clear()
+        try:
+            load(grant)
+            said = "loaded"
+        except Exception as error:
+            said = f"{type(error).__name__}: {error}"
+        granted = "no grant" if grant is None else "a grant"
+        print("\t".join([stage, granted, ",".join(looked), " ".join(said.split())]))
+"#;
+
+/// The lines `LOADS_OVER_A_RECORDING_LIBRARY` prints for the bridge under `root`.
+fn loads_over_a_recording_library(root: &Path) -> Vec<[String; 4]> {
+    let python = std::process::Command::new("python3")
+        .args(["-c", LOADS_OVER_A_RECORDING_LIBRARY])
+        .env("PYTHONPATH", root.join("python"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("python3 runs the bridge");
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    String::from_utf8_lossy(&python.stdout)
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{line}");
+            [fields[0], fields[1], fields[2], fields[3]].map(String::from)
+        })
+        .collect()
+}
+
+/// Ruled on issue 2374: a stage that loads under a grant alone refuses a caller with no
+/// grant by name, before any export is looked up for it. The bridge is run, not read:
+/// with no grant each such stage raises a `RuntimeError` that names the grant and looks
+/// up nothing, where today's lookup of an export that does not exist ends in an
+/// `AttributeError`. Under a grant the same handle goes on to its managed load, and a
+/// stage that has a load without a grant goes on to that one, so the refusal is of this
+/// caller and no other. Every stage the list names is called here.
+#[test]
+fn a_stage_that_loads_under_a_grant_alone_refuses_a_caller_with_no_grant_by_name() {
+    let root = workspace();
+    let loads = loads_over_a_recording_library(&root);
+    let said = |stage: &str, granted: &str| -> (String, String) {
+        let load = loads
+            .iter()
+            .find(|load| load[0] == stage && load[1] == granted)
+            .unwrap_or_else(|| panic!("{stage} with {granted} was not called"));
+        (load[2].clone(), load[3].clone())
+    };
+    // The recording library is what the bridge reaches: a load goes as far as the
+    // export it would call.
+    assert_eq!(
+        said("wan_text_encoder", "no grant").0,
+        "dk_wan_text_encoder_create"
+    );
+    assert_eq!(
+        said("wan_text_encoder", "a grant").0,
+        "dk_managed_wan_text_encoder_create"
+    );
+    let alone = listed_under_a_grant_alone(&root);
+    assert!(
+        !alone.is_empty(),
+        "no stage is listed as under a grant alone"
+    );
+    let mut findings = Vec::new();
+    for stage in &alone {
+        assert_eq!(
+            said(stage, "a grant").0,
+            format!("dk_managed_{stage}_create"),
+            "{stage} under a grant"
+        );
+        let (looked_up, raised) = said(stage, "no grant");
+        if !looked_up.is_empty() {
+            findings.push(format!(
+                "{stage} looked up {looked_up} for a caller with no grant"
+            ));
+        }
+        if !(raised.starts_with("RuntimeError: ") && raised.contains("grant")) {
+            findings.push(format!(
+                "{stage} did not refuse a caller with no grant by name: {raised}"
+            ));
+        }
+    }
     assert!(findings.is_empty(), "{}", listing(&findings));
 }
 
@@ -932,12 +1100,28 @@ class Unread:
 "#,
     );
     let runtime = runtime(&tree.0);
+    let unread =
+        "python/dinkster_runtime/new_family.py:18 loads a stage whose name is not written out";
     assert_eq!(
-        stage_loads_never_exported(&tree.0, &runtime),
+        stage_loads_never_exported(&tree.0, &runtime, &BTreeSet::new()),
         [
             "python/dinkster_runtime/new_family.py:14 loads new_stage with dk_new_stage_create for a caller with no grant, which the runtime does not export",
-            "python/dinkster_runtime/new_family.py:18 loads a stage whose name is not written out",
+            unread,
         ]
+    );
+    // Listed as loading under a grant alone, the stage needs no load without one. A
+    // stage listed that way and missing its managed load is still reported.
+    let alone = stages_under_a_grant_alone(
+        r#"
+pub const LOADS_UNDER_A_GRANT_ALONE: &[&str] =
+    &["dk_managed_new_stage_create", "dk_managed_ghost_create"];
+pub const AFTER: &[&str] = &["dk_managed_not_in_the_list_create"];
+"#,
+    );
+    assert_eq!(alone.iter().collect::<Vec<_>>(), ["ghost", "new_stage"]);
+    assert_eq!(
+        stage_loads_never_exported(&tree.0, &runtime, &alone),
+        [unread]
     );
 }
 

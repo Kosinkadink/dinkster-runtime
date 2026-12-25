@@ -1767,6 +1767,68 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
     );
 }
 
+/// What the list in `tests/support/ungranted.rs` says a managed call loads in place of
+/// one load without a grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListedAs {
+    Export(String),
+    NewerStages,
+    Unported,
+}
+
+/// The two lists of `tests/support/ungranted.rs` as written in `text`: each load without
+/// a grant with what stands in its place, and the loads under a grant that stand in
+/// place of none. A file without the second list names none.
+fn shared_lists(text: &str) -> (Vec<(String, ListedAs)>, BTreeSet<String>) {
+    let table = |name: &str| -> Option<&str> {
+        let table = &text[text.find(&format!("const {name}"))?..];
+        Some(&table[..table.find("];").expect("a list ends")])
+    };
+    let names = |table: &str| -> Vec<(usize, String)> {
+        table
+            .match_indices("\"dk_")
+            .map(|(at, _)| {
+                let name = &table[at + 1..];
+                (at, name[..name.find('"').expect("a name ends")].to_string())
+            })
+            .collect()
+    };
+    let without = table("LOADS_WITHOUT_A_GRANT").expect("the list of loads without a grant");
+    let mut loads: Vec<(String, ListedAs)> = Vec::new();
+    for (at, name) in names(without) {
+        // A name inside `Export(..)` is the managed form of the entry before it.
+        if without[..at].trim_end().ends_with("Export(") {
+            loads.last_mut().expect("an entry before its form").1 = ListedAs::Export(name);
+            continue;
+        }
+        let rest = &without[at + name.len() + 2..];
+        let form =
+            rest[..rest.find(')').expect("an entry ends")].trim_start_matches([',', ' ', '\n']);
+        loads.push((
+            name,
+            match form.trim() {
+                "NewerStages" => ListedAs::NewerStages,
+                "Unported" => ListedAs::Unported,
+                other => {
+                    assert!(other.starts_with("Export("), "unread form {other:?}");
+                    ListedAs::Export(String::new())
+                }
+            },
+        ));
+    }
+    let alone = names(table("LOADS_UNDER_A_GRANT_ALONE").unwrap_or_default())
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    (loads, alone)
+}
+
+fn shared_list_file() -> String {
+    let path = workspace().join("crates/dinkster-ffi/tests/support/ungranted.rs");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()))
+}
+
 /// The managed execution tests keep a list of every export that opens weights with no
 /// grant and call each one by name (`tests/support/ungranted.rs`). The census finds the
 /// same exports from their signatures and from `LOADS_THAT_TAKE_NO_PATH`, so an export
@@ -1774,29 +1836,170 @@ fn every_export_that_opens_weights_is_judged_as_a_managed_path_or_as_a_legacy_on
 /// there.
 #[test]
 fn the_exports_that_open_weights_with_no_grant_are_the_ones_the_shared_list_names() {
-    let path = workspace().join("crates/dinkster-ffi/tests/support/ungranted.rs");
-    let list = fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
-    let start = list
-        .find("const LOADS_WITHOUT_A_GRANT")
-        .expect("the list of loads without a grant");
-    let table = &list[start..];
-    let table = &table[..table.find("];").expect("the list ends")];
-    // A name inside `Export(..)` is the managed form of the entry before it.
-    let mut listed = BTreeSet::new();
-    let mut rest = table;
-    while let Some(at) = rest.find("\"dk_") {
-        let name = &rest[at + 1..];
-        let name = &name[..name.find('"').expect("a name ends")];
-        if !rest[..at].trim_end().ends_with("Export(") {
-            listed.insert(name.to_string());
-        }
-        rest = &rest[at + 1 + name.len()..];
-    }
+    let (loads, _) = shared_lists(&shared_list_file());
+    let listed: BTreeSet<String> = loads.into_iter().map(|(name, _)| name).collect();
     assert_eq!(
         loads_without_a_grant(&census()),
         listed,
         "exports the census finds, against those the list names"
+    );
+}
+
+/// The same for the loads under a grant: the census finds every export that opens
+/// weights and takes a grant number, and the list names each one, as the managed form
+/// of a load without a grant or as a stage that loads under a grant alone, and names
+/// none twice. The managed execution tests call the ones the list names.
+#[test]
+fn the_exports_that_open_weights_under_a_grant_are_the_ones_the_shared_list_names() {
+    let (loads, alone) = shared_lists(&shared_list_file());
+    let in_place: Vec<String> = loads
+        .into_iter()
+        .filter_map(|(_, form)| match form {
+            ListedAs::Export(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let mut listed: BTreeSet<String> = in_place.iter().cloned().collect();
+    assert_eq!(
+        listed.len(),
+        in_place.len(),
+        "a managed form is listed twice: {in_place:?}"
+    );
+    for name in &alone {
+        assert!(listed.insert(name.clone()), "{name} is in both lists");
+    }
+    let found: BTreeSet<String> = census()
+        .weight_loading_exports()
+        .into_iter()
+        .filter(|(.., admitted)| *admitted)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        found, listed,
+        "exports the census finds, against those the lists name"
+    );
+}
+
+/// The families a managed call samples, by the name of the export that loads the sampler
+/// of each under a grant, and the word a load of the same family carries in its own name.
+const SAMPLED_UNDER_A_GRANT: &[(&str, &[&str])] = &[
+    ("dk_managed_flux_sampler_create", &["_flux_"]),
+    ("dk_managed_h3_sampler_create", &["_h3_"]),
+    ("dk_managed_wan_sampler_create", &["_wan_"]),
+    ("dk_managed_qwen_image_sampler_create", &["_qwen_image_"]),
+];
+
+/// Entries of `loads` listed as having no managed form whose name carries the word of a
+/// family that `samplers` shows a managed call samples.
+fn listed_as_unported_with_a_managed_family(
+    loads: &[(String, ListedAs)],
+    samplers: &BTreeSet<String>,
+) -> Vec<String> {
+    loads
+        .iter()
+        .filter(|(_, form)| *form == ListedAs::Unported)
+        .filter_map(|(name, _)| {
+            let (sampler, _) = SAMPLED_UNDER_A_GRANT.iter().find(|(sampler, words)| {
+                samplers.contains(*sampler) && words.iter().any(|word| name.contains(word))
+            })?;
+            Some(format!(
+                "{name} is listed as of a family with no managed form, and {sampler} loads that family's sampler under a grant"
+            ))
+        })
+        .collect()
+}
+
+/// A load without a grant is listed as `Unported` only while no managed call runs its
+/// family. Once a family has a sampler that loads under a grant, its older ways in are
+/// older ways into a managed family. A diagnostic by name: it reads the word a load
+/// carries, and every sampler the lists name has to be one whose word is known here.
+#[test]
+fn no_load_of_a_family_a_managed_call_samples_is_listed_as_unported() {
+    let (loads, alone) = shared_lists(&shared_list_file());
+    let mut managed: BTreeSet<String> = alone;
+    managed.extend(loads.iter().filter_map(|(_, form)| match form {
+        ListedAs::Export(name) => Some(name.clone()),
+        _ => None,
+    }));
+    let samplers: BTreeSet<String> = managed
+        .into_iter()
+        .filter(|name| name.ends_with("_sampler_create"))
+        .collect();
+    let known: BTreeSet<String> = SAMPLED_UNDER_A_GRANT
+        .iter()
+        .map(|(sampler, _)| sampler.to_string())
+        .collect();
+    assert_eq!(
+        samplers, known,
+        "the samplers the lists name, against those known here"
+    );
+    let findings = listed_as_unported_with_a_managed_family(&loads, &samplers);
+    assert!(findings.is_empty(), "{findings:#?}");
+}
+
+#[test]
+fn the_shared_lists_are_read_as_written_and_a_stale_unported_entry_is_reported() {
+    let (loads, alone) = shared_lists(
+        r#"
+pub const LOADS_WITHOUT_A_GRANT: &[(&str, ManagedForm)] = &[
+    ("dk_wan_sampler_create", Export("dk_managed_wan_sampler_create")),
+    (
+        "dk_flux_sampler_create",
+        Export("dk_managed_flux_sampler_create"),
+    ),
+    ("dk_flux_engine_create", NewerStages),
+    ("dk_wan_engine_create", Unported),
+    ("dk_mgpu_wan_engine_create", Unported),
+    ("dk_unet_engine_create", Unported),
+    ("dk_qwen_image_engine_create", Unported),
+];
+
+pub const LOADS_UNDER_A_GRANT_ALONE: &[&str] = &[
+    "dk_managed_qwen_image_sampler_create",
+];
+pub const AFTER: &[&str] = &["dk_not_in_a_list"];
+"#,
+    );
+    assert_eq!(
+        loads[..3],
+        [
+            (
+                "dk_wan_sampler_create".to_string(),
+                ListedAs::Export("dk_managed_wan_sampler_create".into())
+            ),
+            (
+                "dk_flux_sampler_create".to_string(),
+                ListedAs::Export("dk_managed_flux_sampler_create".into())
+            ),
+            ("dk_flux_engine_create".to_string(), ListedAs::NewerStages),
+        ]
+    );
+    assert_eq!(loads.len(), 7);
+    assert_eq!(
+        alone.iter().collect::<Vec<_>>(),
+        ["dk_managed_qwen_image_sampler_create"]
+    );
+    let samplers: BTreeSet<String> = [
+        "dk_managed_wan_sampler_create",
+        "dk_managed_flux_sampler_create",
+        "dk_managed_qwen_image_sampler_create",
+    ]
+    .map(String::from)
+    .into();
+    let findings = listed_as_unported_with_a_managed_family(&loads, &samplers);
+    assert_eq!(findings.len(), 3, "{findings:#?}");
+    for (finding, name) in findings.iter().zip([
+        "dk_wan_engine_create",
+        "dk_mgpu_wan_engine_create",
+        "dk_qwen_image_engine_create",
+    ]) {
+        assert!(finding.starts_with(name), "{finding}");
+    }
+    // Before a family has a sampler under a grant, its loads are unported.
+    let before: BTreeSet<String> = ["dk_managed_flux_sampler_create".to_string()].into();
+    assert_eq!(
+        listed_as_unported_with_a_managed_family(&loads, &before),
+        [""; 0]
     );
 }
 
