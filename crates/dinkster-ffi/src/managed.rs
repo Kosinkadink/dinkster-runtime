@@ -461,6 +461,9 @@ impl Execution<UniversalMultiGpuEngine> {
 fn is_flux1_diffusion(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::Flux1Diffusion { .. })
 }
+fn is_qwen_image_diffusion(weights: &WeightSpec) -> bool {
+    matches!(weights, WeightSpec::QwenImageDiffusion { .. })
+}
 fn is_h3_diffusion(weights: &WeightSpec) -> bool {
     matches!(weights, WeightSpec::H3Diffusion { .. })
 }
@@ -745,6 +748,28 @@ pub unsafe extern "C" fn dk_managed_flux_sampler_create(
             );
             Ok(())
         },
+    ))
+}
+
+/// Opens a Qwen-Image checkpoint under a grant that declared `checkpoint` as
+/// `qwen_image.diffusion`, on devices assigned to it. The handle is a diffusion handle:
+/// the `dk_diffusion_*` and `dk_mgpu_diffusion_engine_destroy` exports apply.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_sampler_create(
+    grant: u64,
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    checkpoint: *const c_char,
+) -> *mut DkDiffusionHandle {
+    into_handle(diffusion(
+        grant,
+        granted_backends(handles, count),
+        cstr_to_str(checkpoint),
+        Vec::new(),
+        DiffusionFamilyKind::QwenImage,
+        "Qwen-Image diffusion weights",
+        is_qwen_image_diffusion,
+        |_| Ok(()),
     ))
 }
 

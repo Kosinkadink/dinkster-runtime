@@ -11,6 +11,7 @@ use crate::minimax_h3::MiniMaxH3Model;
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
 use crate::minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder;
 use crate::qwen3_vl::Qwen3VlEncoder;
+use crate::qwen_image::QwenImageEngine;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use crate::unified::DiffusionFamilyKind;
@@ -166,6 +167,8 @@ pub enum WeightSpec {
     AutoencoderKlDecoder { path: PathBuf, latent: [usize; 3] },
     #[serde(rename = "flux1.diffusion")]
     Flux1Diffusion { path: PathBuf },
+    #[serde(rename = "qwen_image.diffusion")]
+    QwenImageDiffusion { path: PathBuf },
 }
 
 impl WeightSpec {
@@ -232,6 +235,10 @@ impl WeightSpec {
                     ..Default::default()
                 }
             }
+            Self::QwenImageDiffusion { path } => {
+                let (total, streamed, largest) = QwenImageEngine::host_weight_capacity(path)?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
         })
     }
 }
@@ -257,6 +264,11 @@ impl WeightSpec {
             Self::Flux1Diffusion { .. } => {
                 (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), false)
             }
+            Self::QwenImageDiffusion { .. } => (
+                DiffusionFamilyKind::QwenImage,
+                FamilyMediaDescriptor::qwen_image_mmdit(),
+                false,
+            ),
             _ => return None,
         };
         Some(SamplingTraits { family, media, controlled })

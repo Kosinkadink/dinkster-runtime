@@ -48,7 +48,7 @@ use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
-    UnifiedMiniMaxH3Model, UniversalMultiGpuEngine,
+    UnifiedMiniMaxH3Model, UnifiedQwenImageModel, UniversalMultiGpuEngine,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
@@ -115,6 +115,7 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
     match weights {
         WeightSpec::H3Diffusion { .. } => Some(DiffusionFamilyKind::MiniMaxH3),
         WeightSpec::Flux1Diffusion { .. } => Some(DiffusionFamilyKind::Flux1),
+        WeightSpec::QwenImageDiffusion { .. } => Some(DiffusionFamilyKind::QwenImage),
         WeightSpec::H3FrameEncoder { .. }
         | WeightSpec::H3VideoDecoder { .. }
         | WeightSpec::H3AudioDecoder { .. }
@@ -132,6 +133,7 @@ pub fn family_declaration(family: DiffusionFamilyKind) -> Option<Declaration> {
     match family {
         DiffusionFamilyKind::MiniMaxH3 => Some(UnifiedMiniMaxH3Model::declaration()),
         DiffusionFamilyKind::Flux1 => Some(UnifiedFluxModel::declaration()),
+        DiffusionFamilyKind::QwenImage => Some(UnifiedQwenImageModel::declaration()),
         _ => None,
     }
 }
@@ -147,7 +149,8 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::ClipText { path }
         | WeightSpec::T5Text { path }
         | WeightSpec::AutoencoderKlDecoder { path, .. }
-        | WeightSpec::Flux1Diffusion { path } => path,
+        | WeightSpec::Flux1Diffusion { path }
+        | WeightSpec::QwenImageDiffusion { path } => path,
     }
 }
 
