@@ -358,64 +358,48 @@ impl WanDecoderSpec {
         (is_wan22, patch_size, 1 << spatial_upsamples)
     }
 
-    /// The stage a Wan 2.2 decode may split at: the last that upsamples, when it upsamples
-    /// height and width alone and adds its input back frame for frame. From that upsample
-    /// on every layer takes a chunk's frames one at a time beside what its causal
-    /// convolutions keep, so those layers give the same values run on fewer frames at
-    /// once, in less memory.
-    fn wan22_split_stage(stages: &[Wan22UpBlockSpec]) -> Option<usize> {
-        let at = stages.iter().rposition(|stage| stage.resample.is_some())?;
-        let stage = &stages[at];
-        let spatial = stage.resample.as_ref().is_some_and(|rs| rs.time_conv.is_none());
-        let adds_by_frame = stage.dup_up.is_none_or(|(factor_t, _)| factor_t == 1);
-        let plain_after = stages[at + 1..].iter().all(|later| later.dup_up.is_none());
-        (spatial && adds_by_frame && plain_after).then_some(at)
-    }
-
-    /// Elements of the largest value a Wan 2.2 decode of a `h_lat` by `w_lat` latent holds
-    /// between two layers, for a chunk of a video or for an image, and of the largest from
-    /// the upsample of stage `split.0` on when those layers run `split.1` frames at a time.
-    fn wan22_sizes(
+    /// Elements of the buffers a Wan 2.2 video decode of a `h_lat` by `w_lat` latent runs in
+    /// when the frames each temporal upsample makes go through the layers after it one at
+    /// a time. Every layer then takes one frame beside what its causal convolutions keep,
+    /// so the values are those of a chunk run whole, from smaller buffers. The frames an
+    /// upsample made stay in the buffers of their depth while each goes through the next.
+    fn wan22_by_frame_sizes(
         &self,
         stages: &[Wan22UpBlockSpec],
-        video: bool,
         h_lat: usize,
         w_lat: usize,
-        split: Option<(usize, usize)>,
     ) -> Wan22Sizes {
-        let (mut t, mut h, mut w) = (1, h_lat, w_lat);
-        let mut level = h * w * self.max_channels;
-        let mut tail = 0;
-        // The frames the layers after the split run at once, once the walk is past it.
-        let mut tail_frames = None;
-        let mut hold = |frames: Option<usize>, elems: usize| match frames {
-            Some(_) => tail = tail.max(elems),
-            None => level = level.max(elems),
-        };
-        for (at, stage) in stages.iter().enumerate() {
-            let frames = tail_frames.map_or(t, |frames: usize| frames.min(t));
+        let (mut h, mut w) = (h_lat, w_lat);
+        // The middle block runs in the first depth's buffers.
+        let mut depth = Wan22Depth { value: h * w * self.max_channels, kept: 0 };
+        let mut temporary = depth.value;
+        let mut depths = Vec::new();
+        // Whether the stage reads a frame the depth before holds, which stays as it is.
+        let mut reads_held = false;
+        for stage in stages {
+            if stage.dup_up.is_some() && !reads_held {
+                depth.kept = depth.kept.max(h * w * stage.in_dim);
+            }
+            reads_held = false;
             for block in &stage.res_blocks {
-                hold(tail_frames, frames * h * w * block.in_dim.max(block.out_dim));
+                let value = h * w * block.in_dim.max(block.out_dim);
+                depth.value = depth.value.max(value);
+                temporary = temporary.max(value);
             }
             if let Some(resample) = &stage.resample {
-                let c_in = resample.conv2d.c_in;
-                if resample.time_conv.is_some() && video {
-                    // The convolution writes twice the channels, which become twice the
-                    // frames.
-                    hold(tail_frames, 2 * frames * h * w * c_in);
-                    t *= 2;
-                }
-                if split.is_some_and(|(stage, _)| stage == at) {
-                    tail_frames = split.map(|(_, frames)| frames);
-                }
-                let frames = tail_frames.map_or(t, |frames| frames.min(t));
+                let frames = if resample.time_conv.is_some() { 2 } else { 1 };
                 (h, w) = (2 * h, 2 * w);
-                hold(tail_frames, frames * h * w * c_in.max(resample.conv2d.c_out));
+                temporary = temporary.max(frames * h * w * resample.conv2d.c_in);
+                depth.value = depth.value.max(frames * h * w * resample.conv2d.c_out);
+                if frames == 2 {
+                    depths.push(std::mem::take(&mut depth));
+                    reads_held = true;
+                }
             }
         }
-        let frames = tail_frames.map_or(t, |frames| frames.min(t));
-        hold(tail_frames, frames * h * w * self.head_conv.c_in.max(self.head_conv.c_out));
-        Wan22Sizes { level: level.max(tail), tail }
+        temporary = temporary.max(h * w * self.head_conv.c_in);
+        depths.push(depth);
+        Wan22Sizes { depths, temporary }
     }
 
     /// Bytes of one frame of the input each causal convolution of a Wan 2.2 decode keeps
@@ -451,13 +435,66 @@ impl WanDecoderSpec {
     }
 }
 
-/// What a Wan 2.2 decode sizes its buffers by, in elements.
+/// What a Wan 2.2 video decode sizes its buffers by when it runs frame by frame, in
+/// elements.
 struct Wan22Sizes {
-    /// The largest value between two layers: each buffer any layer may use holds one.
+    /// The depths a frame passes through: the layers up to the first temporal upsample,
+    /// those from it to the next, and so on to the head.
+    depths: Vec<Wan22Depth>,
+    /// The largest value a layer holds while it runs: each temporary buffer holds one.
+    temporary: usize,
+}
+
+#[derive(Default)]
+struct Wan22Depth {
+    /// The largest value between two layers of the depth: each of its two buffers holds
+    /// one.
+    value: usize,
+    /// The largest stage input the depth keeps a copy of, for a stage that adds its input
+    /// back to its output.
+    kept: usize,
+}
+
+/// One way to run a decode, by the bytes of its buffers.
+struct DecodeWay {
+    /// A buffer a chunk passes through between its layers.
     level: usize,
-    /// The largest value of the layers a split decode runs on fewer frames, which have one
-    /// buffer more, or zero for a decode that does not split.
-    tail: usize,
+    /// Each of the two buffers a layer uses while it runs.
+    temporary: usize,
+    /// The buffer for the input of a stage that adds it back to its output.
+    kept: usize,
+    /// For a Wan 2.2 video run frame by frame, a buffer and the kept stage input of each
+    /// depth after the first. Empty for a decode that runs its chunks whole.
+    deeper: Vec<(usize, usize)>,
+    by_frame: bool,
+}
+
+impl DecodeWay {
+    /// Bytes of the buffers beside the ones every way has: `levels` of the chunk's own.
+    fn bytes(&self, levels: usize) -> usize {
+        let deeper: usize = self.deeper.iter().map(|(value, kept)| 2 * value + kept).sum();
+        levels * self.level + 2 * self.temporary + self.kept + deeper
+    }
+}
+
+/// What the stages of one chunk of a Wan 2.2 decode run with.
+struct Wan22Run<'a> {
+    backend: &'a CudaBackend,
+    stages: &'a [Wan22UpBlockSpec],
+    head_conv: &'a CausalConv3dSpec,
+    head_gamma: *const f32,
+    w_base: *const u8,
+    /// Each depth's two buffers and the one it keeps a stage's input in.
+    depths: &'a [[*mut c_void; 3]],
+    tmp_a: *mut c_void,
+    tmp_b: *mut c_void,
+    im2col: *mut c_void,
+    /// Whether the frames a temporal upsample makes go on one at a time.
+    by_frame: bool,
+    first_chunk: bool,
+    /// Where the chunk's frames go, and the bytes of one.
+    video: *mut u8,
+    video_frame_bytes: usize,
 }
 
 /// The latents of a decode: `[b, z_dim, t_lat, h_lat, w_lat]` at a device address in the
@@ -1452,6 +1489,152 @@ impl WanVaeEngine {
         Ok(())
     }
 
+    /// Runs the stages from `at` on and the head on the `t` frames of `h` by `w` at
+    /// `input`, and adds the frames it wrote to `frames_out`. `held` says that `input` is
+    /// the caller's, which the stages leave as it is; otherwise it is the first buffer of
+    /// `depth`.
+    ///
+    /// A decode that runs frame by frame gives each frame a temporal upsample made to the
+    /// stages after it in turn, at the next depth. Each frame starts at the causal
+    /// convolution the one before it started at, which holds what that one kept.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_wan22_stages(
+        run: &Wan22Run<'_>,
+        mut caches: Option<&mut [GpuCausalCacheSlot]>,
+        cache_idx: &mut usize,
+        at: usize,
+        depth: usize,
+        input: *const c_void,
+        held: bool,
+        mut t: usize,
+        mut h: usize,
+        mut w: usize,
+        frames_out: &mut usize,
+    ) -> Result<()> {
+        let stream = run.backend.compute_stream();
+        let [first, second, kept] = run.depths[depth];
+        let own = [first, second];
+        let mut cur_in = input;
+        // The buffer the next layer writes, and whether `cur_in` is still the caller's.
+        let mut next = usize::from(!held);
+        let mut held = held;
+        for (at, stage) in run.stages.iter().enumerate().skip(at) {
+            let (in_t, in_h, in_w) = (t, h, w);
+            let stage_in = match (stage.dup_up, held) {
+                (Some(_), false) => {
+                    let bytes = in_t * in_h * in_w * stage.in_dim * 2;
+                    dinkster_hal::d2d_copy_async(kept, cur_in, bytes, stream)?;
+                    kept as *const c_void
+                }
+                _ => cur_in,
+            };
+            for block in &stage.res_blocks {
+                Self::exec_resblock(
+                    run.backend,
+                    block,
+                    run.w_base,
+                    cur_in,
+                    run.tmp_a,
+                    run.tmp_b,
+                    run.im2col,
+                    own[next],
+                    t,
+                    h,
+                    w,
+                    caches.as_deref_mut(),
+                    cache_idx,
+                    true,
+                )?;
+                (cur_in, next, held) = (own[next], next ^ 1, false);
+            }
+            if let Some(resample) = &stage.resample {
+                (t, h, w) = Self::exec_resample_up(
+                    run.backend,
+                    resample,
+                    run.w_base,
+                    cur_in,
+                    run.tmp_a,
+                    run.tmp_b,
+                    run.im2col,
+                    own[next],
+                    t,
+                    h,
+                    w,
+                    caches.as_deref_mut(),
+                    cache_idx,
+                    true,
+                )?;
+                (cur_in, next, held) = (own[next], next ^ 1, false);
+            }
+            if let Some((factor_t, factor_s)) = stage.dup_up {
+                dk_wan_dup_up_3d_bf16(
+                    stage_in,
+                    cur_in as *mut c_void,
+                    1,
+                    in_t as i32,
+                    in_h as i32,
+                    in_w as i32,
+                    stage.in_dim as i32,
+                    stage.out_dim as i32,
+                    factor_t as i32,
+                    factor_s as i32,
+                    i32::from(run.first_chunk),
+                    1,
+                    stream,
+                );
+            }
+            let temporal = stage.resample.as_ref().is_some_and(|rs| rs.time_conv.is_some());
+            if run.by_frame && temporal {
+                let frame_bytes = h * w * stage.out_dim * 2;
+                let from = *cache_idx;
+                for frame in 0..t {
+                    *cache_idx = from;
+                    Self::run_wan22_stages(
+                        run,
+                        caches.as_deref_mut(),
+                        cache_idx,
+                        at + 1,
+                        depth + 1,
+                        (cur_in as *const u8).add(frame * frame_bytes) as *const c_void,
+                        true,
+                        1,
+                        h,
+                        w,
+                        frames_out,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        dk_wan_rms_norm_nthwc_bf16(
+            cur_in,
+            run.head_gamma,
+            run.tmp_a,
+            (t * h * w) as i64,
+            run.head_conv.c_in as i32,
+            1,
+            stream,
+        );
+        Self::exec_cached_conv3d(
+            run.backend,
+            run.head_conv,
+            run.w_base,
+            run.tmp_a,
+            t,
+            h,
+            w,
+            run.im2col,
+            run.video.add(*frames_out * run.video_frame_bytes) as *mut c_void,
+            std::ptr::null(),
+            0.0,
+            caches,
+            cache_idx,
+            true,
+        )?;
+        *frames_out += t;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_resample_up(
         backend: &CudaBackend,
@@ -2092,9 +2275,6 @@ impl WanVaeEngine {
             cur += align(held_frames * out_frame_elems * 4);
         }
 
-        let off_stage_in = cur;
-        cur += align(stage_in_elems * 2);
-
         let off_q = cur;
         cur += align(2 * mid_s * mid_c * 2);
         let off_k = cur;
@@ -2107,10 +2287,9 @@ impl WanVaeEngine {
         cur += align(IM2COL_TILE_CAP_BYTES);
 
         // The ways to run the same decode, the faster first: every chunk whole, and for a
-        // Wan 2.2 video the last stages one frame at a time, which gives the same values
-        // from smaller buffers. Each is sized with the frames its causal convolutions keep,
-        // which a Wan 2.2 video places beside its buffers, and which way runs is the
-        // workspace's choice.
+        // Wan 2.2 video frame by frame, which gives the same values from smaller buffers.
+        // Each is sized with the frames its causal convolutions keep, which a Wan 2.2
+        // video places beside its buffers, and which way runs is the workspace's choice.
         let wan22_video = match &self.decoder.stages {
             WanDecoderStages::Wan22(stages) if t_lat > 1 => Some(stages),
             _ => None,
@@ -2122,22 +2301,33 @@ impl WanVaeEngine {
             .filter(|frame| **frame > 0)
             .map(|frame| GpuCausalCacheSlot::buffer_bytes(*frame))
             .sum();
-        // A way: the stage it splits at with the frames it runs at once, the bytes of a
-        // buffer every layer may use, and the bytes of the one the split layers add.
-        let mut ways = vec![(None, align(max_chunk_elems * 2), 0)];
+        let whole = align(max_chunk_elems * 2);
+        let mut ways = vec![DecodeWay {
+            level: whole,
+            temporary: whole,
+            kept: align(stage_in_elems * 2),
+            deeper: Vec::new(),
+            by_frame: false,
+        }];
         if let Some(stages) = wan22_video {
-            if let Some(stage) = WanDecoderSpec::wan22_split_stage(stages) {
-                let split = Some((stage, 1));
-                let sizes = self.decoder.wan22_sizes(stages, true, h_lat, w_lat, split);
-                let level = sizes.level.max(t_lat * h_lat * w_lat * self.z_dim);
-                ways.push((split, align(level * 2), align(sizes.tail * 2)));
-            }
+            let sizes = self.decoder.wan22_by_frame_sizes(stages, h_lat, w_lat);
+            let bytes = |elems: usize| align(elems * 2);
+            ways.push(DecodeWay {
+                level: bytes(sizes.depths[0].value),
+                temporary: bytes(sizes.temporary),
+                kept: bytes(sizes.depths[0].kept),
+                deeper: sizes.depths[1..]
+                    .iter()
+                    .map(|depth| (bytes(depth.value), bytes(depth.kept)))
+                    .collect(),
+                by_frame: true,
+            });
         }
-        let level_count = pool_levels + mid_levels + 2;
+        let levels = pool_levels + mid_levels;
         let layouts: Vec<WorkspaceLayout> = ways
             .iter()
-            .map(|(_, level, tail)| WorkspaceLayout {
-                device_bytes: cur + level_count * level + tail + cache_bytes,
+            .map(|way| WorkspaceLayout {
+                device_bytes: cur + way.bytes(levels) + cache_bytes,
                 host_bytes: 0,
             })
             .collect();
@@ -2145,25 +2335,33 @@ impl WanVaeEngine {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let weights = self.weights.hold_all()?;
         let placed = self.scratch.place(&layouts)?.layout;
-        let (split, per_level_bytes, tail_bytes) = ways[placed];
+        let way = &ways[placed];
+        let per_level_bytes = way.level;
         if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
             eprintln!(
-                "wan vae decode: layouts of {:?} MiB, took {placed}; a buffer is {} MiB, kept frames {} MiB",
+                "wan vae decode: layouts of {:?} MiB, took {placed}; a buffer is {} MiB, a temporary {} MiB, kept frames {} MiB",
                 layouts.iter().map(|layout| layout.device_bytes >> 20).collect::<Vec<_>>(),
-                per_level_bytes >> 20,
+                way.level >> 20,
+                way.temporary >> 20,
                 cache_bytes >> 20,
             );
         }
         let off_buf_pool = cur;
-        cur += pool_levels * per_level_bytes;
+        cur += pool_levels * way.level;
         let off_mid_buf = cur;
-        cur += mid_levels * per_level_bytes;
+        cur += mid_levels * way.level;
+        let off_stage_in = cur;
+        cur += way.kept;
+        // Each deeper depth's two buffers and kept stage input, one after another.
+        let mut off_deeper = Vec::with_capacity(way.deeper.len());
+        for &(value, kept) in &way.deeper {
+            off_deeper.push([cur, cur + value, cur + 2 * value]);
+            cur += 2 * value + kept;
+        }
         let off_tmp_a = cur;
-        cur += per_level_bytes;
+        cur += way.temporary;
         let off_tmp_b = cur;
-        cur += per_level_bytes;
-        let off_tail = cur;
-        cur += tail_bytes;
+        cur += way.temporary;
         let off_caches = cur;
         let s_base = self.scratch.ptr_offset(0) as *mut u8;
         let w_base = weights[0] as *const u8;
@@ -2267,19 +2465,22 @@ impl WanVaeEngine {
                 let z_frame_bytes = h_lat * w_lat * self.z_dim * 2;
                 let buf0 = s_base.add(off_buf_pool) as *mut c_void;
                 let buf1 = s_base.add(off_buf_pool + per_level_bytes) as *mut c_void;
-                let buf_stage_in = s_base.add(off_stage_in) as *mut c_void;
                 let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
                 let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
-                let tail_buf = s_base.add(off_tail) as *mut c_void;
                 let im2col = s_base.add(off_im2col) as *mut c_void;
+                let at = |offset: usize| s_base.add(offset) as *mut c_void;
+                let depths: Vec<[*mut c_void; 3]> =
+                    std::iter::once([off_buf_pool, off_buf_pool + per_level_bytes, off_stage_in])
+                        .chain(off_deeper.iter().copied())
+                        .map(|[first, second, kept]| [at(first), at(second), at(kept)])
+                        .collect();
+                let by_frame = way.by_frame;
 
                 for i in 0..t_lat {
                     let first_chunk = i == 0;
                     let mut c_idx = 0usize;
                     let x_chunk = s_base.add(off_z_conv2 + i * z_frame_bytes) as *const c_void;
-                    let mut cur_t = 1usize;
-                    let mut cur_h = h_lat;
-                    let mut cur_w = w_lat;
+                    let (cur_t, cur_h, cur_w) = (1usize, h_lat, w_lat);
 
                     Self::exec_cached_conv3d(
                         &backend,
@@ -2344,212 +2545,37 @@ impl WanVaeEngine {
                         true,
                     )?;
 
-                    let mut cur_in = buf0;
-                    let mut cur_out = buf1;
                     let held_at = if streamed { 0 } else { out_frame_cursor };
                     let video_frame_bytes = h_dec * w_dec * dec_out_c * 2;
-                    let video_at = s_base.add(off_vid_nthwc + held_at * video_frame_bytes);
-                    let head_gamma = w_base.add(dec_hg) as *const f32;
-                    let mut tail_ran = false;
-                    for (at, stg) in stages.iter().enumerate() {
-                        let stg_in_t = cur_t;
-                        let stg_in_h = cur_h;
-                        let stg_in_w = cur_w;
-                        if stg.dup_up.is_some() {
-                            dinkster_hal::d2d_copy_async(
-                                buf_stage_in,
-                                cur_in,
-                                stg_in_t * stg_in_h * stg_in_w * stg.in_dim * 2,
-                                stream,
-                            )?;
-                        }
-                        for rb in &stg.res_blocks {
-                            Self::exec_resblock(
-                                &backend,
-                                rb,
-                                w_base,
-                                cur_in,
-                                tmp_a,
-                                tmp_b,
-                                im2col,
-                                cur_out,
-                                cur_t,
-                                cur_h,
-                                cur_w,
-                                caches_opt.as_deref_mut(),
-                                &mut c_idx,
-                                true,
-                            )?;
-                            std::mem::swap(&mut cur_in, &mut cur_out);
-                        }
-                        let tail_frames = match split {
-                            Some((stage, frames)) if stage == at && frames < cur_t => Some(frames),
-                            _ => None,
-                        };
-                        if let (Some(frames), Some(rs)) = (tail_frames, stg.resample.as_ref()) {
-                            // The rest of the decoder, a few frames of the chunk at a time:
-                            // each run starts at the same causal caches, which hold what
-                            // the run before it kept.
-                            let chunk_frame_bytes = cur_h * cur_w * rs.conv2d.c_in * 2;
-                            let stage_frame_bytes = stg_in_h * stg_in_w * stg.in_dim * 2;
-                            let tail_slots = c_idx;
-                            for first in (0..cur_t).step_by(frames) {
-                                let count = frames.min(cur_t - first);
-                                c_idx = tail_slots;
-                                let (_, tail_h, tail_w) = Self::exec_resample_up(
-                                    &backend,
-                                    rs,
-                                    w_base,
-                                    (cur_in as *const u8).add(first * chunk_frame_bytes)
-                                        as *const c_void,
-                                    tmp_a,
-                                    tmp_b,
-                                    im2col,
-                                    cur_out,
-                                    count,
-                                    cur_h,
-                                    cur_w,
-                                    caches_opt.as_deref_mut(),
-                                    &mut c_idx,
-                                    true,
-                                )?;
-                                if let Some((ft, fs)) = stg.dup_up {
-                                    dk_wan_dup_up_3d_bf16(
-                                        (buf_stage_in as *mut u8).add(first * stage_frame_bytes)
-                                            as *mut c_void,
-                                        cur_out,
-                                        1,
-                                        count as i32,
-                                        stg_in_h as i32,
-                                        stg_in_w as i32,
-                                        stg.in_dim as i32,
-                                        stg.out_dim as i32,
-                                        ft as i32,
-                                        fs as i32,
-                                        i32::from(first_chunk),
-                                        1,
-                                        stream,
-                                    );
-                                }
-                                let (mut tail_in, mut tail_out) = (cur_out, tail_buf);
-                                for later in &stages[at + 1..] {
-                                    for rb in &later.res_blocks {
-                                        Self::exec_resblock(
-                                            &backend,
-                                            rb,
-                                            w_base,
-                                            tail_in,
-                                            tmp_a,
-                                            tmp_b,
-                                            im2col,
-                                            tail_out,
-                                            count,
-                                            tail_h,
-                                            tail_w,
-                                            caches_opt.as_deref_mut(),
-                                            &mut c_idx,
-                                            true,
-                                        )?;
-                                        std::mem::swap(&mut tail_in, &mut tail_out);
-                                    }
-                                }
-                                dk_wan_rms_norm_nthwc_bf16(
-                                    tail_in,
-                                    head_gamma,
-                                    tmp_a,
-                                    (count * tail_h * tail_w) as i64,
-                                    dec_hc.c_in as i32,
-                                    1,
-                                    stream,
-                                );
-                                Self::exec_cached_conv3d(
-                                    &backend,
-                                    &dec_hc,
-                                    w_base,
-                                    tmp_a,
-                                    count,
-                                    tail_h,
-                                    tail_w,
-                                    im2col,
-                                    video_at.add(first * video_frame_bytes) as *mut c_void,
-                                    std::ptr::null(),
-                                    0.0,
-                                    caches_opt.as_deref_mut(),
-                                    &mut c_idx,
-                                    true,
-                                )?;
-                            }
-                            tail_ran = true;
-                            break;
-                        }
-                        if let Some(ref rs) = stg.resample {
-                            let (nt, nh, nw) = Self::exec_resample_up(
-                                &backend,
-                                rs,
-                                w_base,
-                                cur_in,
-                                tmp_a,
-                                tmp_b,
-                                im2col,
-                                cur_out,
-                                cur_t,
-                                cur_h,
-                                cur_w,
-                                caches_opt.as_deref_mut(),
-                                &mut c_idx,
-                                true,
-                            )?;
-                            std::mem::swap(&mut cur_in, &mut cur_out);
-                            cur_t = nt;
-                            cur_h = nh;
-                            cur_w = nw;
-                        }
-                        if let Some((ft, fs)) = stg.dup_up {
-                            dk_wan_dup_up_3d_bf16(
-                                buf_stage_in,
-                                cur_in,
-                                1,
-                                stg_in_t as i32,
-                                stg_in_h as i32,
-                                stg_in_w as i32,
-                                stg.in_dim as i32,
-                                stg.out_dim as i32,
-                                ft as i32,
-                                fs as i32,
-                                i32::from(first_chunk),
-                                1, // add_to_dst = 1!
-                                stream,
-                            );
-                        }
-                    }
-
-                    if !tail_ran {
-                        dk_wan_rms_norm_nthwc_bf16(
-                            cur_in,
-                            head_gamma,
-                            tmp_a,
-                            (cur_t * cur_h * cur_w) as i64,
-                            dec_hc.c_in as i32,
-                            1,
-                            stream,
-                        );
-                        Self::exec_cached_conv3d(
-                            &backend,
-                            &dec_hc,
-                            w_base,
-                            tmp_a,
-                            cur_t,
-                            cur_h,
-                            cur_w,
-                            im2col,
-                            video_at as *mut c_void,
-                            std::ptr::null(),
-                            0.0,
-                            caches_opt.as_deref_mut(),
-                            &mut c_idx,
-                            true,
-                        )?;
-                    }
+                    let run = Wan22Run {
+                        backend: &backend,
+                        stages: &stages,
+                        head_conv: &dec_hc,
+                        head_gamma: w_base.add(dec_hg) as *const f32,
+                        w_base,
+                        depths: &depths,
+                        tmp_a,
+                        tmp_b,
+                        im2col,
+                        by_frame,
+                        first_chunk,
+                        video: s_base.add(off_vid_nthwc + held_at * video_frame_bytes),
+                        video_frame_bytes,
+                    };
+                    let mut chunk_frames = 0usize;
+                    Self::run_wan22_stages(
+                        &run,
+                        caches_opt.as_deref_mut(),
+                        &mut c_idx,
+                        0,
+                        0,
+                        buf0,
+                        false,
+                        1,
+                        h_lat,
+                        w_lat,
+                        &mut chunk_frames,
+                    )?;
                     if use_dec_caches && c_idx != cache_frames.len() {
                         bail!(
                             "A Wan 2.2 decode reached {c_idx} causal convolutions and placed the caches of {}",
@@ -2563,28 +2589,28 @@ impl WanVaeEngine {
                             s_base.add(off_out) as *mut c_void,
                             1,
                             self.image_channels as i32,
-                            cur_t as i32,
+                            chunk_frames as i32,
                             h_dec as i32,
                             w_dec as i32,
                             p as i32,
                             0,
                             stream,
                         );
-                        // The chunk is `[channels, cur_t, h_vid, w_vid]` and the video
+                        // The chunk is `[channels, chunk_frames, h_vid, w_vid]` and the video
                         // `[channels, t_vid, h_vid, w_vid]`: each channel's frames go to
                         // their place among that channel's.
                         let plane = h_vid * w_vid;
                         for channel in 0..self.image_channels {
                             let frames = &mut video[(channel * t_vid + out_frame_cursor) * plane..]
-                                [..cur_t * plane];
+                                [..chunk_frames * plane];
                             self.scratch.copy_to_host_async(
-                                off_out + channel * cur_t * plane * 4,
+                                off_out + channel * chunk_frames * plane * 4,
                                 bytemuck::cast_slice_mut(frames),
                                 stream,
                             )?;
                         }
                     }
-                    out_frame_cursor += cur_t;
+                    out_frame_cursor += chunk_frames;
                 }
             } else {
                 // `vae.py:491-511`: `iter_ = 1 + (t_lat - 1).div_ceil(2)` (chunk 0: 1 frame, chunks 1..: up to 2 frames)

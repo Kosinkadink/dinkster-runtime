@@ -25,21 +25,22 @@ fn decoded(path: &str, budget: usize) -> Result<Vec<f32>> {
     vae.decode_host_f32(&latent(vae.z_dim()), 1, 5, 20, 36)
 }
 
-/// With room for every chunk whole the decoder runs them whole. With less it runs its
-/// last stages one frame at a time, which needs about 300 MiB less for this latent, and
-/// the video is the same to the bit. With too little for that it is refused: there is no
-/// third way that gives other values.
+/// With room for every chunk whole the decoder runs them whole. With less it gives the
+/// frames each temporal upsample makes to the later stages one at a time, which needs
+/// about 500 MiB less for this latent, and the video is the same to the bit. With too
+/// little for that it is refused: there is no third way that gives other values.
 #[test]
 #[ignore = "needs DINKSTER_WAN_VAE, the path of a Wan 2.2 autoencoder checkpoint"]
-fn a_wan22_video_decodes_to_the_same_values_whole_and_split() {
+fn a_wan22_video_decodes_to_the_same_values_whole_and_frame_by_frame() {
     let _device = dinkster_hal::device_test_guard();
     let path = std::env::var("DINKSTER_WAN_VAE").expect("DINKSTER_WAN_VAE names the checkpoint");
     let whole = decoded(&path, 8192 * MIB).unwrap();
     assert!(whole.iter().all(|value| value.is_finite()));
-    // The checkpoint is 1346 MiB on the device and the decode of whole chunks needs
-    // 1510 MiB beside it; split it needs 1195 MiB.
-    let split = decoded(&path, 2816 * MIB).unwrap();
-    assert!(whole == split, "the split decode gave other values");
+    // The checkpoint is 1346 MiB on the device, and the device's context and libraries
+    // count for 290 MiB. The decode of whole chunks needs 1510 MiB beside them; frame by
+    // frame it needs 994 MiB.
+    let by_frame = decoded(&path, 2816 * MIB).unwrap();
+    assert!(whole == by_frame, "the decode frame by frame gave other values");
     let refused = decoded(&path, 2048 * MIB).unwrap_err();
     assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
 }
