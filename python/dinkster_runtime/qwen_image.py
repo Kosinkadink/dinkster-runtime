@@ -1,7 +1,8 @@
 """Qwen-Image text encoding and sampling over host float32 buffers.
 
 Each stage loads and runs under a managed grant and takes its device and host memory
-from the runtime's shared pool. A caller passes no memory figure and needs no Torch.
+from the runtime's shared pool. A caller passes no memory figure and needs no Torch. The
+runtime has no load of either stage for a caller without a grant.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from collections.abc import Callable, Sequence
 from functools import cache
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 from .patcher import (
     _CANCEL_PROBE,
@@ -24,7 +26,6 @@ from .patcher import (
     _DiffusionRanks,
     _f32_input,
     _get_ffi,
-    _load,
     _raise_last_err,
     _SampleEvents,
 )
@@ -79,19 +80,34 @@ def qwen_image_route_supports(checkpoint: str | Path) -> bool:
     return bool(supported)
 
 
+def _load_under_grant(stage: str, export: str, grant: ManagedGrant | None, *args: Any) -> int:
+    """Load `stage` through `export`, which the runtime has only under a grant. A caller
+    without one is refused here by the stage's name, before the library is read."""
+    if grant is None:
+        raise ValueError(
+            f"{stage} loads only under a managed grant. Pass the grant of the call "
+            "that declared its checkpoint."
+        )
+    lib = _ffi()
+    handle = getattr(lib, export)(grant.number, *args)
+    if not handle:
+        _raise_last_err(lib, export)
+    return handle
+
+
 class DinksterQwenImageTextEncoder:
     """The Qwen2.5-VL language model of a Qwen-Image prompt, tokenizer included."""
 
     def __init__(
         self, backend: DinksterBackend, checkpoint_path: str | Path, *, grant: ManagedGrant
     ) -> None:
+        self._handle = _load_under_grant(
+            "DinksterQwenImageTextEncoder", "dk_managed_qwen_image_text_encoder_create", grant,
+            backend._handle, str(checkpoint_path).encode(),
+        )
         self._lib = _ffi()
         self._lock = Lock()
         self.backend = backend
-        self._handle = _load(
-            self._lib, "qwen_image_text_encoder", grant,
-            backend._handle, str(checkpoint_path).encode(),
-        )
         self._weight_owners = self._lib.dk_qwen_image_text_encoder_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
@@ -155,14 +171,14 @@ class DinksterQwenImageSampler(_DiffusionRanks):
         self, checkpoint_path: str | Path, *, backends: tuple[DinksterBackend, ...],
         grant: ManagedGrant,
     ) -> None:
+        handles = (ctypes.c_void_p * len(backends))(*(be._handle for be in backends))
+        self._handle = _load_under_grant(
+            "DinksterQwenImageSampler", "dk_managed_qwen_image_sampler_create", grant,
+            handles, len(handles), str(checkpoint_path).encode(),
+        )
         self._lib = _ffi()
         self._lock = Lock()
         self.backends = backends
-        handles = (ctypes.c_void_p * len(backends))(*(be._handle for be in backends))
-        self._handle = _load(
-            self._lib, "qwen_image_sampler", grant, handles, len(handles),
-            str(checkpoint_path).encode(),
-        )
         self._weight_owners = self._lib.dk_diffusion_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
