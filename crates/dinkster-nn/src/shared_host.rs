@@ -5899,12 +5899,20 @@ mod tests {
 
         let ref_blocks = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
         // With host memory to spare the load leaves a host copy of every block, so the park
-        // makes none.
+        // makes none. A device under Windows video memory management (WDDM) keeps no copy
+        // from a load of what it holds: there the first park makes them.
         let held_after_load = HostRamPool::global().stats().held_host_bytes;
-        assert!(
-            held_after_load >= num_blocks * block_bytes,
-            "expected host copies from the load in HostRamPool, got {held_after_load}"
-        );
+        if be0.pool().is_wddm(&be0) {
+            assert_eq!(
+                held_after_load, 0,
+                "a load on a WDDM device left host copies of blocks the device holds"
+            );
+        } else {
+            assert!(
+                held_after_load >= num_blocks * block_bytes,
+                "expected host copies from the load in HostRamPool, got {held_after_load}"
+            );
+        }
         // Copies of what the device holds are given back first when host memory is asked
         // for, and the next park makes them again.
         HostRamPool::global().release(usize::MAX >> 1);
