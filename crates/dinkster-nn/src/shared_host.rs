@@ -5477,6 +5477,9 @@ mod tests {
         let ckpt = make_temp_ckpt("context_pass", blocks, len, 0x5c);
         let mut ctx = crate::ExecutionContext::new_lane(&be).unwrap();
         let (base, budget) = (be.allocated_vram_bytes(), be.vram_budget_bytes());
+        // What the driver's context has grown by, which the device's ledger counts with
+        // what is mapped. It grows at the first pass a process runs.
+        let grown = be.context_growth_bytes();
         let weights = blocks * len;
         let load = |key| {
             BlockStreamer::build_streaming_from_checkpoint(
@@ -5532,8 +5535,11 @@ mod tests {
             assert!(back.as_slice()[..blocks * len] == packed[..], "a block read back wrong");
             (copied() - start, whole)
         };
+        // The weights mapped, the workspace mapped, and all the device holds beyond what
+        // it held before and what the driver's context has grown by since.
         let held = |model: &BlockStreamer, ctx: &crate::ExecutionContext| {
-            (model.mapped_vmm_bytes(), ctx.ws.mapped_bytes(), be.allocated_vram_bytes() - base)
+            let mapped = be.allocated_vram_bytes() + grown - base - be.context_growth_bytes();
+            (model.mapped_vmm_bytes(), ctx.ws.mapped_bytes(), mapped)
         };
         assert_eq!(pass(&model, &mut ctx), (weights, false));
         assert_eq!(held(&model, &ctx), (weights, workspace, weights + workspace));
