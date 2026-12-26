@@ -6142,4 +6142,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(ckpt_a.parent().unwrap());
         let _ = std::fs::remove_dir_all(ckpt_b.parent().unwrap());
     }
+
+    /// A model limited to a block window holds the window's blocks on the device whole and
+    /// none of the others, and a pass runs those blocks alone with the bytes a pass over
+    /// the whole model reads. The window moves over the same weights. A device that cannot
+    /// hold a window refuses the pass with `BlockWindowDoesNotFit` and runs a window that
+    /// fits; with the window lifted the model runs whole again.
+    #[test]
+    fn a_block_window_runs_its_blocks_whole_or_refuses_and_lifts_to_the_whole_model() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let (blocks, block) = (6usize, 4 << 20);
+        let ckpt = make_temp_ckpt("block_window", blocks, block, 0x47);
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let mut model = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.block_window", &vec![block; blocks], 0, |st, i, sw| {
+                push_produced(sw, st.bytes(&format!("blk.{i}.raw"))?)?;
+                Ok(())
+            },
+        ).unwrap().1;
+        place(&mut model);
+        let on_device = || crate::pool_stats(&be).held_for(dinkster_hal::PoolUse::Weights);
+        let whole = on_device();
+        let mut back = PinnedHostBuffer::alloc(block).unwrap();
+        // Runs a pass, checks the bytes of every block it runs and returns which it ran.
+        let mut pass = |model: &mut BlockStreamer| -> Result<Vec<usize>> {
+            let mut ran = Vec::new();
+            let dst = back.as_mut_slice().as_mut_ptr() as usize;
+            model.run_all(None, |i, ptr, be| {
+                let status = unsafe {
+                    (be.hal_vtable().memcpy_d2h_async)(dst as *mut c_void, ptr, block, be.compute_stream())
+                };
+                assert_eq!(status, 0);
+                be.sync_compute()?;
+                let read = unsafe { std::slice::from_raw_parts(dst as *const u8, block) };
+                assert!(
+                    (0..block).all(|j| read[j] == ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x47),
+                    "block {i} read wrong"
+                );
+                ran.push(i);
+                Ok(())
+            })?;
+            Ok(ran)
+        };
+        assert_eq!(pass(&mut model).unwrap(), (0..blocks).collect::<Vec<_>>());
+
+        model.set_block_window(Some(2..5)).unwrap();
+        assert_eq!(pass(&mut model).unwrap(), vec![2, 3, 4]);
+        assert_eq!(whole - on_device(), 3 * block);
+        model.set_block_window(Some(0..2)).unwrap();
+        assert_eq!(pass(&mut model).unwrap(), vec![0, 1]);
+        assert_eq!(whole - on_device(), 4 * block);
+
+        // Room for three blocks: a window of four is refused, one of three runs.
+        model.park_to_pinned_host().unwrap();
+        let budget = be.vram_budget_bytes();
+        be.set_budget_bytes(be.allocated_vram_bytes() + 3 * block);
+        model.set_block_window(Some(1..5)).unwrap();
+        let refused = pass(&mut model).unwrap_err();
+        let refusal = refused
+            .downcast_ref::<crate::BlockWindowDoesNotFit>()
+            .unwrap_or_else(|| panic!("refused with {refused:#}"));
+        assert_eq!((refusal.start, refusal.end, refusal.needed_bytes), (1, 5, 4 * block));
+        model.set_block_window(Some(1..4)).unwrap();
+        assert_eq!(pass(&mut model).unwrap(), vec![1, 2, 3]);
+
+        be.set_budget_bytes(budget);
+        model.set_block_window(None).unwrap();
+        assert_eq!(pass(&mut model).unwrap(), (0..blocks).collect::<Vec<_>>());
+        assert_eq!(on_device(), whole);
+
+        drop(model);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
 }
