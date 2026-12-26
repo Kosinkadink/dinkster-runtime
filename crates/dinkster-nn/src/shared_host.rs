@@ -1065,6 +1065,12 @@ impl SharedHostWeights {
         slot.stays_in_file()
     }
 
+    /// Whether block `i` stays in its checkpoint while the device holds it whole, no host
+    /// copy of it being made.
+    pub(crate) fn stays_in_file(&self, i: usize) -> bool {
+        self.blocks[i].lock().unwrap().stays_in_file()
+    }
+
     /// Keeps what the pack of block `i` produced, out of `blob`, which holds the packed
     /// block, when the pool has room for it (`admits_produced`). With the checkpoint it
     /// packs the block again. The pool counts it as it counts a host copy.
@@ -1665,6 +1671,37 @@ impl SharedHostWeights {
         keep: Keep,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
+        self.staged_slices_in(i, from, to, staging, keep, false, upload)
+    }
+
+    /// `staged_slices` through a staging buffer that is page-locked for the device, as far
+    /// as the quota of page-locked memory allows, so that the device copies the bytes while
+    /// the caller reads the next block into another buffer. The caller hands each slice to
+    /// `queueing_from` as any page-locked piece, and has the device read a buffer
+    /// (`release_sources_run_on`) before it asks for a block through the same `staging`
+    /// again.
+    ///
+    /// A buffer made here is locked before the block is read into it. Pages that already
+    /// hold bytes when they are locked are moved by the system when they lie in memory it
+    /// keeps movable, and it reclaims file cache to move them to: 2 to 4 GiB of 11 GiB
+    /// moved and 6 to 12 GiB of file cache went when a model's host copies were locked
+    /// after they were read, on Linux 7.0 with 47 GiB.
+    pub(crate) fn staged_slices_page_locked(
+        &self, i: usize, from: usize, to: usize,
+        staging: &StagingCache,
+        keep: Keep,
+    ) -> Result<Vec<HostSliceHandle>> {
+        self.staged_slices_in(i, from, to, staging, keep, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn staged_slices_in(
+        &self, i: usize, from: usize, to: usize,
+        staging: &StagingCache,
+        keep: Keep,
+        page_locked: bool,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
         let to = to.min(slot.packed_len);
         if from >= to {
@@ -1704,6 +1741,9 @@ impl SharedHostWeights {
             Some(buf) if buf.as_slice().len() == cap.max(4096) => (buf, have),
             _ => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
         };
+        if page_locked && !tmp.is_registered() {
+            self.try_register_with_tier1(tmp.inner());
+        }
         let source = match source {
             Some(open) => {
                 open.verify()?;
@@ -5433,6 +5473,66 @@ mod tests {
         be.set_budget_bytes(budget);
         std::fs::remove_file(&ckpt).unwrap();
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
+    /// A model that returns to the device from its checkpoint reads the next block while
+    /// the device copies the current one, through a second staging buffer, only while the
+    /// pool has room for that buffer. With less room it holds one staging buffer at a time.
+    /// Either way every block is on the device as the checkpoint has it, read once.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_model_returning_from_its_checkpoint_reads_ahead_only_while_the_pool_has_room() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (blocks, len) = (4usize, 16usize << 20);
+        let ckpt = make_temp_ckpt("read_ahead_room", blocks, len, 0x47);
+        let mut model = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.read_ahead_room", &vec![len; blocks], 0, |st, i, sw| {
+                sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                Ok(())
+            },
+        ).unwrap().1;
+        let host = model.shared_host_weights().unwrap();
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        let packed: Vec<Vec<u8>> = (0..blocks)
+            .map(|i| (0..len).map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x47).collect())
+            .collect();
+        place(&mut model);
+        // Takes the model off the device and brings it back. Returns the checkpoint bytes
+        // read and the most host memory held at once beyond what was held before.
+        let comes_back = |model: &mut BlockStreamer| -> (usize, usize) {
+            model.park_to_pinned_host().unwrap();
+            let (read, held) = (copied(), pool.held_bytes());
+            pool.reset_stats();
+            place(model);
+            let most = pool.stats().peak_held_host_bytes - held;
+            assert_eq!((model.num_resident(), host.held_host_bytes()), (blocks, 0));
+            assert!(read_back_all_blocks(&be, model, len).unwrap() == packed, "a block read back wrong");
+            (copied() - read, most)
+        };
+        let (read, most) = comes_back(&mut model);
+        assert_eq!(read, blocks * len);
+        assert!(most >= 2 * len, "{most} bytes held for two staging buffers of {len}");
+        // Room for less than one buffer more.
+        model.park_to_pinned_host().unwrap();
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + pool.required_bytes() + len - 1));
+        let (read, most) = comes_back(&mut model);
+        assert_eq!(read, blocks * len);
+        assert!(most < 2 * len, "{most} bytes held where one staging buffer of {len} fits");
+        pool.set_explicit_cap_bytes(None);
+        drop((model, host, watch));
+        remove_ckpt(&ckpt);
     }
 
     /// A model that was left in its checkpoint while the device held it whole, and is then

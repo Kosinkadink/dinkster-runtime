@@ -60,6 +60,7 @@ from .qwen_image import (
     qwen_image_route_supports,
 )
 from .wan import DinksterWanSampler, DinksterWanTextEncoder, wan_route_supports
+from .wan_vae import DinksterWanVideoVae
 
 __version__ = "0.1.7"
 
@@ -100,6 +101,7 @@ __all__ = [
     "DinksterWanSampler",
     "DinksterWanTextEncoder",
     "DinksterWanVaeEngine",
+    "DinksterWanVideoVae",
     "ManagedGrant",
     "RankPlan",
     "WireTensor",

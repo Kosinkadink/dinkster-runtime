@@ -51,6 +51,7 @@ use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
     UnifiedMiniMaxH3Model, UnifiedQwenImageModel, UnifiedWanModel, UniversalMultiGpuEngine,
 };
+use crate::wan_vae::WanVaeEngine;
 use anyhow::{ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
 use dinkster_nn::orchestrator::ParkableStage;
@@ -118,7 +119,8 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
         WeightSpec::Flux1Diffusion { .. } => Some(DiffusionFamilyKind::Flux1),
         WeightSpec::QwenImageDiffusion { .. } => Some(DiffusionFamilyKind::QwenImage),
         WeightSpec::WanDiffusion { .. } => Some(DiffusionFamilyKind::Wan),
-        WeightSpec::H3FrameEncoder { .. }
+        WeightSpec::WanVideoDecoder { .. }
+        | WeightSpec::H3FrameEncoder { .. }
         | WeightSpec::H3VideoDecoder { .. }
         | WeightSpec::H3AudioDecoder { .. }
         | WeightSpec::Qwen3VlText { .. }
@@ -156,7 +158,8 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::AutoencoderKlDecoder { path, .. }
         | WeightSpec::Flux1Diffusion { path }
         | WeightSpec::QwenImageDiffusion { path }
-        | WeightSpec::WanDiffusion { path } => path,
+        | WeightSpec::WanDiffusion { path }
+        | WeightSpec::WanVideoDecoder { path, .. } => path,
     }
 }
 
@@ -578,6 +581,10 @@ fn ensure_within(declared: &WeightSpec, used: &WeightSpec) -> Result<()> {
             WeightSpec::H3VideoDecoder { latent, .. },
         ) => sized("a [frames, height, width] latent", stated, latent),
         (
+            WeightSpec::WanVideoDecoder { latent: stated, .. },
+            WeightSpec::WanVideoDecoder { latent, .. },
+        ) => sized("a [frames, height, width] latent", stated, latent),
+        (
             WeightSpec::H3AudioDecoder { steps: stated, .. },
             WeightSpec::H3AudioDecoder { steps, .. },
         ) => sized("audio steps", &[*stated], &[*steps]),
@@ -896,6 +903,24 @@ pub trait AtRest {
 }
 
 impl AtRest for AutoencoderKlEngine {
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_vmm_bytes()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.host_weight_owners()
+    }
+
+    fn is_parked(&self) -> bool {
+        ParkableStage::is_parked(self)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        self.park_to_host()
+    }
+}
+
+impl AtRest for WanVaeEngine {
     fn mapped_bytes(&self) -> usize {
         self.mapped_vmm_bytes()
     }

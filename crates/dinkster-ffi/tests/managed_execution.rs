@@ -57,6 +57,7 @@ unsafe fn managed_loads(
     note("minimax_audio_vae", !dk_managed_minimax_audio_vae_create(grant, backend, path).is_null());
     note("wan_sampler", !dk_managed_wan_sampler_create(grant, &backend, 1, path).is_null());
     note("wan_text_encoder", !dk_managed_wan_text_encoder_create(grant, backend, path).is_null());
+    note("wan_video_vae", !dk_managed_wan_video_vae_create(grant, backend, path).is_null());
     loads
 }
 
@@ -141,6 +142,10 @@ extern "C" {
         backend: *const DkBackendHandle,
         checkpoint: *const c_char,
     ) -> *mut std::ffi::c_void;
+    fn dk_wan_video_vae_create(
+        backend: *const DkBackendHandle,
+        checkpoint: *const c_char,
+    ) -> *mut std::ffi::c_void;
     fn dk_block_graph_create(
         backend: *const DkBackendHandle,
         graph: *const c_char,
@@ -186,6 +191,7 @@ unsafe fn loads_without_a_grant(
     note("dk_flux_text_encoder_create", !dk_flux_text_encoder_create(backend, path, path).is_null());
     note("dk_wan_sampler_create", !dk_wan_sampler_create(&backend, 1, path).is_null());
     note("dk_wan_text_encoder_create", !dk_wan_text_encoder_create(backend, path).is_null());
+    note("dk_wan_video_vae_create", !dk_wan_video_vae_create(backend, path).is_null());
     note(
         "dk_mgpu_diffusion_engine_create_with_adapters",
         !dk_mgpu_diffusion_engine_create_with_adapters(&backend, 1, path, empty.as_ptr()).is_null(),
@@ -219,10 +225,10 @@ unsafe fn loads_without_a_grant(
         "dk_mgpu_wan_engine_create_on_backends",
         !dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null(),
     );
+    note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
     // Families that have no managed form.
     note("dk_block_graph_create", !dk_block_graph_create(backend, empty.as_ptr(), path).is_null());
     note("dk_unet_engine_create", !dk_unet_engine_create(backend, path).is_null());
-    note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
     note("dk_ltx2_engine_create", !dk_ltx2_engine_create(backend, path, 0, 0, 0, null).is_null());
     note(
         "dk_ltx2_preprocess_text_standalone",
