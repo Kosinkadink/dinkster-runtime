@@ -977,13 +977,13 @@ fn a_family_states_what_it_holds_before_a_weight_is_read() {
         DiffusionFamilyKind::Flux1,
         DiffusionFamilyKind::MiniMaxH3,
         DiffusionFamilyKind::QwenImage,
+        DiffusionFamilyKind::Wan,
     ] {
         verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap();
     }
     for family in [
         DiffusionFamilyKind::Flux2,
         DiffusionFamilyKind::Chroma,
-        DiffusionFamilyKind::Wan,
         DiffusionFamilyKind::Ltx2,
         DiffusionFamilyKind::ConvUNet,
     ] {

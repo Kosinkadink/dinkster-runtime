@@ -59,6 +59,7 @@ from .qwen_image import (
     DinksterQwenImageTextEncoder,
     qwen_image_route_supports,
 )
+from .wan import DinksterWanSampler, DinksterWanTextEncoder, wan_route_supports
 from .wan_vae import DinksterWanVideoVae
 
 __version__ = "0.1.7"
@@ -97,6 +98,8 @@ __all__ = [
     "DinksterUnetEngine",
     "DinksterVaeEngine",
     "DinksterWanEngine",
+    "DinksterWanSampler",
+    "DinksterWanTextEncoder",
     "DinksterWanVaeEngine",
     "DinksterWanVideoVae",
     "ManagedGrant",
@@ -119,4 +122,5 @@ __all__ = [
     "qwen_image_route_supports",
     "sampling_ranks",
     "spawn_dinkster_daemon",
+    "wan_route_supports",
 ]
