@@ -350,7 +350,7 @@ pub fn is_guidance_distilled_flux1(ckpt_path: impl AsRef<Path>) -> Result<bool> 
 /// spaced points from the last one, then zero. The table is computed in `f32` the way
 /// PyTorch divides a scalar by a tensor, as the scalar times the reciprocal, so the
 /// sigmas match ComfyUI's bit for bit.
-fn guidance_distilled_simple_sigmas(steps: usize) -> Vec<f32> {
+pub(crate) fn guidance_distilled_simple_sigmas(steps: usize) -> Vec<f32> {
     const TABLE_LEN: usize = 10000;
     let e = 1.15f64.exp() as f32;
     let sigma = |index: usize| {

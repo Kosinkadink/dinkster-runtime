@@ -46,9 +46,10 @@ use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::{MiniMaxH3FunControlEngine, H3_CONTROL_CHANNELS};
 use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
+use crate::qwen_image_text::QwenImageTextEncoder;
 use crate::unified::{
     detect_diffusion_family, DiffusionFamilyKind, DiffusionModel, UnifiedFluxModel,
-    UnifiedMiniMaxH3Model, UnifiedWanModel, UniversalMultiGpuEngine,
+    UnifiedMiniMaxH3Model, UnifiedQwenImageModel, UnifiedWanModel, UniversalMultiGpuEngine,
 };
 use anyhow::{ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, HostWeightOwner, ManagedCall};
@@ -115,6 +116,7 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
     match weights {
         WeightSpec::H3Diffusion { .. } => Some(DiffusionFamilyKind::MiniMaxH3),
         WeightSpec::Flux1Diffusion { .. } => Some(DiffusionFamilyKind::Flux1),
+        WeightSpec::QwenImageDiffusion { .. } => Some(DiffusionFamilyKind::QwenImage),
         WeightSpec::WanDiffusion { .. } => Some(DiffusionFamilyKind::Wan),
         WeightSpec::H3FrameEncoder { .. }
         | WeightSpec::H3VideoDecoder { .. }
@@ -123,6 +125,7 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
         | WeightSpec::Qwen3VlVision { .. }
         | WeightSpec::ClipText { .. }
         | WeightSpec::T5Text { .. }
+        | WeightSpec::Qwen25VlText { .. }
         | WeightSpec::AutoencoderKlDecoder { .. } => None,
     }
 }
@@ -133,6 +136,7 @@ pub fn family_declaration(family: DiffusionFamilyKind) -> Option<Declaration> {
     match family {
         DiffusionFamilyKind::MiniMaxH3 => Some(UnifiedMiniMaxH3Model::declaration()),
         DiffusionFamilyKind::Flux1 => Some(UnifiedFluxModel::declaration()),
+        DiffusionFamilyKind::QwenImage => Some(UnifiedQwenImageModel::declaration()),
         DiffusionFamilyKind::Wan => Some(UnifiedWanModel::declaration()),
         _ => None,
     }
@@ -148,8 +152,10 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::Qwen3VlVision { path }
         | WeightSpec::ClipText { path }
         | WeightSpec::T5Text { path }
+        | WeightSpec::Qwen25VlText { path }
         | WeightSpec::AutoencoderKlDecoder { path, .. }
         | WeightSpec::Flux1Diffusion { path }
+        | WeightSpec::QwenImageDiffusion { path }
         | WeightSpec::WanDiffusion { path } => path,
     }
 }
@@ -908,6 +914,24 @@ impl AtRest for AutoencoderKlEngine {
 }
 
 impl AtRest for MiniMaxAudioVaeDecoder {
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_vmm_bytes()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.host_weight_owners()
+    }
+
+    fn is_parked(&self) -> bool {
+        self.is_parked()
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        self.park_to_host()
+    }
+}
+
+impl AtRest for QwenImageTextEncoder {
     fn mapped_bytes(&self) -> usize {
         self.mapped_vmm_bytes()
     }

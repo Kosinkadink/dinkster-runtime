@@ -969,6 +969,7 @@ fn a_family_states_what_it_holds_before_a_weight_is_read() {
     for family in [
         DiffusionFamilyKind::Flux1,
         DiffusionFamilyKind::MiniMaxH3,
+        DiffusionFamilyKind::QwenImage,
         DiffusionFamilyKind::Wan,
     ] {
         verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap();

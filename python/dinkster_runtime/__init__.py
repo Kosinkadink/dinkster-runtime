@@ -54,6 +54,11 @@ from .patcher import (
     patch_dinkster_model,
     sampling_ranks,
 )
+from .qwen_image import (
+    DinksterQwenImageSampler,
+    DinksterQwenImageTextEncoder,
+    qwen_image_route_supports,
+)
 from .wan import DinksterWanSampler, DinksterWanTextEncoder, wan_route_supports
 
 __version__ = "0.1.7"
@@ -85,6 +90,8 @@ __all__ = [
     "DinksterNextDiTEngine",
     "DinksterQwen3VlEncoder",
     "DinksterQwen3VlPrefixCache",
+    "DinksterQwenImageSampler",
+    "DinksterQwenImageTextEncoder",
     "DinksterQwenImageEngine",
     "DinksterT5EncoderEngine",
     "DinksterUnetEngine",
@@ -110,6 +117,7 @@ __all__ = [
     "load_dinkster_model",
     "managed_grant",
     "patch_dinkster_model",
+    "qwen_image_route_supports",
     "sampling_ranks",
     "spawn_dinkster_daemon",
     "wan_route_supports",

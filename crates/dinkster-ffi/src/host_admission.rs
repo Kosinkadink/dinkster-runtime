@@ -106,6 +106,13 @@ fn copied_bytes(
             );
             Some(crate::flux::prompt_host_bytes(text))
         }
+        Some(DiffusionFamilyKind::QwenImage) => {
+            ensure!(
+                stream.tags == 0 && stream.latents.is_empty(),
+                "Qwen-Image takes no tags or latents with its text"
+            );
+            Some(crate::qwen_image::prompt_host_bytes(text))
+        }
         Some(DiffusionFamilyKind::Wan) => {
             ensure!(
                 stream.tags == 0 && stream.latents.is_empty(),
