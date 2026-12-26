@@ -138,6 +138,17 @@ impl FamilyMediaDescriptor {
         }
     }
 
+    pub fn qwen_image_mmdit() -> Self {
+        Self {
+            family_name: "qwen_image",
+            has_temporal: false,
+            temporal_wrappable: false,
+            spatial_wrappable: true,
+            temporal_chunk_rule: None,
+            secondary_temporal_profile: None,
+        }
+    }
+
     pub fn wan_video_dit() -> Self {
         Self {
             family_name: "wan_dit",

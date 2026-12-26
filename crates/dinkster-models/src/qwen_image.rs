@@ -6,10 +6,13 @@
 //! (`dk_rms_rope_2x2_strided_bf16`), zero-copy `[txt; img]` joint `CuTe FlashAttention-2` (and `FP8 + PV-Skip`),
 //! `AdapterHookRuntime`, `CompositeWindowPlan`, `ParkableStage`, and zero-copy `ControlNet` `ResidualInjectionSlot`s.
 
-use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::flux::{
+    build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16,
+    guidance_distilled_simple_sigmas, PassWorkspace,
+};
 use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16,
     dk_fp8_pvskip_attn_bf16, dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
@@ -28,6 +31,7 @@ use dinkster_nn::{
     BlockStreamer, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::SamplerKind;
 use half::bf16;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -35,6 +39,84 @@ use std::path::Path;
 use std::sync::Arc;
 
 const QWEN_IMAGE_EPS: f32 = 1e-6;
+
+/// Channels of a Qwen-Image latent.
+pub const QWEN_IMAGE_LATENT_CHANNELS: usize = 16;
+
+/// A Qwen-Image latent leaves the model as `z * QWEN_IMAGE_LATENT_STD[c] +
+/// QWEN_IMAGE_LATENT_MEAN[c]` for channel `c` (ComfyUI `latent_formats.Wan21`).
+pub const QWEN_IMAGE_LATENT_MEAN: [f32; QWEN_IMAGE_LATENT_CHANNELS] = [
+    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
+    -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+];
+pub const QWEN_IMAGE_LATENT_STD: [f32; QWEN_IMAGE_LATENT_CHANNELS] = [
+    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579,
+    1.6382, 1.1253, 2.8251, 1.9160,
+];
+
+/// Whether the checkpoint holds Qwen-Image diffusion weights.
+pub fn is_qwen_image(ckpt_path: impl AsRef<Path>) -> Result<bool> {
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    Ok(detect_qwen_image_prefix(&st).is_ok())
+}
+
+/// How the sigmas of a Qwen-Image sample are shifted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QwenImageShift {
+    /// The model's own sampling, `ModelSamplingFlux` at a shift of 1.15.
+    ModelDefault,
+    /// `ModelSamplingDiscreteFlow` at this shift, as the `ModelSamplingAuraFlow` node
+    /// patches the model.
+    DiscreteFlow(f64),
+}
+
+/// ComfyUI's `simple` scheduler over the table of `ModelSamplingDiscreteFlow` at
+/// `shift` with a multiplier of one: 1000 sigmas `shift * t / (1 + (shift - 1) * t)`,
+/// sampled at `steps` evenly spaced points from the last one, then zero. The table is
+/// computed as PyTorch computes it from a Python float and an `f32` tensor, so the sigmas
+/// match ComfyUI's bit for bit.
+fn discrete_flow_simple_sigmas(shift: f64, steps: usize) -> Vec<f32> {
+    const TABLE_LEN: usize = 1000;
+    let (alpha, alpha_less_one) = (shift as f32, (shift - 1.0) as f32);
+    let sigma = |index: usize| {
+        let t = (index + 1) as f32 / TABLE_LEN as f32;
+        if shift == 1.0 {
+            t
+        } else {
+            alpha * t / (1.0 + alpha_less_one * t)
+        }
+    };
+    let stride = TABLE_LEN as f64 / steps as f64;
+    let mut sigmas: Vec<f32> = (0..steps)
+        .map(|x| sigma(TABLE_LEN - 1 - (x as f64 * stride) as usize))
+        .collect();
+    sigmas.push(0.0);
+    sigmas
+}
+
+/// The sigmas KSampler runs a Qwen-Image model at with the `simple` scheduler.
+pub fn simple_sample_schedule(
+    steps: usize,
+    sampler: SamplerKind,
+    shift: QwenImageShift,
+) -> Result<Vec<f32>> {
+    if !(1..=1000).contains(&steps) {
+        bail!("Invalid Qwen-Image step count");
+    }
+    if let QwenImageShift::DiscreteFlow(shift) = shift {
+        if !shift.is_finite() || shift <= 0.0 {
+            bail!("Invalid Qwen-Image sampling shift");
+        }
+    }
+    let sigmas = sampler.schedule(steps, |steps| match shift {
+        QwenImageShift::ModelDefault => guidance_distilled_simple_sigmas(steps),
+        QwenImageShift::DiscreteFlow(shift) => discrete_flow_simple_sigmas(shift, steps),
+    });
+    if sigmas[0] == sigmas[1] {
+        bail!("Qwen-Image UniPC needs an extra scheduler interval; use at most 999 steps");
+    }
+    Ok(sigmas)
+}
 
 fn detect_qwen_image_prefix(st: &SafetensorsFile) -> Result<&'static str> {
     for cand in ["model.diffusion_model.", "diffusion_model.", ""] {
@@ -127,13 +209,17 @@ pub(crate) fn pack_qwen_image_block(
         None,
         builder,
     )?;
-    let img_mlp_0 = pack_linear(
+    let mut img_mlp_0 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.0.proj"),
         DType::BF16,
         None,
         builder,
     )?;
+    // Of a block's layers this is the one whose FP8 product costs the most accuracy. At
+    // full precision a step is as close to float32 as ComfyUI's default arithmetic is.
+    // Without it UniPC at CFG 4 leaves ComfyUI's picture.
+    img_mlp_0.multiply_fp8_at_full_precision();
     let img_mlp_2 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.2"),
@@ -199,6 +285,54 @@ pub(crate) fn estimate_qwen_image_block_cap(
     Ok(sum + (3 << 20))
 }
 
+/// The stem and head linears, by checkpoint key, in the order they are packed.
+fn stem_head_linears(pfx: &str) -> [String; 6] {
+    [
+        "img_in",
+        "txt_in",
+        "time_text_embed.timestep_embedder.linear_1",
+        "time_text_embed.timestep_embedder.linear_2",
+        "norm_out.linear",
+        "proj_out",
+    ]
+    .map(|name| format!("{pfx}{name}"))
+}
+
+/// Packed bytes of the stem and head: their linears, the text norm and, when the
+/// checkpoint has one, the additional timestep embedding.
+fn stem_head_capacity(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    let mut cap = st
+        .bf16_byte_len(&format!("{pfx}txt_norm.weight"))?
+        .next_multiple_of(256);
+    let addition = format!("{pfx}time_text_embed.addition_t_embedding.weight");
+    if st.contains(&addition) {
+        cap += st.bf16_byte_len(&addition)?.next_multiple_of(256);
+    }
+    for name in &stem_head_linears(pfx) {
+        cap += estimate_packed_linear_bytes(st, name, DType::BF16)?;
+    }
+    Ok(cap)
+}
+
+fn block_count(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    let mut num_layers = 0usize;
+    while st.contains(&format!(
+        "{pfx}transformer_blocks.{num_layers}.attn.to_q.weight"
+    )) {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        bail!("Qwen-Image checkpoint contains 0 transformer_blocks");
+    }
+    Ok(num_layers)
+}
+
+fn block_capacities(st: &SafetensorsFile, pfx: &str) -> Result<Vec<usize>> {
+    (0..block_count(st, pfx)?)
+        .map(|idx| estimate_qwen_image_block_cap(st, pfx, idx))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct QwenImageStemHookIds {
     img_in: usize,
@@ -225,6 +359,7 @@ struct QwenImageBlockHookIds {
 
 pub struct QwenImageEngine {
     backend: Arc<CudaBackend>,
+    source: crate::DiskSourceStamp,
     stem_head: BlockStreamer,
     parked: bool,
 
@@ -260,20 +395,18 @@ pub struct QwenImageEngine {
 
     window_layers: Vec<WindowPlanLayer>,
     window_ws: Option<GpuWindowMergeWorkspace>,
-    window_sub_vmm: Option<VmmAllocation>,
-    window_sub_cap: usize,
+    window_sub: PassWorkspace,
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    pe_vmm: Option<VmmAllocation>,
-    pe_cap_bytes: usize,
-    pe_key: (usize, usize, usize, usize, u32, u32),
+    // RoPE table on the device for `(h_len, w_len, full size, s_txt, y_off_bits, x_off_bits)`.
+    pe: PassWorkspace,
+    pe_key: Option<(usize, usize, usize, usize, u32, u32)>,
 
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    scratch: PassWorkspace,
     warmed_sigs: HashSet<u64>,
     pv_skip_eps: Option<f32>,
-    pv_skip_counts_vmm: Option<VmmAllocation>,
+    pv_skip_counts: Option<ManagedWorkspace>,
 
     /// Per-block device BF16 residual slots `(bf16_dev_addr, strength)` for `QwenImageControlNetEngine`
     control_slots: Vec<Option<(usize, f32)>>,
@@ -309,30 +442,27 @@ impl QwenImageEngine {
         Self::from_archive(backend, &st)
     }
 
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them in the transformer blocks, and the largest of those blocks.
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let pfx = detect_qwen_image_prefix(&st)?;
+        let caps = block_capacities(&st, pfx)?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
+        let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
+        Ok((stem + total, streamed, largest))
+    }
+
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_qwen_image_prefix(st)?;
         let patch_size = 2usize;
         let axes_dim = vec![16usize, 56, 56];
         let theta = 10000.0f64;
 
-        let linears = [
-            "img_in",
-            "txt_in",
-            "time_text_embed.timestep_embedder.linear_1",
-            "time_text_embed.timestep_embedder.linear_2",
-            "norm_out.linear",
-            "proj_out",
-        ]
-        .map(|name| format!("{pfx}{name}"));
+        let linears = stem_head_linears(pfx);
         let norm = format!("{pfx}txt_norm.weight");
         let addition = format!("{pfx}time_text_embed.addition_t_embedding.weight");
-        let mut stem_cap = st.bf16_byte_len(&norm)?.next_multiple_of(256);
-        if st.contains(&addition) {
-            stem_cap += st.bf16_byte_len(&addition)?.next_multiple_of(256);
-        }
-        for name in &linears {
-            stem_cap += estimate_packed_linear_bytes(st, name, DType::BF16)?;
-        }
+        let stem_cap = stem_head_capacity(st, pfx)?;
         let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
@@ -356,15 +486,30 @@ impl QwenImageEngine {
             },
         )?;
         let (
-            img_in,
+            mut img_in,
             txt_norm_off,
-            txt_in,
-            time_linear_1,
-            time_linear_2,
+            mut txt_in,
+            mut time_linear_1,
+            mut time_linear_2,
             addition_t_emb_off,
-            norm_out_linear,
-            proj_out,
+            mut norm_out_linear,
+            mut proj_out,
         ) = specs.pop().context("missing Qwen-Image stem")?;
+        // These read the latent, text and timestep and write the prediction, so rounding
+        // their activations to FP8 costs far more than in a block: one 1328 x 1328 step
+        // at CFG 4 then lands 10% of its norm from ComfyUI's, against 6% without. They
+        // are a small part of a step. The other layers of a block keep the checkpoint's
+        // FP8 product except its first MLP projection (`pack_qwen_image_block`).
+        for linear in [
+            &mut img_in,
+            &mut txt_in,
+            &mut time_linear_1,
+            &mut time_linear_2,
+            &mut norm_out_linear,
+            &mut proj_out,
+        ] {
+            linear.multiply_fp8_at_full_precision();
+        }
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
 
@@ -379,27 +524,14 @@ impl QwenImageEngine {
         let joint_attention_dim = txt_in.in_features;
         let out_channels = proj_out.out_features / (patch_size * patch_size);
 
-        let mut num_layers = 0usize;
-        while st.contains(&format!(
-            "{pfx}transformer_blocks.{num_layers}.attn.to_q.weight"
-        )) {
-            num_layers += 1;
-        }
-        if num_layers == 0 {
-            bail!("Qwen-Image checkpoint contains 0 transformer_blocks");
-        }
-
-        let mut block_caps = Vec::with_capacity(num_layers);
-        for idx in 0..num_layers {
-            block_caps.push(estimate_qwen_image_block_cap(st, pfx, idx)?);
-        }
-        let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
+        let block_caps = block_capacities(st, pfx)?;
+        let num_layers = block_caps.len();
         let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
             "qwen_image.blocks",
             &block_caps,
-            headroom,
+            0,
             move |st, idx, writer| pack_qwen_image_block(st, pfx, idx, writer),
         )?;
 
@@ -568,6 +700,7 @@ impl QwenImageEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
+            source: crate::DiskSourceStamp::capture(st.path())?,
             stem_head,
             parked: false,
             in_channels,
@@ -598,18 +731,15 @@ impl QwenImageEngine {
             hook_rt: None,
             window_layers: Vec::new(),
             window_ws: None,
-            window_sub_vmm: None,
-            window_sub_cap: 0,
+            window_sub: PassWorkspace::new(backend),
             window_step_idx: 0,
             window_last_t: None,
-            pe_vmm: None,
-            pe_cap_bytes: 0,
-            pe_key: (0, 0, 0, 0, 0, 0),
-            scratch_vmm: None,
-            scratch_cap: 0,
+            pe: PassWorkspace::new(backend),
+            pe_key: None,
+            scratch: PassWorkspace::new(backend),
             warmed_sigs: HashSet::new(),
             pv_skip_eps: None,
-            pv_skip_counts_vmm: None,
+            pv_skip_counts: None,
             control_slots: vec![None; num_layers],
             modulated_control_ops: Vec::new(),
             blockwise_hooks: Vec::new(),
@@ -642,6 +772,31 @@ impl QwenImageEngine {
 
     pub fn num_resident_blocks(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    /// The checkpoint, while a fresh load of it on another device would predict what
+    /// this engine does: nothing attached since loading changes its output.
+    pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        let plain = self.hook_rt.is_none()
+            && self.window_layers.is_empty()
+            && self.pv_skip_eps.is_none()
+            && self.control_slots.iter().all(Option::is_none)
+            && self.modulated_control_ops.iter().all(Vec::is_empty)
+            && self.blockwise_hooks.is_empty();
+        plain.then_some(&self.source)
+    }
+
+    /// The host copies of the checkpoint this engine reads its weights from.
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = Vec::new();
+        for host in self
+            .stem_head
+            .host_weight_owners()
+            .chain(self.streamer.host_weight_owners())
+        {
+            owners.push(host);
+        }
+        owners
     }
 
     pub fn num_heads(&self) -> usize {
@@ -713,10 +868,11 @@ impl QwenImageEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
         }
-        if eps.is_some() && self.pv_skip_counts_vmm.is_none() {
-            let v = VmmAllocation::alloc(&self.backend, 4096)?;
+        if eps.is_some() && self.pv_skip_counts.is_none() {
+            // The counters accumulate across passes, so they are never left idle.
+            let v = ManagedWorkspace::with_bytes(&self.backend, 4096)?;
             v.zero_async(self.backend.compute_stream())?;
-            self.pv_skip_counts_vmm = Some(v);
+            self.pv_skip_counts = Some(v);
         }
         Ok(())
     }
@@ -724,22 +880,18 @@ impl QwenImageEngine {
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
-            + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self.pe.mem.mapped_bytes()
+            + self.scratch.mem.mapped_bytes()
             + self
-                .scratch_vmm
+                .pv_skip_counts
                 .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+                .map_or(0, ManagedWorkspace::mapped_bytes)
             + self
                 .window_ws
                 .as_ref()
                 .map(|w| w.mapped_vmm_bytes())
                 .unwrap_or(0)
-            + self
-                .window_sub_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+            + self.window_sub.mem.mapped_bytes()
             + self
                 .hook_rt
                 .as_ref()
@@ -805,13 +957,12 @@ impl QwenImageEngine {
     }
 
     pub fn clear_window_plan(&mut self) {
-        if self.window_ws.is_some() || self.window_sub_vmm.is_some() {
+        if self.window_ws.is_some() {
             let _ = self.backend.sync_compute();
         }
         self.window_layers.clear();
         self.window_ws = None;
-        self.window_sub_vmm = None;
-        self.window_sub_cap = 0;
+        let _ = self.window_sub.release();
         self.window_step_idx = 0;
         self.window_last_t = None;
     }
@@ -834,8 +985,12 @@ impl QwenImageEngine {
             y_patch_off.to_bits(),
             x_patch_off.to_bits(),
         );
-        if self.pe_key == key && self.pe_vmm.is_some() {
-            return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
+        // Taken back before the key is trusted: a table that gave way while idle is gone.
+        if !self.pe.mem.take_active() {
+            self.pe_key = None;
+        }
+        if self.pe_key == Some(key) {
+            return Ok(self.pe.mem.as_ptr() as *const f32);
         }
 
         let s_img = h_len * w_len;
@@ -863,40 +1018,38 @@ impl QwenImageEngine {
 
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, s_tot, &self.axes_dim, self.theta);
         let needed_bytes = (pe_f32.len() * 4).max(256);
-        if self.pe_cap_bytes < needed_bytes || self.pe_vmm.is_none() {
-            if self.pe_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        // Block graphs replay with the table's address, which stays put across the tiles of
+        // a pass and changes only when the table outgrows its memory or gave way while idle.
+        self.pe_key = None;
+        if self.pe.fit(needed_bytes)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.pe_vmm = None;
-            self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
-            self.pe_cap_bytes = needed_bytes;
         }
-        let vmm = self.pe_vmm.as_ref().unwrap();
-        vmm.copy_from_host_async(
+        self.pe.mem.copy_from_host_async(
             0,
             bytemuck::cast_slice(&pe_f32),
             self.backend.compute_stream(),
         )?;
-        self.pe_key = key;
-        Ok(vmm.as_ptr() as *const f32)
+        self.pe_key = Some(key);
+        Ok(self.pe.mem.as_ptr() as *const f32)
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        let aligned = (needed + 4095) & !4095;
-        if self.scratch_cap < aligned {
-            if self.scratch_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        if self.scratch.fit((needed + 4095) & !4095)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.scratch_vmm = None;
-            let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
-            self.scratch_cap = aligned;
-            self.scratch_vmm = Some(alloc);
         }
-        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+        Ok(self.scratch.mem.as_ptr() as *mut u8)
+    }
+
+    /// Lets the pool take the scratch memory back between passes. The next pass fits it again.
+    pub fn leave_workspace_idle(&mut self) {
+        self.scratch.leave_idle();
+        self.pe.leave_idle();
+        self.window_sub.leave_idle();
+        if let Some(ws) = &mut self.window_ws {
+            ws.leave_idle();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,7 +1067,7 @@ impl QwenImageEngine {
         w_orig: usize,
     ) -> Result<()> {
         if self.parked {
-            self.resume_on_gpu(512 << 20)?;
+            self.resume_on_gpu(0)?;
         }
         if b == 0 || timesteps_host.is_empty() {
             bail!("QwenImageEngine::forward_device requires b >= 1 and non-empty timesteps");
@@ -943,14 +1096,7 @@ impl QwenImageEngine {
                 let sub_in_bytes = align(b * self.in_channels * max_th * max_tw * in_eb);
                 let sub_out_bytes = align(b * self.out_channels * max_th * max_tw * 2);
                 let need_sub = sub_in_bytes + sub_out_bytes;
-                if self.window_sub_cap < need_sub || self.window_sub_vmm.is_none() {
-                    if self.window_sub_vmm.is_some() {
-                        self.backend.sync_compute()?;
-                    }
-                    self.window_sub_vmm = None;
-                    self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, need_sub)?);
-                    self.window_sub_cap = need_sub;
-                }
+                self.window_sub.fit(need_sub)?;
                 let need_ws = self
                     .window_ws
                     .as_ref()
@@ -963,6 +1109,8 @@ impl QwenImageEngine {
                     self.window_ws = None;
                     self.window_ws =
                         Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                } else {
+                    self.window_ws.as_mut().unwrap().activate()?;
                 }
 
                 let t0 = timesteps_host[0];
@@ -986,7 +1134,7 @@ impl QwenImageEngine {
                 };
                 let windows = plan.windows_for_step(step_i)?;
                 self.window_ws.as_ref().unwrap().reset_accumulators()?;
-                let sub_base = self.window_sub_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+                let sub_base = self.window_sub.mem.as_ptr() as *mut u8;
 
                 for jw in &windows {
                     let sub_h = jw.h_indices.len();
@@ -1276,7 +1424,7 @@ impl QwenImageEngine {
             t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
         }
         let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
-        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+        self.scratch.mem.copy_from_host_async(
             off_t_sin,
             bytemuck::cast_slice(&t_sin_bf16),
             stream,
@@ -1406,7 +1554,7 @@ impl QwenImageEngine {
         let proj_out_ptr = s_base.add(off_proj_out) as *mut c_void;
 
         let pv_skip_eps = self.pv_skip_eps;
-        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts_vmm {
+        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts {
             (v.ptr_offset(0) as *mut u64, v.ptr_offset(8) as *mut u64)
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
@@ -2184,7 +2332,7 @@ impl QwenImageEngine {
         w: usize,
     ) -> Result<Vec<f32>> {
         if self.parked {
-            self.resume_on_gpu(512 << 20)?;
+            self.resume_on_gpu(0)?;
         }
         let expected_x = b * self.in_channels * h * w;
         if x.len() != expected_x {
@@ -2197,20 +2345,22 @@ impl QwenImageEngine {
         let stream = self.backend.compute_stream();
         let x_bf16: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
         let ctx_bf16: Vec<bf16> = context.iter().map(|&v| bf16::from_f32(v)).collect();
-        let x_vmm = VmmAllocation::alloc(&self.backend, (x_bf16.len() * 2).max(256))?;
-        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(&x_bf16), stream)?;
-        let ctx_vmm = VmmAllocation::alloc(&self.backend, (ctx_bf16.len() * 2).max(256))?;
-        ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
         let out_elems = b * self.out_channels * h * w;
-        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(256))?;
+        // Input, text and output share one workspace for the call.
+        let align = |v: usize| (v + 255) & !255;
+        let off_ctx = align(x_bf16.len() * 2);
+        let off_out = off_ctx + align(ctx_bf16.len() * 2);
+        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
+        io.copy_from_host_async(0, bytemuck::cast_slice(&x_bf16), stream)?;
+        io.copy_from_host_async(off_ctx, bytemuck::cast_slice(&ctx_bf16), stream)?;
         unsafe {
             self.forward_device(
-                x_vmm.as_ptr(),
+                io.as_ptr(),
                 DType::BF16,
                 timesteps,
-                ctx_vmm.as_ptr(),
+                io.ptr_offset(off_ctx),
                 s_txt,
-                out_vmm.ptr_offset(0),
+                io.ptr_offset(off_out),
                 DType::F32,
                 b,
                 h,
@@ -2218,7 +2368,7 @@ impl QwenImageEngine {
             )?;
         }
         let mut out = vec![0.0f32; out_elems];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        io.copy_to_host_async(off_out, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
     }
@@ -2246,22 +2396,13 @@ impl ParkableStage for QwenImageEngine {
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.warmed_sigs.clear();
-        if let Some(v) = self.scratch_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.scratch_cap = 0;
-        if let Some(v) = self.pe_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.pe_cap_bytes = 0;
-        self.pe_key = (0, 0, 0, 0, 0, 0);
+        freed += self.scratch.release()?;
+        freed += self.pe.release()?;
+        self.pe_key = None;
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        if let Some(v) = self.window_sub_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.window_sub_cap = 0;
+        freed += self.window_sub.release()?;
         freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
@@ -2277,5 +2418,30 @@ impl ParkableStage for QwenImageEngine {
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_schedule_matches_comfyui_model_sampling_aura_flow() {
+        // ComfyUI `simple_scheduler` over `ModelSamplingDiscreteFlow` at shift 3.1 with a
+        // multiplier of one, as `ModelSamplingAuraFlow` patches a Qwen-Image model, 7 steps.
+        let expected = [
+            0x3f800000u32,
+            0x3f730686,
+            0x3f62d560,
+            0x3f4e3938,
+            0x3f331a08,
+            0x3f0dcd86,
+            0x3eae8d3e,
+            0,
+        ];
+        let shift = QwenImageShift::DiscreteFlow(3.1);
+        let sigmas = simple_sample_schedule(7, SamplerKind::Euler, shift).unwrap();
+        let bits: Vec<u32> = sigmas.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(bits, expected);
     }
 }
