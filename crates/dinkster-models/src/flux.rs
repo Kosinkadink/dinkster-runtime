@@ -4388,8 +4388,6 @@ impl FluxEngine {
         }
     }
 
-    /// Host convenience method for CLI / Rust tests.
-    #[allow(clippy::too_many_arguments)]
     /// Limits the blocks this engine places and runs on its device to `window`, for a
     /// forward whose other blocks run on another device, or lifts the limit with `None`.
     /// See `BlockStreamer::set_block_window`.
@@ -4516,6 +4514,8 @@ impl FluxEngine {
         Ok(Some(out))
     }
 
+    /// Host convenience method for CLI / Rust tests.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_host_f32(
         &mut self,
         x_nchw: &[f32],
