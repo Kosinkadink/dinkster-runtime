@@ -40,10 +40,7 @@ pub unsafe extern "C" fn dk_block_graph_create(
     ckpt_path: *const c_char,
 ) -> *mut DkBlockGraphHandle {
     let res = (|| -> Result<DkBlockGraphHandle> {
-        if bh.is_null() {
-            bail!("Null DkBackendHandle");
-        }
-        let backend = Arc::clone(&(*bh).backend);
+        let backend = Arc::clone(crate::ungranted_backend(bh)?);
         let engine = BlockGraphEngine::load(&backend, cstr_to_str(graph_json)?, cstr_to_str(ckpt_path)?)?;
         Ok(DkBlockGraphHandle {
             ext_in_ev: GpuEvent::new_on(&backend)?,
@@ -105,6 +102,7 @@ pub unsafe extern "C" fn dk_block_graph_run(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        crate::ensure_no_managed_call(crate::Ungranted::Call)?;
         let Some(handle) = h.as_mut() else {
             bail!("Null DkBlockGraphHandle");
         };

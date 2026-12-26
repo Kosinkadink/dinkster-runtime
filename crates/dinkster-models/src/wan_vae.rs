@@ -29,17 +29,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-struct CausalConv3dSpec {
-    c_in: usize,
-    c_out: usize,
-    kt: usize,
-    kh: usize,
-    kw: usize,
+pub(crate) struct CausalConv3dSpec {
+    pub(crate) c_in: usize,
+    pub(crate) c_out: usize,
+    pub(crate) kt: usize,
+    pub(crate) kh: usize,
+    pub(crate) kw: usize,
     w_bf16_off: usize, // [c_out, kt * kh * kw * c_in] BF16 (`c_in` innermost!)
     bias_f32_off: Option<usize>,
 }
 
-fn pack_causal_conv3d_bf16(
+pub(crate) fn pack_causal_conv3d_bf16(
     st: &SafetensorsFile,
     prefix: &str,
     builder: &mut impl BlobSink,
@@ -787,9 +787,11 @@ impl WanVaeEngine {
         }
         Ok(())
     }
+}
 
+impl CausalConv3dSpec {
     #[allow(clippy::too_many_arguments)]
-    unsafe fn exec_causal_conv3d_raw(
+    pub(crate) unsafe fn exec_causal_conv3d_raw(
         backend: &CudaBackend,
         spec: &CausalConv3dSpec,
         w_base: *const u8,
@@ -950,7 +952,9 @@ impl WanVaeEngine {
         }
         Ok(())
     }
+}
 
+impl WanVaeEngine {
     /// Runs a standard `CausalConv3d(kt=3, padding=(2, pad_hw, pad_hw))` with `CACHE_T = 2` slot update.
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_cached_conv3d(
@@ -1024,7 +1028,7 @@ impl WanVaeEngine {
             (std::ptr::null(), 0, pad_t_total)
         };
 
-        Self::exec_causal_conv3d_raw(
+        CausalConv3dSpec::exec_causal_conv3d_raw(
             backend,
             spec,
             w_base,
@@ -1105,7 +1109,7 @@ impl WanVaeEngine {
         );
         if let Some(ref sc) = rb.shortcut {
             // `shortcut` is 1x1x1 CausalConv3d (no temporal cache consumed in `vae.py:181`)
-            Self::exec_causal_conv3d_raw(
+            CausalConv3dSpec::exec_causal_conv3d_raw(
                 backend,
                 sc,
                 w_base,
@@ -1389,7 +1393,7 @@ impl WanVaeEngine {
                         pad_tc.saturating_sub(prev_len),
                     )
                 };
-                Self::exec_causal_conv3d_raw(
+                CausalConv3dSpec::exec_causal_conv3d_raw(
                     backend,
                     tc,
                     w_base,
@@ -1548,7 +1552,7 @@ impl WanVaeEngine {
                 } else {
                     out_ptr
                 };
-                Self::exec_causal_conv3d_raw(
+                CausalConv3dSpec::exec_causal_conv3d_raw(
                     backend,
                     tc,
                     w_base,
@@ -2011,7 +2015,7 @@ impl WanVaeEngine {
                 in_code,
                 stream,
             );
-            Self::exec_causal_conv3d_raw(
+            CausalConv3dSpec::exec_causal_conv3d_raw(
                 &self.backend,
                 &self.conv2,
                 w_base,
@@ -2869,7 +2873,7 @@ impl WanVaeEngine {
             }
 
             // `mu, log_var = self.conv1(out).chunk(2, dim=1)` -> extract `mu` (`0..z_dim`)
-            Self::exec_causal_conv3d_raw(
+            CausalConv3dSpec::exec_causal_conv3d_raw(
                 &self.backend,
                 &self.conv1,
                 w_base,

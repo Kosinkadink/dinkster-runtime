@@ -189,6 +189,74 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The error of a request for device memory that the device or the budget has no room for
+/// after every holder was asked to give some back. Any other error of a request is a failure
+/// of the device or its driver and says nothing about room.
+#[derive(Debug)]
+pub struct DeviceMemoryRefused(String);
+
+impl std::fmt::Display for DeviceMemoryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeviceMemoryRefused {}
+
+/// The error of a request for a model's device memory on a managed backend while no grant is
+/// live. It says nothing about room, so a caller that streams when memory is short does not
+/// take it for a reason to run another way.
+#[derive(Debug)]
+pub struct ManagedGrantRequired {
+    pub device_ordinal: usize,
+    pub usage: PoolUse,
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for ManagedGrantRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution and no grant is live: refused {} bytes for {:?}",
+            self.device_ordinal, self.bytes, self.usage
+        )
+    }
+}
+
+impl std::error::Error for ManagedGrantRequired {}
+
+/// The error of a request for device memory on a managed backend that does not say what
+/// the memory is for. A managed call takes weights through a weight arena and scratch
+/// through a workspace, so memory with no stated use is memory no plan counted.
+#[derive(Debug)]
+pub struct ManagedUseUnstated {
+    pub device_ordinal: usize,
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for ManagedUseUnstated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Device {} is under managed execution: refused {} bytes that state no use",
+            self.device_ordinal, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ManagedUseUnstated {}
+
+/// The error of a request that returned `rc`: `DeviceMemoryRefused` when `rc` says the
+/// budget (-100), the device (-102) or the display driver's share of it (-105) has no room,
+/// and a plain error for a reservation, mapping or access call that failed.
+fn request_error(rc: i32, message: String) -> anyhow::Error {
+    if matches!(rc, -100 | -102 | -105) {
+        DeviceMemoryRefused(message).into()
+    } else {
+        anyhow::anyhow!(message)
+    }
+}
+
 /// Record where a recoverable mapping attempt ran out of physical pages.
 pub fn with_elastic_refit<T>(f: impl FnOnce() -> T) -> T {
     struct Guard;
@@ -363,13 +431,26 @@ impl PhysicalVmmPool {
         tel.wddm_mode.is_wddm() && !tel.is_integrated
     }
 
-    /// True when a discrete Windows/WSL2 WDDM adapter has involuntary `NonLocal` spillover
-    /// (`nonlocal_spill_bytes > 0`) on existing handles. Signed own-usage WDDM budget deficits
-    /// (`(our_usage + safety) - loc.Budget`) are returned directly by `pressure_deficit` so
-    /// `WeightArena::shrink` trims the exact overcommit in one `refit` without probe-parking.
+    /// Bytes holders on a discrete Windows/WSL2 WDDM adapter give back at once, read from
+    /// the system now (`CudaBackend::wddm_overcommit_bytes`): what the process holds beyond
+    /// its budget or the device, whether or not the system has moved any of it to shared
+    /// memory, and where the system does not count what it moved, an estimate of that.
+    /// Nothing on other devices.
+    pub fn wddm_overcommit_bytes(&self, be: &CudaBackend) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = *tests::WDDM_OVERCOMMIT.lock().unwrap() {
+            return bytes;
+        }
+        be.wddm_overcommit_bytes()
+    }
+
+    /// True when holders on a discrete Windows/WSL2 WDDM adapter owe memory back
+    /// (`wddm_overcommit_bytes > 0`). A process over its budget or the device owes the
+    /// overage with nothing moved to shared memory, and one within both owes nothing for
+    /// what the system moved and counted. Idle holders are then drained, and a model gives
+    /// back what is owed, before more is mapped or run.
     pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
-        let tel = be.memory_telemetry();
-        tel.wddm_mode.is_wddm() && !tel.is_integrated && tel.nonlocal_spill_bytes > 0
+        self.wddm_overcommit_bytes(be) > 0
     }
 
     #[inline]
@@ -556,10 +637,18 @@ impl PhysicalVmmPool {
         freed
     }
 
-    /// Releases idle workspaces and parks idle weight arenas whenever Windows WDDM `VidMm`
-    /// has lazily evicted idle device handles into `NonLocal` Shared GPU Memory or clamped
-    /// physical free VRAM at zero under external overcommit, returning `nonlocal_spill_bytes`
-    /// to `0` and unclamping free VRAM before new `Local` pages are mapped or kernels run.
+    /// Releases idle workspaces and has idle weight arenas give memory back whenever
+    /// holders on a Windows WDDM adapter owe memory (`wddm_overcommit_bytes`): the process
+    /// holds more than its budget or the device allows, as under external overcommit, or
+    /// `VidMm` has moved device handles into `NonLocal` Shared GPU Memory that it does not
+    /// count. They give until nothing is owed, before new `Local` pages are mapped or
+    /// kernels run.
+    ///
+    /// Each idle holder is first asked for as much as is owed, and what is owed is read
+    /// again before the next is asked: a holder that keeps the rest of its weights does not
+    /// read them again. Only while memory is still owed after that, as when another
+    /// process holds the device or what was given back was not what the system had moved,
+    /// do the holders leave the device whole, one at a time.
     pub fn drain_wddm_spilled_idle_holders(&self, be: &CudaBackend) -> usize {
         if !self.is_wddm_vram_clamped(be) {
             return 0;
@@ -577,6 +666,13 @@ impl PhysicalVmmPool {
                 break;
             }
             freed += holder.reclaim_idle_scratch();
+        }
+        for holder in &holders {
+            let owed = self.wddm_overcommit_bytes(be);
+            if owed == 0 {
+                break;
+            }
+            freed += holder.reclaim(owed, true);
         }
         for holder in &holders {
             if !self.is_wddm_vram_clamped(be) {
@@ -731,6 +827,24 @@ impl PhysicalVmmPool {
         self.reclaim(short, false, only_be)
     }
 
+    /// Has idle host copies give way before `bytes` of new device memory are created, when
+    /// the system's commit would not take them. The Windows display driver model backs
+    /// device memory with the system's commit, charged when the memory is created; a spare
+    /// that is mapped again was charged when it was made.
+    fn make_commit_room(&self, be: &CudaBackend, bytes: usize) {
+        // Only Windows limits what is committed. Elsewhere this runs for every span a
+        // device maps and must not read the system's memory to learn that it has no limit.
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        let host = HostRamPool::global();
+        if host.commit_shortfall_for_device(bytes) > 0
+            && be.memory_telemetry().wddm_mode.is_wddm()
+        {
+            host.make_commit_room_for_device(bytes);
+        }
+    }
+
     fn take_spare(&self, be: &CudaBackend, bytes: usize) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
         let ctx = ctx_key(be);
@@ -835,6 +949,31 @@ impl PhysicalVmmPool {
         let _ = unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, bytes) };
     }
 
+    /// Refuses memory for a model on a managed backend while none of its grants is live,
+    /// and memory that states no use on a managed backend at any time.
+    /// The first only stops a model once every grant on the backend has closed. It cannot
+    /// tell which grant a request is made for, so it is not what authorizes one: each call
+    /// is checked against its own grant where it enters, and holds that grant until it
+    /// returns. Freeing, parking and reclaiming memory are never refused, and neither is
+    /// the backend's own library workspace, which is not a model's memory.
+    fn require_grant(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<()> {
+        if !be.is_managed() {
+            return Ok(());
+        }
+        if usage == PoolUse::Unclassified {
+            return Err(ManagedUseUnstated { device_ordinal: self.device_ordinal, bytes }.into());
+        }
+        if usage != PoolUse::Library && !be.has_live_grant() {
+            return Err(ManagedGrantRequired {
+                device_ordinal: self.device_ordinal,
+                usage,
+                bytes,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Gives the span of `bytes` at `ptr`, inside a reserved range, physical memory for
     /// `usage`, and returns its handle. Holders are asked for memory when the device or the
     /// budget refuses.
@@ -845,8 +984,9 @@ impl PhysicalVmmPool {
         bytes: usize,
         usage: PoolUse,
     ) -> Result<u64> {
+        self.require_grant(be, bytes, usage)?;
         let mut asked = 0u32;
-        let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked);
+        let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked, true);
         if asked > 0 {
             self.release_spares(be);
         }
@@ -854,7 +994,8 @@ impl PhysicalVmmPool {
     }
 
     /// `map_new` for a caller that holds a `PoolRequest`, which returns unused spares.
-    /// `asked` counts the times holders were asked for memory.
+    /// `asked` counts the times holders were asked for memory. Without `counted`, a
+    /// `DeviceMemoryRefused` is left out of `PoolStats::refused`.
     fn map_new_in_request(
         &self,
         be: &CudaBackend,
@@ -862,6 +1003,7 @@ impl PhysicalVmmPool {
         bytes: usize,
         usage: PoolUse,
         asked: &mut u32,
+        counted: bool,
     ) -> Result<u64> {
         loop {
             if let Some(spare) = self.take_spare(be, bytes) {
@@ -877,6 +1019,7 @@ impl PhysicalVmmPool {
                 self.release_handle(be, bytes, spare);
                 bail!("mapping a pooled span of {bytes} bytes failed (rc={rc})");
             }
+            self.make_commit_room(be, bytes);
             let mut handle = 0u64;
             let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
             if rc == 0 {
@@ -942,16 +1085,18 @@ impl PhysicalVmmPool {
                 if in_elastic {
                     let used_now = be.allocated_vram_bytes();
                     ELASTIC_FAIL_USED_BYTES.with(|u| u.set(Some(used_now)));
-                } else {
-                    self.refused.fetch_add(1, Ordering::Relaxed);
                 }
-                bail!(
+                let error = request_error(rc, format!(
                     "{:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB, device reports {:.2} MiB free)",
                     bytes as f64 / (1024.0 * 1024.0),
                     be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                     be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
                     be.free_hardware_vram_bytes() as f64 / (1024.0 * 1024.0),
-                );
+                ));
+                if !in_elastic && (counted || !error.is::<DeviceMemoryRefused>()) {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(error);
             }
         }
     }
@@ -1027,30 +1172,37 @@ impl PhysicalVmmPool {
         be: &CudaBackend,
         bytes: usize,
         usage: PoolUse,
+        counted: bool,
     ) -> Result<(*mut c_void, usize, u64)> {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
         let mut handle = 0u64;
         let mut rc = -1;
         for attempt in 0..2 {
+            self.make_commit_room(be, bytes);
             rc = unsafe {
                 (be.hal.vmm_alloc)(be.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
             };
-            if (rc == 0 && !ptr.is_null())
-                || attempt == 1
-                || self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) == 0
-            {
+            if (rc == 0 && !ptr.is_null()) || attempt == 1 {
+                break;
+            }
+            // A budget refusal is answered only by this backend's own holders.
+            let only_be = (rc == -100).then_some(be);
+            if self.reclaim(bytes + 2 * be.vmm_granularity(), false, only_be) == 0 {
                 break;
             }
         }
         if rc != 0 || ptr.is_null() {
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            bail!(
+            let error = request_error(rc, format!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
                 bytes as f64 / (1024.0 * 1024.0),
                 be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                 be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
-            );
+            ));
+            if counted || !error.is::<DeviceMemoryRefused>() {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(error);
         }
         self.count_calls(3);
         self.add_held(usage, mapped);
@@ -1059,8 +1211,33 @@ impl PhysicalVmmPool {
 
     /// Allocates `bytes` for `usage` at one address. See `PoolSpan`.
     pub(crate) fn alloc(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<PoolSpan> {
+        self.alloc_counting(be, bytes, usage, true)
+    }
+
+    /// `alloc` for a caller that has another way to run when there is no room. The request
+    /// goes through every check and asks every holder as any request does; when it is
+    /// refused all the same (`DeviceMemoryRefused`), `PoolStats::refused` does not count it,
+    /// because the work it was for goes on. Requests that holders make while they give way
+    /// are counted as their own.
+    pub(crate) fn alloc_if_room(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<PoolSpan> {
+        self.alloc_counting(be, bytes, usage, false)
+    }
+
+    fn alloc_counting(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+        counted: bool,
+    ) -> Result<PoolSpan> {
+        self.require_grant(be, bytes, usage)?;
         if !self.maps_pages(be) {
-            let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage)?;
+            let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage, counted)?;
             return Ok(PoolSpan {
                 ptr,
                 mapped_bytes: mapped,
@@ -1079,7 +1256,7 @@ impl PhysicalVmmPool {
             let span = span_len(len, page, at);
             let ptr = unsafe { (base as *mut u8).add(at) as *mut c_void };
             let mut asked = 0u32;
-            match self.map_new_in_request(be, ptr, span, usage, &mut asked) {
+            match self.map_new_in_request(be, ptr, span, usage, &mut asked, counted) {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
                     let mut span = PoolSpan {
@@ -1144,7 +1321,9 @@ impl PhysicalVmmPool {
         usage: PoolUse,
         mut admit: impl FnMut() -> Result<(T, usize)>,
     ) -> Result<T> {
+        self.require_grant(be, bytes, usage)?;
         let req = self.request(be, bytes);
+        self.make_commit_room(be, bytes);
         let first = admit();
         let out = match first {
             Ok(out) => Ok(out),
@@ -1253,6 +1432,337 @@ impl PoolSpan {
 mod tests {
     use super::*;
 
+    /// What `wddm_overcommit_bytes` reads in place of the system, for tests of what follows
+    /// when memory is owed. Set only with the device test guard held.
+    pub(super) static WDDM_OVERCOMMIT: Mutex<Option<usize>> = Mutex::new(None);
+
+    /// An idle holder of device memory under a spill: `backs` says how much of the spill
+    /// each byte it gives back takes away.
+    struct SpilledHolder {
+        held: AtomicUsize,
+        backs: usize,
+        asked: Mutex<Vec<usize>>,
+        left_whole: AtomicBool,
+    }
+
+    impl SpilledHolder {
+        fn new(held: usize, backs: usize) -> Arc<Self> {
+            Arc::new(Self {
+                held: AtomicUsize::new(held),
+                backs,
+                asked: Mutex::new(Vec::new()),
+                left_whole: AtomicBool::new(false),
+            })
+        }
+
+        fn gives(&self, bytes: usize) -> usize {
+            let given = bytes.min(self.held.load(Ordering::Relaxed));
+            self.held.fetch_sub(given, Ordering::Relaxed);
+            let mut spill = WDDM_OVERCOMMIT.lock().unwrap();
+            *spill = spill.map(|s| s.saturating_sub(given * self.backs));
+            given
+        }
+    }
+
+    impl VramReclaimer for SpilledHolder {
+        fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+            self.asked.lock().unwrap().push(bytes);
+            self.gives(bytes)
+        }
+
+        fn give_way(&self) -> usize {
+            self.left_whole.store(true, Ordering::Relaxed);
+            self.gives(usize::MAX)
+        }
+    }
+
+    /// When the system has moved some device memory away, idle holders give back that much
+    /// and keep the rest. They leave whole only while the spill stays, as when what they
+    /// gave back was not what the system had moved.
+    #[test]
+    fn idle_holders_give_back_what_spilled_before_any_leaves_whole() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let pool = be.pool();
+        struct NoSpill;
+        impl Drop for NoSpill {
+            fn drop(&mut self) {
+                *WDDM_OVERCOMMIT.lock().unwrap() = None;
+            }
+        }
+        let _no_spill = NoSpill;
+        // Each case registers an older and a newer holder of 4 and 8 GiB under a spill of
+        // 160 MiB, drains, and drops them.
+        let drain = |older_backs: usize, newer_backs: usize| {
+            let older = SpilledHolder::new(4096 * MIB, older_backs);
+            let newer = SpilledHolder::new(8192 * MIB, newer_backs);
+            let registered = [&older, &newer].map(|holder| {
+                let holder: Arc<dyn VramReclaimer> = holder.clone();
+                be.register_reclaimer(Arc::downgrade(&holder));
+                holder
+            });
+            *WDDM_OVERCOMMIT.lock().unwrap() = Some(160 * MIB);
+            let freed = pool.drain_wddm_spilled_idle_holders(&be);
+            drop(registered);
+            let asked = |holder: &SpilledHolder| holder.asked.lock().unwrap().clone();
+            let left = |holder: &SpilledHolder| holder.left_whole.load(Ordering::Relaxed);
+            (freed, [asked(&older), asked(&newer)], [left(&older), left(&newer)])
+        };
+
+        // The newest holder's memory is what spilled: it gives 160 MiB of its 8 GiB, and
+        // the older holder is not asked at all.
+        assert_eq!(
+            drain(1, 1),
+            (160 * MIB, [vec![], vec![160 * MIB]], [false, false])
+        );
+        // What the newest holder gives back takes nothing off the spill, so the older one
+        // is asked for as much, and still nothing leaves whole.
+        assert_eq!(
+            drain(1, 0),
+            (320 * MIB, [vec![160 * MIB], vec![160 * MIB]], [false, false])
+        );
+        // Nothing the holders give back takes the spill away: both leave whole, as before.
+        assert_eq!(
+            drain(0, 0),
+            ((4096 + 8192) * MIB, [vec![160 * MIB], vec![160 * MIB]], [true, true])
+        );
+    }
+
+    /// One reading of a discrete WDDM adapter's memory for a process, and what the CUDA
+    /// layer's rules make of it.
+    #[cfg(dk_has_cuda_hal)]
+    #[derive(Clone, Copy)]
+    struct WddmReading {
+        budget: usize,
+        usage: usize,
+        spill: usize,
+        /// The system counted the spill itself, as native Windows does; otherwise it is an
+        /// estimate from growth of the shared segment.
+        counted: bool,
+        ledger: usize,
+        /// What the device has free, `usize::MAX` when it is not known.
+        device_free: usize,
+        headroom: usize,
+    }
+
+    #[cfg(dk_has_cuda_hal)]
+    impl WddmReading {
+        /// The local budget left, whether `request` more bytes are refused, and the bytes
+        /// holders give back at once.
+        fn rules(&self, request: usize) -> (usize, bool, usize) {
+            self.rules_after_returning(request, 0)
+        }
+
+        /// `rules` when the process has returned `returned` bytes since the reading.
+        fn rules_after_returning(&self, request: usize, returned: usize) -> (usize, bool, usize) {
+            extern "C" {
+                fn dk_cuda_wddm_policy_probe(
+                    local_budget: usize,
+                    local_usage: usize,
+                    spill: usize,
+                    spill_counted: i32,
+                    ledger_usage: usize,
+                    raw_phys_free: usize,
+                    headroom: usize,
+                    request_bytes: usize,
+                    returned_bytes: usize,
+                    out_local_avail: *mut usize,
+                    out_refused: *mut i32,
+                    out_overcommit: *mut usize,
+                );
+            }
+            let (mut avail, mut refused, mut owed) = (0usize, 0i32, 0usize);
+            unsafe {
+                dk_cuda_wddm_policy_probe(
+                    self.budget,
+                    self.usage,
+                    self.spill,
+                    self.counted as i32,
+                    self.ledger,
+                    self.device_free,
+                    self.headroom,
+                    request,
+                    returned,
+                    &mut avail,
+                    &mut refused,
+                    &mut owed,
+                );
+            }
+            (avail, refused != 0, owed)
+        }
+
+        fn owed(&self) -> usize {
+            self.rules(0).2
+        }
+
+        fn owed_after_returning(&self, returned: usize) -> usize {
+            self.rules_after_returning(0, returned).2
+        }
+    }
+
+    /// Windows goes on counting device memory in the process's local usage after moving it
+    /// to shared memory. A process within its budget that has had 64 or 162 MiB moved owes
+    /// nothing back and keeps the room its budget leaves; counting what was moved a second
+    /// time left it 24 and 8 MiB and had whole models leave the device. Only what is held
+    /// beyond the budget or the device is owed, and giving that much back ends it.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn memory_windows_moved_within_the_budget_is_not_owed_back() {
+        const MIB: usize = 1 << 20;
+        // Two readings a 24 GiB adapter gave between the stages of one workflow. They have
+        // no figure for what the device had free.
+        let recorded = |usage: usize, spill: usize, ledger: usize| WddmReading {
+            budget: 24_570_707_968,
+            usage,
+            spill,
+            counted: true,
+            ledger,
+            device_free: usize::MAX,
+            headroom: 0,
+        };
+        let moved_64 = recorded(24_477_958_144, 67_108_864, 24_245_174_272);
+        let moved_162 = recorded(24_391_974_912, 169_869_312, 24_159_191_040);
+
+        // Within the budget: nothing is owed, and what the budget leaves can be mapped.
+        assert_eq!(moved_64.rules(64 * MIB), (92_749_824, false, 0));
+        assert_eq!(moved_64.rules(96 * MIB), (92_749_824, true, 0));
+        assert_eq!(moved_162.rules(162 * MIB), (178_733_056, false, 0));
+        assert_eq!(moved_162.rules(176 * MIB), (178_733_056, true, 0));
+
+        // An estimate of what moved is not part of local usage: it is owed whole and comes
+        // off the room, which gives the free memory the adapter was reported to have.
+        let estimated = |reading: WddmReading| WddmReading { counted: false, ..reading };
+        assert_eq!(estimated(moved_64).rules(32 * MIB), (25_640_960, true, 67_108_864));
+        assert_eq!(estimated(moved_162).rules(16 * MIB), (8_863_744, true, 169_869_312));
+        // Without a budget there is nothing to hold the usage against.
+        let no_budget = WddmReading { budget: 0, ..moved_64 };
+        assert_eq!(no_budget.owed(), 67_108_864);
+
+        // Beyond the budget by 300 MiB: that is owed, once, whatever has been moved, and
+        // nothing more is mapped. Giving it back leaves nothing owed.
+        let over = |spill: usize| WddmReading {
+            usage: moved_64.budget + 300 * MIB,
+            ledger: moved_64.budget + 78 * MIB,
+            spill,
+            ..moved_64
+        };
+        for spill in [0, 64 * MIB, 2048 * MIB] {
+            assert_eq!(over(spill).rules(2 * MIB), (0, true, 300 * MIB), "{spill}");
+        }
+        let gave_back = WddmReading {
+            usage: over(0).usage - 300 * MIB,
+            ledger: over(0).ledger - 300 * MIB,
+            ..over(0)
+        };
+        assert_eq!(gave_back.rules(2 * MIB), (0, true, 0));
+        // The ledger counts a map before the system's usage shows it.
+        let mapped_ahead = WddmReading { ledger: moved_64.budget + 100 * MIB, ..moved_64 };
+        assert_eq!(mapped_ahead.rules(2 * MIB), (0, true, 100 * MIB));
+
+        // Another process holds the device: a request is refused by what the device has
+        // free, though the budget would take it.
+        let crowded = WddmReading { device_free: 32 * MIB, ..moved_64 };
+        assert_eq!(crowded.rules(64 * MIB), (92_749_824, true, 0));
+        assert_eq!(crowded.rules(16 * MIB), (92_749_824, false, 0));
+        // A configured headroom is kept free of the budget and of the device.
+        let guarded = WddmReading { headroom: 256 * MIB, ..moved_64 };
+        assert_eq!(guarded.rules(2 * MIB), (0, true, 256 * MIB - 92_749_824));
+        let roomy_budget = WddmReading {
+            usage: 8192 * MIB,
+            ledger: 8000 * MIB,
+            device_free: 32 * MIB,
+            headroom: 256 * MIB,
+            ..moved_64
+        };
+        assert_eq!(roomy_budget.owed(), 224 * MIB);
+    }
+
+    /// Only the CUDA layer built into this binary is asked what is owed. A context of any
+    /// other driver is not one of its own, and what that driver reports as moved stands.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn only_the_built_in_cuda_layer_is_asked_what_is_owed() {
+        use crate::vtable::{builtin_cuda_wddm_overcommit_bytes as owed, CPU_HAL_VTABLE};
+        let _device = crate::device_test_guard();
+        assert_eq!(owed(&CPU_HAL_VTABLE, std::ptr::null_mut()), None);
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        assert_eq!(owed(&CPU_HAL_VTABLE, be.raw.as_ptr()), None);
+        assert_eq!(owed(be.hal, be.raw.as_ptr()), Some(be.wddm_overcommit_bytes()));
+    }
+
+    /// A process 107.5 MiB beyond its budget, with 166 MiB moved to shared memory and
+    /// nothing free on the device, owes the 107.5 MiB. Once it has returned that much
+    /// nothing is owed, whether the system is read again or the bytes returned are credited
+    /// against the earlier reading, though Windows goes on counting 166 MiB moved. While
+    /// that count was the debt, returning memory could not pay it, and the model left the
+    /// device whole.
+    #[cfg(dk_has_cuda_hal)]
+    #[test]
+    fn memory_returned_ends_what_is_owed_while_windows_still_counts_it_moved() {
+        const MIB: usize = 1 << 20;
+        // Readings one 24 GiB adapter gave around the first step of a warm sampler, to the
+        // MiB. Its ledger stood 222 MiB under its local usage in every reading recorded.
+        let reading = |usage_mib: usize, moved_mib: usize, device_free: usize| WddmReading {
+            budget: 24_570_707_968,
+            usage: usage_mib * MIB,
+            spill: moved_mib * MIB,
+            counted: true,
+            ledger: (usage_mib - 222) * MIB,
+            device_free,
+            headroom: 0,
+        };
+        let over = reading(23_540, 166, 0);
+        assert_eq!(over.rules(2 * MIB), (0, true, 112_771_072));
+
+        // Returned memory is credited before the system is read again.
+        assert_eq!(over.owed_after_returning(64 * MIB), 112_771_072 - 64 * MIB);
+        assert_eq!(over.owed_after_returning(112_771_072), 0);
+        assert_eq!(over.owed_after_returning(274 * MIB), 0);
+        // The reading after 274 MiB went back: within the budget, 166 MiB still moved.
+        let returned = reading(23_266, 166, 333 * MIB / 2);
+        assert_eq!(returned.rules(166 * MIB), (174_538_752, false, 0));
+
+        // With the moved bytes as the debt, as an estimate of them is, it is the same
+        // before and after the memory went back.
+        let as_debt = |reading: WddmReading| WddmReading { counted: false, ..reading };
+        assert_eq!(as_debt(over).owed(), 166 * MIB);
+        assert_eq!(as_debt(over).owed_after_returning(274 * MIB), 166 * MIB);
+        assert_eq!(as_debt(returned).owed(), 166 * MIB);
+
+        // Later readings within the budget, with 166 and 102 MiB moved, owe nothing. They
+        // have no figure for what the device had free.
+        let budget_cut = WddmReading {
+            budget: 234_298 * MIB / 10,
+            ..reading(23_266, 166, usize::MAX)
+        };
+        assert_eq!(budget_cut.owed(), 0);
+        assert_eq!(reading(22_992, 102, usize::MAX).owed(), 0);
+    }
+
+    /// Only a request the budget or the device had no room for is a refusal that a caller
+    /// with another layout may pass over; a reservation, mapping or access call that failed
+    /// is an error of its own.
+    #[test]
+    fn only_a_lack_of_room_is_a_refusal() {
+        for rc in [-100, -102, -105] {
+            assert!(
+                request_error(rc, String::new()).is::<DeviceMemoryRefused>(),
+                "{rc}"
+            );
+        }
+        for rc in [-1, -101, -103, -104] {
+            assert!(
+                !request_error(rc, String::new()).is::<DeviceMemoryRefused>(),
+                "{rc}"
+            );
+        }
+    }
+
     fn cuda_backend(budget: usize) -> Option<Arc<CudaBackend>> {
         if CudaBackend::device_count() == 0 {
             return None;
@@ -1347,6 +1857,44 @@ mod tests {
             (a.allocated_vram_bytes(), b.allocated_vram_bytes()),
             (a0, b0)
         );
+    }
+
+    /// On a device that allocates in one piece, a request past one backend's budget asks
+    /// that backend's holders for memory and no other's: what a second backend on the
+    /// device holds is counted against a budget of its own and frees no room in the
+    /// first's. A request the system cannot map says nothing of a budget, and every
+    /// holder on the device is asked as before.
+    #[test]
+    fn a_budget_refusal_of_a_whole_allocation_asks_only_its_own_backends_holders() {
+        const MIB: usize = 1 << 20;
+        let _device = crate::device_test_guard();
+        let a = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        let b = CudaBackend::open_kind(BackendKind::Cpu, 0, 64 * MIB).unwrap();
+        assert!(Arc::ptr_eq(a.pool(), b.pool()) && !a.pool().maps_pages(&a));
+        let idle = |be: &Arc<CudaBackend>| {
+            let mut workspace = crate::ManagedWorkspace::with_bytes(be, 32 * MIB).unwrap();
+            workspace.leave_idle();
+            workspace
+        };
+        let (_own, _other) = (idle(&a), idle(&b));
+        let held = || (a.allocated_vram_bytes() / MIB, b.allocated_vram_bytes() / MIB);
+        assert_eq!(held(), (32, 32));
+
+        // Room the backend's own idle workspace makes: the other's stays.
+        let fits = VmmAllocation::alloc(&a, 48 * MIB).unwrap();
+        assert_eq!(held(), (48, 32));
+        drop(fits);
+
+        // No room whatever gives way: refused, and the other's still stays.
+        let refused = VmmAllocation::alloc(&a, 128 * MIB).err().expect("past the budget");
+        assert!(refused.is::<DeviceMemoryRefused>(), "{refused:#}");
+        assert_eq!(held(), (0, 32));
+
+        // Within the budget, and more than a system maps: every holder is asked.
+        a.set_budget_bytes(usize::MAX);
+        let unmapped = VmmAllocation::alloc(&a, 1 << 60).err().expect("an exbibyte");
+        assert!(!unmapped.is::<DeviceMemoryRefused>(), "{unmapped:#}");
+        assert_eq!(held(), (0, 0));
     }
 
     /// Cloned execution lanes share one device budget ledger and pool without duplicating

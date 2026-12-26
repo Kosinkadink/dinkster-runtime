@@ -10,6 +10,7 @@ pub mod control_slots;
 pub mod exec_ctx;
 pub mod orchestrator;
 pub mod runtime_ext;
+pub mod computed_store;
 pub mod shared_host;
 pub mod static_lora;
 pub mod window_plan;
@@ -65,10 +66,23 @@ fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
 }
 
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
+    par_copy_bytes_of(dst, src, false)
+}
+
+/// `par_copy_bytes`. With `reread`, `src` is of a weight file that is read again for these
+/// bytes, no copy of them being kept: they come through the system's file cache, which
+/// holds them for the next read.
+fn par_copy_bytes_of(dst: &mut [u8], src: &[u8], reread: bool) {
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
-    // Bytes of a weight file's mapping that are not in memory yet come straight from the disk.
-    if dinkster_safetensors::read_mapped_bytes_direct(dst, src) {
+    // Bytes of a weight file's mapping that are not in memory yet come straight from the
+    // disk, and stay out of the file cache, unless they are read from the file again.
+    let read = if reread {
+        dinkster_safetensors::read_mapped_bytes_cached(dst, src)
+    } else {
+        dinkster_safetensors::read_mapped_bytes_direct(dst, src)
+    };
+    if read {
         return;
     }
     if src.len() >= (2 << 20) {
@@ -86,6 +100,10 @@ pub trait BlobSink {
     /// Reserves `len` bytes at the next aligned offset and returns the offset and the bytes
     /// to fill. A sink that keeps only part of the blob (`WindowBlobSink`) returns an empty
     /// slice for bytes it does not keep; the caller then skips producing them.
+    ///
+    /// A `SliceBlobWriter` over part of a blob cannot tell that its caller would skip, and
+    /// has every reservation made here filled. `push_aligned`, `push_made` and
+    /// `push_filled` let it leave unread what it does not keep.
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]);
 
     /// The offset the next `alloc_aligned_slice` returns.
@@ -107,6 +125,16 @@ pub trait BlobSink {
     /// so `WeightArena` and `BlockStreamer` size `kernel_workspace` and `row_tile_scratch`
     /// automatically before a pass or graph capture without manual per-model probing loops.
     fn note_linear_scratch_shape(&mut self, _out_features: u32, _in_features: u32, _flags: u8) {}
+
+    /// The addresses of the file mapping this sink's pack is known to read from
+    /// (`SliceBlobWriter::reads_from`); empty for a sink told of none. Bytes pushed from
+    /// there (`push_aligned`, `push_joined`) are the file's to such a sink: a pack that
+    /// leaves them out does not read them, and a block read again from its file keeps no
+    /// host copy of them. Bytes written into a reservation count as produced by the pack,
+    /// whatever they are.
+    fn file_mapping(&self) -> std::ops::Range<usize> {
+        0..0
+    }
 
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
@@ -133,6 +161,234 @@ pub trait BlobSink {
             dst.copy_from_slice(make()?.as_ref());
         }
         Ok(off)
+    }
+
+    /// Reserves `len` bytes for `parts` laid end to end, which fill them, and copies each
+    /// part as `push_aligned` would. Returns the offset of the first. For siblings stored
+    /// apart in a file and packed as one weight.
+    fn push_joined(&mut self, len: usize, parts: &[&[u8]]) -> usize {
+        let (off, dst) = self.alloc_aligned_slice(len);
+        if !dst.is_empty() {
+            copy_joined(dst, 0, len, parts, false);
+        }
+        off
+    }
+
+    /// Reserves `len` bytes and, when the sink keeps them, has `fill` write all of them in
+    /// place. Returns their offset. For bytes transformed straight into the blob, which a
+    /// sink that keeps only part of it can then leave unread.
+    fn push_filled(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
+        let (off, dst) = self.alloc_aligned_slice(len);
+        if !dst.is_empty() {
+            fill(dst)?;
+        }
+        Ok(off)
+    }
+}
+
+/// The tensors `keys` as `st` holds them, when `sink` packs from the mapping of `st`
+/// (`BlobSink::file_mapping`) and every one of them lies there. A pack pushes such bytes
+/// from the file when they are what it packs. None otherwise, and for no keys.
+fn in_file_of<'a>(
+    sink: &impl BlobSink,
+    st: &'a SafetensorsFile,
+    keys: &[String],
+) -> Result<Option<Vec<&'a [u8]>>> {
+    let mapped = st.mapped_addresses();
+    if keys.is_empty() || mapped.is_empty() || sink.file_mapping() != mapped {
+        return Ok(None);
+    }
+    let stored = keys.iter().map(|key| st.bytes(key)).collect::<Result<Vec<_>>>()?;
+    let lies_there = |raw: &&[u8]| {
+        let at = raw.as_ptr() as usize;
+        mapped.start <= at && at + raw.len() <= mapped.end
+    };
+    Ok(stored.iter().all(lies_there).then_some(stored))
+}
+
+/// Copies into `dst` the bytes from `at` on of `parts` laid end to end, which are `len`
+/// bytes together. `reread` as for `par_copy_bytes_of`.
+fn copy_joined(dst: &mut [u8], at: usize, len: usize, parts: &[&[u8]], reread: bool) {
+    let end = at + dst.len();
+    let mut start = 0usize;
+    for part in parts {
+        let (from, to) = (start.max(at), (start + part.len()).min(end));
+        if from < to {
+            par_copy_bytes_of(&mut dst[from - at..to - at], &part[from - start..to - start], reread);
+        }
+        start += part.len();
+    }
+    assert_eq!(start, len, "the parts joined in one reservation do not fill it");
+}
+
+/// Whether `r` lies within one of `ranges`, which are in address order and neither touch
+/// nor overlap.
+pub(crate) fn range_is_covered(ranges: &[std::ops::Range<usize>], r: &std::ops::Range<usize>) -> bool {
+    if r.start >= r.end {
+        return true;
+    }
+    let at = ranges.partition_point(|have| have.end <= r.start);
+    ranges.get(at).is_some_and(|have| have.start <= r.start && r.end <= have.end)
+}
+
+/// `r` without what `ranges` hold of its start and of its end. Empty when they hold all
+/// of it.
+fn range_lacking(ranges: &[std::ops::Range<usize>], mut r: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if r.start >= r.end {
+        return r;
+    }
+    let at = ranges.partition_point(|have| have.end <= r.start);
+    if let Some(have) = ranges.get(at).filter(|have| have.start <= r.start) {
+        r.start = have.end.min(r.end);
+    }
+    let at = ranges.partition_point(|have| have.end < r.end);
+    if let Some(have) = ranges.get(at).filter(|have| have.start < r.end) {
+        r.end = have.start.max(r.start);
+    }
+    r
+}
+
+/// Adds `r` to `ranges`, keeping them in address order with none touching or overlapping.
+pub(crate) fn add_range(ranges: &mut Vec<std::ops::Range<usize>>, r: std::ops::Range<usize>) {
+    if r.start >= r.end {
+        return;
+    }
+    let first = ranges.partition_point(|have| have.end < r.start);
+    let last = ranges.partition_point(|have| have.start <= r.end);
+    if first == last {
+        ranges.insert(first, r);
+        return;
+    }
+    let merged = r.start.min(ranges[first].start)..r.end.max(ranges[last - 1].end);
+    ranges.drain(first + 1..last);
+    ranges[first] = merged;
+}
+
+/// The part of a blob a `SliceBlobWriter` produces when its buffer holds only bytes
+/// `base..base + buf.len()` of the blob and only `want` has to be valid afterwards.
+///
+/// The unit is one reservation: bytes pushed as they are in the file are copied for just
+/// the part that is kept, and bytes that a pack function computes are computed whole or
+/// not at all.
+struct BlobPart {
+    base: usize,
+    want: std::ops::Range<usize>,
+    /// Ranges of the blob the buffer already holds.
+    have: Vec<std::ops::Range<usize>>,
+    /// Ranges of the blob this pack wrote into the buffer.
+    made: Vec<std::ops::Range<usize>>,
+    /// Holds a reservation that does not lie in the buffer while its caller fills it.
+    scratch: Vec<u8>,
+    /// Bytes of `scratch` counted in `HostRamPool`.
+    scratch_charged: usize,
+    /// Where the reservation in `scratch` starts in the blob, until what the buffer holds
+    /// of it is copied there.
+    spilled: Option<usize>,
+    /// Bytes the pack function produced that this pack left out: reservations taken with
+    /// `alloc_aligned_slice` that held nothing wanted, and what was not kept of bytes
+    /// pushed from outside the file the pack reads.
+    unasked: usize,
+    /// Set for a pack that only lays the blob out (`SliceBlobWriter::for_layout`): what
+    /// it leaves unread and unmade, while what the pack function produces all the same is
+    /// kept in the buffer.
+    left: Option<LeftOut>,
+}
+
+/// What a pack that only laid its blob out left of it. With the bytes the pack function
+/// produced unasked, these are the whole blob.
+#[derive(Default)]
+pub(crate) struct LeftOut {
+    /// Ranges of the blob pushed straight from the file the pack reads, each with where
+    /// it starts in the file.
+    pub(crate) in_file: Vec<(std::ops::Range<usize>, usize)>,
+    /// Reservations whose bytes the pack function makes only when they are wanted.
+    pub(crate) unmade: Vec<std::ops::Range<usize>>,
+}
+
+impl BlobPart {
+    /// Makes `scratch` `len` zeroed bytes.
+    fn size_scratch(&mut self, len: usize) {
+        self.scratch.clear();
+        self.scratch.resize(len, 0);
+        let grown = self.scratch.capacity().saturating_sub(self.scratch_charged);
+        dinkster_hal::HostRamPool::global().note_alloc(grown);
+        self.scratch_charged += grown;
+    }
+}
+
+impl Drop for BlobPart {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.scratch_charged);
+    }
+}
+
+/// What a pack over part of a blob did, from `SliceBlobWriter::finish_part`.
+pub(crate) struct PartPacked {
+    /// The length of the whole blob.
+    pub(crate) len: usize,
+    /// The ranges of the blob written into the buffer.
+    pub(crate) wrote: Vec<std::ops::Range<usize>>,
+    /// Bytes the pack function produced that this pack left out: it reserved them with
+    /// `alloc_aligned_slice`, which cannot skip them, or made them before it pushed them.
+    /// Each further pack of another part of the same blob produces them again.
+    pub(crate) unasked: usize,
+    /// What the pack reserved.
+    pub(crate) trace: PackTrace,
+    /// What a pack started with `for_layout` left unread and unmade; empty otherwise.
+    pub(crate) left: LeftOut,
+}
+
+/// What a pack reserved in its blob, and which of those bytes it pushed straight from a
+/// file that is read again instead of being copied to stay. With the bytes it produced,
+/// this packs the blob again without the pack function. Empty for a pack of anything
+/// else (`SliceBlobWriter::reads_from`), which records nothing.
+#[derive(Default)]
+pub(crate) struct PackTrace {
+    /// Every reservation, in order.
+    pub(crate) reserved: Vec<std::ops::Range<usize>>,
+    /// The ranges of the blob that are in the file as they are in the blob, in order, each
+    /// with the file offset of its first byte.
+    pub(crate) in_file: Vec<(std::ops::Range<usize>, usize)>,
+    /// The system's cache of that file, which need not hold what a host copy of the
+    /// blob holds to stay.
+    pub(crate) file: dinkster_safetensors::FileCachePages,
+}
+
+impl PackTrace {
+    /// Each reservation, in order, as the parts that fill it: a range of the blob, with
+    /// its file offset when the file holds it and nothing when the pack produced it.
+    pub(crate) fn parts(&self) -> Vec<Vec<(std::ops::Range<usize>, Option<usize>)>> {
+        let mut in_file = self.in_file.iter().peekable();
+        self.reserved
+            .iter()
+            .map(|reserved| {
+                let mut parts = Vec::new();
+                let mut at = reserved.start;
+                while let Some((r, file_off)) =
+                    in_file.next_if(|(r, _)| reserved.start <= r.start && r.end <= reserved.end)
+                {
+                    if at < r.start {
+                        parts.push((at..r.start, None));
+                    }
+                    parts.push((r.clone(), Some(*file_off)));
+                    at = r.end;
+                }
+                if at < reserved.end {
+                    parts.push((at..reserved.end, None));
+                }
+                parts
+            })
+            .collect()
+    }
+
+    /// The ranges of the blob the pack produced, in order.
+    pub(crate) fn produced(&self) -> Vec<std::ops::Range<usize>> {
+        let parts = self.parts().into_iter().flatten();
+        parts.filter(|(_, file_off)| file_off.is_none()).map(|(r, _)| r).collect()
     }
 }
 
@@ -199,10 +455,25 @@ impl BlobSink for WindowBlobSink<'_> {
 pub struct SliceBlobWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
+    sent: usize,
+    ready: Option<std::sync::mpsc::Sender<&'a [u8]>>,
     /// Start, end, and whether the executor reads the weight in row tiles.
     ops: Vec<(usize, usize, bool)>,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this block.
     linear_shapes: Vec<(u32, u32, u8)>,
+    /// Set when `buf` holds only part of the blob.
+    part: Option<BlobPart>,
+    /// Addresses of the mapping the pack reads from. Bytes pushed from it are in the file
+    /// as they are in the blob, and a partial pack reads them only where it copies them;
+    /// bytes pushed from anywhere else were produced for the push.
+    mapped: std::ops::Range<usize>,
+    /// The file is one whose bytes are read from it again instead of being kept: what is
+    /// pushed from it is recorded as the file's.
+    read_again: bool,
+    /// No host copy stays of what this pack pushes from the file, which is read again
+    /// for it: those bytes are read through the system's file cache.
+    reread: bool,
+    trace: PackTrace,
 }
 
 impl<'a> SliceBlobWriter<'a> {
@@ -210,8 +481,239 @@ impl<'a> SliceBlobWriter<'a> {
         Self {
             buf,
             pos: 0,
+            sent: 0,
+            ready: None,
             ops: Vec::new(),
             linear_shapes: Vec::new(),
+            part: None,
+            mapped: 0..0,
+            read_again: false,
+            reread: false,
+            trace: PackTrace::default(),
+        }
+    }
+
+    /// A writer over `buf`, which holds bytes `base..base + buf.len()` of the blob and has
+    /// the ranges `have` of it already. A pack function run against it lays out the whole
+    /// blob and produces the bytes of `want` that `have` lacks: what it pushes straight
+    /// from a file is read for those bytes only, and a reservation it computes is computed
+    /// when it holds any of them. `want` lies in the buffer. End with `finish_part`.
+    pub(crate) fn for_part(
+        buf: &'a mut [u8],
+        base: usize,
+        want: std::ops::Range<usize>,
+        have: Vec<std::ops::Range<usize>>,
+    ) -> Self {
+        assert!(
+            want.start >= want.end || (base <= want.start && want.end <= base + buf.len()),
+            "bytes {want:?} of a blob are wanted in a buffer that holds {base}..{}",
+            base + buf.len()
+        );
+        let mut writer = Self::new(buf);
+        writer.part = Some(BlobPart {
+            base,
+            want,
+            have,
+            made: Vec::new(),
+            scratch: Vec::new(),
+            scratch_charged: 0,
+            spilled: None,
+            unasked: 0,
+            left: None,
+        });
+        writer
+    }
+
+    /// A writer over `buf`, which can hold the whole blob, for a pack of which nothing is
+    /// wanted yet. The pack function lays the blob out: what it pushes straight from a
+    /// file is not read, and a reservation it computes when asked is not computed. Bytes
+    /// it produces all the same, by filling a reservation itself or by making them before
+    /// it pushes them, are kept in `buf`, so that a blob wanted whole after all is
+    /// completed from what `finish_part` reports as left without producing them again.
+    pub(crate) fn for_layout(buf: &'a mut [u8]) -> Self {
+        let mut writer = Self::for_part(buf, 0, 0..0, Vec::new());
+        writer.part.as_mut().unwrap().left = Some(LeftOut::default());
+        writer
+    }
+
+    /// Says that the pack function reads from a file mapped at the addresses `mapped`, so
+    /// that what it pushes from there costs nothing where a partial pack leaves it out.
+    /// With `read_again`, the file is one to read again instead of keeping its bytes on
+    /// the host (`shared_host::is_read_again`), and what is pushed from it is recorded as
+    /// the file's.
+    pub(crate) fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
+        if read_again {
+            self.trace.file = dinkster_safetensors::FileCachePages::at(mapped.start);
+        }
+        self.mapped = mapped;
+        self.read_again = read_again;
+    }
+
+    /// Says whether the block this pack fills stays in its file, no host copy of it being
+    /// kept: the file is then read again for what the pack pushes from it, and the pack
+    /// reads those bytes through the system's file cache, which holds them for the next
+    /// read. Bytes of a block whose host copy stays are read past the cache, which would
+    /// hold them a second time.
+    pub(crate) fn stays_in_file(&mut self, stays: bool) {
+        self.reread = stays;
+    }
+
+    /// Ends a pack started with `for_part`.
+    pub(crate) fn finish_part(mut self) -> PartPacked {
+        self.part_settle();
+        let len = self.len();
+        self.part_zero(self.pos..len);
+        let mut part = self.part.take().expect("finish_part ends a pack started with for_part");
+        PartPacked {
+            len,
+            wrote: std::mem::take(&mut part.made),
+            unasked: part.unasked,
+            trace: self.take_trace(),
+            left: part.left.take().unwrap_or_default(),
+        }
+    }
+
+    /// What the pack has reserved so far.
+    pub(crate) fn take_trace(&mut self) -> PackTrace {
+        std::mem::take(&mut self.trace)
+    }
+
+    /// The file offset of `bytes` when they lie in the file the pack reads. Bytes that do
+    /// not were produced for the push that passes them.
+    fn file_offset(&self, bytes: &[u8]) -> Option<usize> {
+        let at = bytes.as_ptr() as usize;
+        (!bytes.is_empty() && self.mapped.start <= at && at + bytes.len() <= self.mapped.end)
+            .then(|| at - self.mapped.start)
+    }
+
+    /// Records a reservation of `len` bytes at blob offset `off`. Only a pack of a file
+    /// that is read again is laid out a second time from what it reserved; no other pack
+    /// records anything.
+    fn note_reserved(&mut self, off: usize, len: usize) {
+        if self.read_again {
+            self.trace.reserved.push(off..off + len);
+        }
+    }
+
+    /// Records which of `parts`, laid end to end from blob offset `off`, are in the file.
+    /// Returns whether any was produced instead.
+    fn note_pushed(&mut self, off: usize, parts: &[&[u8]]) -> bool {
+        let (mut at, mut produced) = (off, false);
+        for bytes in parts {
+            match self.file_offset(bytes) {
+                Some(file_off) if self.read_again => {
+                    self.trace.in_file.push((at..at + bytes.len(), file_off))
+                }
+                Some(_) => {}
+                None => produced |= !bytes.is_empty(),
+            }
+            at += bytes.len();
+        }
+        produced
+    }
+
+    /// The bytes of blob range `r` that the buffer of a partial pack holds.
+    fn part_held(&self, r: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let base = self.part.as_ref()?.base;
+        let held = r.start.max(base)..r.end.min(base + self.buf.len());
+        (held.start < held.end).then_some(held)
+    }
+
+    /// Zeroes what the buffer holds of the padding `r`.
+    fn part_zero(&mut self, r: std::ops::Range<usize>) {
+        if let Some(held) = self.part_held(&r) {
+            let part = self.part.as_mut().unwrap();
+            self.buf[held.start - part.base..held.end - part.base].fill(0);
+            add_range(&mut part.made, held);
+        }
+    }
+
+    /// Copies what the buffer holds of blob range `r` out of `src`, whose first byte is
+    /// byte `off` of the blob.
+    fn part_copy(&mut self, off: usize, src: &[u8], r: std::ops::Range<usize>) {
+        if let Some(held) = self.part_held(&r) {
+            let reread = self.reread;
+            let part = self.part.as_mut().unwrap();
+            par_copy_bytes_of(
+                &mut self.buf[held.start - part.base..held.end - part.base],
+                &src[held.start - off..held.end - off],
+                reread,
+            );
+            add_range(&mut part.made, held);
+        }
+    }
+
+    /// For a pack that only lays the blob out: records which of `parts`, laid end to end
+    /// from blob offset `off`, stay in the file, and keeps the others, which were made
+    /// for the push.
+    fn part_leave(&mut self, off: usize, parts: &[&[u8]]) {
+        if self.part.as_ref().is_none_or(|part| part.left.is_none()) {
+            return;
+        }
+        let mut at = off;
+        for bytes in parts {
+            let r = at..at + bytes.len();
+            match self.file_offset(bytes) {
+                Some(file_off) => {
+                    let left = self.part.as_mut().unwrap().left.as_mut().unwrap();
+                    left.in_file.push((r, file_off));
+                }
+                None => self.part_copy(at, bytes, r),
+            }
+            at += bytes.len();
+        }
+    }
+
+    /// For a pack that only lays the blob out: records a reservation of `len` bytes at
+    /// blob offset `off` that was not made.
+    fn part_unmade(&mut self, off: usize, len: usize) {
+        if let Some(left) = self.part.as_mut().and_then(|part| part.left.as_mut()) {
+            if len > 0 {
+                left.unmade.push(off..off + len);
+            }
+        }
+    }
+
+    /// Moves the buffer's share of the reservation its caller filled in `scratch`.
+    fn part_settle(&mut self) {
+        let Some(part) = self.part.as_mut() else {
+            return;
+        };
+        let Some(off) = part.spilled.take() else {
+            return;
+        };
+        let scratch = std::mem::take(&mut part.scratch);
+        self.part_copy(off, &scratch, off..off + scratch.len());
+        self.part.as_mut().unwrap().scratch = scratch;
+    }
+
+    /// Lays out the next `len` bytes of a partial pack. Returns their offset and, when
+    /// some of them are wanted and not yet held, which.
+    fn part_advance(&mut self, len: usize) -> (usize, Option<std::ops::Range<usize>>) {
+        self.part_settle();
+        let off = self.len();
+        self.part_zero(self.pos..off);
+        self.pos = off + len;
+        self.note_reserved(off, len);
+        let part = self.part.as_ref().unwrap();
+        let need = off.max(part.want.start)..(off + len).min(part.want.end);
+        let need = range_lacking(&part.have, need);
+        (off, (need.start < need.end).then_some(need))
+    }
+
+    /// Where blob bytes `off..off + len` lie in the buffer of a partial pack, when all of
+    /// them do.
+    fn part_in_place(&self, off: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        let base = self.part.as_ref()?.base;
+        (base <= off && off + len <= base + self.buf.len()).then(|| off - base..off - base + len)
+    }
+
+    fn publish(&mut self) {
+        if let Some(ready) = &self.ready {
+            let (done, rest) = std::mem::take(&mut self.buf).split_at_mut(self.pos - self.sent);
+            self.buf = rest;
+            self.sent = self.pos;
+            let _ = ready.send(done);
         }
     }
 
@@ -257,22 +759,590 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
         }
     }
 
+    fn file_mapping(&self) -> std::ops::Range<usize> {
+        self.mapped.clone()
+    }
+
+    fn push_aligned(&mut self, bytes: &[u8]) -> usize {
+        if self.part.is_none() {
+            let reread = self.reread;
+            let (off, dst) = self.alloc_aligned_slice(bytes.len());
+            if !dst.is_empty() {
+                par_copy_bytes_of(dst, bytes, reread);
+            }
+            self.note_pushed(off, &[bytes]);
+            return off;
+        }
+        let (off, need) = self.part_advance(bytes.len());
+        let kept = need.as_ref().map_or(0, |need| need.len());
+        if let Some(need) = need {
+            self.part_copy(off, bytes, need);
+        }
+        if self.note_pushed(off, &[bytes]) {
+            self.part.as_mut().unwrap().unasked += bytes.len() - kept;
+        }
+        self.part_leave(off, &[bytes]);
+        off
+    }
+
+    fn push_joined(&mut self, len: usize, parts: &[&[u8]]) -> usize {
+        if self.part.is_none() {
+            let reread = self.reread;
+            let (off, dst) = self.alloc_aligned_slice(len);
+            if !dst.is_empty() {
+                copy_joined(dst, 0, len, parts, reread);
+            }
+            self.note_pushed(off, parts);
+            return off;
+        }
+        let (off, need) = self.part_advance(len);
+        let kept = need.as_ref().map_or(0, |need| need.len());
+        if let Some(held) = need.and_then(|need| self.part_held(&need)) {
+            let reread = self.reread;
+            let part = self.part.as_mut().unwrap();
+            copy_joined(
+                &mut self.buf[held.start - part.base..held.end - part.base],
+                held.start - off,
+                len,
+                parts,
+                reread,
+            );
+            add_range(&mut part.made, held);
+        }
+        if self.note_pushed(off, parts) {
+            self.part.as_mut().unwrap().unasked += len - kept;
+        }
+        self.part_leave(off, parts);
+        off
+    }
+
+    fn push_made<B: AsRef<[u8]>>(
+        &mut self,
+        len: usize,
+        make: impl FnOnce() -> Result<B>,
+    ) -> Result<usize> {
+        if self.part.is_none() {
+            let (off, dst) = self.alloc_aligned_slice(len);
+            if !dst.is_empty() {
+                dst.copy_from_slice(make()?.as_ref());
+            }
+            return Ok(off);
+        }
+        let (off, need) = self.part_advance(len);
+        if need.is_some() {
+            let made = make()?;
+            let made = made.as_ref();
+            if made.len() != len {
+                bail!("{} bytes were made for a reservation of {len}", made.len());
+            }
+            self.part_copy(off, made, off..off + len);
+        } else {
+            self.part_unmade(off, len);
+        }
+        Ok(off)
+    }
+
+    fn push_filled(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        if self.part.is_none() {
+            let (off, dst) = self.alloc_aligned_slice(len);
+            if !dst.is_empty() {
+                fill(dst)?;
+            }
+            return Ok(off);
+        }
+        let (off, need) = self.part_advance(len);
+        if need.is_none() {
+            self.part_unmade(off, len);
+            return Ok(off);
+        }
+        if let Some(at) = self.part_in_place(off, len) {
+            fill(&mut self.buf[at])?;
+            add_range(&mut self.part.as_mut().unwrap().made, off..off + len);
+        } else {
+            let part = self.part.as_mut().unwrap();
+            part.size_scratch(len);
+            let mut scratch = std::mem::take(&mut part.scratch);
+            let filled = fill(&mut scratch);
+            if filled.is_ok() {
+                self.part_copy(off, &scratch, off..off + len);
+            }
+            self.part.as_mut().unwrap().scratch = scratch;
+            filled?;
+        }
+        Ok(off)
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
+        if self.part.is_some() {
+            // The caller writes every byte it reserves here, so all of them get memory.
+            let (off, need) = self.part_advance(len);
+            if need.is_none() {
+                self.part.as_mut().unwrap().unasked += len;
+            }
+            if let Some(at) = self.part_in_place(off, len) {
+                add_range(&mut self.part.as_mut().unwrap().made, off..off + len);
+                return (off, &mut self.buf[at]);
+            }
+            let part = self.part.as_mut().unwrap();
+            part.size_scratch(len);
+            part.spilled = Some(off);
+            return (off, &mut part.scratch);
+        }
         let pad = (256 - (self.pos % 256)) % 256;
         if pad > 0 {
-            self.buf[self.pos..self.pos + pad].fill(0);
+            self.buf[self.pos - self.sent..self.pos - self.sent + pad].fill(0);
             self.pos += pad;
+        }
+        // The previous tensor's mutable borrow ends at the next allocation.
+        if self.ready.is_some() && self.pos - self.sent >= 32 << 20 {
+            self.publish();
         }
         let off = self.pos;
         assert!(
-            off + len <= self.buf.len(),
+            off + len <= self.sent + self.buf.len(),
             "SliceBlobWriter overflow: {} > {}",
             off + len,
-            self.buf.len()
+            self.sent + self.buf.len()
         );
         self.pos += len;
-        (off, &mut self.buf[off..off + len])
+        self.note_reserved(off, len);
+        (off, &mut self.buf[off - self.sent..self.pos - self.sent])
     }
+}
+
+/// The device thread drains immutable prefixes while the packer fills the rest of
+/// the same granted block. Returns the blob's length and what the pack reserved.
+fn pack_and_upload(
+    buf: &mut [u8],
+    pack: impl FnOnce(&mut SliceBlobWriter<'_>) -> Result<()> + Send,
+    mut upload: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<(usize, PackTrace)> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = scope.spawn(move || {
+            let mut writer = SliceBlobWriter::new(buf);
+            writer.ready = Some(tx);
+            pack(&mut writer)?;
+            let len = writer.len();
+            writer.pos = len;
+            if len > writer.sent {
+                writer.publish();
+            }
+            Ok((len, writer.take_trace()))
+        });
+        for bytes in rx {
+            upload(bytes)?;
+        }
+        producer.join().map_err(|_| anyhow::anyhow!("weight packer panicked"))?
+    })
+}
+
+#[test]
+fn upload_can_start_before_the_next_tensor_is_filled() -> Result<()> {
+    let boundary = 32 << 20;
+    let mut buf = vec![0; boundary + 512];
+    let base = buf.as_ptr() as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut at = 0;
+    let (len, _) = pack_and_upload(
+        &mut buf,
+        move |writer| {
+            writer.alloc_aligned_slice(boundary - 1).1.fill(7);
+            let (off, tail) = writer.alloc_aligned_slice(3);
+            assert_eq!(off, boundary);
+            rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            tail.copy_from_slice(&[1, 2, 3]);
+            Ok(())
+        },
+        |bytes| {
+            assert_eq!(bytes.as_ptr() as usize, base + at);
+            if at == 0 {
+                assert_eq!(bytes.len(), boundary);
+                assert_eq!(&bytes[boundary - 2..], &[7, 0]);
+                tx.send(())?;
+            } else {
+                assert_eq!(&bytes[..3], &[1, 2, 3]);
+            }
+            at += bytes.len();
+            Ok(())
+        },
+    )?;
+    assert_eq!(len, boundary + 256);
+    assert_eq!(at, len);
+    Ok(())
+}
+
+/// A pack run for part of a blob leaves that part as a whole pack would, at reservation
+/// edges, inside reservations and inside padding, whether its buffer holds the whole blob
+/// or only that part. It copies file bytes for the part alone, computes a reservation
+/// only when the part holds some of it, and reports every byte it wrote.
+#[test]
+fn a_partial_pack_matches_a_whole_one_and_produces_only_what_its_range_holds() -> Result<()> {
+    use std::cell::Cell;
+
+    // A pack of part of a blob counts its scratch in the process's host pool, which other
+    // tests measure.
+    let _device = dinkster_hal::device_test_guard();
+    let bytes = |len: usize, salt: u8| -> Vec<u8> {
+        (0..len).map(|j| ((j * 7 + j / 251) as u8 ^ salt) | 1).collect()
+    };
+    // Reservations of every kind, none a multiple of the alignment long. `file` stands
+    // for a mapping; `read` is pushed from outside it, as a tensor converted first is.
+    let file = [bytes(1000, 0x11), bytes(200, 0x33), bytes(333, 0x66)].concat();
+    let mapped = file.as_ptr() as usize..file.as_ptr() as usize + file.len();
+    let (file_a, joined) = (&file[..1000], [&file[1000..1200], &file[1200..1200], &file[1200..]]);
+    let (made, filled, direct, read) =
+        (bytes(700, 0x22), bytes(900, 0x44), bytes(300, 0x88), bytes(500, 0x55));
+    let (made_at, filled_at) = (1024..1724, 1792..2692);
+    let (makes, fills) = (Cell::new(0), Cell::new(0));
+    let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<()> {
+        assert_eq!(sw.push_aligned(file_a), 0);
+        let off = sw.push_made(made.len(), || {
+            makes.set(makes.get() + 1);
+            Ok(made.clone())
+        })?;
+        assert_eq!(off, made_at.start);
+        let off = sw.push_filled(filled.len(), |dst| {
+            fills.set(fills.get() + 1);
+            dst.copy_from_slice(&filled);
+            Ok(())
+        })?;
+        assert_eq!(off, filled_at.start);
+        sw.alloc_aligned_slice(direct.len()).1.copy_from_slice(&direct);
+        assert_eq!(sw.push_aligned(&read), 3328);
+        assert_eq!(sw.push_joined(533, &joined), 3840);
+        Ok(())
+    };
+    let mut whole = vec![0u8; 4608];
+    let mut sw = SliceBlobWriter::new(&mut whole);
+    pack(&mut sw)?;
+    let whole_len = sw.len();
+    drop(sw);
+    assert_eq!(whole_len, whole.len());
+    let file_ranges = [0..1000, 3328..3828, 3840..4373];
+
+    let mut cuts = vec![0, 1, whole.len() - 1, whole.len()];
+    for edge in [1000, 1024, 1724, 1792, 2692, 2816, 3116, 3328, 3828, 3840, 4040, 4373] {
+        cuts.extend([edge - 1, edge, edge + 1]);
+    }
+    cuts.sort_unstable();
+    const STALE: u8 = 0;
+    for (n, &from) in cuts.iter().enumerate() {
+        for &to in &cuts[n + 1..] {
+            let overlaps = |r: &std::ops::Range<usize>| r.start < to && from < r.end;
+            for base in [0, from] {
+                let mut buf = vec![STALE; if base == 0 { whole.len() } else { to - from }];
+                makes.set(0);
+                fills.set(0);
+                let mut sw = SliceBlobWriter::for_part(&mut buf, base, from..to, Vec::new());
+                sw.reads_from(mapped.clone(), false);
+                pack(&mut sw)?;
+                let PartPacked { len, wrote, unasked, .. } = sw.finish_part();
+                let case = format!("bytes {from}..{to} in a buffer that starts at {base}");
+                assert_eq!(len, whole.len(), "{case}");
+                assert!(range_is_covered(&wrote, &(from..to)), "{case}: wrote {wrote:?}");
+                assert_eq!(buf[from - base..to - base], whole[from..to], "{case}");
+                assert_eq!(makes.get(), overlaps(&made_at) as usize, "{case}");
+                assert_eq!(fills.get(), overlaps(&filled_at) as usize, "{case}");
+                // What nobody asked for and was produced all the same: the reservation
+                // filled directly when none of it is wanted, and what is left out of `read`.
+                let direct_unasked = if overlaps(&(2816..3116)) { 0 } else { direct.len() };
+                let read_kept = to.min(3828).saturating_sub(from.max(3328));
+                assert_eq!(unasked, direct_unasked + read.len() - read_kept, "{case}");
+                // Every source byte is odd, so a byte still even was not written.
+                for at in base..base + buf.len() {
+                    let reported = wrote.iter().any(|r| r.contains(&at));
+                    let file_byte = file_ranges.iter().any(|r| r.contains(&at));
+                    if !reported || (file_byte && !(from..to).contains(&at)) {
+                        assert_eq!(buf[at - base], STALE, "{case}: byte {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    // A second pack into the same buffer adds what the first left out, once.
+    for &cut in &cuts[1..cuts.len() - 1] {
+        let mut buf = vec![STALE; whole.len()];
+        makes.set(0);
+        fills.set(0);
+        let mut sw = SliceBlobWriter::for_part(&mut buf, 0, 0..cut, Vec::new());
+        pack(&mut sw)?;
+        let mut held = sw.finish_part().wrote;
+        let mut sw = SliceBlobWriter::for_part(&mut buf, 0, cut..whole.len(), held.clone());
+        pack(&mut sw)?;
+        for r in sw.finish_part().wrote {
+            add_range(&mut held, r);
+        }
+        assert_eq!(held, [0..whole.len()], "split at {cut}");
+        assert_eq!(buf, whole, "split at {cut}");
+        assert_eq!((makes.get(), fills.get()), (1, 1), "split at {cut}");
+    }
+
+    // A pack that only lays the blob out reads nothing from the file and makes nothing
+    // that is made when asked. It keeps what the pack function produced all the same and
+    // says what it left, from which the blob is completed without producing that again.
+    let mut buf = vec![STALE; whole.len()];
+    makes.set(0);
+    fills.set(0);
+    let mut sw = SliceBlobWriter::for_layout(&mut buf);
+    sw.reads_from(mapped.clone(), false);
+    pack(&mut sw)?;
+    let PartPacked { len, wrote, unasked, left, .. } = sw.finish_part();
+    assert_eq!(len, whole.len());
+    assert_eq!((makes.get(), fills.get()), (0, 0));
+    assert_eq!(unasked, direct.len() + read.len());
+    assert_eq!(left.in_file, [(0..1000, 0), (3840..4040, 1000), (4040..4373, 1200)]);
+    assert_eq!(left.unmade, [made_at.clone(), filled_at.clone()]);
+    for produced in [2816..3116, 3328..3828] {
+        assert!(range_is_covered(&wrote, &produced), "wrote {wrote:?}");
+        assert_eq!(buf[produced.clone()], whole[produced]);
+    }
+    for (r, _) in &left.in_file {
+        assert!(buf[r.clone()].iter().all(|&b| b == STALE), "bytes {r:?} were read");
+    }
+    let mut held = wrote;
+    for (r, file_off) in &left.in_file {
+        buf[r.clone()].copy_from_slice(&file[*file_off..*file_off + r.len()]);
+        add_range(&mut held, r.clone());
+    }
+    let mut sw = SliceBlobWriter::for_part(&mut buf, 0, 0..len, held.clone());
+    sw.reads_from(mapped.clone(), false);
+    pack(&mut sw)?;
+    for r in sw.finish_part().wrote {
+        add_range(&mut held, r);
+    }
+    assert_eq!(held, [0..whole.len()]);
+    assert_eq!(buf, whole);
+    assert_eq!((makes.get(), fills.get()), (1, 1));
+    Ok(())
+}
+
+/// The linear packers pack any part of a block as they pack the whole of it, and leave
+/// what a part does not hold unproduced, for every weight format with siblings packed as
+/// one weight and for a layer packed alone.
+#[test]
+fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<()> {
+    use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
+
+    // A partial pack counts its scratch in the host pool, whose totals other tests read.
+    let _device = dinkster_hal::device_test_guard();
+
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect()
+    };
+    let floats = |n: usize, first: f32| -> Vec<u8> {
+        (0..n).flat_map(|j| (first + j as f32 / 1024.0).to_le_bytes()).collect()
+    };
+    let k = 256usize;
+    // Tensors of one layer with `o` outputs, by suffix, for each format.
+    type Layer = Vec<(&'static str, &'static str, Vec<usize>, Vec<u8>)>;
+    let mut layers: Vec<(&str, Vec<Layer>)> = Vec::new();
+    let outs = [128usize, 128, 256];
+    let mut add = |name: &'static str, make: &mut dyn FnMut(usize) -> Layer| {
+        layers.push((name, outs.iter().map(|&o| make(o)).collect()));
+    };
+    add("int8", &mut |o| vec![
+        ("weight", "I8", vec![o, k], noise(o * k)),
+        ("weight_scale", "F32", vec![o, 1], floats(o, 0.0625)),
+        ("bias", "BF16", vec![o], noise(o * 2)),
+    ]);
+    add("fp8", &mut |o| vec![
+        ("weight", "F8_E4M3", vec![o, k], noise(o * k)),
+        ("weight_scale", "F32", vec![o, 1], floats(o, 0.125)),
+        ("bias", "BF16", vec![o], noise(o * 2)),
+    ]);
+    add("mxfp8", &mut |o| vec![
+        ("weight", "F8_E4M3", vec![o, k], noise(o * k)),
+        ("weight_scale", "U8", vec![o / 128 * 2, 512], noise(o / 128 * 2 * 512)),
+    ]);
+    add("nvfp4", &mut |o| vec![
+        ("weight", "U8", vec![o, k / 2], noise(o * k / 2)),
+        ("weight_scale", "U8", vec![o / 128 * 4 * 512], noise(o / 128 * 4 * 512)),
+        ("weight_scale_2", "F32", vec![1], floats(1, 0.5)),
+        ("bias", "BF16", vec![o], noise(o * 2)),
+    ]);
+    add("w4a8", &mut |o| vec![
+        ("weight", "U8", vec![o, k / 2], noise(o * k / 2)),
+        ("weight_s_rel", "U8", vec![o, k / 16], noise(o * k / 16)),
+        ("weight_s_channel", "F32", vec![o], floats(o, 0.25)),
+    ]);
+    add("bf16", &mut |o| vec![
+        ("weight", "BF16", vec![o, k], noise(o * k * 2)),
+        ("bias", "BF16", vec![o], noise(o * 2)),
+    ]);
+    // Weights that are converted to be packed as BF16 or as F16, and siblings of which
+    // one is.
+    let halves = |n: usize, first: f32| -> Vec<u8> {
+        (0..n).flat_map(|j| half::f16::from_f32(first + j as f32 / 1024.0).to_le_bytes()).collect()
+    };
+    add("f32", &mut |o| vec![
+        ("weight", "F32", vec![o, k], floats(o * k, -7.25)),
+        ("bias", "F32", vec![o], floats(o, 0.75)),
+    ]);
+    add("f16", &mut |o| vec![
+        ("weight", "F16", vec![o, k], halves(o * k, -3.5)),
+        ("bias", "F16", vec![o], halves(o, 0.375)),
+    ]);
+    let mut sibling = 0;
+    add("bf16 with an f16 sibling", &mut |o| {
+        sibling += 1;
+        if sibling == 2 {
+            vec![("weight", "F16", vec![o, k], halves(o * k, 1.5))]
+        } else {
+            vec![("weight", "BF16", vec![o, k], noise(o * k * 2))]
+        }
+    });
+    // A weight as the BF16 or F16 it is packed as, converted without the packers.
+    let converted = |to: DType, dtype: &str, data: &[u8]| -> Vec<u8> {
+        let values: Vec<f32> = match dtype {
+            "BF16" => data.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+            "F16" => data.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+            "F32" => data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            other => unreachable!("{other} is not packed as {to:?}"),
+        };
+        match (to, dtype) {
+            (DType::BF16, "BF16") | (DType::F16, "F16") => data.to_vec(),
+            (DType::BF16, _) => values.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect(),
+            (DType::F16, _) => values.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect(),
+            other => unreachable!("{other:?}"),
+        }
+    };
+    let stored_as = |to: DType| if to == DType::BF16 { "BF16" } else { "F16" };
+
+    let dir = std::env::temp_dir().join(format!("dk_partial_pack_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    for (format, siblings) in &layers {
+        let named: Vec<(String, &'static str, &[usize], &[u8])> = ["q", "k", "v"]
+            .iter()
+            .zip(siblings)
+            .flat_map(|(layer, tensors)| {
+                tensors.iter().map(move |(suffix, dtype, shape, data)| {
+                    (format!("{layer}.{suffix}"), *dtype, shape.as_slice(), data.as_slice())
+                })
+            })
+            .collect();
+        let entries: Vec<RawSafetensorEntry<'_>> = named
+            .iter()
+            .map(|(name, dtype, shape, data)| RawSafetensorEntry { name, dtype, shape, data })
+            .collect();
+        let path = dir.join(format!("{format}.safetensors"));
+        write_raw_safetensors(&path, &[], &entries)?;
+        let st = SafetensorsFile::open(&path)?;
+        let smallest_weight = named
+            .iter()
+            .filter(|(name, ..)| name.ends_with(".weight"))
+            .map(|(.., data)| data.len())
+            .min()
+            .unwrap();
+        // The weights of a format that is packed as one dense weight, as the file holds
+        // them. Such a format is packed as BF16 and as F16.
+        let dense: Vec<(&str, &[u8])> = named
+            .iter()
+            .filter(|(name, dtype, ..)| name.ends_with(".weight") && ["BF16", "F16", "F32"].contains(dtype))
+            .map(|(_, dtype, _, data)| (*dtype, *data))
+            .collect();
+        let is_dense = dense.len() == 3;
+        for compute in if is_dense { vec![DType::BF16, DType::F16] } else { vec![DType::BF16] } {
+            let format = format!("{format} as {compute:?}");
+            let pack = |sw: &mut SliceBlobWriter<'_>| -> Result<[LinearSpec; 2]> {
+                Ok([
+                    pack_combined_linears(&st, &["q", "k", "v"], compute, sw)?,
+                    pack_linear(&st, "v", compute, None, sw)?,
+                ])
+            };
+            let mut whole = vec![0u8; 1 << 20];
+            let mut sw = SliceBlobWriter::new(&mut whole);
+            sw.reads_from(st.mapped_addresses(), true);
+            let specs = pack(&mut sw)?;
+            let (len, ops, trace) = (sw.len(), sw.take_ops(), sw.take_trace());
+            drop(sw);
+            assert_eq!(ops.len(), 2, "{format}: siblings pack as one operation");
+            // What the pack says the file holds is in the file at the offset it gives.
+            let mut in_file = Vec::new();
+            for (r, file_off) in &trace.in_file {
+                assert!(
+                    st.mapped_range(*file_off..*file_off + r.len()) == Some(&whole[r.clone()]),
+                    "{format}: bytes {r:?} are not the file's from {file_off}"
+                );
+                add_range(&mut in_file, r.clone());
+            }
+            // A weight packed as BF16 or F16 is the file's weights converted, end to end.
+            // It is the file's own, and no copy of it is kept, only when the file holds
+            // every one of them as the type it is packed as.
+            if is_dense {
+                let stored: Vec<(&str, Vec<u8>)> =
+                    dense.iter().map(|(dtype, data)| (*dtype, converted(compute, dtype, data))).collect();
+                let own = |dtype: &str| dtype == stored_as(compute);
+                // The pack produced every reservation less what the file holds, and a
+                // block the device holds keeps that much on the host: the weights that
+                // were converted, the siblings' biases, which are laid end to end, and
+                // the bias of the layer packed alone unless the file holds it so.
+                let bias_of = |layer: &str| named.iter().find(|(name, ..)| *name == format!("{layer}.bias"));
+                let mut expected_produced = 0usize;
+                for (spec, siblings) in specs.iter().zip([&stored[..], &stored[2..]]) {
+                    let LinearEncoding::Dense { dtype, w_off, .. } = spec.encoding else {
+                        panic!("{format}: not packed as one dense weight");
+                    };
+                    assert_eq!(dtype, compute, "{format}");
+                    let expected = siblings.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect::<Vec<u8>>();
+                    let at = w_off..w_off + expected.len();
+                    assert!(whole[at.clone()] == expected[..], "{format}: weight at {w_off} packed wrong");
+                    let is_stored = siblings.iter().all(|(dtype, _)| own(dtype));
+                    assert_eq!(range_is_covered(&in_file, &at), is_stored, "{format}: weight at {w_off}");
+                    if !is_stored {
+                        expected_produced += expected.len();
+                    }
+                }
+                if bias_of("q").is_some() {
+                    expected_produced += outs.iter().sum::<usize>() * 2;
+                }
+                if let Some((_, dtype, shape, _)) = bias_of("v") {
+                    if !own(dtype) {
+                        expected_produced += shape[0] * 2;
+                    }
+                }
+                let produced: usize = trace.produced().iter().map(|r| r.len()).sum();
+                assert_eq!(produced, expected_produced, "{format}: bytes the pack produced");
+            }
+            let mut parts: Vec<std::ops::Range<usize>> = ops.iter().map(|op| op.0..op.1).collect();
+            parts.extend([0..len / 3, len / 3..len, ops[0].1 - 3000..ops[0].1 + 3000]);
+            for part in parts {
+                let mut buf = vec![0u8; part.len()];
+                let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+                sw.reads_from(st.mapped_addresses(), false);
+                pack(&mut sw)?;
+                let packed = sw.finish_part();
+                assert_eq!(packed.len, len, "{format} {part:?}");
+                assert!(buf == whole[part.clone()], "{format}: bytes {part:?} differ from the whole pack");
+                // Tables of scales and biases are produced for every part; no weight is.
+                assert!(packed.unasked < smallest_weight, "{format} {part:?}: {} bytes", packed.unasked);
+                // A writer told of no file has a dense weight written into it, and leaves
+                // out as much.
+                if is_dense {
+                    let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+                    pack(&mut sw)?;
+                    let unasked = sw.finish_part().unasked;
+                    assert!(buf == whole[part.clone()], "{format}: bytes {part:?} differ without a file");
+                    assert!(unasked < smallest_weight, "{format} {part:?}: {unasked} bytes without a file");
+                }
+            }
+        }
+        drop(st);
+        std::fs::remove_file(&path)?;
+    }
+    std::fs::remove_dir(&dir)?;
+    Ok(())
 }
 
 /// Builds a 256-byte aligned contiguous host blob for a transformer block or stage.
@@ -1898,50 +2968,74 @@ fn pack_linear_pieces(
                 DType::BF16 => {
                     let w_key = format!("{prefix}.weight");
                     if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
-                        let base = st.read_bf16_bytes(&w_key)?;
-                        let (off, dst_bf16) =
-                            builder.alloc_aligned_slice(out_features * in_features * 2);
-                        merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
-                        off
+                        builder.push_filled(out_features * in_features * 2, |dst_bf16| {
+                            let base = st.read_bf16_bytes(&w_key)?;
+                            merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)
+                        })?
                     } else {
-                        let len = st.bf16_byte_len(&w_key)?;
-                        let (off, dst) = builder.alloc_aligned_slice(len);
-                        if !dst.is_empty() {
-                            st.write_bf16_into(&w_key, dst)?;
-                        }
-                        off
-                    }
-                }
-                DType::F16 => {
-                    let base = st.read_f16_bytes(&format!("{prefix}.weight"))?;
-                    builder.push_aligned(&base)
-                }
-                DType::F32 => {
-                    let mut fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
-                    if let Some(pair) = &lora_pair {
-                        let (a_bf, b_bf) = pair.to_bf16_ab_alpha_folded(false)?;
-                        let r = pair.rank;
-                        let alpha_over_r = if r > 0 && pair.alpha != 0.0 {
-                            pair.alpha / (r as f32)
+                        // A weight the file holds as BF16 is packed as it is stored and
+                        // pushed from the file; any other is converted into its
+                        // reservation.
+                        let stored = if src_dt == DType::BF16 {
+                            in_file_of(&*builder, st, std::slice::from_ref(&w_key))?
                         } else {
-                            1.0
+                            None
                         };
-                        let sc = pair.scale / alpha_over_r;
-                        for n_i in 0..out_features {
-                            for r_i in 0..r {
-                                let bv = b_bf[n_i * r + r_i].to_f32() * sc;
-                                if bv == 0.0 {
-                                    continue;
-                                }
-                                let a_row = &a_bf[r_i * in_features..(r_i + 1) * in_features];
-                                let w_row = &mut fv[n_i * in_features..(n_i + 1) * in_features];
-                                for k_i in 0..in_features {
-                                    w_row[k_i] += bv * a_row[k_i].to_f32();
-                                }
+                        match stored {
+                            Some(raw) => builder.push_aligned(raw[0]),
+                            None => {
+                                let len = st.bf16_byte_len(&w_key)?;
+                                builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
                             }
                         }
                     }
-                    builder.push_pod(&fv)
+                }
+                DType::F16 => {
+                    let w_key = format!("{prefix}.weight");
+                    let len = st.meta(&w_key)?.numel() * 2;
+                    // As for BF16: a weight the file holds as F16 is pushed from the file,
+                    // and any other is converted.
+                    let stored = if src_dt == DType::F16 {
+                        in_file_of(&*builder, st, std::slice::from_ref(&w_key))?
+                            .filter(|raw| raw[0].len() == len)
+                    } else {
+                        None
+                    };
+                    match stored {
+                        Some(raw) => builder.push_aligned(raw[0]),
+                        None => builder.push_made(len, || st.read_f16_bytes(&w_key))?,
+                    }
+                }
+                DType::F32 => {
+                    let w_key = format!("{prefix}.weight");
+                    builder.push_filled(st.meta(&w_key)?.numel() * 4, |dst| {
+                        let mut fv = st.read_f32_vec(&w_key)?;
+                        if let Some(pair) = &lora_pair {
+                            let (a_bf, b_bf) = pair.to_bf16_ab_alpha_folded(false)?;
+                            let r = pair.rank;
+                            let alpha_over_r = if r > 0 && pair.alpha != 0.0 {
+                                pair.alpha / (r as f32)
+                            } else {
+                                1.0
+                            };
+                            let sc = pair.scale / alpha_over_r;
+                            for n_i in 0..out_features {
+                                for r_i in 0..r {
+                                    let bv = b_bf[n_i * r + r_i].to_f32() * sc;
+                                    if bv == 0.0 {
+                                        continue;
+                                    }
+                                    let a_row = &a_bf[r_i * in_features..(r_i + 1) * in_features];
+                                    let w_row = &mut fv[n_i * in_features..(n_i + 1) * in_features];
+                                    for k_i in 0..in_features {
+                                        w_row[k_i] += bv * a_row[k_i].to_f32();
+                                    }
+                                }
+                            }
+                        }
+                        par_copy_bytes(dst, bytemuck::cast_slice(&fv));
+                        Ok(())
+                    })?
                 }
                 _ => unreachable!(),
             };
@@ -2059,10 +3153,12 @@ fn pack_linear_pieces(
                         builder.push_aligned(raw_bs),
                     )
                 } else {
-                    let (woff, dst_w) = builder.alloc_aligned_slice(out_features * in_features);
-                    for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
-                        row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
-                    }
+                    let woff = builder.push_filled(out_features * in_features, |dst_w| {
+                        for (r, row) in dst_w.chunks_exact_mut(in_features).enumerate() {
+                            row.copy_from_slice(&raw_w[r * stor_cols..r * stor_cols + in_features]);
+                        }
+                        Ok(())
+                    })?;
                     let mut cropped_unsw = vec![0u8; out_features * k_blks];
                     for r in 0..out_features {
                         cropped_unsw[r * k_blks..(r + 1) * k_blks]
@@ -2113,18 +3209,13 @@ fn pack_linear_pieces(
                 // Static LoRA merge or exotic GGUF type fallback: dequantize on CPU into Dense
                 let w_key = format!("{prefix}.weight");
                 let w_off = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
-                    let base = st.read_bf16_bytes(&w_key)?;
-                    let (off, dst_bf16) =
-                        builder.alloc_aligned_slice(out_features * in_features * 2);
-                    merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
-                    off
+                    builder.push_filled(out_features * in_features * 2, |dst_bf16| {
+                        let base = st.read_bf16_bytes(&w_key)?;
+                        merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)
+                    })?
                 } else {
                     let len = st.bf16_byte_len(&w_key)?;
-                    let (off, dst) = builder.alloc_aligned_slice(len);
-                    if !dst.is_empty() {
-                        st.write_bf16_into(&w_key, dst)?;
-                    }
-                    off
+                    builder.push_filled(len, |dst| st.write_bf16_into(&w_key, dst))?
                 };
                 let bias_off = if has_bias {
                     Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?))
@@ -2166,15 +3257,16 @@ fn pack_linear_pieces(
         }
         QuantSpec::NvFp4 { full_precision_mm } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
-            let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
-            if !dst_q.is_empty() {
+            let w_fp4_off = builder.push_filled(raw_q.len(), |dst_q| {
                 // ComfyUI stores the high nibble first; hardware reads the low nibble first.
                 swap_nibbles_into(raw_q, dst_q);
-            }
+                Ok(())
+            })?;
 
             let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
-            let unsw_bs = unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16);
-            let sfb_ue4m3_off = builder.push_aligned(&unsw_bs);
+            let sfb_ue4m3_off = builder.push_made(out_features * (in_features / 16), || {
+                Ok(unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16))
+            })?;
 
             let ts2 = st.read_f32_vec(&format!("{prefix}.weight_scale_2"))?[0];
             let w_scale2_vec = vec![ts2; out_features];
@@ -2463,6 +3555,11 @@ fn pack_combined_linear_pieces<S: BlobSink>(
         Ok((Some(bf32), bout))
     };
 
+    // The siblings' tensors of one name as they are in the file, in order.
+    let sibling_bytes = |suffix: &str| -> Result<Vec<&[u8]>> {
+        prefixes.iter().map(|p| st.bytes(&format!("{p}.{suffix}"))).collect()
+    };
+
     let same_pqs = {
         let p0_key = format!("{}.pre_quant_scale", prefixes[0]);
         let p0_has = st.contains(&p0_key);
@@ -2513,8 +3610,7 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             }
             let k_half = in_features / 2;
             let k_blks = in_features / 16;
-            let w_fp4_off = {
-                let (off, dst_w) = builder.alloc_aligned_slice(total_out * k_half);
+            let w_fp4_off = builder.push_filled(total_out * k_half, |dst_w| {
                 let mut cur_row = 0usize;
                 for &p in prefixes {
                     let (out_n, _) = st.linear_logical_shape(p)?;
@@ -2522,23 +3618,25 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                     swap_nibbles_into(raw_q, &mut dst_w[cur_row * k_half..(cur_row + out_n) * k_half]);
                     cur_row += out_n;
                 }
-                off
-            };
-            let mut all_s2 = Vec::with_capacity(total_out);
-            let sfb_ue4m3_off = {
-                let (off, dst_sf) = builder.alloc_aligned_slice(total_out * k_blks);
+                Ok(())
+            })?;
+            let sfb_ue4m3_off = builder.push_filled(total_out * k_blks, |dst_sf| {
                 let mut cur_row = 0usize;
                 for &p in prefixes {
                     let (out_n, _) = st.linear_logical_shape(p)?;
                     let raw_bs = st.bytes(&format!("{p}.weight_scale"))?;
                     let unsw = unswizzle_nvfp4_block_scales(raw_bs, out_n, k_blks);
                     par_copy_bytes(&mut dst_sf[cur_row * k_blks..(cur_row + out_n) * k_blks], &unsw);
-                    let ts2 = st.read_f32_vec(&format!("{p}.weight_scale_2"))?[0];
-                    all_s2.extend(std::iter::repeat(ts2).take(out_n));
                     cur_row += out_n;
                 }
-                off
-            };
+                Ok(())
+            })?;
+            let mut all_s2 = Vec::with_capacity(total_out);
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                let ts2 = st.read_f32_vec(&format!("{p}.weight_scale_2"))?[0];
+                all_s2.extend(std::iter::repeat(ts2).take(out_n));
+            }
             let w_scale2_f32_off = builder.push_pod(&all_s2);
             let pqs_key = format!("{}.pre_quant_scale", prefixes[0]);
             let pre_quant_scale_off = if st.contains(&pqs_key) {
@@ -2587,34 +3685,13 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             }
             let k_half = in_features / 2;
             let n_groups = in_features / group_size;
-            let w_q4_off = {
-                let (off, dst_w) = builder.alloc_aligned_slice(total_out * k_half);
-                let mut cur_row = 0usize;
-                for &p in prefixes {
-                    let (out_n, _) = st.linear_logical_shape(p)?;
-                    par_copy_bytes(
-                        &mut dst_w[cur_row * k_half..(cur_row + out_n) * k_half],
-                        st.bytes(&format!("{p}.weight"))?,
-                    );
-                    cur_row += out_n;
-                }
-                off
-            };
+            let w_q4_off = builder.push_joined(total_out * k_half, &sibling_bytes("weight")?);
+            let s_rel_e4m3_off =
+                builder.push_joined(total_out * n_groups, &sibling_bytes("weight_s_rel")?);
             let mut all_s_chan = Vec::with_capacity(total_out);
-            let s_rel_e4m3_off = {
-                let (off, dst_sr) = builder.alloc_aligned_slice(total_out * n_groups);
-                let mut cur_row = 0usize;
-                for &p in prefixes {
-                    let (out_n, _) = st.linear_logical_shape(p)?;
-                    par_copy_bytes(
-                        &mut dst_sr[cur_row * n_groups..(cur_row + out_n) * n_groups],
-                        st.bytes(&format!("{p}.weight_s_rel"))?,
-                    );
-                    all_s_chan.extend_from_slice(&st.read_f32_vec(&format!("{p}.weight_s_channel"))?);
-                    cur_row += out_n;
-                }
-                off
-            };
+            for &p in prefixes {
+                all_s_chan.extend_from_slice(&st.read_f32_vec(&format!("{p}.weight_s_channel"))?);
+            }
             let s_channel_f32_off = builder.push_pod(&all_s_chan);
             let cb_key = format!("{}.weight_codebook", prefixes[0]);
             let cb_vec = if st.contains(&cb_key) {
@@ -2655,22 +3732,16 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                     full_prec |= fp;
                 }
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_out * in_features);
+            let w_off = builder.push_joined(total_out * in_features, &sibling_bytes("weight")?);
             let mut all_sc = Vec::with_capacity(total_out);
-            let mut cur_row = 0usize;
             for &p in prefixes {
                 let (out_n, _) = st.linear_logical_shape(p)?;
-                par_copy_bytes(
-                    &mut dst_w[cur_row * in_features..(cur_row + out_n) * in_features],
-                    st.bytes(&format!("{p}.weight"))?,
-                );
                 let sc = read_fp8_weight_scale_vec(st, p)?;
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(out_n));
                 } else {
                     all_sc.extend_from_slice(&sc);
                 }
-                cur_row += out_n;
             }
             let first_val = all_sc[0];
             let all_equal = all_sc.iter().all(|&v| (v - first_val).abs() <= 1e-12);
@@ -2719,19 +3790,8 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                 total_out += st.linear_logical_shape(p)?.0;
             }
             let k_blks = in_features / 32;
-            let w_e4m3_off = {
-                let (off, dst_w) = builder.alloc_aligned_slice(total_out * in_features);
-                let mut cur_row = 0usize;
-                for &p in prefixes {
-                    let (out_n, _) = st.linear_logical_shape(p)?;
-                    par_copy_bytes(
-                        &mut dst_w[cur_row * in_features..(cur_row + out_n) * in_features],
-                        st.bytes(&format!("{p}.weight"))?,
-                    );
-                    cur_row += out_n;
-                }
-                off
-            };
+            let w_e4m3_off =
+                builder.push_joined(total_out * in_features, &sibling_bytes("weight")?);
             let mut all_unsw = vec![0u8; total_out * k_blks];
             let mut cur_row = 0usize;
             for &p in prefixes {
@@ -2777,19 +3837,8 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             for &p in prefixes {
                 total_out += st.linear_logical_shape(p)?.0;
             }
-            let w_blocks_off = {
-                let (off, dst_b) = builder.alloc_aligned_slice(total_out * row_bytes);
-                let mut cur_row = 0usize;
-                for &p in prefixes {
-                    let (out_n, _) = st.linear_logical_shape(p)?;
-                    par_copy_bytes(
-                        &mut dst_b[cur_row * row_bytes..(cur_row + out_n) * row_bytes],
-                        st.bytes(&format!("{p}.weight"))?,
-                    );
-                    cur_row += out_n;
-                }
-                off
-            };
+            let w_blocks_off =
+                builder.push_joined(total_out * row_bytes, &sibling_bytes("weight")?);
             let (bias_f32_off, bias_out_off) = pack_opt_biases(total_out, builder)?;
             Ok(LinearSpec {
                 out_features: total_out,
@@ -2817,16 +3866,12 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                 total_out += m.shape[0];
                 total_w_bytes += m.shape[0] * in_features;
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_w_bytes);
+            let w_off = builder.push_joined(total_w_bytes, &sibling_bytes("weight")?);
             let mut all_sc = Vec::with_capacity(total_out);
             let mut all_bias = Vec::new();
-            let mut cur_w = 0usize;
             for &p in prefixes {
                 let m = st.meta(&format!("{p}.weight"))?;
                 let out_n = m.shape[0];
-                let w_slice = st.bytes(&format!("{p}.weight"))?;
-                par_copy_bytes(&mut dst_w[cur_w..cur_w + w_slice.len()], w_slice);
-                cur_w += w_slice.len();
                 let w_sc_key = format!("{p}.weight_scale");
                 let sc = if st.contains(&w_sc_key) {
                     st.read_f32_vec(&w_sc_key)?
@@ -2894,32 +3939,55 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             for &p in prefixes {
                 total_out += st.meta(&format!("{p}.weight"))?.shape[0];
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_out * in_features * elem_sz);
-            let mut cur_w = 0usize;
+            let w_len = total_out * in_features * elem_sz;
+            // Siblings the file holds as the BF16 or F16 they are packed as, every one, are
+            // pushed from the file, end to end. With one that is converted, each is
+            // written into the reservation.
+            let all_stored = matches!(target_dt, DType::BF16 | DType::F16)
+                && prefixes.iter().all(|p| {
+                    matches!(st.module_quant_spec(p), Ok(QuantSpec::Unquantized(dt)) if dt == target_dt)
+                });
+            let stored = if all_stored {
+                let keys: Vec<String> = prefixes.iter().map(|p| format!("{p}.weight")).collect();
+                in_file_of(&*builder, st, &keys)?
+                    .filter(|parts| parts.iter().map(|raw| raw.len()).sum::<usize>() == w_len)
+            } else {
+                None
+            };
+            let convert = |dst_w: &mut [u8]| -> Result<()> {
+                let mut cur_w = 0usize;
+                for &p in prefixes {
+                    match target_dt {
+                        DType::BF16 => {
+                            let w_key = format!("{p}.weight");
+                            let len = st.bf16_byte_len(&w_key)?;
+                            st.write_bf16_into(&w_key, &mut dst_w[cur_w..cur_w + len])?;
+                            cur_w += len;
+                        }
+                        DType::F16 => {
+                            let wb = st.read_f16_bytes(&format!("{p}.weight"))?;
+                            par_copy_bytes(&mut dst_w[cur_w..cur_w + wb.len()], &wb);
+                            cur_w += wb.len();
+                        }
+                        DType::F32 => {
+                            let fv = st.read_f32_vec(&format!("{p}.weight"))?;
+                            let wb: &[u8] = bytemuck::cast_slice(&fv);
+                            par_copy_bytes(&mut dst_w[cur_w..cur_w + wb.len()], wb);
+                            cur_w += wb.len();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            };
+            let w_off = match stored {
+                Some(parts) => builder.push_joined(w_len, &parts),
+                None => builder.push_filled(w_len, convert)?,
+            };
             let mut all_b = Vec::new();
             for &p in prefixes {
                 let m = st.meta(&format!("{p}.weight"))?;
                 let out_n = m.shape[0];
-                match target_dt {
-                    DType::BF16 => {
-                        let w_key = format!("{p}.weight");
-                        let len = st.bf16_byte_len(&w_key)?;
-                        st.write_bf16_into(&w_key, &mut dst_w[cur_w..cur_w + len])?;
-                        cur_w += len;
-                    }
-                    DType::F16 => {
-                        let wb = st.read_f16_bytes(&format!("{p}.weight"))?;
-                        par_copy_bytes(&mut dst_w[cur_w..cur_w + wb.len()], &wb);
-                        cur_w += wb.len();
-                    }
-                    DType::F32 => {
-                        let fv = st.read_f32_vec(&format!("{p}.weight"))?;
-                        let wb: &[u8] = bytemuck::cast_slice(&fv);
-                        par_copy_bytes(&mut dst_w[cur_w..cur_w + wb.len()], wb);
-                        cur_w += wb.len();
-                    }
-                    _ => unreachable!(),
-                }
                 if any_bias {
                     let bk = format!("{p}.bias");
                     if st.contains(&bk) {

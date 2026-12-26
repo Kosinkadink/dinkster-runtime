@@ -15,7 +15,7 @@
 //!   attention-masked / `zero_out_masked` `UMT5-XXL` execution.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_geglu_split_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
     dk_masked_biased_sdpa_bf16, dk_quick_gelu_bf16, dk_rms_modulate_bf16, dk_t5_rel_pos_bias_f32,
@@ -616,13 +616,19 @@ pub struct ClipTextEngine {
 }
 
 impl ClipTextEngine {
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.weights.mapped_vmm_bytes() + self.scratch.mapped_bytes()
+    }
+
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn from_safetensors(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         Self::load(backend, st.path())
     }
 
-    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref())
-            .with_context(|| format!("Failed to open CLIP checkpoint {:?}", ckpt_path.as_ref()))?;
+    fn layout(st: &SafetensorsFile) -> Result<(&'static str, usize, Option<String>, usize)> {
         let pfx = [
             "text_model.",
             "cond_stage_model.transformer.text_model.",
@@ -640,15 +646,6 @@ impl ClipTextEngine {
             )
         })?;
 
-        let token_embed_key = format!("{pfx}embeddings.token_embedding.weight");
-        let pos_key = format!("{pfx}embeddings.position_embedding.weight");
-        let tok_meta = st.meta(&token_embed_key)?;
-        let pos_meta = st.meta(&pos_key)?;
-        let vocab_size = tok_meta.shape[0];
-        let hidden_size = tok_meta.shape[1];
-        let max_positions = pos_meta.shape[0];
-        let pos_embed_f32 = st.read_f32_vec(&pos_key)?;
-
         let mut num_layers = 0usize;
         while st.contains(&format!(
             "{pfx}encoder.layers.{num_layers}.self_attn.q_proj.weight"
@@ -658,6 +655,31 @@ impl ClipTextEngine {
         if num_layers < 2 {
             bail!("Invalid CLIP checkpoint: found {num_layers} layers");
         }
+        let proj_pfx = clip_text_projection_prefix(st, pfx);
+        let cap = clip_weights_cap_bytes(st, pfx, num_layers, proj_pfx.as_deref())?;
+        Ok((pfx, num_layers, proj_pfx, cap))
+    }
+
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let (pfx, _, _, cap) = Self::layout(&st)?;
+        let pos = st.meta(&format!("{pfx}embeddings.position_embedding.weight"))?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&[cap]);
+        Ok((total + pos.shape.iter().product::<usize>() * size_of::<f32>(), streamed, largest))
+    }
+
+    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open CLIP checkpoint {:?}", ckpt_path.as_ref()))?;
+        let (pfx, num_layers, proj_pfx, cap) = Self::layout(&st)?;
+        let token_embed_key = format!("{pfx}embeddings.token_embedding.weight");
+        let pos_key = format!("{pfx}embeddings.position_embedding.weight");
+        let tok_meta = st.meta(&token_embed_key)?;
+        let pos_meta = st.meta(&pos_key)?;
+        let vocab_size = tok_meta.shape[0];
+        let hidden_size = tok_meta.shape[1];
+        let max_positions = pos_meta.shape[0];
+        let pos_embed_f32 = st.read_f32_vec(&pos_key)?;
 
         let num_heads = match hidden_size {
             768 => 12,
@@ -672,14 +694,12 @@ impl ClipTextEngine {
 
         let (mlp_dim, _) = st.linear_logical_shape(&format!("{pfx}encoder.layers.0.mlp.fc1"))?;
 
-        let proj_pfx = clip_text_projection_prefix(&st, pfx);
-        let cap = clip_weights_cap_bytes(&st, pfx, num_layers, proj_pfx.as_deref())?;
         let (specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             ckpt_path.as_ref(),
             "clip_text_engine.weights",
             &[cap],
-            16 << 20,
+            0,
             move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
                 pack_clip_weights(st, pfx, num_layers, proj_pfx.as_deref(), writer)
             },
@@ -1200,9 +1220,6 @@ impl ParkableStage for ClipTextEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         freed += self.scratch.release()?;
@@ -1911,7 +1928,22 @@ fn fp8_e4m3_to_f32_clean(b: u8) -> f32 {
     }
 }
 
+struct T5Layout {
+    pfx: &'static str,
+    embed_key: String,
+    num_buckets: usize,
+    num_heads: usize,
+    num_rel_tables: usize,
+    block_rel_idx: Vec<usize>,
+    fixed_cap: usize,
+    block_caps: Vec<usize>,
+}
+
 impl T5EncoderEngine {
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
+    }
+
     pub fn num_layers(&self) -> usize {
         self.num_layers
     }
@@ -1920,12 +1952,7 @@ impl T5EncoderEngine {
         Self::open_with_vram_budget(backend, ckpt_path, usize::MAX)
     }
 
-    pub fn open_with_vram_budget(
-        backend: &Arc<CudaBackend>,
-        ckpt_path: impl AsRef<Path>,
-        vram_budget_bytes: usize,
-    ) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    fn layout(st: &SafetensorsFile) -> Result<T5Layout> {
         let pfx = [
             "encoder.",
             "t5xxl.transformer.encoder.",
@@ -1952,6 +1979,56 @@ impl T5EncoderEngine {
         .find(|k| st.contains(k))
         .context("Could not find T5 `shared.weight` or `embed_tokens.weight`")?;
 
+        let d_model = st.meta(&embed_key)?.shape[1];
+        let bias = st.meta(&format!("{pfx}block.0.layer.0.SelfAttention.relative_attention_bias.weight"))?;
+        let num_buckets = bias.shape[0];
+        let num_heads = bias.shape[1];
+        let mut num_rel_tables = 0;
+        let mut block_rel_idx = Vec::new();
+        let mut block_caps = Vec::new();
+        for i in 0.. {
+            let bp = format!("{pfx}block.{i}");
+            if !st.contains(&format!("{bp}.layer.0.SelfAttention.q.weight")) {
+                break;
+            }
+            if st.contains(&format!("{bp}.layer.0.SelfAttention.relative_attention_bias.weight")) {
+                block_rel_idx.push(num_rel_tables);
+                num_rel_tables += 1;
+            } else {
+                block_rel_idx.push(0);
+            }
+            let mut cap = d_model * 4 + (1 << 20);
+            for name in [
+                "0.SelfAttention.q", "0.SelfAttention.k", "0.SelfAttention.v", "0.SelfAttention.o",
+                "1.DenseReluDense.wi_0", "1.DenseReluDense.wi_1", "1.DenseReluDense.wo",
+            ] {
+                cap += estimate_packed_linear_bytes(st, &format!("{bp}.layer.{name}"), DType::BF16)?;
+            }
+            block_caps.push(cap);
+        }
+        if block_caps.is_empty() {
+            bail!("Found 0 T5 encoder blocks");
+        }
+        let fixed_cap = num_rel_tables * num_buckets * num_heads * 4
+            + st.bf16_byte_len(&format!("{pfx}final_layer_norm.weight"))?
+            + (1 << 20);
+        Ok(T5Layout { pfx, embed_key, num_buckets, num_heads, num_rel_tables, block_rel_idx, fixed_cap, block_caps })
+    }
+
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let layout = Self::layout(&SafetensorsFile::open(path)?)?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&layout.block_caps);
+        Ok((total + crate::host_layout::mapped_blocks(&[layout.fixed_cap]), streamed, largest))
+    }
+
+    pub fn open_with_vram_budget(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        vram_budget_bytes: usize,
+    ) -> Result<Self> {
+        let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+        let T5Layout { pfx, embed_key, num_buckets, num_heads, num_rel_tables, block_rel_idx, fixed_cap, block_caps } = Self::layout(&st)?;
+        let num_layers = block_caps.len();
         let embed_scale_key = embed_key.replace(".weight", ".weight_scale");
         let embed_scale = if st.contains(&embed_scale_key) {
             st.read_f32_vec(&embed_scale_key)?
@@ -1966,25 +2043,11 @@ impl T5EncoderEngine {
         let vocab_size = emb_meta.shape[0];
         let d_model = emb_meta.shape[1];
 
-        let mut num_layers = 0usize;
-        while st.contains(&format!(
-            "{pfx}block.{num_layers}.layer.0.SelfAttention.q.weight"
-        )) {
-            num_layers += 1;
-        }
-        if num_layers == 0 {
-            bail!("Found 0 T5 encoder blocks");
-        }
-
         let (inner_dim, _) =
             st.linear_logical_shape(&format!("{pfx}block.0.layer.0.SelfAttention.q"))?;
         let (d_ff, _) =
             st.linear_logical_shape(&format!("{pfx}block.0.layer.1.DenseReluDense.wi_0"))?;
 
-        let rb0_key = format!("{pfx}block.0.layer.0.SelfAttention.relative_attention_bias.weight");
-        let rb0_meta = st.meta(&rb0_key)?;
-        let num_buckets = rb0_meta.shape[0];
-        let num_heads = rb0_meta.shape[1];
         let head_dim = inner_dim / num_heads;
 
         let has_per_block_rel_bias = st.contains(&format!(
@@ -2015,26 +2078,12 @@ impl T5EncoderEngine {
 
         // The relative position tables and the final norm are one small block of a streamer
         // of their own, built from the checkpoint by path like the blocks below.
-        let mut num_rel_tables = 0usize;
-        let mut block_rel_idx = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let rk = format!("{pfx}block.{i}.layer.0.SelfAttention.relative_attention_bias.weight");
-            if st.contains(&rk) {
-                block_rel_idx.push(num_rel_tables);
-                num_rel_tables += 1;
-            } else {
-                block_rel_idx.push(0);
-            }
-        }
-        let fixed_cap = num_rel_tables * num_buckets * num_heads * 4
-            + st.bf16_byte_len(&format!("{pfx}final_layer_norm.weight"))?
-            + (1 << 20);
         let (fixed_specs, fixed) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             ckpt_path.as_ref(),
             if is_umt5 { "umt5_encoder.fixed" } else { "t5_encoder.fixed" },
             &[fixed_cap],
-            16 << 20,
+            0,
             move |st: &SafetensorsFile, _which, writer: &mut SliceBlobWriter<'_>| {
                 pack_t5_fixed_into(st, pfx, num_layers, writer)
             },
@@ -2045,51 +2094,6 @@ impl T5EncoderEngine {
             final_ln_off,
         } = fixed_specs.into_iter().next().context("no fixed T5 block")?;
 
-        let mut block_caps = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let bp = format!("{pfx}block.{i}");
-            let cap = estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.0.SelfAttention.q"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.0.SelfAttention.k"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.0.SelfAttention.v"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.0.SelfAttention.o"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.1.DenseReluDense.wi_0"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.1.DenseReluDense.wi_1"),
-                DType::BF16,
-            )? + estimate_packed_linear_bytes(
-                &st,
-                &format!("{bp}.layer.1.DenseReluDense.wo"),
-                DType::BF16,
-            )? + d_model * 4
-                + (1 << 20);
-            block_caps.push(cap);
-        }
-
-        let headroom = if vram_budget_bytes == usize::MAX {
-            (512 << 20).min(backend.vram_budget_bytes() / 4)
-        } else {
-            backend
-                .vram_budget_bytes()
-                .saturating_sub(vram_budget_bytes)
-                .max(256 << 20)
-        };
-
         // Built from the checkpoint by path, so a block given back when host memory runs
         // short is packed again from the file, and a second encoder opened from the same
         // checkpoint shares the host copies.
@@ -2098,7 +2102,7 @@ impl T5EncoderEngine {
             ckpt_path.as_ref(),
             if is_umt5 { "umt5_encoder.blocks" } else { "t5_encoder.blocks" },
             &block_caps,
-            headroom,
+            BlockStreamer::headroom_for_limit(backend, vram_budget_bytes),
             move |st: &SafetensorsFile, idx, writer: &mut SliceBlobWriter<'_>| {
                 pack_t5_block_into(st, pfx, block_rel_idx[idx], idx, writer)
             },
@@ -2617,9 +2621,6 @@ impl ParkableStage for T5EncoderEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         freed += self.scratch.release()?;

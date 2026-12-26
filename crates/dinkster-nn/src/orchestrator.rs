@@ -262,8 +262,18 @@ pub fn plan_stage_allocations(
 /// `ConvUNetEngine`, `AutoencoderKlEngine`, `MiniMaxH3Model`, `Ltx2AvModel`) managed by `VramOrchestrator`.
 pub trait ParkableStage: Send {
     fn stage_name(&self) -> &str;
+    /// Whether the stage was parked and has not been resumed since. It is resumed before
+    /// it is used again. A parked stage can still hold weights on its device: a store a
+    /// park left there (`UncountedHostCopy`).
     fn is_parked(&self) -> bool;
     /// Unmaps GPU VMM pages into 2 MiB hugepage pinned host RAM, returning bytes freed on GPU.
+    ///
+    /// A park can be asked again of a parked stage, and is never skipped because the stage
+    /// is parked. Beside an open managed call a store of weights loaded without a grant
+    /// stays on its device where it could leave only by a copy to the host. The stage is
+    /// parked all the same, so that the stores that did leave are resumed before it is
+    /// used, and the next park takes off what stayed. Each park returns exactly the bytes
+    /// it freed, which is `0` when nothing was left.
     fn park_to_host(&mut self) -> Result<usize>;
     /// Re-maps GPU VMM pages from pinned host RAM within `headroom_bytes`, returning bytes mapped on GPU.
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize>;
@@ -335,7 +345,8 @@ impl VramOrchestrator {
             bail!("VramOrchestrator: unknown stage '{target_id}'");
         }
         for (id, st) in self.stages.iter_mut() {
-            if id != target_id && !st.is_parked() {
+            // A parked stage is asked too: an earlier park may have left weights behind.
+            if id != target_id {
                 st.park_to_host()?;
             }
         }
@@ -350,10 +361,9 @@ impl VramOrchestrator {
 
     pub fn park_all(&mut self) -> Result<usize> {
         let mut freed = 0usize;
+        // A parked stage is asked too: an earlier park may have left weights behind.
         for st in self.stages.values_mut() {
-            if !st.is_parked() {
-                freed += st.park_to_host()?;
-            }
+            freed += st.park_to_host()?;
         }
         self.active_stage = None;
         Ok(freed)

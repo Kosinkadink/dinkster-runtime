@@ -40,8 +40,10 @@ struct PlanKey {
     int64_t k;
     int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32, 6=mxfp8_bf16, 8=f16_f32, 9=bf16_unsplit
     int has_bias;
+    int64_t plan_m = 0; // nonzero: `m` rows of the product of `plan_m` rows, run with its algorithm
     bool operator==(const PlanKey& o) const {
-        return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
+        return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias &&
+            plan_m == o.plan_m;
     }
 };
 
@@ -51,6 +53,7 @@ struct PlanKeyHash {
         h ^= (size_t)k.n * 2654435761ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= (size_t)k.k * 2246822519ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= (size_t)(k.dtype_code * 31 + k.has_bias);
+        h ^= (size_t)k.plan_m * 0x9e3779b97f4a7c15ULL;
         return h;
     }
 };
@@ -555,11 +558,18 @@ static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
 }
 
 static size_t compute_pinned_host_quota_bytes() {
-    if (const char* env_mib = getenv("DK_MAX_PINNED_HOST_MIB")) {
-        long mib = atol(env_mib);
-        if (mib > 0) {
-            return (size_t)mib << 20;
-        }
+    constexpr const char* key = "DK_MAX_PINNED_HOST_MIB";
+#ifdef _WIN32
+    // Rust updates the process environment, not the C runtime's private copy.
+    char value[32];
+    DWORD len = GetEnvironmentVariableA(key, value, sizeof(value));
+    const char* env_mib = len && len < sizeof(value) ? value : nullptr;
+#else
+    const char* env_mib = getenv(key);
+#endif
+    long mib = env_mib ? atol(env_mib) : 0;
+    if (mib > 0) {
+        return (size_t)mib << 20;
     }
     size_t total_b = 0;
     size_t avail_b = 0;
@@ -628,6 +638,105 @@ static size_t compute_wddm_vram_spill_bytes(size_t nonlocal_baseline_bytes, uint
         : 0;
 }
 
+// How the local memory of a WDDM adapter stands for this process at one reading.
+struct WddmLocalReading {
+    uint64_t budget;      // Local.Budget; 0 when the system gives none
+    uint64_t usage;       // Local.CurrentUsage
+    size_t spill;         // moved to shared memory: the system's count, or an estimate
+    bool spill_counted;   // the system counted `spill` itself, on a discrete adapter
+    size_t ledger_usage;  // device memory this process's ledgers hold
+};
+
+// True when `usage` already holds what has spilled. A discrete adapter's Local.CurrentUsage
+// goes on counting memory after the system moves it to shared memory, so the system's own
+// count of what it moved is part of it, and the budget alone says whether the process holds
+// too much. An estimate from growth of the shared segment is not part of local usage, and
+// without a budget there is nothing to hold the usage against.
+static bool wddm_spill_is_in_usage(const WddmLocalReading& r) {
+    return r.spill_counted && r.budget > 0;
+}
+
+// Spilled bytes owed back whatever the budget says: none when they are part of local usage.
+static size_t wddm_spill_owed_bytes(const WddmLocalReading& r) {
+    return wddm_spill_is_in_usage(r) ? 0 : r.spill;
+}
+
+// Bytes of the local budget in use, each counted once.
+static size_t wddm_local_used_bytes(const WddmLocalReading& r) {
+    return std::max((size_t)r.usage + wddm_spill_owed_bytes(r), r.ledger_usage);
+}
+
+// Bytes of the local budget left with `headroom` to spare.
+static size_t wddm_local_avail_bytes(const WddmLocalReading& r, size_t headroom) {
+    size_t used_plus_guard = wddm_local_used_bytes(r) + headroom;
+    return ((size_t)r.budget > used_plus_guard) ? ((size_t)r.budget - used_plus_guard) : 0;
+}
+
+// True when `aligned` more bytes would pass the local budget or what the device has free
+// (`raw_phys_free`, SIZE_MAX when unknown) with `headroom` to spare. `local` is null when the
+// segments could not be read.
+static bool wddm_refuses(
+    const WddmLocalReading* local, size_t raw_phys_free, size_t aligned, size_t headroom
+) {
+    if (local && local->budget > 0
+        && wddm_local_used_bytes(*local) + aligned + headroom > (size_t)local->budget) {
+        return true;
+    }
+    return raw_phys_free != SIZE_MAX && aligned + headroom > raw_phys_free;
+}
+
+// Signed bytes this process holds beyond its local budget or beyond the device with `safety`
+// to spare; negative is room. Spill that is not part of local usage is owed whole on top.
+static int64_t wddm_signed_deficit(
+    const WddmLocalReading* local, size_t raw_phys_free, int64_t safety
+) {
+    const int64_t unknown = INT64_MIN / 4;
+    int64_t over_budget = (local && local->budget > 0)
+        ? ((int64_t)std::max(local->ledger_usage, (size_t)local->usage) + safety
+            - (int64_t)local->budget)
+        : unknown;
+    int64_t over_device = (raw_phys_free != SIZE_MAX)
+        ? (safety - (int64_t)raw_phys_free)
+        : unknown;
+    int64_t deficit = std::max(over_budget, over_device);
+    size_t owed = local ? wddm_spill_owed_bytes(*local) : 0;
+    if (owed > 0) {
+        deficit = std::max(deficit, (int64_t)owed + safety);
+    }
+    return deficit;
+}
+
+// What a reading's deficit has become after this process's own usage changed by
+// `usage_delta` bytes since, with `min_free_headroom` more to keep free: memory the process
+// returned is credited at once, before the system's figures are read again. `spill_owed`
+// is the spill owed beside the deficit at the reading, which returned memory retires too.
+static size_t wddm_deficit_since_reading(
+    int64_t deficit, size_t spill_owed, int64_t usage_delta, size_t min_free_headroom
+) {
+    int64_t cur_def_at_safety = deficit + usage_delta;
+    size_t spill = spill_owed;
+    if (spill > 0 && usage_delta < 0) {
+        size_t retired = (size_t)(-usage_delta);
+        spill = (spill > retired) ? (spill - retired) : 0;
+    }
+
+    if (spill == 0 && cur_def_at_safety <= 0) {
+        return 0;
+    }
+    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
+    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
+    if (wanted < floor_want) wanted = floor_want;
+    return (wanted > 0) ? (size_t)wanted : 0;
+}
+
+// Bytes holders give back at once, before more is mapped. When the spill is part of local
+// usage, that is what the process holds beyond its budget or the device, with or without
+// anything spilled; otherwise it is the spill itself.
+static size_t wddm_overcommit_bytes(const WddmLocalReading& r, int64_t deficit) {
+    if (!wddm_spill_is_in_usage(r)) return r.spill;
+    return deficit > 0 ? (size_t)deficit : 0;
+}
+
 struct LtApi {
 #ifdef _WIN32
     decltype(&cublasLtCreate) create = nullptr;
@@ -641,6 +750,7 @@ struct LtApi {
     decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = nullptr;
     decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = nullptr;
     decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = nullptr;
+    decltype(&cublasLtMatmulAlgoCheck) algo_check = nullptr; // optional
     decltype(&cublasLtMatmul) matmul = nullptr;
 #else
     decltype(&cublasLtCreate) create = &cublasLtCreate;
@@ -654,6 +764,7 @@ struct LtApi {
     decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = &cublasLtMatmulPreferenceDestroy;
     decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = &cublasLtMatmulPreferenceSetAttribute;
     decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = &cublasLtMatmulAlgoGetHeuristic;
+    decltype(&cublasLtMatmulAlgoCheck) algo_check = &cublasLtMatmulAlgoCheck;
     decltype(&cublasLtMatmul) matmul = &cublasLtMatmul;
 #endif
 };
@@ -672,6 +783,7 @@ static bool try_bind_lt_lib(void* lib, LtApi* out) {
     cand.pref_destroy = reinterpret_cast<decltype(&cublasLtMatmulPreferenceDestroy)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceDestroy"));
     cand.pref_set_attr = reinterpret_cast<decltype(&cublasLtMatmulPreferenceSetAttribute)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceSetAttribute"));
     cand.get_heuristic = reinterpret_cast<decltype(&cublasLtMatmulAlgoGetHeuristic)>(load_dyn_symbol(lib, "cublasLtMatmulAlgoGetHeuristic"));
+    cand.algo_check = reinterpret_cast<decltype(&cublasLtMatmulAlgoCheck)>(load_dyn_symbol(lib, "cublasLtMatmulAlgoCheck"));
     cand.matmul = reinterpret_cast<decltype(&cublasLtMatmul)>(load_dyn_symbol(lib, "cublasLtMatmul"));
     if (!cand.create || !cand.destroy || !cand.desc_create || !cand.desc_destroy || !cand.desc_set_attr ||
         !cand.layout_create || !cand.layout_destroy || !cand.pref_create || !cand.pref_destroy ||
@@ -979,6 +1091,48 @@ size_t dk_cuda_trim_staging(size_t bytes) {
     return freed;
 }
 
+// Whether the driver's library is in this process, so that it can be asked what context a
+// thread is in. Asking does not load it: on a system without the driver nothing is loaded
+// for the question, and no thread is in a context there.
+static bool driver_in_process() {
+#ifdef _WIN32
+    return GetModuleHandleA("nvcuda.dll") != nullptr;
+#else
+    return true;
+#endif
+}
+
+// What the calling thread is bound to on the device: the driver context it is in, null
+// for none, and the context this layer last bound it to. A caller that lends its thread to
+// others, who bind it to contexts of their own, reads this first and gives it to
+// dk_cuda_restore_thread_binding when they are done.
+//
+// The context is the driver's word, whoever made it: a thread may be in one that another
+// library made, before this layer has made any. Returns whether the driver said. When it
+// did not, what the thread is in is not known, which is not the same as none, and there is
+// nothing to put back.
+int dk_cuda_thread_binding(void** out_current, void** out_bound) {
+    CUcontext current = nullptr;
+    const bool read = driver_in_process() && cuCtxGetCurrent(&current) == CUDA_SUCCESS;
+    *out_current = read ? current : nullptr;
+    *out_bound = g_tls_bound_ctx;
+    return read ? 1 : 0;
+}
+
+// Puts the calling thread back in the driver context dk_cuda_thread_binding read, or in
+// none when it read none. Nothing is done for a thread nobody has bound since, nor when
+// the driver does not say what the thread is in now. Otherwise the thread's next call that
+// binds a context binds it anew: a context of this layer that went meanwhile, as the last
+// on its device, may have taken the device's driver context along. A thread whose own
+// context went that way is left in none.
+void dk_cuda_restore_thread_binding(void* current, void* bound) {
+    CUcontext was = static_cast<CUcontext>(current), now = nullptr;
+    if (cuCtxGetCurrent(&now) != CUDA_SUCCESS) return;
+    if (now == was && g_tls_bound_ctx == static_cast<CUcontext>(bound)) return;
+    if (now != was && cuCtxSetCurrent(was) != CUDA_SUCCESS) cuCtxSetCurrent(nullptr);
+    g_tls_bound_ctx = nullptr;
+}
+
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
 int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle);
 int dk_vmm_range_reserve(DkCudaContext* ctx, size_t bytes, void** out_ptr);
@@ -1048,6 +1202,8 @@ size_t dk_cuda_idle_context_bytes(int ordinal) {
     std::lock_guard<std::mutex> lock(usage.mu);
     return usage.ledgers.empty() ? usage.retained : 0;
 }
+
+static void load_plan_kernels(DkCudaContext* ctx);
 
 int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext** out_ctx) {
     if (!out_ctx || device_ordinal < 0) return -1;
@@ -1205,6 +1361,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
     if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
     if (!get_lt_api().create || get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+    load_plan_kernels(ctx);
     ctx->tune_start = nullptr;
     ctx->tune_stop = nullptr;
     // cuBLASLt plans use heuristic 0 by default, so a given GPU, library and shape always run the
@@ -1404,8 +1561,10 @@ static size_t observe_ctx_wddm_spill_bytes(
     DkCudaContext* ctx,
     const DkD3dkmtQueryVideoMemoryInfo& loc,
     const DkD3dkmtQueryVideoMemoryInfo& nonloc,
-    size_t raw_phys_free
+    size_t raw_phys_free,
+    bool* out_counted = nullptr
 ) {
+    if (out_counted) *out_counted = false;
 #ifdef _WIN32
     // CurrentUsage reports the requested segment even after VidMm moves
     // device pages to system memory. Demoted excludes intentional host pins.
@@ -1420,6 +1579,7 @@ static size_t observe_ctx_wddm_spill_bytes(
         if (query(&stats) == 0) {
             size_t demoted = 0;
             for (auto bytes : stats.QueryResult.ProcessSegmentGroupInformation.Demoted) demoted += bytes;
+            if (out_counted) *out_counted = true;
             return demoted;
         }
     }
@@ -1460,6 +1620,25 @@ static size_t observe_ctx_wddm_spill_bytes(
     return compute_wddm_vram_spill_bytes(base, nonloc.CurrentUsage);
 }
 
+// Reads how the local memory of `ctx`'s adapter stands from segments already queried.
+static WddmLocalReading observe_ctx_wddm_local(
+    DkCudaContext* ctx,
+    const DkD3dkmtQueryVideoMemoryInfo& loc,
+    const DkD3dkmtQueryVideoMemoryInfo& nonloc,
+    size_t raw_phys_free
+) {
+    bool counted = false;
+    size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free, &counted);
+    // Local and shared memory of an integrated adapter are the same memory.
+    return WddmLocalReading{
+        loc.Budget,
+        loc.CurrentUsage,
+        spill,
+        counted && ctx->is_integrated == 0,
+        device_process_our_usage_bytes(ctx),
+    };
+}
+
 size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (!ctx) return 0;
     bind_ctx(ctx);
@@ -1492,13 +1671,8 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
-            size_t our_usage = device_process_our_usage_bytes(ctx);
-            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
-            size_t used_plus_guard = eff_used + ctx->wddm_headroom_bytes;
-            size_t wddm_avail = ((size_t)loc.Budget > used_plus_guard)
-                ? ((size_t)loc.Budget - used_plus_guard)
-                : 0;
+            WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, raw_phys_free);
+            size_t wddm_avail = wddm_local_avail_bytes(local, ctx->wddm_headroom_bytes);
             if (wddm_avail < best_avail) best_avail = wddm_avail;
         }
     } else if (ctx->wddm_mode != 0 && ctx->is_integrated != 0 && ctx->wddm_adapter != 0) {
@@ -1589,26 +1763,19 @@ static void refresh_pressure_poll_if_due(DkCudaContext* ctx, bool force_refresh)
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         have_d3dkmt = query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc);
     }
-    size_t spill = have_d3dkmt ? observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_free) : 0;
+    WddmLocalReading local{};
+    if (have_d3dkmt) local = observe_ctx_wddm_local(ctx, loc, nonloc, raw_free);
 
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     size_t our_usage = device_process_our_usage_bytes(ctx);
+    local.ledger_usage = our_usage;
     size_t eff_proc_usage = our_usage;
     if (have_d3dkmt && (size_t)loc.CurrentUsage > eff_proc_usage) {
         eff_proc_usage = (size_t)loc.CurrentUsage;
     }
 
     int64_t safety = ctx->wddm_mode != 0 ? (int64_t)ctx->wddm_headroom_bytes : 0;
-    int64_t def_wddm = (have_d3dkmt && loc.Budget > 0)
-        ? ((int64_t)eff_proc_usage + safety - (int64_t)loc.Budget)
-        : (INT64_MIN / 4);
-    int64_t def_phys = (raw_free != SIZE_MAX)
-        ? (safety - (int64_t)raw_free)
-        : (INT64_MIN / 4);
-    int64_t def_sync = std::max(def_wddm, def_phys);
-    if (spill > 0) {
-        def_sync = std::max(def_sync, (int64_t)spill + safety);
-    }
+    int64_t def_sync = wddm_signed_deficit(have_d3dkmt ? &local : nullptr, raw_free, safety);
 
     size_t phys_used = (phys_total > raw_free && raw_free != SIZE_MAX)
         ? (phys_total - raw_free)
@@ -1618,7 +1785,7 @@ static void refresh_pressure_poll_if_due(DkCudaContext* ctx, bool force_refresh)
     ctx->ledger->poll_last_ms = hal_monotonic_ms();
     ctx->ledger->poll_our_usage_at_check = our_usage;
     ctx->ledger->poll_deficit_sync = def_sync;
-    ctx->ledger->poll_spill_bytes = spill;
+    ctx->ledger->poll_spill_bytes = wddm_spill_owed_bytes(local);
     ctx->ledger->poll_external_phys_used = ext_phys_used;
 }
 
@@ -1647,20 +1814,61 @@ extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free
     std::lock_guard<std::mutex> lk(ctx->ledger->mu);
     size_t cur_our_usage = device_process_our_usage_bytes(ctx);
     int64_t delta = (int64_t)cur_our_usage - (int64_t)ctx->ledger->poll_our_usage_at_check;
-    int64_t cur_def_at_safety = ctx->ledger->poll_deficit_sync + delta;
-    size_t spill = ctx->ledger->poll_spill_bytes;
-    if (spill > 0 && delta < 0) {
-        size_t retired = (size_t)(-delta);
-        spill = (spill > retired) ? (spill - retired) : 0;
-    }
+    return wddm_deficit_since_reading(
+        ctx->ledger->poll_deficit_sync, ctx->ledger->poll_spill_bytes, delta, min_free_headroom);
+}
 
-    if (spill == 0 && cur_def_at_safety <= 0) {
-        return 0;
+// Bytes holders of device memory on a discrete WDDM adapter give back at once, before more
+// is mapped or run. Where the system counts what it moved to shared memory and gives the
+// process a budget, that is what the process holds beyond the budget or the device at the
+// configured headroom. It is owed though none of it has moved, and memory the system moved
+// while the process is within both is not owed. Where the spill is an estimate or there is
+// no budget, it is the spill itself.
+extern "C" size_t dk_cuda_wddm_overcommit_bytes(DkCudaContext* ctx) {
+    if (!ctx || !ctx->ledger) return 0;
+    // Callers on every driver take the context charge to be current after this reading.
+    bind_ctx(ctx);
+    refresh_context_charge(ctx);
+    if (ctx->wddm_mode == 0 || ctx->is_integrated != 0 || ctx->wddm_adapter == 0) return 0;
+    DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+    if (!query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) return 0;
+    WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, SIZE_MAX);
+    // The poll's deficit follows this process's own maps and unmaps between readings.
+    int64_t deficit = wddm_spill_is_in_usage(local)
+        ? (int64_t)dk_cuda_wddm_deficit_bytes(ctx, 0)
+        : 0;
+    return wddm_overcommit_bytes(local, deficit);
+}
+
+// The discrete WDDM memory rules applied to one reading the caller gives, so that readings
+// recorded on one system can be checked on any other: the local budget left, whether
+// `request_bytes` more would be refused, and what holders would give back at once when the
+// process has returned `returned_bytes` since the reading was taken.
+extern "C" void dk_cuda_wddm_policy_probe(
+    size_t local_budget,
+    size_t local_usage,
+    size_t spill,
+    int spill_counted,
+    size_t ledger_usage,
+    size_t raw_phys_free,
+    size_t headroom,
+    size_t request_bytes,
+    size_t returned_bytes,
+    size_t* out_local_avail,
+    int* out_refused,
+    size_t* out_overcommit
+) {
+    WddmLocalReading local{local_budget, local_usage, spill, spill_counted != 0, ledger_usage};
+    if (out_local_avail) *out_local_avail = wddm_local_avail_bytes(local, headroom);
+    if (out_refused) {
+        *out_refused = wddm_refuses(&local, raw_phys_free, request_bytes, headroom) ? 1 : 0;
     }
-    int64_t wanted = cur_def_at_safety + (int64_t)min_free_headroom;
-    int64_t floor_want = (int64_t)spill + (int64_t)min_free_headroom;
-    if (wanted < floor_want) wanted = floor_want;
-    return (wanted > 0) ? (size_t)wanted : 0;
+    if (out_overcommit) {
+        int64_t at_reading = wddm_signed_deficit(&local, raw_phys_free, (int64_t)headroom);
+        size_t deficit = wddm_deficit_since_reading(
+            at_reading, wddm_spill_owed_bytes(local), -(int64_t)returned_bytes, 0);
+        *out_overcommit = wddm_overcommit_bytes(local, (int64_t)deficit);
+    }
 }
 
 void dk_cuda_memory_telemetry(
@@ -1791,17 +1999,13 @@ static int vmm_admit(
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             pre_nonlocal = (size_t)nonloc.CurrentUsage;
-            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, free_b);
-            size_t our_usage = device_process_our_usage_bytes(ctx);
-            size_t eff_used = std::max((size_t)loc.CurrentUsage + spill, our_usage);
-            if (loc.Budget > 0 && eff_used + aligned + ctx->wddm_headroom_bytes > (size_t)loc.Budget) {
+            WddmLocalReading local = observe_ctx_wddm_local(ctx, loc, nonloc, free_b);
+            if (wddm_refuses(&local, SIZE_MAX, aligned, ctx->wddm_headroom_bytes)) {
                 return -105; // Prevent WDDM Shared GPU Memory spillover!
             }
         }
-        if (free_b != SIZE_MAX) {
-            if (aligned + ctx->wddm_headroom_bytes > free_b) {
-                return -105; // Physical VRAM consumed by DWM/RDP/external process; refuse before WDDM spills!
-            }
+        if (wddm_refuses(nullptr, free_b, aligned, ctx->wddm_headroom_bytes)) {
+            return -105; // Physical VRAM consumed by DWM/RDP/external process; refuse before WDDM spills!
         }
     }
     if (ctx->is_integrated != 0) {
@@ -2694,20 +2898,29 @@ void dk_graph_destroy(void* exec) {
     if (exec) cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
 }
 
-static CachedGemmPlan* get_or_create_plan(
-    DkCudaContext* ctx,
-    int64_t M, int64_t N, int64_t K,
-    int dtype_code, int has_bias
-) {
-    PlanKey key{M, N, K, dtype_code, has_bias};
-    bind_ctx(ctx);
-    std::lock_guard<std::mutex> lk(ctx->plans_mu);
-    auto it = ctx->plans.find(key);
-    if (it != ctx->plans.end()) {
-        return it->second.valid ? &it->second : nullptr;
-    }
+static void destroy_plan_descs(CachedGemmPlan* plan) {
+    const LtApi& lt = get_lt_api();
+    if (plan->op_desc) lt.desc_destroy(plan->op_desc);
+    if (plan->a_desc) lt.layout_destroy(plan->a_desc);
+    if (plan->b_desc) lt.layout_destroy(plan->b_desc);
+    if (plan->c_desc) lt.layout_destroy(plan->c_desc);
+    plan->op_desc = nullptr;
+    plan->a_desc = plan->b_desc = plan->c_desc = nullptr;
+}
 
-    CachedGemmPlan plan{};
+constexpr int kMaxHeur = 16;
+
+// Describes the product `key` names in `plan` and asks the library for its algorithms.
+// False leaves `plan` without descriptors.
+static bool query_plan(
+    DkCudaContext* ctx,
+    const PlanKey& key,
+    CachedGemmPlan* plan,
+    cublasLtMatmulHeuristicResult_t* heur,
+    int* returned
+) {
+    const int64_t M = key.m, N = key.n, K = key.k;
+    const int dtype_code = key.dtype_code;
     cudaDataType_t a_type, b_type, c_type, scale_type;
     cublasComputeType_t comp_type;
 
@@ -2745,43 +2958,46 @@ static CachedGemmPlan* get_or_create_plan(
         c_type = scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
     } else {
-        return nullptr;
+        return false;
     }
 
     const LtApi& lt = get_lt_api();
-    if (lt.desc_create(&plan.op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.desc_create(&plan->op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return false;
     cublasOperation_t trans_a = CUBLAS_OP_T; // B_row[N, K] viewed col-major [K, N]^T -> [N, K]
     cublasOperation_t trans_b = CUBLAS_OP_N; // A_row[M, K] viewed col-major [K, M]
-    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+    lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
     if (dtype_code == 6) {
         cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        if (lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS ||
-            lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS) {
-            lt.desc_destroy(plan.op_desc);
-            return nullptr;
+        if (lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS ||
+            lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS) {
+            destroy_plan_descs(plan);
+            return false;
         }
         const void* dummy_sc = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
     } else if (dtype_code == 4) {
         const void* dummy_sc = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
     }
 
-    if (has_bias && dtype_code != 3) {
+    if (key.has_bias && dtype_code != 3) {
         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
         const void* dummy_b = ctx->lt_workspace;
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
-        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
+        lt.desc_set_attr(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
     }
 
     // Column-major C_col[N, M] = (B_col[K, N])^T @ A_col[K, M]
-    if (lt.layout_create(&plan.a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (lt.layout_create(&plan.b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (lt.layout_create(&plan.c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.layout_create(&plan->a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS ||
+        lt.layout_create(&plan->b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS ||
+        lt.layout_create(&plan->c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) {
+        destroy_plan_descs(plan);
+        return false;
+    }
 
     cublasLtMatmulPreference_t pref = nullptr;
     lt.pref_create(&pref);
@@ -2793,31 +3009,66 @@ static CachedGemmPlan* get_or_create_plan(
         st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
     }
 
-    constexpr int kMaxHeur = 16;
-    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
-    int returned = 0;
+    *returned = 0;
     if (st == CUBLAS_STATUS_SUCCESS) {
         st = lt.get_heuristic(
-            ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, kMaxHeur, heur, &returned
+            ctx->lt_handle, plan->op_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+            pref, kMaxHeur, heur, returned
         );
     }
     lt.pref_destroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        destroy_plan_descs(plan);
+        return false;
+    }
+    return true;
+}
+
+// CUDA loads a library's kernels into device memory when they are first used, and the first
+// plan of a type is such a use. With no room for them the library returns no algorithm, with
+// room for some it returns other algorithms than it does with room for all, and products
+// planned then can keep failing once there is room. Planning one product of every
+// type while the context is new takes that memory before anything else can, so a later plan
+// returns the same algorithms whatever memory is left. The shape is one every type plans.
+static void load_plan_kernels(DkCudaContext* ctx) {
+    static const int dtype_codes[] = {0, 1, 2, 3, 4, 5, 6, 8, 9};
+    for (int dtype_code : dtype_codes) {
+        CachedGemmPlan plan{};
+        cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+        int returned = 0;
+        if (query_plan(ctx, PlanKey{16, 16, 16, dtype_code, 0}, &plan, heur, &returned)) {
+            destroy_plan_descs(&plan);
+        }
+    }
+}
+
+static CachedGemmPlan* get_or_create_plan(
+    DkCudaContext* ctx,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, int has_bias
+) {
+    PlanKey key{M, N, K, dtype_code, has_bias};
+    bind_ctx(ctx);
+    std::lock_guard<std::mutex> lk(ctx->plans_mu);
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+
+    CachedGemmPlan plan{};
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+    int returned = 0;
+    if (!query_plan(ctx, key, &plan, heur, &returned)) return nullptr;
     int n_valid = 0;
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
-            if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
-                plan.candidates[n_valid] = heur[i].algo;
-                plan.candidate_ws[n_valid] = heur[i].workspaceSize;
-                ++n_valid;
-            }
+    for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
+        if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
+            plan.candidates[n_valid] = heur[i].algo;
+            plan.candidate_ws[n_valid] = heur[i].workspaceSize;
+            ++n_valid;
         }
     }
     if (n_valid == 0) {
-        lt.desc_destroy(plan.op_desc);
-        lt.layout_destroy(plan.a_desc);
-        lt.layout_destroy(plan.b_desc);
-        lt.layout_destroy(plan.c_desc);
+        destroy_plan_descs(&plan);
         return nullptr;
     }
 
@@ -2949,6 +3200,79 @@ int dk_gemm_float(
     if (!p->autotuned) {
         float zero_f = 0.0f;
         maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, dtype_code, beta == 0.0f && C != A && C != B);
+    }
+    cublasStatus_t st = lt.matmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+// The plan for `M` rows of the product of `M_plan` rows: that product's algorithm on the
+// smaller shape, when the library says it runs there.
+static CachedGemmPlan* get_or_create_rows_plan(
+    DkCudaContext* ctx,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, int has_bias, int64_t M_plan
+) {
+    CachedGemmPlan* whole = get_or_create_plan(ctx, M_plan, N, K, dtype_code, has_bias);
+    if (!whole) return nullptr;
+    const LtApi& lt = get_lt_api();
+    if (!lt.algo_check) return nullptr;
+    PlanKey key{M, N, K, dtype_code, has_bias, M_plan};
+    std::lock_guard<std::mutex> lk(ctx->plans_mu);
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+    CachedGemmPlan plan{};
+    plan.key = key;
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+    int returned = 0;
+    if (query_plan(ctx, key, &plan, heur, &returned)) {
+        cublasLtMatmulHeuristicResult_t checked{};
+        cublasLtMatmulAlgo_t algo = whole->algo;
+        if (lt.algo_check(
+                ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+            checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= ctx->lt_workspace_bytes) {
+            plan.algo = algo;
+            plan.candidates[0] = algo;
+            plan.candidate_ws[0] = checked.workspaceSize;
+            plan.num_candidates = 1;
+            plan.autotuned = true;
+            plan.valid = true;
+        } else {
+            destroy_plan_descs(&plan);
+        }
+    }
+    auto res = ctx->plans.emplace(key, plan);
+    return res.first->second.valid ? &res.first->second : nullptr;
+}
+
+// `dk_gemm_float` for `M` rows of the product of `M_plan` rows, run with the algorithm that
+// product runs with, so that the rows hold the values it writes for them. Returns -2, having
+// written nothing, when that algorithm does not run the smaller shape or algorithms are
+// chosen by timing. With a null `C` it computes nothing and only answers.
+int dk_gemm_float_rows(
+    DkCudaContext* ctx,
+    const void* A, const void* B, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, float alpha, float beta, int64_t M_plan
+) {
+    if (M == M_plan) {
+        if (C == nullptr) return get_or_create_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0) ? 0 : -2;
+        return dk_gemm_float(ctx, A, B, bias, C, M, N, K, dtype_code, alpha, beta);
+    }
+    if (M <= 0 || M > M_plan || ctx->autotune_enabled) return -2;
+    CachedGemmPlan* p = get_or_create_rows_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0, M_plan);
+    if (!p) return -2;
+    if (C == nullptr) return 0; // the caller only asks whether the rows run this way
+    const LtApi& lt = get_lt_api();
+    if (bias != nullptr) {
+        lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     }
     cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,

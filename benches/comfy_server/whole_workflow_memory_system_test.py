@@ -6,11 +6,8 @@ diffusion model, the MiniMax-H3 video VAE (single-frame keyframe encode and full
 and the MiniMax-H3 audio VAE through dinkster-runtime on one shared device memory pool.
 
 Checks:
-- Zero `VmmAllocation::alloc` and zero free/budget counter reads across all six MiniMax-H3
-  pipeline source files (`minimax_h3.rs`, `qwen3_vl.rs`, `qwen3_vl_vision.rs`,
-  `minimax_video_vae.rs`, `minimax_video_vae_encode.rs`, `minimax_audio_vae.rs`),
-  `adapter_hooks.rs`, and the memory-system core (`streamer.rs`, `weight_arena.rs`,
-  `workspace.rs`).
+- Both MiniMax-H3 and Flux leave device allocations and host cache decisions to the
+  runtime. The source check covers both pipelines; the workflow runs below exercise H3.
 - Two prompts in a row finish at `whole_card`, `31 GiB`, `15 GiB`, `8 GiB`, `3.1 GiB` (lowest
   level stock ComfyUI finishes), and `one_block_does_not_fit`, with zero refused allocations,
   zero kernel fallback bytes, zero unclassified bytes, zero `comfy-aimdo` VRAM bytes, zero
@@ -49,14 +46,20 @@ from memory_system_test import (  # noqa: E402
     raw_counter_reads,
 )
 
-PIPELINE_SOURCES = [
-    REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs",
-    REPO / "crates" / "dinkster-models" / "src" / "qwen3_vl.rs",
-    REPO / "crates" / "dinkster-models" / "src" / "qwen3_vl_vision.rs",
-    REPO / "crates" / "dinkster-models" / "src" / "minimax_video_vae.rs",
-    REPO / "crates" / "dinkster-models" / "src" / "minimax_video_vae_encode.rs",
-    REPO / "crates" / "dinkster-models" / "src" / "minimax_audio_vae.rs",
-]
+MODEL_DIR = REPO / "crates" / "dinkster-models" / "src"
+PIPELINE_SOURCES = (
+    "minimax_h3.rs", "qwen3_vl.rs", "qwen3_vl_vision.rs", "minimax_video_vae.rs",
+    "minimax_video_vae_encode.rs", "minimax_audio_vae.rs",
+    "flux.rs", "text_encoders.rs", "autoencoder_kl.rs",
+)
+MODEL_CHECKS = {
+    **SOURCE_COUNTS,
+    "host cache policy": re.compile(
+        r"\b(?:host_staging_bytes|host_cache_bytes|requires_host_grants|set_host_staging_bytes"
+        r"|compute_tier2_shortfall|ensure_host_ram_budget|optional_room_bytes|for_single_pass)\s*\("
+    ),
+    "uncounted transfer allocation": re.compile(r"\bPinnedHostBuffer::alloc(?:_huge_unpinned)?\s*\("),
+}
 
 PIECE_FLOORS_NO_KEYFRAMES = {
     "text_encoder": 0.9999,
@@ -74,10 +77,14 @@ PIECE_FLOORS_KEYFRAMES = {
 
 def pipeline_source_counts() -> dict[str, int]:
     counts: dict[str, int] = {}
-    for src in PIPELINE_SOURCES:
-        text = src.read_text()
-        for name, pattern in SOURCE_COUNTS.items():
-            counts[f"{src.name}: {name}"] = len(pattern.findall(text))
+    sources = {src: (MODEL_DIR / src).read_text() for src in PIPELINE_SOURCES}
+    # Other families share this file but do not run in either workflow.
+    controls = (MODEL_DIR / "dit_control.rs").read_text()
+    start = controls.index("const H3_HIDDEN:")
+    sources["dit_control.rs (MiniMax H3)"] = controls[start:controls.index("struct Uni3CBlockSpec", start)]
+    for src, text in sources.items():
+        for name, pattern in MODEL_CHECKS.items():
+            counts[f"{src}: {name}"] = len(pattern.findall(text))
     hooks = (REPO / "crates" / "dinkster-nn" / "src" / "adapter_hooks.rs").read_text()
     counts["adapter_hooks.rs: VmmAllocation::alloc"] = hooks.count("VmmAllocation::alloc")
     reads = [r for path in SYSTEM_SOURCES for r in raw_counter_reads(path)]

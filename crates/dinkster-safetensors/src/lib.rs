@@ -3,6 +3,8 @@
 mod ckpt;
 pub mod dkst;
 pub mod gguf;
+#[cfg(windows)]
+mod windows_storage;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::DType;
@@ -149,7 +151,7 @@ impl SafetensorsFile {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = Self::configured_dkst_cache_dir();
-        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st.listed())
+        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st)
     }
 
     /// Opens a weight archive using an explicit `.dkst` fast-mmap sidecar cache directory.
@@ -158,14 +160,14 @@ impl SafetensorsFile {
         path: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(Self, bool)> {
-        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref())).map(|(st, hit)| (st.listed(), hit))
+        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref()))
     }
 
     /// Lists the file's mapping for `release_open_file_pages` and the read-ahead. A file
     /// that is already open shares its record of what readers took with this mapping.
-    fn listed(mut self) -> Self {
+    fn listed(mut self, file: File) -> Self {
         if !self.mmap.is_empty() {
-            let identity = file_identity(&self.path);
+            let identity = file_identity(&file);
             let mut open = OPEN_MAPPINGS.lock().unwrap();
             let mapping_use = open
                 .iter()
@@ -180,11 +182,17 @@ impl SafetensorsFile {
                         self.mmap.len(),
                         self.path.clone(),
                         identity,
+                        &file,
                     ))
                 });
             open.push(OpenMapping {
                 addr: self.mmap.as_ptr() as usize,
                 used: std::sync::Arc::clone(&mapping_use),
+                #[cfg(windows)]
+                file: std::sync::Arc::new(WindowsReader {
+                    mapped: file,
+                    readers: std::sync::OnceLock::new(),
+                }),
             });
             drop(open);
             self.mapping_use = Some(mapping_use);
@@ -204,6 +212,11 @@ impl SafetensorsFile {
         let path = path.to_path_buf();
         let file = File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let (archive, hit) = Self::parse_mapping(path, mmap, dkst_cache_dir)?;
+        Ok((archive.listed(file), hit))
+    }
+
+    fn parse_mapping(path: PathBuf, mmap: Mmap, dkst_cache_dir: Option<&Path>) -> Result<(Self, bool)> {
         if mmap.len() < 8 {
             bail!("Weight archive file too small: {}", path.display());
         }
@@ -511,6 +524,39 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// Share the storage probe across blocks and concurrent mappings of this checkpoint.
+    pub fn fast_storage(&self) -> Option<bool> {
+        let mapping = self.mapping_use.as_ref()?;
+        *mapping.fast_storage.get_or_init(|| fast_storage(self.path()))
+    }
+
+    /// The addresses of the file's mapping. `bytes` hands out tensors that lie there
+    /// without reading them.
+    pub fn mapped_addresses(&self) -> std::ops::Range<usize> {
+        let start = self.mmap.as_ptr() as usize;
+        start..start + self.mmap.len()
+    }
+
+    /// Bytes `range` of the file, which lie in its mapping and are not read by this. None
+    /// when the file is shorter.
+    pub fn mapped_range(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+        let bytes = self.mmap.get(range.clone())?;
+        if let Some(mapping_use) = &self.mapping_use {
+            mapping_use.note_handed_out(range.start, range.end);
+        }
+        Some(bytes)
+    }
+
+    /// Bytes that `read_mapped_bytes_direct` has delivered out of this file's tensors of
+    /// 64 KiB and more since it was opened, through this or any other mapping of it open at
+    /// the same time. A read that fails delivers nothing and is not counted: its caller
+    /// copies those bytes from the mapping. Linux and Windows; 0 elsewhere.
+    pub fn reader_copied_bytes(&self) -> u64 {
+        self.mapping_use.as_ref().map_or(0, |used| {
+            used.reader_copied_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Evicts cold OS page-cache pages backing `self.mmap` (`MADV_DONTNEED` on Unix;
     /// `VirtualUnlock` working-set trim on Windows). Essential on unified-memory hardware
     /// (`DGX Spark`, `RTX Spark`, `Apple Silicon`, `Strix Halo`) where keeping both the
@@ -652,7 +698,8 @@ impl SafetensorsFile {
         if self.ggml_types.contains_key(name) {
             return Ok(m.numel() * 2);
         }
-        let raw_len = self.bytes(name)?.len();
+        // Asking for a size must not register a tensor read with file read-ahead.
+        let raw_len = m.byte_len();
         match m.dtype {
             DType::BF16 | DType::F16 => Ok(raw_len),
             DType::F32 => Ok(raw_len / 2),
@@ -2237,6 +2284,295 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn concurrent_checkpoint_reads_use_the_mapped_file_and_exact_offsets() {
+        let path = std::env::temp_dir().join(format!("dk_range_{}.safetensors", std::process::id()));
+        let data: Vec<u8> = (0..(19 << 20) + 19).map(|i| ((i * 17 + i / 4093) % 251) as u8).collect();
+        let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+        write_raw_safetensors(&path, &[], &[entry]).unwrap();
+        let archive = SafetensorsFile::open(&path).unwrap();
+        let watch = SafetensorsFile::open(&path).unwrap();
+        let source = archive.bytes("w").unwrap();
+        let ranges = [3..(10 << 20), (9 << 20) + 7..data.len(), 11..100_003];
+        let expected = ranges.iter().map(|r| r.len() as u64).sum::<u64>();
+        ranges.into_par_iter().for_each(|range| {
+            let mut dst = vec![0; range.len()];
+            assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
+            assert_eq!(dst, &data[range]);
+        });
+        assert!(!read_mapped_bytes_direct(&mut vec![0; data.len()], &data));
+        drop(archive);
+        assert_eq!(watch.reader_copied_bytes(), expected);
+        drop(watch);
+        assert_eq!(SafetensorsFile::open(&path).unwrap().reader_copied_bytes(), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A checkpoint is read from the file that was mapped, through the file objects
+    /// opened for concurrent reads as through the mapped one, also once its path names
+    /// another file.
+    #[test]
+    #[cfg(windows)]
+    fn a_checkpoint_whose_path_names_another_file_is_read_from_the_file_that_was_mapped() {
+        let dir = std::env::temp_dir().join(format!("dk_reopen_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, moved) = (dir.join("w.safetensors"), dir.join("moved.safetensors"));
+        let data: Vec<u8> = (0..(9 << 20) + 5).map(|i| ((i * 29 + i / 4091) % 251) as u8).collect();
+        let other: Vec<u8> = data.iter().map(|b| !b).collect();
+        let write = |bytes: &[u8]| {
+            let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[bytes.len()], data: bytes };
+            write_raw_safetensors(&path, &[], &[entry]).unwrap();
+        };
+        write(&data);
+        let archive = SafetensorsFile::open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        write(&other);
+        let source = archive.bytes("w").unwrap();
+        // All but a byte of the tensor is read by several file objects, a mebibyte by one.
+        for range in [1..data.len(), 7..(1 << 20) + 7] {
+            let mut dst = vec![0; range.len()];
+            assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
+            assert!(dst == data[range.clone()], "bytes {range:?} are not the mapped file's");
+        }
+        drop(archive);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A range read through several file objects at once holds the file's bytes, at
+    /// offsets and lengths that divide unevenly. Each lane asks for its share in order
+    /// in requests of 2 MiB and a last one for what remains, with four lanes and with
+    /// the fewer there are when the file could not be reopened. A read that delivers
+    /// less than was asked is continued where it stopped. A lane whose read fails, or
+    /// that runs out of file, fails the whole read.
+    #[test]
+    fn a_range_read_in_lanes_is_asked_for_in_requests_of_two_mebibytes() {
+        const MIB: usize = 1 << 20;
+        let file: Vec<u8> = (0..21 * MIB + 77).map(|i| ((i * 31 + i / 4099) % 253) as u8).collect();
+        // Reads `len` bytes from `offset` through `lanes` lanes of a source that delivers at
+        // most `most` bytes for a request and fails the requests `fails` picks. Returns
+        // whether the read succeeded, whether it holds the file's bytes, and the requests
+        // made, as (lane, file offset, bytes asked), in order.
+        let read = |offset: usize, len: usize, lanes: usize, most: usize, fails: &(dyn Fn(usize, usize) -> bool + Sync)| {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let mut dst = vec![0u8; len];
+            let done = read_in_lanes(&mut dst, offset, lanes, |lane, part, at| {
+                let at = at as usize;
+                asked.lock().unwrap().push((lane, at, part.len()));
+                if fails(lane, at) {
+                    return Err(std::io::Error::other("the read failed"));
+                }
+                let n = part.len().min(most).min(file.len().saturating_sub(at));
+                part[..n].copy_from_slice(&file[at..at + n]);
+                Ok(n)
+            });
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            (done, done && file.get(offset..offset + len) == Some(&dst[..]), asked)
+        };
+        let never = |_: usize, _: usize| false;
+
+        // Four lanes share 8 MiB and a byte: three take 2 MiB and a byte, the last two
+        // bytes less than 2 MiB.
+        assert_eq!(
+            read(5, 8 * MIB + 1, 4, usize::MAX, &never),
+            (true, true, vec![
+                (0, 5, 2 * MIB),
+                (0, 5 + 2 * MIB, 1),
+                (1, 6 + 2 * MIB, 2 * MIB),
+                (1, 6 + 4 * MIB, 1),
+                (2, 7 + 4 * MIB, 2 * MIB),
+                (2, 7 + 6 * MIB, 1),
+                (3, 8 + 6 * MIB, 2 * MIB - 2),
+            ])
+        );
+        // Two lanes, as when the file was reopened once, and one, as when it was not.
+        assert_eq!(
+            read(4097, 8 * MIB + 3, 2, usize::MAX, &never),
+            (true, true, vec![
+                (0, 4097, 2 * MIB),
+                (0, 4097 + 2 * MIB, 2 * MIB),
+                (0, 4097 + 4 * MIB, 2),
+                (1, 4099 + 4 * MIB, 2 * MIB),
+                (1, 4099 + 6 * MIB, 2 * MIB),
+                (1, 4099 + 8 * MIB, 1),
+            ])
+        );
+        assert_eq!(
+            read(0, 4 * MIB + 123, 1, usize::MAX, &never),
+            (true, true, vec![(0, 0, 2 * MIB), (0, 2 * MIB, 2 * MIB), (0, 4 * MIB, 123)])
+        );
+        // Shares that are whole requests have no short one, up to the file's last byte.
+        let end = file.len() - 8 * MIB;
+        assert_eq!(
+            read(end, 8 * MIB, 4, usize::MAX, &never),
+            (true, true, (0..4).map(|lane| (lane, end + lane * 2 * MIB, 2 * MIB)).collect())
+        );
+
+        // A source that delivers part of what is asked is asked for the rest from where it
+        // stopped, and never for more than 2 MiB.
+        let (done, right, asked) = read(3, 10 * MIB - 3, 4, MIB - 3, &never);
+        assert!(done && right);
+        assert!(asked.len() > 10 && asked.iter().all(|&(_, _, bytes)| bytes <= 2 * MIB));
+        // One lane fails its second request; the file ends before the range does.
+        let third_lane_later = |lane: usize, at: usize| lane == 2 && at > 7 * MIB;
+        assert!(!read(3, 10 * MIB - 3, 4, usize::MAX, &third_lane_later).0);
+        assert!(!read(file.len() - 9 * MIB, 9 * MIB + 1, 4, usize::MAX, &never).0);
+    }
+
+    /// The bytes readers are counted to have copied out of a file are those a read
+    /// delivered. A read that fails counts nothing and leaves the copy to its caller.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_read_that_fails_is_not_counted_as_copied() {
+        let dir = std::env::temp_dir().join(format!("dk_failed_read_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..(1usize << 20) + 5).map(|j| (j * 13 + j / 4093) as u8).collect();
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+            write_raw_safetensors(&path, &[], &[entry]).unwrap();
+            (SafetensorsFile::open(&path).unwrap(), path)
+        };
+        let (read, read_path) = open("read.safetensors");
+        let mut dst = vec![0u8; data.len()];
+        assert!(read_mapped_bytes_direct(&mut dst, read.bytes("w").unwrap()));
+        assert_eq!(dst, data);
+        assert_eq!(read.reader_copied_bytes(), data.len() as u64);
+
+        // A file that is gone by its first read cannot be opened for it.
+        let (gone, gone_path) = open("gone.safetensors");
+        std::fs::remove_file(&gone_path).unwrap();
+        assert!(!read_mapped_bytes_direct(&mut dst, gone.bytes("w").unwrap()));
+        assert_eq!(gone.reader_copied_bytes(), 0);
+
+        drop((read, gone));
+        std::fs::remove_file(&read_path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// Only pages that lie whole within byte ranges are named to the system: a page that
+    /// also holds a byte outside them belongs to someone else as well.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_pages_whole_within_the_ranges_are_given_up() {
+        // A page is as large as the system says: 4, 16 and 64 KiB are all in use.
+        for p in [4096, 16384, 65536] {
+            let len = 10 * p + 100;
+            let pages = |ranges: &[std::ops::Range<usize>]| file_cache::whole_pages(ranges, len, p);
+            assert_eq!(pages(&[1..2 * p]), [p..2 * p]);
+            assert_eq!(pages(&[p..2 * p - 1, 0..0]), []);
+            // Ranges that touch are one run, in whatever order they come; one byte between
+            // two ranges keeps its page.
+            assert_eq!(pages(&[p + 904..3 * p + 1, 100..p + 904]), [p..3 * p]);
+            assert_eq!(pages(&[2 * p - 1..3 * p, 0..p + 10, p..2 * p]), [0..3 * p]);
+            assert_eq!(pages(&[100..p + 904, p + 905..3 * p]), [2 * p..3 * p]);
+            // The last page of the file is whole once a range reaches the end of the file.
+            assert_eq!(pages(&[9 * p + 1..len]), [10 * p..11 * p]);
+            assert_eq!(pages(&[9 * p..len - 1]), [9 * p..10 * p]);
+            assert_eq!(pages(&[10 * p..usize::MAX]), [10 * p..11 * p]);
+        }
+    }
+
+    /// A directory of a test's own under the system's temporary directory, made new. A
+    /// directory that is already there is someone else's, whatever its name says: it is
+    /// left as it is and another name is taken.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn fresh_test_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        (0u32..)
+            .map(|n| std::env::temp_dir().join(format!("dk_{tag}_test_{pid}_{n}")))
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", dir.display()),
+            })
+            .unwrap()
+    }
+
+    /// The file cache of an open weight file is that of the file its mapping was made
+    /// from, also once its path names another file. Pages this process has mapped are
+    /// given up with the others, which dropping them from the process alone
+    /// (`release_open_file_pages`) does not do. Nothing is given up of a range with a
+    /// page that is not on the disk yet, and nothing once the file is closed.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn the_file_cache_given_up_is_that_of_the_file_that_was_mapped() {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        let page = file_cache::page_size().unwrap();
+        // How many pages of `file` the file cache holds, found without bringing any in.
+        let cached = |file: &File| -> usize {
+            let map = unsafe { MmapOptions::new().map(file).unwrap() };
+            let mut pages = vec![0u8; map.len().div_ceil(page)];
+            assert_eq!(unsafe { mincore(map.as_ptr() as *mut _, map.len(), pages.as_mut_ptr()) }, 0);
+            pages.iter().filter(|p| *p & 1 == 1).count()
+        };
+        let dir = fresh_test_dir("file_cache");
+        let (path, other_path) = (dir.join("weights.safetensors"), dir.join("other.safetensors"));
+        let data: Vec<u8> = (0..8usize << 20).map(|j| (j * 31 + j / 4093) as u8).collect();
+        let entry = RawSafetensorEntry { name: "w", dtype: "U8", shape: &[data.len()], data: &data };
+        for path in [&path, &other_path] {
+            write_raw_safetensors(path, &[], std::slice::from_ref(&entry)).unwrap();
+            File::open(path).unwrap().sync_all().unwrap();
+        }
+        let (mapped, other) = (File::open(&path).unwrap(), File::open(&other_path).unwrap());
+        let written = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let st = SafetensorsFile::open(&path).unwrap();
+        let cache = FileCachePages::at(st.mapped_addresses().start);
+        let len = st.mapped_addresses().len();
+        let all = len.div_ceil(page);
+        // Not every file system gives pages up when asked, and not every system says
+        // which pages are on the disk. Where both do, the pages must go.
+        std::fs::read(&other_path).unwrap();
+        let says = file_cache::on_disk(other.as_raw_fd(), &(0..len));
+        unsafe { posix_fadvise(other.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+        let gives_up = says && cached(&other) < all;
+        std::fs::rename(&other_path, &path).unwrap();
+
+        // Brings every page into the cache and into this process.
+        let bring_in = |st: &SafetensorsFile| {
+            let read = st.mapped_range(0..len).unwrap().iter().step_by(page).fold(0u8, |a, b| a ^ b);
+            std::hint::black_box(read);
+        };
+        std::fs::read(&path).unwrap();
+        bring_in(&st);
+        release_open_file_pages();
+        assert_eq!((cached(&mapped), cached(&other)), (all, all));
+        bring_in(&st);
+        cache.release(&[0..len]);
+        let left = cached(&mapped);
+        assert_eq!(cached(&other), all, "the file the path came to name lost pages");
+        if gives_up {
+            assert_eq!(left, 0, "pages of the mapped file are still in the file cache");
+        }
+        assert!(st.bytes("w").unwrap() == data);
+
+        // A page written again, with the bytes it had, is not on the disk until synced.
+        bring_in(&st);
+        std::os::unix::fs::FileExt::write_all_at(&written, &data[..4096], (len - data.len()) as u64).unwrap();
+        cache.release(&[0..len]);
+        assert_eq!(cached(&mapped), all, "a file with a page not yet on the disk lost pages");
+        written.sync_all().unwrap();
+        cache.release(&[0..len]);
+        assert!(!gives_up || cached(&mapped) == 0);
+
+        bring_in(&st);
+        drop(st);
+        assert_eq!(cached(&mapped), all);
+        cache.release(&[0..len]);
+        assert_eq!(cached(&mapped), all, "a closed file lost pages");
+        // What the test made, and nothing else: the one file left, then its directory.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they
     /// come from the disk directly or from the file cache, at offsets and lengths that are
     /// not multiples of a disk block, up to the last byte of the file.
@@ -2376,8 +2712,8 @@ mod tests {
                 .into_iter()
                 .map(|name| RawSafetensorEntry {
                     name,
-                    dtype: "U8",
-                    shape: &[READ_AHEAD_CHUNK],
+                    dtype: "BF16",
+                    shape: &[READ_AHEAD_CHUNK / 2],
                     data: &tensor,
                 })
                 .collect();
@@ -2394,6 +2730,7 @@ mod tests {
         };
 
         let read_ahead = OpenFileReadAhead::start();
+        assert_eq!(idle.bf16_byte_len("b").unwrap(), READ_AHEAD_CHUNK);
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             states(&read).iter().all(|&s| s == CHUNK_UNREAD),
@@ -2504,19 +2841,135 @@ impl Drop for SafetensorsFile {
 struct OpenMapping {
     addr: usize,
     used: std::sync::Arc<MappingUse>,
+    // A path can be replaced while the original mapping is still live.
+    #[cfg(windows)]
+    file: std::sync::Arc<WindowsReader>,
 }
 
-/// The device and inode numbers of the file at `path`: what tells whether two mappings are
-/// of one file. `None` where the system gives no such numbers.
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+#[cfg(windows)]
+struct WindowsReader {
+    mapped: File,
+    readers: std::sync::OnceLock<Vec<File>>,
+}
+
+#[cfg(windows)]
+impl WindowsReader {
+    fn read(&self, dst: &mut [u8], offset: usize) -> bool {
+        use std::os::windows::fs::FileExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+
+        if dst.len() < 8 << 20 {
+            return fill_from(dst, offset, dst.len(), |part, at| self.mapped.seek_read(part, at));
+        }
+        // Duplicated handles share a synchronous file object's I/O queue. Reopen the
+        // mapped object, never its path, so disjoint ranges can be in flight together.
+        let readers = self.readers.get_or_init(|| {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+            }
+            const GENERIC_READ: u32 = 0x80000000;
+            const SHARE_READ_WRITE_DELETE: u32 = 1 | 2 | 4;
+            let mut files = Vec::new();
+            for _ in 0..3 {
+                // The mapping owns the input handle. Each successful reopen returns
+                // a new owned handle, closed by File when this mapping goes away.
+                let handle = unsafe {
+                    ReOpenFile(self.mapped.as_raw_handle(), GENERIC_READ, SHARE_READ_WRITE_DELETE, 0)
+                };
+                if handle == -1isize as RawHandle {
+                    break;
+                }
+                files.push(unsafe { File::from_raw_handle(handle) });
+            }
+            files
+        });
+        read_in_lanes(dst, offset, readers.len() + 1, |lane, part, at| {
+            let file = if lane == 0 { &self.mapped } else { &readers[lane - 1] };
+            file.seek_read(part, at)
+        })
+    }
+}
+
+/// The most one request asks of a file object when several read a range together. Four
+/// file objects gave a higher rate on an NVMe disk in requests of this size than in one
+/// request each for a quarter of a tensor.
+#[cfg(any(windows, test))]
+const LANE_REQUEST: usize = 2 << 20;
+
+/// Fills `dst` with the bytes from `offset` on of the file `read_at` reads, in requests
+/// of at most `request` bytes. False when a read fails or the file ends first.
+#[cfg(any(windows, test))]
+fn fill_from(
+    dst: &mut [u8],
+    offset: usize,
+    request: usize,
+    read_at: impl Fn(&mut [u8], u64) -> std::io::Result<usize>,
+) -> bool {
+    let mut done = 0;
+    while done < dst.len() {
+        let ask = (dst.len() - done).min(request);
+        match read_at(&mut dst[done..done + ask], (offset + done) as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
+/// Fills `dst` with the bytes from `offset` on of a file through `lanes` file objects at
+/// once. Each lane takes an equal share of the range, the last what is left of it, and
+/// reads its share in order in requests of at most `LANE_REQUEST` bytes, down to a last
+/// request for what remains. `read_at` reads through the file object of the lane it is
+/// given. False when any lane's read fails or the file ends first.
+#[cfg(any(windows, test))]
+fn read_in_lanes(
+    dst: &mut [u8],
+    offset: usize,
+    lanes: usize,
+    read_at: impl Fn(usize, &mut [u8], u64) -> std::io::Result<usize> + Sync,
+) -> bool {
+    let share = dst.len().div_ceil(lanes).max(1);
+    dst.par_chunks_mut(share).enumerate().all(|(lane, part)| {
+        fill_from(part, offset + lane * share, LANE_REQUEST, |piece, at| read_at(lane, piece, at))
+    })
+}
+
+/// Identify the open file, since its path can be replaced while the mapping is live.
+fn file_identity(file: &File) -> Option<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        file.metadata().ok().map(|m| (m.dev(), m.ino().into()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        #[repr(C)]
+        struct FileIdInfo {
+            volume: u64,
+            id: [u8; 16],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: RawHandle, class: i32, info: *mut FileIdInfo, size: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let mut info = FileIdInfo { volume: 0, id: [0; 16] };
+        // FileIdInfo returns the volume serial and the full 128-bit file ID, including on ReFS.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(), FILE_ID_INFO, &mut info, std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        (ok != 0).then(|| (info.volume, u128::from_le_bytes(info.id)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
         None
     }
 }
@@ -2533,13 +2986,17 @@ struct MappingUse {
     len: usize,
     #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
-    identity: Option<(u64, u64)>,
+    identity: Option<(u64, u128)>,
+    fast_storage: std::sync::OnceLock<Option<bool>>,
     /// Bytes of tensors handed to readers since the file was opened.
     handed_out_bytes: std::sync::atomic::AtomicU64,
     /// Bytes of those that their reader fetches itself, past the file cache
     /// (`read_mapped_bytes_direct`).
     #[cfg_attr(not(unix), allow(dead_code))]
     reader_fetched_bytes: std::sync::atomic::AtomicU64,
+    /// Bytes `read_mapped_bytes_direct` delivered to readers, from the disk or the file
+    /// cache. Bytes a failed read left to a copy out of the mapping are not counted.
+    reader_copied_bytes: std::sync::atomic::AtomicU64,
     /// File offset where the tensor handed out last ends.
     last_handed_out_end: std::sync::atomic::AtomicU64,
     /// One state per `READ_AHEAD_CHUNK` of the file: `CHUNK_UNREAD`, `CHUNK_READ_AHEAD`, or
@@ -2547,6 +3004,11 @@ struct MappingUse {
     chunks: Vec<std::sync::atomic::AtomicU8>,
     /// Chunks in `CHUNK_READ_AHEAD`: read into the file cache and not yet handed to a reader.
     chunks_read_ahead: std::sync::atomic::AtomicUsize,
+    /// The handle the first of the mappings was made from, through which the system is
+    /// told which of the file's pages its cache need not hold (`FileCachePages`). `None`
+    /// when the system gave no second handle to it.
+    #[cfg(target_os = "linux")]
+    mapped_from: Option<File>,
     /// The file opened for reads that bypass the file cache; `None` once that has failed.
     #[cfg(target_os = "linux")]
     direct: std::sync::OnceLock<Option<File>>,
@@ -2561,13 +3023,23 @@ const CHUNK_READ_AHEAD: u8 = 1;
 const CHUNK_HANDED_OUT: u8 = 2;
 
 impl MappingUse {
-    fn new(len: usize, path: PathBuf, identity: Option<(u64, u64)>) -> Self {
+    /// For a file of `len` bytes that `mapped_from` was just mapped from.
+    fn new(
+        len: usize,
+        path: PathBuf,
+        identity: Option<(u64, u128)>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] mapped_from: &File,
+    ) -> Self {
         Self {
             len,
             path,
             identity,
+            #[cfg(target_os = "linux")]
+            mapped_from: mapped_from.try_clone().ok(),
+            fast_storage: std::sync::OnceLock::new(),
             handed_out_bytes: std::sync::atomic::AtomicU64::new(0),
             reader_fetched_bytes: std::sync::atomic::AtomicU64::new(0),
+            reader_copied_bytes: std::sync::atomic::AtomicU64::new(0),
             last_handed_out_end: std::sync::atomic::AtomicU64::new(0),
             chunks: (0..len.div_ceil(READ_AHEAD_CHUNK))
                 .map(|_| std::sync::atomic::AtomicU8::new(CHUNK_UNREAD))
@@ -2633,25 +3105,53 @@ impl MappingUse {
     }
 }
 
-/// Copies `src` into `dst` by reading the weight file `src` is mapped from, without going
-/// through the system's file cache, on several threads. Returns false, with `dst` unchanged
-/// in meaning, when `src` is not part of an open weight file's mapping or the file cannot be
-/// read that way; the caller then copies from the mapping.
-///
-/// A copy out of a mapping reads the disk one page fault at a time and fills the file cache
-/// with pages the loader has no further use for. Under a memory limit the kernel has to give
-/// up other pages for each of them, and the load reads at about half of what the disk gives.
-/// Bytes already in the file cache are read from there, also without mapping their pages
-/// into this process. Linux only.
+/// Reads a weight range into the destination without faulting each source page into
+/// the process. Windows uses the file cache; Linux can also bypass it for cold pages.
+/// On false the caller must overwrite the whole destination from the mapping.
 pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
-        direct_read::read(dst, src)
+        direct_read::read(dst, src, true)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if dst.len() != src.len() || src.len() < 64 << 10 {
+            return false;
+        }
+        let addr = src.as_ptr() as usize;
+        let range = OPEN_MAPPINGS.lock().unwrap().iter().find_map(|m| {
+            let offset = addr.checked_sub(m.addr)?;
+            (offset.checked_add(src.len())? <= m.used.len)
+                .then(|| (m.file.clone(), offset, m.used.clone()))
+        });
+        range.is_some_and(|(file, offset, used)| {
+            let read = file.read(dst, offset);
+            if read {
+                used.reader_copied_bytes
+                    .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            read
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (dst, src);
         false
+    }
+}
+
+/// `read_mapped_bytes_direct` for bytes the caller keeps no copy of and reads from the file
+/// again: every one of them comes through the system's file cache, which then holds them
+/// for the next read. A read past the cache leaves nothing there, and the disk is read
+/// each time. On false the caller must overwrite the whole destination from the mapping.
+pub fn read_mapped_bytes_cached(dst: &mut [u8], src: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        direct_read::read(dst, src, false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_mapped_bytes_direct(dst, src)
     }
 }
 
@@ -2843,7 +3343,10 @@ mod direct_read {
         ok
     }
 
-    pub(super) fn read(dst: &mut [u8], src: &[u8]) -> bool {
+    /// Reads `src`, bytes of an open weight file's mapping, into `dst`. With `past_cache`,
+    /// what the file cache does not hold comes straight from the disk and stays out of
+    /// the cache; without it, everything comes through the cache and stays there.
+    pub(super) fn read(dst: &mut [u8], src: &[u8], past_cache: bool) -> bool {
         if dst.len() != src.len() || src.len() < SMALL {
             return false;
         }
@@ -2858,18 +3361,36 @@ mod direct_read {
             return false;
         };
         let file_off = addr - mapping_addr;
+        // Only bytes a read delivered count as copied: what a failed read leaves to a copy
+        // out of the mapping does not.
+        let copied = |bytes: usize| {
+            mapping
+                .reader_copied_bytes
+                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        };
         if src.len() < CHUNK {
             // Too short for a request past the file cache: read through the cache, which the
             // system reads ahead into. The caller's copy out of the mapping would bring the
             // same pages into this process as well.
-            return read_cached(&mapping, file_off, dst);
+            let read = read_cached(&mapping, file_off, dst);
+            if read {
+                copied(src.len());
+            }
+            return read;
         }
-        let Some(file) = direct_file(&mapping) else {
-            return false;
+        let file = if past_cache {
+            let Some(file) = direct_file(&mapping) else {
+                return false;
+            };
+            // Bytes the reader fetches itself: reading them ahead into the file cache
+            // too would have the disk read them twice.
+            mapping
+                .reader_fetched_bytes
+                .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(file)
+        } else {
+            None
         };
-        mapping
-            .reader_fetched_bytes
-            .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
         // Bytes neither read delivers are copied from the mapping, so a file system that
         // refuses such reads part way through still gives the right bytes.
         dst.par_chunks_mut(CHUNK)
@@ -2877,8 +3398,10 @@ mod direct_read {
             .enumerate()
             .for_each(|(i, (d, s))| {
                 let off = file_off + i * CHUNK;
-                let direct = !in_file_cache(s) && read_chunk(file, off, d);
-                if !direct && !read_cached(&mapping, off, d) {
+                let direct = file.is_some_and(|file| !in_file_cache(s) && read_chunk(file, off, d));
+                if direct || read_cached(&mapping, off, d) {
+                    copied(d.len());
+                } else {
                     d.copy_from_slice(s);
                 }
             });
@@ -2887,6 +3410,167 @@ mod direct_read {
             drop_idle_staging();
         }
         true
+    }
+}
+
+/// Whether every disk backing `path` qualifies for file-backed weight reuse under
+/// ComfyUI's platform-specific NVMe link rules. Unknown storage keeps the RAM path.
+fn fast_storage(path: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = std::fs::metadata(path).ok()?.dev();
+        storage_speed::fast(Path::new("/sys"), device)
+    }
+    #[cfg(windows)]
+    {
+        windows_storage::fast_storage(path)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod storage_speed {
+    use std::path::Path;
+
+    fn file_name(path: &Path) -> Option<String> {
+        path.file_name().map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// The disks block device `name` stands on: the disk of a partition, the devices under
+    /// a stacked device and theirs in turn, or the device itself.
+    fn physical_block_devices(sys: &Path, name: &str) -> Vec<String> {
+        let class = sys.join("class/block");
+        let mut name = name.to_string();
+        if class.join(&name).join("partition").exists() {
+            let disk = std::fs::canonicalize(class.join(&name)).ok();
+            if let Some(disk) = disk.as_deref().and_then(Path::parent).and_then(file_name) {
+                name = disk;
+            }
+        }
+        let under: Vec<String> = std::fs::read_dir(class.join(&name).join("slaves"))
+            .map(|dir| dir.filter_map(|entry| file_name(&entry.ok()?.path())).collect())
+            .unwrap_or_default();
+        if under.is_empty() {
+            return vec![name];
+        }
+        under.iter().flat_map(|device| physical_block_devices(sys, device)).collect()
+    }
+
+    /// The controller of NVMe namespace `name` (`nvme1` of `nvme1n1`).
+    fn nvme_controller(name: &str) -> Option<&str> {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let controller = 4 + digits(name.strip_prefix("nvme")?);
+        let namespace = name[controller..].strip_prefix('n')?;
+        (controller > 4 && !namespace.is_empty() && digits(namespace) == namespace.len())
+            .then(|| &name[..controller])
+    }
+
+    /// Whether disk `name` is an NVMe disk on a fast link. None when it is one and does
+    /// not report its link.
+    fn fast_nvme(sys: &Path, name: &str) -> Option<bool> {
+        let Some(controller) = nvme_controller(name) else {
+            return Some(false);
+        };
+        let link = sys.join("class/nvme").join(controller).join("device");
+        let read = |file: &str| std::fs::read_to_string(link.join(file)).ok();
+        let (speed, width) = (read("current_link_speed")?, read("current_link_width")?);
+        let gts: f64 = speed.split_whitespace().next()?.parse().ok()?;
+        let lanes: u32 = width.trim().parse().ok()?;
+        Some((gts >= 8.0 && lanes >= 4) || (gts >= 32.0 && lanes >= 2))
+    }
+
+    /// `fast_storage` for device number `device`, as `sys` (`/sys`) describes it.
+    pub(super) fn fast(sys: &Path, device: u64) -> Option<bool> {
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+        let listed = sys.join(format!("dev/block/{major}:{minor}"));
+        if !listed.exists() {
+            return None;
+        }
+        let name = file_name(&std::fs::canonicalize(listed).ok()?)?;
+        let disks = physical_block_devices(sys, &name);
+        let fast: Vec<Option<bool>> = disks.iter().map(|disk| fast_nvme(sys, disk)).collect();
+        if fast.contains(&None) {
+            return None;
+        }
+        Some(fast.iter().all(|fast| *fast == Some(true)))
+    }
+
+    /// Storage is fast only when every disk under a file is an NVMe disk on a link of
+    /// 8 GT/s with four lanes or 32 GT/s with two: through a partition, and through a
+    /// stacked device whatever one of its disks is. A disk that does not report its link,
+    /// and a device the system does not list, leave it unknown.
+    #[test]
+    fn storage_is_fast_only_when_every_disk_under_it_is_nvme_on_a_fast_link() {
+        use std::os::unix::fs::symlink;
+        let sys = std::env::temp_dir().join(format!("dk_storage_speed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        let dir = |path: &str| std::fs::create_dir_all(sys.join(path)).unwrap();
+        let device = |major: u64, minor: u64| (major << 8) | minor;
+        // A device at `at` under devices/, listed by number and by name.
+        let list = |number: &str, name: &str, at: &str| {
+            dir(&format!("devices/{at}"));
+            dir("dev/block");
+            dir("class/block");
+            symlink(format!("../../devices/{at}"), sys.join("dev/block").join(number)).unwrap();
+            symlink(format!("../../devices/{at}"), sys.join("class/block").join(name)).unwrap();
+        };
+        let nvme = |n: u64, link: Option<(&str, &str)>| {
+            list(&format!("259:{}", 2 * n), &format!("nvme{n}n1"), &format!("nvme{n}/nvme{n}n1"));
+            let part = format!("nvme{n}/nvme{n}n1/nvme{n}n1p2");
+            list(&format!("259:{}", 2 * n + 1), &format!("nvme{n}n1p2"), &part);
+            std::fs::write(sys.join("devices").join(&part).join("partition"), "2\n").unwrap();
+            dir(&format!("class/nvme/nvme{n}/device"));
+            if let Some((speed, width)) = link {
+                let link = sys.join(format!("class/nvme/nvme{n}/device"));
+                std::fs::write(link.join("current_link_speed"), speed).unwrap();
+                std::fs::write(link.join("current_link_width"), width).unwrap();
+            }
+        };
+        nvme(0, Some(("8.0 GT/s PCIe\n", "4\n")));
+        nvme(1, Some(("16.0 GT/s PCIe\n", "4\n")));
+        nvme(2, Some(("5.0 GT/s PCIe\n", "4\n")));
+        nvme(3, Some(("16.0 GT/s PCIe\n", "2\n")));
+        nvme(4, Some(("32.0 GT/s PCIe\n", "2\n")));
+        nvme(5, None);
+        nvme(6, Some(("Unknown\n", "4\n")));
+        list("8:0", "sda", "sda");
+        list("8:1", "sda1", "sda/sda1");
+        std::fs::write(sys.join("devices/sda/sda1/partition"), "1\n").unwrap();
+        // Stacked devices: on two fast disks, on a fast disk and a slow one, on another
+        // stacked device, and on a disk that does not report its link.
+        let stack = |n: u64, under: &[&str]| {
+            list(&format!("253:{n}"), &format!("dm-{n}"), &format!("virtual/dm-{n}"));
+            for name in under {
+                dir(&format!("devices/virtual/dm-{n}/slaves/{name}"));
+            }
+        };
+        stack(0, &["nvme0n1p2", "nvme1n1"]);
+        stack(1, &["nvme1n1p2", "sda1"]);
+        stack(2, &["dm-0", "nvme4n1p2"]);
+        stack(3, &["nvme1n1p2", "nvme5n1"]);
+
+        let fast = |major, minor| fast(&sys, device(major, minor));
+        for n in 0..7 {
+            let link = [Some(true), Some(true), Some(false), Some(false), Some(true), None, None][n as usize];
+            assert_eq!((fast(259, 2 * n), fast(259, 2 * n + 1)), (link, link), "nvme{n}");
+        }
+        assert_eq!((fast(8, 0), fast(8, 1)), (Some(false), Some(false)));
+        assert_eq!(fast(253, 0), Some(true));
+        assert_eq!(fast(253, 1), Some(false));
+        assert_eq!(fast(253, 2), Some(true));
+        assert_eq!(fast(253, 3), None);
+        assert_eq!(fast(0, 42), None, "a device the system does not list");
+        assert_eq!(nvme_controller("nvme12n3"), Some("nvme12"));
+        for name in ["nvme0", "nvme0n", "nvmen1", "nvme0n1p2", "nvme0c0n1", "sda"] {
+            assert_eq!(nvme_controller(name), None, "{name}");
+        }
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 }
 
@@ -2920,6 +3604,162 @@ pub fn release_open_file_pages() {
                 let _ = madvise(addr, len, MADV_COLD);
                 let _ = madvise(addr, len, MADV_DONTNEED);
             }
+        }
+    }
+}
+
+/// The system's file cache of one open weight file. It names the file by the handle its
+/// mapping was made from, never by its path, which can come to name another file while the
+/// mapping lives. It keeps nothing open: once every mapping of the file has closed it names
+/// no file.
+#[derive(Clone, Default)]
+pub struct FileCachePages(
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] std::sync::Weak<MappingUse>,
+);
+
+impl FileCachePages {
+    /// Of the open weight file whose mapping holds address `addr`; of no file when none
+    /// does.
+    pub fn at(addr: usize) -> Self {
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        open.iter()
+            .find(|m| m.addr <= addr && addr < m.addr + m.used.len)
+            .map_or_else(Self::default, |m| Self(std::sync::Arc::downgrade(&m.used)))
+    }
+
+    /// Has the system drop from its file cache the pages of byte `ranges` of the file,
+    /// for a caller that holds a copy of those bytes that stays: the cache would hold
+    /// them a second time. `release_open_file_pages` does not do this; it takes the pages
+    /// out of this process and leaves them in the cache.
+    ///
+    /// Only pages that lie whole within the ranges go, ranges that touch counting as one:
+    /// a page with bytes outside them stays, as does what the cache holds in a larger
+    /// unit across an end of a range. A range with a page that is not on the disk as it
+    /// is in memory is left as it is, and so is every range where the system does not
+    /// say. Pages another process has mapped stay. This process's mappings of the file
+    /// give the pages up first, and read them from the file again when asked for them.
+    /// Linux on x86_64 and aarch64 only; nothing elsewhere, and nothing once the file is
+    /// closed.
+    pub fn release(&self, ranges: &[std::ops::Range<usize>]) {
+        #[cfg(target_os = "linux")]
+        if let Some(used) = self.0.upgrade() {
+            file_cache::release(&used, ranges);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ranges;
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod file_cache {
+    use super::{MappingUse, OPEN_MAPPINGS};
+    use std::ffi::{c_long, c_void};
+    use std::ops::Range;
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        /// Called only where `SYS_CACHESTAT` is known: file offsets are 64-bit there.
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        fn syscall(number: c_long, ...) -> c_long;
+        fn sysconf(name: i32) -> c_long;
+    }
+    const MADV_DONTNEED: i32 = 4;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    const SC_PAGESIZE: i32 = 30;
+    /// The number of `cachestat`, which the C library has no function for. Zero on a
+    /// system where that number, the advice values above and 64-bit file offsets are not
+    /// known to hold together: the system then does not say which pages are on the disk,
+    /// and nothing is given up.
+    #[cfg(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_CACHESTAT: c_long = 451;
+    #[cfg(not(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    const SYS_CACHESTAT: c_long = 0;
+
+    #[repr(C)]
+    struct CachestatRange {
+        off: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Cachestat {
+        cached: u64,
+        dirty: u64,
+        writeback: u64,
+        evicted: u64,
+        recently_evicted: u64,
+    }
+
+    /// The runs of whole pages within `ranges` of a file of `len` bytes, in file order.
+    /// Ranges that touch or overlap make one run. The file's last page counts as whole
+    /// when a range reaches the end of the file.
+    pub(super) fn whole_pages(ranges: &[Range<usize>], len: usize, page: usize) -> Vec<Range<usize>> {
+        let mut sorted: Vec<Range<usize>> =
+            ranges.iter().filter(|r| r.start < r.end).map(|r| r.start..r.end.min(len)).collect();
+        sorted.sort_by_key(|r| r.start);
+        let mut joined: Vec<Range<usize>> = Vec::new();
+        for r in sorted {
+            match joined.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => joined.push(r),
+            }
+        }
+        let whole = |r: Range<usize>| {
+            let end = if r.end >= len { len.next_multiple_of(page) } else { r.end / page * page };
+            r.start.next_multiple_of(page)..end
+        };
+        joined.into_iter().map(whole).filter(|r| r.start < r.end).collect()
+    }
+
+    /// The size of a page of memory on this system. None when the system does not say.
+    pub(super) fn page_size() -> Option<usize> {
+        usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).ok().filter(|&page| page > 0)
+    }
+
+    /// Whether every page the cache holds of `pages` of the file is on the disk as it is
+    /// in memory. False where the system does not say: before Linux 6.5, where the call
+    /// is not let through, for a file that is another user's and not this one's to write,
+    /// and on a system `SYS_CACHESTAT` is not known for.
+    pub(super) fn on_disk(fd: i32, pages: &Range<usize>) -> bool {
+        if SYS_CACHESTAT == 0 {
+            return false;
+        }
+        let range = CachestatRange { off: pages.start as u64, len: pages.len() as u64 };
+        let mut stat = Cachestat::default();
+        // Every argument is passed as wide as a register: the call takes them as such.
+        let (fd, flags): (c_long, c_long) = (fd.into(), 0);
+        let rc = unsafe {
+            syscall(SYS_CACHESTAT, fd, &range as *const CachestatRange, &mut stat as *mut Cachestat, flags)
+        };
+        rc == 0 && stat.dirty == 0 && stat.writeback == 0
+    }
+
+    pub(super) fn release(used: &std::sync::Arc<MappingUse>, ranges: &[Range<usize>]) {
+        let Some(file) = &used.mapped_from else {
+            return;
+        };
+        let Some(page) = page_size() else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let mut runs = whole_pages(ranges, used.len, page);
+        runs.retain(|run| on_disk(fd, run));
+        if runs.is_empty() {
+            return;
+        }
+        // The cache keeps a page that any process has mapped, this one included. The lock
+        // is held across the calls so a file cannot be unmapped under them.
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        for mapping in open.iter().filter(|m| std::sync::Arc::ptr_eq(&m.used, used)) {
+            for run in &runs {
+                unsafe { madvise((mapping.addr + run.start) as *mut c_void, run.len(), MADV_DONTNEED) };
+            }
+        }
+        drop(open);
+        for run in &runs {
+            unsafe { posix_fadvise(fd, run.start as i64, run.len() as i64, POSIX_FADV_DONTNEED) };
         }
     }
 }

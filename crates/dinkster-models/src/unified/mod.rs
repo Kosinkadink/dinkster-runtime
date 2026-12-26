@@ -26,7 +26,7 @@ use crate::{
     ltx2::{
         Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH,
     },
-    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
+    minimax_h3::{H3CondView, H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
     sd3_hidream::{HiDreamEngine, Sd3MmditEngine},
@@ -48,7 +48,7 @@ use crate::{
     wan_ext::warp_wan_move_latent_tracks_f32,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace, VmmAllocation};
 use dinkster_nn::{
     adapter_hooks::AdapterHookSpec,
     control_slots::{
@@ -61,6 +61,7 @@ use dinkster_nn::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer,
     },
 };
+use crate::managed::{Declaration, Declared, ManagedResources};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
     multigpu::{MultiGpuDiffusionMode, MultiGpuRankEvaluator, PersistentDiffusionWorkgroup},
@@ -142,6 +143,15 @@ impl DiffusionFamilyKind {
                 | Self::MiniMaxH3
                 | Self::Ltx2
         )
+    }
+
+    /// Attention heads the family's `sequence_velocity` divides among ranks. A family
+    /// without one has no sequence split to select.
+    pub fn sequence_heads(self) -> Option<usize> {
+        match self {
+            Self::MiniMaxH3 => Some(crate::minimax_h3::NUM_HEADS),
+            _ => None,
+        }
     }
 }
 
@@ -256,6 +266,21 @@ pub struct H3UnifiedCondExt {
     pub token_tags: Option<Arc<Vec<i64>>>,
     pub h3_cond: H3Conditioning,
     pub attn: AttentionConfig,
+    /// The host pool's count of the vectors the extension owned when its conditioning
+    /// was imported. Clones share it, so a deep copy of the vectors is not counted again.
+    pub counted: Option<Arc<OwnedHostCopies>>,
+}
+
+impl H3UnifiedCondExt {
+    /// Host bytes of the vectors the extension owns for what a caller gave it: its tags
+    /// and refined text, and the latents and kept indices of its references and frame
+    /// guides. The denoise masks a sampling call derives for a clean prefix, one value
+    /// for each latent frame, are not part of it.
+    pub fn owned_host_bytes(&self) -> usize {
+        self.refined_text_bf16.as_ref().map_or(0, |text| text.capacity())
+            + self.token_tags.as_ref().map_or(0, |tags| tags.capacity() * size_of::<i64>())
+            + self.h3_cond.latent_host_bytes()
+    }
 }
 
 /// Optional `LTX-2.5` (`22B AV` + `Video`) conditioning extension carried inside `DiffusionConditioning`.
@@ -278,17 +303,110 @@ impl Default for Ltx2UnifiedCondExt {
     }
 }
 
+/// A host copy of a call's conditioning that the host pool counts for as long as it
+/// lives.
+pub trait HostCopy: Send + Sync {
+    /// Bytes the pool counts for the copy.
+    fn counted_bytes(&self) -> usize;
+}
+
+/// Host bytes a conditioning holds in vectors of its own, outside any
+/// `ConditioningBuffer`: counted in the host pool from the moment this is made until it
+/// is dropped.
+#[derive(Debug)]
+pub struct OwnedHostCopies {
+    bytes: usize,
+}
+
+impl OwnedHostCopies {
+    pub fn counted(bytes: usize) -> Arc<Self> {
+        let pool = dinkster_hal::HostRamPool::global();
+        if bytes != 0 {
+            pool.ensure_host_ram_budget(bytes, usize::MAX);
+            pool.note_alloc(bytes);
+        }
+        Arc::new(Self { bytes })
+    }
+}
+
+impl HostCopy for OwnedHostCopies {
+    fn counted_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for OwnedHostCopies {
+    fn drop(&mut self) {
+        dinkster_hal::HostRamPool::global().note_free(self.bytes);
+    }
+}
+
 /// One immutable input allocation shared across denoising steps and device workers.
 #[derive(Debug)]
 pub struct ConditioningBuffer {
     values: Vec<f32>,
     fingerprint: std::sync::OnceLock<u64>,
+    /// What models computed from the values and read again on every pass.
+    derived: std::sync::Mutex<Vec<Derived>>,
+    /// Who is told of each copy a model makes of the buffer from now on.
+    listeners: std::sync::Mutex<Vec<std::sync::Weak<dyn HostCopyListener>>>,
+}
+
+/// What one model computed from a buffer's values in one state of the model. The buffer
+/// keeps it until it is dropped or the model computes it again in another state.
+#[derive(Debug)]
+struct Derived {
+    model: u64,
+    state: [u64; 3],
+    bytes: Arc<DerivedBytes>,
+}
+
+/// Bytes a model computed from a prompt, such as its refined text. The host pool counts
+/// them for exactly as long as anything holds them: the count is part of what is held,
+/// so a pass that still reads them after their prompt let them go keeps them counted.
+#[derive(Debug)]
+pub(crate) struct DerivedBytes {
+    bytes: Vec<u8>,
+    counted: Arc<OwnedHostCopies>,
+}
+
+impl std::ops::Deref for DerivedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl HostCopy for DerivedBytes {
+    fn counted_bytes(&self) -> usize {
+        self.counted.counted_bytes()
+    }
+}
+
+/// Told of each host copy a model makes of a call's conditioning after the call imported
+/// it, such as the text a model refines on its first pass.
+pub trait HostCopyListener: Send + Sync {
+    fn copied(&self, copy: &Arc<dyn HostCopy>);
+}
+
+/// A number no other call returned, for a model to name itself or a state of itself in
+/// `ConditioningBuffer::derived`.
+pub(crate) fn next_derivation_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ConditioningBuffer {
+    /// Host bytes of a buffer of `elements` values. Each is held as an `f32`, whatever
+    /// type the caller stores it in.
+    pub fn host_bytes(elements: usize) -> usize {
+        elements * size_of::<f32>()
+    }
+
     pub fn shared(values: Vec<f32>) -> Arc<Self> {
         let pool = dinkster_hal::HostRamPool::global();
-        let bytes = values.capacity() * size_of::<f32>();
+        let bytes = Self::host_bytes(values.capacity());
         if bytes != 0 {
             pool.ensure_host_ram_budget(bytes, usize::MAX);
             pool.note_alloc(bytes);
@@ -296,13 +414,59 @@ impl ConditioningBuffer {
         Arc::new(Self {
             values,
             fingerprint: std::sync::OnceLock::new(),
+            derived: Default::default(),
+            listeners: Default::default(),
         })
+    }
+
+    /// The bytes `model` computes from the buffer in `state`: the ones the buffer keeps
+    /// for that state, or else what `make` returns, which the buffer then keeps in place
+    /// of anything the model computed in another state. They are counted in the host
+    /// pool from then until they are let go, and are let go with the buffer at the
+    /// latest, so nothing computed from a prompt outlives the prompt.
+    pub(crate) fn derived(
+        &self,
+        model: u64,
+        state: [u64; 3],
+        make: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Arc<DerivedBytes>> {
+        let derived = || self.derived.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kept) = derived().iter().find(|kept| (kept.model, kept.state) == (model, state)) {
+            return Ok(kept.bytes.clone());
+        }
+        // Models on other devices compute from the same buffer meanwhile.
+        let bytes = make()?;
+        let counted = OwnedHostCopies::counted(bytes.capacity());
+        let bytes = Arc::new(DerivedBytes { bytes, counted });
+        {
+            let mut derived = derived();
+            derived.retain(|kept| kept.model != model);
+            derived.push(Derived { model, state, bytes: bytes.clone() });
+        }
+        let made: Arc<dyn HostCopy> = bytes.clone();
+        for listener in self.listeners() {
+            listener.copied(&made);
+        }
+        Ok(bytes)
+    }
+
+    /// Those told of copies made of the buffer who are still listening.
+    fn listeners(&self) -> Vec<Arc<dyn HostCopyListener>> {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     fn fingerprint(&self) -> u64 {
         *self
             .fingerprint
             .get_or_init(|| crate::conditioning_key(&self.values))
+    }
+}
+
+impl HostCopy for ConditioningBuffer {
+    fn counted_bytes(&self) -> usize {
+        Self::host_bytes(self.values.capacity())
     }
 }
 
@@ -316,7 +480,7 @@ impl std::ops::Deref for ConditioningBuffer {
 
 impl Drop for ConditioningBuffer {
     fn drop(&mut self) {
-        dinkster_hal::HostRamPool::global().note_free(self.values.capacity() * size_of::<f32>());
+        dinkster_hal::HostRamPool::global().note_free(Self::host_bytes(self.values.capacity()));
     }
 }
 
@@ -365,6 +529,48 @@ impl DiffusionConditioning {
             h3_ext: None,
             ltx2_ext: None,
         }
+    }
+
+    /// The copies of the conditioning that the host pool counts: its buffers, and the
+    /// vectors of its extension once `count_owned_copies` has counted them.
+    pub fn host_copies(&self) -> Vec<Arc<dyn HostCopy>> {
+        let buffers = [
+            Some(&self.context_f32),
+            self.pooled_f32.as_ref(),
+            self.clip_fea_f32.as_ref(),
+            self.vace_context_f32.as_ref(),
+        ];
+        let owned = self.h3_ext.as_ref().and_then(|ext| ext.counted.clone());
+        let derived = self.context_f32.derived.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        buffers
+            .into_iter()
+            .flatten()
+            .map(|buffer| Arc::clone(buffer) as Arc<dyn HostCopy>)
+            .chain(owned.map(|owned| owned as Arc<dyn HostCopy>))
+            .chain(derived.iter().map(|kept| kept.bytes.clone() as Arc<dyn HostCopy>))
+            .collect()
+    }
+
+    /// Has `listener` told of each copy a model makes of the conditioning from now on,
+    /// for as long as the listener lives. The copies there are already are those of
+    /// `host_copies`.
+    pub fn report_host_copies_to(&self, listener: std::sync::Weak<dyn HostCopyListener>) {
+        let listeners = &self.context_f32.listeners;
+        let mut listeners = listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A prompt sampled many times is not left a listener for each sample.
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    /// Counts in the host pool the vectors the conditioning's extension owns, such as
+    /// the tags, reference latents and frame guides an import copied. For an import to
+    /// call once it has copied everything; the count is let go with the extension.
+    pub fn count_owned_copies(&mut self) {
+        let Some(ext) = self.h3_ext.as_mut().map(Arc::make_mut) else {
+            return;
+        };
+        let bytes = ext.owned_host_bytes();
+        ext.counted = (bytes != 0).then(|| OwnedHostCopies::counted(bytes));
     }
 
     pub fn with_pooled(mut self, pooled_f32: Vec<f32>) -> Self {
@@ -846,16 +1052,16 @@ unsafe fn download_device_tensor_to_f32(
 struct CondDeviceCache {
     ctx_fp: u64,
     ctx_len: usize,
-    ctx_vmm: Option<VmmAllocation>,
+    ctx_vmm: Option<ManagedWorkspace>,
     pooled_fp: u64,
     pooled_len: usize,
-    pooled_vmm: Option<VmmAllocation>,
+    pooled_vmm: Option<ManagedWorkspace>,
     clip_fp: u64,
     clip_len: usize,
-    clip_vmm: Option<VmmAllocation>,
+    clip_vmm: Option<ManagedWorkspace>,
     vace_fp: u64,
     vace_len: usize,
-    vace_vmm: Option<VmmAllocation>,
+    vace_vmm: Option<ManagedWorkspace>,
 }
 
 impl Default for CondDeviceCache {
@@ -882,36 +1088,41 @@ impl CondDeviceCache {
         *self = Self::default();
     }
 
+    /// Lets the pool take the cached inputs back between passes. A slot that gave way is
+    /// uploaded again at its next use.
+    fn leave_idle(&mut self) {
+        for slot in [
+            &mut self.ctx_vmm,
+            &mut self.pooled_vmm,
+            &mut self.clip_vmm,
+            &mut self.vace_vmm,
+        ] {
+            if let Some(ws) = slot {
+                ws.leave_idle();
+            }
+        }
+    }
+
     fn ensure_bf16_slot(
         backend: &Arc<CudaBackend>,
         slot_fp: &mut u64,
         slot_len: &mut usize,
-        slot_vmm: &mut Option<VmmAllocation>,
+        slot_vmm: &mut Option<ManagedWorkspace>,
         vals: &ConditioningBuffer,
     ) -> Result<(*const c_void, u64)> {
         let fp = vals.fingerprint();
-        if *slot_fp == fp && *slot_len == vals.len() {
-            if let Some(ref vmm) = slot_vmm {
-                return Ok((vmm.as_ptr(), fp));
+        let ws = slot_vmm.get_or_insert_with(|| ManagedWorkspace::new(backend));
+        // A new address means the slot gave way or was replaced, and its contents are gone.
+        let moved = ws.fit((vals.len() * 2).max(256))?;
+        if moved || *slot_fp != fp || *slot_len != vals.len() {
+            let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+            if !bf.is_empty() {
+                ws.copy_from_host_async(0, bytemuck::cast_slice(&bf), backend.compute_stream())?;
             }
+            *slot_fp = fp;
+            *slot_len = vals.len();
         }
-        let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
-        let need = (bf.len() * 2).max(256);
-        let realloc = slot_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < need)
-            .unwrap_or(true);
-        if realloc {
-            *slot_vmm = None;
-            *slot_vmm = Some(VmmAllocation::alloc(backend, need)?);
-        }
-        let vmm = slot_vmm.as_ref().unwrap();
-        if !bf.is_empty() {
-            vmm.copy_from_host_async(0, bytemuck::cast_slice(&bf), backend.compute_stream())?;
-        }
-        *slot_fp = fp;
-        *slot_len = vals.len();
-        Ok((vmm.as_ptr(), fp))
+        Ok((ws.as_ptr(), fp))
     }
 
     fn ensure_cond(
@@ -959,29 +1170,18 @@ impl CondDeviceCache {
         };
         let vace_ptr = if let Some(ref vc) = cond.vace_context_f32 {
             let fp = vc.fingerprint();
-            if self.vace_fp != fp || self.vace_len != vc.len() || self.vace_vmm.is_none() {
-                let need = (vc.len() * 4).max(256);
-                let realloc = self
-                    .vace_vmm
-                    .as_ref()
-                    .map(|v| v.mapped_bytes() < need)
-                    .unwrap_or(true);
-                if realloc {
-                    self.vace_vmm = None;
-                    self.vace_vmm = Some(VmmAllocation::alloc(backend, need)?);
-                }
-                let vmm = self.vace_vmm.as_ref().unwrap();
+            let ws = self
+                .vace_vmm
+                .get_or_insert_with(|| ManagedWorkspace::new(backend));
+            let moved = ws.fit((vc.len() * 4).max(256))?;
+            if moved || self.vace_fp != fp || self.vace_len != vc.len() {
                 if !vc.is_empty() {
-                    vmm.copy_from_host_async(
-                        0,
-                        bytemuck::cast_slice(vc),
-                        backend.compute_stream(),
-                    )?;
+                    ws.copy_from_host_async(0, bytemuck::cast_slice(vc), backend.compute_stream())?;
                 }
                 self.vace_fp = fp;
                 self.vace_len = vc.len();
             }
-            self.vace_vmm.as_ref().unwrap().as_ptr()
+            ws.as_ptr()
         } else {
             std::ptr::null()
         };
@@ -1086,12 +1286,33 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         bail!("This model does not support static LoRAs")
     }
 
-    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+    /// The resources this family declares for managed execution. A family that has not
+    /// been ported returns `None`: it runs through the ungranted API and is refused under
+    /// a grant.
+    fn managed(&self) -> Option<&dyn ManagedResources> {
         None
     }
 
+    /// `managed` for the calls that change the model. A port returns itself from both.
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        None
+    }
+
+    /// The adapter factors this rank declares. A port states them in `ManagedResources`.
+    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        match self.managed()?.adapter_factors() {
+            Declared::Present(owner) => owner,
+            Declared::Absent(_) => None,
+        }
+    }
+
+    /// The host weight owners this model declares. A port states them in
+    /// `ManagedResources`.
     fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        Vec::new()
+        match self.managed().map(ManagedResources::host_weights) {
+            Some(Declared::Present(owners)) => owners,
+            Some(Declared::Absent(_)) | None => Vec::new(),
+        }
     }
 
     fn sequence_velocity<'a>(
@@ -1132,8 +1353,13 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         1.0
     }
     fn set_active_sample_sigmas(&mut self, _sigmas: &[f32], _substeps: &[f32]) {}
-    /// Scratch can give way to other nodes once all sampling ranks have joined.
-    fn leave_workspace_idle(&mut self) {}
+    /// Scratch can give way to other nodes once all sampling ranks have joined. A port
+    /// states how in `ManagedResources`.
+    fn leave_workspace_idle(&mut self) {
+        if let Some(resources) = self.managed_mut() {
+            resources.leave_workspace_idle();
+        }
+    }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize>;
     fn clear_adapter_hooks(&mut self);
@@ -1305,8 +1531,8 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
 }
 
 struct ReusableHostIo {
-    in_vmm: Option<VmmAllocation>,
-    out_vmm: Option<VmmAllocation>,
+    in_vmm: Option<ManagedWorkspace>,
+    out_vmm: Option<ManagedWorkspace>,
 }
 
 impl Default for ReusableHostIo {
@@ -1324,36 +1550,30 @@ impl ReusableHostIo {
         self.out_vmm = None;
     }
 
+    /// Lets the pool take both buffers back between passes.
+    fn leave_idle(&mut self) {
+        for ws in [&mut self.in_vmm, &mut self.out_vmm].into_iter().flatten() {
+            ws.leave_idle();
+        }
+    }
+
     fn prepare(
         &mut self,
         backend: &Arc<CudaBackend>,
         x_f32: &[f32],
         out_elems: usize,
     ) -> Result<(*const c_void, *mut c_void)> {
-        let in_bytes = (x_f32.len() * 4).max(256);
-        let out_bytes = (out_elems * 4).max(256);
-        if self
+        let iv = self
             .in_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < in_bytes)
-            .unwrap_or(true)
-        {
-            self.in_vmm = None;
-            self.in_vmm = Some(VmmAllocation::alloc(backend, in_bytes)?);
-        }
-        if self
-            .out_vmm
-            .as_ref()
-            .map(|v| v.mapped_bytes() < out_bytes)
-            .unwrap_or(true)
-        {
-            self.out_vmm = None;
-            self.out_vmm = Some(VmmAllocation::alloc(backend, out_bytes)?);
-        }
-        let iv = self.in_vmm.as_ref().unwrap();
-        let ov = self.out_vmm.as_ref().unwrap();
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        iv.fit((x_f32.len() * 4).max(256))?;
         iv.copy_from_host_async(0, bytemuck::cast_slice(x_f32), backend.compute_stream())?;
-        Ok((iv.as_ptr(), ov.ptr_offset(0)))
+        let in_ptr = iv.as_ptr();
+        let ov = self
+            .out_vmm
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        ov.fit((out_elems * 4).max(256))?;
+        Ok((in_ptr, ov.ptr_offset(0)))
     }
 
     fn finish(&self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<Vec<f32>> {
@@ -1962,8 +2182,11 @@ fn sample_with_ranks(
                         .then(H3UnifiedCondExt::default);
                     let cropped_cond_holder = if let Some(ext) = cond.h3_ext.as_deref().or(carry_ext.as_ref()) {
                         if sub_f < self.full_frames || warmup_carry.is_some() {
-                            let mut c_ext = ext.clone();
-                            if sub_f < self.full_frames {
+                            // A model is handed a conditioning that owns its vectors, so
+                            // a window's is a copy: the slices the window cuts out and
+                            // every reference it leaves whole, or all of the prompt's when
+                            // a window of the whole clip changes only the masks.
+                            let h3_cond = if sub_f < self.full_frames {
                                 let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
                                     video_indices: window.t_indices.clone(),
                                     causal_anchor: if window.t_skip_front > 0 {
@@ -1975,13 +2198,22 @@ fn sample_with_ranks(
                                     audio_indices: window.secondary_t_indices.clone(),
                                     audio_overlap: 0,
                                 };
-                                c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                    &c_ext.h3_cond,
+                                crate::minimax_h3::crop_conditioning_for_window(
+                                    &ext.h3_cond,
                                     &pw,
                                     self.full_frames,
                                     self.full_aud_t,
-                                );
-                            }
+                                )
+                            } else {
+                                ext.h3_cond.clone()
+                            };
+                            let mut c_ext = H3UnifiedCondExt {
+                                refined_text_bf16: ext.refined_text_bf16.clone(),
+                                token_tags: ext.token_tags.clone(),
+                                h3_cond,
+                                attn: ext.attn.clone(),
+                                counted: None,
+                            };
                             if let Some(carry) = warmup_carry {
                                 let mut ev = x_win_primary.to_vec();
                                 let mut ea = x_win_secondary.to_vec();
@@ -2048,6 +2280,10 @@ fn sample_with_ranks(
                                 eff_v_holder = Some(ev);
                                 eff_a_holder = Some(ea);
                             }
+                            // The copy is counted for as long as the window holds it. The
+                            // text and tags are the prompt's own and are counted with it.
+                            c_ext.counted =
+                                Some(OwnedHostCopies::counted(c_ext.h3_cond.owned_host_bytes()));
                             let mut cc = cond.clone();
                             cc.h3_ext = Some(Arc::new(c_ext));
                             Some(cc)
@@ -2247,3 +2483,134 @@ pub use audio_3d::*;
 pub use image_dit::*;
 pub use multigpu::*;
 pub use video_unet_av::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unasked() -> Result<Vec<u8>> {
+        panic!("bytes a prompt keeps were computed again")
+    }
+
+    /// The pool's counts of what `prompt` keeps.
+    fn counted(prompt: &ConditioningBuffer) -> Vec<usize> {
+        let derived = prompt.derived.lock().unwrap();
+        derived.iter().map(|kept| kept.bytes.counted_bytes()).collect()
+    }
+
+    /// What a model computes from a prompt is computed once for that prompt and that
+    /// state of the model, and counted. Another prompt and another model each have their
+    /// own beside it, and the model's next state replaces its last.
+    #[test]
+    fn a_prompt_keeps_what_each_model_computed_from_it_in_its_present_state() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let positive = ConditioningBuffer::shared(vec![1.0; 64]);
+        let negative = ConditioningBuffer::shared(vec![2.0; 64]);
+        let (model, other) = (next_derivation_id(), next_derivation_id());
+        let state = [next_derivation_id(), 4, 16];
+        let made = |fill: u8, len: usize| move || Ok(vec![fill; len]);
+
+        let first = positive.derived(model, state, made(1, 100)).unwrap();
+        assert!(Arc::ptr_eq(&first, &positive.derived(model, state, unasked).unwrap()));
+        let below = negative.derived(model, state, made(2, 50)).unwrap();
+        assert_eq!((first[0], below[0]), (1, 2));
+        assert_eq!((counted(&positive), counted(&negative)), (vec![100], vec![50]));
+
+        let beside = positive.derived(other, state, made(3, 30)).unwrap();
+        assert_eq!(beside[0], 3);
+        assert!(Arc::ptr_eq(&first, &positive.derived(model, state, unasked).unwrap()));
+        assert_eq!(counted(&positive), [100, 30]);
+
+        // The model's adapters changed, or it reads the prompt at another shape.
+        for (fill, changed) in [(4, [next_derivation_id(), 4, 16]), (5, [state[0], 2, 32])] {
+            let after = positive.derived(model, changed, made(fill, 70)).unwrap();
+            assert_eq!(after[0], fill);
+            assert!(Arc::ptr_eq(&after, &positive.derived(model, changed, unasked).unwrap()));
+            assert_eq!(counted(&positive), [30, 70]);
+        }
+        assert!(Arc::ptr_eq(&beside, &positive.derived(other, state, unasked).unwrap()));
+        assert_eq!(positive.derived(model, state, made(6, 100)).unwrap()[0], 6);
+    }
+
+    /// What was computed from a prompt is let go with the prompt, and a computation that
+    /// fails leaves nothing behind.
+    #[test]
+    fn what_a_prompt_keeps_is_let_go_with_the_prompt() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let prompt = ConditioningBuffer::shared(vec![1.0; 64]);
+        let (model, state) = (next_derivation_id(), [next_derivation_id(), 4, 16]);
+        assert!(prompt.derived(model, state, || anyhow::bail!("no device")).is_err());
+        assert!(counted(&prompt).is_empty());
+
+        let (bytes, count) = {
+            let kept = prompt.derived(model, state, || Ok(vec![7; 100])).unwrap();
+            let count = Arc::downgrade(&kept.counted);
+            (Arc::downgrade(&kept), count)
+        };
+        assert!(bytes.upgrade().is_some() && count.upgrade().is_some());
+        drop(prompt);
+        assert!(bytes.upgrade().is_none() && count.upgrade().is_none());
+    }
+
+    /// A pass that still reads bytes the prompt has let go, because the model's state
+    /// changed under it, keeps them counted until it lets them go itself.
+    #[test]
+    fn bytes_a_pass_still_holds_stay_counted_after_the_prompt_let_them_go() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        let prompt = ConditioningBuffer::shared(vec![1.0; 64]);
+        let model = next_derivation_id();
+        let read = prompt.derived(model, [next_derivation_id(), 4, 16], || Ok(vec![1; 100])).unwrap();
+        let count = Arc::downgrade(&read.counted);
+
+        prompt.derived(model, [next_derivation_id(), 4, 16], || Ok(vec![2; 70])).unwrap();
+        assert_eq!(counted(&prompt), [70]);
+        assert_eq!((read[0], read.counted_bytes()), (1, 100));
+        assert!(count.upgrade().is_some());
+        drop(prompt);
+        assert!(count.upgrade().is_some());
+        drop(read);
+        assert!(count.upgrade().is_none());
+    }
+
+    /// Whoever asked is told of each copy a model makes of a conditioning from then on,
+    /// while it listens; the copies made before are among the conditioning's own.
+    #[test]
+    fn a_listener_is_told_of_each_copy_made_of_a_conditioning_after_it_asked() {
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        #[derive(Default)]
+        struct Heard(std::sync::Mutex<Vec<usize>>);
+        impl HostCopyListener for Heard {
+            fn copied(&self, copy: &Arc<dyn HostCopy>) {
+                self.0.lock().unwrap().push(copy.counted_bytes());
+            }
+        }
+        let prompt = DiffusionConditioning::new(vec![1.0; 64], 1, 4, 16);
+        let text = &prompt.context_f32;
+        let (model, other) = (next_derivation_id(), next_derivation_id());
+        let state = [next_derivation_id(), 4, 16];
+        let sizes = |copies: Vec<Arc<dyn HostCopy>>| -> Vec<usize> {
+            copies.iter().map(|copy| copy.counted_bytes()).collect()
+        };
+        assert_eq!(sizes(prompt.host_copies()), [256]);
+
+        text.derived(model, state, || Ok(vec![1; 100])).unwrap();
+        assert_eq!(sizes(prompt.host_copies()), [256, 100]);
+        let heard = Arc::new(Heard::default());
+        let listener: Arc<dyn HostCopyListener> = heard.clone();
+        prompt.report_host_copies_to(Arc::downgrade(&listener));
+        text.derived(model, state, unasked).unwrap();
+        text.derived(other, state, || Ok(vec![2; 30])).unwrap();
+        // A window's conditioning shares the prompt's text.
+        prompt.clone().context_f32.derived(model, [state[0], 2, 32], || Ok(vec![3; 70])).unwrap();
+        assert_eq!(*heard.0.lock().unwrap(), [30, 70]);
+
+        drop(listener);
+        drop(heard);
+        text.derived(other, [state[0], 2, 32], || Ok(vec![4; 50])).unwrap();
+        assert!(text.listeners().is_empty());
+    }
+}

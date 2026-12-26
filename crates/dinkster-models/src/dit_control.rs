@@ -1933,9 +1933,6 @@ impl ParkableStage for QwenImageFunControlEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -3239,7 +3236,10 @@ impl ParkableStage for NextDiTFunControlEngine {
 // ============================================================================
 
 const H3_HIDDEN: usize = 5376;
-const H3_PATCH_DIM: usize = 49 * 4; // 196
+/// Channels of a control latent, and of the largest hint: `[control, visibility, masked]`.
+pub(crate) const H3_CONTROL_CHANNELS: usize = 24;
+const H3_HINT_CHANNELS: usize = 2 * H3_CONTROL_CHANNELS + 1;
+const H3_PATCH_DIM: usize = H3_HINT_CHANNELS * 4; // 196
 
 struct H3ControlCurves(Vec<(Vec<f32>, Vec<f32>)>);
 
@@ -3253,10 +3253,9 @@ impl H3ControlCurves {
 }
 
 impl HostSpec for H3ControlCurves {
-    fn load_host(st: &SafetensorsFile, holder: usize) -> Result<(Self, usize, usize)> {
+    fn load_host(st: &SafetensorsFile, _: usize) -> Result<(Self, usize, usize)> {
         let (count, bytes) = Self::layout(st);
         let outputs = 18 * H3_HIDDEN;
-        dinkster_hal::HostRamPool::global().ensure_host_ram_budget(bytes, holder);
         let curves = (0..count)
             .into_par_iter()
             .map(|i| {
@@ -3345,8 +3344,9 @@ pub struct MiniMaxH3FunControlEngine {
     prepared_target_rows_f32: Option<Arc<crate::unified::ConditioningBuffer>>,
     prepared_shape: (usize, usize, usize), // `(vid_t, h_tok, w_tok)`
 
-    skips_vmm: Option<VmmAllocation>, // `[num_blocks, seq_len, 5376]` BF16
-    skips_cap: usize,
+    // These outputs remain active after the control scratch goes idle, until
+    // the base model has consumed them at its injection layers.
+    skips: ManagedWorkspace,
 
     strength: f32,
     lane_idx: usize,
@@ -3356,7 +3356,45 @@ pub struct MiniMaxH3FunControlEngine {
 unsafe impl Send for MiniMaxH3FunControlEngine {}
 
 impl MiniMaxH3FunControlEngine {
-    pub fn host_capacity(path: &Path) -> Result<(usize, usize, usize, usize)> {
+    /// Patch rows of a hint for a video of `vid_t` latent frames, `lat_h` high and
+    /// `lat_w` wide: one for each 2x2 patch of each frame.
+    fn patch_rows(vid_t: usize, lat_h: usize, lat_w: usize) -> usize {
+        vid_t * lat_h.div_ceil(2) * lat_w.div_ceil(2)
+    }
+
+    /// Values of the hint a sampler takes for a video of `latent` frames, height and
+    /// width: `channels` values for each latent position, where a hint carries the control
+    /// latent alone, in 24 channels, or with its visibility mask and the masked video, in
+    /// 49. An error for any other channel count, an empty video, or a hint no buffer holds.
+    pub fn hint_values(channels: usize, latent: [usize; 3]) -> Result<usize> {
+        anyhow::ensure!(
+            matches!(channels, H3_CONTROL_CHANNELS | H3_HINT_CHANNELS),
+            "A MiniMax control hint has {H3_CONTROL_CHANNELS} or {H3_HINT_CHANNELS} channels, not {channels}"
+        );
+        anyhow::ensure!(latent.iter().all(|&side| side > 0), "Invalid control latent shape");
+        latent
+            .iter()
+            .try_fold(channels, |values, &side| values.checked_mul(side))
+            .filter(|&values| values <= isize::MAX as usize / size_of::<f32>())
+            .context("Invalid control hint size")
+    }
+
+    /// The host layout of the control checkpoint at `path`, applied to a sampled video of
+    /// `latent` frames, height and width from a hint of `channels` channels (the control
+    /// latent's when the caller names none), and the bytes of the one buffer a rank needs
+    /// for it: the modulation, or the hint crop of a call sampled in context windows.
+    ///
+    /// The layout's `hints` are the bytes of the hint as the sampler copies it from the
+    /// caller, once for every rank. They are no part of the patch's weights, and neither
+    /// are the patch rows each rank makes of the hint, which are its `per_rank` bytes.
+    pub fn host_demand(
+        path: &Path,
+        [frames, height, width]: [usize; 3],
+        channels: Option<usize>,
+        windowed: bool,
+    ) -> Result<(crate::host_demand::HostDemand, usize)> {
+        let channels = channels.unwrap_or(H3_CONTROL_CHANNELS);
+        let hint = Self::hint_values(channels, [frames, height, width])? * size_of::<f32>();
         let st = SafetensorsFile::open(path)?;
         let (count, curves) = H3ControlCurves::layout(&st);
         let caps = Self::block_capacities(&st, count)?;
@@ -3367,7 +3405,20 @@ impl MiniMaxH3FunControlEngine {
         // Native AV uses video/audio timesteps and their two conditioning
         // floors. Each parallel block also has one raw projection row.
         let modulation = (count * 18 * H3_HIDDEN * (4 + 1) + 4 * 8) * size_of::<f32>();
-        Ok((fixed + blocks, blocks, crate::host_layout::mapped_blocks(&[*largest]), modulation))
+        // Each rank keeps its patch rows of the hint: no more of them than the hint has
+        // latent positions, which is a size.
+        let rows = Self::patch_rows(frames, height, width)
+            .checked_mul(H3_PATCH_DIM * size_of::<f32>())
+            .context("Invalid control hint size")?;
+        let demand = crate::host_demand::HostDemand {
+            total: fixed + blocks,
+            streamed: blocks,
+            largest: crate::host_layout::mapped_blocks(&[*largest]),
+            per_rank: rows,
+            hints: hint,
+            ..Default::default()
+        };
+        Ok((demand, modulation.max(if windowed { hint } else { 0 })))
     }
 
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
@@ -3469,8 +3520,7 @@ impl MiniMaxH3FunControlEngine {
             wsl,
             prepared_target_rows_f32: None,
             prepared_shape: (0, 0, 0),
-            skips_vmm: None,
-            skips_cap: 0,
+            skips: ManagedWorkspace::new(backend),
             strength: 1.0,
             lane_idx: 0,
             schedule_table: std::ptr::null(),
@@ -3520,8 +3570,8 @@ impl MiniMaxH3FunControlEngine {
 
     pub(crate) fn check_hint(len: usize, shape: [usize; 4]) -> Result<()> {
         crate::controlnet::check_input("MiniMax H3 Fun hint", len, &shape)?;
-        if shape[0] > 49 {
-            bail!("MiniMax H3 Fun accepts at most 49 channels");
+        if shape[0] > H3_HINT_CHANNELS {
+            bail!("MiniMax H3 Fun accepts at most {H3_HINT_CHANNELS} channels");
         }
         Ok(())
     }
@@ -3537,11 +3587,9 @@ impl MiniMaxH3FunControlEngine {
         lat_w: usize,
     ) -> Result<()> {
         Self::check_hint(control_cthw_f32.len(), [c_in, vid_t, lat_h, lat_w])?;
-        let h_pad = (lat_h + 1) & !1;
-        let w_pad = (lat_w + 1) & !1;
-        let h_tok = h_pad / 2;
-        let w_tok = w_pad / 2;
-        let target_rows = vid_t * h_tok * w_tok;
+        let h_tok = lat_h.div_ceil(2);
+        let w_tok = lat_w.div_ceil(2);
+        let target_rows = Self::patch_rows(vid_t, lat_h, lat_w);
         self.prepared_target_rows_f32 = None;
         let mut rows = vec![0.0f32; target_rows * H3_PATCH_DIM];
 
@@ -3634,18 +3682,14 @@ impl MiniMaxH3FunControlEngine {
         self.stem.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
-            + self
-                .skips_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+            + self.skips.mapped_bytes()
     }
 
     pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
         ExactFootprint::new(
             "minimax_h3_fun_controlnet",
             self.stem.block_caps_bytes()[0],
-            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips_cap),
+            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips.mapped_bytes()),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -3712,14 +3756,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
 
         let num_blocks = self.specs.len();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        let skips_needed = num_blocks * single_seq_bytes;
-        if self.skips_cap < skips_needed || self.skips_vmm.is_none() {
-            if self.skips_vmm.is_some() {
-                backend.sync_compute()?;
-            }
-            self.skips_vmm = Some(VmmAllocation::alloc(&self.backend, skips_needed)?);
-            self.skips_cap = skips_needed;
-        }
+        self.skips.fit(num_blocks * single_seq_bytes)?;
 
         let stream = backend.compute_stream();
         let c_ptr = self.ws.ptr_offset(self.wsl.off_h);
@@ -3787,12 +3824,12 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         self.ws
             .upload_slice(self.wsl.off_step_mods, &step_mods, stream)?;
 
-        // 3. Stream all `num_blocks` `ControlDiTBlock`s and store `after_proj(c)` in `skips_vmm[bi]`.
+        // 3. Store each control block's projection for its base-model injection.
         let specs_ref = &self.specs;
         let aux_ref = &self.aux_specs;
         let wsl_ref = &self.wsl;
         let ws_ref = &self.ws;
-        let skips_base = self.skips_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let skips_base = self.skips.ptr_offset(0) as *mut u8;
         let step_mods_ptr = ws_ref.ptr_offset(wsl_ref.off_step_mods) as *const f32;
         let num_mod_segs = 3 * unique_t.len();
         let sigma0 = unique_t.first().copied().unwrap_or(1.0);
@@ -3898,13 +3935,13 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         else {
             return Ok(());
         };
-        let Some(ref skips) = self.skips_vmm else {
+        if self.skips.is_unmapped() {
             return Ok(());
-        };
+        }
 
         let stream = backend.compute_stream();
         let single_seq_bytes = seq_len * H3_HIDDEN * 2;
-        let skip_base = (skips.as_ptr() as *const u8).add(ctrl_idx * single_seq_bytes);
+        let skip_base = self.skips.ptr_offset(ctrl_idx * single_seq_bytes) as *const u8;
         let h_u8 = h_bf16 as *mut u8;
 
         // 1. Non-audio prefix rows (`0..target_video_start` excluding `audio_spans`, i.e. text + keyframe/ref rows):
@@ -3986,15 +4023,8 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
-        let mut freed = 0usize;
-        if let Some(v) = self.skips_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.skips_cap = 0;
+        let mut freed = self.skips.release()?;
         freed += self.ws.release()?;
         freed += self.stem.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;

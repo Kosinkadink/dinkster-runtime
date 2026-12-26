@@ -21,6 +21,15 @@ const STEREO_CHANNELS: usize = 2;
 const LATENT_DIM: usize = 2048;
 const INITIAL_CH: usize = 1024;
 const UPSAMPLE_RATES: [usize; 7] = [5, 5, 2, 2, 2, 2, 2];
+/// Waveform samples decoded from one latent step: the product of the upsample rates.
+const SAMPLES_PER_STEP: usize = {
+    let (mut samples, mut stage) = (1, 0);
+    while stage < UPSAMPLE_RATES.len() {
+        samples *= UPSAMPLE_RATES[stage];
+        stage += 1;
+    }
+    samples
+};
 const UPSAMPLE_KERNELS: [usize; 7] = [9, 9, 4, 4, 4, 4, 4];
 const RES_KERNELS: [usize; 3] = [3, 7, 11];
 const RES_DILATIONS: [usize; 3] = [1, 3, 5];
@@ -231,8 +240,17 @@ impl MiniMaxAudioVaeDecoder {
         Ok(layout.next_offset())
     }
 
-    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
-        Ok(crate::host_layout::decoder_capacity(&[Self::packed_bytes(&SafetensorsFile::open(path)?)?]))
+    /// The host layout of the decoder at `path` for a call that decodes `steps` latent steps.
+    pub fn host_demand(path: &Path, steps: usize) -> Result<crate::host_demand::HostDemand> {
+        anyhow::ensure!(steps > 0, "Invalid audio latent length");
+        let (total, streamed, largest) =
+            crate::host_layout::decoder_capacity(&[Self::packed_bytes(&SafetensorsFile::open(path)?)?]);
+        // The input copy and the permuted latent, then the planar download, the
+        // interleaved result and the caller's output.
+        let latent = 2 * LATENT_CHANNELS * STEREO_CHANNELS * steps;
+        let waveform = 3 * STEREO_CHANNELS * SAMPLES_PER_STEP * steps;
+        let transient = (latent + waveform) * size_of::<f32>();
+        Ok(crate::host_demand::HostDemand { total, streamed, largest, transient, ..Default::default() })
     }
 
     pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -291,6 +309,11 @@ impl MiniMaxAudioVaeDecoder {
 
     pub fn is_parked(&self) -> bool {
         self.weights.is_parked()
+    }
+
+    /// Where the weights are now. The decoded output does not depend on it.
+    pub fn weight_placement(&self) -> dinkster_nn::WeightPlacement {
+        self.weights.placement()
     }
 
     /// Takes the weights and the workspace off the device; returns the bytes freed. The

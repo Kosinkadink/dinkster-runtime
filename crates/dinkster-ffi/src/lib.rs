@@ -6,13 +6,18 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 mod block_graph;
+mod flux;
+mod host_admission;
+pub mod managed;
 mod sampling;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
+    host_demand::WeightSpec,
+    managed::AtRest,
     llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmWorkgroup},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
@@ -20,7 +25,7 @@ use dinkster_models::{
         H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3Model,
     },
     minimax_audio_vae::MiniMaxAudioVaeDecoder,
-    minimax_video_vae::{decode_minimax_image_vae, MiniMaxVideoVaeDecoder},
+    minimax_video_vae::{decode_minimax_image_vae, DecodedShape, MiniMaxVideoVaeDecoder},
     minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder,
     nextdit::NextDiTEngine,
     qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache, VisionSpan},
@@ -51,6 +56,7 @@ use dinkster_nn::{
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
 use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
+use managed::Keep;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
@@ -80,17 +86,73 @@ pub struct DkBackendHandle {
     pub backend: Arc<CudaBackend>,
 }
 
-unsafe fn assigned_backends(
+/// The backend behind a handle, for a load that carries no grant. The load claims the
+/// backend: managed execution cannot be given it afterwards. It is refused on a backend
+/// managed execution already has, and on every backend while a managed call is open in
+/// the process: the load then has to run under the call's grant (`managed`).
+unsafe fn ungranted_backend<'a>(handle: *const DkBackendHandle) -> Result<&'a Arc<CudaBackend>> {
+    let backend = &handle.as_ref().context("Null DkBackendHandle")?.backend;
+    if !backend.claim_ungranted() {
+        if backend.is_managed() {
+            bail!(
+                "Device {} is under managed execution: this load carries no grant",
+                backend.device_ordinal()
+            );
+        }
+        bail!("{NO_GRANT_IN_A_MANAGED_CALL}");
+    }
+    Ok(backend)
+}
+
+const NO_GRANT_IN_A_MANAGED_CALL: &str =
+    "This process is under managed execution while a managed call is open: this load carries no grant";
+
+/// What an export that carries no grant and is handed no backend to claim would start.
+#[derive(Clone, Copy)]
+pub(crate) enum Ungranted {
+    /// A load that opens backends of its own, or reads weights onto an engine that was
+    /// loaded without a grant.
+    Load,
+    /// New work on an engine that was loaded without a grant: a pass, an encode, a
+    /// decode, a generation, or bringing its weights back to the device.
+    Call,
+}
+
+/// Refuses `starts` while a managed call is open in the process: what it would take, no
+/// grant counted. An export asks here before it opens a backend, reads a file or touches
+/// its engine. Work that was running when the managed call opened goes on, and freeing
+/// an engine and reading its sizes are never refused. Parking an engine is not asked
+/// about here: it only gives memory back, and weights it would have to copy to the
+/// host stay on the device, whole, until the call has closed
+/// (`dinkster_nn::UncountedHostCopy`).
+pub(crate) fn ensure_no_managed_call(starts: Ungranted) -> Result<()> {
+    let refusal = match starts {
+        Ungranted::Load => NO_GRANT_IN_A_MANAGED_CALL,
+        Ungranted::Call => managed::NO_GRANT_FOR_A_CALL_IN_A_MANAGED_CALL,
+    };
+    ensure!(!dinkster_hal::managed_call_open(), "{refusal}");
+    Ok(())
+}
+
+unsafe fn backends_of(
     handles: *const *const DkBackendHandle,
     count: usize,
+    backend: unsafe fn(*const DkBackendHandle) -> Result<&'static Arc<CudaBackend>>,
 ) -> Result<Vec<Arc<CudaBackend>>> {
     if handles.is_null() || count == 0 {
         bail!("Expected at least one backend");
     }
     std::slice::from_raw_parts(handles, count)
         .iter()
-        .map(|&handle| Ok(Arc::clone(&handle.as_ref().context("Null DkBackendHandle")?.backend)))
+        .map(|&handle| Ok(Arc::clone(backend(handle)?)))
         .collect()
+}
+
+unsafe fn assigned_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+) -> Result<Vec<Arc<CudaBackend>>> {
+    backends_of(handles, count, ungranted_backend)
 }
 
 pub struct DkH3EngineHandle {
@@ -112,11 +174,21 @@ pub struct DkUnetEngineHandle {
     pub ext_out_ev: GpuEvent,
 }
 
+/// What a loaded AutoencoderKL says of its shapes, read once when it loads so that
+/// asking needs no call on it.
+pub(crate) struct KlShape {
+    pub(crate) z_channels: usize,
+    pub(crate) out_channels: usize,
+    pub(crate) spatial_scale: usize,
+    pub(crate) patchified_latents: bool,
+}
+
 pub struct DkVaeEngineHandle {
     pub backend: Arc<CudaBackend>,
-    pub engine: AutoencoderKlEngine,
     pub ext_in_ev: GpuEvent,
     pub ext_out_ev: GpuEvent,
+    pub(crate) shape: KlShape,
+    pub(crate) execution: managed::Execution<AutoencoderKlEngine>,
 }
 
 pub struct DkFluxEngineHandle {
@@ -746,7 +818,12 @@ pub unsafe extern "C" fn dk_backend_resize_budget(h: *const DkBackendHandle, byt
     if h.is_null() || bytes == 0 {
         return 0;
     }
-    let be = &(*h).backend;
+    resize_budget(&(*h).backend, bytes)
+}
+
+/// Sets `be`'s total byte limit while it is idle and returns the limit, or `0` and the
+/// limit it had when what it holds does not fit.
+fn resize_budget(be: &CudaBackend, bytes: usize) -> usize {
     let previous = be.vram_budget_bytes();
     be.require_host_grants();
     be.set_budget_bytes(bytes);
@@ -824,7 +901,7 @@ pub unsafe extern "C" fn dk_h3_engine_create(
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = &(*backend_h).backend;
+        let backend = ungranted_backend(backend_h)?;
         let ckpt = cstr_to_str(ckpt_path)?;
         let lora_opt = if lora_path_or_null.is_null() {
             None
@@ -898,6 +975,7 @@ pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
     ts_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkH3EngineHandle");
         }
@@ -924,6 +1002,7 @@ pub unsafe extern "C" fn dk_h3_refine_text(
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text");
         }
@@ -968,7 +1047,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_standalone(
         };
         let qwen = std::slice::from_raw_parts(qwen_f32_ptr, text_len * 5120);
         let refined = refine_minimax_h3_text_embeds(
-            &(*backend_h).backend,
+            ungranted_backend(backend_h)?,
             ckpt,
             lora_opt,
             lora_strength,
@@ -1008,7 +1087,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_with_hooks(
         };
         let qwen = std::slice::from_raw_parts(qwen_f32_ptr, text_len * 5120);
         let refined = refine_minimax_h3_text_embeds_with_hooks(
-            &(*backend_h).backend,
+            ungranted_backend(backend_h)?,
             ckpt,
             hooks,
             qwen,
@@ -1052,6 +1131,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || refined_bf16_ptr.is_null()
             || token_tags_ptr.is_null()
@@ -1234,6 +1314,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || refined_bf16_ptr.is_null()
             || token_tags_ptr.is_null()
@@ -1357,7 +1438,7 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = &(*backend_h).backend;
+        let backend = ungranted_backend(backend_h)?;
         let ckpt = cstr_to_str(ckpt_path)?;
         let attn_cfg = if attn_json.is_null() {
             AttentionConfig::default()
@@ -1441,6 +1522,10 @@ pub unsafe extern "C" fn dk_ltx2_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped: *mut usize,
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     if h.is_null() {
         return -1;
     }
@@ -1472,6 +1557,10 @@ pub unsafe extern "C" fn dk_ltx2_prehoist_sigmas(
     sigmas_ptr: *const f32,
     sigmas_len: usize,
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     if h.is_null() || sigmas_ptr.is_null() || sigmas_len == 0 {
         return 0;
     }
@@ -1490,6 +1579,7 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text(
     out_s_conn: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || raw_ctx_f32_ptr.is_null()
             || out_v_bf16_u8.is_null()
@@ -1535,7 +1625,7 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text_standalone(
         }
         let ckpt = Path::new(cstr_to_str(ckpt_path)?);
         let raw = std::slice::from_raw_parts(raw_ctx_f32_ptr, t_in * 6144);
-        let (vb, ab, s_conn) = preprocess_ltx2_text_embeds(&(*backend_h).backend, ckpt, raw, t_in)?;
+        let (vb, ab, s_conn) = preprocess_ltx2_text_embeds(ungranted_backend(backend_h)?, ckpt, raw, t_in)?;
         std::ptr::copy_nonoverlapping(vb.as_ptr(), out_v_bf16_u8, vb.len());
         std::ptr::copy_nonoverlapping(ab.as_ptr(), out_a_bf16_u8, ab.len());
         if !out_s_conn.is_null() {
@@ -1573,6 +1663,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || v_ctx_bf16_ptr.is_null()
             || vx_f32_ptr.is_null()
@@ -1645,6 +1736,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || v_ctx_bf16_ptr.is_null()
             || vx_dev_ptr.is_null()
@@ -1727,6 +1819,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || num_lanes == 0
             || v_ctx_bf16_ptrs.is_null()
@@ -1810,10 +1903,15 @@ unsafe fn llm_mode(count: usize, mode: *const c_char) -> Result<LlmParallelMode>
 // Capture weak references at construction so planning never borrows a running engine.
 pub struct DkWeightOwners(Vec<std::sync::Weak<dyn dinkster_hal::HostWeightOwner>>);
 
+/// Weak references to `owners`, for the caller to keep.
+fn weight_owners(owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>) -> *mut DkWeightOwners {
+    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &DkDiffusionHandle) -> *mut DkWeightOwners {
+pub unsafe extern "C" fn dk_diffusion_weight_owners(h: &mut DkDiffusionHandle) -> *mut DkWeightOwners {
     Box::into_raw(Box::new(DkWeightOwners(
-        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
+        h.execution.resting().host_weight_owners().iter().map(Arc::downgrade).collect(),
     )))
 }
 
@@ -1823,10 +1921,11 @@ pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
     bytes: *mut usize,
     count: usize,
 ) -> i32 {
-    if bytes.is_null() || count != h.engine.world_size() {
+    let mut engine = h.execution.resting();
+    if bytes.is_null() || count != engine.world_size() {
         return -1;
     }
-    match h.engine.mapped_bytes_by_rank(std::slice::from_raw_parts_mut(bytes, count)) {
+    match engine.mapped_bytes_by_rank(std::slice::from_raw_parts_mut(bytes, count)) {
         Ok(()) => 0,
         Err(error) => {
             set_err(&error);
@@ -1837,7 +1936,7 @@ pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank: usize) -> usize {
-    h.engine.park_rank(rank).unwrap_or_else(|error| {
+    h.execution.resting().park_rank(rank).unwrap_or_else(|error| {
         set_err(&error);
         usize::MAX
     })
@@ -1845,12 +1944,12 @@ pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank:
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_mapped_vmm_bytes(h: &DkQwen3VlEncoderHandle) -> usize {
-    h.engine.mapped_vmm_bytes() + h.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+    h.execution.at_rest().mapped_bytes()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
-    match h.engine.factor_owner(rank) {
+    match h.execution.resting().factor_owner(rank) {
         Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
             owner.iter().map(Arc::downgrade).collect(),
         ))),
@@ -1863,30 +1962,12 @@ pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, r
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_weight_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
-    Box::into_raw(Box::new(DkWeightOwners(
-        h.engine.host_weight_owners().iter().map(Arc::downgrade).collect(),
-    )))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_vision_owners(h: &DkQwen3VlEncoderHandle) -> *mut DkWeightOwners {
-    let Some(tower) = &h.vision else { return std::ptr::null_mut() };
-    Box::into_raw(Box::new(DkWeightOwners(
-        tower.host_weight_owners().iter().map(Arc::downgrade).collect(),
-    )))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_qwen3vl_vision_layout(checkpoint: *const c_char, layout: &mut [usize; 2]) -> usize {
-    let result = cstr_to_str(checkpoint).and_then(|path| {
-        let (size, blocks, scratch) = Qwen3VlVisionTower::host_weight_capacity(Path::new(path))?;
-        *layout = [blocks, scratch];
-        Ok(size)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
+    h.execution.at_rest().part_weight_owners().map_or(std::ptr::null_mut(), weight_owners)
 }
 
 #[no_mangle]
@@ -1911,6 +1992,9 @@ pub unsafe extern "C" fn dk_host_weight_bytes_by_group(
 
 #[test]
 fn host_snapshot_counts_shared_checkpoint_once_and_drops_expired_factors() {
+    // An admission beside this test has the pool look at every holder, which keeps the
+    // holder alive for that moment.
+    let _device = dinkster_hal::device_test_guard();
     fn weights(bytes: usize) -> Arc<dyn dinkster_hal::HostWeightOwner> {
         let host = dinkster_nn::shared_host::SharedHostWeights::new(&[bytes]);
         let buffer = dinkster_hal::PinnedHostBuffer::alloc_huge_unpinned(bytes).unwrap();
@@ -1930,83 +2014,6 @@ fn host_snapshot_counts_shared_checkpoint_once_and_drops_expired_factors() {
     assert_eq!(snapshot(), [4 << 20, 2 << 20]);
     drop(factors);
     assert_eq!(snapshot(), [4 << 20, 0]);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_host_weights_hold(
-    owners: *const *const DkWeightOwners, count: usize, bytes: &mut usize,
-) -> *mut dinkster_hal::HostWeightHold {
-    let mut hold = Box::<dinkster_hal::HostWeightHold>::default();
-    *bytes = 0;
-    for &group in std::slice::from_raw_parts(owners, count) {
-        for owner in (*group).0.iter().filter_map(std::sync::Weak::upgrade) {
-            *bytes += hold.protect(&owner);
-        }
-    }
-    Box::into_raw(hold)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_host_weights_release(hold: *mut dinkster_hal::HostWeightHold) {
-    drop(Box::from_raw(hold));
-}
-
-/// Capacity of shared host weights before any backend is created.
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_host_layout(checkpoint: *const c_char, encoder: bool, layout: &mut [usize; 4]) -> usize {
-    let result = cstr_to_str(checkpoint).and_then(|path| {
-        let (base, projections, block, blocks, scratch) = if encoder {
-            let (base, blocks, scratch) = Qwen3VlEncoder::host_weight_capacity(Path::new(path))?;
-            (base, 0, 0, blocks, scratch)
-        } else {
-            MiniMaxH3Model::host_weight_capacity(Path::new(path))?
-        };
-        *layout = [projections, block, blocks, scratch];
-        Ok(base)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_backend_set_host_staging(h: &DkBackendHandle, bytes: usize, cache: usize) {
-    h.backend.set_host_staging_bytes(bytes, cache);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_missing_row_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
-    hold.missing_row_bytes
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_projection_bytes(hold: &dinkster_models::minimax_h3::H3ScheduleHold) -> usize {
-    hold.projection_bytes
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_hold_schedule(
-    owners: *const DkWeightOwners, steps: usize, sampler: *const c_char,
-    base: usize, projections: usize, request: &mut usize,
-) -> *mut dinkster_models::minimax_h3::H3ScheduleHold {
-    let live = owners.as_ref().into_iter().flat_map(|group| group.0.iter()).filter_map(std::sync::Weak::upgrade);
-    match cstr_to_str(sampler).and_then(dinkster_samplers::SamplerKind::from_name)
-        .and_then(|kind| dinkster_models::minimax_h3::H3ScheduleHold::reserve(live, steps, kind, base, projections)) {
-        Ok((hold, bytes)) => {
-            *request = bytes;
-            Box::into_raw(Box::new(hold))
-        }
-        Err(err) => {
-            set_err(&err);
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_release_schedule(hold: *mut dinkster_models::minimax_h3::H3ScheduleHold) {
-    drop(Box::from_raw(hold));
 }
 
 /// Writes a JSON capacity estimate without opening a backend. The input and output
@@ -2132,6 +2139,10 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
+    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
+        set_err(&e);
+        return -1;
+    }
     dk_llm_generate_with_penalties(
         h, prompt_ids_ptr, prompt_len, max_new_tokens, do_sample, temperature, top_k, top_p,
         seed, out_gen_ids_ptr, out_metrics_f64_8, 0.0, 1.0, 0.0,
@@ -2157,6 +2168,7 @@ pub unsafe extern "C" fn dk_llm_generate_with_penalties(
     presence_penalty: f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
             bail!("Null pointer passed to dk_llm_generate");
         }
@@ -2217,7 +2229,7 @@ pub unsafe extern "C" fn dk_unet_engine_create(
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*backend_h).backend);
+        let backend = Arc::clone(ungranted_backend(backend_h)?);
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = ConvUNetEngine::load(&backend, ckpt)?;
         Ok(DkUnetEngineHandle {
@@ -2273,6 +2285,8 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
     closed_loop: i32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        // The motion module loads onto the UNet's backend without a grant.
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
         }
@@ -2351,6 +2365,7 @@ pub unsafe extern "C" fn dk_unet_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2402,24 +2417,34 @@ pub unsafe extern "C" fn dk_vae_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkVaeEngineHandle {
-    let res = (|| -> Result<DkVaeEngineHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
-        }
-        let backend = Arc::clone(&(*backend_h).backend);
-        let ckpt = cstr_to_str(ckpt_path)?;
-        let engine = AutoencoderKlEngine::load(&backend, ckpt)?;
-        Ok(DkVaeEngineHandle {
-            backend,
-            engine,
-            ext_in_ev: GpuEvent::new()?,
-            ext_out_ev: GpuEvent::new()?,
-        })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
+    into_handle(
+        ungranted_backend(backend_h)
+            .and_then(|backend| load_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
+    )
+}
+
+fn load_vae(backend: &Arc<CudaBackend>, ckpt: &str, keep: Keep) -> Result<DkVaeEngineHandle> {
+    let engine = AutoencoderKlEngine::load(backend, ckpt)?;
+    Ok(DkVaeEngineHandle {
+        backend: Arc::clone(backend),
+        ext_in_ev: GpuEvent::new()?,
+        ext_out_ev: GpuEvent::new()?,
+        shape: KlShape {
+            z_channels: engine.z_channels(),
+            out_channels: engine.out_channels(),
+            spatial_scale: engine.external_spatial_scale(),
+            patchified_latents: engine.has_patchified_bn(),
+        },
+        execution: keep.hold(engine),
+    })
+}
+
+/// Boxes a loaded handle for the caller, or records the error and returns null.
+fn into_handle<T>(loaded: Result<T>) -> *mut T {
+    match loaded {
+        Ok(handle) => Box::into_raw(Box::new(handle)),
+        Err(error) => {
+            set_err(&error);
             std::ptr::null_mut()
         }
     }
@@ -2437,7 +2462,7 @@ pub unsafe extern "C" fn dk_vae_z_channels(h: *const DkVaeEngineHandle) -> usize
     if h.is_null() {
         return 0;
     }
-    (*h).engine.z_channels()
+    (*h).shape.z_channels
 }
 
 #[no_mangle]
@@ -2460,11 +2485,14 @@ pub unsafe extern "C" fn dk_vae_decode_device(
         let z_dt = dtype_from_ffi_code(z_dtype_code)?;
         let out_dt = dtype_from_ffi_code(out_dtype_code)?;
         let handle = &mut *h;
+        let (_running, engine) =
+            handle.execution.run_within(|path| WeightSpec::AutoencoderKlDecoder {
+                path,
+                latent: [n, h_lat, w_lat],
+            })?;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
-        handle
-            .engine
-            .decode_device(z_dev_ptr, z_dt, out_dev_ptr, out_dt, n, h_lat, w_lat)?;
+        engine.decode_device(z_dev_ptr, z_dt, out_dev_ptr, out_dt, n, h_lat, w_lat)?;
         sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
@@ -2490,8 +2518,11 @@ pub unsafe extern "C" fn dk_vae_encode_host_f32(
         if h.is_null() || img_nchw_ptr.is_null() || out_lat_ptr.is_null() {
             bail!("Null pointer passed to dk_vae_encode_host_f32");
         }
+        let engine = (*h).execution.run_ungranted_for(
+            "This VAE was declared as a decoder, which a managed call cannot encode with",
+        )?;
         let img = std::slice::from_raw_parts(img_nchw_ptr, n * 3 * h_img * w_img);
-        let lat = (*h).engine.encode_nchw_f32(img, n, h_img, w_img)?;
+        let lat = engine.encode_nchw_f32(img, n, h_img, w_img)?;
         std::ptr::copy_nonoverlapping(lat.as_ptr(), out_lat_ptr, lat.len());
         Ok(())
     })();
@@ -2517,7 +2548,7 @@ pub unsafe extern "C" fn dk_flux_engine_create(
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*backend_h).backend);
+        let backend = Arc::clone(ungranted_backend(backend_h)?);
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = FluxEngine::load(&backend, ckpt)?;
         Ok(DkFluxEngineHandle {
@@ -2572,6 +2603,7 @@ pub unsafe extern "C" fn dk_flux_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2631,7 +2663,7 @@ pub unsafe extern "C" fn dk_wan_engine_create(
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*backend_h).backend);
+        let backend = Arc::clone(ungranted_backend(backend_h)?);
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = WanEngine::load(&backend, ckpt)?;
         Ok(DkWanEngineHandle {
@@ -2688,6 +2720,7 @@ pub unsafe extern "C" fn dk_wan_forward_device(
     cuda_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev_ptr.is_null()
             || timesteps_ptr.is_null()
@@ -2756,6 +2789,8 @@ macro_rules! impl_common_hooks_and_park_ffi {
             out_matched_sites: *mut usize,
         ) -> i32 {
             let res = (|| -> Result<()> {
+                // The adapters load onto the engine's backend without a grant.
+                ensure_no_managed_call(Ungranted::Load)?;
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
@@ -2910,6 +2945,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             out_mapped_bytes: *mut usize,
         ) -> i32 {
             let res = (|| -> Result<()> {
+                ensure_no_managed_call(Ungranted::Call)?;
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
@@ -2981,6 +3017,8 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
     out_matched_sites: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        // The adapters load onto the engine's backend without a grant.
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null engine handle");
         }
@@ -3005,6 +3043,8 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_clear_static_lora_merge(h: *mut DkH3EngineHandle) -> i32 {
     let res = (|| -> Result<()> {
+        // The engine reads its weights back from its checkpoint, without a grant.
+        ensure_no_managed_call(Ungranted::Load)?;
         if h.is_null() {
             bail!("Null engine handle");
         }
@@ -3086,9 +3126,11 @@ pub struct DkMgpuFluxHandle {
     pub window_layers: Vec<WindowPlanLayer>,
 }
 
+/// A diffusion engine and the window plan of its next forward. The engine is kept in
+/// `execution`, which lends it to a call the handle's kind allows and to no other.
 pub struct DkDiffusionHandle {
-    pub engine: UniversalMultiGpuEngine,
     pub window_layers: Vec<WindowPlanLayer>,
+    pub(crate) execution: managed::Execution<UniversalMultiGpuEngine>,
 }
 
 pub type DkMgpuWanHandle = DkDiffusionHandle;
@@ -3132,6 +3174,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
     max_prefill_len: usize,
 ) -> *mut DkMgpuLlmHandle {
     let res = (|| -> Result<DkMgpuLlmHandle> {
+        ensure_no_managed_call(Ungranted::Load)?;
         let mode_s = if mode_cstr.is_null() {
             "tp"
         } else {
@@ -3184,6 +3227,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_generate(
     out_metrics_f64: *mut f64, // [6]: [prefill_ms, decode_ms, total_ms, prefill_tps, decode_tps, eff_gbps]
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_ids_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_llm_generate");
         }
@@ -3231,8 +3275,8 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
-    flux_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path)
+    flux_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
+        FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 
@@ -3316,6 +3360,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_flux_forward_f32");
         }
@@ -3386,8 +3431,8 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
-    wan_handle(cstr_to_str(ckpt_path).and_then(|path| {
-        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, path)
+    wan_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
+        UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
 }
 
@@ -3415,8 +3460,8 @@ fn diffusion_handle(
             bail!("Expected a {family:?} checkpoint");
         }
         Ok(DkDiffusionHandle {
-            engine,
             window_layers: Vec::new(),
+            execution: managed::Execution::ungranted(engine),
         })
     });
     match res {
@@ -3484,7 +3529,17 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
+        // The handle lends its engine to a call that carries no grant, and asks once
+        // whether such a call may start, before any other argument is read. With no
+        // handle the call is asked about here.
+        let engine = match h.as_mut() {
+            Some(handle) => &*handle.execution.run_ungranted()?,
+            None => {
+                ensure_no_managed_call(Ungranted::Call)?;
+                bail!("Null pointer in dk_mgpu_wan_forward_f32");
+            }
+        };
+        if x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_mgpu_wan_forward_f32");
         }
         let mode_s = if mode_cstr.is_null() {
@@ -3494,7 +3549,6 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
         };
         let x = std::slice::from_raw_parts(x_ptr, x_len);
         let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
-        let engine = &(*h).engine;
         let mode = MultiGpuDiffusionMode::parse(mode_s)?;
         // Keep each prompt's BF16 projection shapes stable. Combining rows changes
         // rounding through the transformer, even with identical text in both lanes.
@@ -3688,7 +3742,7 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
         }
         let ckpt = cstr_to_str(ckpt_path)?;
         let lat = std::slice::from_raw_parts(latent_chw_ptr, latent_len);
-        let dec = decode_minimax_image_vae(&(*backend_h).backend, ckpt, lat, lat_h, lat_w)?;
+        let dec = decode_minimax_image_vae(ungranted_backend(backend_h)?, ckpt, lat, lat_h, lat_w)?;
         if dec.frames.len() != out_rgb_len {
             bail!(
                 "dk_minimax_image_vae_decode_f32 output len {} != expected {out_rgb_len}",
@@ -3707,12 +3761,45 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
     }
 }
 
-pub struct DkQwen3VlEncoderHandle {
-    pub engine: Qwen3VlEncoder,
-    backend: Arc<CudaBackend>,
-    ckpt: String,
+/// A Qwen3-VL encoder with its vision tower.
+pub(crate) struct Qwen3Vl {
+    engine: Qwen3VlEncoder,
     /// Loaded by the first prompt with images.
     vision: Option<Qwen3VlVisionTower>,
+}
+
+impl AtRest for Qwen3Vl {
+    fn mapped_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+            + self.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.engine.host_weight_owners()
+    }
+
+    fn part_weight_owners(&self) -> Option<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        self.vision.as_ref().map(Qwen3VlVisionTower::host_weight_owners)
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked() && self.vision.as_ref().map_or(true, ParkableStage::is_parked)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        let mut freed = self.engine.park_to_host()?;
+        if let Some(tower) = &mut self.vision {
+            freed += tower.park_to_host()?;
+        }
+        Ok(freed)
+    }
+}
+
+pub struct DkQwen3VlEncoderHandle {
+    backend: Arc<CudaBackend>,
+    ckpt: String,
+    hidden_size: usize,
+    pub(crate) execution: managed::Execution<Qwen3Vl>,
 }
 
 pub struct DkQwen3VlPrefixHandle {
@@ -3724,26 +3811,24 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkQwen3VlEncoderHandle {
-    let res = (|| -> Result<DkQwen3VlEncoderHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
-        }
-        let ckpt = cstr_to_str(ckpt_path)?;
-        let engine = Qwen3VlEncoder::load(&(*backend_h).backend, ckpt)?;
-        Ok(DkQwen3VlEncoderHandle {
-            engine,
-            backend: Arc::clone(&(*backend_h).backend),
-            ckpt: ckpt.to_string(),
-            vision: None,
-        })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
-            std::ptr::null_mut()
-        }
-    }
+    into_handle(
+        ungranted_backend(backend_h)
+            .and_then(|backend| load_qwen3vl(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
+    )
+}
+
+fn load_qwen3vl(
+    backend: &Arc<CudaBackend>,
+    ckpt: &str,
+    keep: Keep,
+) -> Result<DkQwen3VlEncoderHandle> {
+    let engine = Qwen3VlEncoder::load(backend, ckpt)?;
+    Ok(DkQwen3VlEncoderHandle {
+        backend: Arc::clone(backend),
+        ckpt: ckpt.to_string(),
+        hidden_size: engine.arch().hidden_size,
+        execution: keep.hold(Qwen3Vl { engine, vision: None }),
+    })
 }
 
 #[no_mangle]
@@ -3758,7 +3843,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_hidden_size(h: *const DkQwen3VlEncod
     if h.is_null() {
         return 0;
     }
-    (*h).engine.arch().hidden_size
+    (*h).hidden_size
 }
 
 #[no_mangle]
@@ -3780,7 +3865,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
         }
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
-        let enc = (*h).engine.encode(ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let enc = model.engine.encode(ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode output len {} != expected {out_len}",
@@ -3831,16 +3917,18 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
             bail!("Null pointer in dk_qwen3vl_encoder_encode_images");
         }
         let handle = &mut *h;
+        let (_running, model) =
+            handle.execution.run_vision_tower(&handle.ckpt, &handle.backend)?;
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let index = std::slice::from_raw_parts(image_index_ptr, num_images);
         let grid_h = std::slice::from_raw_parts(grid_h_ptr, num_images);
         let grid_w = std::slice::from_raw_parts(grid_w_ptr, num_images);
         let patches = std::slice::from_raw_parts(patches_ptr, patches_len);
-        if handle.vision.is_none() {
-            handle.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
+        if model.vision.is_none() {
+            model.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
         }
-        let Some(tower) = handle.vision.as_mut() else {
+        let Some(tower) = model.vision.as_mut() else {
             bail!("{} has no vision tower, so it cannot encode a prompt with images", handle.ckpt);
         };
         let mut spans = Vec::with_capacity(num_images);
@@ -3863,7 +3951,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
         if at != patches.len() {
             bail!("dk_qwen3vl_encoder_encode_images was given more patch values than its grids need");
         }
-        let enc = handle.engine.encode_with_vision(ids, tags, &spans)?;
+        let enc = model.engine.encode_with_vision(ids, tags, &spans)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_images output len {} != expected {out_len}",
@@ -3895,7 +3983,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
         }
         let ids = std::slice::from_raw_parts(prefix_ids_ptr, prefix_len);
         let tags = std::slice::from_raw_parts(prefix_tags_ptr, prefix_len);
-        let cache = (*h).engine.cache_prefix(ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let cache = model.engine.cache_prefix(ids, tags)?;
         Ok(DkQwen3VlPrefixHandle { cache })
     })();
     match res {
@@ -3935,9 +4024,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
         }
         let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
         let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
-        let enc = (*h)
-            .engine
-            .encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
+        let (_running, model) = (*h).execution.run()?;
+        let enc = model.engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_prefix output len {} != expected {out_len}",
@@ -3965,10 +4053,7 @@ pub unsafe extern "C" fn dk_qwen3vl_park_to_host(
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
         }
-        let mut freed = (*h).engine.park_to_host()?;
-        if let Some(tower) = (*h).vision.as_mut() {
-            freed += tower.park_to_host()?;
-        }
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -3993,7 +4078,9 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
         }
-        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        // Returning weights to the device takes model memory, so it needs the grant.
+        let (_running, model) = (*h).execution.run()?;
+        let mapped = model.engine.resume_on_gpu(headroom_bytes)?;
         if !out_mapped_bytes.is_null() {
             *out_mapped_bytes = mapped;
         }
@@ -4013,34 +4100,12 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
 // ============================================================================
 
 pub struct DkMiniMaxAudioVaeHandle {
-    pub decoder: MiniMaxAudioVaeDecoder,
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_decode_host_layout(
-    path: *const c_char, video: bool, steps: usize, height: usize, width: usize, layout: &mut [usize; 3],
-) -> usize {
-    let result = cstr_to_str(path).and_then(|path| {
-        let (total, blocks, scratch, staging) = if video {
-            MiniMaxVideoVaeDecoder::host_weight_capacity(Path::new(path), steps, height, width)?
-        } else {
-            let (total, blocks, scratch) = MiniMaxAudioVaeDecoder::host_weight_capacity(Path::new(path))?;
-            // Input copy, permuted latent, planar download, interleaved result and caller output.
-            (total, blocks, scratch, steps * 2 * (2 * 32 + 3 * 800) * 4)
-        };
-        *layout = [blocks, scratch, staging];
-        Ok(total)
-    });
-    result.unwrap_or_else(|err| {
-        set_err(&err);
-        0
-    })
+    pub(crate) execution: managed::Execution<MiniMaxAudioVaeDecoder>,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_audio_weight_owners(h: &DkMiniMaxAudioVaeHandle) -> *mut DkWeightOwners {
-    let owners = h.decoder.host_weight_owners();
-    Box::into_raw(Box::new(DkWeightOwners(owners.iter().map(Arc::downgrade).collect())))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
@@ -4048,21 +4113,19 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxAudioVaeHandle {
-    let res = (|| -> Result<DkMiniMaxAudioVaeHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
-        }
-        let ckpt = cstr_to_str(ckpt_path)?;
-        let decoder = MiniMaxAudioVaeDecoder::load(&(*backend_h).backend, ckpt)?;
-        Ok(DkMiniMaxAudioVaeHandle { decoder })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
-            std::ptr::null_mut()
-        }
-    }
+    into_handle(
+        ungranted_backend(backend_h)
+            .and_then(|backend| load_audio_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
+    )
+}
+
+fn load_audio_vae(
+    backend: &Arc<CudaBackend>,
+    ckpt: &str,
+    keep: Keep,
+) -> Result<DkMiniMaxAudioVaeHandle> {
+    let decoder = MiniMaxAudioVaeDecoder::load(backend, ckpt)?;
+    Ok(DkMiniMaxAudioVaeHandle { execution: keep.hold(decoder) })
 }
 
 #[no_mangle]
@@ -4090,7 +4153,10 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
             bail!("dk_minimax_audio_vae_decode_f32 latent len {latent_len} != 64 * {t_aud}");
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
-        let dec = (*h).decoder.decode(latent, t_aud)?;
+        let (_running, decoder) = (*h)
+            .execution
+            .run_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
+        let dec = decoder.decode(latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
                 "dk_minimax_audio_vae_decode_f32 output len {} != expected {out_len}",
@@ -4114,7 +4180,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.mapped_vmm_bytes()
+    (*h).execution.at_rest().mapped_bytes()
 }
 
 #[no_mangle]
@@ -4122,7 +4188,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_is_parked(h: *const DkMiniMaxAudio
     if h.is_null() {
         return 0;
     }
-    i32::from((*h).decoder.is_parked())
+    i32::from((*h).execution.at_rest().is_parked())
 }
 
 #[no_mangle]
@@ -4134,7 +4200,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxAudioVaeHandle");
         }
-        let freed = (*h).decoder.park_to_host()?;
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -4153,32 +4219,54 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
 // MiniMax-H3 video VAE decoder C-ABI
 // ============================================================================
 
-pub struct DkMiniMaxVideoVaeHandle {
+/// The decoder and the frame encoder of one MiniMax H3 video VAE checkpoint: the one
+/// its load asked for, and the frame encoder once a call has encoded with it.
+pub(crate) struct H3VideoVae {
     decoder: Option<MiniMaxVideoVaeDecoder>,
-    backend: Arc<CudaBackend>,
-    ckpt: String,
     encoder: Option<MiniMaxVideoVaeFrameEncoder>,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dk_h3_frame_host_layout(path: *const c_char, block: &mut usize) -> usize {
-    match cstr_to_str(path).and_then(|p| MiniMaxVideoVaeFrameEncoder::host_weight_capacity(Path::new(p))) {
-        Ok((total, bytes)) => {
-            *block = bytes;
-            total
-        }
-        Err(e) => {
-            set_err(&e);
-            0
-        }
+impl AtRest for H3VideoVae {
+    fn mapped_bytes(&self) -> usize {
+        self.decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
+            + self.encoder.as_ref().map_or(0, MiniMaxVideoVaeFrameEncoder::mapped_vmm_bytes)
     }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let encoder = self.encoder.iter().flat_map(|encoder| encoder.host_weight_owners());
+        encoder
+            .chain(self.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()))
+            .collect()
+    }
+
+    fn is_parked(&self) -> bool {
+        self.decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
+            && self.encoder.as_ref().map_or(true, MiniMaxVideoVaeFrameEncoder::is_parked)
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        let mut freed = 0;
+        if let Some(decoder) = &mut self.decoder {
+            freed += decoder.park_to_host()?;
+        }
+        if let Some(encoder) = &mut self.encoder {
+            freed += encoder.park_to_host()?;
+        }
+        Ok(freed)
+    }
+}
+
+pub struct DkMiniMaxVideoVaeHandle {
+    backend: Arc<CudaBackend>,
+    ckpt: String,
+    /// How the decoder shapes what it decodes, on a handle that has one.
+    decoded: Option<DecodedShape>,
+    pub(crate) execution: managed::Execution<H3VideoVae>,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_frame_weight_owners(h: &DkMiniMaxVideoVaeHandle) -> *mut DkWeightOwners {
-    let owners = h.encoder.iter().flat_map(|encoder| encoder.host_weight_owners())
-        .chain(h.decoder.iter().flat_map(|decoder| decoder.host_weight_owners()));
-    Box::into_raw(Box::new(DkWeightOwners(owners.map(|owner| Arc::downgrade(&owner)).collect())))
+    weight_owners(h.execution.at_rest().host_weight_owners())
 }
 
 #[no_mangle]
@@ -4202,26 +4290,30 @@ unsafe fn video_vae_handle(
     ckpt_path: *const c_char,
     encode_only: bool,
 ) -> *mut DkMiniMaxVideoVaeHandle {
-    let res = (|| -> Result<DkMiniMaxVideoVaeHandle> {
-        if backend_h.is_null() {
-            bail!("Null DkBackendHandle");
-        }
-        let ckpt = cstr_to_str(ckpt_path)?;
-        let backend = &(*backend_h).backend;
-        Ok(DkMiniMaxVideoVaeHandle {
-            decoder: (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?,
-            backend: Arc::clone(backend),
-            ckpt: ckpt.to_string(),
-            encoder: encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?,
-        })
-    })();
-    match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            set_err(&e);
-            std::ptr::null_mut()
-        }
-    }
+    into_handle(
+        ungranted_backend(backend_h)
+            .and_then(|backend| {
+                load_video_vae(backend, cstr_to_str(ckpt_path)?, encode_only, Keep::Ungranted)
+            }),
+    )
+}
+
+fn load_video_vae(
+    backend: &Arc<CudaBackend>,
+    ckpt: &str,
+    encode_only: bool,
+    keep: Keep,
+) -> Result<DkMiniMaxVideoVaeHandle> {
+    let decoder =
+        (!encode_only).then(|| MiniMaxVideoVaeDecoder::load(backend, ckpt)).transpose()?;
+    let encoder =
+        encode_only.then(|| MiniMaxVideoVaeFrameEncoder::load(backend, ckpt)).transpose()?;
+    Ok(DkMiniMaxVideoVaeHandle {
+        backend: Arc::clone(backend),
+        ckpt: ckpt.to_string(),
+        decoded: decoder.as_ref().map(MiniMaxVideoVaeDecoder::decoded_shape),
+        execution: keep.hold(H3VideoVae { decoder, encoder }),
+    })
 }
 
 #[no_mangle]
@@ -4244,8 +4336,8 @@ pub unsafe extern "C" fn dk_minimax_video_vae_output_shape(
     if h.is_null() || out_shape5.is_null() {
         return -1;
     }
-    let Some(decoder) = (*h).decoder.as_ref() else { return -1 };
-    let shape = decoder.output_shape(t_lat, h_lat, w_lat);
+    let Some(decoded) = (*h).decoded else { return -1 };
+    let shape = decoded.of(t_lat, h_lat, w_lat);
     std::ptr::copy_nonoverlapping(shape.as_ptr(), out_shape5, 5);
     0
 }
@@ -4267,7 +4359,11 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
-        (*h).decoder.as_mut().context("Frame encoder cannot decode video")?
+        let (_running, model) = (*h).execution.run_within(|path| WeightSpec::H3VideoDecoder {
+            path,
+            latent: [t_lat, h_lat, w_lat],
+        })?;
+        model.decoder.as_mut().context("Frame encoder cannot decode video")?
             .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();
@@ -4285,11 +4381,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniM
     if h.is_null() {
         return 0;
     }
-    (*h).decoder.as_ref().map_or(0, MiniMaxVideoVaeDecoder::mapped_vmm_bytes)
-        + (*h)
-            .encoder
-            .as_ref()
-            .map_or(0, MiniMaxVideoVaeFrameEncoder::mapped_vmm_bytes)
+    (*h).execution.at_rest().mapped_bytes()
 }
 
 /// Encodes one frame `[3, height, width]` with values in `[-1, 1]` to its normalized latent
@@ -4303,20 +4395,40 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_frame_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    dk_minimax_video_vae_encode_f32(h, pixels_ptr, 1, height, width, out_ptr, out_len)
+}
+
+/// Encodes contiguous `[frames,3,height,width]` pixels in `[-1,1]`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
+    h: *mut DkMiniMaxVideoVaeHandle,
+    pixels_ptr: *const f32,
+    frames: usize,
+    height: usize,
+    width: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
     let res = (|| -> Result<()> {
         if h.is_null() || pixels_ptr.is_null() || out_ptr.is_null() {
-            bail!("Null pointer in dk_minimax_video_vae_encode_frame_f32");
+            bail!("Null pointer in dk_minimax_video_vae_encode_f32");
         }
         let handle = &mut *h;
-        if handle.encoder.is_none() {
-            handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
+        let (_running, model) =
+            handle.execution.run_frame_encoder(&handle.ckpt, &handle.backend)?;
+        if model.encoder.is_none() {
+            model.encoder =
+                Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
         }
-        let encoder = handle.encoder.as_mut().unwrap();
-        let pixels = std::slice::from_raw_parts(pixels_ptr, 3 * height * width);
-        let latent = encoder.encode_frame(pixels, height, width)?;
+        let encoder = model.encoder.as_mut().unwrap();
+        let len = frames.checked_mul(3).and_then(|n| n.checked_mul(height))
+            .and_then(|n| n.checked_mul(width)).filter(|&n| n <= isize::MAX as usize / 4)
+            .context("Invalid MiniMax video dimensions")?;
+        let pixels = std::slice::from_raw_parts(pixels_ptr, len);
+        let latent = encoder.encode_video(pixels, frames, height, width)?;
         if latent.len() != out_len {
             bail!(
-                "dk_minimax_video_vae_encode_frame_f32 output len {} != expected {out_len}",
+                "dk_minimax_video_vae_encode_f32 output len {} != expected {out_len}",
                 latent.len()
             );
         }
@@ -4337,13 +4449,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideo
     if h.is_null() {
         return 0;
     }
-    i32::from(
-        (*h).decoder.as_ref().map_or(true, MiniMaxVideoVaeDecoder::is_parked)
-            && (*h)
-                .encoder
-                .as_ref()
-                .map_or(true, MiniMaxVideoVaeFrameEncoder::is_parked),
-    )
+    i32::from((*h).execution.at_rest().is_parked())
 }
 
 #[no_mangle]
@@ -4355,13 +4461,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
         }
-        let mut freed = 0;
-        if let Some(decoder) = (*h).decoder.as_mut() {
-            freed += decoder.park_to_host()?;
-        }
-        if let Some(encoder) = (*h).encoder.as_mut() {
-            freed += encoder.park_to_host()?;
-        }
+        let freed = (*h).execution.at_rest_mut().park()?;
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -4418,7 +4518,7 @@ pub unsafe extern "C" fn dk_nextdit_engine_create(
         if bh.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*bh).backend);
+        let backend = Arc::clone(ungranted_backend(bh)?);
         let engine = NextDiTEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
         let ext_in_ev = GpuEvent::new_on(&backend)?;
         let ext_out_ev = GpuEvent::new_on(&backend)?;
@@ -4464,6 +4564,7 @@ pub unsafe extern "C" fn dk_nextdit_forward_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev.is_null()
             || timesteps_ptr.is_null()
@@ -4534,6 +4635,7 @@ pub unsafe extern "C" fn dk_nextdit_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkNextDiTEngineHandle");
         }
@@ -4561,7 +4663,7 @@ pub unsafe extern "C" fn dk_qwen_image_engine_create(
         if bh.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*bh).backend);
+        let backend = Arc::clone(ungranted_backend(bh)?);
         let engine = QwenImageEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
         let ext_in_ev = GpuEvent::new_on(&backend)?;
         let ext_out_ev = GpuEvent::new_on(&backend)?;
@@ -4605,6 +4707,7 @@ pub unsafe extern "C" fn dk_qwen_image_forward_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || x_dev.is_null()
             || timesteps_ptr.is_null()
@@ -4673,6 +4776,7 @@ pub unsafe extern "C" fn dk_qwen_image_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkQwenImageEngineHandle");
         }
@@ -4700,7 +4804,7 @@ pub unsafe extern "C" fn dk_wan_vae_engine_create(
         if bh.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let backend = Arc::clone(&(*bh).backend);
+        let backend = Arc::clone(ungranted_backend(bh)?);
         let engine = WanVaeEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
         let ext_in_ev = GpuEvent::new_on(&backend)?;
         let ext_out_ev = GpuEvent::new_on(&backend)?;
@@ -4759,6 +4863,7 @@ pub unsafe extern "C" fn dk_wan_vae_decode_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || z_dev.is_null() || out_dev.is_null() {
             bail!("Null pointer in dk_wan_vae_decode_device");
         }
@@ -4795,6 +4900,7 @@ pub unsafe extern "C" fn dk_wan_vae_encode_device(
     caller_stream: *mut c_void,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_dev.is_null() || out_mu_dev.is_null() {
             bail!("Null pointer in dk_wan_vae_encode_device");
         }
@@ -4848,6 +4954,7 @@ pub unsafe extern "C" fn dk_wan_vae_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkWanVaeEngineHandle");
         }
@@ -4875,7 +4982,7 @@ pub unsafe extern "C" fn dk_clip_text_engine_create(
         if bh.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let engine = ClipTextEngine::load(&(*bh).backend, cstr_to_str(ckpt_path)?)?;
+        let engine = ClipTextEngine::load(ungranted_backend(bh)?, cstr_to_str(ckpt_path)?)?;
         Ok(DkClipTextEngineHandle { engine })
     })();
     match res {
@@ -4924,6 +5031,7 @@ pub unsafe extern "C" fn dk_clip_text_encode_ids(
     out_proj_pooled_f32: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() {
             bail!("Null pointer in dk_clip_text_encode_ids");
         }
@@ -4997,6 +5105,7 @@ pub unsafe extern "C" fn dk_clip_text_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkClipTextEngineHandle");
         }
@@ -5024,7 +5133,7 @@ pub unsafe extern "C" fn dk_t5_encoder_create(
         if bh.is_null() {
             bail!("Null DkBackendHandle");
         }
-        let engine = T5EncoderEngine::open(&(*bh).backend, cstr_to_str(ckpt_path)?)?;
+        let engine = T5EncoderEngine::open(ungranted_backend(bh)?, cstr_to_str(ckpt_path)?)?;
         Ok(DkT5EncoderEngineHandle { engine })
     })();
     match res {
@@ -5070,6 +5179,7 @@ pub unsafe extern "C" fn dk_t5_encoder_encode_ids(
     out_hidden_f32: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() || out_hidden_f32.is_null() {
             bail!("Null pointer in dk_t5_encoder_encode_ids");
         }
@@ -5122,6 +5232,7 @@ pub unsafe extern "C" fn dk_t5_encoder_resume_on_gpu(
     out_mapped_bytes: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
             bail!("Null DkT5EncoderEngineHandle");
         }
@@ -5384,11 +5495,13 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them or 12 when `len` allows:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them, or up to 15 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events, [11]=headroom_bytes`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes, [12]=required_host_bytes,`
+/// `[13]=paged_out_host_bytes, [14]=os_commit_avail_bytes` (`usize::MAX` where the system
+/// sets no commit limit).
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -5409,6 +5522,15 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[10] = st.tier2_reload_events;
     if len >= 12 {
         *out_stats.add(11) = st.headroom_bytes;
+    }
+    if len >= 13 {
+        *out_stats.add(12) = st.required_host_bytes;
+    }
+    if len >= 14 {
+        *out_stats.add(13) = st.paged_out_host_bytes;
+    }
+    if len >= 15 {
+        *out_stats.add(14) = st.os_commit_avail_bytes;
     }
     0
 }
@@ -5494,7 +5616,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let enc = (*h).engine.encode_with_context(&mut ctx, ids, tags)?;
+        let (_running, model) = (*h).execution.run_shared()?;
+        let enc = model.engine.encode_with_context(&mut ctx, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_ctx output len {} != expected {out_len}",
@@ -5522,6 +5645,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_with_ctx(
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || ctx_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text_with_ctx");
         }
@@ -5567,6 +5691,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_with_ctx(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
             || ctx_h.is_null()
             || refined_bf16_ptr.is_null()
@@ -5707,7 +5832,10 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        let dec = (*h).decoder.decode_with_context(&mut ctx, latent, t_aud)?;
+        let (_running, decoder) = (*h)
+            .execution
+            .run_shared_within(|path| WeightSpec::H3AudioDecoder { path, steps: t_aud })?;
+        let dec = decoder.decode_with_context(&mut ctx, latent, t_aud)?;
         if dec.waveform.len() != out_len {
             bail!(
                 "dk_minimax_audio_vae_decode_f32_with_ctx output len {} != expected {out_len}",
@@ -5749,7 +5877,11 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
         let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
-        (*h).decoder.as_ref().context("Frame encoder cannot decode video")?
+        let (_running, model) = (*h).execution.run_shared_within(|path| WeightSpec::H3VideoDecoder {
+            path,
+            latent: [t_lat, h_lat, w_lat],
+        })?;
+        model.decoder.as_ref().context("Frame encoder cannot decode video")?
             .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();

@@ -1037,7 +1037,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1092,7 +1092,7 @@ impl Qwen3VlEncoder {
             layer_range: (0, num_layers),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1137,7 +1137,7 @@ impl Qwen3VlEncoder {
             layer_range: (start_layer, end_layer),
             f32_acts: keeps_f32_activations(backend, &specs, tp),
             specs,
-            streamer: streamer.for_single_pass(),
+            streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
@@ -1164,6 +1164,11 @@ impl Qwen3VlEncoder {
 
     pub fn num_resident_layers(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    /// Where the layers are now. The encoding does not depend on it.
+    pub fn weight_placement(&self) -> dinkster_nn::WeightPlacement {
+        self.streamer.placement()
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
@@ -3037,9 +3042,6 @@ impl ParkableStage for Qwen3VlEncoder {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         freed += self.ws.release()?;
         freed += self.streamer.park_to_pinned_host()?;

@@ -63,6 +63,54 @@ pub(crate) fn note_opened_backend_kind(kind: BackendKind) {
     bind_thread_backend_kind(kind);
 }
 
+/// What the calling thread is bound to: the kind of backend its calls go to, which may be
+/// none yet, and the driver context it is in as the CUDA layer built into this binary
+/// reads it, which may be none. Dropping this binds the thread as it was when this was
+/// made.
+///
+/// The driver context is whichever the thread is in, also one that another library in
+/// the process made and before any backend has been opened. When the driver cannot be
+/// asked, what the thread is in is not known, and its driver context is then left alone:
+/// not knowing is not taken for none.
+///
+/// For a caller that lends its thread to others, as the host memory pool does when it
+/// asks holders for memory. They bind the thread to backends of their own to wait for
+/// streams and to free what they hold, and a backend that goes on the thread binds it
+/// too. The caller is in the middle of work on another backend, on another device, or on
+/// none, and its next call that goes by the thread's binding must find it unchanged.
+///
+/// A driver loaded from a library binds threads to contexts of its own; of those only the
+/// kind is kept.
+pub struct ThreadBinding {
+    kind: u8,
+    #[cfg(dk_has_cuda_hal)]
+    device: Option<[*mut c_void; 2]>,
+    /// Put back on the thread it was read on.
+    _of_this_thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl ThreadBinding {
+    /// Reads the calling thread's binding, to put it back when the result is dropped.
+    pub fn keep() -> Self {
+        Self {
+            kind: TLS_BOUND_BACKEND.with(Cell::get),
+            #[cfg(dk_has_cuda_hal)]
+            device: cuda_ffi::thread_binding(),
+            _of_this_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ThreadBinding {
+    fn drop(&mut self) {
+        TLS_BOUND_BACKEND.with(|c| c.set(self.kind));
+        #[cfg(dk_has_cuda_hal)]
+        if let Some(device) = self.device {
+            cuda_ffi::restore_thread_binding(device);
+        }
+    }
+}
+
 /// Returns the `BackendKind` bound to the current OS thread in `O(1)` (`~0.3 ns` TLS read).
 /// If this thread has never bound a backend, inherits the most recently opened backend in this
 /// process (or `BackendRegistry::resolve_default_kind()` if none has been opened yet).
@@ -197,6 +245,8 @@ pub struct HalDriverVtable {
     pub host_free_pinned_sized: unsafe fn(ptr: *mut c_void, bytes: usize),
     pub host_alloc_huge_unpinned:
         unsafe fn(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32,
+    /// `0` once the pages are locked, and `HOST_PAGE_LOCK_OVER_QUOTA` when the driver's quota
+    /// of page-locked host memory has no room for them: no other failure answers that.
     pub host_register_pinned: unsafe fn(ptr: *mut c_void, mapped_bytes: usize) -> i32,
     pub host_free_huge: unsafe fn(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32),
     pub memcpy_h2d_staged: unsafe fn(
@@ -260,6 +310,22 @@ pub struct HalDriverVtable {
         dtype_code: i32,
         alpha: f32,
         beta: f32,
+    ) -> i32,
+    /// `gemm_float` for `m` rows of a product of `plan_m` rows, with that product's
+    /// algorithm. `-2`, having written nothing, when the backend cannot.
+    pub gemm_float_rows: unsafe fn(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+        plan_m: i64,
     ) -> i32,
     pub gemm_s8_s32: unsafe fn(
         ctx: *mut RawCudaCtx,
@@ -421,6 +487,7 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     graph_destroy: cpu_stubs::dk_graph_destroy,
     gemm_prewarm: cpu_stubs::dk_gemm_prewarm,
     gemm_float: cpu_stubs::dk_gemm_float,
+    gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
     gemm_s8_s32: cpu_stubs::dk_gemm_s8_s32,
     gemm_fp8_bf16: cpu_stubs::dk_gemm_fp8_bf16,
     gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -479,6 +546,7 @@ pub static CPU_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     event_sync: crate::cpu::event_sync,
     gemm_prewarm: crate::cpu::gemm_prewarm,
     gemm_float: crate::cpu::gemm_float,
+    gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
     capabilities: crate::cpu::capabilities,
     host_alloc_huge_unpinned: crate::cpu::host_alloc_huge_unpinned,
     host_free_huge: crate::cpu::host_free_huge,
@@ -500,6 +568,9 @@ mod cuda_ffi {
         fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
         fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
         fn dk_cuda_device_uuid(ctx: *mut RawCudaCtx, out: *mut u8) -> i32;
+        fn dk_cuda_wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize;
+        fn dk_cuda_thread_binding(out_current: *mut *mut c_void, out_bound: *mut *mut c_void) -> i32;
+        fn dk_cuda_restore_thread_binding(current: *mut c_void, bound: *mut c_void);
         fn dk_cuda_context_bytes(ctx: *mut RawCudaCtx, growth_only: i32) -> usize;
         fn dk_cuda_idle_context_bytes(ordinal: i32) -> usize;
         fn dk_cuda_process_vram_bytes(ordinal: i32) -> usize;
@@ -684,6 +755,20 @@ mod cuda_ffi {
             alpha: f32,
             beta: f32,
         ) -> i32;
+        fn dk_gemm_float_rows(
+            ctx: *mut RawCudaCtx,
+            a: *const c_void,
+            b: *const c_void,
+            bias: *const c_void,
+            c: *mut c_void,
+            m: i64,
+            n: i64,
+            k: i64,
+            dtype_code: i32,
+            alpha: f32,
+            beta: f32,
+            plan_m: i64,
+        ) -> i32;
         fn dk_gemm_s8_s32(
             ctx: *mut RawCudaCtx,
             a: *const i8,
@@ -797,6 +882,23 @@ mod cuda_ffi {
     unsafe fn w_gemm_float(ctx: *mut RawCudaCtx, a: *const c_void, b: *const c_void, bi: *const c_void, c: *mut c_void, m: i64, n: i64, k: i64, dt: i32, al: f32, be: f32) -> i32 {
         dk_gemm_float(ctx, a, b, bi, c, m, n, k, dt, al, be)
     }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn w_gemm_float_rows(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bi: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dt: i32,
+        al: f32,
+        be: f32,
+        pm: i64,
+    ) -> i32 {
+        dk_gemm_float_rows(ctx, a, b, bi, c, m, n, k, dt, al, be, pm)
+    }
     unsafe fn w_gemm_s8(ctx: *mut RawCudaCtx, a: *const i8, b: *const i8, c: *mut i32, m: i64, n: i64, k: i64) -> i32 { dk_gemm_s8_s32(ctx, a, b, c, m, n, k) }
     #[allow(clippy::too_many_arguments)]
     unsafe fn w_gemm_fp8(ctx: *mut RawCudaCtx, a: *const c_void, b: *const c_void, sa: *const f32, sb: *const f32, bi: *const c_void, c: *mut c_void, m: i64, n: i64, k: i64, al: f32, be: f32) -> i32 {
@@ -829,6 +931,24 @@ mod cuda_ffi {
             supports_fp8_matrix: true,
             supports_fp4_matrix: true,
         }
+    }
+
+    /// `dk_cuda_wddm_overcommit_bytes` for a context this vtable opened.
+    pub(super) unsafe fn wddm_overcommit_bytes(ctx: *mut RawCudaCtx) -> usize {
+        dk_cuda_wddm_overcommit_bytes(ctx)
+    }
+
+    /// `dk_cuda_thread_binding` for the calling thread: `None` when the driver did not say
+    /// what context the thread is in.
+    pub(super) fn thread_binding() -> Option<[*mut c_void; 2]> {
+        let mut binding = [std::ptr::null_mut(); 2];
+        let [current, bound] = &mut binding;
+        (unsafe { dk_cuda_thread_binding(current, bound) } != 0).then_some(binding)
+    }
+
+    /// `dk_cuda_restore_thread_binding`, on the thread `thread_binding` was read on.
+    pub(super) fn restore_thread_binding([current, bound]: [*mut c_void; 2]) {
+        unsafe { dk_cuda_restore_thread_binding(current, bound) };
     }
 
     pub static VTABLE: HalDriverVtable = HalDriverVtable {
@@ -893,6 +1013,7 @@ mod cuda_ffi {
         graph_destroy: w_graph_destroy,
         gemm_prewarm: w_gemm_prewarm,
         gemm_float: w_gemm_float,
+        gemm_float_rows: w_gemm_float_rows,
         gemm_s8_s32: w_gemm_s8,
         gemm_fp8_bf16: w_gemm_fp8,
         gemm_mxfp8_bf16: w_gemm_mxfp8,
@@ -1030,6 +1151,7 @@ mod rocm_vtable {
         graph_destroy: hal::dk_graph_destroy,
         gemm_prewarm: hal::dk_gemm_prewarm,
         gemm_float: hal::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: hal::dk_gemm_s8_s32,
         gemm_fp8_bf16: hal::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -1148,6 +1270,7 @@ mod xpu_vtable {
         graph_destroy: device::dk_graph_destroy,
         gemm_prewarm: gemm::dk_gemm_prewarm,
         gemm_float: gemm::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: gemm::dk_gemm_s8_s32,
         gemm_fp8_bf16: gemm::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -1556,6 +1679,7 @@ mod metal_ffi {
         graph_destroy: m_graph_destroy,
         gemm_prewarm: m_gemm_prewarm,
         gemm_float: m_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: m_gemm_s8,
         gemm_fp8_bf16: m_gemm_fp8,
         gemm_mxfp8_bf16: m_gemm_mxfp8,
@@ -1828,7 +1952,7 @@ mod vulkan_vtable {
             return -1;
         }
         let align = vulkan::pinned_align();
-        let mapped = bytes.max(4096).div_ceil(align) * align;
+        let mapped = crate::vulkan_host_huge_mapped_bytes(bytes);
         let Ok(layout) = Layout::from_size_align(mapped, align) else {
             return -1;
         };
@@ -2151,6 +2275,7 @@ mod vulkan_vtable {
         graph_destroy: vk_graph_destroy,
         gemm_prewarm: cpu_stubs::dk_gemm_prewarm,
         gemm_float: cpu_stubs::dk_gemm_float,
+        gemm_float_rows: cpu_stubs::dk_gemm_float_rows,
         gemm_s8_s32: cpu_stubs::dk_gemm_s8_s32,
         gemm_fp8_bf16: cpu_stubs::dk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
@@ -2465,6 +2590,21 @@ pub fn ensure_external_driver_loaded() {
             break;
         }
     });
+}
+
+/// What the CUDA layer built into this binary says holders on `ctx`'s device owe back
+/// (`dk_cuda_wddm_overcommit_bytes`), or `None` when `hal` is any other driver. A driver
+/// loaded from a library made the context itself, and other backends have no such reading.
+pub(crate) fn builtin_cuda_wddm_overcommit_bytes(
+    hal: &'static HalDriverVtable,
+    ctx: *mut RawCudaCtx,
+) -> Option<usize> {
+    #[cfg(dk_has_cuda_hal)]
+    if std::ptr::eq(hal, &cuda_ffi::VTABLE) {
+        return Some(unsafe { cuda_ffi::wddm_overcommit_bytes(ctx) });
+    }
+    let _ = (hal, ctx);
+    None
 }
 
 /// Returns the externally loaded `KernelVtable` pointer for `kind` when `expected_size` matches

@@ -7,7 +7,7 @@
 use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
-    multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, DType, VmmAllocation,
+    multigpu::MultiGpuCommClique, CudaBackend, DType, ManagedWorkspace, VmmAllocation,
 };
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
@@ -31,6 +31,7 @@ use dinkster_nn::{
     BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::SamplerKind;
 use half::bf16;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -209,6 +210,171 @@ fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
         }
     }
     bail!("Checkpoint does not match Flux MMDiT architecture (missing img_in / double_blocks.0)")
+}
+
+/// Packed bytes of the Flux weights outside the double and single blocks.
+fn stem_head_capacity(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    crate::stem_capacity(
+        st,
+        pfx,
+        &[
+            "img_in.",
+            "txt_norm.",
+            "txt_in.",
+            "distilled_guidance_layer.",
+            "time_in.",
+            "vector_in.",
+            "guidance_in.",
+            "double_stream_modulation_img.",
+            "double_stream_modulation_txt.",
+            "single_stream_modulation.",
+            "final_layer.",
+        ],
+    )
+}
+
+/// How many double and single blocks the checkpoint has.
+fn block_depths(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize)> {
+    let mut depth_double = 0usize;
+    while st.contains(&format!(
+        "{pfx}double_blocks.{depth_double}.img_attn.proj.weight"
+    )) {
+        depth_double += 1;
+    }
+    let mut depth_single = 0usize;
+    while st.contains(&format!("{pfx}single_blocks.{depth_single}.linear2.weight")) {
+        depth_single += 1;
+    }
+    if depth_double + depth_single == 0 {
+        bail!("Flux checkpoint has 0 double/single blocks");
+    }
+    Ok((depth_double, depth_single))
+}
+
+/// Packed bytes of each double block, then each single block.
+fn block_capacities(
+    st: &SafetensorsFile,
+    pfx: &str,
+    depth_double: usize,
+    depth_single: usize,
+    no_block_mod: bool,
+    yak_mlp: bool,
+) -> Result<Vec<usize>> {
+    let total_blocks = depth_double + depth_single;
+    // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
+    let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
+        if yak_mlp {
+            Ok(
+                estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{mlp_pfx}.gate_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{mlp_pfx}.down_proj"),
+                        DType::BF16,
+                    )?,
+            )
+        } else {
+            Ok(
+                estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?,
+            )
+        }
+    };
+    let mut block_caps = Vec::with_capacity(total_blocks);
+    for idx in 0..total_blocks {
+        let cap_b = if idx < depth_double {
+            let bp = format!("{pfx}double_blocks.{idx}");
+            let mut sum =
+                estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.img_attn.proj"),
+                        DType::BF16,
+                    )?
+                    + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.qkv"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.txt_attn.proj"),
+                        DType::BF16,
+                    )?
+                    + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
+            if !no_block_mod {
+                sum += estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_mod.lin"), DType::BF16)?;
+            }
+            sum + (2 << 20)
+        } else {
+            let si = idx - depth_double;
+            let bp = format!("{pfx}single_blocks.{si}");
+            let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
+            if !no_block_mod {
+                sum +=
+                    estimate_packed_linear_bytes(st, &format!("{bp}.modulation.lin"), DType::BF16)?;
+            }
+            sum + (2 << 20)
+        };
+        block_caps.push(cap_b);
+    }
+    Ok(block_caps)
+}
+
+/// A Flux.1 latent enters the model as `(z - FLUX1_LATENT_SHIFT) * FLUX1_LATENT_SCALE`
+/// (ComfyUI `latent_formats.Flux`).
+pub const FLUX1_LATENT_SCALE: f32 = 0.3611;
+pub const FLUX1_LATENT_SHIFT: f32 = 0.1159;
+
+/// Width of the CLIP-L pooled vector a Flux.1 prompt carries.
+pub const FLUX1_POOLED_DIM: usize = 768;
+
+/// Whether the checkpoint is a guidance-distilled Flux.1 model (Flux.1 dev and its
+/// fine-tunes), which ComfyUI samples with `ModelSamplingFlux`.
+pub fn is_guidance_distilled_flux1(ckpt_path: impl AsRef<Path>) -> Result<bool> {
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    let Ok(pfx) = detect_flux_prefix(&st) else {
+        return Ok(false);
+    };
+    Ok(st.contains(&format!("{pfx}guidance_in.in_layer.weight"))
+        && st.contains(&format!("{pfx}vector_in.in_layer.weight"))
+        && !st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"))
+        && !st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight")))
+}
+
+/// ComfyUI's `simple` scheduler over the table of `ModelSamplingFlux` at its default shift:
+/// 10000 sigmas `e / (e + 1 / t - 1)` with `e = exp(1.15)`, sampled at `steps` evenly
+/// spaced points from the last one, then zero. The table is computed in `f32` the way
+/// PyTorch divides a scalar by a tensor, as the scalar times the reciprocal, so the
+/// sigmas match ComfyUI's bit for bit.
+fn guidance_distilled_simple_sigmas(steps: usize) -> Vec<f32> {
+    const TABLE_LEN: usize = 10000;
+    let e = 1.15f64.exp() as f32;
+    let sigma = |index: usize| {
+        let t = (index + 1) as f32 / TABLE_LEN as f32;
+        e * (1.0 / (e + (1.0 / t - 1.0)))
+    };
+    let stride = TABLE_LEN as f64 / steps as f64;
+    let mut sigmas: Vec<f32> = (0..steps)
+        .map(|x| sigma(TABLE_LEN - 1 - (x as f64 * stride) as usize))
+        .collect();
+    sigmas.push(0.0);
+    sigmas
+}
+
+/// The sigmas KSampler runs a guidance-distilled Flux.1 model at with the `simple` scheduler.
+pub fn simple_sample_schedule(steps: usize, sampler: SamplerKind) -> Result<Vec<f32>> {
+    if !(1..=1000).contains(&steps) {
+        bail!("Invalid Flux step count");
+    }
+    let sigmas = sampler.schedule(steps, guidance_distilled_simple_sigmas);
+    if sigmas[0] == sigmas[1] {
+        bail!("Flux UniPC needs an extra scheduler interval; use at most 999 steps");
+    }
+    Ok(sigmas)
 }
 
 fn pack_flux_mlp(
@@ -462,8 +628,44 @@ pub struct KontextRefDeviceSlot {
     pub w_orig: usize,
 }
 
+/// Scratch memory whose address a pass relies on from one forward call to the next.
+///
+/// Tiles and lanes of one pass ask for different sizes in turn. The workspace is fitted to
+/// the largest request since it was last left idle, so that a smaller request in between
+/// does not move it and discard the device work recorded against its address.
+struct PassWorkspace {
+    mem: ManagedWorkspace,
+    needed: usize,
+}
+
+impl PassWorkspace {
+    fn new(backend: &Arc<CudaBackend>) -> Self {
+        Self {
+            mem: ManagedWorkspace::new(backend),
+            needed: 0,
+        }
+    }
+
+    /// Returns whether the address changed, in which case the contents are gone.
+    fn fit(&mut self, bytes: usize) -> Result<bool> {
+        self.needed = self.needed.max(bytes);
+        self.mem.fit(self.needed)
+    }
+
+    fn leave_idle(&mut self) {
+        self.needed = 0;
+        self.mem.leave_idle();
+    }
+
+    fn release(&mut self) -> Result<usize> {
+        self.needed = 0;
+        self.mem.release()
+    }
+}
+
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
+    source: crate::DiskSourceStamp,
     stem_head: BlockStreamer,
     parked: bool,
     in_channels: usize,
@@ -509,21 +711,18 @@ pub struct FluxEngine {
 
     window_layers: Vec<WindowPlanLayer>,
     window_ws: Option<GpuWindowMergeWorkspace>,
-    window_sub_vmm: Option<VmmAllocation>,
-    window_sub_cap: usize,
+    window_sub: PassWorkspace,
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // Cached RoPE table on GPU for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)` (growth-only capacity)
-    pe_vmm: Option<VmmAllocation>,
-    pe_cap_bytes: usize,
-    pe_key: (usize, usize, usize, u32, u32),
+    // RoPE table on the device for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)`.
+    pe: PassWorkspace,
+    pe_key: Option<(usize, usize, usize, u32, u32)>,
 
-    scratch_vmm: Option<VmmAllocation>,
-    scratch_cap: usize,
+    scratch: PassWorkspace,
     warmed_sigs: HashSet<u64>,
     pv_skip_eps: Option<f32>,
-    pv_skip_counts_vmm: Option<VmmAllocation>,
+    pv_skip_counts: Option<ManagedWorkspace>,
     /// Optional per-block ControlNet device residual slots `(bf16_dev_addr, strength)`
     control_double_slots: Vec<Option<(usize, f32)>>,
     control_single_slots: Vec<Option<(usize, f32)>>,
@@ -541,6 +740,21 @@ impl FluxEngine {
         let st = SafetensorsFile::open(ckpt_path.as_ref())
             .with_context(|| format!("Failed to open Flux checkpoint {:?}", ckpt_path.as_ref()))?;
         Self::from_archive(backend, &st)
+    }
+
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them in the double and single blocks, and the largest of those blocks.
+    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        let st = SafetensorsFile::open(path)?;
+        let pfx = detect_flux_prefix(&st)?;
+        let no_block_mod = st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"))
+            || st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight"));
+        let yak_mlp = st.contains(&format!("{pfx}double_blocks.0.img_mlp.gate_proj.weight"));
+        let (depth_double, depth_single) = block_depths(&st, pfx)?;
+        let caps = block_capacities(&st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
+        let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
+        let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
+        Ok((stem + total, streamed, largest))
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
@@ -578,23 +792,7 @@ impl FluxEngine {
             txt_ids_dims
         };
 
-        let cap = crate::stem_capacity(
-            st,
-            pfx,
-            &[
-                "img_in.",
-                "txt_norm.",
-                "txt_in.",
-                "distilled_guidance_layer.",
-                "time_in.",
-                "vector_in.",
-                "guidance_in.",
-                "double_stream_modulation_img.",
-                "double_stream_modulation_txt.",
-                "single_stream_modulation.",
-                "final_layer.",
-            ],
-        )?;
+        let cap = stem_head_capacity(st, pfx)?;
         let (mut specs, stem_head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
@@ -823,104 +1021,15 @@ impl FluxEngine {
         let guidance_embed = is_chroma || guidance_in.is_some();
         let out_channels = final_linear.out_features / (patch_size * patch_size);
 
-        let mut depth_double = 0usize;
-        while st.contains(&format!(
-            "{pfx}double_blocks.{depth_double}.img_attn.proj.weight"
-        )) {
-            depth_double += 1;
-        }
-        let mut depth_single = 0usize;
-        while st.contains(&format!("{pfx}single_blocks.{depth_single}.linear2.weight")) {
-            depth_single += 1;
-        }
-        let total_blocks = depth_double + depth_single;
-        if total_blocks == 0 {
-            bail!("Flux checkpoint has 0 double/single blocks");
-        }
-
-        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
-        let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
-            if yak_mlp {
-                Ok(
-                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{mlp_pfx}.gate_proj"),
-                            DType::BF16,
-                        )?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{mlp_pfx}.down_proj"),
-                            DType::BF16,
-                        )?,
-                )
-            } else {
-                Ok(
-                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
-                        + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?,
-                )
-            }
-        };
-        let mut block_caps = Vec::with_capacity(total_blocks);
-        for idx in 0..total_blocks {
-            let cap_b = if idx < depth_double {
-                let bp = format!("{pfx}double_blocks.{idx}");
-                let mut sum =
-                    estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.img_attn.proj"),
-                            DType::BF16,
-                        )?
-                        + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.txt_attn.qkv"),
-                            DType::BF16,
-                        )?
-                        + estimate_packed_linear_bytes(
-                            st,
-                            &format!("{bp}.txt_attn.proj"),
-                            DType::BF16,
-                        )?
-                        + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
-                if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.img_mod.lin"),
-                        DType::BF16,
-                    )? + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.txt_mod.lin"),
-                        DType::BF16,
-                    )?;
-                }
-                sum + (2 << 20)
-            } else {
-                let si = idx - depth_double;
-                let bp = format!("{pfx}single_blocks.{si}");
-                let mut sum =
-                    estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
-                        + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
-                if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.modulation.lin"),
-                        DType::BF16,
-                    )?;
-                }
-                sum + (2 << 20)
-            };
-            block_caps.push(cap_b);
-        }
-        let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
-
+        let (depth_double, depth_single) = block_depths(st, pfx)?;
+        let block_caps =
+            block_capacities(st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
         let (blocks, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             st.path(),
             "flux.blocks",
             &block_caps,
-            headroom,
+            0,
             move |st, idx, writer| {
                 if idx < depth_double {
                     Ok(FluxBlockSpec::Double(pack_double_block(
@@ -1324,6 +1433,7 @@ impl FluxEngine {
 
         Ok(Self {
             backend: Arc::clone(backend),
+            source: crate::DiskSourceStamp::capture(st.path())?,
             stem_head,
             parked: false,
             in_channels,
@@ -1365,18 +1475,15 @@ impl FluxEngine {
             hook_rt: None,
             window_layers: Vec::new(),
             window_ws: None,
-            window_sub_vmm: None,
-            window_sub_cap: 0,
+            window_sub: PassWorkspace::new(backend),
             window_step_idx: 0,
             window_last_t: None,
-            pe_vmm: None,
-            pe_cap_bytes: 0,
-            pe_key: (0, 0, 0, 0, 0),
-            scratch_vmm: None,
-            scratch_cap: 0,
+            pe: PassWorkspace::new(backend),
+            pe_key: None,
+            scratch: PassWorkspace::new(backend),
             warmed_sigs: HashSet::new(),
             pv_skip_eps: None,
-            pv_skip_counts_vmm: None,
+            pv_skip_counts: None,
             control_double_slots: Vec::new(),
             control_single_slots: Vec::new(),
             modulated_double_ops: Vec::new(),
@@ -1501,23 +1608,24 @@ impl FluxEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
         }
-        if eps.is_some() && self.pv_skip_counts_vmm.is_none() {
-            let v = VmmAllocation::alloc(&self.backend, 4096)?;
+        if eps.is_some() && self.pv_skip_counts.is_none() {
+            // The counters accumulate across passes, so they are never left idle.
+            let v = ManagedWorkspace::with_bytes(&self.backend, 4096)?;
             v.zero_async(self.backend.compute_stream())?;
-            self.pv_skip_counts_vmm = Some(v);
+            self.pv_skip_counts = Some(v);
         }
         Ok(())
     }
 
     pub fn reset_pv_skip_stats(&self) -> Result<()> {
-        if let Some(ref v) = self.pv_skip_counts_vmm {
+        if let Some(ref v) = self.pv_skip_counts {
             v.zero_async(self.backend.compute_stream())?;
         }
         Ok(())
     }
 
     pub fn read_pv_skip_stats(&self) -> Result<(u64, u64)> {
-        if let Some(ref v) = self.pv_skip_counts_vmm {
+        if let Some(ref v) = self.pv_skip_counts {
             self.backend.sync_compute()?;
             let c = v.download_vec::<u64>(0, 2)?;
             Ok((c[0], c[1]))
@@ -1558,25 +1666,49 @@ impl FluxEngine {
         self.depth_double + self.depth_single
     }
 
+    /// The checkpoint, while a fresh load of it on another device would predict what
+    /// this engine does: nothing attached since loading changes its output.
+    pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        let slots = self.control_double_slots.iter().chain(&self.control_single_slots);
+        let ops = self.modulated_double_ops.iter().chain(&self.modulated_single_ops);
+        let plain = self.hook_rt.is_none()
+            && self.window_layers.is_empty()
+            && self.pv_skip_eps.is_none()
+            && self.uso_post_txt_prefix.is_none()
+            && self.kontext_refs.is_empty()
+            && slots.into_iter().all(Option::is_none)
+            && ops.into_iter().all(Vec::is_empty);
+        plain.then_some(&self.source)
+    }
+
+    /// The host copies of the checkpoint this engine reads its weights from.
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = Vec::new();
+        for host in self
+            .stem_head
+            .host_weight_owners()
+            .chain(self.streamer.host_weight_owners())
+        {
+            owners.push(host);
+        }
+        owners
+    }
+
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.stem_head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
-            + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self.pe.mem.mapped_bytes()
+            + self.scratch.mem.mapped_bytes()
             + self
-                .scratch_vmm
+                .pv_skip_counts
                 .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+                .map_or(0, ManagedWorkspace::mapped_bytes)
             + self
                 .window_ws
                 .as_ref()
                 .map(|w| w.mapped_vmm_bytes())
                 .unwrap_or(0)
-            + self
-                .window_sub_vmm
-                .as_ref()
-                .map(|v| v.mapped_bytes())
-                .unwrap_or(0)
+            + self.window_sub.mem.mapped_bytes()
             + self
                 .hook_rt
                 .as_ref()
@@ -1650,13 +1782,12 @@ impl FluxEngine {
     }
 
     pub fn clear_window_plan(&mut self) {
-        if self.window_ws.is_some() || self.window_sub_vmm.is_some() {
+        if self.window_ws.is_some() {
             let _ = self.backend.sync_compute();
         }
         self.window_layers.clear();
         self.window_ws = None;
-        self.window_sub_vmm = None;
-        self.window_sub_cap = 0;
+        let _ = self.window_sub.release();
         self.window_step_idx = 0;
         self.window_last_t = None;
     }
@@ -1687,8 +1818,12 @@ impl FluxEngine {
             y_patch_off.to_bits(),
             x_patch_off.to_bits(),
         );
-        if self.pe_key == full_key && self.pe_vmm.is_some() {
-            return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
+        // Taken back before the key is trusted: a table that gave way while idle is gone.
+        if !self.pe.mem.take_active() {
+            self.pe_key = None;
+        }
+        if self.pe_key == Some(full_key) {
+            return Ok(self.pe.mem.as_ptr() as *const f32);
         }
         let n_axes = self.axes_dim.len();
         let s_img_target = h_len * w_len;
@@ -1784,42 +1919,38 @@ impl FluxEngine {
 
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, s_tot, &self.axes_dim, self.theta);
         let needed_bytes = (pe_f32.len() * 4).max(256);
-        // Growth-only `pe_vmm` so `pe_ptr` keeps the exact same device address across Spatial MultiDiffusion tiles!
-        if self.pe_cap_bytes < needed_bytes || self.pe_vmm.is_none() {
-            if self.pe_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        // Block graphs replay with the table's address, which stays put across the tiles of
+        // a pass and changes only when the table outgrows its memory or gave way while idle.
+        self.pe_key = None;
+        if self.pe.fit(needed_bytes)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.pe_vmm = None;
-            self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
-            self.pe_cap_bytes = needed_bytes;
         }
-        let vmm_ref = self.pe_vmm.as_ref().unwrap();
-        vmm_ref.copy_from_host_async(
+        self.pe.mem.copy_from_host_async(
             0,
             bytemuck::cast_slice(&pe_f32),
             self.backend.compute_stream(),
         )?;
-        let ptr = vmm_ref.as_ptr() as *const f32;
-        self.pe_key = full_key;
-        Ok(ptr)
+        self.pe_key = Some(full_key);
+        Ok(self.pe.mem.as_ptr() as *const f32)
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        let aligned = (needed + 4095) & !4095;
-        if self.scratch_cap < aligned {
-            if self.scratch_vmm.is_some() {
-                self.backend.sync_compute()?;
-            }
+        if self.scratch.fit((needed + 4095) & !4095)? {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
-            self.scratch_vmm = None;
-            let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
-            self.scratch_cap = aligned;
-            self.scratch_vmm = Some(alloc);
         }
-        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+        Ok(self.scratch.mem.as_ptr() as *mut u8)
+    }
+
+    /// Lets the pool take the scratch memory back between passes. The next pass fits it again.
+    pub fn leave_workspace_idle(&mut self) {
+        self.scratch.leave_idle();
+        self.pe.leave_idle();
+        self.window_sub.leave_idle();
+        if let Some(ws) = &mut self.window_ws {
+            ws.leave_idle();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2039,7 +2170,7 @@ impl FluxEngine {
         w_orig: usize,
     ) -> Result<()> {
         if self.parked {
-            self.resume_on_gpu(512 << 20)?;
+            self.resume_on_gpu(0)?;
         }
         if !self.window_layers.is_empty() {
             let in_shape = Canonical5DShape::bchw(b, self.in_channels, h_orig, w_orig);
@@ -2060,14 +2191,7 @@ impl FluxEngine {
                 let off_sub_in = 0usize;
                 let off_sub_out = align(b * self.in_channels * max_th * max_tw * in_eb);
                 let sub_needed = off_sub_out + align(b * self.out_channels * max_th * max_tw * 2);
-                if self.window_sub_cap < sub_needed || self.window_sub_vmm.is_none() {
-                    if self.window_sub_vmm.is_some() {
-                        self.backend.sync_compute()?;
-                    }
-                    self.window_sub_vmm = None;
-                    self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, sub_needed)?);
-                    self.window_sub_cap = sub_needed;
-                }
+                self.window_sub.fit(sub_needed)?;
                 let need_ws = self
                     .window_ws
                     .as_ref()
@@ -2080,6 +2204,8 @@ impl FluxEngine {
                     self.window_ws = None;
                     self.window_ws =
                         Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                } else {
+                    self.window_ws.as_mut().unwrap().activate()?;
                 }
                 let t0 = timesteps_host.first().copied().unwrap_or(0.0);
                 let step_i = match self.window_last_t {
@@ -2102,7 +2228,7 @@ impl FluxEngine {
                 };
                 let windows = plan.windows_for_step(step_i)?;
                 self.window_ws.as_ref().unwrap().reset_accumulators()?;
-                let sub_base = self.window_sub_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+                let sub_base = self.window_sub.mem.as_ptr() as *mut u8;
                 let p = self.patch_size;
 
                 for jw in &windows {
@@ -2625,7 +2751,7 @@ impl FluxEngine {
                 &self.backend,
                 approx,
                 stem_base,
-                self.scratch_vmm.as_ref().unwrap(),
+                &self.scratch.mem,
                 off_chroma_in,
                 s_base.add(off_chroma_h1) as *mut c_void,
                 s_base.add(off_chroma_h2) as *mut c_void,
@@ -2642,7 +2768,7 @@ impl FluxEngine {
                 t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
             }
             let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
-            self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            self.scratch.mem.copy_from_host_async(
                 off_t_sin,
                 bytemuck::cast_slice(&t_sin_bf16),
                 stream,
@@ -2669,7 +2795,7 @@ impl FluxEngine {
                         gv.push(g_slice[bi.min(g_slice.len() - 1)]);
                     }
                     let g_sin_bf16 = build_flux_timestep_embedding_bf16(&gv, 256, 1000.0);
-                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    self.scratch.mem.copy_from_host_async(
                         off_g_sin,
                         bytemuck::cast_slice(&g_sin_bf16),
                         stream,
@@ -2888,7 +3014,7 @@ impl FluxEngine {
         let joint_v_ptr = s_base.add(off_joint_v);
         let proj_out_ptr = s_base.add(off_proj_out) as *mut c_void;
         let pv_skip_eps = self.pv_skip_eps;
-        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts_vmm {
+        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts {
             (v.ptr_offset(0) as *mut u64, v.ptr_offset(8) as *mut u64)
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
@@ -4233,39 +4359,36 @@ impl FluxEngine {
         w_orig: usize,
     ) -> Result<Vec<f32>> {
         let stream = self.backend.compute_stream();
-        let x_vmm = VmmAllocation::alloc(&self.backend, x_nchw.len() * 4)?;
-        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_nchw), stream)?;
-
         let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len() * 2)?;
-        ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
-
-        let y_vmm_opt = if let Some(ys) = y_f32 {
-            let yb: Vec<bf16> = ys.iter().map(|&v| bf16::from_f32(v)).collect();
-            let yv = VmmAllocation::alloc(&self.backend, yb.len() * 2)?;
-            yv.copy_from_host_async(0, bytemuck::cast_slice(&yb), stream)?;
-            Some(yv)
-        } else {
-            None
-        };
-        let y_ptr = y_vmm_opt
-            .as_ref()
-            .map(|v| v.as_ptr())
-            .unwrap_or(std::ptr::null());
-
+        let y_bf16: Option<Vec<bf16>> =
+            y_f32.map(|ys| ys.iter().map(|&v| bf16::from_f32(v)).collect());
         let out_elems = b * self.out_channels * h_orig * w_orig;
-        let out_vmm = VmmAllocation::alloc(&self.backend, out_elems * 4)?;
+
+        // Input, text, pooled vector and output share one workspace for the call.
+        let align = |v: usize| (v + 255) & !255;
+        let off_ctx = align(x_nchw.len() * 4);
+        let off_y = off_ctx + align(ctx_bf16.len() * 2);
+        let off_out = off_y + align(y_bf16.as_ref().map_or(0, |y| y.len() * 2));
+        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
+        io.copy_from_host_async(0, bytemuck::cast_slice(x_nchw), stream)?;
+        io.copy_from_host_async(off_ctx, bytemuck::cast_slice(&ctx_bf16), stream)?;
+        let y_ptr = if let Some(yb) = &y_bf16 {
+            io.copy_from_host_async(off_y, bytemuck::cast_slice(yb), stream)?;
+            io.ptr_offset(off_y) as *const c_void
+        } else {
+            std::ptr::null()
+        };
 
         unsafe {
             self.forward_device(
-                x_vmm.as_ptr(),
+                io.as_ptr(),
                 DType::F32,
                 timesteps,
-                ctx_vmm.as_ptr(),
+                io.ptr_offset(off_ctx),
                 s_txt,
                 y_ptr,
                 guidance,
-                out_vmm.ptr_offset(0),
+                io.ptr_offset(off_out),
                 DType::F32,
                 b,
                 h_orig,
@@ -4274,7 +4397,7 @@ impl FluxEngine {
         }
 
         let mut out = vec![0.0f32; out_elems];
-        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        io.copy_to_host_async(off_out, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
     }
@@ -4299,28 +4422,16 @@ impl ParkableStage for FluxEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.warmed_sigs.clear();
-        if let Some(v) = self.scratch_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.scratch_cap = 0;
-        if let Some(v) = self.pe_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.pe_cap_bytes = 0;
-        self.pe_key = (0, 0, 0, 0, 0);
+        freed += self.scratch.release()?;
+        freed += self.pe.release()?;
+        self.pe_key = None;
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        if let Some(v) = self.window_sub_vmm.take() {
-            freed += v.mapped_bytes();
-        }
-        self.window_sub_cap = 0;
+        freed += self.window_sub.release()?;
         freed += self.stem_head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
@@ -4492,24 +4603,11 @@ impl FluxMultiGpuEngine {
                         }
                     };
 
-                    // Persistent reusable per-rank I/O VMM buffers (`0` per-step VMM realloc)
-                    let mut io_vmm: Option<VmmAllocation> = None;
-                    let mut io_cap = 0usize;
-                    let ensure_io = |be: &Arc<CudaBackend>,
-                                     vmm: &mut Option<VmmAllocation>,
-                                     cap: &mut usize,
-                                     need: usize|
-                     -> Result<*mut u8> {
-                        let aligned = (need + 4095) & !4095;
-                        if *cap < aligned || vmm.is_none() {
-                            if vmm.is_some() {
-                                be.sync_compute()?;
-                            }
-                            *vmm = None;
-                            *vmm = Some(VmmAllocation::alloc(be, aligned)?);
-                            *cap = aligned;
-                        }
-                        Ok(vmm.as_ref().unwrap().as_ptr() as *mut u8)
+                    // Per-rank I/O workspace, reused from step to step.
+                    let mut io = PassWorkspace::new(&be);
+                    let ensure_io = |io: &mut PassWorkspace, need: usize| -> Result<*mut u8> {
+                        io.fit((need + 4095) & !4095)?;
+                        Ok(io.mem.as_ptr() as *mut u8)
                     };
 
                     while let Ok(cmd) = rx.recv() {
@@ -4534,9 +4632,9 @@ impl FluxMultiGpuEngine {
                                         cond.y_bf16.as_ref().map(|y| y.len() * 2).unwrap_or(0);
                                     let off_out = align(off_y + y_bytes + 256);
                                     let total = off_out + align(out_elems * 4);
-                                    let base = ensure_io(&be, &mut io_vmm, &mut io_cap, total)?;
+                                    let base = ensure_io(&mut io, total)?;
                                     let stream = be.compute_stream();
-                                    let vref = io_vmm.as_ref().unwrap();
+                                    let vref = &io.mem;
                                     vref.copy_from_host_async(
                                         off_x,
                                         bytemuck::cast_slice(&x_nchw),
@@ -4634,9 +4732,9 @@ impl FluxMultiGpuEngine {
                                         let off_y = align(off_ctx + max_ctx_len * 2);
                                         let off_out = align(off_y + max_y_len * 2 + 256);
                                         let total = off_out + align(out_elems * 4);
-                                        let base = ensure_io(&be, &mut io_vmm, &mut io_cap, total)?;
+                                        let base = ensure_io(&mut io, total)?;
                                         let stream = be.compute_stream();
-                                        let vref = io_vmm.as_ref().unwrap();
+                                        let vref = &io.mem;
 
                                         vref.copy_from_host_async(
                                             off_x,
@@ -4783,9 +4881,9 @@ impl FluxMultiGpuEngine {
                                     let y_bytes = y_bf16.as_ref().map(|y| y.len() * 2).unwrap_or(0);
                                     let off_out = align(off_y + y_bytes + 256);
                                     let total = off_out + align(out_elems * 4);
-                                    let base = ensure_io(&be, &mut io_vmm, &mut io_cap, total)?;
+                                    let base = ensure_io(&mut io, total)?;
                                     let stream = be.compute_stream();
-                                    let vref = io_vmm.as_ref().unwrap();
+                                    let vref = &io.mem;
                                     vref.copy_from_host_async(
                                         off_x,
                                         bytemuck::cast_slice(&x_band),
@@ -4812,7 +4910,7 @@ impl FluxMultiGpuEngine {
                                     let g_arr = guidance.map(|g| [g]);
                                     unsafe {
                                         if eng.parked {
-                                            eng.resume_on_gpu(512 << 20)?;
+                                            eng.resume_on_gpu(0)?;
                                         }
                                         eng.forward_tile(
                                             base.add(off_x) as *const c_void,
@@ -5186,5 +5284,28 @@ impl Drop for FluxMultiGpuEngine {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_schedule_matches_comfyui_model_sampling_flux() {
+        // ComfyUI `simple_scheduler` over `ModelSamplingFlux` at shift 1.15, 7 steps.
+        let expected = [
+            0x3f800000u32,
+            0x3f732c4e,
+            0x3f63391f,
+            0x3f4ee24f,
+            0x3f3402e3,
+            0x3f0eea8b,
+            0x3eb09a67,
+            0,
+        ];
+        let sigmas = simple_sample_schedule(7, SamplerKind::Euler).unwrap();
+        let bits: Vec<u32> = sigmas.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(bits, expected);
     }
 }

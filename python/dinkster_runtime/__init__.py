@@ -11,6 +11,12 @@ from .client import (
     find_dinkster_cli_binary,
     spawn_dinkster_daemon,
 )
+from .flux import (
+    DinksterFluxSampler,
+    DinksterFluxTextEncoder,
+    DinksterFluxVae,
+    flux_route_supports,
+)
 from .patcher import (
     DinksterBackend,
     DinksterClipTextEngine,
@@ -34,18 +40,22 @@ from .patcher import (
     DinksterVaeEngine,
     DinksterWanEngine,
     DinksterWanVaeEngine,
+    ManagedGrant,
+    RankPlan,
     apply_dinkster_spatial_tiling,
     create_dinkster_lora_hook,
     cuda_visible_device_count,
     decode_minimax_image_vae,
-    hold_host_weights,
+    admit_host,
+    host_demand,
     host_weight_bytes_by_model,
     load_dinkster_model,
-    minimax_decode_layout,
+    managed_grant,
     patch_dinkster_model,
+    sampling_ranks,
 )
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 __all__ = [
     "BlockGraphBuilder",
@@ -59,6 +69,9 @@ __all__ = [
     "DinksterDaemonProcess",
     "DinksterDiffusionSampler",
     "DinksterFluxEngine",
+    "DinksterFluxSampler",
+    "DinksterFluxTextEncoder",
+    "DinksterFluxVae",
     "DinksterH3Engine",
     "DinksterLlmEngine",
     "DinksterLtx2Engine",
@@ -77,18 +90,23 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "ManagedGrant",
+    "RankPlan",
     "WireTensor",
     "__version__",
+    "admit_host",
     "apply_dinkster_spatial_tiling",
     "create_dinkster_lora_hook",
     "cuda_device_capacity",
     "cuda_visible_device_count",
     "decode_minimax_image_vae",
-    "hold_host_weights",
+    "host_demand",
     "host_weight_bytes_by_model",
     "find_dinkster_cli_binary",
+    "flux_route_supports",
     "load_dinkster_model",
-    "minimax_decode_layout",
+    "managed_grant",
     "patch_dinkster_model",
+    "sampling_ranks",
     "spawn_dinkster_daemon",
 ]

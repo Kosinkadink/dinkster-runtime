@@ -3,7 +3,7 @@
 use super::*;
 
 struct LatentControlHint {
-    data: VmmAllocation,
+    data: ManagedWorkspace,
     bhw: [usize; 3],
 }
 
@@ -28,7 +28,7 @@ impl LatentControlHint {
 
     fn from_values(backend: &Arc<CudaBackend>, hint: &[f32], bhw: [usize; 3]) -> Result<Self> {
         let bytes = bytemuck::cast_slice::<f32, u8>(hint);
-        let data = VmmAllocation::alloc(backend, bytes.len())?;
+        let data = ManagedWorkspace::with_bytes(backend, bytes.len())?;
         data.copy_from_host_async(0, bytes, backend.compute_stream())?;
         backend.sync_compute()?;
         Ok(Self { data, bhw })
@@ -68,10 +68,10 @@ enum FluxLoadedSlot {
     },
     StructuralConcat {
         runner: FluxStructuralConcatRunner,
-        concat_vmm: Option<VmmAllocation>,
+        concat_vmm: Option<ManagedWorkspace>,
     },
     KontextRef {
-        ref_vmm: VmmAllocation,
+        ref_vmm: ManagedWorkspace,
         b_ref: usize,
         h_ref: usize,
         w_ref: usize,
@@ -148,6 +148,33 @@ impl ParkableStage for UnifiedFluxModel {
     }
 }
 
+impl UnifiedFluxModel {
+    const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
+}
+
+impl ManagedResources for UnifiedFluxModel {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent(Self::NO_ADAPTERS),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.host_weight_owners())
+    }
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Absent(Self::NO_ADAPTERS)
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        self.engine.leave_workspace_idle();
+        self.cond_cache.leave_idle();
+        self.host_io.leave_idle();
+        Declared::Present(())
+    }
+}
+
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
@@ -178,6 +205,18 @@ impl DiffusionModel for UnifiedFluxModel {
     }
     fn default_cache_shift_hint(&self) -> f64 {
         1.15
+    }
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
+    }
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
+    }
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.control_slots.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
     }
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();
@@ -391,7 +430,7 @@ impl DiffusionModel for UnifiedFluxModel {
                         }
                     }
                     let ref_vmm =
-                        VmmAllocation::alloc(&self.backend, (ref_data.len() * 4).max(256))?;
+                        ManagedWorkspace::with_bytes(&self.backend, (ref_data.len() * 4).max(256))?;
                     ref_vmm.copy_from_host_async(
                         0,
                         bytemuck::cast_slice(&ref_data),
@@ -457,7 +496,7 @@ impl DiffusionModel for UnifiedFluxModel {
         out_dtype: DType,
     ) -> Result<()> {
         if self.engine.is_parked() {
-            self.engine.resume_on_gpu(512 << 20)?;
+            self.engine.resume_on_gpu(0)?;
         }
         let b_lanes = (shape.b * shape.f).max(1);
         let percent = self.step_state.effective_percent(self.kind, timesteps);
@@ -583,15 +622,9 @@ impl DiffusionModel for UnifiedFluxModel {
                                 step_ss.x_norm,
                             )?
                         };
-                        let need = (cat_f32.len() * 4).max(256);
-                        if concat_vmm
-                            .as_ref()
-                            .map(|v| v.mapped_bytes() < need)
-                            .unwrap_or(true)
-                        {
-                            *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
-                        }
-                        let cv = concat_vmm.as_ref().unwrap();
+                        let cv =
+                            concat_vmm.get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
+                        cv.fit((cat_f32.len() * 4).max(256))?;
                         cv.copy_from_host_async(
                             0,
                             bytemuck::cast_slice(&cat_f32),

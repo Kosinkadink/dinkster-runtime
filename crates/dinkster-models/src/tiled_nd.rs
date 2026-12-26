@@ -352,6 +352,22 @@ where
         (tile_h.max(min_side), tile_w.max(min_side)),
     ];
 
+    // The caller already accounts for the result. Only tiled execution needs
+    // another pass beside it, the divisor plane, and one tile with its mask.
+    let tile_elements = configs
+        .iter()
+        .map(|&(th, tw)| {
+            let h = th.min(h_in);
+            let w = tw.min(w_in);
+            let oh = (h as f64 * scale_ratio).ceil() as usize;
+            let ow = (w as f64 * scale_ratio).ceil() as usize;
+            b * c_in * h * w + (b * c_out + 1) * oh * ow + oh + ow
+        })
+        .max()
+        .unwrap();
+    let scratch = (b * c_out + 1) * h_out * w_out + tile_elements;
+    let _scratch = dinkster_hal::HostRamPool::global().admit_required(scratch * size_of::<f32>());
+
     let mut sum: Option<Vec<f32>> = None;
     for &(th, tw) in &configs {
         let ov_h = overlap.min(th / 4).max(1);
@@ -392,6 +408,8 @@ mod tests {
 
     #[test]
     fn test_tiled_scale_multidim_2d_and_causal_3d_exact_identity() {
+        // Tiling admits its scratch to the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
         // 2D 8x upscale of a linear spatial gradient must reconstruct to 0 seam error (< 1e-5).
         let (b, c, h, w) = (1, 2, 40, 48);
         let mut src = vec![0.0f32; b * c * h * w];

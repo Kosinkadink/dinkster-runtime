@@ -11,12 +11,11 @@
 //!   `pyramid` / `overlap-linear` / `flat` fusion + `causal_window_fix`) with **Window-Fused `BlockStreamer`**
 //!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
+use crate::host_demand::{ComputedDemand, HostDemand, SampleSchedule};
+use crate::host_layout::{CheckpointHost, HostLayout, HostSpec};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
-use dinkster_hal::{
-    ComputeBackend, CudaBackend, DType, GpuEvent, HostRamPool, HostRamReclaimer, ManagedWorkspace,
-    PinnedHostBuffer,
-};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
     dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
@@ -26,7 +25,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    estimate_packed_linear_bytes, exec_linear, exec_usp2d_attention_bf16,
+    exec_linear, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
     p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
     prewarm_linear_exec,
@@ -34,13 +33,16 @@ use dinkster_nn::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
         SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
     },
+    shared_host::AccountedHostBuffer,
     static_lora::{StaticLoraLayerSite, StaticLoraStorageMode},
     window_plan::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
         SequentialWarmupConfig, WindowPlanLayer,
     },
+    computed_store::{ComputedPlan, ComputedRow, ComputedStore},
     BlobBuilder, BlobSink, BlockStreamer, ExecutionContext, GpuLoraMerger, LinearScratch,
     LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
+    WindowBlobSink,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
@@ -49,10 +51,10 @@ use dinkster_samplers::{
 };
 use half::bf16;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -418,6 +420,145 @@ impl Default for H3Conditioning {
             denoise_mask_w: 0,
             audio_denoise_mask: None,
             spatial_tile_view: None,
+        }
+    }
+}
+
+fn vec_host_bytes<T>(values: &Option<Vec<T>>) -> usize {
+    values.as_ref().map_or(0, |values| values.capacity() * size_of::<T>())
+}
+
+impl H3Keyframe {
+    fn host_bytes(&self) -> usize {
+        vec_host_bytes(&self.video_latent) + vec_host_bytes(&self.audio_latent)
+    }
+}
+
+impl H3RefBlock {
+    fn host_bytes(&self) -> usize {
+        vec_host_bytes(&self.video_latent)
+            + vec_host_bytes(&self.audio_latent)
+            + vec_host_bytes(&self.keep_token_indices)
+    }
+}
+
+impl H3Conditioning {
+    /// Host bytes of the latents and kept indices of the references and frame guides.
+    pub(crate) fn latent_host_bytes(&self) -> usize {
+        self.refs.iter().map(H3RefBlock::host_bytes).sum::<usize>()
+            + self.keyframes.iter().map(H3Keyframe::host_bytes).sum::<usize>()
+    }
+
+    /// Host bytes of every vector the conditioning owns: its latents, kept indices and
+    /// denoise masks.
+    pub(crate) fn owned_host_bytes(&self) -> usize {
+        self.latent_host_bytes()
+            + vec_host_bytes(&self.denoise_mask)
+            + vec_host_bytes(&self.audio_denoise_mask)
+    }
+}
+
+/// The reference blocks a pass reads: a prompt's own, or a window's, which borrows the
+/// prompt's blocks that the window leaves whole.
+#[derive(Clone, Copy)]
+enum H3Refs<'a> {
+    Prompt(&'a [H3RefBlock]),
+    Window(&'a [Cow<'a, H3RefBlock>]),
+}
+
+impl<'a> H3Refs<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Prompt(blocks) => blocks.len(),
+            Self::Window(blocks) => blocks.len(),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a H3RefBlock> {
+        (0..self.len()).map(move |i| match self {
+            Self::Prompt(blocks) => &blocks[i],
+            Self::Window(blocks) => &*blocks[i],
+        })
+    }
+}
+
+/// A conditioning as one forward pass reads it. The keyframes, references and masks are
+/// read where their owner holds them. The spatial tile view and the two conditioning
+/// noise levels are the pass's own, so a pass sets them without copying or changing the
+/// conditioning it reads.
+#[derive(Clone, Copy)]
+pub(crate) struct H3CondView<'a> {
+    keyframes: &'a [H3Keyframe],
+    refs: H3Refs<'a>,
+    pub(crate) visual_cond_noise_aug: f32,
+    pub(crate) audio_cond_noise_aug: f32,
+    seed: u64,
+    denoise_mask: Option<&'a [f32]>,
+    denoise_mask_h: usize,
+    denoise_mask_w: usize,
+    audio_denoise_mask: Option<&'a [f32]>,
+    pub(crate) spatial_tile_view: Option<((usize, usize), (usize, usize))>,
+}
+
+impl<'a> From<&'a H3Conditioning> for H3CondView<'a> {
+    fn from(cond: &'a H3Conditioning) -> Self {
+        Self {
+            keyframes: &cond.keyframes,
+            refs: H3Refs::Prompt(&cond.refs),
+            visual_cond_noise_aug: cond.visual_cond_noise_aug,
+            audio_cond_noise_aug: cond.audio_cond_noise_aug,
+            seed: cond.seed,
+            denoise_mask: cond.denoise_mask.as_deref(),
+            denoise_mask_h: cond.denoise_mask_h,
+            denoise_mask_w: cond.denoise_mask_w,
+            audio_denoise_mask: cond.audio_denoise_mask.as_deref(),
+            spatial_tile_view: cond.spatial_tile_view,
+        }
+    }
+}
+
+/// One context window's part of a conditioning. It owns the slices the window cuts out
+/// of the frame guides, masks and clip-long references, and borrows every reference the
+/// window leaves whole. The host pool counts what it owns for as long as it lives.
+struct H3WindowCond<'a> {
+    keyframes: Vec<H3Keyframe>,
+    refs: Vec<Cow<'a, H3RefBlock>>,
+    denoise_mask: Option<Vec<f32>>,
+    audio_denoise_mask: Option<Vec<f32>>,
+    /// The conditioning the window was cut from, for everything a window does not change.
+    whole: H3CondView<'a>,
+    _counted: Arc<crate::unified::OwnedHostCopies>,
+}
+
+impl H3WindowCond<'_> {
+    fn view(&self) -> H3CondView<'_> {
+        H3CondView {
+            keyframes: &self.keyframes,
+            refs: H3Refs::Window(&self.refs),
+            denoise_mask: self.denoise_mask.as_deref(),
+            audio_denoise_mask: self.audio_denoise_mask.as_deref(),
+            ..self.whole
+        }
+    }
+
+    /// The window's conditioning with every vector its own. The copies made here and the
+    /// slices are the caller's to count from now on.
+    fn into_owned(self) -> H3Conditioning {
+        H3Conditioning {
+            keyframes: self.keyframes,
+            refs: self.refs.into_iter().map(Cow::into_owned).collect(),
+            visual_cond_noise_aug: self.whole.visual_cond_noise_aug,
+            audio_cond_noise_aug: self.whole.audio_cond_noise_aug,
+            seed: self.whole.seed,
+            denoise_mask: self.denoise_mask,
+            denoise_mask_h: self.whole.denoise_mask_h,
+            denoise_mask_w: self.whole.denoise_mask_w,
+            audio_denoise_mask: self.audio_denoise_mask,
+            spatial_tile_view: self.whole.spatial_tile_view,
         }
     }
 }
@@ -899,6 +1040,18 @@ fn build_general_packed_geometry(
     cond: &H3Conditioning,
     inv_freq: &[f32],
 ) -> PackedGeometry {
+    build_packed_geometry(text_len, vid_t, orig_h, orig_w, aud_t, cond.into(), inv_freq)
+}
+
+fn build_packed_geometry(
+    text_len: usize,
+    vid_t: usize,
+    orig_h: usize,
+    orig_w: usize,
+    aud_t: usize,
+    cond: H3CondView<'_>,
+    inv_freq: &[f32],
+) -> PackedGeometry {
     let lat_h_pad = ((orig_h + 1) / 2) * 2;
     let lat_w_pad = ((orig_w + 1) / 2) * 2;
     let (frame, w_low, w_high) = frame_grid_windowed(lat_h_pad, lat_w_pad, cond.spatial_tile_view);
@@ -915,7 +1068,7 @@ fn build_general_packed_geometry(
     row += text_len;
 
     let mut target_cursor = text_len as f64;
-    for blk in &cond.refs {
+    for blk in cond.refs.iter() {
         target_cursor += ref_t_span(blk);
     }
 
@@ -923,7 +1076,7 @@ fn build_general_packed_geometry(
     let mut cond_audio_rows = Vec::new();
 
     // 1. Keyframes (`I2VA` / `FL2VA` / `AddGuide`)
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         let cond_t = target_cursor + FRAME_RESCALE * kf.resolved_frame_index;
         if let Some(ref vlat) = kf.video_latent {
             let n = kf.vt * frame_rows;
@@ -962,7 +1115,7 @@ fn build_general_packed_geometry(
     // 2. Reference blocks (`Ref2VA`)
     if !cond.refs.is_empty() {
         let mut ref_cursor = text_len as f64;
-        for blk in &cond.refs {
+        for blk in cond.refs.iter() {
             match blk.kind {
                 H3RefKind::Image => {
                     let (r_frame, _, _) = frame_grid(blk.latent_h, blk.latent_w);
@@ -1140,7 +1293,7 @@ fn build_general_packed_geometry(
         }
     }
 
-    let pooled_video_mask = cond.denoise_mask.as_deref().and_then(|m| {
+    let pooled_video_mask = cond.denoise_mask.and_then(|m| {
         pool_video_mask_rows(
             m,
             vid_t,
@@ -1152,7 +1305,6 @@ fn build_general_packed_geometry(
     });
     let pooled_audio_mask = cond
         .audio_denoise_mask
-        .as_deref()
         .and_then(|m| pool_audio_mask_rows(m, aud_t));
 
     let total_video_embed_rows = (cond_video_rows.len() / VIDEO_PATCH_DIM) + target_video_rows;
@@ -1351,6 +1503,17 @@ pub fn crop_conditioning_for_window(
     vid_total: usize,
     aud_total: usize,
 ) -> H3Conditioning {
+    crop_window(cond.into(), win, vid_total, aud_total).into_owned()
+}
+
+/// `crop_conditioning_for_window` without the copies: a reference the window leaves
+/// whole is borrowed from `cond`.
+fn crop_window<'a>(
+    cond: H3CondView<'a>,
+    win: &PreparedMultimodalWindow,
+    vid_total: usize,
+    aud_total: usize,
+) -> H3WindowCond<'a> {
     let starts = latent_pixel_starts(vid_total);
     let first = win.video_indices[0];
     let last = *win.video_indices.last().unwrap();
@@ -1362,7 +1525,7 @@ pub fn crop_conditioning_for_window(
     let a1 = win.audio_indices.last().map(|&x| x + 1).unwrap_or(0);
 
     let mut keyframes = Vec::new();
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         let f = kf.resolved_frame_index;
         if let Some(ref vlat) = kf.video_latent {
             let vt = kf.vt;
@@ -1422,7 +1585,8 @@ pub fn crop_conditioning_for_window(
     }
 
     let mut refs = Vec::with_capacity(cond.refs.len());
-    for blk in &cond.refs {
+    let mut owned_bytes = keyframes.iter().map(H3Keyframe::host_bytes).sum::<usize>();
+    for blk in cond.refs.iter() {
         if matches!(blk.kind, H3RefKind::Video | H3RefKind::VideoAudio) && blk.latent_t == vid_total
         {
             let sliced_v = blk.video_latent.as_ref().map(|vlat| {
@@ -1467,7 +1631,7 @@ pub fn crop_conditioning_for_window(
                 }
                 out
             });
-            refs.push(H3RefBlock {
+            let sliced = H3RefBlock {
                 kind: blk.kind,
                 video_latent: sliced_v,
                 latent_t: win.eval_video_indices.len(),
@@ -1477,13 +1641,15 @@ pub fn crop_conditioning_for_window(
                 ref_audio_t: new_rt,
                 keep_token_indices: remapped_keep,
                 sparse_prune_ratio: blk.sparse_prune_ratio,
-            });
+            };
+            owned_bytes += sliced.host_bytes();
+            refs.push(Cow::Owned(sliced));
         } else {
-            refs.push(blk.clone());
+            refs.push(Cow::Borrowed(blk));
         }
     }
 
-    let denoise_mask = cond.denoise_mask.as_ref().map(|m| {
+    let denoise_mask = cond.denoise_mask.map(|m| {
         ContextWindowScheduler::slice_5d_temporal(
             m,
             1,
@@ -1492,7 +1658,7 @@ pub fn crop_conditioning_for_window(
             &win.eval_video_indices,
         )
     });
-    let audio_denoise_mask = cond.audio_denoise_mask.as_ref().and_then(|m| {
+    let audio_denoise_mask = cond.audio_denoise_mask.and_then(|m| {
         if aud_total == 0 || win.audio_indices.is_empty() {
             None
         } else if m.len() == 2 * aud_total {
@@ -1514,17 +1680,14 @@ pub fn crop_conditioning_for_window(
         }
     });
 
-    H3Conditioning {
+    owned_bytes += vec_host_bytes(&denoise_mask) + vec_host_bytes(&audio_denoise_mask);
+    H3WindowCond {
         keyframes,
         refs,
-        visual_cond_noise_aug: cond.visual_cond_noise_aug,
-        audio_cond_noise_aug: cond.audio_cond_noise_aug,
-        seed: cond.seed,
         denoise_mask,
-        denoise_mask_h: cond.denoise_mask_h,
-        denoise_mask_w: cond.denoise_mask_w,
         audio_denoise_mask,
-        spatial_tile_view: cond.spatial_tile_view,
+        whole: cond,
+        _counted: crate::unified::OwnedHostCopies::counted(owned_bytes),
     }
 }
 
@@ -1583,19 +1746,23 @@ pub trait MiniMaxH3ControlHook: Send {
     ) -> Result<()>;
 }
 
+/// The key of the row computed for timestep `t`. Timesteps lie in `[-1, 2]`, and the offset
+/// keeps the keys of neighbouring timesteps neighbours down to the lowest.
 #[inline]
-fn adaln_t_key(t: f32) -> u32 {
-    (t.clamp(-1.0, 2.0) * 1_000_000.0).round() as i32 as u32
+fn adaln_t_key(t: f32) -> u64 {
+    ((t.clamp(-1.0, 2.0) * 1_000_000.0).round() as i64 + 1_000_000) as u64
 }
 
-/// The cached key for timestep `t`, if any. A neighbouring key counts: the same timestep
-/// reaches the cache through different float arithmetic at warm-up and at each step, and a
-/// value at a rounding boundary would otherwise miss and evaluate every layer again.
-fn adaln_cached_key<V>(cache: &BTreeMap<u32, V>, t: f32) -> Option<u32> {
-    let k = adaln_t_key(t);
-    [k, k.wrapping_sub(1), k.wrapping_add(1)]
+/// Keys this close name one row. The same timestep reaches the rows through different
+/// float arithmetic at admission, at warm-up and at each step, and a value at a rounding
+/// boundary would otherwise miss and evaluate every layer again.
+const ADALN_KEY_SLACK: u64 = 1;
+
+/// The key `spelled` has for the timestep keyed `key`: its own, or else a neighbouring one.
+fn adaln_spelled_key(spelled: &BTreeMap<u64, f32>, key: u64) -> Option<u64> {
+    [key, key.wrapping_sub(ADALN_KEY_SLACK), key.wrapping_add(ADALN_KEY_SLACK)]
         .into_iter()
-        .find(|c| cache.contains_key(c))
+        .find(|near| spelled.contains_key(near))
 }
 
 struct CurveWeights {
@@ -1608,26 +1775,60 @@ struct CurveWeights {
 }
 
 impl CurveWeights {
-    fn bytes(&self) -> usize {
-        (self.table.capacity()
-            + self.final_weight.capacity()
-            + self.final_bias.capacity()
-            + self
-                .block_weights
-                .iter()
-                .map(|(w, b)| w.capacity() + b.capacity())
-                .sum::<usize>())
-            * size_of::<f32>()
+    /// The checkpoint tensors a curve keeps on the host, each as `f32`.
+    fn tensor_names() -> impl Iterator<Item = String> {
+        let projections = (0..=NUM_LAYERS).flat_map(|i| {
+            let name = projection_name(i);
+            [format!("{name}.weight"), format!("{name}.bias")]
+        });
+        std::iter::once("adaln_t_table".to_string()).chain(projections)
+    }
+
+    /// Host bytes of the curve of the checkpoint `st`: what a call is admitted with, and
+    /// what loading it must come to.
+    fn host_bytes(st: &SafetensorsFile) -> Result<usize> {
+        let mut bytes = 0;
+        for name in Self::tensor_names() {
+            bytes += st.meta(&name)?.numel() * size_of::<f32>();
+        }
+        Ok(bytes)
     }
 }
 
-impl Drop for CurveWeights {
-    fn drop(&mut self) {
-        HostRamPool::global().note_free(self.bytes());
+impl HostSpec for CurveWeights {
+    fn load_host(st: &SafetensorsFile, _: usize) -> Result<(Self, usize, usize)> {
+        let table = st.read_f32_vec("adaln_t_table")?;
+        let &[grid_n, t_dim] = st.meta("adaln_t_table")?.shape.as_slice() else {
+            bail!("Expected a two-dimensional MiniMax H3 timestep table");
+        };
+        let block_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..NUM_LAYERS)
+            .into_par_iter()
+            .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
+                let w = st.read_f32_vec(&format!("blocks.{bi}.adaln_proj.linear.weight"))?;
+                let b = st.read_f32_vec(&format!("blocks.{bi}.adaln_proj.linear.bias"))?;
+                Ok((w, b))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let final_weight = st.read_f32_vec("final_layer.adaln_proj.linear.weight")?;
+        let final_bias = st.read_f32_vec("final_layer.adaln_proj.linear.bias")?;
+        let values = table.len()
+            + final_weight.len()
+            + final_bias.len()
+            + block_weights.iter().map(|(w, b)| w.len() + b.len()).sum::<usize>();
+        let bytes = values * size_of::<f32>();
+        anyhow::ensure!(
+            bytes == Self::host_bytes(st)?,
+            "The MiniMax H3 timestep curve was read as {bytes} bytes, not the bytes its call was admitted with"
+        );
+        Ok((Self { table, grid_n, t_dim, block_weights, final_weight, final_bias }, bytes, 0))
     }
 }
 
-const ADALN_ROW_BYTES: usize = (NUM_LAYERS * 18 + 2) * HIDDEN_SIZE * size_of::<f32>();
+/// The `kind` of the rows a MiniMax H3 checkpoint without a timestep curve computes: for a
+/// timestep, the modulation of every block and of the final layer.
+const ADALN_ROWS: &str = "minimax_h3.adaln_rows";
+/// Values in one row: 18 modulations a block, and the final layer's shift and scale.
+const ADALN_ROW_LEN: usize = (NUM_LAYERS * 18 + 2) * HIDDEN_SIZE;
 
 fn projection_name(i: usize) -> String {
     if i < NUM_LAYERS {
@@ -1637,264 +1838,101 @@ fn projection_name(i: usize) -> String {
     }
 }
 
+/// The bytes `pack` lays out: the size of the block its weights pack into.
+fn packed_bytes<T>(pack: impl FnOnce(&mut WindowBlobSink<'_>) -> Result<T>) -> Result<usize> {
+    let mut layout = WindowBlobSink::measure();
+    pack(&mut layout)?;
+    Ok(layout.next_offset())
+}
+
 fn projection_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
     (0..=NUM_LAYERS)
-        .map(|i| Ok(estimate_packed_linear_bytes(st, &projection_name(i), DType::BF16)? + (8 << 20)))
+        .map(|i| packed_bytes(|b| pack_linear(st, &projection_name(i), DType::BF16, None, b)))
         .collect()
 }
 
-struct AdalnRow {
-    blocks: Vec<f32>,
-    final_layer: Vec<f32>,
-}
-
-impl Drop for AdalnRow {
-    fn drop(&mut self) {
-        HostRamPool::global().note_free(ADALN_ROW_BYTES);
-    }
-}
-
+/// The schedule a model without a timestep curve was last told it runs.
 #[derive(Default)]
-struct AdalnRows {
-    schedule: BTreeMap<u32, f32>,
-    values: BTreeMap<u32, Arc<AdalnRow>>,
+struct AdalnSchedule {
+    /// Its timesteps as the schedule spells them, by key. A step computes a row from this
+    /// spelling, so the row does not depend on the arithmetic the step reached it by.
+    spelled: BTreeMap<u64, f32>,
+    /// Keeps the schedule's rows while the pool has room for them.
+    plan: Option<ComputedPlan>,
 }
 
-/// Admission can overlap a different schedule on the same checkpoint. Keep
-/// credited rows in the bank across both schedule changes and pool reclaim.
-#[derive(Default)]
-pub struct H3ScheduleHold {
-    weights: dinkster_hal::HostWeightHold,
-    rows: Vec<Arc<AdalnRow>>,
-    pub projection_bytes: usize,
-    pub missing_row_bytes: usize,
-}
-
-impl H3ScheduleHold {
-    pub fn reserve(
-        owners: impl Iterator<Item = Arc<dyn dinkster_hal::HostWeightOwner>>,
-        steps: usize,
-        sampler: SamplerKind,
-        base: usize,
-        projections: usize,
-    ) -> Result<(Self, usize)> {
-        let keys = MiniMaxH3Model::schedule_keys(steps, sampler)?;
-        let mut hold = Self::default();
-        let mut held = 0;
-        for owner in owners {
-            if let Some(bank) = (&*owner as &dyn std::any::Any).downcast_ref::<AdalnBackend>() {
-                if let AdalnData::Unpruned(cache) = &bank.data {
-                    if let Ok(rows) = cache.try_lock() {
-                        hold.rows.extend(keys.iter().filter_map(|k| rows.values.get(k).cloned()));
-                    }
-                    continue;
-                }
-            }
-            held += hold.weights.protect(&owner);
-        }
-        let missing = keys.len() - hold.rows.len();
-        hold.missing_row_bytes = missing * ADALN_ROW_BYTES;
-        let mut request = base.saturating_sub(held) + hold.missing_row_bytes;
-        if missing != 0 {
-            hold.projection_bytes = projections;
-            request += projections;
-        }
-        Ok((hold, request))
-    }
-}
-
+/// What turns a timestep into the modulation of every block.
 enum AdalnData {
-    Curve(Mutex<Option<Arc<CurveWeights>>>),
-    Unpruned(Mutex<AdalnRows>),
+    /// A curve the checkpoint holds, evaluated on the host at each step.
+    Curve(Arc<CheckpointHost<CurveWeights>>),
+    /// Rows computed through the checkpoint's projections and kept in the shared store.
+    Unpruned { store: Arc<ComputedStore>, schedule: Mutex<AdalnSchedule> },
 }
 
 struct AdalnBackend {
     source: crate::DiskSourceStamp,
     data: AdalnData,
-    last_use: AtomicU64,
-    admission_holds: AtomicUsize,
-}
-
-impl dinkster_hal::HostWeightOwner for AdalnBackend {
-    fn admission_holds(&self) -> &AtomicUsize {
-        &self.admission_holds
-    }
-}
-
-impl HostRamReclaimer for AdalnBackend {
-    fn host_holder_id(&self) -> usize {
-        self as *const Self as usize
-    }
-    fn last_used_tick(&self) -> u64 {
-        self.last_use.load(Ordering::Relaxed)
-    }
-    fn is_active_in_dma(&self) -> bool {
-        false
-    }
-    fn registered_pinned_bytes(&self) -> usize {
-        0
-    }
-    fn unregister_pinned_bytes(&self, _: usize) -> usize {
-        0
-    }
-    fn can_evict_to_disk(&self) -> bool {
-        matches!(self.data, AdalnData::Curve(_))
-    }
-    fn held_host_bytes(&self) -> usize {
-        match &self.data {
-            AdalnData::Curve(slot) => slot
-                .try_lock()
-                .ok()
-                .and_then(|s| s.as_ref().map(|w| w.bytes()))
-                .unwrap_or(0),
-            AdalnData::Unpruned(rows) => rows
-                .try_lock()
-                .map(|r| r.values.len() * ADALN_ROW_BYTES)
-                .unwrap_or(0),
-        }
-    }
-    fn discard_cached_results(&self, target: usize) -> usize {
-        let AdalnData::Unpruned(cache) = &self.data else {
-            return 0;
-        };
-        let Ok(mut rows) = cache.try_lock() else {
-            return 0;
-        };
-        if self.admission_holds.load(Ordering::Acquire) != 0 {
-            return 0;
-        }
-        let mut freed = 0;
-        rows.values.retain(|_, row| {
-            if freed >= target || Arc::strong_count(row) > 1 {
-                return true;
-            }
-            freed += ADALN_ROW_BYTES;
-            false
-        });
-        freed
-    }
-    fn evict_host_to_disk(&self, target: usize) -> usize {
-        let AdalnData::Curve(slot) = &self.data else {
-            return 0;
-        };
-        let Ok(mut slot) = slot.try_lock() else {
-            return 0;
-        };
-        let Some(weights) = slot.as_ref() else {
-            return 0;
-        };
-        if target == 0 || Arc::strong_count(weights) > 1 || self.admission_holds.load(Ordering::Acquire) != 0 {
-            return 0;
-        }
-        let bytes = weights.bytes();
-        *slot = None;
-        bytes
-    }
 }
 
 impl AdalnBackend {
-    fn from_safetensors(st: &SafetensorsFile) -> Result<Arc<Self>> {
-        static BANKS: crate::HostRegistry<AdalnBackend> = OnceLock::new();
-        let bank = crate::shared_host_owner(&BANKS, st.path(), |source| Self {
-            source,
-            data: if st.contains("adaln_t_table") {
-                AdalnData::Curve(Mutex::default())
-            } else {
-                AdalnData::Unpruned(Mutex::default())
-            },
-            last_use: AtomicU64::new(HostRamPool::global().next_tick()),
-            admission_holds: AtomicUsize::new(0),
-        })?;
-        bank.curve(Some(st))?;
-        Ok(bank)
-    }
-
-    fn curve(&self, initial: Option<&SafetensorsFile>) -> Result<Option<Arc<CurveWeights>>> {
-        let AdalnData::Curve(slot) = &self.data else {
-            return Ok(None);
+    fn from_safetensors(st: &SafetensorsFile) -> Result<Self> {
+        let data = if st.contains("adaln_t_table") {
+            static HOSTS: crate::HostRegistry<CheckpointHost<CurveWeights>> = OnceLock::new();
+            let host = CheckpointHost::shared(&HOSTS, st.path())?;
+            host.acquire_from(st)?;
+            AdalnData::Curve(host)
+        } else {
+            let store = ComputedStore::shared(ADALN_ROWS, st.path(), ADALN_ROW_LEN, ADALN_KEY_SLACK)?;
+            AdalnData::Unpruned { store, schedule: Mutex::default() }
         };
-        let mut slot = slot.lock().unwrap();
-        if slot.is_none() {
-            self.source.verify()?;
-            let reopened;
-            let st = match initial {
-                Some(st) => st,
-                None => {
-                    reopened = SafetensorsFile::open(&self.source.canonical_path)?;
-                    &reopened
-                }
-            };
-            let table = st.read_f32_vec("adaln_t_table")?;
-            let grid_n = st.meta("adaln_t_table")?.shape[0];
-            let t_dim = st.meta("adaln_t_table")?.shape[1];
-            let pool = HostRamPool::global();
-            pool.ensure_host_ram_budget(
-                table.len() * 4 + (t_dim + 1) * ADALN_ROW_BYTES,
-                self.host_holder_id(),
-            );
-            let block_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..NUM_LAYERS)
-                .into_par_iter()
-                .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
-                    let w = st.read_f32_vec(&format!("blocks.{bi}.adaln_proj.linear.weight"))?;
-                    let b = st.read_f32_vec(&format!("blocks.{bi}.adaln_proj.linear.bias"))?;
-                    Ok((w, b))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let final_weight = st.read_f32_vec("final_layer.adaln_proj.linear.weight")?;
-            let final_bias = st.read_f32_vec("final_layer.adaln_proj.linear.bias")?;
-            let weights = Arc::new(CurveWeights {
-                table,
-                grid_n,
-                t_dim,
-                block_weights,
-                final_weight,
-                final_bias,
-            });
-            pool.note_alloc(weights.bytes());
-            if initial.is_none() {
-                pool.note_reload(weights.bytes());
-            }
-            *slot = Some(weights);
-        }
-        Ok(slot.clone())
+        Ok(Self { source: crate::DiskSourceStamp::capture(st.path())?, data })
     }
 
+    /// What keeps this model's timestep data on the host.
+    fn host_owner(&self) -> Arc<dyn dinkster_hal::HostWeightOwner> {
+        match &self.data {
+            AdalnData::Curve(host) => host.clone(),
+            AdalnData::Unpruned { store, .. } => store.clone(),
+        }
+    }
+
+    fn curve(&self) -> Result<Option<Arc<HostLayout<CurveWeights>>>> {
+        match &self.data {
+            AdalnData::Curve(host) => host.acquire().map(Some),
+            AdalnData::Unpruned { .. } => Ok(None),
+        }
+    }
+
+    /// Says which timesteps the model is about to step through, and computes their rows
+    /// ahead in one pass over the projections where the store allows it.
     fn prehoist(&self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
-        let AdalnData::Unpruned(cache) = &self.data else {
+        let AdalnData::Unpruned { store, schedule } = &self.data else {
             return Ok(());
         };
-        let mut rows = cache.lock().unwrap();
-        rows.schedule = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
-        let AdalnRows { schedule, values } = &mut *rows;
-        values.retain(|k, row| schedule.contains_key(k) || Arc::strong_count(row) > 1);
-        let need = schedule.keys().filter(|k| !values.contains_key(k)).count() * ADALN_ROW_BYTES;
-        if HostRamPool::global().compute_tier2_shortfall(need) > 0 {
-            return Ok(());
-        }
-        self.fill_rows(backend, t_vals, values)
+        let mut schedule = schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The rows of the schedule before give way before this one's are computed.
+        schedule.plan = None;
+        schedule.spelled = t_vals.iter().map(|&t| (adaln_t_key(t), t)).collect();
+        let keys: Vec<u64> = schedule.spelled.keys().copied().collect();
+        let plan = store.plan(&keys);
+        let spelled = &schedule.spelled;
+        store.prepare(&plan, |keys, rows| {
+            let timesteps: Vec<f32> = keys.iter().map(|key| spelled[key]).collect();
+            self.fill_rows(backend, &timesteps, rows)
+        })?;
+        schedule.plan = Some(plan);
+        Ok(())
     }
 
-    /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
-    /// `adaln_proj` matrices stream ONCE before `BlockStreamer` allocates resident VRAM).
+    /// Computes the row of each of `missing`, in one batched pass (crucial for unpruned
+    /// 32 GB checkpoints so the 13 GB `adaln_proj` matrices stream ONCE before
+    /// `BlockStreamer` allocates resident VRAM).
     fn fill_rows(
         &self,
         backend: &Arc<CudaBackend>,
-        t_vals: &[f32],
-        guard: &mut BTreeMap<u32, Arc<AdalnRow>>,
+        missing: &[f32],
+        rows: &mut [ComputedRow],
     ) -> Result<()> {
-        let mut missing: Vec<f32> = {
-            t_vals
-                .iter()
-                .copied()
-                .filter(|&t| adaln_cached_key(guard, t).is_none())
-                .collect()
-        };
-        missing.sort_by(|a, b| adaln_t_key(*a).cmp(&adaln_t_key(*b)));
-        missing.dedup_by(|a, b| adaln_t_key(*a) == adaln_t_key(*b));
-        if missing.is_empty() {
-            return Ok(());
-        }
-
         self.source.verify()?;
         let st = SafetensorsFile::open(&self.source.canonical_path)?;
         let m_rows = missing.len();
@@ -1962,28 +2000,37 @@ impl AdalnBackend {
         };
 
         let fout_dim = 2 * HIDDEN_SIZE;
-        let mut per_row_blocks = vec![vec![0.0f32; NUM_LAYERS * out_dim]; m_rows];
-        let mut fraw = Vec::new();
         let mut project = |bi: usize, spec: &LinearSpec, base, be: &CudaBackend| -> Result<()> {
             let cols = if bi < NUM_LAYERS { out_dim } else { fout_dim };
+            // A timestep's row must not depend on which other timesteps are computed with
+            // it: a schedule computes many at once and a step only its own. The quantized
+            // product is exact in integers whatever the number of rows. The library that
+            // multiplies any other projection picks its kernel from the number of rows, and
+            // the kernels round differently, so those run one row at a time.
+            let together = match spec.encoding {
+                dinkster_nn::LinearEncoding::Int8ConvRot { .. } => m_rows,
+                _ => 1,
+            };
             unsafe {
-                exec_linear(
-                    be,
-                    spec,
-                    base,
-                    ws.ptr_offset(off_te),
-                    m_rows,
-                    DType::BF16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_out_bf16),
-                    &scratch,
-                )?;
+                for row in (0..m_rows).step_by(together) {
+                    exec_linear(
+                        be,
+                        spec,
+                        base,
+                        ws.ptr_offset(off_te + row * t_dim * 2),
+                        together,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_out_bf16 + row * cols * 2),
+                        &scratch,
+                    )?;
+                }
                 dinkster_kernels::dk_cast_bf16_to_f32(
                     ws.ptr_offset(off_out_bf16),
                     ws.ptr_offset(off_out_f32) as *mut f32,
@@ -1992,17 +2039,13 @@ impl AdalnBackend {
                 );
             }
             let raw = ws.download_vec::<f32>(off_out_f32, m_rows * cols)?;
-            if bi < NUM_LAYERS {
-                for r in 0..m_rows {
-                    per_row_blocks[r][bi * out_dim..(bi + 1) * out_dim]
-                        .copy_from_slice(&raw[r * out_dim..(r + 1) * out_dim]);
-                }
-            } else {
-                fraw = raw;
+            // A row is every block's projection and then the final layer's.
+            for (r, row) in rows.iter_mut().enumerate() {
+                row[bi * out_dim..][..cols].copy_from_slice(&raw[r * cols..(r + 1) * cols]);
             }
             Ok(())
         };
-        for range in crate::host_layout::staging_ranges(&caps, backend.host_staging_bytes())? {
+        for range in crate::host_layout::staging_ranges(backend, &caps) {
             let (specs, mut weights) = BlockStreamer::build_streaming_from_checkpoint_range(
                 backend,
                 st.path(),
@@ -2018,20 +2061,6 @@ impl AdalnBackend {
             backend.sync_all()?;
         }
         drop(ws);
-
-        {
-            for (r, &tv) in missing.iter().enumerate() {
-                let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
-                HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
-                guard.insert(
-                    adaln_t_key(tv),
-                    Arc::new(AdalnRow {
-                        blocks: std::mem::take(&mut per_row_blocks[r]),
-                        final_layer: fvec,
-                    }),
-                );
-            }
-        }
         Ok(())
     }
 
@@ -2048,11 +2077,9 @@ impl AdalnBackend {
         let mut block_mods = vec![0.0f32; NUM_LAYERS * block_mod_stride];
         let mut final_mods = vec![0.0f32; 2 * m * HIDDEN_SIZE]; // [shift (m * D), scale (m * D)]
 
-        self.last_use
-            .store(HostRamPool::global().next_tick(), Ordering::Relaxed);
         match &self.data {
-            AdalnData::Curve(_) => {
-                let curve = self.curve(None)?.unwrap();
+            AdalnData::Curve(host) => {
+                let curve = host.acquire()?;
                 let CurveWeights {
                     table,
                     grid_n,
@@ -2060,7 +2087,7 @@ impl AdalnBackend {
                     block_weights,
                     final_weight,
                     final_bias,
-                } = curve.as_ref();
+                } = &curve.spec;
                 let td = *t_dim;
                 let gn = *grid_n;
                 let mut t_emb = vec![0.0f32; m * td];
@@ -2122,35 +2149,27 @@ impl AdalnBackend {
                         .copy_from_slice(&f_row[HIDDEN_SIZE..2 * HIDDEN_SIZE]);
                 }
             }
-            AdalnData::Unpruned(cache) => {
-                // Pin the rows through assembly. The pool can ask for memory
+            AdalnData::Unpruned { store, schedule } => {
+                // This step's timesteps, as the schedule spells them.
+                let wanted: Vec<f32> = {
+                    let schedule = schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let spelled = &schedule.spelled;
+                    let spell = |&t: &f32| {
+                        adaln_spelled_key(spelled, adaln_t_key(t)).map_or(t, |key| spelled[&key])
+                    };
+                    unique_t.iter().map(spell).collect()
+                };
+                let keys: Vec<u64> = wanted.iter().map(|&t| adaln_t_key(t)).collect();
+                // The store keeps the rows through assembly: the pool can ask for memory
                 // while the projection pass allocates its own workspace.
-                let mut rows = cache.lock().unwrap();
-                let AdalnRows { schedule, values } = &mut *rows;
-                let wanted: Vec<_> = unique_t
-                    .iter()
-                    .map(|&t| adaln_cached_key(schedule, t).map_or(t, |k| schedule[&k]))
-                    .collect();
-                let hits: Vec<_> = wanted
-                    .iter()
-                    .filter_map(|&t| adaln_cached_key(values, t))
-                    .collect();
-                values.retain(|k, row| schedule.contains_key(k) || hits.contains(k) || Arc::strong_count(row) > 1);
-                if HostRamPool::global()
-                    .compute_tier2_shortfall((wanted.len() - hits.len()) * ADALN_ROW_BYTES)
-                    > 0
-                {
-                    values.retain(|k, row| hits.contains(k) || Arc::strong_count(row) > 1);
-                }
-                self.fill_rows(backend, &wanted, values)?;
+                let computed = store.rows(&keys, |missing, rows| {
+                    let timestep = |key| wanted[keys.iter().position(|k| k == key).unwrap()];
+                    let timesteps: Vec<f32> = missing.iter().map(timestep).collect();
+                    self.fill_rows(backend, &timesteps, rows)
+                })?;
                 let out_dim = 18 * HIDDEN_SIZE;
-                for (t_slot, &tv) in wanted.iter().enumerate() {
-                    let key = adaln_cached_key(values, tv)
-                        .expect("prehoist cached every timestep of the step");
-                    let AdalnRow {
-                        blocks: b_raw,
-                        final_layer: f_raw,
-                    } = values[&key].as_ref();
+                for (t_slot, row) in computed.iter().enumerate() {
+                    let (b_raw, f_raw) = row.split_at(NUM_LAYERS * out_dim);
                     for bi in 0..NUM_LAYERS {
                         let dst_blk =
                             &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
@@ -2176,17 +2195,34 @@ impl AdalnBackend {
     }
 }
 
-fn token_refiner_capacity(st: &SafetensorsFile) -> Result<usize> {
-    let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
+/// The norm weights and the four projections of a token refiner block.
+type RefinerBlock = (usize, usize, usize, usize, LinearSpec, LinearSpec, LinearSpec, LinearSpec);
+
+/// Packs the text projection and the token refiner.
+fn pack_refiner(
+    st: &SafetensorsFile,
+    sw: &mut impl BlobSink,
+) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
+    let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, sw)?;
+    let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
     for i in 0..REFINER_LAYERS {
         let pfx = format!("token_refiner.blocks.{i}");
-        ref_cap += estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
-            + (2 << 20);
+        let n1 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
+        let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
+        let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
+        let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
+        let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, sw)?;
+        let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, sw)?;
+        let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, sw)?;
+        let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, sw)?;
+        ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
     }
-    Ok(ref_cap)
+    let final_norm_off = sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
+    Ok((cond_proj, ref_blocks, final_norm_off))
+}
+
+fn token_refiner_capacity(st: &SafetensorsFile) -> Result<usize> {
+    packed_bytes(|b| pack_refiner(st, b))
 }
 
 /// Releases the projection and token refiner before the denoiser needs the device memory.
@@ -2205,38 +2241,6 @@ fn run_hoisted_token_refiner(
     }
     backend.bind_thread();
     let ref_cap = token_refiner_capacity(st)?;
-    type RefinerBlock = (
-        usize,
-        usize,
-        usize,
-        usize,
-        LinearSpec,
-        LinearSpec,
-        LinearSpec,
-        LinearSpec,
-    );
-    fn pack_refiner(
-        st: &SafetensorsFile,
-        sw: &mut impl BlobSink,
-    ) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
-        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, sw)?;
-        let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
-        for i in 0..REFINER_LAYERS {
-            let pfx = format!("token_refiner.blocks.{i}");
-            let n1 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, sw)?;
-            let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, sw)?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, sw)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, sw)?;
-            ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
-        }
-        let final_norm_off =
-            sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
-        Ok((cond_proj, ref_blocks, final_norm_off))
-    }
     let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
     let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
         backend,
@@ -2777,12 +2781,32 @@ impl WorkspaceLayout {
     }
 }
 
+/// Where a windowed pass keeps each window's state between blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowStatePlacement {
+    None,
+    Device,
+    Host,
+}
+
+/// Where a pass of the denoiser ran: its weights, and the layout of its scratch memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3Placement {
+    pub weights: dinkster_nn::WeightPlacement,
+    pub workspace_bytes: usize,
+    /// Rows the workspace is laid out for.
+    pub sequence_rows: usize,
+    /// Rows the MLP runs at once; fewer than `sequence_rows` when it runs in tiles.
+    pub mlp_tile_rows: usize,
+    pub window_state: WindowStatePlacement,
+}
+
 enum WindowStateStorage {
     Vmm {
         buf: ManagedWorkspace,
     },
     HostPinned {
-        slots: Vec<PinnedHostBuffer>,
+        slots: Vec<AccountedHostBuffer>,
     },
 }
 
@@ -2792,7 +2816,7 @@ fn h3_cond_fingerprint(
     orig_h: usize,
     orig_w: usize,
     aud_t: usize,
-    cond: &H3Conditioning,
+    cond: H3CondView<'_>,
 ) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -2803,14 +2827,14 @@ fn h3_cond_fingerprint(
     cond.audio_cond_noise_aug.to_bits().hash(&mut h);
     cond.spatial_tile_view.hash(&mut h);
     cond.keyframes.len().hash(&mut h);
-    for kf in &cond.keyframes {
+    for kf in cond.keyframes {
         kf.resolved_frame_index.to_bits().hash(&mut h);
         (kf.vt, kf.lat_h, kf.lat_w, kf.rt).hash(&mut h);
         key(&kf.video_latent).hash(&mut h);
         key(&kf.audio_latent).hash(&mut h);
     }
     cond.refs.len().hash(&mut h);
-    for r in &cond.refs {
+    for r in cond.refs.iter() {
         (r.kind as u8).hash(&mut h);
         (r.latent_t, r.latent_h, r.latent_w, r.ref_audio_t).hash(&mut h);
         r.sparse_prune_ratio.map(f32::to_bits).hash(&mut h);
@@ -2819,8 +2843,8 @@ fn h3_cond_fingerprint(
         key(&r.audio_latent).hash(&mut h);
     }
     (cond.denoise_mask_h, cond.denoise_mask_w).hash(&mut h);
-    key(&cond.denoise_mask).hash(&mut h);
-    key(&cond.audio_denoise_mask).hash(&mut h);
+    cond.denoise_mask.map(crate::conditioning_key).hash(&mut h);
+    cond.audio_denoise_mask.map(crate::conditioning_key).hash(&mut h);
     h.finish()
 }
 
@@ -2846,7 +2870,7 @@ pub struct MiniMaxH3Model {
     lora_path: Option<PathBuf>,
     lora_strength: f32,
     inv_freq: Vec<f32>,
-    adaln: Arc<AdalnBackend>,
+    adaln: AdalnBackend,
     parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: Option<LinearSpec>,
@@ -2894,22 +2918,35 @@ pub struct H3BatchLaneInput<'a> {
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
 
+/// The first and last layers: the patch projections, the final norm and the outputs.
+type HeadSpecs = (LinearSpec, Option<LinearSpec>, usize, LinearSpec, Option<LinearSpec>);
+
+/// Packs the layers that run before the first block and after the last.
+fn pack_head(st: &SafetensorsFile, b: &mut impl BlobSink) -> Result<HeadSpecs> {
+    let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
+    let a_patch = if st.contains("audio_patch_proj.weight") {
+        Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
+    } else {
+        None
+    };
+    let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
+    let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
+    let a_out = if st.contains("final_layer.audio_out.weight") {
+        Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
+    } else {
+        None
+    };
+    Ok((v_patch, a_patch, final_norm, v_out, a_out))
+}
+
 fn head_capacity(st: &SafetensorsFile) -> Result<usize> {
-    let mut bytes = estimate_packed_linear_bytes(st, "video_patch_proj", DType::F32)?
-        + estimate_packed_linear_bytes(st, "final_layer.video_out", DType::F32)?
-        + (2 << 20);
-    for name in ["audio_patch_proj", "final_layer.audio_out"] {
-        if st.contains(&format!("{name}.weight")) {
-            bytes += estimate_packed_linear_bytes(st, name, DType::F32)?;
-        }
-    }
-    Ok(bytes)
+    packed_bytes(|b| pack_head(st, b))
 }
 
 const BLOCK_LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
 
 /// Each rank packs its own BF16 factors, independently of the shared checkpoint.
-pub fn lora_host_capacity(path: &Path) -> Result<usize> {
+fn lora_host_capacity(path: &Path) -> Result<usize> {
     let archive = LoraArchive::open(path, 1.0)?;
     let mut bytes = 0;
     let mut denoiser = 0;
@@ -2941,16 +2978,28 @@ pub fn lora_host_capacity(path: &Path) -> Result<usize> {
     Ok(crate::host_layout::mapped_blocks(&[denoiser, bytes]))
 }
 
+/// Packs block `i`, with `lora` merged into its weights when one is given.
+fn pack_block(
+    st: &SafetensorsFile,
+    i: usize,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+    b: &mut impl BlobSink,
+) -> Result<DitBlockSpec> {
+    let pfx = format!("blocks.{i}");
+    let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
+    let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
+    let q_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
+    let k_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
+    let qkv_proj = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, lora, b)?;
+    let out_proj = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, lora, b)?;
+    let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora, b)?;
+    let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora, b)?;
+    Ok(DitBlockSpec { norm1_off, norm2_off, q_norm_off, k_norm_off, qkv_proj, out_proj, fc1, fc2 })
+}
+
+/// The size of each block as the checkpoint packs it.
 fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
-    let mut caps = Vec::with_capacity(NUM_LAYERS);
-    for bi in 0..NUM_LAYERS {
-        let mut bytes = 4 << 20;
-        for name in BLOCK_LINEARS {
-            bytes += estimate_packed_linear_bytes(st, &format!("blocks.{bi}.{name}"), DType::BF16)?;
-        }
-        caps.push(bytes.next_multiple_of(2 << 20));
-    }
-    Ok(caps)
+    (0..NUM_LAYERS).map(|i| packed_bytes(|b| pack_block(st, i, None, b))).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -2976,35 +3025,59 @@ impl MiniMaxH3Model {
     }
 
     pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.clone()];
+        let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.host_owner()];
         for host in self.streamer.host_weight_owners() {
             owners.push(host);
         }
         owners
     }
 
-    /// Peak host backing and separately scheduled unpruned projections.
-    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize, usize, usize)> {
+    /// The host layout of the checkpoint at `path` run with `adapters`, with nothing on a
+    /// device, and the timestep rows a call that samples `schedule` computes.
+    pub fn host_demand(
+        path: &Path,
+        adapters: &[PathBuf],
+        schedule: Option<SampleSchedule>,
+    ) -> Result<HostDemand> {
+        use crate::host_layout::mapped_blocks;
         let st = SafetensorsFile::open(path)?;
         let mut caps = block_capacities(&st)?;
-        let blocks = crate::host_layout::mapped_blocks(&caps);
-        let scratch = crate::host_layout::mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
+        let streamed = mapped_blocks(&caps);
+        let largest = mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
         caps.push(head_capacity(&st)?);
         // A new prompt can load the refiner while the entire denoiser is resident.
         caps.push(token_refiner_capacity(&st)?);
-        let base = crate::host_layout::mapped_blocks(&caps)
-            + dinkster_safetensors::OpenFileReadAhead::host_capacity();
-        if !st.contains("adaln_t_table") {
-            let projections = projection_capacities(&st)?;
-            let largest = projections.iter().copied().max().unwrap();
-            return Ok((base, crate::host_layout::mapped_blocks(&projections), crate::host_layout::mapped_blocks(&[largest]), blocks, scratch));
-        }
-        let shape = &st.meta("adaln_t_table")?.shape;
-        let &[rows, width] = shape.as_slice() else {
-            bail!("Expected a two-dimensional MiniMax H3 timestep table");
+        let mut demand = HostDemand {
+            total: mapped_blocks(&caps) + dinkster_safetensors::OpenFileReadAhead::host_capacity(),
+            streamed,
+            largest,
+            ..Default::default()
         };
-        let curve = rows * width * size_of::<f32>() + (width + 1) * ADALN_ROW_BYTES;
-        Ok((base + curve, 0, 0, blocks, scratch))
+        for adapter in adapters {
+            demand.factors += lora_host_capacity(adapter)?;
+        }
+        if st.contains("adaln_t_table") {
+            demand.total += CurveWeights::host_bytes(&st)?;
+            return Ok(demand);
+        }
+        // Without a curve the model computes a row for each timestep of the schedule,
+        // reading its projections once for the rows the store lacks.
+        let projections = projection_capacities(&st)?;
+        let largest = projections.iter().copied().max().unwrap();
+        let keys = match schedule {
+            Some(schedule) => {
+                Self::schedule_keys(schedule.steps, SamplerKind::from_name(schedule.sampler)?)?
+            }
+            None => Vec::new(),
+        };
+        demand.computed.push(ComputedDemand {
+            kind: ADALN_ROWS,
+            source: crate::DiskSourceStamp::capture(path)?,
+            keys,
+            row_bytes: ADALN_ROW_LEN * size_of::<f32>(),
+            staging: (mapped_blocks(&projections), mapped_blocks(&[largest])),
+        });
+        Ok(demand)
     }
 
     pub(crate) fn active_timesteps(sigmas: &[f32], substeps: &[f32]) -> Vec<f32> {
@@ -3013,7 +3086,8 @@ impl MiniMaxH3Model {
         Self::expand_sigmas_to_adaln_t_vals(&evaluations)
     }
 
-    fn schedule_keys(steps: usize, sampler: SamplerKind) -> Result<Vec<u32>> {
+    /// The keys of the rows a sampler asks for over `steps` steps.
+    fn schedule_keys(steps: usize, sampler: SamplerKind) -> Result<Vec<u64>> {
         let sigmas = simple_sample_schedule(steps, sampler)?;
         let guider = CFGGuider { sampler, ..Default::default() };
         let mut keys: Vec<_> = Self::active_timesteps(&sigmas, &guider.substep_sigmas(&sigmas))
@@ -3079,32 +3153,13 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        fn pack_dit_head(
-            st: &SafetensorsFile,
-            b: &mut impl BlobSink,
-        ) -> Result<(LinearSpec, Option<LinearSpec>, usize, LinearSpec, Option<LinearSpec>)> {
-            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
-            let a_patch = if st.contains("audio_patch_proj.weight") {
-                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
-            let a_out = if st.contains("final_layer.audio_out.weight") {
-                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            Ok((v_patch, a_patch, final_norm, v_out, a_out))
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
             &[head_capacity(st)?],
             0,
-            |st_file, _, sw| pack_dit_head(st_file, sw),
+            |st_file, _, sw| pack_head(st_file, sw),
         )
         .context("Failed to load the MiniMax H3 first and last layers")?;
         let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
@@ -3128,49 +3183,6 @@ impl MiniMaxH3Model {
         let ws = ManagedWorkspace::new(backend);
 
         let block_caps = block_capacities(st)?;
-
-        fn pack_dit_sink(
-            st: &SafetensorsFile,
-            i: usize,
-            lora_opt: Option<(&LoraArchive, &GpuLoraMerger)>,
-            b: &mut impl BlobSink,
-        ) -> Result<DitBlockSpec> {
-            let pfx = format!("blocks.{i}");
-            let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let q_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let k_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-
-            let qkv_proj = pack_linear(
-                st,
-                &format!("{pfx}.attn.qkv_proj"),
-                DType::BF16,
-                lora_opt,
-                b,
-            )?;
-            let out_proj = pack_linear(
-                st,
-                &format!("{pfx}.attn.out_proj"),
-                DType::BF16,
-                lora_opt,
-                b,
-            )?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora_opt, b)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora_opt, b)?;
-
-            Ok(DitBlockSpec {
-                norm1_off,
-                norm2_off,
-                q_norm_off,
-                k_norm_off,
-                qkv_proj,
-                out_proj,
-                fc1,
-                fc2,
-            })
-        }
 
         // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
         // a different packed layout when a LoRA is attached (notably GGUF).
@@ -3200,7 +3212,7 @@ impl MiniMaxH3Model {
                 "minimax_h3.dit_blocks",
                 &block_caps,
                 0,
-                |st_file, i, sw| pack_dit_sink(st_file, i, None, sw),
+                |st_file, i, sw| pack_block(st_file, i, None, sw),
             )
             .context("Failed to stream-build MiniMax H3 DiT blocks")?
         } else {
@@ -3210,12 +3222,12 @@ impl MiniMaxH3Model {
                 0,
                 |i, sw| {
                     backend.bind_thread();
-                    pack_dit_sink(st, i, lora_opt, sw)
+                    pack_block(st, i, lora_opt, sw)
                 },
                 |i| {
                     backend.bind_thread();
                     let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                    let sp = pack_dit_sink(st, i, lora_opt, &mut b)?;
+                    let sp = pack_block(st, i, lora_opt, &mut b)?;
                     Ok((sp, b.finish_vec()))
                 },
             )
@@ -3329,6 +3341,21 @@ impl MiniMaxH3Model {
         self.streamer.num_resident()
     }
 
+    /// Where the last pass ran. Its output does not depend on any of this.
+    pub fn placement(&self) -> H3Placement {
+        H3Placement {
+            weights: self.streamer.placement(),
+            workspace_bytes: self.ws.mapped_bytes(),
+            sequence_rows: self.wsl.cap_s_len,
+            mlp_tile_rows: self.wsl.mlp_tile_m,
+            window_state: match &self.win_storage {
+                None => WindowStatePlacement::None,
+                Some(WindowStateStorage::Vmm { .. }) => WindowStatePlacement::Device,
+                Some(WindowStateStorage::HostPinned { .. }) => WindowStatePlacement::Host,
+            },
+        }
+    }
+
     #[inline]
     pub fn block_range(&self) -> (usize, usize) {
         self.block_range
@@ -3363,38 +3390,13 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        fn pack_dit_head_range(
-            st: &SafetensorsFile,
-            b: &mut impl BlobSink,
-        ) -> Result<(
-            LinearSpec,
-            Option<LinearSpec>,
-            usize,
-            LinearSpec,
-            Option<LinearSpec>,
-        )> {
-            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
-            let a_patch = if st.contains("audio_patch_proj.weight") {
-                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
-            let a_out = if st.contains("final_layer.audio_out.weight") {
-                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
-            } else {
-                None
-            };
-            Ok((v_patch, a_patch, final_norm, v_out, a_out))
-        }
         let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             &ckpt_path,
             "minimax_h3.dit_head",
             &[head_capacity(&st)?],
             0,
-            |st_file, _, sw| pack_dit_head_range(st_file, sw),
+            |st_file, _, sw| pack_head(st_file, sw),
         )
         .context("Failed to load MiniMax H3 head/final layers for block shard")?;
         let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
@@ -3416,34 +3418,6 @@ impl MiniMaxH3Model {
 
         let block_caps = block_capacities(&st)?;
 
-        fn pack_dit_range_sink(
-            st: &SafetensorsFile,
-            i: usize,
-            b: &mut impl BlobSink,
-        ) -> Result<DitBlockSpec> {
-            let pfx = format!("blocks.{i}");
-            let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let q_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let k_norm_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv_proj = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, b)?;
-            let out_proj = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, b)?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, b)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, b)?;
-            Ok(DitBlockSpec {
-                norm1_off,
-                norm2_off,
-                q_norm_off,
-                k_norm_off,
-                qkv_proj,
-                out_proj,
-                fc1,
-                fc2,
-            })
-        }
-
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,
             &ckpt_path,
@@ -3452,7 +3426,7 @@ impl MiniMaxH3Model {
             start_block,
             end_block,
             0,
-            |st_file, i, sw| pack_dit_range_sink(st_file, i, sw),
+            |st_file, i, sw| pack_block(st_file, i, None, sw),
         )
         .context("Failed to stream-build block-sharded MiniMax H3 DiT blocks")?;
         streamer.attach_stem(head);
@@ -5208,6 +5182,33 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
+        self.forward_raw_velocity_device_view(
+            refined_text_bf16, token_tags, vx_dev, ax_dev, in_dtype, out_vx_dev, out_ax_dev,
+            out_dtype, vid_t, orig_h, orig_w, aud_t, sigma, cond.into(), attn_cfg, caller_stream,
+        )
+    }
+
+    /// `forward_raw_velocity_device` on a view of the conditioning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn forward_raw_velocity_device_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        vx_dev: *const c_void,
+        ax_dev: *const c_void,
+        in_dtype: DType,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: H3CondView<'_>,
+        attn_cfg: &AttentionConfig,
+        caller_stream: *mut c_void,
+    ) -> Result<()> {
         self.evaluate_velocity(
             refined_text_bf16,
             token_tags,
@@ -5234,7 +5235,7 @@ impl MiniMaxH3Model {
         orig_w: usize,
         aud_t: usize,
         sigma: f32,
-        cond: &H3Conditioning,
+        cond: H3CondView<'_>,
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
@@ -5242,7 +5243,7 @@ impl MiniMaxH3Model {
         let text_len = token_tags.len();
         let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
         if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
-            let g = build_general_packed_geometry(
+            let g = build_packed_geometry(
                 text_len,
                 vid_t,
                 orig_h,
@@ -5370,10 +5371,10 @@ impl MiniMaxH3Model {
                     _ => {}
                 }
             }
-            let curve = self.adaln.curve(None)?;
+            let curve = self.adaln.curve()?;
             let curve_opt = curve
                 .as_ref()
-                .map(|w| (w.table.as_slice(), w.grid_n, w.t_dim));
+                .map(|w| (w.spec.table.as_slice(), w.spec.grid_n, w.spec.t_dim));
             for &hk in &self.control_hooks {
                 unsafe {
                     (&mut *hk).on_precompute_step(
@@ -5509,6 +5510,28 @@ impl MiniMaxH3Model {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_raw_velocity_view(
+            refined_text_bf16, token_tags, video_x, audio_carried, vid_t, orig_h, orig_w, aud_t,
+            sigma, cond.into(), attn_cfg,
+        )
+    }
+
+    /// `forward_raw_velocity` on a view of the conditioning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_raw_velocity_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: H3CondView<'_>,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
         anyhow::ensure!(video_x.len() == v_elems && audio_carried.len() == a_elems,
@@ -5569,7 +5592,7 @@ impl MiniMaxH3Model {
         let align256 = |x: usize| (x + 255) & !255;
 
         let text_len = token_tags.len();
-        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond.into());
         let geo = build_general_packed_geometry(
             text_len,
             vid_t,
@@ -6263,7 +6286,7 @@ impl MiniMaxH3Model {
         let align256 = |x: usize| (x + 255) & !255;
 
         let text_len = token_tags.len();
-        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond.into());
         let geo = build_general_packed_geometry(
             text_len,
             vid_t,
@@ -7227,9 +7250,34 @@ impl MiniMaxH3Model {
         cw_cfg: &ContextWindowConfig,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_windowed_velocity_view(
+            refined_text_bf16, token_tags, video_x, audio_carried, vid_t, orig_h, orig_w, aud_t,
+            sigma, step_idx, cond.into(), cw_cfg, attn_cfg,
+        )
+    }
+
+    /// `forward_windowed_velocity` on a view of the conditioning. Each window reads the
+    /// references it leaves whole where `cond` has them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_windowed_velocity_view(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        step_idx: usize,
+        cond: H3CondView<'_>,
+        cw_cfg: &ContextWindowConfig,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         if !ContextWindowScheduler::should_use_context(cw_cfg, vid_t) {
-            return self.forward_raw_velocity(
+            return self.forward_raw_velocity_view(
                 refined_text_bf16,
                 token_tags,
                 video_x,
@@ -7292,14 +7340,14 @@ impl MiniMaxH3Model {
         let mut max_t_slots = 0usize;
 
         for w in &windows {
-            let win_cond = crop_conditioning_for_window(cond, w, vid_t, aud_t);
-            let geo = build_general_packed_geometry(
+            let win_cond = crop_window(cond, w, vid_t, aud_t);
+            let geo = build_packed_geometry(
                 text_len,
                 w.eval_video_indices.len(),
                 orig_h,
                 orig_w,
                 w.audio_indices.len(),
-                &win_cond,
+                win_cond.view(),
                 &self.inv_freq,
             );
             let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
@@ -7307,8 +7355,8 @@ impl MiniMaxH3Model {
                 token_tags,
                 sigma_v,
                 sigma_a,
-                win_cond.visual_cond_noise_aug,
-                win_cond.audio_cond_noise_aug,
+                cond.visual_cond_noise_aug,
+                cond.audio_cond_noise_aug,
             );
             let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
             max_s_len = max_s_len.max(geo.seq_len);
@@ -7368,7 +7416,7 @@ impl MiniMaxH3Model {
             if win_storage.is_none() {
                 let mut slots = Vec::with_capacity(k_wins);
                 for _ in 0..k_wins {
-                    slots.push(PinnedHostBuffer::alloc(max_s_len * HIDDEN_SIZE * 2)?);
+                    slots.push(AccountedHostBuffer::pinned(max_s_len * HIDDEN_SIZE * 2)?);
                 }
                 win_storage = Some(WindowStateStorage::HostPinned { slots });
             }
@@ -7451,7 +7499,7 @@ impl MiniMaxH3Model {
                     let h_bytes = p.geo.seq_len * HIDDEN_SIZE * 2;
                     self.ws.copy_to_host_async(
                         self.wsl.off_h,
-                        &mut slots[wi].as_mut_slice()[..h_bytes],
+                        &mut slots[wi].inner_mut().as_mut_slice()[..h_bytes],
                         stream,
                     )?;
                     self.backend.sync_compute()?;
@@ -7565,7 +7613,7 @@ impl MiniMaxH3Model {
                         )?;
                         ws.copy_to_host_async(
                             wsl.off_h,
-                            &mut slots[wi].as_mut_slice()[..h_bytes],
+                            &mut slots[wi].inner_mut().as_mut_slice()[..h_bytes],
                             s_ptr,
                         )?;
                         be.sync_compute()
@@ -7918,9 +7966,6 @@ impl ParkableStage for MiniMaxH3Model {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         self.prewarmed_s_lens.clear();
         self.cached_rope_uploaded_key = None;
@@ -8306,6 +8351,12 @@ pub fn sample_minimax_h3_with_options(
     Ok(res)
 }
 
+/// Host bytes of the refined text of a prompt whose text is `text_values` values: a
+/// `[rows, 5376]` row of BF16 for each `[rows, 5120]` row of text.
+pub fn refined_text_host_bytes(text_values: usize) -> Option<usize> {
+    text_values.div_ceil(TEXT_DIM).checked_mul(HIDDEN_SIZE * size_of::<bf16>())
+}
+
 /// Standalone `condition_proj + token_refiner` execution that runs before resident DiT blocks are loaded,
 /// allowing 8 GiB VRAM workflows to evaluate `token_refiner` (~1.1 GiB temporary VMM) and immediately reclaim
 /// 100% of that VRAM before `BlockStreamer` packs resident DiT blocks!
@@ -8350,57 +8401,26 @@ mod tests {
     }
 
     #[test]
-    fn schedule_capacity_counts_each_stream_and_substep_once() {
-        let bytes = |steps, sampler| {
-            H3ScheduleHold::reserve(std::iter::empty(), steps, sampler, 0, 0).map(|(_, size)| size)
-        };
-        assert!(bytes(1000, SamplerKind::Euler).is_ok());
+    fn a_schedule_names_each_stream_and_substep_once() {
+        let keys = MiniMaxH3Model::schedule_keys;
+        assert!(keys(1000, SamplerKind::Euler).is_ok());
         for sampler in [SamplerKind::UniPc, SamplerKind::UniPcBh2] {
-            assert!(bytes(999, sampler).is_ok());
-            assert!(bytes(1000, sampler).is_err());
+            assert!(keys(999, sampler).is_ok());
+            assert!(keys(1000, sampler).is_err());
         }
         // Both streams start at zero. Held video and audio use distinct conditioning floors.
-        assert_eq!(MiniMaxH3Model::schedule_keys(1, SamplerKind::Res3s).unwrap(),
-            [0, 999_000, 1_000_000]);
-        assert_eq!(bytes(1, SamplerKind::Res3s).unwrap(), 3 * ADALN_ROW_BYTES);
-        assert_eq!(bytes(2, SamplerKind::ResMultistep).unwrap(), 5 * ADALN_ROW_BYTES);
-        assert_eq!(bytes(2, SamplerKind::Res2s).unwrap(), 7 * ADALN_ROW_BYTES);
-        assert_eq!(bytes(2, SamplerKind::Res3s).unwrap(), 9 * ADALN_ROW_BYTES);
-        assert_eq!(bytes(3, SamplerKind::Res3s).unwrap(), 15 * ADALN_ROW_BYTES);
-    }
-
-    #[test]
-    fn overlapping_schedule_holds_protect_only_matching_rows_until_release() {
-        let kind = SamplerKind::ResMultistep;
-        let mut rows = AdalnRows::default();
-        for key in MiniMaxH3Model::schedule_keys(2, kind).unwrap() {
-            HostRamPool::global().note_alloc(ADALN_ROW_BYTES);
-            rows.values.insert(key, Arc::new(AdalnRow {
-                blocks: Vec::new(),
-                final_layer: Vec::new(),
-            }));
-        }
-        let bank = Arc::new(AdalnBackend {
-            source: crate::DiskSourceStamp::capture(&std::env::current_exe().unwrap()).unwrap(),
-            data: AdalnData::Unpruned(Mutex::new(rows)),
-            last_use: AtomicU64::new(0),
-            admission_holds: AtomicUsize::new(0),
-        });
-        let reserve = |steps, sampler| {
-            let owner: Arc<dyn dinkster_hal::HostWeightOwner> = bank.clone();
-            H3ScheduleHold::reserve(std::iter::once(owner), steps, sampler, 0, 123).unwrap()
-        };
-        let (full, bytes) = reserve(2, kind);
-        assert_eq!(bytes, 0);
-        assert_eq!(reserve(2, SamplerKind::Res2s).1, 123 + 2 * ADALN_ROW_BYTES);
-        let (changed, bytes) = reserve(3, kind);
-        assert_eq!(bytes, 123 + 4 * ADALN_ROW_BYTES);
-        assert_eq!(bank.discard_cached_results(usize::MAX), 0);
-        drop(full);
-        assert_eq!(bank.discard_cached_results(usize::MAX), 2 * ADALN_ROW_BYTES);
-        assert_eq!(reserve(2, kind).1, 123 + 2 * ADALN_ROW_BYTES);
-        drop(changed);
-        assert_eq!(bank.discard_cached_results(usize::MAX), 3 * ADALN_ROW_BYTES);
+        let at = |timesteps: [f32; 3]| timesteps.map(adaln_t_key);
+        assert_eq!(keys(1, SamplerKind::Res3s).unwrap(), at([0.0, 0.999, 1.0]));
+        assert_eq!(at([0.0, 0.999, 1.0]), [1_000_000, 1_999_000, 2_000_000]);
+        let rows = |steps, sampler| keys(steps, sampler).unwrap().len();
+        assert_eq!(rows(2, SamplerKind::ResMultistep), 5);
+        assert_eq!(rows(2, SamplerKind::Res2s), 7);
+        assert_eq!(rows(2, SamplerKind::Res3s), 9);
+        assert_eq!(rows(3, SamplerKind::Res3s), 15);
+        // A timestep keeps its neighbours on both sides down to the lowest one.
+        assert_eq!(adaln_t_key(-1.0), 0);
+        assert_eq!(adaln_t_key(-1e-6) + 1, adaln_t_key(0.0));
+        assert_eq!(adaln_t_key(0.0) + 1, adaln_t_key(1e-6));
     }
 
     #[test]
@@ -8520,6 +8540,9 @@ mod tests {
 
     #[test]
     fn test_window_payload_keyframe_cropping() {
+        // A window's crop of the conditioning counts in the process's host pool, which other
+        // tests measure.
+        let _device = dinkster_hal::device_test_guard();
         let cond = H3Conditioning {
             keyframes: vec![
                 H3Keyframe {
@@ -8602,6 +8625,160 @@ mod tests {
             })
             .collect();
         assert_eq!(positions, [vec![16., 17., 19., 21.], vec![0., 2., 4., 5.]]);
+    }
+
+    fn test_inv_freq() -> Vec<f32> {
+        (0..16).map(|i| (1.0f64 / 10000.0f64.powf((2 * i) as f64 / 32.0)) as f32).collect()
+    }
+
+    /// Everything of a packed geometry that a conditioning decides.
+    fn packed(text: usize, [t, h, w, audio]: [usize; 4], cond: H3CondView<'_>) -> impl PartialEq {
+        let geo = build_packed_geometry(text, t, h, w, audio, cond, &test_inv_freq());
+        (
+            (geo.seq_len, geo.segments.len(), geo.target_video_start, geo.target_audio_start),
+            (geo.cos_tab, geo.sin_tab, geo.cond_video_rows, geo.cond_audio_rows),
+            (geo.pooled_video_mask, geo.pooled_audio_mask),
+        )
+    }
+
+    /// A pass that sets a tile view and noise levels of its own reads the prompt's
+    /// keyframes, references and masks where the prompt holds them, sees what a copy of
+    /// the prompt with those settings would show, and leaves the prompt as it was.
+    #[test]
+    fn a_pass_sets_its_tile_view_and_noise_levels_on_a_view_and_reads_the_prompt_in_place() {
+        let prompt = H3Conditioning {
+            keyframes: vec![H3Keyframe {
+                resolved_frame_index: 0.0,
+                video_latent: Some(vec![0.5; VIDEO_CHANNELS * 4 * 4]),
+                vt: 1,
+                lat_h: 4,
+                lat_w: 4,
+                audio_latent: None,
+                rt: 0,
+            }],
+            refs: vec![H3RefBlock {
+                video_latent: Some(vec![0.75; VIDEO_CHANNELS * 4 * 4]),
+                latent_h: 4,
+                latent_w: 4,
+                ..Default::default()
+            }],
+            denoise_mask: Some(vec![1.0, 0.0, 1.0]),
+            denoise_mask_h: 1,
+            denoise_mask_w: 1,
+            ..Default::default()
+        };
+        let tile = Some(((1, 2), (8, 12)));
+        let key = |cond: H3CondView<'_>| h3_cond_fingerprint(10, 3, 4, 4, 0, cond);
+        let shape = [3, 4, 4, 0];
+        for (tile, visual, audio) in [
+            (tile, VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP),
+            (None, 0.5, AUDIO_COND_TIMESTEP),
+            (tile, 0.5, 0.25),
+        ] {
+            let mut pass = H3CondView::from(&prompt);
+            pass.spatial_tile_view = tile;
+            pass.visual_cond_noise_aug = visual;
+            pass.audio_cond_noise_aug = audio;
+            assert!(std::ptr::eq(pass.keyframes, &prompt.keyframes[..]));
+            assert!(matches!(pass.refs, H3Refs::Prompt(blocks) if std::ptr::eq(blocks, &prompt.refs[..])));
+            assert!(std::ptr::eq(pass.denoise_mask.unwrap(), &prompt.denoise_mask.as_ref().unwrap()[..]));
+
+            let copy = H3Conditioning {
+                spatial_tile_view: tile,
+                visual_cond_noise_aug: visual,
+                audio_cond_noise_aug: audio,
+                ..prompt.clone()
+            };
+            assert_eq!(key(pass), key((&copy).into()));
+            assert_ne!(key(pass), key((&prompt).into()));
+            assert!(packed(10, shape, pass) == packed(10, shape, (&copy).into()));
+            assert!(packed(10, shape, pass) != packed(10, shape, (&prompt).into()));
+        }
+
+        assert_eq!(prompt.spatial_tile_view, None);
+        assert_eq!(
+            (prompt.visual_cond_noise_aug, prompt.audio_cond_noise_aug),
+            (VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP)
+        );
+    }
+
+    /// A window owns only what it cuts: slices of the frame guides, the masks and a
+    /// clip-long reference. A reference it leaves whole is read where the prompt holds
+    /// it. The pool counts exactly what the window owns, and a pass reads the window as
+    /// it would read a full copy of it.
+    #[test]
+    fn a_window_borrows_the_references_it_leaves_whole_and_counts_what_it_cuts() {
+        use crate::unified::HostCopy;
+        // Counts in the process's host pool, which other tests measure.
+        let _device = dinkster_hal::device_test_guard();
+        // The second frame guide lies past the first window.
+        let guide = |frame: f64| H3Keyframe {
+            resolved_frame_index: frame,
+            video_latent: Some(vec![0.5; VIDEO_CHANNELS * 2 * 2]),
+            vt: 1,
+            lat_h: 2,
+            lat_w: 2,
+            audio_latent: None,
+            rt: 0,
+        };
+        let prompt = H3Conditioning {
+            keyframes: vec![guide(0.0), guide(22.0)],
+            refs: vec![
+                H3RefBlock {
+                    video_latent: Some(vec![0.75; VIDEO_CHANNELS * 4 * 4]),
+                    latent_h: 4,
+                    latent_w: 4,
+                    ..Default::default()
+                },
+                H3RefBlock {
+                    kind: H3RefKind::Video,
+                    video_latent: Some((0..VIDEO_CHANNELS * 12 * 2 * 2).map(|i| i as f32 / 1e3).collect()),
+                    latent_t: 12,
+                    latent_h: 2,
+                    latent_w: 2,
+                    ..Default::default()
+                },
+            ],
+            denoise_mask: Some((0..12).map(|i| (i % 2) as f32).collect()),
+            denoise_mask_h: 1,
+            denoise_mask_w: 1,
+            ..Default::default()
+        };
+        let cw = ContextWindowConfig {
+            schedule: ContextScheduleKind::StandardStatic,
+            fuse_method: ContextFuseKind::Pyramid,
+            context_length: 7,
+            context_overlap: 2,
+            context_stride: 1,
+            closed_loop: false,
+            causal_window_fix: false,
+        };
+        let wins = ContextWindowScheduler::prepare_multimodal_windows(
+            &cw,
+            12,
+            65,
+            0,
+            ContextWindowScheduler::map_h3_window_to_audio,
+        );
+        let window = &wins[0];
+        let frames = window.eval_video_indices.len();
+        assert!(frames < 12);
+
+        let cut = crop_window((&prompt).into(), window, 12, 65);
+        assert!(matches!(&cut.refs[0], Cow::Borrowed(whole) if std::ptr::eq(*whole, &prompt.refs[0])));
+        assert!(matches!(&cut.refs[1], Cow::Owned(sliced) if sliced.latent_t == frames));
+        assert_eq!(cut.keyframes.len(), 1);
+        let owned = cut.keyframes[0].host_bytes()
+            + cut.refs[1].host_bytes()
+            + vec_host_bytes(&cut.denoise_mask);
+        assert!(cut.refs[1].host_bytes() >= VIDEO_CHANNELS * frames * 2 * 2 * size_of::<f32>());
+        assert_eq!(cut._counted.counted_bytes(), owned);
+
+        let copy = crop_conditioning_for_window(&prompt, window, 12, 65);
+        assert_eq!(copy.owned_host_bytes(), owned + prompt.refs[0].host_bytes());
+        let shape = [frames, 2, 2, window.audio_indices.len()];
+        assert!(packed(10, shape, cut.view()) == packed(10, shape, (&copy).into()));
+        assert!(packed(10, shape, cut.view()) != packed(10, shape, (&prompt).into()));
     }
 
     #[test]

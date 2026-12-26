@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use half::{bf16, f16};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const CANCELLED_ERROR_MARKER: &str = "DK_REQUEST_CANCELLED";
@@ -40,6 +40,26 @@ thread_local! {
     // callback belongs to this call and its scoped ranks, never to the device.
     static CANCEL_PROBE: std::cell::Cell<Option<extern "C" fn() -> bool>> =
         const { std::cell::Cell::new(None) };
+    // Whether this thread is asking a call's cancellation check now.
+    static IN_CANCEL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is inside the cancellation check of a call, which a rank
+/// asks on its own thread while the thread that started the call waits for the rank.
+/// What the check does there must not wait for that call.
+pub fn in_cancel_probe() -> bool {
+    IN_CANCEL_PROBE.get()
+}
+
+fn ask_cancel_probe(cancelled: extern "C" fn() -> bool) -> bool {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_CANCEL_PROBE.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_CANCEL_PROBE.replace(true));
+    cancelled()
 }
 
 pub fn with_cancel_probe<T>(probe: Option<extern "C" fn() -> bool>, run: impl FnOnce() -> T) -> T {
@@ -80,24 +100,26 @@ pub mod traits;
 pub use traits::*;
 
 pub mod pool;
-pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES};
+pub use pool::{
+    DeviceMemoryRefused, PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES,
+};
 use pool::PoolSpan;
 
 pub mod host_ram_pool;
 pub use host_ram_pool::{
-    query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
-    HostWeightHold, HostWeightOwner, OsHostMemorySnapshot,
+    any_page_out_of_memory, query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats,
+    HostRamReclaimer, HostWeightHold, HostWeightOwner, OsHostMemorySnapshot, RequiredHostBytes,
 };
 
 mod workspace;
-pub use workspace::ManagedWorkspace;
+pub use workspace::{HostWorkspace, ManagedWorkspace, WorkspaceLayout, WorkspacePlacement};
 
 pub mod cpu;
 
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
-    has_compiled_hal_driver, install_external_hal_vtable, HalDriverVtable,
+    has_compiled_hal_driver, install_external_hal_vtable, HalDriverVtable, ThreadBinding,
 };
 
 #[cfg(feature = "rocm")]
@@ -111,6 +133,18 @@ pub mod vulkan;
 
 #[cfg(dk_has_metal_hal)]
 pub mod metal;
+
+/// Alignment and size rounding of the Vulkan driver's pinned host allocations, a
+/// multiple of every Vulkan implementation's `minImportedHostPointerAlignment`.
+pub(crate) const VULKAN_PINNED_ALIGN: usize = 64 << 10;
+
+/// Bytes the Vulkan driver's `host_alloc_huge_unpinned(bytes)` allocates: whole multiples
+/// of the alignment it imports host memory at. The rule is kept outside the driver so
+/// that a binary built without it counts a buffer as a driver loaded from a library
+/// allocates it.
+pub(crate) fn vulkan_host_huge_mapped_bytes(bytes: usize) -> usize {
+    bytes.max(4096).div_ceil(VULKAN_PINNED_ALIGN) * VULKAN_PINNED_ALIGN
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -473,10 +507,15 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, _bytes: usize) {
         dk_host_free_pinned(ptr);
     }
+    /// Bytes `dk_host_alloc_huge_unpinned(bytes)` reports as mapped: the request, with
+    /// no rounding to pages.
+    pub fn host_huge_mapped_bytes(bytes: usize) -> usize {
+        bytes.max(64)
+    }
     pub unsafe fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32 {
         let rc = dk_host_alloc_pinned(bytes, out_ptr);
         if rc == 0 && !out_mapped.is_null() {
-            *out_mapped = bytes.max(64);
+            *out_mapped = host_huge_mapped_bytes(bytes);
         }
         rc
     }
@@ -507,6 +546,8 @@ pub(crate) mod cpu_stubs {
     pub unsafe fn dk_gemm_prewarm(_ctx: *mut RawCudaCtx, _m: i64, _n: i64, _k: i64, _dt: i32, _hb: i32) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_float(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _dt: i32, _al: f32, _be: f32) -> i32 { -1 }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemm_float_rows(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _dt: i32, _al: f32, _be: f32, _pm: i64) -> i32 { -2 }
     pub unsafe fn dk_gemm_s8_s32(_ctx: *mut RawCudaCtx, _a: *const i8, _b: *const i8, _c: *mut i32, _m: i64, _n: i64, _k: i64) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_fp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const f32, _sb: *const f32, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
@@ -521,8 +562,8 @@ pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
     ledger_key: usize,
     host_grants: Arc<AtomicBool>,
-    host_staging_bytes: Arc<AtomicUsize>,
-    host_cache_bytes: Arc<AtomicUsize>,
+    /// See `open_managed_grant`. Shared by the lanes of one backend.
+    grant_gate: Arc<GrantGate>,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -542,6 +583,55 @@ pub struct CudaBackend {
     row_tile_scratch: std::sync::atomic::AtomicUsize,
     /// See `supports_command_graph`.
     command_graphs: std::sync::OnceLock<bool>,
+}
+
+/// Who a backend's models load for, and how many managed grants are live on it. A backend
+/// is claimed once, by the first load without a grant or by its first grant, and keeps that
+/// claim: models loaded without a grant and models that run under grants never share one.
+#[derive(Default)]
+struct GrantGate {
+    claim: std::sync::atomic::AtomicU8,
+    live: AtomicUsize,
+}
+
+impl GrantGate {
+    const UNCLAIMED: u8 = 0;
+    const UNGRANTED: u8 = 1;
+    const MANAGED: u8 = 2;
+
+    /// Claims the backend for `claim`, and says whether it is now claimed that way.
+    fn claim(&self, claim: u8) -> bool {
+        self.claim
+            .compare_exchange(Self::UNCLAIMED, claim, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|held| held == claim, |_| true)
+    }
+}
+
+/// Managed calls open in the process now.
+static MANAGED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// One managed call, from its admission until it ends. Managed execution covers the
+/// process and every backend it creates: while a call is open no load starts without a
+/// grant, on a backend the call was given, on any other, or on one the load would open
+/// for itself. A load that started before the call opened is not stopped.
+pub struct ManagedCall(());
+
+impl ManagedCall {
+    pub fn open() -> Self {
+        MANAGED_CALLS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for ManagedCall {
+    fn drop(&mut self) {
+        MANAGED_CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a managed call is open in the process.
+pub fn managed_call_open() -> bool {
+    MANAGED_CALLS.load(Ordering::Acquire) > 0
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -761,8 +851,7 @@ impl CudaBackend {
             raw: unsafe { NonNull::new_unchecked(raw) },
             ledger_key: raw as usize,
             host_grants: Arc::new(AtomicBool::new(false)),
-            host_staging_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
-            host_cache_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
+            grant_gate: Arc::default(),
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -814,8 +903,7 @@ impl CudaBackend {
                 raw: unsafe { NonNull::new_unchecked(raw) },
                 ledger_key: self.ledger_key,
                 host_grants: self.host_grants.clone(),
-                host_staging_bytes: self.host_staging_bytes.clone(),
-                host_cache_bytes: self.host_cache_bytes.clone(),
+                grant_gate: self.grant_gate.clone(),
                 kind: self.kind,
                 hal: self.hal,
                 capturing_graph: AtomicBool::new(false),
@@ -884,7 +972,7 @@ impl CudaBackend {
     pub fn check_cancelled(&self) -> Result<()> {
         if !self.capturing_graph.load(Ordering::Relaxed)
             && (self.cancel_tripped.load(Ordering::Relaxed)
-                || CANCEL_PROBE.get().is_some_and(|cancelled| cancelled()))
+                || CANCEL_PROBE.get().is_some_and(ask_cancel_probe))
         {
             let _ = self.sync_all();
             return Err(RequestCancelledError.into());
@@ -1101,7 +1189,9 @@ impl CudaBackend {
         }
     }
 
-    /// A worker grants RAM separately from device memory, across all its lanes.
+    /// A worker admits the host memory its work requires separately from device memory,
+    /// across all its lanes. Weights are then staged from their checkpoint a block at a
+    /// time, and a host copy is kept only as `HostRamPool::admit_optional` allows.
     pub fn require_host_grants(&self) {
         #[cfg(dk_has_cuda_hal)]
         if self.kind == BackendKind::Cuda {
@@ -1117,31 +1207,49 @@ impl CudaBackend {
         self.host_grants.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Temporary checkpoint backing left after persistent weights and outputs.
-    pub fn set_host_staging_bytes(&self, bytes: usize, cache: usize) {
-        // A bounded load must also park without copying evicted weights back
-        // into RAM, even when the caller did not resize the device budget.
-        if cache != usize::MAX && !self.requires_host_grants() {
-            self.require_host_grants();
+    /// Gives the backend to managed execution for the life of one grant, and says whether
+    /// it could be: a backend that has loaded a model without a grant is refused. From its
+    /// first grant on the backend is managed. The pool then refuses it weight and workspace
+    /// memory while no grant is live, which stops a model when every grant has closed; it
+    /// does not tell one grant's model from another's, so each call is checked against its
+    /// own grant where it enters. Every lane of the backend shares this state.
+    pub fn open_managed_grant(&self) -> bool {
+        let managed = self.grant_gate.claim(GrantGate::MANAGED);
+        if managed {
+            self.grant_gate.live.fetch_add(1, Ordering::AcqRel);
         }
-        self.host_staging_bytes.store(bytes, Ordering::Release);
-        self.host_cache_bytes.store(cache, Ordering::Release);
+        managed
     }
 
-    pub fn host_cache_bytes(&self) -> usize {
-        self.host_cache_bytes.load(Ordering::Acquire)
+    /// Claims the backend for a load that carries no grant, and says whether it could be.
+    /// A backend under managed execution is refused, and so is every backend while a
+    /// managed call is open in the process (`ManagedCall`).
+    pub fn claim_ungranted(&self) -> bool {
+        !managed_call_open() && self.grant_gate.claim(GrantGate::UNGRANTED)
     }
 
-    /// Streamers opened in one invocation share the remaining retention grant.
-    /// The caller budgets the largest transient block separately on each rank.
-    pub fn retain_host_block(&self, bytes: usize) -> bool {
-        self.host_cache_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |room| room.checked_sub(bytes))
-            .is_ok()
+    /// Ends one grant opened with `open_managed_grant`.
+    pub fn close_managed_grant(&self) {
+        let closed = self
+            .grant_gate
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_sub(1));
+        debug_assert!(closed.is_ok(), "closed a managed grant that was not open");
     }
 
-    pub fn host_staging_bytes(&self) -> usize {
-        self.host_staging_bytes.load(Ordering::Acquire)
+    /// Whether a managed grant has ever been given this backend.
+    pub fn is_managed(&self) -> bool {
+        self.grant_gate.claim.load(Ordering::Acquire) == GrantGate::MANAGED
+    }
+
+    /// Whether a managed backend may take device memory for a model now.
+    pub fn has_live_grant(&self) -> bool {
+        self.grant_gate.live.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether `other` is this backend or one of its lanes.
+    pub fn shares_grants_with(&self, other: &CudaBackend) -> bool {
+        Arc::ptr_eq(&self.grant_gate, &other.grant_gate)
     }
 
     #[inline]
@@ -1250,6 +1358,28 @@ impl CudaBackend {
         deficit
     }
 
+    /// Bytes holders of device memory on a discrete Windows/WSL2 WDDM adapter give back at
+    /// once, before more is mapped or run. Where the system counts the device memory it
+    /// has moved to shared system memory and gives the process a budget, this is what the
+    /// process holds beyond the budget or the device, whether or not any of it has been
+    /// moved: memory moved while the process is within both is not owed, and
+    /// `memory_telemetry` goes on reporting it. Where what has moved is an estimate, or
+    /// there is no budget, what has moved is all owed, as it is for every driver but the
+    /// CUDA layer built into this binary. Nothing on other devices.
+    pub(crate) fn wddm_overcommit_bytes(&self) -> usize {
+        if let Some(owed) =
+            vtable::builtin_cuda_wddm_overcommit_bytes(self.hal, self.raw.as_ptr())
+        {
+            return owed;
+        }
+        let tel = self.memory_telemetry();
+        if tel.wddm_mode.is_wddm() && !tel.is_integrated {
+            tel.nonlocal_spill_bytes
+        } else {
+            0
+        }
+    }
+
     #[inline]
     pub fn external_phys_used_bytes(&self) -> usize {
         unsafe { (self.hal.external_phys_used_bytes)(self.raw.as_ptr()) }
@@ -1350,6 +1480,77 @@ impl CudaBackend {
         beta: f32,
     ) -> Result<()> {
         self.gemm_float_plan_raw(a, b, bias, c, m, n, k, dtype.gemm_code(), alpha, beta)
+    }
+
+    /// `gemm_float_raw` for `m` rows of the product of `plan_m` rows, run with that
+    /// product's algorithm so that the rows hold the values it writes for them. Returns
+    /// false, having written nothing, when the backend cannot run the rows that way.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_float_rows_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+        alpha: f32,
+        beta: f32,
+        plan_m: usize,
+    ) -> Result<bool> {
+        let dtype_code = dtype.gemm_code();
+        let rc = (self.hal.gemm_float_rows)(
+            self.raw.as_ptr(),
+            a,
+            b,
+            bias,
+            c,
+            m as i64,
+            n as i64,
+            k as i64,
+            dtype_code,
+            alpha,
+            beta,
+            plan_m as i64,
+        );
+        match rc {
+            0 => Ok(true),
+            -2 => Ok(false),
+            _ => bail!(
+                "dk_gemm_float_rows failed ({rc}): m={m} of {plan_m} n={n} k={k} dtype_code={dtype_code}"
+            ),
+        }
+    }
+
+    /// Whether `gemm_float_rows_raw` runs `m` rows of the product of `plan_m` rows without
+    /// a bias. Computes nothing.
+    pub fn gemm_float_rows_planned(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+        plan_m: usize,
+    ) -> bool {
+        let rc = unsafe {
+            (self.hal.gemm_float_rows)(
+                self.raw.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                m as i64,
+                n as i64,
+                k as i64,
+                dtype.gemm_code(),
+                1.0,
+                0.0,
+                plan_m as i64,
+            )
+        };
+        rc == 0
     }
 
     pub fn column_tile_gemm_code(&self, dtype: DType) -> i32 {
@@ -1858,16 +2059,31 @@ impl VmmAllocation {
     /// Allocates `bytes` that the pool counts under `usage`.
     pub fn alloc_for(backend: &Arc<CudaBackend>, bytes: usize, usage: PoolUse) -> Result<Self> {
         let span = backend.pool.alloc(backend, bytes, usage)?;
+        Ok(Self::of_span(backend, bytes, span))
+    }
+
+    /// `alloc_for` for a caller that has another way to run when the device has no room:
+    /// see `PhysicalVmmPool::alloc_if_room`.
+    pub(crate) fn alloc_if_room(
+        backend: &Arc<CudaBackend>,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<Self> {
+        let span = backend.pool.alloc_if_room(backend, bytes, usage)?;
+        Ok(Self::of_span(backend, bytes, span))
+    }
+
+    fn of_span(backend: &Arc<CudaBackend>, bytes: usize, span: PoolSpan) -> Self {
         let mapped = span.mapped_bytes;
         let live = backend.vmm_live.fetch_add(mapped, Ordering::Relaxed) + mapped;
         backend.vmm_high.fetch_max(live, Ordering::Relaxed);
-        Ok(Self {
+        Self {
             backend: Arc::clone(backend),
             ptr: span.ptr,
             req_bytes: bytes,
             mapped_bytes: mapped,
             span,
-        })
+        }
     }
 
     #[inline]
@@ -2067,10 +2283,12 @@ impl VmmRing {
             let handle = pool
                 .map_new(backend, at, page_bytes, PoolUse::WeightRing)
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "a {:.0} MiB ring was refused at page {i} of {pages}: {e}",
+                    // The cause stays what it is: a caller tells a device with no room
+                    // (`DeviceMemoryRefused`) from a call that failed.
+                    e.context(format!(
+                        "a {:.0} MiB ring was refused at page {i} of {pages}",
                         len as f64 / (1024.0 * 1024.0)
-                    )
+                    ))
                 })?;
             ring.handles.push(handle);
         }
@@ -2389,8 +2607,67 @@ enum PinnedBacking {
     CudaHostAlloc,
     HugeMmap {
         mapped_bytes: usize,
-        registered: AtomicBool,
+        /// `PAGEABLE`, `PAGE_LOCKED`, or `PAGE_LOCK_CHANGING` while one caller has the
+        /// driver lock or unlock the pages.
+        page_lock: AtomicU8,
     },
+}
+
+const PAGEABLE: u8 = 0;
+const PAGE_LOCK_CHANGING: u8 = 1;
+const PAGE_LOCKED: u8 = 2;
+
+/// What a driver's `host_register_pinned` answers when its quota of page-locked host memory
+/// has no room for the buffer.
+const HOST_PAGE_LOCK_OVER_QUOTA: i32 = -106;
+
+/// How a request to page-lock a host buffer for the device went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPageLock {
+    /// The buffer is page-locked, by this request or before it.
+    Locked,
+    /// The quota of page-locked host memory has no room for the buffer. Memory that others
+    /// unlock makes room.
+    OverQuota,
+    /// Another caller is having the buffer page-locked or unlocked now. Nothing was asked
+    /// of the quota or of the driver.
+    Contended,
+    /// The driver did not lock the pages, for a reason that is not the quota: its answer.
+    Refused(i32),
+}
+
+/// One caller's hold on a pageable buffer while it has the driver page-lock it
+/// (`PinnedHostBuffer::begin_page_lock`). Until `finish` has locked the pages the buffer
+/// reads as pageable, and no other caller locks or unlocks it. Dropped without `finish`,
+/// or when the driver does not lock the pages, the buffer is left pageable.
+pub struct PageLockClaim<'a> {
+    buf: &'a PinnedHostBuffer,
+    page_lock: &'a AtomicU8,
+    mapped_bytes: usize,
+}
+
+impl PageLockClaim<'_> {
+    /// Has the driver lock the pages. Returns without waiting for any other caller.
+    pub fn finish(self) -> HostPageLock {
+        let rc = unsafe {
+            (self.buf.hal.host_register_pinned)(self.buf.ptr as *mut c_void, self.mapped_bytes)
+        };
+        match rc {
+            0 => {
+                self.page_lock.store(PAGE_LOCKED, Ordering::Release);
+                std::mem::forget(self);
+                HostPageLock::Locked
+            }
+            HOST_PAGE_LOCK_OVER_QUOTA => HostPageLock::OverQuota,
+            rc => HostPageLock::Refused(rc),
+        }
+    }
+}
+
+impl Drop for PageLockClaim<'_> {
+    fn drop(&mut self) {
+        self.page_lock.store(PAGEABLE, Ordering::Release);
+    }
 }
 
 /// Flushes any background OS host-RAM page decommit jobs (`VirtualFree` / `munmap`) queued by
@@ -2422,10 +2699,26 @@ impl PinnedHostBuffer {
     }
 
     pub fn alloc(bytes: usize) -> Result<Self> {
+        Self::alloc_on(bytes, false)
+    }
+
+    /// `alloc` for the staging a transfer passes through, which is made while the transfer
+    /// waits for it and is dropped or overwritten after it. A large one is put on ordinary
+    /// pages before it is first written (`use_ordinary_pages`): the system has those to
+    /// hand, where every thread that first writes a huge page it lacks compacts and
+    /// reclaims memory for it, anew for each such buffer. On Linux; elsewhere as `alloc`.
+    pub fn alloc_staging(bytes: usize) -> Result<Self> {
+        Self::alloc_on(bytes, true)
+    }
+
+    fn alloc_on(bytes: usize, ordinary_pages: bool) -> Result<Self> {
         // The driver's page-locked allocator takes about a third of a second for 650 MiB.
         // Pages touched on several cores and then registered are ready in a tenth of that.
         if bytes >= Self::TOUCH_THEN_REGISTER_BYTES {
             if let Ok(mut buf) = Self::alloc_huge_unpinned(bytes) {
+                if ordinary_pages {
+                    buf.use_ordinary_pages();
+                }
                 buf.touch_on_every_core();
                 if buf.register_cuda().is_ok() {
                     return Ok(buf);
@@ -2475,6 +2768,38 @@ impl PinnedHostBuffer {
         });
     }
 
+    /// Host bytes to count for a buffer before `alloc_huge_unpinned(bytes)` maps it: the
+    /// most any driver in this process maps for it. A buffer is mapped by the driver its
+    /// thread is bound to when it is made, which is not known when a load is planned, so
+    /// the figure is the same on every thread and never less than the buffer comes to.
+    /// Nothing is mapped, no device is asked and the calling thread is bound to nothing
+    /// to find out.
+    ///
+    /// The CPU device and the Vulkan driver answer by the rule their allocators share
+    /// with this, a Vulkan driver loaded from a library included. Every other hardware
+    /// driver maps whole 2 MiB pages. The figure is exact for a process whose drivers map
+    /// alike: one with the CPU device alone, and any on Linux without Vulkan.
+    pub fn huge_unpinned_bytes(bytes: usize) -> usize {
+        let bytes = bytes.max(4096);
+        let mut most = cpu::host_huge_mapped_bytes(bytes);
+        for kind in [
+            BackendKind::Cuda,
+            BackendKind::Rocm,
+            BackendKind::Metal,
+            BackendKind::Xpu,
+            BackendKind::Vulkan,
+        ] {
+            if !has_compiled_hal_driver(kind) {
+                continue;
+            }
+            most = most.max(match kind {
+                BackendKind::Vulkan => vulkan_host_huge_mapped_bytes(bytes),
+                _ => bytes.next_multiple_of(2 << 20),
+            });
+        }
+        most
+    }
+
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
     /// so Rayon threads can fault 2 MiB pages in parallel while writing weights before `register_cuda()`.
     pub fn alloc_huge_unpinned(bytes: usize) -> Result<Self> {
@@ -2491,7 +2816,7 @@ impl PinnedHostBuffer {
             len: bytes,
             backing: PinnedBacking::HugeMmap {
                 mapped_bytes: mapped,
-                registered: AtomicBool::new(false),
+                page_lock: AtomicU8::new(PAGEABLE),
             },
         })
     }
@@ -2505,13 +2830,13 @@ impl PinnedHostBuffer {
         #[cfg(target_os = "linux")]
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
             const PAGE: usize = 4096;
             let from = (self.ptr as usize + used).div_ceil(PAGE) * PAGE;
             let to = (self.ptr as usize + *mapped_bytes) / PAGE * PAGE;
-            if !registered.load(Ordering::Acquire) && from < to {
+            if page_lock.load(Ordering::Acquire) == PAGEABLE && from < to {
                 extern "C" {
                     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
                 }
@@ -2534,10 +2859,10 @@ impl PinnedHostBuffer {
         #[cfg(target_os = "linux")]
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
-            if !registered.load(Ordering::Acquire) {
+            if page_lock.load(Ordering::Acquire) == PAGEABLE {
                 extern "C" {
                     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
                 }
@@ -2554,24 +2879,60 @@ impl PinnedHostBuffer {
         self.register_shared()
     }
 
-    /// Registers an `alloc_huge_unpinned` buffer through a shared reference when externally synchronized.
+    /// Registers an `alloc_huge_unpinned` buffer through a shared reference. An error says
+    /// the buffer is not page-locked; the claim `begin_page_lock` gives says why.
     pub fn register_shared(&self) -> Result<()> {
-        if let PinnedBacking::HugeMmap {
-            mapped_bytes,
-            registered,
-        } = &self.backing
-        {
-            if !registered.load(Ordering::Acquire) {
-                let rc = unsafe {
-                    (self.hal.host_register_pinned)(self.ptr as *mut c_void, *mapped_bytes)
-                };
-                if rc != 0 {
-                    bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})");
-                }
-                registered.store(true, Ordering::Release);
+        let mapped_bytes = self.host_mapped_bytes();
+        match self.page_lock() {
+            HostPageLock::Locked => Ok(()),
+            HostPageLock::OverQuota => bail!(
+                "dk_host_register_pinned({mapped_bytes}) refused (rc={HOST_PAGE_LOCK_OVER_QUOTA})"
+            ),
+            HostPageLock::Refused(rc) => {
+                bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})")
             }
+            HostPageLock::Contended => bail!(
+                "a host buffer of {mapped_bytes} bytes is being page-locked or unlocked by another caller"
+            ),
         }
-        Ok(())
+    }
+
+    /// Has the driver page-lock an `alloc_huge_unpinned` buffer, and says how that went.
+    /// Callers may ask for the same buffer at once: one of them asks the driver, and the
+    /// others are told `Contended` without waiting.
+    fn page_lock(&self) -> HostPageLock {
+        match self.begin_page_lock() {
+            Ok(claim) => claim.finish(),
+            Err(as_it_is) => as_it_is,
+        }
+    }
+
+    /// Claims a pageable buffer for one caller to have page-locked, without asking the
+    /// driver yet: `finish` on the claim does. `Err(Locked)` for a buffer that is
+    /// page-locked already and `Err(Contended)` for one another caller has claimed or is
+    /// having unlocked. Never waits.
+    pub fn begin_page_lock(&self) -> std::result::Result<PageLockClaim<'_>, HostPageLock> {
+        let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            page_lock,
+        } = &self.backing
+        else {
+            return Err(HostPageLock::Locked);
+        };
+        match page_lock.compare_exchange(
+            PAGEABLE,
+            PAGE_LOCK_CHANGING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(PageLockClaim {
+                buf: self,
+                page_lock,
+                mapped_bytes: *mapped_bytes,
+            }),
+            Err(PAGE_LOCKED) => Err(HostPageLock::Locked),
+            Err(_) => Err(HostPageLock::Contended),
+        }
     }
 
     /// Best-effort CUDA host registration: returns `true` when direct pinned DMA is active, or `false`
@@ -2592,17 +2953,26 @@ impl PinnedHostBuffer {
     pub fn unregister_shared(&self) -> usize {
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered,
+            page_lock,
         } = &self.backing
         {
-            if registered.swap(false, Ordering::AcqRel) {
+            // Pageable to every reader while the driver unlocks it, and claimed: no caller
+            // has it locked again meanwhile.
+            let claimed = page_lock.compare_exchange(
+                PAGE_LOCKED,
+                PAGE_LOCK_CHANGING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if claimed.is_ok() {
                 let rc = unsafe {
                     (self.hal.host_unregister_pinned)(self.ptr as *mut c_void, *mapped_bytes)
                 };
                 if rc != 0 {
-                    registered.store(true, Ordering::Release);
+                    page_lock.store(PAGE_LOCKED, Ordering::Release);
                     return 0;
                 }
+                page_lock.store(PAGEABLE, Ordering::Release);
                 return *mapped_bytes;
             }
         }
@@ -2621,8 +2991,18 @@ impl PinnedHostBuffer {
     pub fn is_registered(&self) -> bool {
         match &self.backing {
             PinnedBacking::CudaHostAlloc => true,
-            PinnedBacking::HugeMmap { registered, .. } => registered.load(Ordering::Acquire),
+            PinnedBacking::HugeMmap { page_lock, .. } => {
+                page_lock.load(Ordering::Acquire) == PAGE_LOCKED
+            }
         }
+    }
+
+    /// Whether a driver holds the buffer's pages in memory. A registration does that only
+    /// with a driver that page-locks what is registered with it; a backend that computes
+    /// in host memory registers nothing, and the system may page its buffers out.
+    #[inline]
+    pub fn is_page_locked(&self) -> bool {
+        cfg!(dk_has_cuda_hal) && self.hal.kind == BackendKind::Cuda && self.is_registered()
     }
 
     /// Transfers `self[src_offset .. src_offset + len]` into `dst[dst_offset .. dst_offset + len]`
@@ -2719,13 +3099,13 @@ impl Drop for PinnedHostBuffer {
             }
             PinnedBacking::HugeMmap {
                 mapped_bytes,
-                ref registered,
+                ref page_lock,
             } => {
                 unsafe {
                     (self.hal.host_free_huge)(
                         self.ptr as *mut c_void,
                         mapped_bytes,
-                        if registered.load(Ordering::Acquire) {
+                        if page_lock.load(Ordering::Acquire) == PAGE_LOCKED {
                             1
                         } else {
                             0

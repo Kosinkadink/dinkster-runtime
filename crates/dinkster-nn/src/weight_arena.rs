@@ -17,10 +17,12 @@
 //! Nothing in a pass waits on the host: a copy that would overwrite a tail still in use is
 //! queued behind that block's completion event.
 //!
-//! When the device cannot hold a ring for the largest block, or holds one and no part of
-//! any block beside it, the arena streams by operation (`OpPaging`). Every block is then
+//! When the largest block cannot fit, the arena streams by operation (`OpPaging`). It can
+//! also do so when all weights stream from RAM without checkpoint staging. Each block is then
 //! read through a ring that may be smaller than the block: page `j` of
 //! a block reads ring page `(first + j) % ring pages`, so each byte still has one address.
+//! A placement that gives memory to another user maps those pages when the model is next
+//! used, so a model asked several times before it runs maps them once.
 //! The code that runs an operation announces its weights (`weights_in_use`) and the arena
 //! copies in the pages the ring does not hold, behind the completion of whatever read those
 //! ring pages last. The order of announcements is recorded each pass and replayed in the
@@ -31,9 +33,12 @@
 //! way.
 
 use super::*;
-use crate::shared_host::{HostSliceHandle, SharedHostActiveGuard, SharedHostWeights};
+use crate::shared_host::{
+    AccountedHostBuffer, HostSliceHandle, Keep, SharedHostActiveGuard, SharedHostWeights,
+};
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
+use std::sync::Weak;
 
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
@@ -48,8 +53,33 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 enum SaveReason {
     Park,
+    /// A park a pass makes of its own model on its way to a smaller placement. The pass
+    /// was running before any managed call it now runs beside, and goes on as it would.
+    ParkForOwnPass,
     Refit { drops_parts: bool },
     PreserveBeforeMerge,
+}
+
+/// A placement that did not complete.
+struct Unplaced {
+    error: anyhow::Error,
+    /// Present when the device or the budget had no room for the placement, so that a
+    /// smaller placement may succeed.
+    refused: Option<Refused>,
+}
+
+impl Unplaced {
+    fn failed(error: anyhow::Error) -> Self {
+        Self { error, refused: None }
+    }
+}
+
+/// What the arena held when the device refused it more, and what the system then budgeted
+/// this process and counted against it, both zero where it keeps no such budget.
+struct Refused {
+    held: usize,
+    local_budget: usize,
+    local_usage: usize,
 }
 
 /// What stays resident of each block, and the ring for the rest.
@@ -62,10 +92,105 @@ struct Plan {
     by_op: bool,
 }
 
+/// The ring pages each block's tail takes when the blocks of `caps` bytes are taken in
+/// `order` and each stays on the device whole while it still fits in `room` bytes: none
+/// for a block that stays, and the block whole in pages of `page` bytes for the others.
+fn tails_of_blocks_without_room(
+    caps: &[usize],
+    page: usize,
+    order: impl Iterator<Item = usize>,
+    mut room: usize,
+) -> Vec<usize> {
+    let mut tail_pages = vec![0; caps.len()];
+    for i in order {
+        if caps[i] <= room {
+            room -= caps[i];
+        } else {
+            tail_pages[i] = caps[i].div_ceil(page);
+        }
+    }
+    tail_pages
+}
+
+/// The device memory a model that holds `held` of its `total` bytes takes in all when
+/// `unused` bytes are free and `keep_free` of them stay free, or `None` when less than
+/// `growth` bytes would be gained. `ceiling` is asked for a limit a stage set on what the
+/// model holds only when there is memory to gain.
+fn grown_bytes(
+    held: usize,
+    unused: usize,
+    keep_free: usize,
+    growth: usize,
+    total: usize,
+    ceiling: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if unused < keep_free + growth {
+        return None;
+    }
+    let mut target = (held + unused - keep_free).min(total);
+    if let Some(cap) = ceiling() {
+        target = target.min(cap);
+    }
+    (target > held).then_some(target)
+}
+
+/// Whether a reading of `now_unused` free bytes shows less than `pre_unused` free bytes
+/// and a release of `freed` leave. What the process may map is never more than
+/// `budget_left` of its own budget, so a reading that budget bounds is not short.
+pub(crate) fn reading_short_of_release(
+    pre_unused: usize,
+    freed: usize,
+    budget_left: usize,
+    now_unused: usize,
+) -> bool {
+    freed > 0 && now_unused < pre_unused.saturating_add(freed).min(budget_left)
+}
+
+/// Whether a model placed a moment ago grows at once into a placement that keeps
+/// `planned` bytes of each block resident where it has `resident`. Not when the device
+/// `refused` part of the placement: the growth would ask it for that memory again. Not
+/// when a block would keep less than it has: that block would be read again.
+fn grows_at_once(
+    refused: bool,
+    resident: &[usize],
+    planned: impl Iterator<Item = usize>,
+) -> bool {
+    !refused && resident.iter().zip(planned).all(|(&has, keeps)| keeps >= has)
+}
+
 const NONE: u32 = u32::MAX;
+
+/// How many times a model gives memory back for what it owes on a WDDM device before it
+/// leaves the device whole instead.
+const SPILL_ROUNDS: usize = 3;
 
 /// The least ring an operation read in row tiles runs through.
 const ROW_TILE_RING_BYTES: usize = 32 << 20;
+
+/// The runs of adjacent pages for which `kept` is `which`: the first page of each and the
+/// page past its last.
+fn page_runs(kept: &[bool], which: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut p = 0usize;
+    std::iter::from_fn(move || {
+        p += kept[p..].iter().take_while(|&&k| k != which).count();
+        (p < kept.len()).then(|| {
+            let from = p;
+            p += kept[p..].iter().take_while(|&&k| k == which).count();
+            (from, p)
+        })
+    })
+}
+
+/// Pages `WeightArena::map_ring_behind` has mapped onto rings in this process, for tests
+/// that tell whether a placement mapped them.
+#[cfg(test)]
+static RING_PAGES_MAPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn ring_pages_mapped_in_tests() -> usize {
+    RING_PAGES_MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// State of streaming by operation; see the module documentation.
 struct OpPaging {
@@ -76,8 +201,16 @@ struct OpPaging {
     first: Vec<usize>,
     /// Pages of each block that hold bytes no operation announces and stay resident.
     kept: Vec<Vec<bool>>,
+    /// Fixed pages awaiting their block's first use, so they share its checkpoint read.
+    pending_fixed: Vec<Vec<(usize, usize)>>,
     /// Offset in the arena's range of each resident run mapped for `kept` pages.
     kept_spans: Vec<usize>,
+    /// Whether the pages that are not `kept` are still to be mapped onto the ring. A
+    /// placement that gives memory to another user leaves that to the model's next use
+    /// (`map_ring_behind_blocks`): mapping them costs by the model's size, and a model
+    /// asked again before it runs is placed again without their having been mapped.
+    /// Nothing reads such a page before `op_fill` has copied into it.
+    ring_unmapped: bool,
     /// Block and page each ring page holds or is queued to hold.
     content: Vec<Option<(u32, u32)>>,
     /// Number in the pass of the announcement that last read each ring page.
@@ -113,6 +246,9 @@ struct OpPaging {
     pass_abs: u64,
     consumed: u64,
     ahead: usize,
+    /// The announcement at `ahead` was left uncopied because its copy holds the thread that
+    /// queues it: it is copied once the work of the announcement that is open is queued.
+    held_back: bool,
 }
 
 static NEXT_ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -158,8 +294,11 @@ pub(crate) struct WeightArena {
     /// Shared `1x` portable host copy across multi-GPU ranks and concurrent handles, with
     /// Two-Tier `HostRamPool` pin-unregistration and `EvictedToDisk` reload.
     host: Arc<SharedHostWeights>,
-    staged: Mutex<Option<(usize, Arc<crate::shared_host::AccountedHostBuffer>)>>,
+    staged: crate::shared_host::StagingCache,
     active_host_guard: Option<SharedHostActiveGuard>,
+    /// The backend of the pass the arena was last in, when not its own: host copies are
+    /// read on its compute stream too.
+    pass_backend: Weak<CudaBackend>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
     /// Each streamed block's index in `streamed`.
@@ -181,6 +320,9 @@ pub(crate) struct WeightArena {
     dma_done: Vec<GpuEvent>,
     compute_done: Vec<GpuEvent>,
     parked: bool,
+    /// Device memory to leave free at the first placement of weights whose load placed
+    /// nothing (`defer_placement`).
+    deferred_headroom: usize,
     /// A pass is running; memory is not given back until it ends.
     busy: bool,
     /// Memory is being given back for another user of the device, with no pass of this
@@ -195,8 +337,6 @@ pub(crate) struct WeightArena {
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
     transient: Option<usize>,
-    previous_context_bytes: Option<usize>,
-    driver_growth: usize,
     /// Device memory left unused after growing, on top of `transient`.
     slack: usize,
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
@@ -209,7 +349,11 @@ pub(crate) struct WeightArena {
     traced_copies: (usize, usize),
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
-    pub(crate) single_pass: bool,
+    /// A pass has streamed since this model last took the device's stage turn from another
+    /// (`begin_stage_turn`).
+    streamed_in_turn: bool,
+    /// The device refused part of the last placement, which was then made smaller.
+    placed_after_refusal: bool,
     /// Deduplicated `(out_features, in_features, flags)` shapes packed into this arena.
     linear_scratch_shapes: Vec<(u32, u32, u8)>,
     /// `compute_stream` addresses of `CudaBackend` lanes already probed for `linear_scratch_shapes`.
@@ -484,6 +628,7 @@ impl WeightArena {
             host,
             staged: Mutex::new(None),
             active_host_guard: None,
+            pass_backend: Weak::new(),
             ring: None,
             next_copy: 0,
             wait_cursor: 0,
@@ -492,19 +637,19 @@ impl WeightArena {
             dma_done,
             compute_done,
             parked: true,
+            deferred_headroom: 0,
             busy: false,
             yielding: false,
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             epoch: 0,
             transient: None,
-            previous_context_bytes: None,
-            driver_growth: 0,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
             stage_ceiling: None,
-            single_pass: false,
+            streamed_in_turn: false,
+            placed_after_refusal: false,
             linear_scratch_shapes: Vec::new(),
             probed_streams: Vec::new(),
             static_lora: None,
@@ -585,6 +730,11 @@ impl WeightArena {
         self.caps[i].saturating_sub(tail_pages * self.page)
     }
 
+    /// The ring pages block `i`'s tail takes beside what the device holds of the block now.
+    fn tail_beside_held(&self, i: usize) -> usize {
+        (self.caps[i] - self.prefix[i]).div_ceil(self.page)
+    }
+
     /// The most ring pages block `i` can take: the block streamed whole.
     fn max_tail_pages(&self, i: usize) -> usize {
         self.caps[i].div_ceil(self.page)
@@ -609,19 +759,17 @@ impl WeightArena {
         }
     }
 
-    /// What stays resident in `avail_bytes`. Blocks are streamed whole tails at a time
-    /// while some of the model stays resident, and by operation when none of it does or no
-    /// ring for a whole tail fits.
+    /// What stays resident in `avail_bytes`, falling back to operation paging when
+    /// even a single whole tail cannot fit.
     fn plan(&self, avail_bytes: usize) -> Result<Plan> {
         self.plan_with_lookahead(avail_bytes, self.whole_lookahead)
     }
 
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
-        match self.plan_blocks_with_lookahead(avail_bytes, whole_lookahead) {
-            // With no block resident every byte streams either way. By operation a copy
-            // waits for the operation that last read its pages and not for a whole block,
-            // so a ring too short for two tails does not hold the copies up.
-            Ok(plan) if self.streams_everything(&plan) => {
+        let staged = self.stages_blocks();
+        match self.plan_blocks(avail_bytes, whole_lookahead, staged) {
+            // Keep checkpoint reads contiguous whenever a staged block fits.
+            Ok(plan) if !staged && self.streams_everything(&plan) => {
                 Ok(self.plan_by_op(avail_bytes).unwrap_or(plan))
             }
             Ok(plan) => Ok(plan),
@@ -665,6 +813,22 @@ impl WeightArena {
     #[inline]
     pub(crate) fn reset_stage_ceiling(&mut self) {
         self.stage_ceiling = None;
+    }
+
+    /// Another stage has run on the device since this model's last pass, so its next pass
+    /// is the first of a stage turn.
+    pub(crate) fn begin_stage_turn(&mut self) {
+        self.streamed_in_turn = false;
+    }
+
+    /// Notes a pass that streams, and returns whether one has streamed before it in the
+    /// same stage turn. A model that streams again is taken to go on streaming, and the
+    /// passes to come are what page-locking its host copies is paid back by. A model that
+    /// runs one pass a turn, as a text encoder does, is never paid back, however long the
+    /// host has held its copies. A pass that takes no stage turn counts with the pass
+    /// before it.
+    fn streams_again_in_turn(&mut self) -> bool {
+        std::mem::replace(&mut self.streamed_in_turn, true)
     }
 
     pub(crate) fn latch_stage_ceiling(&mut self) {
@@ -765,14 +929,11 @@ impl WeightArena {
     /// What stays resident in `avail_bytes` with whole tails streamed: the lowest tail limit
     /// that fits, then the pages left over handed to blocks at the limit, spread through
     /// the model.
-    fn plan_blocks(&self, avail_bytes: usize) -> Result<Plan> {
-        self.plan_blocks_with_lookahead(avail_bytes, self.whole_lookahead)
-    }
-
-    fn plan_blocks_with_lookahead(
+    fn plan_blocks(
         &self,
         avail_bytes: usize,
         whole_lookahead: bool,
+        stage_blocks: bool,
     ) -> Result<Plan> {
         let n = self.dev.len();
         if self.total_bytes() <= avail_bytes {
@@ -785,25 +946,26 @@ impl WeightArena {
         let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
         // A checkpoint repack produces the entire block even for a short tail.
         // Keep missing blocks whole on the device before duplicating RAM copies.
-        if self.stages_blocks() && self.dev.iter().all(|&(_, len)| len > 0) {
+        if stage_blocks && self.dev.iter().all(|&(_, len)| len > 0) {
             // The short lookahead must not displace a block when even the
             // largest transfer is smaller than the link's lookahead distance.
             let ahead = self.lookahead_pages_for(top, whole_lookahead);
-            let ring_pages = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
-            if let Some(mut room) = avail_bytes.checked_sub(ring_pages * self.page) {
-                let (missing, cached): (Vec<_>, Vec<_>) =
-                    (0..n).partition(|&i| self.host_start(i) == self.dev[i].1);
-                if missing.iter().any(|&i| self.caps[i] <= room) {
-                    let mut tail_pages = vec![0; n];
-                    for i in missing.into_iter().chain(cached) {
-                        if self.caps[i] <= room {
-                            room -= self.caps[i];
-                        } else {
-                            tail_pages[i] = self.max_tail_pages(i);
-                        }
-                    }
-                    return Ok(Plan { tail_pages, ring_pages, by_op: false });
-                }
+            let desired = top + if self.tune_lookahead { ahead.min(top) } else { ahead };
+            // A partial prefix would need a second pack for its tail. Spend spare
+            // pages on lookahead instead when no complete block can stay resident.
+            let ring_pages = desired.min((avail_bytes / self.page).max(top));
+            if let Some(room) = avail_bytes.checked_sub(ring_pages * self.page) {
+                // On first placement the packed lengths are still unknown.
+                let (missing, cached): (Vec<_>, Vec<_>) = (0..n).partition(|&i| {
+                    self.host.packed_len(i) == 0 || self.host_start(i) == self.dev[i].1
+                });
+                let tail_pages = tails_of_blocks_without_room(
+                    &self.caps,
+                    self.page,
+                    missing.into_iter().chain(cached),
+                    room,
+                );
+                return Ok(Plan { tail_pages, ring_pages, by_op: false });
             }
         }
         let need = |limit: usize, ahead: usize| -> usize {
@@ -934,27 +1096,28 @@ impl WeightArena {
 
     /// Adopts `buf`, which holds block `i` from the end of its resident part on, as the host
     /// copy of that part. `copy_block_in` has run for the block.
-    pub(crate) fn set_host_tail(&mut self, i: usize, buf: PinnedHostBuffer) {
+    pub(crate) fn set_host_tail(&mut self, i: usize, buf: AccountedHostBuffer) {
         let start = self.prefix[i].min(self.dev[i].1);
         let len = self.dev[i].1 - start;
-        self.host.set_host_tail(i, start, len, buf);
+        self.host.set_accounted_tail(i, start, len, buf);
     }
 
-    /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    pub(crate) fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<PinnedHostBuffer> {
-        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
-        // Another user of the device is waiting for the memory these buffers free.
-        buf.use_ordinary_pages();
-        buf.touch_on_every_core();
-        shared_host.try_register_with_tier1(&buf);
+    /// A host buffer of `len` bytes, page-locked for the device when the quota allows. The
+    /// pool counts it from here until it is dropped, whoever holds it meanwhile.
+    pub(crate) fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<AccountedHostBuffer> {
+        // Ordinary pages: another user of the device is waiting for the memory these
+        // buffers free.
+        let mut buf = AccountedHostBuffer::for_repack(len)?;
+        buf.inner_mut().touch_on_every_core();
+        shared_host.try_register_with_tier1(buf.inner());
         Ok(buf)
     }
 
     /// Adopts `buf`, whose first `len` bytes are block `i` as packed, as the host copy of a
     /// block that is streamed whole.
-    pub(crate) fn set_host_block(&mut self, i: usize, buf: PinnedHostBuffer, len: usize) {
+    pub(crate) fn set_host_block(&mut self, i: usize, buf: AccountedHostBuffer, len: usize) {
         self.dev[i].1 = len;
-        self.host.set_host_block(i, len, buf);
+        self.host.set_accounted_block(i, len, buf);
     }
 
     /// Where the host copy of block `i` starts; the block's length when it has none.
@@ -964,15 +1127,105 @@ impl WeightArena {
 
     /// The host copy of bytes `from..to` of block `i`, in order, each with whether it is
     /// page-locked for the device.
-    fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
-        if self.stages_blocks() {
-            return self.host.staged_slices(i, from, to, &self.staged);
+    fn host_slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
+        self.slices(i, from, to, self.stages_blocks(), upload)
+    }
+
+    /// `host_slices`, read through the staging buffer when `staged`, whatever the arena
+    /// does for its other blocks.
+    fn slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        staged: bool,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
+        if staged {
+            // An arena that is giving memory back keeps nothing. Otherwise a block that
+            // has been read whole may stay on the host. Bytes read into the block's
+            // resident part are the device's from here on, and a block its checkpoint
+            // holds then stays there; bytes past it are read again for every pass.
+            let keep = if self.yielding {
+                Keep::Nothing
+            } else if to <= self.prefix[i] {
+                Keep::Resident
+            } else {
+                Keep::Streamed
+            };
+            return self.host.staged_slices(i, from, to, &self.staged, keep, upload);
         }
         self.host.host_slices(i, from, to)
     }
 
+    /// The backend `stream` is a stream of: this arena's, or that of the pass it is in.
+    fn stream_backend(&self, stream: *mut c_void) -> Option<Arc<CudaBackend>> {
+        let of = |be: &CudaBackend| stream == be.dma_stream() || stream == be.compute_stream();
+        if of(&self.backend) {
+            return Some(Arc::clone(&self.backend));
+        }
+        self.pass_backend.upgrade().filter(|be| of(be))
+    }
+
+    /// Gives `copy` the host copy of bytes `from..to` of block `i`, piece by piece, to
+    /// queue on `stream`, and whether each piece is to be copied as page-locked memory.
+    fn upload_slices(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        stream: *mut c_void,
+        copy: impl FnMut(&[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        self.upload_slices_from(i, from, to, self.stages_blocks(), stream, copy)
+    }
+
+    /// `upload_slices`, read through the staging buffer when `staged`.
+    ///
+    /// A copy from page-locked memory reads it when `stream` runs the copy, so each such
+    /// piece is handed to the host to keep until then, after its copies are queued and
+    /// before its handle is dropped, also when queueing fails part way. A piece on a
+    /// stream nobody could wait for is copied as memory that is not page-locked: such a
+    /// copy has read the piece when it returns.
+    fn upload_slices_from(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        staged: bool,
+        stream: *mut c_void,
+        mut copy: impl FnMut(&[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        // Never block a Rayon worker that the checkpoint reader needs.
+        let pieces = if cfg!(windows)
+            && from == 0
+            && to == self.dev[i].1
+            && to >= 64 << 20
+            && rayon::current_thread_index().is_none()
+        {
+            self.slices(i, from, to, staged, Some(&mut |src| copy(src, false)))?
+        } else {
+            self.slices(i, from, to, staged, None)?
+        };
+        let backend = self.stream_backend(stream);
+        for piece in pieces {
+            let queued = backend
+                .as_ref()
+                .filter(|_| piece.is_registered())
+                .map(|backend| self.host.queueing_from(backend, stream, &piece));
+            copy(piece.as_slice(), queued.is_some())?;
+        }
+        Ok(())
+    }
+
     fn stages_blocks(&self) -> bool {
-        self.backend.host_cache_bytes() != usize::MAX && self.host.has_disk_repacker()
+        self.backend.requires_host_grants() && self.host.has_disk_repacker()
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
@@ -986,10 +1239,18 @@ impl WeightArena {
         keep: impl Fn(usize) -> usize,
         reason: SaveReason,
     ) -> Result<()> {
+        // A parked arena has no weights on the device: memory that a placement which
+        // stopped part way left mapped was never loaded.
+        if self.parked {
+            return Ok(());
+        }
         let _active = self.host.enter_active();
         let _save_guard = self.host.lock_save();
-        let is_parking_all = matches!(reason, SaveReason::Park);
+        let is_parking_all = matches!(reason, SaveReason::Park | SaveReason::ParkForOwnPass);
         let drops_parts = matches!(reason, SaveReason::Refit { drops_parts: true });
+        if matches!(reason, SaveReason::Park) && host_copy_is_uncounted(&self.backend) {
+            return self.give_back_to_checkpoint();
+        }
         if is_parking_all {
             self.host.clear_gpu_resident_prefixes();
         } else {
@@ -1013,6 +1274,12 @@ impl WeightArena {
         if unsaved.is_empty() {
             return Ok(());
         }
+        // A block given back below without a copy takes its host pieces along. Those this
+        // backend's streams have read go at once; one another reader's stream has yet to
+        // read lives until that stream has run, and what an earlier such block left goes
+        // first.
+        self.host.release_sources_run_on(&self.backend);
+        self.host.release_unheld_sources();
         let total_need: usize = unsaved.iter().map(|&(_, from, to)| to - from).sum();
         HostRamPool::global().ensure_host_ram_budget(total_need, self.host.id());
 
@@ -1059,7 +1326,7 @@ impl WeightArena {
         // milliseconds to over a second.
         let shared_host = Arc::clone(&self.host);
         let backend = &self.backend;
-        let bufs: Vec<Result<PinnedHostBuffer>> = to_dtoh
+        let bufs: Vec<Result<AccountedHostBuffer>> = to_dtoh
             .par_iter()
             .map(|&(_, from, to)| {
                 backend.bind_thread();
@@ -1068,7 +1335,7 @@ impl WeightArena {
             .collect();
         let buffers_s = trace.map(|t| t.elapsed().as_secs_f64());
         let mut locked_bytes = 0usize;
-        let mut pending: Vec<(usize, usize, usize, PinnedHostBuffer)> =
+        let mut pending: Vec<(usize, usize, usize, AccountedHostBuffer)> =
             Vec::with_capacity(to_dtoh.len());
         let mut copy_err: Option<anyhow::Error> = None;
         for ((i, from, to), buf_res) in to_dtoh.into_iter().zip(bufs) {
@@ -1095,9 +1362,17 @@ impl WeightArena {
                 break;
             }
         }
-        // Always drain `dma_stream` BEFORE publishing or dropping any `PinnedHostBuffer` that had
+        // Always drain `dma_stream` BEFORE publishing or dropping any host buffer that had
         // an asynchronous DtoH transfer queued against it!
         let sync_res = self.backend.sync_dma();
+        if sync_res.is_err() {
+            // The device may still write to these buffers: the host keeps them until the
+            // stream has run.
+            for (_, _, _, buf) in pending.drain(..) {
+                self.host
+                    .keep_source(&self.backend, self.backend.dma_stream(), &Arc::new(buf));
+            }
+        }
         if let Some(e) = copy_err {
             return Err(e);
         }
@@ -1112,8 +1387,51 @@ impl WeightArena {
             );
         }
         for (i, from, len, buf) in pending {
-            self.host.prepend_saved_piece(i, from, len, buf);
+            self.host.prepend_accounted_piece(i, from, len, buf);
         }
+        Ok(())
+    }
+
+    /// What the host lacks of block `i` and the device holds.
+    fn on_device_alone(&self, i: usize) -> usize {
+        self.prefix[i].min(self.host_start(i))
+    }
+
+    /// What a park would have to copy to the host: the bytes only the device holds of
+    /// each block that the checkpoint cannot give back.
+    pub(crate) fn park_copy_bytes(&self) -> usize {
+        if self.parked {
+            return 0;
+        }
+        (0..self.dev.len())
+            .filter(|&i| !self.host.can_block_evict_directly_on_park(i))
+            .map(|i| self.on_device_alone(i))
+            .sum()
+    }
+
+    /// `save_to_host` for a park that may take no host memory, because no admission would
+    /// count it: each block that only the device holds whole is left to its checkpoint,
+    /// which the next pass reads it from. When the checkpoint cannot give a block back
+    /// the park is refused with `UncountedHostCopy`, before anything is given up.
+    fn give_back_to_checkpoint(&self) -> Result<()> {
+        let bytes = self.park_copy_bytes();
+        if bytes > 0 {
+            return Err(UncountedHostCopy { bytes }.into());
+        }
+        let leaving: Vec<usize> =
+            (0..self.dev.len()).filter(|&i| self.on_device_alone(i) > 0).collect();
+        if !leaving.is_empty() {
+            self.host.release_sources_run_on(&self.backend);
+            self.host.release_unheld_sources();
+        }
+        for i in leaving {
+            // An admission that holds these host copies keeps the block's pieces.
+            if !self.host.try_evict_on_park(i) {
+                let bytes = self.on_device_alone(i);
+                return Err(UncountedHostCopy { bytes }.into());
+            }
+        }
+        self.host.clear_gpu_resident_prefixes();
         Ok(())
     }
 
@@ -1129,15 +1447,31 @@ impl WeightArena {
         to: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        self.load_on_stream(i, from, to, stream, self.stages_blocks())
+    }
+
+    /// Queues the load of bytes `from..to` of block `i`, which are mapped, read from the
+    /// checkpoint through the staging buffer, for a block the pool had no room to copy.
+    fn load_through_staging(&self, i: usize, from: usize, to: usize) -> Result<()> {
+        self.load_on_stream(i, from, to, self.backend.dma_stream(), true)
+    }
+
+    fn load_on_stream(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        stream: *mut c_void,
+        staged: bool,
+    ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
-        for piece in self.host_slices(i, from, to)? {
-            let src = piece.as_slice();
+        self.upload_slices_from(i, from, to, staged, stream, |src, pinned| {
             self.range
-                .copy_from_host(self.dev[i].0 + at, src, stream, piece.is_registered())?;
+                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Sets up the ring for `plan` and maps its pages at every tail. The resident parts are
@@ -1187,6 +1521,7 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = false;
+        self.deferred_headroom = 0;
         // The time since the last pass now includes this change.
         self.pass_began = None;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1198,10 +1533,14 @@ impl WeightArena {
     /// has a tail: the caller gives a block with a resident part to `copy_block_in` and the
     /// rest of it, when it has a tail, to `set_host_tail`; a block with nothing resident goes
     /// to `set_host_block`. Then it calls `finish_load`.
-    pub(crate) fn begin_load(&mut self, mut avail: usize) -> Result<Vec<(usize, bool)>> {
+    pub(crate) fn begin_load(
+        &mut self,
+        mut avail: usize,
+        stage_blocks: bool,
+    ) -> Result<Vec<(usize, bool)>> {
         // Before packing there is no data to copy back. Retry the placement
         // using only the bytes actually mapped before a refused page.
-        while let Ok(plan) = self.plan_blocks(avail) {
+        while let Ok(plan) = self.plan_blocks(avail, self.whole_lookahead, stage_blocks) {
             let beside = self.backend.pool().held_beside(&self.backend, 0);
             let result = dinkster_hal::pool::with_elastic_refit(|| {
                 for i in 0..self.dev.len() {
@@ -1231,6 +1570,18 @@ impl WeightArena {
         Ok(vec![(0, true); self.dev.len()])
     }
 
+    /// Leaves the arena as it was reserved, with nothing placed, for a load that only
+    /// laid its blocks out: `resume` or `hold_whole` places them when they are first read.
+    /// `headroom_bytes` is the device memory the load was to leave free, for whoever
+    /// places them first (`take_deferred_headroom`).
+    pub(crate) fn defer_placement(&mut self, headroom_bytes: usize) {
+        self.deferred_headroom = headroom_bytes;
+    }
+
+    pub(crate) fn take_deferred_headroom(&mut self) -> usize {
+        std::mem::take(&mut self.deferred_headroom)
+    }
+
     /// Ends the load `begin_load` started, once every block has been handed over.
     pub(crate) fn finish_load(&mut self) {
         self.settle();
@@ -1240,7 +1591,7 @@ impl WeightArena {
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
     /// reads the ring.
     fn measure_link(&mut self) -> Result<()> {
-        if self.by_op.is_some() || self.yielding || self.backend.host_cache_bytes() != usize::MAX {
+        if self.by_op.is_some() || self.yielding || self.backend.requires_host_grants() {
             return Ok(());
         }
         let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
@@ -1248,7 +1599,7 @@ impl WeightArena {
             return Ok(());
         };
         let _active = self.host.enter_active();
-        let pieces = self.host_slices(first, self.prefix[first], self.dev[first].1)?;
+        let pieces = self.host_slices(first, self.prefix[first], self.dev[first].1, None)?;
         let Some(first_piece) = pieces.first() else {
             return Ok(());
         };
@@ -1265,8 +1616,11 @@ impl WeightArena {
         let dst_off = self.dev[first].0 + self.prefix[first];
         self.backend.sync_dma()?;
         let t = std::time::Instant::now();
-        self.range
-            .copy_from_host(dst_off, &src[..len], self.backend.dma_stream(), pinned)?;
+        let dma_stream = self.backend.dma_stream();
+        // Kept by the host should the wait below fail.
+        let _queued =
+            pinned.then(|| self.host.queueing_from(&self.backend, dma_stream, first_piece));
+        self.range.copy_from_host(dst_off, &src[..len], dma_stream, pinned)?;
         self.backend.sync_dma()?;
         self.link_rate = Some(len as f64 / t.elapsed().as_secs_f64().max(1e-6));
         Ok(())
@@ -1319,12 +1673,6 @@ impl WeightArena {
     /// `wanted_lookahead_pending`), waiting on the last streamed block's completion event only
     /// on the one or two passes per shape that still need a lookahead sample.
     pub(crate) fn note_between_passes(&mut self) {
-        // Kernels can load after the host queues the last block. Compare the
-        // probes at successive pass boundaries, without synchronizing the GPU.
-        let current = self.backend.context_growth_bytes();
-        if let Some(previous) = self.previous_context_bytes.replace(current) {
-            self.driver_growth = self.driver_growth.max(current.saturating_sub(previous));
-        }
         if self.pass_open || self.pass_began.is_none() {
             return;
         }
@@ -1435,6 +1783,12 @@ impl WeightArena {
     /// the host unless it is there already and unmapped, what becomes resident is mapped and
     /// loaded, and the ring is sized and mapped at the tails. No device work may be queued
     /// against the arena.
+    ///
+    /// When the device refuses memory for the placement, a smaller one is tried in the
+    /// memory the device did give. A refused placement by blocks read nothing, and what was
+    /// resident before it stays where the smaller placement keeps it, so no block is read
+    /// twice. Any other failure is returned as it is, with the arena parked
+    /// (`park_unplaced`).
     fn refit(&mut self, avail_bytes: usize) -> Result<()> {
         self.remake_lost_merges()?;
         let is_wddm = self.backend.pool().is_wddm(&self.backend);
@@ -1442,109 +1796,153 @@ impl WeightArena {
         let mut cur_avail = avail_bytes;
         for attempt in 0..max_attempts {
             let plan = self.plan(cur_avail)?;
-            let beside_before = self
-                .backend
-                .pool()
-                .held_beside(&self.backend, self.held_bytes());
+            let held_before = self.held_bytes();
+            let beside_before = self.backend.pool().held_beside(&self.backend, held_before);
             let moved = if attempt + 1 < max_attempts {
                 dinkster_hal::pool::with_elastic_refit(|| self.apply(plan, cur_avail))
             } else {
                 self.apply(plan, cur_avail)
             };
             self.staged.get_mut().unwrap().take();
-            if moved.is_ok() {
-                let _ = dinkster_hal::pool::take_elastic_fail_used_bytes();
-                if !self.yielding {
-                    // The model is about to run: with the host past its budget, the copies of
-                    // what the device now holds go, and what the model streams stays.
-                    let over = HostRamPool::global().over_budget_bytes();
-                    if over > 0 {
-                        self.host.trim_gpu_redundant_host_bytes(over);
-                    }
-                }
-                return Ok(());
-            }
             let fail_used = dinkster_hal::pool::take_elastic_fail_used_bytes();
-            // Capture WDDM `VidMm`'s contracted `Local.Budget` and the peak arena footprint
-            // reached right at the `-105` refusal (before `VmmRing::Drop` or `release_all()`
-            // unmaps partial pages and lets `VidMm` report an idle budget again).
-            let contracted = if is_wddm {
-                let peak_arena = fail_used
-                    .map(|u| u.saturating_sub(beside_before))
-                    .unwrap_or(0)
-                    .max(self.held_bytes());
-                let hit = if peak_arena > 0 {
-                    peak_arena.min(cur_avail)
-                } else {
-                    cur_avail
-                };
-                let step = (hit / 6).max(self.page);
-                let mut from_hit = hit.saturating_sub(step);
-                if !self.can_run_in(from_hit)
-                    && hit > self.page
-                    && self.can_run_in(hit.saturating_sub(self.page))
-                {
-                    from_hit = hit.saturating_sub(self.page);
+            let unplaced = match moved {
+                Ok(()) => {
+                    self.placed_after_refusal = attempt > 0;
+                    if attempt > 0 {
+                        // What is resident changed by way of a placement that was refused.
+                        self.timing.warmed = false;
+                    }
+                    if !self.yielding {
+                        // The model is about to run: with the host past its budget, the copies of
+                        // what the device now holds go, and what the model streams stays.
+                        let over = HostRamPool::global().over_budget_bytes();
+                        if over > 0 {
+                            self.host.trim_gpu_redundant_host_bytes(over);
+                        }
+                    }
+                    return Ok(());
                 }
-                let tel = self.backend.memory_telemetry();
-                let from_budget = if tel.local_budget_bytes > 0 {
-                    let beside_local = tel.local_usage_bytes.saturating_sub(self.held_bytes());
-                    let beside = beside_local.max(beside_before);
-                    tel.local_budget_bytes.saturating_sub(beside)
-                } else {
-                    usize::MAX
-                };
-                from_hit.min(from_budget)
-            } else {
-                0
+                Err(unplaced) => unplaced,
             };
             // Adapter refreshes also queue copies on the compute stream.
             if let Err(err) = self.backend.sync_all() {
                 self.parked = true;
                 return Err(err);
             }
-            if !self.parked {
-                // Part way through, the tails have no ring behind them. Everything goes to the
-                // host so the arena is whole again, parked.
-                self.clear_ring();
-                if self.save_to_host(|_| 0, SaveReason::Park).is_ok() && self.backend.sync_dma().is_ok() {
-                    self.release_all();
-                }
-            } else {
-                self.release_all();
-            }
-            if !self.parked || attempt + 1 >= max_attempts {
-                return moved;
-            }
-            if !is_wddm {
-                let Some(used) = fail_used else { return moved };
-                let next = used.saturating_sub(beside_before).min(self.backend.free_device_bytes());
-                if next >= cur_avail || !self.can_run_in(next) {
-                    return moved;
-                }
-                cur_avail = next;
-                continue;
-            }
-            let fresh_unused = self.backend.free_device_bytes();
-            let mut retry_avail = contracted.min(fresh_unused.saturating_sub(64 << 20));
-            if !self.can_run_in(retry_avail) {
-                retry_avail = contracted.min(fresh_unused.saturating_sub(self.page));
-            }
-            if !self.can_run_in(retry_avail) {
-                retry_avail = contracted.min(fresh_unused);
-            }
-            if !self.can_run_in(retry_avail) && fail_used.is_some() && self.can_run_in(contracted) {
-                retry_avail = contracted;
-            }
-            if retry_avail >= cur_avail || !self.can_run_in(retry_avail) {
-                return moved;
-            }
-            cur_avail = retry_avail;
+            let next = unplaced
+                .refused
+                .as_ref()
+                .filter(|_| attempt + 1 < max_attempts)
+                .and_then(|refused| {
+                    self.smaller_placement(
+                        cur_avail,
+                        held_before,
+                        beside_before,
+                        fail_used,
+                        refused,
+                        is_wddm,
+                    )
+                });
+            let Some(next) = next else {
+                self.park_unplaced();
+                return Err(unplaced.error);
+            };
+            cur_avail = next;
         }
         unreachable!()
     }
 
-    fn apply(&mut self, plan: Plan, avail_bytes: usize) -> Result<()> {
+    /// Parks the arena after a placement that did not complete and is not tried again:
+    /// the tails have no ring behind them, so everything goes to the host and the arena
+    /// is whole again. What cannot be saved there stays on the device, where it may be the
+    /// only copy; a pass then fails for want of a ring until the arena is placed again.
+    fn park_unplaced(&mut self) {
+        if !self.parked {
+            self.clear_ring();
+            if self.save_to_host(|_| 0, SaveReason::Park).is_ok()
+                && self.backend.sync_dma().is_ok()
+            {
+                self.release_all();
+            }
+        } else {
+            self.release_all();
+        }
+    }
+
+    /// The memory to place in after the device refused a placement in `cur_avail`, or
+    /// `None` when no smaller placement can run. `held_before` is what the arena held when
+    /// the refused placement began, `beside_before` what the backend held beside it, and
+    /// `fail_used` what the backend held at the refusal.
+    fn smaller_placement(
+        &self,
+        cur_avail: usize,
+        held_before: usize,
+        beside_before: usize,
+        fail_used: Option<usize>,
+        refused: &Refused,
+        is_wddm: bool,
+    ) -> Option<usize> {
+        // What the arena still holds was not refused, and the rest is whatever is free.
+        let room = self.held_bytes() + self.backend.free_device_bytes();
+        if !is_wddm {
+            let next = fail_used?.saturating_sub(beside_before).min(room);
+            return (next < cur_avail && self.can_run_in(next)).then_some(next);
+        }
+        // `VidMm` contracts the budget it reports while the refused placement is mapped,
+        // and the arena's footprint peaks right at the `-105` refusal, so both were read
+        // then.
+        let peak_arena = fail_used
+            .map(|u| u.saturating_sub(beside_before))
+            .unwrap_or(0)
+            .max(refused.held);
+        let hit = if peak_arena > 0 {
+            peak_arena.min(cur_avail)
+        } else {
+            cur_avail
+        };
+        let step = (hit / 6).max(self.page);
+        let mut from_hit = hit.saturating_sub(step);
+        if !self.can_run_in(from_hit)
+            && hit > self.page
+            && self.can_run_in(hit.saturating_sub(self.page))
+        {
+            from_hit = hit.saturating_sub(self.page);
+        }
+        if held_before < cur_avail {
+            // The arena was growing: what it held before was not what the device refused.
+            from_hit = from_hit.max(held_before);
+        }
+        let from_budget = if refused.local_budget > 0 {
+            let beside_local = refused.local_usage.saturating_sub(refused.held);
+            let beside = beside_local.max(beside_before);
+            refused.local_budget.saturating_sub(beside)
+        } else {
+            usize::MAX
+        };
+        let contracted = from_hit.min(from_budget);
+        let mut retry_avail = contracted.min(room.saturating_sub(64 << 20));
+        if !self.can_run_in(retry_avail) {
+            retry_avail = contracted.min(room.saturating_sub(self.page));
+        }
+        if !self.can_run_in(retry_avail) {
+            retry_avail = contracted.min(room);
+        }
+        if !self.can_run_in(retry_avail) && fail_used.is_some() && self.can_run_in(contracted) {
+            retry_avail = contracted;
+        }
+        (retry_avail < cur_avail && self.can_run_in(retry_avail)).then_some(retry_avail)
+    }
+
+    /// Places `plan`. A placement by blocks maps all its device memory, the resident parts
+    /// and the ring, before anything is read for it, so a refusal by the device costs no
+    /// read. One that streams by operation on a backend without a budget reads host copies
+    /// first: their packed lengths say which pages stay resident.
+    ///
+    /// When the placement does not complete, what was resident before it and stays under
+    /// `plan` is still resident and holds its weights, nothing else of a block is mapped,
+    /// no ring is behind the tails, and each block's tail is all that its resident part
+    /// leaves of it: the caller places again or parks.
+    fn apply(&mut self, plan: Plan, avail_bytes: usize) -> std::result::Result<(), Unplaced> {
         let old_res_prefix = self.resident_prefix();
         let old_by_op = self.by_op.is_some();
         let n = self.dev.len();
@@ -1557,27 +1955,35 @@ impl WeightArena {
         self.save_to_host(
             |i| target[i],
             SaveReason::Refit { drops_parts: self.yielding && !plan.by_op },
-        )?;
-        self.backend.sync_dma()?;
+        )
+        .map_err(Unplaced::failed)?;
+        self.backend.sync_dma().map_err(Unplaced::failed)?;
         self.clear_ring();
         for i in 0..n {
             if target[i] < self.prefix[i] {
                 self.unmap_prefix(i, target[i]);
             }
         }
+        // What is resident from here on was loaded before this placement began.
+        let before = self.prefix.clone();
         if plan.by_op {
-            if !self.yielding && !self.stages_blocks() {
-                let reqs: Vec<(usize, usize, usize)> =
-                    (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
-                self.host.ensure_ranges_in_ram(&reqs)?;
-            }
-            for i in 0..n {
-                let pl = self.host.packed_len(i);
-                if pl > 0 {
-                    self.dev[i].1 = pl;
+            let placed = (|| {
+                if !self.yielding && !self.stages_blocks() {
+                    let reqs: Vec<(usize, usize, usize)> =
+                        (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
+                    self.host.ensure_ranges_in_ram(&reqs).map_err(Unplaced::failed)?;
                 }
+                for i in 0..n {
+                    let pl = self.host.packed_len(i);
+                    if pl > 0 {
+                        self.dev[i].1 = pl;
+                    }
+                }
+                self.place_by_op(plan.ring_pages)
+            })();
+            if let Err(unplaced) = placed {
+                return Err(self.unmap_placement(&before, unplaced));
             }
-            self.place_by_op(plan.ring_pages)?;
             if let Some(ctrl) = self.static_lora.as_mut() {
                 if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                     oa.resident_merged.fill(false);
@@ -1587,7 +1993,7 @@ impl WeightArena {
             // The weights are placed, so an arena that was parked is no longer: the merge
             // on arrival below does nothing for a parked arena.
             self.parked = false;
-            self.sync_on_arrival_resident(false)?;
+            self.sync_on_arrival_resident(false).map_err(Unplaced::failed)?;
             // Said at each such change, traced or not: whoever runs a model whose step time
             // changed should be able to tell why.
             let op = self.by_op.as_ref().unwrap();
@@ -1617,7 +2023,7 @@ impl WeightArena {
         }
         let mut needed_host: Vec<(usize, usize, usize)> = Vec::new();
         for i in 0..n {
-            let from = self.prefix[i];
+            let from = before[i];
             let need_end = if plan.tail_pages[i] > 0 && !self.yielding {
                 self.dev[i].1
             } else {
@@ -1627,7 +2033,61 @@ impl WeightArena {
                 needed_host.push((i, from, need_end));
             }
         }
+        let ring_pages = plan.ring_pages;
+        // The device says here whether it has the memory, before any block is read or
+        // packed for it: a placement refused at its last page has then read nothing.
+        let mapped = (0..n)
+            .try_for_each(|i| self.map_prefix(i, target[i]))
+            .and_then(|()| self.place_tails(plan));
+        if let Err(error) = mapped {
+            let unplaced = self.stopped_mapping(error);
+            return Err(self.unmap_placement(&before, unplaced));
+        }
+        if let Err(error) = self.load_placed(&before, needed_host) {
+            return Err(self.unmap_placement(&before, Unplaced::failed(error)));
+        }
+        if self.trace.is_some() {
+            let resident: usize = self.prefix.iter().sum();
+            eprintln!(
+                "weight arena residency for {} MiB: {} MiB resident, ring {} MiB",
+                avail_bytes >> 20,
+                resident >> 20,
+                (ring_pages * self.page) >> 20
+            );
+        }
+        // As above: placed weights are merged, a parked arena's are not.
+        self.parked = false;
+        self.sync_on_arrival_resident(false).map_err(Unplaced::failed)?;
+        self.settle();
+        if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
+            self.timing.warmed = false;
+        }
+        self.measure_link().map_err(Unplaced::failed)
+    }
+
+    /// Reads what a placement mapped of each block beyond `before`, queues it onto the
+    /// device, and waits until the device holds it. `needed_host` is what the host has to
+    /// hold of each block for that and for the tails.
+    fn load_placed(
+        &mut self,
+        before: &[usize],
+        mut needed_host: Vec<(usize, usize, usize)>,
+    ) -> Result<()> {
+        let n = self.dev.len();
+        // A block the device is about to hold whole needs the host only on its way there.
+        // Host copies of such blocks are read side by side, and stay, while the pool has
+        // room for them. The others are read one after another through the staging buffer,
+        // so a model that comes back to the device is not held on the host as well
+        // meanwhile; one of them leaves a copy only if room for it has appeared since.
+        let mut through_staging: Vec<usize> = Vec::new();
         if !needed_host.is_empty() && !self.stages_blocks() {
+            let whole: Vec<(usize, usize, usize)> = needed_host
+                .iter()
+                .copied()
+                .filter(|&(i, _, to)| self.tail_pages[i] == 0 && to == self.dev[i].1)
+                .collect();
+            through_staging = self.host.blocks_without_room_for_copies(&whole);
+            needed_host.retain(|&(i, _, _)| !through_staging.contains(&i));
             self.host.ensure_ranges_in_ram(&needed_host)?;
             for i in 0..n {
                 let pl = self.host.packed_len(i);
@@ -1638,34 +2098,113 @@ impl WeightArena {
         }
         let mut grew_any = false;
         for i in 0..n {
-            let from = self.prefix[i];
-            if target[i] > from {
-                self.map_prefix(i, target[i])?;
-                self.load_from_host(i, from, target[i])?;
+            let (from, to) = (before[i], self.prefix[i]);
+            if to > from {
+                // Blocks staged from their checkpoint are read here, one after another:
+                // a request that was cancelled does not wait for the rest of them.
+                if self.stages_blocks() {
+                    self.backend.check_cancelled()?;
+                }
+                if through_staging.contains(&i) {
+                    self.load_through_staging(i, from, to)?;
+                } else {
+                    self.load_from_host(i, from, to)?;
+                }
                 grew_any = true;
             }
         }
         if grew_any {
             self.backend.sync_dma()?;
         }
-        if self.trace.is_some() {
-            let resident: usize = self.prefix.iter().sum();
-            eprintln!(
-                "weight arena residency for {} MiB: {} MiB resident, ring {} MiB",
-                avail_bytes >> 20,
-                resident >> 20,
-                (plan.ring_pages * self.page) >> 20
-            );
+        if !through_staging.is_empty() {
+            self.staged.get_mut().unwrap().take();
         }
-        self.place_tails(plan)?;
-        // As above: placed weights are merged, a parked arena's are not.
-        self.parked = false;
-        self.sync_on_arrival_resident(false)?;
-        self.settle();
-        if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
-            self.timing.warmed = false;
+        Ok(())
+    }
+
+    /// Makes each block's tail all that its resident part leaves of it, as when no ring is
+    /// behind the tails. The stopped placement's plan said which blocks are whole, and so
+    /// did the plan before it for a block whose resident part was shortened since: with
+    /// neither true any longer, only a block that is mapped whole counts as resident, and a
+    /// pass over any other fails for want of a ring where it would read memory that is not
+    /// mapped.
+    fn tails_follow_prefixes(&mut self) {
+        let n = self.dev.len();
+        for i in 0..n {
+            self.tail_pages[i] = self.tail_beside_held(i);
         }
-        self.measure_link()
+        self.streamed = (0..n).filter(|&i| self.tail_pages[i] > 0).collect();
+        for (k, &i) in self.streamed.iter().enumerate() {
+            self.stream_idx[i] = k;
+        }
+        self.pass_open = false;
+        self.prefetched = false;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// A placement that stopped at `error` from a mapping. It counts as refused only when
+    /// `error` says the device or the budget has no room (`DeviceMemoryRefused`): a mapping
+    /// or access call that failed says nothing about room, and is not tried again smaller.
+    /// The readings are taken while what the placement did map is still mapped: unmapping
+    /// lets the system report an idle budget again.
+    fn stopped_mapping(&self, error: anyhow::Error) -> Unplaced {
+        if !error.is::<dinkster_hal::DeviceMemoryRefused>() {
+            return Unplaced::failed(error);
+        }
+        let telemetry = self.backend.memory_telemetry();
+        Unplaced {
+            error,
+            refused: Some(Refused {
+                held: self.held_bytes(),
+                local_budget: telemetry.local_budget_bytes,
+                local_usage: telemetry.local_usage_bytes,
+            }),
+        }
+    }
+
+    /// Takes back what a placement that stopped part way mapped: each block's resident
+    /// part beyond `before`, the ring, and what streaming by operation kept. Mapped memory
+    /// holds no weights until the load queued for it completes, so none of it outlives the
+    /// placement, where a later save could copy it to the host as weights. Returns why the
+    /// placement stopped. When the device cannot finish what was queued, that failure is
+    /// what is returned, and no smaller placement follows it: the mappings stay and the
+    /// arena counts as parked, so that nothing reads or saves them, until `resume`
+    /// discards them.
+    fn unmap_placement(&mut self, before: &[usize], unplaced: Unplaced) -> Unplaced {
+        if let Err(wait) = self.backend.sync_dma() {
+            self.parked = true;
+            return Unplaced::failed(wait.context(format!(
+                "the device did not finish a placement that stopped: {:#}",
+                unplaced.error
+            )));
+        }
+        self.clear_ring();
+        for (i, &kept) in before.iter().enumerate() {
+            if kept < self.prefix[i] {
+                self.unmap_prefix(i, kept);
+            }
+        }
+        // With no block resident, all that is mapped is what streaming by operation kept.
+        if self.prefix.iter().all(|&p| p == 0) {
+            self.range.unmap_all();
+        }
+        self.tails_follow_prefixes();
+        self.backend.pool().invalidate_pressure_poll(&self.backend);
+        // A merge made on the device left with the bytes it was made in.
+        if let Some((_, _, _, oa)) = self
+            .static_lora
+            .as_mut()
+            .and_then(|ctrl| ctrl.on_arrival_plan_mut())
+        {
+            for (i, sites) in oa.sites_by_block.iter().enumerate() {
+                for site in sites {
+                    if site.span_end > self.prefix[i] {
+                        oa.resident_merged[site.site_idx] = false;
+                    }
+                }
+            }
+        }
+        unplaced
     }
 
     #[inline]
@@ -1678,23 +2217,9 @@ impl WeightArena {
         if self.parked {
             0
         } else {
-            let deficit = self.backend.pool().driver_deficit(&self.backend);
-            // First use can load kernels while the pass holds its addresses.
-            // Use observed driver growth as a placement hint, never an admission cost.
-            if self.transient.is_none() || self.driver_growth > 0 {
-                let free = self.backend.free_device_bytes();
-                deficit.max(self.driver_headroom().saturating_sub(free))
-            } else {
-                deficit
-            }
-        }
-    }
-
-    fn driver_headroom(&self) -> usize {
-        if self.transient.is_none() {
-            self.backend.context_growth_bytes().div_ceil(self.page) * self.page
-        } else {
-            self.driver_growth
+            // CUDA already charges context growth to the device budget. A loaded
+            // module does not need the same amount of spare memory every pass.
+            self.backend.pool().driver_deficit(&self.backend)
         }
     }
 
@@ -1719,21 +2244,25 @@ impl WeightArena {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
-        let keep_free = self.transient.unwrap_or(0)
-            + self.slack
-            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend)).max(self.driver_headroom());
-        if self.single_pass {
-            return Some((0, keep_free));
-        }
+        let keep_free = self.stage_floor(headroom_bytes);
         let want_total = self.total_bytes() + keep_free;
         let have_now = self.held_bytes() + self.backend.free_device_bytes();
         Some((want_total.saturating_sub(have_now), keep_free))
     }
 
+    /// The free memory a model leaves beside itself when it takes memory at the start of
+    /// a stage: what a pass has been seen to need, when one has run, and room for the
+    /// driver.
+    pub(crate) fn stage_floor(&self, headroom_bytes: usize) -> usize {
+        self.transient.unwrap_or(0)
+            + self.slack
+            + headroom_bytes.max(self.backend.pool().driver_headroom(&self.backend))
+    }
+
     pub(crate) fn growth_target(&self) -> Option<usize> {
         self.growth_target_with_unused(
             self.backend.free_device_bytes(),
-            self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend).max(self.driver_growth),
+            self.transient? + self.slack + self.backend.pool().driver_headroom(&self.backend),
         )
     }
 
@@ -1742,35 +2271,62 @@ impl WeightArena {
         unused: usize,
         keep_free: usize,
     ) -> Option<usize> {
+        self.planned_growth(unused, keep_free).map(|(target, _)| target)
+    }
+
+    /// The memory `growth_target_with_unused` takes and the placement that makes of it.
+    fn planned_growth(&self, unused: usize, keep_free: usize) -> Option<(usize, Plan)> {
         if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
-        if unused < keep_free + 2 * self.page {
-            return None;
-        }
+        // Operation rings map at device granularity. Waiting for two whole arena
+        // pages can strand enough memory to overlap the next operation.
+        let growth = 2 * self.by_op.as_ref().map_or(self.page, |op| op.small);
         // Worth a refit, which drops captured graphs, only when more weights end up resident
         // or the arena leaves operation-at-a-time paging for whole-block streaming.
-        let mut target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
-        if let Some(cap) = self.active_stage_ceiling() {
-            target = target.min(cap);
-        }
-        if target <= self.held_bytes() {
-            return None;
-        }
+        let target = grown_bytes(
+            self.held_bytes(),
+            unused,
+            keep_free,
+            growth,
+            self.total_bytes(),
+            || self.active_stage_ceiling(),
+        )?;
         let plan = self.plan(target).ok()?;
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .sum();
         let grows_by_op_ring = match (&self.by_op, plan.by_op) {
             (Some(op), true) => {
-                plan.ring_pages * op.small >= op.ring_pages * op.small + 2 * self.page
+                plan.ring_pages >= op.ring_pages + 2
             }
             _ => false,
         };
         ((self.by_op.is_some() && !plan.by_op)
             || grows_by_op_ring
             || resident > self.prefix.iter().sum())
-        .then_some(target)
+        .then_some((target, plan))
+    }
+
+    /// `growth_target_with_unused` for a model that was placed a moment ago from a reading
+    /// of free memory that showed less than other holders had just given back, with
+    /// `unused` read now that the placement is done. Nothing is credited: only memory the
+    /// device now reports free is taken, so memory another process took stays with it. A
+    /// model whose placement the device refused in part stays as it is, as does one that
+    /// streams by operation, and the growth is taken only when every block keeps what it
+    /// has resident, so that no block placed a moment ago is read a second time.
+    pub(crate) fn growth_target_after_short_reclaim(
+        &self,
+        unused: usize,
+        keep_free: usize,
+    ) -> Option<usize> {
+        if self.by_op.is_some() {
+            return None;
+        }
+        let (target, plan) = self.planned_growth(unused, keep_free)?;
+        let planned = (0..self.dev.len()).map(|i| self.prefix_for(i, plan.tail_pages[i]));
+        (!plan.by_op && grows_at_once(self.placed_after_refusal, &self.prefix, planned))
+            .then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
@@ -1800,21 +2356,36 @@ impl WeightArena {
         {
             return 0;
         }
+        // A copy of what leaves in part would be counted by no admission. The model then
+        // gives way whole (`give_way`), which leaves the blocks to their checkpoint.
+        if host_copy_is_uncounted(&self.backend)
+            && (0..self.dev.len()).any(|i| self.on_device_alone(i) > 0)
+        {
+            return 0;
+        }
         // A refit can repack missing blocks even while yielding (for example
-        // when switching to operation paging). Defer to give_way in that case.
+        // when switching to operation paging). Nothing is read from a checkpoint while
+        // memory is given back: an arena whose host lacks blocks gives back only what it
+        // can without reading, and otherwise defers to give_way.
         let mut hold = dinkster_hal::HostWeightHold::default();
+        let mut in_place = false;
         if self.backend.requires_host_grants() {
             let owner: Arc<dyn dinkster_hal::HostWeightOwner> = self.host.clone();
             hold.protect(&owner);
-            if (0..self.dev.len()).any(|i| self.host_start(i) != 0) {
-                return 0;
-            }
+            in_place = (0..self.dev.len()).any(|i| self.host_start(i) != 0);
         }
         self.yielding = true;
-        let freed = self.shrink(bytes).unwrap_or(0);
+        let freed = if in_place {
+            self.shrink_in_place(bytes)
+        } else {
+            self.shrink(bytes).unwrap_or(0)
+        };
         self.yielding = false;
         drop(hold);
-        if !idle && freed > 0 {
+        if in_place && freed == 0 {
+            return 0;
+        }
+        if !idle && freed > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
         // Host copies this model held past the host's budget while it ran go now.
@@ -1851,11 +2422,25 @@ impl WeightArena {
         freed
     }
 
-    /// Makes every block resident. No device work may be queued against the arena.
+    /// Makes every block resident, or leaves the arena parked when that fails. No device
+    /// work may be queued against the arena.
     pub(crate) fn hold_whole(&mut self) -> Result<()> {
+        if self.parked && self.held_bytes() != 0 {
+            self.discard_failed_placement()?;
+        }
         let total = self.total_bytes();
         let plan = self.plan(total)?;
-        self.apply(plan, total)?;
+        if let Err(unplaced) = self.apply(plan, total) {
+            if let Err(wait) = self.backend.sync_all() {
+                self.parked = true;
+                return Err(wait.context(format!(
+                    "the device did not finish a placement that stopped: {:#}",
+                    unplaced.error
+                )));
+            }
+            self.park_unplaced();
+            return Err(unplaced.error);
+        }
         self.backend.sync_dma()
     }
 
@@ -1872,35 +2457,49 @@ impl WeightArena {
     }
 
     /// Sets up streaming by operation through a ring of `ring_pages` pages of the mapping
-    /// granularity. Nothing of any block is mapped and the host holds every block whole.
-    fn place_by_op(&mut self, ring_pages: usize) -> Result<()> {
+    /// granularity. Nothing of any block is mapped yet. The ring and the pages that stay
+    /// resident are mapped before any of those pages is loaded. The other pages are mapped
+    /// onto the ring here too, unless the placement gives memory to another user
+    /// (`yielding`): they are then mapped when the model is next used.
+    fn place_by_op(&mut self, ring_pages: usize) -> std::result::Result<(), Unplaced> {
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
-        self.ring = Some(VmmRing::alloc(&self.backend, ring_pages * small, small)?);
+        // A merge can access fixed pages before acquire. Otherwise load staged
+        // pages with their block instead of repacking it at every refit.
+        let defer_fixed = self.stages_blocks() && self.static_lora.is_none();
+        let ring = VmmRing::alloc(&self.backend, ring_pages * small, small)
+            .map_err(|error| self.stopped_mapping(error))?;
+        self.ring = Some(ring);
         let mut first = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
+        let mut pending_fixed = vec![Vec::new(); n];
         let mut kept_spans = Vec::new();
+        let mut to_load: Vec<(usize, usize, usize)> = Vec::new();
         let mut at_ring = 0usize;
-        for i in 0..n {
+        for (i, pending) in pending_fixed.iter_mut().enumerate() {
             let k = self.kept_pages(i, small);
             first.push(at_ring);
-            let mut p = 0usize;
-            while p < k.len() {
-                let q = (p..k.len()).find(|&j| k[j] != k[p]).unwrap_or(k.len());
+            for (p, q) in page_runs(&k, true) {
                 let at = self.dev[i].0 + p * small;
-                if k[p] {
-                    self.range.map(at, (q - p) * small)?;
-                    kept_spans.push(at);
-                    self.load_from_host(i, p * small, q * small)?;
+                self.range.map(at, (q - p) * small).map_err(|error| self.stopped_mapping(error))?;
+                kept_spans.push(at);
+                if defer_fixed {
+                    pending.push((p * small, q * small));
                 } else {
-                    let ring = self.ring.as_ref().unwrap();
-                    self.range
-                        .map_ring_pages(at, ring, (at_ring + p) % ring_pages, q - p)?;
+                    to_load.push((i, p * small, q * small));
                 }
-                p = q;
             }
             at_ring = (at_ring + k.len()) % ring_pages;
             kept.push(k);
+        }
+        let ring_unmapped = self.yielding;
+        if !ring_unmapped {
+            let ring = self.ring.as_ref().unwrap();
+            Self::map_ring_behind(&mut self.range, ring, &self.dev, &first, &kept)
+                .map_err(|error| self.stopped_mapping(error))?;
+        }
+        for (i, from, to) in to_load {
+            self.load_from_host(i, from, to).map_err(Unplaced::failed)?;
         }
         for i in 0..n {
             self.tail_pages[i] = self.max_tail_pages(i);
@@ -1912,7 +2511,9 @@ impl WeightArena {
             ring_pages,
             first,
             kept,
+            pending_fixed,
             kept_spans,
+            ring_unmapped,
             content: vec![None; ring_pages],
             reader: vec![NONE; ring_pages],
             filled: vec![NONE; ring_pages],
@@ -1934,7 +2535,52 @@ impl WeightArena {
             pass_abs: 1,
             consumed: 1,
             ahead: 0,
+            held_back: false,
         });
+        Ok(())
+    }
+
+    /// Maps every page of every block that is not `kept` onto `ring`: page `j` of block `i`
+    /// onto ring page `(first[i] + j) % ring pages`, which is where `op_fill` puts it. When
+    /// the device refuses a mapping, the ones made are taken back and none is left.
+    fn map_ring_behind(
+        range: &mut VmmSpanRange,
+        ring: &VmmRing,
+        dev: &[(usize, usize)],
+        first: &[usize],
+        kept: &[Vec<bool>],
+    ) -> Result<()> {
+        let small = ring.page_bytes();
+        let ring_pages = ring.len_bytes() / small;
+        for (i, k) in kept.iter().enumerate() {
+            for (p, q) in page_runs(k, false) {
+                let at = dev[i].0 + p * small;
+                let mapped = range.map_ring_pages(at, ring, (first[i] + p) % ring_pages, q - p);
+                if let Err(error) = mapped {
+                    range.unmap_ring_pages();
+                    return Err(error);
+                }
+                #[cfg(test)]
+                RING_PAGES_MAPPED.fetch_add(q - p, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the pages streamed by operation onto the ring when the placement left that to
+    /// the model's next use (`OpPaging::ring_unmapped`). Runs before anything is copied
+    /// into the ring: when a pass begins, before the arena counts as in one, and when an
+    /// operation is announced. When it fails no page is mapped, the arena is as it was,
+    /// and the next use tries again.
+    fn map_ring_behind_blocks(&mut self) -> Result<()> {
+        let Some(op) = self.by_op.as_mut().filter(|op| op.ring_unmapped) else {
+            return Ok(());
+        };
+        let ring = self.ring.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("weight arena has no ring to stream an operation through")
+        })?;
+        Self::map_ring_behind(&mut self.range, ring, &self.dev, &op.first, &op.kept)?;
+        op.ring_unmapped = false;
         Ok(())
     }
 
@@ -1969,12 +2615,20 @@ impl WeightArena {
 
     /// Gives all device memory back, keeping every block on the host. Returns the bytes freed.
     /// No device work may be queued against the arena.
+    ///
+    /// Beside an open managed call an arena that was loaded without a grant leaves the
+    /// blocks only the device holds to their checkpoint, and is refused with
+    /// `UncountedHostCopy`, as it was, when the checkpoint cannot give one back.
     pub(crate) fn park(&mut self) -> Result<usize> {
+        self.park_for(SaveReason::Park)
+    }
+
+    fn park_for(&mut self, reason: SaveReason) -> Result<usize> {
         if self.parked {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0, SaveReason::Park)?;
+        self.save_to_host(|_| 0, reason)?;
         self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
@@ -2056,11 +2710,21 @@ impl WeightArena {
         let held = self.held_bytes();
         let max_keep = held.saturating_sub(bytes);
         if self.backend.pool().is_wddm_vram_clamped(&self.backend) {
+            // The system says how much the process owes back, held over its budget or moved
+            // off the device, so that much goes first and the rest of the model stays where
+            // it is. A model that gives memory to another does no more than that: if memory
+            // is still owed, the asker has it leave whole (`give_way`), and it is not read
+            // back in between.
+            if self.give_back_spill(bytes)? || self.yielding {
+                return Ok(held.saturating_sub(self.held_bytes()));
+            }
             // On Windows WDDM, unsigned free VRAM clamps at 0 under external overcommit, hiding
             // how many GiB another process took until this arena releases its handles. Park to
             // host once so the driver unclamps to true remaining physical VRAM, then resume into
             // what genuinely fits (never exceeding `max_keep`) when at least `min_bytes()` remains.
-            self.park()?;
+            let reason =
+                if self.yielding { SaveReason::Park } else { SaveReason::ParkForOwnPass };
+            self.park_for(reason)?;
             let avail = self.backend.free_device_bytes().min(max_keep);
             if self.can_run_in(avail) {
                 self.resume(avail)?;
@@ -2074,6 +2738,137 @@ impl WeightArena {
         self.refit(target)?;
         self.backend.sync_dma()?;
         Ok(held.saturating_sub(self.held_bytes()))
+    }
+
+    /// `shrink_out_of_spill` against what the device's system says is owed back now
+    /// (`PhysicalVmmPool::wddm_overcommit_bytes`).
+    pub(crate) fn give_back_spill(&mut self, at_least: usize) -> Result<bool> {
+        let backend = Arc::clone(&self.backend);
+        self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend))
+    }
+
+    /// Gives back the device memory this process owes on a WDDM device, which `spill` reads
+    /// in bytes: what it holds beyond its budget or the device, with or without any of it
+    /// moved to shared memory, or what the system has moved where that is the debt. That
+    /// much, and `at_least`, go in a smaller placement that leaves the other blocks where
+    /// they are. What is owed is then read again, and what is left of it is given back the
+    /// same way, up to `SPILL_ROUNDS` times while it shrinks. When nothing is owed by the
+    /// first reading, `at_least` is given back all the same.
+    ///
+    /// Returns whether nothing is owed any more. Memory still is when giving it back did
+    /// not lessen the debt, as when another process holds the device or the memory moved
+    /// was not this model's, or when the model has no more to give and still run. The
+    /// caller then takes the model off the device whole, which is what lets the system say
+    /// what the device has. No device work may be queued against the arena.
+    fn shrink_out_of_spill(&mut self, at_least: usize, spill: &dyn Fn() -> usize) -> Result<bool> {
+        let mut spilled = spill();
+        let mut ask = at_least.max(spilled);
+        for _ in 0..SPILL_ROUNDS {
+            if ask == 0 {
+                return Ok(true);
+            }
+            let held = self.held_bytes();
+            let target = held.saturating_sub(ask).max(self.min_bytes());
+            if self.parked || target >= held {
+                return Ok(spilled == 0);
+            }
+            self.refit(target)?;
+            self.backend.sync_dma()?;
+            self.backend.pool().invalidate_pressure_poll(&self.backend);
+            if spilled == 0 {
+                // Nothing had spilled by the time it was read: only `at_least` was owed.
+                return Ok(true);
+            }
+            let left = spill();
+            if left >= spilled {
+                return Ok(false);
+            }
+            spilled = left;
+            ask = left;
+        }
+        Ok(spilled == 0)
+    }
+
+    /// `shrink` for an arena whose host lacks copies of blocks the device holds: gives back
+    /// `bytes` or more through a smaller placement that reads nothing from the checkpoint
+    /// and copies nothing to the host (`plan_without_reads`), because the checkpoint has
+    /// what leaves. The blocks that leave are read from the checkpoint by the pass that
+    /// next needs them, and the others stay where they are. Returns 0 with nothing changed
+    /// when that cannot be done.
+    fn shrink_in_place(&mut self, bytes: usize) -> usize {
+        if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
+        {
+            return 0;
+        }
+        let held = self.held_bytes();
+        let target = held.saturating_sub(bytes).max(self.min_bytes());
+        if target >= held {
+            return 0;
+        }
+        let Some(plan) = self.plan_without_reads(target) else {
+            return 0;
+        };
+        let moved = self
+            .apply(plan, target)
+            .map_err(|unplaced| unplaced.error)
+            .and_then(|()| self.backend.sync_dma());
+        self.staged.get_mut().unwrap().take();
+        if moved.is_err() {
+            // Part way through, the host has nothing to put back: everything goes.
+            self.release_all();
+        }
+        held.saturating_sub(self.held_bytes())
+    }
+
+    /// A placement by blocks in `target` bytes for which nothing is read: each block keeps
+    /// no more than the device holds of it, or the host has the rest. It is the placement
+    /// planned for `target`, except that a block of which that one would read keeps the
+    /// tail it has. The room this leaves goes, in the order of the blocks, to blocks of
+    /// which the device holds more than was planned for them: they keep what they have.
+    /// The planned placement alone would have a block that left come back wherever blocks
+    /// of unequal size fit a smaller memory differently, which the device's memory cannot
+    /// be given back for. `None` when `target` is run in by operation.
+    fn plan_without_reads(&self, target: usize) -> Option<Plan> {
+        let mut plan = self.plan(target).ok().filter(|plan| !plan.by_op)?;
+        let n = self.dev.len();
+        let planned = |plan: &Plan, i: usize| self.prefix_for(i, plan.tail_pages[i]);
+        for i in 0..n {
+            let to = planned(&plan, i).min(self.dev[i].1);
+            if to > self.prefix[i] && !self.host.holds_range(i, self.prefix[i], to) {
+                plan.tail_pages[i] = self.tail_beside_held(i);
+            }
+        }
+        let placed: usize = (0..n).map(|i| planned(&plan, i)).sum();
+        let mut room = target.checked_sub(placed + plan.ring_pages * self.page)?;
+        for i in 0..n {
+            let more = self.prefix[i].saturating_sub(planned(&plan, i));
+            if more > 0 && more <= room {
+                plan.tail_pages[i] = self.tail_beside_held(i);
+                room -= more;
+            }
+        }
+        // The ring holds the longest tail whole.
+        (0..n).all(|i| plan.tail_pages[i] <= plan.ring_pages).then_some(plan)
+    }
+
+    /// Whether the first tail's copy is left to `acquire`, which makes it once the caller
+    /// has queued the resident blocks that run before the first streamed block.
+    ///
+    /// Under host grants a copy from host memory that is not page-locked holds the thread
+    /// that queues it until the device has the bytes. Queued when a pass ends or begins,
+    /// nothing is queued behind it and the device waits for it. Queued at `acquire`, it runs
+    /// while the device works through the resident blocks. A tail in page-locked memory is
+    /// copied without its caller, and without host grants the device layer stages a copy
+    /// from other memory: those are queued as early as they can be.
+    fn first_tail_waits_for_acquire(&self) -> bool {
+        let Some(&first) = self.streamed.first() else {
+            return false;
+        };
+        self.backend.requires_host_grants()
+            && first > 0
+            && !self
+                .host
+                .holds_range_registered(first, self.prefix[first], self.dev[first].1)
     }
 
     /// Queues the copy of the `k`th tail into the ring. Ring bytes still read by an earlier
@@ -2100,9 +2895,7 @@ impl WeightArena {
         let mut p = start;
         let mut j = self.wait_cursor;
         let dst_base = self.dev[i].0 + self.prefix[i];
-        for piece in self.host_slices(i, self.prefix[i], self.dev[i].1)? {
-            let src = piece.as_slice();
-            let pinned = piece.is_registered();
+        self.upload_slices(i, self.prefix[i], self.dev[i].1, dma_stream, |src, pinned| {
             let end = p + src.len();
             let piece_start = p;
             while p < end {
@@ -2131,7 +2924,8 @@ impl WeightArena {
                     j += 1;
                 }
             }
-        }
+            Ok(())
+        })?;
         self.wait_cursor = j;
         self.dma_done[i].record(dma_stream)?;
         if k < count {
@@ -2275,14 +3069,14 @@ impl WeightArena {
             let from = p * op.small;
             let to = (q * op.small).min(len);
             let mut at = from;
-            for piece in self.host_slices(i, from, to)? {
+            for piece in self.host_slices(i, from, to, None)? {
                 let src = piece.as_slice();
-                self.range.copy_from_host(
-                    self.dev[i].0 + at,
-                    src,
-                    dma_stream,
-                    piece.is_registered(),
-                )?;
+                // Kept by the host until the stream has run the copy.
+                let queued = piece
+                    .is_registered()
+                    .then(|| self.host.queueing_from(&self.backend, dma_stream, &piece));
+                self.range
+                    .copy_from_host(self.dev[i].0 + at, src, dma_stream, queued.is_some())?;
                 at += src.len();
             }
             let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
@@ -2311,11 +3105,48 @@ impl WeightArena {
         Ok(Some(depends))
     }
 
+    /// Whether copying pages `p0..p1` of block `i` into the ring holds the thread that
+    /// queues the copy until the device has the bytes.
+    ///
+    /// Under host grants that is a copy from host memory that is not page-locked. Pages in
+    /// page-locked memory are copied without their caller, and without host grants the
+    /// device layer stages a copy from other memory.
+    fn op_copy_holds_caller(&self, op: &OpPaging, i: usize, p0: usize, p1: usize) -> bool {
+        self.backend.requires_host_grants()
+            && (p0..p1).any(|p| {
+                !op.kept[i][p]
+                    && op.content[(op.first[i] + p) % op.ring_pages] != Some((i as u32, p as u32))
+            })
+            && !self.host.holds_range_registered(
+                i,
+                p0 * op.small,
+                (p1 * op.small).min(self.dev[i].1),
+            )
+    }
+
     /// Copies ahead the pages of the announcements `tape` says come next, for as long as
     /// the ring has pages no pending announcement needs.
-    fn op_copy_ahead(&self, op: &mut OpPaging) -> Result<()> {
+    ///
+    /// A copy that holds the thread that queues it is made only with `holding`. Made while
+    /// an announcement is open, it would keep that announcement's work from being queued
+    /// until the device has the bytes of later ones, and the device would have nothing to
+    /// run beside the copy. Without `holding` the first such announcement and those after
+    /// it are left, and `op.held_back` says so.
+    fn op_copy_ahead(&self, op: &mut OpPaging, holding: bool) -> Result<()> {
+        op.held_back = false;
         while op.tape_ok && op.ahead < op.tape.len() {
             let (i, p0, p1) = op.tape[op.ahead];
+            // A cache hit can overlap the current block without displacing its staging buffer.
+            if self.stages_blocks()
+                && op.cur.last().map(|r| r.0) != Some(i)
+                && !self.host.holds_range(i as usize, p0 as usize * op.small, p1 as usize * op.small)
+            {
+                break;
+            }
+            if !holding && self.op_copy_holds_caller(op, i as usize, p0 as usize, p1 as usize) {
+                op.held_back = true;
+                break;
+            }
             let claim = op.pass_abs + op.ahead as u64;
             if self
                 .op_fill(op, i as usize, p0 as usize, p1 as usize, claim, true)?
@@ -2364,6 +3195,7 @@ impl WeightArena {
             None => (start, end),
         };
         let (p0, p1) = (from / small, to.div_ceil(small));
+        self.map_ring_behind_blocks()?;
         let mut op = self.by_op.take().unwrap();
         let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
         self.by_op = Some(op);
@@ -2424,6 +3256,12 @@ impl WeightArena {
         if op.tape_ok && op.tape.get(t) != Some(&entry) {
             op.tape_ok = false;
         }
+        if op.held_back {
+            // The work of the announcement before this one is queued and runs beside these
+            // copies. They are the ones that announcement left: its pages and those of this
+            // one are not written over, so no copy waits for work queued a moment ago.
+            self.op_copy_ahead(op, true)?;
+        }
         op.cur.push(entry);
         op.consumed = op.pass_abs + t as u64;
         let depends = self
@@ -2442,7 +3280,7 @@ impl WeightArena {
             }
         }
         op.ahead = op.ahead.max(t + 1);
-        self.op_copy_ahead(op)
+        self.op_copy_ahead(op, false)
     }
 
     /// Ends a pass in which blocks were streamed by operation, once the work that reads the
@@ -2454,7 +3292,8 @@ impl WeightArena {
         op.tape = std::mem::take(&mut op.cur);
         op.tape_ok = true;
         op.ahead = 0;
-        self.op_copy_ahead(op)
+        // The last announcement's work is queued: these copies run beside it.
+        self.op_copy_ahead(op, true)
     }
 
     /// Starts a pass over the blocks and starts loading the first tail.
@@ -2463,17 +3302,38 @@ impl WeightArena {
         self.begin_pass_on(&be)
     }
 
-    pub(crate) fn begin_pass_on(&mut self, pass_backend: &CudaBackend) -> Result<()> {
+    pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
+        self.pass_backend = if Arc::ptr_eq(pass_backend, &self.backend) {
+            Weak::new()
+        } else {
+            Arc::downgrade(pass_backend)
+        };
         self.remake_lost_merges()?;
+        // Before the arena counts as in a pass: when this fails there is no pass to end.
+        self.map_ring_behind_blocks()?;
         self.busy = true;
         if self.active_host_guard.is_none() {
             self.active_host_guard = Some(self.host.enter_active());
         }
-        if self.by_op.is_some() {
-            if !self.stages_blocks() {
+        if let Some(op) = &self.by_op {
+            if self.stages_blocks() {
+                // From the first page of each block that goes through the ring to the
+                // last: a block the device holds whole has none.
+                let reqs: Vec<(usize, usize, usize)> = (0..self.dev.len())
+                    .filter_map(|i| {
+                        let first = op.kept[i].iter().position(|&kept| !kept)?;
+                        let last = op.kept[i].iter().rposition(|&kept| !kept)?;
+                        let to = ((last + 1) * op.small).min(self.dev[i].1);
+                        Some((i, first * op.small, to))
+                    })
+                    .collect();
+                if !reqs.is_empty() && self.streams_again_in_turn() {
+                    self.host.register_held_ranges(&reqs);
+                }
+            } else {
                 let reqs: Vec<(usize, usize, usize)> =
                     (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
                 self.host.ensure_ranges_in_ram(&reqs)?;
@@ -2489,7 +3349,11 @@ impl WeightArena {
             .iter()
             .map(|&i| (i, self.prefix[i], self.dev[i].1))
             .collect();
-        if !self.stages_blocks() {
+        if self.stages_blocks() {
+            if self.streams_again_in_turn() {
+                self.host.register_held_ranges(&reqs);
+            }
+        } else {
             self.host.ensure_ranges_in_ram(&reqs)?;
         }
         self.backend.reset_vmm_high_water();
@@ -2516,6 +3380,9 @@ impl WeightArena {
             self.prefetched = false;
             self.next_copy = 1;
             Ok(())
+        } else if self.first_tail_waits_for_acquire() {
+            self.next_copy = 0;
+            Ok(())
         } else {
             self.queue_streamed(0)
         }
@@ -2528,6 +3395,20 @@ impl WeightArena {
         self.active_host_guard = None;
     }
 
+    fn load_pending_fixed(&mut self, i: usize, compute_stream: *mut c_void) -> Result<()> {
+        let pending = &self.by_op.as_ref().unwrap().pending_fixed[i];
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for &(from, to) in pending {
+            self.load_from_host(i, from, to)?;
+        }
+        self.dma_done[i].record(self.backend.dma_stream())?;
+        self.dma_done[i].wait_on(compute_stream)?;
+        self.by_op.as_mut().unwrap().pending_fixed[i].clear();
+        Ok(())
+    }
+
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
     /// and returns its address.
     pub(crate) fn acquire(
@@ -2536,6 +3417,7 @@ impl WeightArena {
         compute_stream: *mut c_void,
     ) -> Result<*const c_void> {
         if self.by_op.is_some() {
+            self.load_pending_fixed(i, compute_stream)?;
             // The code that runs the block's operations announces each one.
             return Ok(self.block_ptr(i));
         }
@@ -2712,6 +3594,9 @@ impl WeightArena {
                 }
             }
             for (i, from, to) in refreshes {
+                // Sites registered after placement must not be overwritten by
+                // a deferred base-page upload on the first acquisition.
+                self.load_pending_fixed(i, stream)?;
                 self.load_from_host_on_stream(i, from, to, stream)?;
             }
             let block_ptrs: Vec<*mut u8> = (0..n_blocks)
@@ -3086,6 +3971,9 @@ impl WeightArena {
 
     fn begin_host_merge(&mut self) -> Result<SharedHostActiveGuard> {
         self.backend.sync_all()?;
+        // A buffer a stream has yet to read is kept by the host and would be copied
+        // before it is written. One whose stream cannot be waited for still is.
+        self.host.release_sources_run();
         if Arc::strong_count(&self.host) > 1 {
             let forked = self.host.fork_independent()?;
             self.host.note_arena_detach();
@@ -3179,12 +4067,11 @@ impl WeightArena {
         } else if self.tail_pages[i] > 0 {
             self.compute_done[i].record(compute_stream)?;
             let k = self.stream_idx[i];
-            // Do not repack a missing block speculatively for a future pass.
+            // Do not repack a missing block speculatively for a future pass, and do not
+            // read the first tail ahead where the next pass copies it at `acquire`.
             let first = self.streamed[0];
-            if k + 1 < self.streamed.len()
-                || !self.stages_blocks()
-                || self.host_start(first) <= self.prefix[first]
-            {
+            let repacks = self.stages_blocks() && self.host_start(first) > self.prefix[first];
+            if k + 1 < self.streamed.len() || !(repacks || self.first_tail_waits_for_acquire()) {
                 self.queue_streamed(k + 1)?;
             }
         }
@@ -3216,10 +4103,12 @@ impl WeightArena {
                 if let Some(op) = self.by_op.as_ref() {
                     let (ahead, late) = (self.copied_ahead.get(), self.copied_late.get());
                     eprintln!(
-                        "weight arena pass by operation: {} MiB copied before the operation that reads them was announced, {} MiB when it was; the pass {} the last one's order",
+                        "weight arena pass by operation: {} MiB copied before the operation that reads them was announced, {} MiB when it was; the pass {} the last one's order; ring {} bytes, context growth {} bytes",
                         (ahead - self.traced_copies.0) >> 20,
                         (late - self.traced_copies.1) >> 20,
-                        if op.tape_ok { "followed" } else { "did not follow" }
+                        if op.tape_ok { "followed" } else { "did not follow" },
+                        op.ring_pages * op.small,
+                        self.backend.context_growth_bytes()
                     );
                     self.traced_copies = (ahead, late);
                 }
@@ -3233,11 +4122,1053 @@ impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
         // and `op_copy_ahead`), and `self.range` aliases `self.ring`. Drain both streams and
-        // unmap ring aliases before `range`, `host`, and `ring` drop.
-        self.host.note_arena_detach();
+        // unmap ring aliases before `range`, `host`, and `ring` drop. The host then lets go
+        // of the buffers it kept for this backend's streams; after a wait that failed it
+        // keeps them.
         if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
             let _ = self.backend.sync_all();
         }
+        self.host.release_sources_run_on(&self.backend);
+        self.host.note_arena_detach();
         self.clear_ring();
     }
+}
+
+#[test]
+fn one_block_of_device_space_needs_only_one_pack_per_block() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return Ok(());
+    }
+    let be = CudaBackend::new(2 << 30)?;
+    if be.kind() != dinkster_hal::BackendKind::Cuda {
+        return Ok(());
+    }
+    // No host memory to spare: every pass packs each block from its source again.
+    be.require_host_grants();
+    let pool = HostRamPool::global();
+    pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
+    let block = 64 << 20;
+    let caps = [block; 4];
+    let mut arena = WeightArena::reserve(&be, &caps, &caps)?;
+    let packs = Arc::new(AtomicUsize::new(0));
+    let count = packs.clone();
+    arena.host.set_adapter_repacker(Box::new(move |i, writer| {
+        count.fetch_add(1, Ordering::Relaxed);
+        writer.alloc_aligned_slice(block).1.fill(i as u8 + 1);
+        Ok(())
+    }));
+    for i in 0..caps.len() {
+        arena.set_known_packed_len(i, block);
+        arena.set_block_ops(i, vec![(2 << 20, 32 << 20, false), (32 << 20, block, false)]);
+    }
+    assert!(!arena.plan(block)?.by_op);
+    assert!(arena.plan(block - 1)?.by_op);
+    arena.resume(block)?;
+    assert!(!arena.pages_by_op());
+    arena.begin_pass()?;
+    for i in 0..caps.len() {
+        let ptr = arena.acquire(i, be.compute_stream())?;
+        be.sync_compute()?;
+        let mut back = [0u8; 1];
+        unsafe { be.d2h_copy_sync(&mut back, ptr)? };
+        assert_eq!(back, [i as u8 + 1]);
+        arena.done(i, be.compute_stream())?;
+    }
+    arena.end_pass();
+    assert_eq!(packs.load(Ordering::Relaxed), caps.len());
+    arena.park()?;
+    packs.store(0, Ordering::Relaxed);
+    arena.resume(block - 1)?;
+    assert!(arena.pages_by_op());
+    assert_eq!(packs.load(Ordering::Relaxed), 0);
+    for pass in 1..=2 {
+        arena.begin_pass()?;
+        for i in 0..caps.len() {
+            let ptr = arena.acquire(i, be.compute_stream())?;
+            for offset in [0, 2 << 20, 32 << 20] {
+                let addr = ptr.wrapping_byte_add(offset);
+                if offset != 0 {
+                    arena.bring_in(addr, None, be.compute_stream())?;
+                }
+                be.sync_compute()?;
+                let mut back = [0u8; 1];
+                unsafe { be.d2h_copy_sync(&mut back, addr)? };
+                assert_eq!(back, [i as u8 + 1]);
+            }
+            arena.done(i, be.compute_stream())?;
+        }
+        arena.end_pass();
+        assert_eq!(packs.load(Ordering::Relaxed), pass * caps.len());
+    }
+    pool.set_explicit_cap_bytes(None);
+    Ok(())
+}
+
+/// Takes the device's memory for another user of it, in allocations no holder can be asked
+/// for, until the device grants `leave` bytes more and nothing beyond them.
+///
+/// What a device reports free is not what it grants: it keeps back some of it, and more
+/// of it the more a desktop or another process holds there. So `leave` bytes are held
+/// while everything else the device grants is taken, down to the smallest allocation it
+/// refuses, and are then given back.
+#[cfg(test)]
+fn take_device_memory_but(
+    other: &Arc<CudaBackend>,
+    leave: usize,
+) -> Result<Vec<dinkster_hal::VmmAllocation>> {
+    use dinkster_hal::{DeviceMemoryRefused, VmmAllocation};
+    let gran = other.vmm_granularity();
+    let left = if leave > 0 { Some(VmmAllocation::alloc(other, leave)?) } else { None };
+    let mut taken = Vec::new();
+    let mut most = 1usize << 30;
+    loop {
+        let ask = (other.free_device_bytes() / gran * gran).min(most);
+        if ask == 0 {
+            break;
+        }
+        match VmmAllocation::alloc(other, ask) {
+            Ok(granted) => taken.push(granted),
+            Err(refused) if refused.is::<DeviceMemoryRefused>() => most = ask / 2 / gran * gran,
+            Err(error) => return Err(error),
+        }
+    }
+    drop(left);
+    Ok(taken)
+}
+
+/// Sets the device layer's quota of page-locked host memory until dropped, and then puts
+/// back what the caller's environment had for it, or nothing where it had nothing. A test
+/// that sets it holds the device guard.
+#[cfg(test)]
+pub(crate) struct PageLockQuota {
+    callers: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl PageLockQuota {
+    const VARIABLE: &'static str = "DK_MAX_PINNED_HOST_MIB";
+
+    pub(crate) fn of_mib(mib: usize) -> Self {
+        let callers = std::env::var_os(Self::VARIABLE);
+        std::env::set_var(Self::VARIABLE, mib.to_string());
+        Self { callers }
+    }
+
+    /// A quota under which every request to page-lock one of a test's buffers is refused:
+    /// less than any of them.
+    fn refusing_every_lock() -> Self {
+        Self::of_mib(1)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PageLockQuota {
+    fn drop(&mut self) {
+        match &self.callers {
+            Some(quota) => std::env::set_var(Self::VARIABLE, quota),
+            None => std::env::remove_var(Self::VARIABLE),
+        }
+    }
+}
+
+#[test]
+fn a_test_s_quota_of_page_locked_memory_gives_way_to_the_one_before_it() {
+    let _device = dinkster_hal::device_test_guard();
+    let now = || std::env::var_os(PageLockQuota::VARIABLE);
+    let callers = now();
+    let refusing = PageLockQuota::refusing_every_lock();
+    assert_eq!(now(), Some("1".into()));
+    let wider = PageLockQuota::of_mib(7);
+    assert_eq!(now(), Some("7".into()));
+    drop(wider);
+    assert_eq!(now(), Some("1".into()));
+    drop(refusing);
+    assert_eq!(now(), callers);
+}
+
+/// Blocks with no host copies, for tests that count reads: every byte the device holds of
+/// them was read from the block's source, which counts how often each block is read and
+/// can be made to fail for block 1.
+#[cfg(test)]
+struct SourcedBlocks {
+    be: Arc<CudaBackend>,
+    arena: WeightArena,
+    caps: Vec<usize>,
+    reads: Arc<Vec<std::sync::atomic::AtomicUsize>>,
+    source_fails: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl SourcedBlocks {
+    const BLOCK: usize = 64 << 20;
+    const BLOCKS: usize = 8;
+    const TOTAL: usize = Self::BLOCKS * Self::BLOCK;
+
+    /// Eight blocks of 64 MiB. `None` without a CUDA device.
+    fn new() -> Result<Option<Self>> {
+        Self::of(&[Self::BLOCK; Self::BLOCKS])
+    }
+
+    /// Blocks of `caps` bytes each. `None` without a CUDA device.
+    fn of(caps: &[usize]) -> Result<Option<Self>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        if CudaBackend::device_count() == 0 {
+            return Ok(None);
+        }
+        let be = CudaBackend::new(usize::MAX)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(None);
+        }
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes().max(1)));
+        let caps = caps.to_vec();
+        let mut arena = WeightArena::reserve(&be, &caps, &caps)?;
+        let reads: Arc<Vec<AtomicUsize>> =
+            Arc::new(caps.iter().map(|_| AtomicUsize::new(0)).collect());
+        let source_fails = Arc::new(AtomicBool::new(false));
+        let (count, fails, lens) = (reads.clone(), source_fails.clone(), caps.clone());
+        arena.host.set_adapter_repacker(Box::new(move |i, writer| {
+            count[i].fetch_add(1, Ordering::Relaxed);
+            if i == 1 && fails.load(Ordering::Relaxed) {
+                bail!("the source of block 1 is gone");
+            }
+            let halves = writer.alloc_aligned_slice(lens[i]).1;
+            let (first, last) = halves.split_at_mut(lens[i] / 2);
+            first.fill(i as u8 + 1);
+            last.fill(i as u8 + 0x81);
+            Ok(())
+        }));
+        for (i, &cap) in caps.iter().enumerate() {
+            arena.set_known_packed_len(i, cap);
+        }
+        Ok(Some(Self { be, arena, caps, reads, source_fails }))
+    }
+
+    /// How often each block was read from its source since this was last asked.
+    fn reads(&self) -> Vec<usize> {
+        self.reads
+            .iter()
+            .map(|r| r.swap(0, std::sync::atomic::Ordering::Relaxed))
+            .collect()
+    }
+
+    fn resident(&self) -> Vec<bool> {
+        (0..self.caps.len()).map(|i| self.arena.is_resident(i)).collect()
+    }
+
+    /// Checks that block `i`, read at `ptr`, holds its own bytes at both ends.
+    fn holds_its_bytes(&self, i: usize, ptr: *const c_void) -> Result<()> {
+        for (offset, want) in [(0, i as u8 + 1), (self.caps[i] - 1, i as u8 + 0x81)] {
+            let mut back = [0u8; 1];
+            unsafe { self.be.d2h_copy_sync(&mut back, ptr.wrapping_byte_add(offset))? };
+            assert_eq!(back, [want], "block {i} at {offset}");
+        }
+        Ok(())
+    }
+
+    /// Runs a pass in which every block, resident or streamed, holds its own bytes.
+    fn run_pass(&mut self) -> Result<()> {
+        self.arena.begin_pass()?;
+        for i in 0..self.caps.len() {
+            let ptr = self.arena.acquire(i, self.be.compute_stream())?;
+            self.be.sync_compute()?;
+            self.holds_its_bytes(i, ptr)?;
+            self.arena.done(i, self.be.compute_stream())?;
+        }
+        self.arena.end_pass();
+        Ok(())
+    }
+
+    /// Runs a pass in which every block, resident or streamed, holds its own bytes from
+    /// its first to its last.
+    fn run_pass_reading_every_byte(&mut self) -> Result<()> {
+        let mut back = vec![0u8; self.caps.iter().copied().max().unwrap_or(0)];
+        self.arena.begin_pass()?;
+        for i in 0..self.caps.len() {
+            let ptr = self.arena.acquire(i, self.be.compute_stream())?;
+            self.be.sync_compute()?;
+            let back = &mut back[..self.caps[i]];
+            unsafe { self.be.d2h_copy_sync(back, ptr)? };
+            let (first, last) = back.split_at(self.caps[i] / 2);
+            assert!(
+                first.iter().all(|&b| b == i as u8 + 1),
+                "block {i}, first half"
+            );
+            assert!(
+                last.iter().all(|&b| b == i as u8 + 0x81),
+                "block {i}, last half"
+            );
+            self.arena.done(i, self.be.compute_stream())?;
+        }
+        self.arena.end_pass();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for SourcedBlocks {
+    fn drop(&mut self) {
+        HostRamPool::global().set_explicit_cap_bytes(None);
+    }
+}
+
+/// A model comes back to a device that has less memory than the model was told, as when
+/// another holder's memory is not yet the device's to give, and later grows the same way.
+/// The device refuses each placement part way. Every block still reaches the device with
+/// its own bytes and is read from its source once: the refused placement read nothing, and
+/// the refused growth left the blocks that were resident where they were. A source that
+/// fails is not a refusal: the model's caller gets that error, and nothing is tried again.
+#[test]
+fn a_placement_the_device_refuses_part_way_reads_no_block_twice() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    let total = SourcedBlocks::TOTAL;
+
+    // Another user of the device leaves room for five and a half blocks.
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, 5 * block + block / 2)?;
+    model.arena.resume(total)?;
+    let resident = model.resident();
+    let stayed = resident.iter().filter(|&&r| r).count();
+    assert!(stayed > 0 && stayed < blocks, "{stayed} blocks are resident");
+    assert_eq!(model.reads(), resident.iter().map(|&r| r as usize).collect::<Vec<_>>());
+    model.run_pass()?;
+    model.reads();
+
+    // The other user gives back room for two more blocks, and the model is told it may
+    // have the device whole.
+    drop(taken);
+    let taken = take_device_memory_but(&other, 2 * block + block / 2)?;
+    model.arena.grow_to(total)?;
+    let grown = model.resident();
+    let now = grown.iter().filter(|&&r| r).count();
+    assert!(now > stayed && now < blocks, "{now} blocks are resident after {stayed}");
+    let newly: Vec<usize> = (0..blocks).map(|i| (grown[i] && !resident[i]) as usize).collect();
+    assert_eq!(model.reads(), newly);
+    model.run_pass()?;
+
+    // A source that fails is no refusal by the device.
+    model.arena.park()?;
+    model.reads();
+    model.source_fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    let room = (now + 2) * block;
+    let error = model.arena.resume(room).unwrap_err();
+    assert!(format!("{error:#}").contains("the source of block 1 is gone"), "{error:#}");
+    assert!(model.arena.is_parked() && model.arena.held_bytes() == 0);
+    assert!(model.reads().iter().all(|&r| r <= 1));
+    model.source_fails.store(false, std::sync::atomic::Ordering::Relaxed);
+    model.arena.resume(room)?;
+    model.run_pass()?;
+    drop(taken);
+    Ok(())
+}
+
+/// A model under host grants whose host copies the device layer refuses to page-lock
+/// streams the blocks that follow its resident ones from those copies as they are, which
+/// the device copies while the thread that queues the copy waits. The first of those
+/// copies is made when its block is asked for, once the
+/// resident blocks before it are queued, and not ahead of the next pass, where nothing would
+/// run beside it. Every byte of every block is its own in pass after pass: while the host
+/// keeps no copy and each streamed block is read from its source once a pass, once the host
+/// keeps the copies and nothing is read again, and after the model is parked and comes back,
+/// comes back into less memory, and grows. Passes with nothing changed between them leave
+/// the placement as it is.
+#[test]
+fn the_first_tail_in_pageable_memory_is_copied_when_its_block_is_asked_for() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let _pageable = PageLockQuota::refusing_every_lock();
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    let total = SourcedBlocks::TOTAL;
+    // Two passes with nothing changed between them: every byte, and the same placement.
+    let two_passes = |model: &mut SourcedBlocks| -> Result<()> {
+        let placed = model.arena.epoch();
+        model.run_pass_reading_every_byte()?;
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.arena.epoch(), placed);
+        Ok(())
+    };
+
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    assert_eq!(
+        model.resident(),
+        [true, true, true, true, true, false, false, false]
+    );
+    model.reads();
+    let placed = model.arena.epoch();
+
+    // The host keeps no copy: each streamed block is read from its source once a pass.
+    for _ in 0..2 {
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+        assert!(!model.arena.prefetched);
+    }
+
+    // The host keeps what it reads from here on, in memory that every pass asks to have
+    // page-locked and that stays as it is. The first streamed block is not copied ahead of
+    // the next pass, and nothing is read again.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!(model.arena.host.holds_range(5, 0, block));
+    assert!(!model.arena.host.holds_range_registered(5, 0, block));
+    assert!(!model.arena.prefetched);
+    for _ in 0..3 {
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0; 8]);
+        assert!(!model.arena.host.holds_range_registered(5, 0, block));
+        assert!(!model.arena.prefetched);
+    }
+    assert_eq!(model.arena.epoch(), placed);
+
+    // Parked and back into the same memory.
+    model.arena.park()?;
+    model.arena.resume(room)?;
+    let back = model.resident().iter().filter(|&&r| r).count();
+    assert!(back > 0 && back < blocks, "{back} blocks are resident");
+    two_passes(&mut model)?;
+
+    // Parked and back into less: the device refuses the placement part way.
+    model.arena.park()?;
+    drop(taken);
+    let taken = take_device_memory_but(&other, 5 * block + block / 2)?;
+    model.arena.resume(total)?;
+    let stayed = model.resident().iter().filter(|&&r| r).count();
+    assert!(
+        stayed > 0 && stayed < blocks,
+        "{stayed} blocks are resident"
+    );
+    two_passes(&mut model)?;
+
+    // The other user gives back room for two more blocks.
+    drop(taken);
+    let taken = take_device_memory_but(&other, 2 * block + block / 2)?;
+    model.arena.grow_to(total)?;
+    let now = model.resident().iter().filter(|&&r| r).count();
+    assert!(now > stayed, "{now} blocks are resident after {stayed}");
+    two_passes(&mut model)?;
+    drop(taken);
+    Ok(())
+}
+
+/// A pass of a model under host grants that has streamed a pass already in its stage turn
+/// page-locks the host copies it holds of the blocks it streams, where they are. The
+/// device then copies them without the thread that queues the copy, so the first is copied
+/// ahead of the next pass again. The first pass of a stage turn locks nothing, whatever
+/// the host holds, and leaves locked what is locked. Nothing is read from a source in
+/// either, and every byte of every block is its own.
+#[test]
+fn a_pass_page_locks_the_host_copies_of_the_blocks_it_streams() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let block = SourcedBlocks::BLOCK;
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    assert_eq!(
+        model.resident(),
+        [true, true, true, true, true, false, false, false]
+    );
+    model.reads();
+    let locked = |model: &SourcedBlocks| -> Vec<bool> {
+        (5..8).map(|i| model.arena.host.holds_range_registered(i, 0, block)).collect()
+    };
+
+    // The host keeps what this pass reads. The pass began with nothing to lock.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!((5..8).all(|i| model.arena.host.holds_range(i, 0, block)));
+    assert_eq!(locked(&model), [false; 3]);
+    assert!(!model.arena.prefetched);
+
+    // Another stage has run meanwhile: this pass is the first of a turn, and streams from
+    // the copies as they are.
+    let placed = model.arena.epoch();
+    model.arena.begin_stage_turn();
+    model.run_pass_reading_every_byte()?;
+    assert_eq!(model.reads(), [0; 8]);
+    assert_eq!(locked(&model), [false; 3]);
+    assert!(!model.arena.prefetched);
+
+    // The passes that follow in the turn lock those copies and read nothing. The copies
+    // stay locked in the first pass of the turn after it.
+    for turn in [false, false, true, false] {
+        if turn {
+            model.arena.begin_stage_turn();
+        }
+        model.run_pass_reading_every_byte()?;
+        assert_eq!(model.reads(), [0; 8]);
+        assert_eq!(locked(&model), [true; 3]);
+        assert!(model.arena.prefetched);
+    }
+    assert_eq!(model.arena.epoch(), placed);
+    drop(taken);
+    Ok(())
+}
+
+/// A model under host grants whose host copies the device layer refuses to page-lock
+/// streams its operations from those copies as they are, which the device copies while the
+/// thread that queues the copy waits. Once a pass has shown the order, the copies for later
+/// operations are made after the caller has queued the work of the operation it announced,
+/// and they leave that operation's pages alone: when an announcement returns, the pages of
+/// the operation announced before it are still in the ring, so no copy was queued behind
+/// work the caller had only just queued. Nothing is copied after the operation that reads
+/// it was announced. Both hold when operations are read again within a block, and in the
+/// pass after one that stopped part way. Every operation's bytes are its own in every pass,
+/// read by work queued behind its announcement and compared once the pass is over, also
+/// while the order is new, and once the copies are page-locked after all.
+#[test]
+fn copies_that_hold_their_caller_wait_until_the_announced_operation_is_queued() -> Result<()> {
+    use dinkster_hal::VmmAllocation;
+
+    const OP: usize = SourcedBlocks::BLOCK / 4;
+
+    fn ring_holds(arena: &WeightArena, i: usize, from: usize, to: usize) -> bool {
+        let op = arena.by_op.as_ref().unwrap();
+        (from / op.small..to.div_ceil(op.small))
+            .all(|p| op.content[(op.first[i] + p) % op.ring_pages] == Some((i as u32, p as u32)))
+    }
+
+    /// Announces the operations of each block in `order`, `stop_after` of them when the
+    /// pass is to stop part way, and queues behind each the work that reads all of it.
+    /// Returns how many announcements returned with the pages of the operation announced
+    /// before them in the ring, and how many without.
+    fn pass(
+        model: &mut SourcedBlocks,
+        read: &VmmAllocation,
+        order: &[usize],
+        stop_after: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        let block = SourcedBlocks::BLOCK;
+        let stream = model.be.compute_stream();
+        let mut announced: Vec<(usize, usize)> = Vec::new();
+        let (mut still_there, mut written_over) = (0, 0);
+        read.zero_async(stream)?;
+        model.arena.begin_pass()?;
+        'blocks: for i in 0..model.caps.len() {
+            let ptr = model.arena.acquire(i, stream)?;
+            for &k in order {
+                if stop_after == Some(announced.len()) {
+                    break 'blocks;
+                }
+                let at = ptr.wrapping_byte_add(k * OP);
+                model.arena.bring_in(at, None, stream)?;
+                if let Some(&(j, before)) = announced.last().filter(|&&last| last != (i, k)) {
+                    if ring_holds(&model.arena, j, before * OP, (before + 1) * OP) {
+                        still_there += 1;
+                    } else {
+                        written_over += 1;
+                    }
+                }
+                unsafe {
+                    dinkster_hal::d2d_copy_async(
+                        read.ptr_offset(i * block + k * OP),
+                        at,
+                        OP,
+                        stream,
+                    )?
+                };
+                announced.push((i, k));
+            }
+            model.arena.done(i, stream)?;
+        }
+        model.arena.end_pass();
+        model.be.sync_all()?;
+        let mut back = vec![0u8; OP];
+        for &(i, k) in &announced {
+            unsafe {
+                model
+                    .be
+                    .d2h_copy_sync(&mut back, read.ptr_offset(i * block + k * OP))?
+            };
+            let want = if k < 2 { i as u8 + 1 } else { i as u8 + 0x81 };
+            assert!(
+                back.iter().all(|&b| b == want),
+                "operation {k} of block {i}"
+            );
+        }
+        Ok((still_there, written_over))
+    }
+
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let pageable = PageLockQuota::refusing_every_lock();
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    for i in 0..blocks {
+        let ops = (0..4).map(|k| (k * OP, (k + 1) * OP, false)).collect();
+        model.arena.set_block_ops(i, ops);
+    }
+    // The host keeps what it reads, in memory that every pass asks to have page-locked and
+    // that stays as it is.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    let read = VmmAllocation::alloc(&model.be, SourcedBlocks::TOTAL)?;
+    // Room for three operations: a ring that holds the one being read, the one before it
+    // and one more.
+    model.arena.resume(3 * OP)?;
+    assert!(model.arena.pages_by_op());
+    {
+        let op = model.arena.by_op.as_ref().unwrap();
+        assert!(op.ring_pages * op.small >= 2 * OP);
+    }
+    // A pass that follows the order of the one before it: no announcement returns with the
+    // pages of the operation before it written over, and nothing is copied late.
+    let follows = |model: &mut SourcedBlocks, order: &[usize]| -> Result<()> {
+        let late = model.arena.bytes_copied_late();
+        let (still_there, written_over) = pass(model, &read, order, None)?;
+        assert_eq!(written_over, 0, "of {}", still_there + written_over);
+        assert!(still_there > 0);
+        assert_eq!(model.arena.bytes_copied_late(), late);
+        Ok(())
+    };
+
+    let in_order = [0usize, 1, 2, 3];
+    pass(&mut model, &read, &in_order, None)?;
+    pass(&mut model, &read, &in_order, None)?;
+    for i in 0..blocks {
+        assert!(model.arena.host.holds_range(i, 0, block));
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
+    follows(&mut model, &in_order)?;
+    follows(&mut model, &in_order)?;
+
+    // Two operations of each block read in turn, as a layer pair run a tile of rows at a
+    // time reads its weights.
+    let in_turn = [0usize, 1, 2, 3, 2, 3];
+    pass(&mut model, &read, &in_turn, None)?;
+    follows(&mut model, &in_turn)?;
+    follows(&mut model, &in_turn)?;
+
+    // Another order, and the first one again.
+    let other = [2usize, 0, 3, 1];
+    pass(&mut model, &read, &other, None)?;
+    pass(&mut model, &read, &other, None)?;
+    pass(&mut model, &read, &in_order, None)?;
+    follows(&mut model, &in_order)?;
+
+    // A pass that stops in its second block: the next one starts with no order to follow.
+    pass(&mut model, &read, &in_order, Some(6))?;
+    pass(&mut model, &read, &in_order, None)?;
+    follows(&mut model, &in_order)?;
+    for i in 0..blocks {
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
+
+    // Once the device layer page-locks them, a pass that is the first of a stage turn
+    // leaves them as they are. The next pass locks every copy where it is, and every
+    // operation's bytes are still its own.
+    drop(pageable);
+    model.arena.begin_stage_turn();
+    pass(&mut model, &read, &in_order, None)?;
+    for i in 0..blocks {
+        assert!(!model.arena.host.holds_range_registered(i, 0, block));
+    }
+    for order in [&in_order[..], &in_turn[..], &in_order[..]] {
+        pass(&mut model, &read, order, None)?;
+        for i in 0..blocks {
+            assert!(model.arena.host.holds_range_registered(i, 0, block));
+        }
+    }
+    Ok(())
+}
+
+/// A placement that stops part way and is neither tried again nor parked, as when what is
+/// resident cannot be saved to the host, leaves resident only the blocks that are mapped
+/// whole. Here five blocks are resident and the device is all but full. One placement
+/// shortens block 0 and stops while it maps the three blocks it was to make whole; another
+/// unmaps block 0 and stops at the ring, after it has mapped the two blocks it was to make
+/// whole. Either way those blocks were unmapped again and block 0 is not whole: none of
+/// them reads as resident and a pass fails, the four blocks left alone still hold their
+/// bytes, and the next placement reads block 0 alone.
+#[test]
+fn a_placement_that_stops_leaves_resident_only_blocks_that_are_mapped_whole() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let block = SourcedBlocks::BLOCK;
+    let pages_in_block = block / model.arena.page;
+    // Five blocks and a ring of two blocks' size, with half a block to spare while placing.
+    let room = 7 * block;
+    let other = CudaBackend::new(usize::MAX)?;
+    let taken = take_device_memory_but(&other, room + block / 2)?;
+    model.arena.resume(room)?;
+    let before = [true, true, true, true, true, false, false, false];
+    assert_eq!(model.resident(), before);
+    model.run_pass()?;
+    model.reads();
+
+    // Ring pages each block's tail takes, and the ring's size in pages.
+    let stops_mapping_a_block = ([1, 0, 0, 0, 0, 0, 0, 0], pages_in_block);
+    let stops_at_the_ring =
+        ([pages_in_block, 0, 0, 0, 0, 0, 0, pages_in_block], 2 * pages_in_block);
+    for (tail_pages, ring_pages) in [stops_mapping_a_block, stops_at_the_ring] {
+        // Less than a page is left for the placement to take.
+        let spare = take_device_memory_but(&other, block / 8)?;
+        let plan = Plan { tail_pages: tail_pages.to_vec(), ring_pages, by_op: false };
+        assert!(model.arena.apply(plan, room).is_err());
+        model.be.sync_all()?;
+        assert_eq!(
+            model.resident(),
+            [false, true, true, true, true, false, false, false],
+            "after a placement with tails of {tail_pages:?} pages"
+        );
+        for i in 1..5 {
+            model.holds_its_bytes(i, model.arena.block_ptr(i))?;
+        }
+        assert!(model.arena.begin_pass().is_err());
+        model.arena.end_pass();
+
+        drop(spare);
+        model.arena.grow_to(room)?;
+        assert_eq!(model.resident(), before);
+        assert_eq!(model.reads(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        model.run_pass()?;
+        model.reads();
+    }
+    drop(taken);
+    Ok(())
+}
+
+/// A model with blocks of unequal size and no host copies is asked for device memory
+/// twice. The placement that fits the second, smaller memory best would bring back a block
+/// that left at the first ask, which only a read from its source can do, and nothing is
+/// read while memory is given back: that block stays away, the model still gives back
+/// what it was asked for, and what the device holds stays where there is room for it.
+#[test]
+fn a_model_with_unequal_blocks_gives_back_device_memory_at_every_ask() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let mib = 1usize << 20;
+    let caps = [16 * mib, 64 * mib, 64 * mib, 64 * mib, 40 * mib];
+    let Some(mut model) = SourcedBlocks::of(&caps)? else {
+        return Ok(());
+    };
+    model.arena.resume(caps.iter().sum())?;
+    assert_eq!(model.resident(), [true; 5]);
+    model.run_pass()?;
+    model.reads();
+
+    // With the first ask the three blocks from the third on leave.
+    assert!(model.arena.reclaim(10 * mib, true) >= 10 * mib);
+    assert_eq!(model.resident(), [true, true, false, false, false]);
+    // The best fit now would be the first block and the last, and the last has left.
+    let held = model.arena.held_bytes();
+    assert!(model.arena.reclaim(20 * mib, true) >= 20 * mib);
+    assert!(model.arena.held_bytes() <= held - 20 * mib);
+    assert_eq!(model.resident(), [true, false, false, false, false]);
+    assert_eq!(model.reads(), [0; 5]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), [0, 1, 1, 1, 1]);
+
+    // The third and the last block are on the device, and the best fit after an ask would
+    // be the first two. Neither of those is read, and the third has room to stay.
+    let ring_pages = 2 * (64 * mib / model.arena.page);
+    let tail_pages: Vec<usize> = (0..caps.len())
+        .map(|i| if i == 2 || i == 4 { 0 } else { model.arena.max_tail_pages(i) })
+        .collect();
+    let total: usize = caps.iter().sum();
+    let placed = model.arena.apply(Plan { tail_pages, ring_pages, by_op: false }, total);
+    assert!(placed.is_ok());
+    model.be.sync_all()?;
+    assert_eq!(model.resident(), [false, false, true, false, true]);
+    model.reads();
+    assert!(model.arena.reclaim(24 * mib, true) >= 24 * mib);
+    assert_eq!(model.resident(), [false, false, true, false, false]);
+    assert_eq!(model.reads(), [0; 5]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), [1, 1, 0, 1, 1]);
+    Ok(())
+}
+
+/// The system reports that it has moved some of a model's device memory to shared memory,
+/// as a WDDM device does. The model gives back that much and keeps its other blocks where
+/// they are, without reading any; it reads the spill again and gives back what is left of
+/// it, a bounded number of times. It says the spill is not gone, so that its caller takes
+/// it off the device whole, when giving memory back does not lessen the spill.
+#[test]
+fn a_model_gives_back_what_spilled_and_keeps_the_rest_while_that_lessens_the_spill() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (mib, total) = (1usize << 20, SourcedBlocks::TOTAL);
+    // What the system reports each time it is asked, and how often it was; the last
+    // reading stays.
+    struct Spill(std::cell::RefCell<Vec<usize>>, std::cell::Cell<usize>);
+    impl Spill {
+        fn of(readings: &[usize]) -> Self {
+            Self(std::cell::RefCell::new(readings.to_vec()), std::cell::Cell::new(0))
+        }
+        fn read(&self) -> usize {
+            self.1.set(self.1.get() + 1);
+            let mut left = self.0.borrow_mut();
+            if left.len() > 1 { left.remove(0) } else { left[0] }
+        }
+    }
+    let whole = |model: &mut SourcedBlocks| -> Result<usize> {
+        model.arena.grow_to(total)?;
+        assert_eq!(model.resident(), [true; 8]);
+        model.reads();
+        Ok(model.arena.held_bytes())
+    };
+    model.arena.resume(total)?;
+
+    // One give-back ends the spill: the blocks that stay are not read.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 0]);
+    assert!(model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 2);
+    assert!(model.arena.held_bytes() + 40 * mib <= held);
+    let stayed = model.resident();
+    let kept = stayed.iter().filter(|&&r| r).count();
+    assert!(kept >= 4 && kept < 8, "{kept} blocks stayed");
+    assert_eq!(model.reads(), [0; 8]);
+    model.run_pass()?;
+    assert_eq!(model.reads(), stayed.iter().map(|&r| !r as usize).collect::<Vec<_>>());
+
+    // What is left of the spill after one give-back goes with the next, and the caller's
+    // own ask is met by the first.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 24 * mib, 0]);
+    assert!(model.arena.shrink_out_of_spill(100 * mib, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 3);
+    assert!(model.arena.held_bytes() + 124 * mib <= held);
+    assert!(!model.arena.is_parked() && model.resident().contains(&true));
+    assert_eq!(model.reads(), [0; 8]);
+
+    // The spill is gone by the time it is read: what the caller asked for is still given.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[0]);
+    assert!(model.arena.shrink_out_of_spill(100 * mib, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 1);
+    assert!(model.arena.held_bytes() + 100 * mib <= held && !model.arena.is_parked());
+    assert_eq!(model.reads(), [0; 8]);
+    let held = whole(&mut model)?;
+    assert!(model.arena.shrink_out_of_spill(0, &|| 0)?);
+    assert_eq!(model.arena.held_bytes(), held);
+
+    // Giving memory back does not lessen the spill: the model says so after the first.
+    let held = whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib]);
+    assert!(!model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 2);
+    let after_one = model.arena.held_bytes();
+    assert!(after_one + 40 * mib <= held && !model.arena.is_parked());
+
+    // A spill that lessens and never ends is followed only so far.
+    whole(&mut model)?;
+    let spill = Spill::of(&[40 * mib, 39 * mib, 38 * mib, 37 * mib, 36 * mib, 35 * mib]);
+    assert!(!model.arena.shrink_out_of_spill(0, &|| spill.read())?);
+    assert_eq!(spill.1.get(), 1 + SPILL_ROUNDS);
+    assert!(!model.arena.is_parked());
+    model.run_pass()?;
+    Ok(())
+}
+
+/// A text encoder of fifty equal blocks came back to a Windows device at a changed prompt
+/// while the sampler gave memory back for it. The figures are that run's: the reading
+/// right after the release showed 4.2 GB less than was released, the encoder was placed
+/// in what it showed with 38 blocks on the device, and ran its one pass that way. Once the
+/// placement is done, the device reporting the release in full, as the budget the adapter
+/// gave before the release has it, puts 47 blocks on the device, which is what the same
+/// encoder had on a device with nothing to release, and moves none of the 38.
+///
+/// The second reading is all that is taken: when another process holds what was released
+/// no block is gained, a limit a stage set on the model holds, and so does what the stage
+/// keeps free. A model the device refused part of stays as it was placed, and a placement
+/// that would take a resident block off the device is not made.
+#[test]
+fn a_model_placed_by_a_reading_short_of_a_release_grows_into_what_the_device_then_reports() {
+    const CAP: usize = 490_733_568;
+    const RING: usize = 1_006_632_960;
+    const PAGE: usize = 33_554_432;
+    let caps = vec![CAP; 50];
+    let total: usize = caps.iter().sum();
+    let tails = |target: usize| {
+        tails_of_blocks_without_room(&caps, PAGE, 0..caps.len(), target - RING)
+    };
+    let whole = |tails: &[usize]| tails.iter().filter(|&&pages| pages == 0).count();
+    let resident = |tails: &[usize]| -> Vec<usize> {
+        tails.iter().map(|&pages| CAP.saturating_sub(pages * PAGE)).collect()
+    };
+
+    // The stage turn: 1.99 GB held, 15.6 GB free, 6.6 GB given back, 18.0 GB then read,
+    // with room for 23.5 GB in the process's budget.
+    let (held, free_before, gave, read, budget_left) = (
+        1_988_100_096usize,
+        15_621_685_248usize,
+        6_595_543_040usize,
+        18_014_507_007usize,
+        23_516_938_240usize,
+    );
+    assert!(reading_short_of_release(free_before, gave, budget_left, read));
+    // A reading that shows the release is not short, nor is one the budget bounds, nor
+    // one that shows less when nothing was given back.
+    assert!(!reading_short_of_release(free_before, gave, budget_left, free_before + gave));
+    let bound = free_before + gave - (1 << 30);
+    assert!(!reading_short_of_release(free_before, gave, bound, bound));
+    assert!(!reading_short_of_release(free_before, 0, budget_left, free_before - 1));
+
+    let first = grown_bytes(held, read, 0, 2 * PAGE, total, || None).unwrap();
+    assert_eq!(first, 20_002_607_103);
+    let placed = tails(first);
+    assert_eq!(whole(&placed), 38);
+    let held_placed = 38 * CAP + RING;
+    let took = held_placed - held;
+
+    // The device reports the release in full.
+    let free = free_before + gave - took;
+    let second = grown_bytes(held_placed, free, 0, 2 * PAGE, total, || None).unwrap();
+    let grown = tails(second);
+    assert_eq!(whole(&grown), 47);
+    assert!(grows_at_once(false, &resident(&placed), resident(&grown).into_iter()));
+    // The device refused part of the placement: it is not asked again at once.
+    assert!(!grows_at_once(true, &resident(&placed), resident(&grown).into_iter()));
+
+    // Another process holds what was released: the device reports what the first reading
+    // left, and no block is gained.
+    let same = grown_bytes(held_placed, read - took, 0, 2 * PAGE, total, || None)
+        .map_or(38, |target| whole(&tails(target)));
+    assert_eq!(same, 38);
+    // Less is free than a growth is worth.
+    assert_eq!(grown_bytes(held_placed, 2 * PAGE - 1, 0, 2 * PAGE, total, || None), None);
+
+    // The stage holds the model to what it has, or keeps free what the device reports.
+    assert_eq!(grown_bytes(held_placed, free, 0, 2 * PAGE, total, || Some(held_placed)), None);
+    assert_eq!(grown_bytes(held_placed, free, free, 2 * PAGE, total, || None), None);
+    // What the stage keeps free comes off the growth: 3 GiB kept leaves room for 40 blocks.
+    let kept = grown_bytes(held_placed, free, 3 << 30, 2 * PAGE, total, || None).unwrap();
+    assert_eq!(whole(&tails(kept)), 40);
+
+    // Unequal blocks: more room lets an early large block stay, and a later block that
+    // was resident no longer fits. That placement would read the later block again.
+    let caps = [5usize, 10, 5, 5];
+    let resident_in = |room: usize| -> Vec<usize> {
+        tails_of_blocks_without_room(&caps, 1, 0..4, room)
+            .iter()
+            .zip(caps)
+            .map(|(&pages, cap)| cap - pages)
+            .collect()
+    };
+    let (small, large) = (resident_in(10), resident_in(16));
+    assert_eq!(small, [5, 0, 5, 0]);
+    assert_eq!(large, [5, 10, 0, 0]);
+    assert!(!grows_at_once(false, &small, large.into_iter()));
+}
+
+/// A model streamed by operation that gives memory up is placed without its blocks' pages
+/// mapped onto the ring, however often it is asked before it runs, and its next pass maps
+/// them. When the device refuses one of those mappings part way, the ones made are taken
+/// back, the pass does not begin and the arena is not in one; the pass after it maps them
+/// all, and every operation reads its own bytes at its block's address.
+#[test]
+fn ring_mappings_refused_part_way_are_made_again_by_the_next_pass() -> Result<()> {
+    const OP: usize = SourcedBlocks::BLOCK / 4;
+
+    /// Announces every operation of every block and reads both its ends back.
+    fn pass(model: &mut SourcedBlocks) -> Result<()> {
+        let stream = model.be.compute_stream();
+        model.arena.begin_pass()?;
+        for i in 0..model.caps.len() {
+            let ptr = model.arena.acquire(i, stream)?;
+            for k in 0..4 {
+                let at = ptr.wrapping_byte_add(k * OP);
+                model.arena.bring_in(at, None, stream)?;
+                model.be.sync_compute()?;
+                let want = if k < 2 { i as u8 + 1 } else { i as u8 + 0x81 };
+                for offset in [0, OP - 1] {
+                    let mut back = [0u8; 1];
+                    unsafe { model.be.d2h_copy_sync(&mut back, at.wrapping_byte_add(offset))? };
+                    assert_eq!(back, [want], "operation {k} of block {i} at {offset}");
+                }
+            }
+            model.arena.done(i, stream)?;
+        }
+        model.arena.end_pass();
+        model.be.sync_all()
+    }
+
+    let _device = dinkster_hal::device_test_guard();
+    let Some(mut model) = SourcedBlocks::new()? else {
+        return Ok(());
+    };
+    let (block, blocks) = (SourcedBlocks::BLOCK, SourcedBlocks::BLOCKS);
+    for i in 0..blocks {
+        let ops = (0..4).map(|k| (k * OP, (k + 1) * OP, false)).collect();
+        model.arena.set_block_ops(i, ops);
+    }
+    // The host keeps what it reads, so the model can give memory up without reading.
+    HostRamPool::global().set_explicit_cap_bytes(None);
+    model.arena.resume(3 * OP)?;
+    assert!(model.arena.pages_by_op());
+    let small = model.arena.by_op.as_ref().unwrap().small;
+    let all_pages = blocks * block / small;
+    let unmapped = |model: &SourcedBlocks| model.arena.by_op.as_ref().unwrap().ring_unmapped;
+    assert!(!unmapped(&model));
+    pass(&mut model)?;
+    pass(&mut model)?;
+    for i in 0..blocks {
+        assert!(model.arena.host.holds_range(i, 0, block));
+    }
+
+    // Asked twice before it runs: each placement has a ring and maps nothing onto it.
+    let before = ring_pages_mapped_in_tests();
+    for _ in 0..2 {
+        let held = model.arena.held_bytes();
+        assert_eq!(model.arena.reclaim(OP, true), OP);
+        assert_eq!(model.arena.held_bytes(), held - OP);
+        assert!(model.arena.pages_by_op() && unmapped(&model));
+    }
+    assert_eq!(ring_pages_mapped_in_tests(), before);
+
+    // Memory at the first page of the last block: mapping that page onto the ring is
+    // refused after the pages of every block before it were mapped.
+    let taken = model.arena.dev[blocks - 1].0;
+    model.arena.range.map(taken, small)?;
+    assert!(model.arena.begin_pass().is_err());
+    assert!(unmapped(&model) && !model.arena.busy);
+    assert_eq!(ring_pages_mapped_in_tests() - before, (blocks - 1) * block / small);
+    assert_eq!(model.arena.range.unmap(taken), small);
+
+    // The pages mapped before the refusal were taken back: mapping one of them a second
+    // time would be refused as well.
+    let before = ring_pages_mapped_in_tests();
+    pass(&mut model)?;
+    assert!(!unmapped(&model));
+    assert_eq!(ring_pages_mapped_in_tests() - before, all_pages);
+    pass(&mut model)?;
+    assert_eq!(ring_pages_mapped_in_tests() - before, all_pages);
+    Ok(())
+}
+
+/// The pages of a block that stay resident and the pages mapped onto the ring are the
+/// runs of `kept` and of the rest: between them they cover every page once, so a model
+/// whose ring pages are mapped at its next use has no page left without memory behind it.
+#[test]
+fn the_runs_of_kept_pages_and_of_the_rest_cover_a_block_once() {
+    let kept = [true, false, false, true, true, false];
+    assert_eq!(page_runs(&kept, true).collect::<Vec<_>>(), [(0, 1), (3, 5)]);
+    assert_eq!(page_runs(&kept, false).collect::<Vec<_>>(), [(1, 3), (5, 6)]);
+    assert_eq!(page_runs(&[false, false], true).count(), 0);
+    assert_eq!(page_runs(&[false, false], false).collect::<Vec<_>>(), [(0, 2)]);
+    assert_eq!(page_runs(&[], false).count(), 0);
 }

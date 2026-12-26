@@ -375,32 +375,103 @@ pub(crate) unsafe fn dk_im2col_2d_slice_nhwc_bf16(
     pad_left: i32,
     _stream: *mut c_void,
 ) {
-    if row_count <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || kh <= 0 || kw <= 0 {
+    dk_wan_causal_im2col_3d_slice_bf16(
+        x_bf16,
+        1,
+        std::ptr::null(),
+        0,
+        col_bf16,
+        row_offset,
+        row_count,
+        0,
+        h_in,
+        w_in,
+        c_in,
+        1,
+        h_out,
+        w_out,
+        1,
+        kh,
+        kw,
+        1,
+        stride_h,
+        stride_w,
+        pad_top,
+        pad_left,
+        _stream,
+    );
+}
+
+/// Gather temporal taps from the virtual sequence [zero padding, cached frames, input].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dk_wan_causal_im2col_3d_slice_bf16(
+    x_bf16: *const c_void,
+    t_x: i32,
+    cache_bf16: *const c_void,
+    t_cache: i32,
+    col_bf16: *mut c_void,
+    row_offset: i64,
+    row_count: i64,
+    front: i32,
+    h_in: i32,
+    w_in: i32,
+    c_in: i32,
+    t_out: i32,
+    h_out: i32,
+    w_out: i32,
+    kt: i32,
+    kh: i32,
+    kw: i32,
+    stride_t: i32,
+    stride_h: i32,
+    stride_w: i32,
+    pad_top: i32,
+    pad_left: i32,
+    _stream: *mut c_void,
+) {
+    if row_count <= 0 || t_out <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || kt <= 0 || kh <= 0 || kw <= 0 {
         return;
     }
     let (rows, c) = (row_count as usize, c_in as usize);
-    let width = (kh * kw) as usize * c;
+    let width = (kt * kh * kw) as usize * c;
+    let cache = SharedConst(cache_bf16 as *const u16);
     let (x, col) = (SharedConst(x_bf16 as *const u16), Shared(col_bf16 as *mut u16));
     for_each_run(rows, 16, rows * width, move |first, count| {
-        let (x, col) = (x, col);
+        let (x, col, cache) = (x, col, cache);
         for row in first..first + count {
             let pix = row_offset + row as i64;
             let ow = (pix % w_out as i64) as i32;
             let rem = pix / w_out as i64;
             let oh = (rem % h_out as i64) as i32;
-            let b = (rem / h_out as i64) as usize;
+            let frame = rem / h_out as i64;
+            let b = frame / t_out as i64;
+            let t = (frame % t_out as i64) as i32 * stride_t - front;
             let mut dst = col.0.add(row * width);
-            for r in 0..kh {
-                let ih = oh * stride_h - pad_top + r;
-                for s in 0..kw {
-                    let iw = ow * stride_w - pad_left + s;
-                    if (ih as u32) < h_in as u32 && (iw as u32) < w_in as u32 {
-                        let src = x.0.add(((b * h_in as usize + ih as usize) * w_in as usize + iw as usize) * c);
-                        std::ptr::copy_nonoverlapping(src, dst, c);
-                    } else {
-                        std::ptr::write_bytes(dst, 0, c);
+            for tap in t..t + kt {
+                let (base, index) = if tap >= 0 && tap < t_cache && !cache.0.is_null() {
+                    (cache.0, b * t_cache as i64 + tap as i64)
+                } else if tap >= t_cache && tap - t_cache < t_x {
+                    (x.0, b * t_x as i64 + (tap - t_cache) as i64)
+                } else {
+                    let plane = (kh * kw) as usize * c;
+                    std::ptr::write_bytes(dst, 0, plane);
+                    dst = dst.add(plane);
+                    continue;
+                };
+                for r in 0..kh {
+                    let ih = oh * stride_h - pad_top + r;
+                    for s in 0..kw {
+                        let iw = ow * stride_w - pad_left + s;
+                        if (ih as u32) < h_in as u32 && (iw as u32) < w_in as u32 {
+                            let src = base.add(
+                                ((index as usize * h_in as usize + ih as usize) * w_in as usize + iw as usize) * c,
+                            );
+                            std::ptr::copy_nonoverlapping(src, dst, c);
+                        } else {
+                            std::ptr::write_bytes(dst, 0, c);
+                        }
+                        dst = dst.add(c);
                     }
-                    dst = dst.add(c);
                 }
             }
         }
