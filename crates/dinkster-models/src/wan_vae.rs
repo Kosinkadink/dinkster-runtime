@@ -470,7 +470,8 @@ impl WanDecoderSpec {
     /// latent frames, and the frames a temporal upsample makes of them go on `together`
     /// at a time at the next depth: two, so a buffer holds four frames at most and the
     /// last depth two at full size, or one for a decode that runs frame by frame, whose
-    /// last depth holds one.
+    /// last depth holds one. The layers after the middle block run on `rows` of the
+    /// latent's rows at a time: all of them, or a band of an image.
     fn wan21_sizes(
         &self,
         ops: &[Wan21OpSpec],
@@ -478,6 +479,7 @@ impl WanDecoderSpec {
         together: usize,
         h_lat: usize,
         w_lat: usize,
+        rows: usize,
     ) -> DecodeSizes {
         let mut sizes = DecodeSizes::default();
         // Two at a time, a chunk of one frame splits at a later upsample than a chunk of
@@ -492,6 +494,7 @@ impl WanDecoderSpec {
             sizes.temporary = sizes.temporary.max(t * h * w * middle_channels);
             let mut depth = 0;
             let mut value = t * h * w * self.mid_res0.out_dim;
+            h = rows;
             let close = |sizes: &mut DecodeSizes, depth: usize, value: usize| {
                 if sizes.depths.len() <= depth {
                     sizes.depths.resize_with(depth + 1, DecodeDepth::default);
@@ -567,6 +570,139 @@ impl WanDecoderSpec {
         sizes.push(frames.len());
         KeptFrames { frames, sizes }
     }
+
+    /// Whether a video decode that runs frame by frame computes every frame the way the
+    /// decode of whole chunks does, so that its values are the same to the bit. The
+    /// kernel backend picks a convolution's algorithm by its size, and frame by frame
+    /// the layers after a temporal upsample take fewer frames at a time: `frames` gives
+    /// each upsample's convolution with its size and the frames it takes each way, and
+    /// it must be computed alike for both. A latent of `FRAME_POSITIONS` positions is
+    /// well above the size from which the backend computes every causal convolution
+    /// after a temporal upsample directly for a single frame.
+    fn by_frame_computes_alike<'a>(
+        h_lat: usize,
+        w_lat: usize,
+        frames: impl IntoIterator<Item = (&'a Conv2dNhwcSpec, usize, usize, [usize; 2])>,
+    ) -> bool {
+        const FRAME_POSITIONS: usize = 1024;
+        h_lat * w_lat >= FRAME_POSITIONS
+            && frames.into_iter().all(|(conv, h, w, [whole, single])| {
+                folds_upsample(whole, h, w, conv) == folds_upsample(single, h, w, conv)
+            })
+    }
+
+    /// Each spatial upsample's convolution of a Wan 2.2 video decode, the size it writes
+    /// and the frames it takes when a chunk runs whole and when it runs frame by frame.
+    fn wan22_upsample_frames<'a>(
+        stages: &'a [Wan22UpBlockSpec],
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Vec<(&'a Conv2dNhwcSpec, usize, usize, [usize; 2])> {
+        let (mut whole, mut single, mut h, mut w) = (1, 1, h_lat, w_lat);
+        let resamples = stages.iter().filter_map(|stage| stage.resample.as_ref());
+        resamples
+            .map(|resample| {
+                let temporal = resample.time_conv.is_some();
+                if temporal {
+                    (whole, single) = (2 * whole, 2 * single);
+                }
+                (h, w) = (2 * h, 2 * w);
+                let frames = [whole, single];
+                if temporal {
+                    single = 1;
+                }
+                (&resample.conv2d, h, w, frames)
+            })
+            .collect()
+    }
+
+    /// The same for a Wan 2.1 video decode, whose chunks have two latent frames and go
+    /// on two frames at a time when they run whole.
+    fn wan21_upsample_frames<'a>(
+        ops: &'a [Wan21OpSpec],
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Vec<(&'a Conv2dNhwcSpec, usize, usize, [usize; 2])> {
+        let (mut whole, mut single, mut h, mut w) = (2, 2, h_lat, w_lat);
+        let resamples = ops.iter().filter_map(|op| match op {
+            Wan21OpSpec::Resample(resample) => Some(resample),
+            _ => None,
+        });
+        resamples
+            .map(|resample| {
+                let temporal = resample.time_conv.is_some();
+                if temporal {
+                    (whole, single) = (2 * whole, 2 * single);
+                }
+                (h, w) = (2 * h, 2 * w);
+                let frames = [whole, single];
+                if temporal {
+                    (whole, single) = (2, 1);
+                }
+                (&resample.conv2d, h, w, frames)
+            })
+            .collect()
+    }
+
+    /// How many latent rows beyond a band of rows the layers after the middle block of a
+    /// Wan 2.1 decode read to write the band's pixels: going back from the pixels, each
+    /// convolution reads half its height further at its own size, and each 2x upsample
+    /// halves what the layers after it read. None when a layer reads the whole image.
+    fn wan21_band_halo(&self, ops: &[Wan21OpSpec]) -> Option<usize> {
+        let mut halo = self.head_conv.kh / 2;
+        for op in ops.iter().rev() {
+            match op {
+                Wan21OpSpec::Res(block) => halo += block.conv1.kh / 2 + block.conv2.kh / 2,
+                Wan21OpSpec::Attn(_) => return None,
+                Wan21OpSpec::Resample(resample) => {
+                    halo = (halo + resample.conv2d.kh / 2).div_ceil(2);
+                }
+            }
+        }
+        Some(halo)
+    }
+
+    /// Whether every convolution after the middle block of a Wan 2.1 image decode computes
+    /// a band of `rows` latent rows the way it computes all `h_lat`, so that the band's
+    /// pixels are the whole decode's to the bit. The kernel backend picks a convolution's
+    /// algorithm by its size. A band of `BAND_POSITIONS` latent positions is several times
+    /// the size from which it computes every causal convolution here directly, and each
+    /// upsample's convolution is asked about.
+    fn wan21_band_computes_alike(
+        &self,
+        ops: &[Wan21OpSpec],
+        h_lat: usize,
+        w_lat: usize,
+        rows: usize,
+    ) -> bool {
+        const BAND_POSITIONS: usize = 4096;
+        if rows * w_lat < BAND_POSITIONS {
+            return false;
+        }
+        let (mut whole, mut band, mut w) = (h_lat, rows, w_lat);
+        ops.iter().all(|op| match op {
+            Wan21OpSpec::Resample(resample) => {
+                (whole, band, w) = (2 * whole, 2 * band, 2 * w);
+                let conv = &resample.conv2d;
+                folds_upsample(1, whole, w, conv) == folds_upsample(1, band, w, conv)
+            }
+            _ => true,
+        })
+    }
+}
+
+/// The bands `count` equal runs of `rows` rows are computed in: for each, the rows read,
+/// which reach `halo` beyond it on both sides as far as there are rows, and the rows kept,
+/// as `[read from, kept from, kept to, read to]`.
+fn row_bands(rows: usize, count: usize, halo: usize) -> Vec<[usize; 4]> {
+    let each = rows.div_ceil(count);
+    (0..rows)
+        .step_by(each)
+        .map(|from| {
+            let to = (from + each).min(rows);
+            [from.saturating_sub(halo), from, to, (to + halo).min(rows)]
+        })
+        .collect()
 }
 
 /// The frames the causal convolutions of a video decode keep from chunk to chunk.
@@ -637,6 +773,12 @@ struct DecodeWay {
     /// How many of the causal convolutions, counted from the first a chunk reaches, keep
     /// their frames in host memory.
     kept_in_host: usize,
+    /// How many bands of rows the layers after the middle block of an image decode run in:
+    /// one for all rows at once.
+    bands: usize,
+    /// The buffer a band's pixels are written to before the rows kept of them go to the
+    /// image. None for one band.
+    band_pixels: usize,
 }
 
 impl DecodeWay {
@@ -653,13 +795,15 @@ impl DecodeWay {
                 .collect(),
             by_frame,
             kept_in_host: 0,
+            bands: 1,
+            band_pixels: 0,
         }
     }
 
     /// Bytes of the buffers beside the ones every way has.
     fn bytes(&self) -> usize {
         let deeper: usize = self.deeper.iter().map(|(value, kept)| 2 * value + kept).sum();
-        2 * self.level + self.mid + 2 * self.temporary + self.kept + deeper
+        2 * self.level + self.mid + 2 * self.temporary + self.kept + deeper + self.band_pixels
     }
 }
 
@@ -2651,12 +2795,13 @@ impl WanVaeEngine {
         cur += align(IM2COL_TILE_CAP_BYTES);
 
         // The ways to run the same decode, the faster first. A decode runs every chunk
-        // whole, and a video also frame by frame, which gives the same values from
-        // smaller buffers. Each is sized with the frames a video's causal convolutions
-        // keep, which lie beside its buffers. The last of those ways is then offered with
-        // the kept frames of more and more convolutions in host memory, where each
-        // convolution's are brought to the device while it runs: the same values again,
-        // for the time the copies take. Which way runs is the workspace's choice.
+        // whole, a video also frame by frame and a Wan 2.1 image also in bands of rows,
+        // which give the same values from smaller buffers. Each is sized with the frames
+        // a video's causal convolutions keep, which lie beside its buffers. The last of
+        // those ways is then offered with the kept frames of more and more convolutions
+        // in host memory, where each convolution's are brought to the device while it
+        // runs: the same values again, for the time the copies take. Which way runs is
+        // the workspace's choice.
         let wan22_video = match &self.decoder.stages {
             WanDecoderStages::Wan22(stages) if t_lat > 1 => Some(stages),
             _ => None,
@@ -2681,20 +2826,53 @@ impl WanVaeEngine {
                     deeper: Vec::new(),
                     by_frame: false,
                     kept_in_host: 0,
+                    bands: 1,
+                    band_pixels: 0,
                 });
             }
             WanDecoderStages::Wan21(ops) => {
-                let sizes = self.decoder.wan21_sizes(ops, t_lat > 1, 2, h_lat, w_lat);
+                let sizes = self.decoder.wan21_sizes(ops, t_lat > 1, 2, h_lat, w_lat, h_lat);
                 ways.push(DecodeWay::of(&sizes, false, bytes));
                 if t_lat > 1 {
-                    let sizes = self.decoder.wan21_sizes(ops, true, 1, h_lat, w_lat);
-                    ways.push(DecodeWay::of(&sizes, true, bytes));
+                    let frames = WanDecoderSpec::wan21_upsample_frames(ops, h_lat, w_lat);
+                    if WanDecoderSpec::by_frame_computes_alike(h_lat, w_lat, frames) {
+                        let sizes = self.decoder.wan21_sizes(ops, true, 1, h_lat, w_lat, h_lat);
+                        ways.push(DecodeWay::of(&sizes, true, bytes));
+                    }
+                } else if let Some(halo) = self.decoder.wan21_band_halo(ops) {
+                    // An image also in bands of rows, in more of them as long as that
+                    // takes less memory: each band is computed from the rows around it
+                    // that its pixels depend on, so they are the whole decode's.
+                    for count in [2, 3, 4, 6, 8, 12, 16] {
+                        // The bands at the image's edges read fewer rows than the others.
+                        let bands = row_bands(h_lat, count, halo);
+                        let mut read = bands.iter().map(|[from, .., to]| to - from);
+                        if !read.all(|rows| {
+                            self.decoder.wan21_band_computes_alike(ops, h_lat, w_lat, rows)
+                        }) {
+                            break;
+                        }
+                        let rows = bands.iter().map(|[from, .., to]| to - from).max().unwrap();
+                        let sizes = self.decoder.wan21_sizes(ops, false, 2, h_lat, w_lat, rows);
+                        let pixels = rows * self.spatial_upscale_factor * w_dec * dec_out_c;
+                        let way = DecodeWay {
+                            bands: count,
+                            band_pixels: bytes(pixels),
+                            ..DecodeWay::of(&sizes, false, bytes)
+                        };
+                        if way.bytes() < ways.last().unwrap().bytes() {
+                            ways.push(way);
+                        }
+                    }
                 }
             }
         }
         if let Some(stages) = wan22_video {
-            let sizes = self.decoder.wan22_by_frame_sizes(stages, h_lat, w_lat);
-            ways.push(DecodeWay::of(&sizes, true, bytes));
+            let frames = WanDecoderSpec::wan22_upsample_frames(stages, h_lat, w_lat);
+            if WanDecoderSpec::by_frame_computes_alike(h_lat, w_lat, frames) {
+                let sizes = self.decoder.wan22_by_frame_sizes(stages, h_lat, w_lat);
+                ways.push(DecodeWay::of(&sizes, true, bytes));
+            }
         }
         let last = ways.last().unwrap().clone();
         let mut in_host = 0;
@@ -2724,9 +2902,10 @@ impl WanVaeEngine {
         let [kept_device, kept_staging, kept_host] = kept.bytes(way.kept_in_host);
         if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
             eprintln!(
-                "wan vae decode: layouts of {:?} MiB, took {}; a buffer is {} MiB, a temporary {} MiB, kept frames {} MiB on the device with {} MiB to read those of the host's {} MiB",
+                "wan vae decode: layouts of {:?} MiB, took {} in {} bands; a buffer is {} MiB, a temporary {} MiB, kept frames {} MiB on the device with {} MiB to read those of the host's {} MiB",
                 layouts.iter().map(|layout| layout.device_bytes >> 20).collect::<Vec<_>>(),
                 placement.layout,
+                way.bands,
                 way.level >> 20,
                 way.temporary >> 20,
                 kept_device >> 20,
@@ -2750,6 +2929,8 @@ impl WanVaeEngine {
         cur += way.temporary;
         let off_tmp_b = cur;
         cur += way.temporary;
+        let off_band_pixels = cur;
+        cur += way.band_pixels;
         let off_caches = cur;
         let s_base = self.scratch.ptr_offset(0) as *mut u8;
         let w_base = weights[0] as *const u8;
@@ -3113,36 +3294,68 @@ impl WanVaeEngine {
                         false,
                     )?;
 
-                    Self::run_wan21_up_recursive(
-                        &backend,
-                        &ops,
-                        dec_hg,
-                        &dec_hc,
-                        w_base,
-                        0,
-                        mid_buf0,
-                        chunk_t,
-                        h_lat,
-                        w_lat,
-                        &depths,
-                        0,
-                        0,
-                        together,
-                        tmp_a,
-                        tmp_b,
-                        s_base.add(off_q) as *mut c_void,
-                        s_base.add(off_k) as *mut c_void,
-                        s_base.add(off_vt) as *mut c_void,
-                        s_base.add(off_scores) as *mut c_void,
-                        im2col,
-                        caches_opt.as_deref_mut(),
-                        c_idx,
-                        s_base.add(off_vid_nthwc),
-                        &mut held_cursor,
-                        h_dec,
-                        w_dec,
-                        dec_out_c,
-                    )?;
+                    // All rows at once write the chunk's frames where they are held. A
+                    // band of rows writes its pixels to their own buffer, and the rows
+                    // kept of them go to their place in the image.
+                    let bands = match way.bands {
+                        1 => vec![[0, 0, h_lat, h_lat]],
+                        count => {
+                            let halo = self.decoder.wan21_band_halo(&ops).unwrap_or(0);
+                            row_bands(h_lat, count, halo)
+                        }
+                    };
+                    let scale = self.spatial_upscale_factor;
+                    let latent_row = w_lat * dec_mid2.out_dim * 2;
+                    let pixel_row = w_dec * dec_out_c * 2;
+                    for [from, kept_from, kept_to, to] in bands {
+                        let banded = way.bands > 1;
+                        let mut band_cursor = 0;
+                        Self::run_wan21_up_recursive(
+                            &backend,
+                            &ops,
+                            dec_hg,
+                            &dec_hc,
+                            w_base,
+                            0,
+                            (mid_buf0 as *const u8).add(from * latent_row) as *const c_void,
+                            chunk_t,
+                            to - from,
+                            w_lat,
+                            &depths,
+                            0,
+                            0,
+                            together,
+                            tmp_a,
+                            tmp_b,
+                            s_base.add(off_q) as *mut c_void,
+                            s_base.add(off_k) as *mut c_void,
+                            s_base.add(off_vt) as *mut c_void,
+                            s_base.add(off_scores) as *mut c_void,
+                            im2col,
+                            caches_opt.as_deref_mut(),
+                            c_idx,
+                            s_base.add(if banded { off_band_pixels } else { off_vid_nthwc }),
+                            if banded { &mut band_cursor } else { &mut held_cursor },
+                            (to - from) * scale,
+                            w_dec,
+                            dec_out_c,
+                        )?;
+                        if banded {
+                            dinkster_hal::d2d_copy_async(
+                                s_base.add(
+                                    off_vid_nthwc
+                                        + (held_cursor * h_dec + kept_from * scale) * pixel_row,
+                                ) as *mut c_void,
+                                s_base.add(off_band_pixels + (kept_from - from) * scale * pixel_row)
+                                    as *const c_void,
+                                (kept_to - kept_from) * scale * pixel_row,
+                                stream,
+                            )?;
+                            if kept_to == h_lat {
+                                held_cursor += band_cursor;
+                            }
+                        }
+                    }
                     let chunk_frames = held_cursor - held_at;
                     if let (true, Decoded::Host(out)) = (streamed, &mut decoded) {
                         let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
