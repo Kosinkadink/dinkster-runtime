@@ -368,10 +368,10 @@ impl WanDecoderSpec {
         stages: &[Wan22UpBlockSpec],
         h_lat: usize,
         w_lat: usize,
-    ) -> Wan22Sizes {
+    ) -> DecodeSizes {
         let (mut h, mut w) = (h_lat, w_lat);
         // The middle block runs in the first depth's buffers.
-        let mut depth = Wan22Depth { value: h * w * self.max_channels, kept: 0 };
+        let mut depth = DecodeDepth { value: h * w * self.max_channels, kept: 0 };
         let mut temporary = depth.value;
         let mut depths = Vec::new();
         // Whether the stage reads a frame the depth before holds, which stays as it is.
@@ -399,7 +399,7 @@ impl WanDecoderSpec {
         }
         temporary = temporary.max(h * w * self.head_conv.c_in);
         depths.push(depth);
-        Wan22Sizes { depths, temporary }
+        DecodeSizes { depths, temporary, mid: 0 }
     }
 
     /// Bytes of one frame of the input each causal convolution of a Wan 2.2 decode keeps
@@ -433,20 +433,112 @@ impl WanDecoderSpec {
         frames.push(kept(&self.head_conv, h, w));
         frames
     }
+
+    /// Elements of the buffers a Wan 2.1 decode of a `h_lat` by `w_lat` latent runs in:
+    /// the largest value each depth writes between two layers, the largest a layer holds
+    /// while it runs, and the middle block's own buffer. A chunk of a video has one or two
+    /// latent frames, and the frames a temporal upsample makes of them go on two at a
+    /// time at the next depth, so a buffer holds four frames at most and the last depth
+    /// two at full size.
+    fn wan21_sizes(&self, ops: &[Wan21OpSpec], video: bool, h_lat: usize, w_lat: usize) -> DecodeSizes {
+        let mut sizes = DecodeSizes::default();
+        // A chunk of one frame splits at a later upsample than a chunk of two, so each
+        // depth is sized for the larger of what the two leave there.
+        let chunks: &[usize] = if video { &[1, 2] } else { &[1] };
+        for &chunk in chunks {
+            let (mut t, mut h, mut w) = (chunk, h_lat, w_lat);
+            let middle = [&self.mid_res0, &self.mid_res2];
+            let middle_channels = middle.iter().map(|block| block.in_dim.max(block.out_dim));
+            let middle_channels = middle_channels.max().unwrap().max(self.mid_attn.dim);
+            sizes.mid = sizes.mid.max(t * h * w * self.conv1.c_out.max(self.mid_res2.out_dim));
+            sizes.temporary = sizes.temporary.max(t * h * w * middle_channels);
+            let mut depth = 0;
+            let mut value = t * h * w * self.mid_res0.out_dim;
+            let close = |sizes: &mut DecodeSizes, depth: usize, value: usize| {
+                if sizes.depths.len() <= depth {
+                    sizes.depths.resize_with(depth + 1, DecodeDepth::default);
+                }
+                sizes.depths[depth].value = sizes.depths[depth].value.max(value);
+            };
+            for op in ops {
+                match op {
+                    Wan21OpSpec::Res(block) => {
+                        value = value.max(t * h * w * block.out_dim);
+                        let channels = block.in_dim.max(block.out_dim);
+                        sizes.temporary = sizes.temporary.max(t * h * w * channels);
+                    }
+                    Wan21OpSpec::Attn(attn) => {
+                        value = value.max(t * h * w * attn.dim);
+                        sizes.temporary = sizes.temporary.max(t * h * w * attn.dim);
+                    }
+                    Wan21OpSpec::Resample(resample) => {
+                        let c_in = resample.conv2d.c_in;
+                        if let (Some(time_conv), true) = (&resample.time_conv, video) {
+                            sizes.temporary = sizes.temporary.max(t * h * w * time_conv.c_out);
+                            t *= 2;
+                            sizes.temporary = sizes.temporary.max(t * h * w * c_in);
+                        }
+                        (h, w) = (2 * h, 2 * w);
+                        sizes.temporary = sizes.temporary.max(t * h * w * c_in);
+                        value = value.max(t * h * w * resample.conv2d.c_out);
+                        if resample.time_conv.is_some() && t > 2 {
+                            close(&mut sizes, depth, value);
+                            (depth, value, t) = (depth + 1, 0, 2);
+                        }
+                    }
+                }
+            }
+            sizes.temporary = sizes.temporary.max(t * h * w * self.head_conv.c_in);
+            close(&mut sizes, depth, value);
+        }
+        sizes
+    }
+
+    /// Bytes of one frame of the input each causal convolution of a Wan 2.1 decode keeps
+    /// from chunk to chunk, in the order a chunk reaches them.
+    fn wan21_cache_frames(&self, ops: &[Wan21OpSpec], h_lat: usize, w_lat: usize) -> Vec<usize> {
+        let kept = |conv: &CausalConv3dSpec, h: usize, w: usize| {
+            if conv.kt / 2 > 0 { h * w * conv.c_in * 2 } else { 0 }
+        };
+        let (mut h, mut w) = (h_lat, w_lat);
+        let mut frames = vec![kept(&self.conv1, h, w)];
+        for block in [&self.mid_res0, &self.mid_res2] {
+            frames.extend([kept(&block.conv1, h, w), kept(&block.conv2, h, w)]);
+        }
+        for op in ops {
+            match op {
+                Wan21OpSpec::Res(block) => {
+                    frames.extend([kept(&block.conv1, h, w), kept(&block.conv2, h, w)]);
+                }
+                Wan21OpSpec::Attn(_) => {}
+                Wan21OpSpec::Resample(resample) => {
+                    if resample.time_conv.is_some() {
+                        frames.push(h * w * resample.conv2d.c_in * 2);
+                    }
+                    (h, w) = (2 * h, 2 * w);
+                }
+            }
+        }
+        frames.push(kept(&self.head_conv, h, w));
+        frames
+    }
 }
 
-/// What a Wan 2.2 video decode sizes its buffers by when it runs frame by frame, in
-/// elements.
-struct Wan22Sizes {
-    /// The depths a frame passes through: the layers up to the first temporal upsample,
-    /// those from it to the next, and so on to the head.
-    depths: Vec<Wan22Depth>,
+/// What a decode sizes its buffers by, in elements: a Wan 2.1 decode, and a Wan 2.2 video
+/// decode that runs frame by frame.
+#[derive(Default)]
+struct DecodeSizes {
+    /// The depths a chunk passes through: the layers up to the first temporal upsample
+    /// that splits it, those from it to the next, and so on to the head.
+    depths: Vec<DecodeDepth>,
     /// The largest value a layer holds while it runs: each temporary buffer holds one.
     temporary: usize,
+    /// The buffer the middle block of a Wan 2.1 decode keeps beside the first depth's.
+    mid: usize,
 }
 
 #[derive(Default)]
-struct Wan22Depth {
+struct DecodeDepth {
     /// The largest value between two layers of the depth: each of its two buffers holds
     /// one.
     value: usize,
@@ -463,17 +555,34 @@ struct DecodeWay {
     temporary: usize,
     /// The buffer for the input of a stage that adds it back to its output.
     kept: usize,
-    /// For a Wan 2.2 video run frame by frame, a buffer and the kept stage input of each
-    /// depth after the first. Empty for a decode that runs its chunks whole.
+    /// The middle block's own buffer in a Wan 2.1 decode.
+    mid: usize,
+    /// A buffer and the kept stage input of each depth after the first. Empty for a Wan
+    /// 2.2 decode that runs its chunks whole.
     deeper: Vec<(usize, usize)>,
     by_frame: bool,
 }
 
 impl DecodeWay {
-    /// Bytes of the buffers beside the ones every way has: `levels` of the chunk's own.
-    fn bytes(&self, levels: usize) -> usize {
+    /// From a decode's sizes in elements.
+    fn of(sizes: &DecodeSizes, by_frame: bool, bytes: impl Fn(usize) -> usize) -> Self {
+        Self {
+            level: bytes(sizes.depths[0].value),
+            temporary: bytes(sizes.temporary),
+            kept: bytes(sizes.depths[0].kept),
+            mid: bytes(sizes.mid),
+            deeper: sizes.depths[1..]
+                .iter()
+                .map(|depth| (bytes(depth.value), bytes(depth.kept)))
+                .collect(),
+            by_frame,
+        }
+    }
+
+    /// Bytes of the buffers beside the ones every way has.
+    fn bytes(&self) -> usize {
         let deeper: usize = self.deeper.iter().map(|(value, kept)| 2 * value + kept).sum();
-        levels * self.level + 2 * self.temporary + self.kept + deeper
+        2 * self.level + self.mid + 2 * self.temporary + self.kept + deeper
     }
 }
 
@@ -1918,6 +2027,45 @@ impl WanVaeEngine {
         }
     }
 
+    /// Hands the frames a chunk left at the start of the device's video buffer to the host:
+    /// frames `chunk` of a video of `[channels, t_vid, h_dec * p, w_dec * p]`. `offsets`
+    /// are those of the device's video buffer and of the buffer the frames are laid out
+    /// for the host in.
+    unsafe fn hand_over_chunk(
+        scratch: &ManagedWorkspace,
+        [off_vid_nthwc, off_out]: [usize; 2],
+        video: &mut [f32],
+        [channels, t_vid, h_dec, w_dec, p]: [usize; 5],
+        chunk: std::ops::Range<usize>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let frames = chunk.len();
+        dk_wan_nthwc_unpatchify_to_ncthw(
+            scratch.ptr_offset(off_vid_nthwc) as *const c_void,
+            scratch.ptr_offset(off_out),
+            1,
+            channels as i32,
+            frames as i32,
+            h_dec as i32,
+            w_dec as i32,
+            p as i32,
+            0,
+            stream,
+        );
+        // The chunk is `[channels, frames, h_vid, w_vid]` and the video `[channels, t_vid,
+        // h_vid, w_vid]`: each channel's frames go to their place among that channel's.
+        let plane = h_dec * p * w_dec * p;
+        for channel in 0..channels {
+            let to = &mut video[(channel * t_vid + chunk.start) * plane..][..frames * plane];
+            scratch.copy_to_host_async(
+                off_out + channel * frames * plane * 4,
+                bytemuck::cast_slice_mut(to),
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Recursive `Wan 2.1` `run_up` (`vae.py:363-398`), splitting `t_cur > 2` after `upsample3d` in 2-frame sub-chunks!
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_wan21_up_recursive(
@@ -1931,8 +2079,7 @@ impl WanVaeEngine {
         t_cur: usize,
         h_cur: usize,
         w_cur: usize,
-        buf_pool_base: *mut u8,
-        per_level_buf_bytes: usize,
+        depths: &[[*mut c_void; 2]],
         depth: usize,
         parity: usize,
         tmp_a: *mut c_void,
@@ -1983,8 +2130,7 @@ impl WanVaeEngine {
             return Ok(());
         }
 
-        let slot_idx = 2 * depth + (parity & 1);
-        let level_out = buf_pool_base.add(slot_idx * per_level_buf_bytes) as *mut c_void;
+        let level_out = depths[depth][parity & 1];
         match &ops[layer_idx] {
             Wan21OpSpec::Res(rb) => {
                 Self::exec_resblock(
@@ -2014,8 +2160,7 @@ impl WanVaeEngine {
                     t_cur,
                     h_cur,
                     w_cur,
-                    buf_pool_base,
-                    per_level_buf_bytes,
+                    depths,
                     depth,
                     parity ^ 1,
                     tmp_a,
@@ -2056,8 +2201,7 @@ impl WanVaeEngine {
                     t_cur,
                     h_cur,
                     w_cur,
-                    buf_pool_base,
-                    per_level_buf_bytes,
+                    depths,
                     depth,
                     parity ^ 1,
                     tmp_a,
@@ -2111,8 +2255,7 @@ impl WanVaeEngine {
                             sub_t,
                             next_h,
                             next_w,
-                            buf_pool_base,
-                            per_level_buf_bytes,
+                            depths,
                             depth + 1,
                             0,
                             tmp_a,
@@ -2145,8 +2288,7 @@ impl WanVaeEngine {
                         next_t,
                         next_h,
                         next_w,
-                        buf_pool_base,
-                        per_level_buf_bytes,
+                        depths,
                         depth,
                         parity ^ 1,
                         tmp_a,
@@ -2263,15 +2405,19 @@ impl WanVaeEngine {
 
         let z_elems = self.z_dim * t_lat * h_lat * w_lat;
         let out_frame_elems = self.image_channels * h_vid * w_vid;
-        // A Wan 2.2 decode to the host hands over each chunk's frames as they are made.
-        // Every other decode keeps the whole video on the device until its end.
-        let streamed = self.is_wan22 && matches!(decoded, Decoded::Host(_));
-        let held_frames = if streamed { max_t_chunk } else { t_vid };
-        // The buffers a chunk passes through between its layers, each of the largest
-        // chunk: two that alternate, and for Wan 2.1 two more for each split of a chunk
-        // after a temporal upsample, with one for the middle block. Wan 2.2 keeps the
-        // input of a stage that adds it back to its output beside them.
-        let (pool_levels, mid_levels, stage_in_elems) = match &self.decoder.stages {
+        // A decode to the host hands over each chunk's frames as they are made: the four
+        // of a Wan 2.2 latent frame, or the eight of two Wan 2.1 latent frames. A decode
+        // to the device writes the whole video there.
+        let streamed = matches!(decoded, Decoded::Host(_));
+        let chunk_frames = match (t_lat, self.is_wan22) {
+            (1, _) => 1,
+            (_, true) => 4,
+            (_, false) => 8,
+        };
+        let held_frames = if streamed { chunk_frames } else { t_vid };
+        // Wan 2.2 keeps the input of a stage that adds it back to its output beside the
+        // buffers a chunk passes through.
+        let stage_in_elems = match &self.decoder.stages {
             WanDecoderStages::Wan22(stages) => {
                 let (mut t, mut h, mut w, mut kept) = (1, h_lat, w_lat, 0);
                 for stage in stages {
@@ -2285,15 +2431,9 @@ impl WanVaeEngine {
                         (h, w) = (2 * h, 2 * w);
                     }
                 }
-                (2, 0, kept)
+                kept
             }
-            WanDecoderStages::Wan21(ops) => {
-                let temporal = |op: &&Wan21OpSpec| {
-                    matches!(op, Wan21OpSpec::Resample(rs) if rs.time_conv.is_some())
-                };
-                let splits = if t_lat > 1 { ops.iter().filter(temporal).count() } else { 0 };
-                (2 * (splits + 1), 1, 0)
-            }
+            WanDecoderStages::Wan21(_) => 0,
         };
 
         let mut cur = 0usize;
@@ -2323,48 +2463,54 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
-        // The ways to run the same decode, the faster first: every chunk whole, and for a
-        // Wan 2.2 video frame by frame, which gives the same values from smaller buffers.
-        // Each is sized with the frames its causal convolutions keep, which a Wan 2.2
-        // video places beside its buffers, and which way runs is the workspace's choice.
+        // The ways to run the same decode, the faster first. A Wan 2.2 decode runs every
+        // chunk whole, and a video also frame by frame, which gives the same values from
+        // smaller buffers. A Wan 2.1 decode has one way. Each is sized with the frames a
+        // video's causal convolutions keep, which lie beside its buffers, and which way
+        // runs is the workspace's choice.
         let wan22_video = match &self.decoder.stages {
             WanDecoderStages::Wan22(stages) if t_lat > 1 => Some(stages),
             _ => None,
         };
-        let cache_frames = wan22_video
-            .map_or(Vec::new(), |stages| self.decoder.wan22_cache_frames(stages, h_lat, w_lat));
+        let cache_frames = match &self.decoder.stages {
+            _ if t_lat == 1 => Vec::new(),
+            WanDecoderStages::Wan22(stages) => {
+                self.decoder.wan22_cache_frames(stages, h_lat, w_lat)
+            }
+            WanDecoderStages::Wan21(ops) => self.decoder.wan21_cache_frames(ops, h_lat, w_lat),
+        };
         let cache_bytes: usize = cache_frames
             .iter()
             .filter(|frame| **frame > 0)
             .map(|frame| GpuCausalCacheSlot::buffer_bytes(*frame))
             .sum();
-        let whole = align(max_chunk_elems * 2);
-        let mut ways = vec![DecodeWay {
-            level: whole,
-            temporary: whole,
-            kept: align(stage_in_elems * 2),
-            deeper: Vec::new(),
-            by_frame: false,
-        }];
+        let bytes = |elems: usize| align(elems * 2);
+        let mut ways = Vec::new();
+        match &self.decoder.stages {
+            WanDecoderStages::Wan22(_) => {
+                let whole = align(max_chunk_elems * 2);
+                ways.push(DecodeWay {
+                    level: whole,
+                    temporary: whole,
+                    kept: align(stage_in_elems * 2),
+                    mid: 0,
+                    deeper: Vec::new(),
+                    by_frame: false,
+                });
+            }
+            WanDecoderStages::Wan21(ops) => {
+                let sizes = self.decoder.wan21_sizes(ops, t_lat > 1, h_lat, w_lat);
+                ways.push(DecodeWay::of(&sizes, false, bytes));
+            }
+        }
         if let Some(stages) = wan22_video {
             let sizes = self.decoder.wan22_by_frame_sizes(stages, h_lat, w_lat);
-            let bytes = |elems: usize| align(elems * 2);
-            ways.push(DecodeWay {
-                level: bytes(sizes.depths[0].value),
-                temporary: bytes(sizes.temporary),
-                kept: bytes(sizes.depths[0].kept),
-                deeper: sizes.depths[1..]
-                    .iter()
-                    .map(|depth| (bytes(depth.value), bytes(depth.kept)))
-                    .collect(),
-                by_frame: true,
-            });
+            ways.push(DecodeWay::of(&sizes, true, bytes));
         }
-        let levels = pool_levels + mid_levels;
         let layouts: Vec<WorkspaceLayout> = ways
             .iter()
             .map(|way| WorkspaceLayout {
-                device_bytes: cur + way.bytes(levels) + cache_bytes,
+                device_bytes: cur + way.bytes() + cache_bytes,
                 host_bytes: 0,
             })
             .collect();
@@ -2384,9 +2530,9 @@ impl WanVaeEngine {
             );
         }
         let off_buf_pool = cur;
-        cur += pool_levels * way.level;
+        cur += 2 * way.level;
         let off_mid_buf = cur;
-        cur += mid_levels * way.level;
+        cur += way.mid;
         let off_stage_in = cur;
         cur += way.kept;
         // Each deeper depth's two buffers and kept stage input, one after another.
@@ -2460,27 +2606,27 @@ impl WanVaeEngine {
                 0,
             )?;
 
-            if self.is_wan22 {
-                // `vae2_2.py:749-770`: `iter_ = t_lat` (1 latent frame per iteration, `first_chunk = (i == 0)`).
-                // When `t_lat == 1` (e.g. Qwen-Image 2D or single-frame decode), causal temporal caches are never read!
-                let use_dec_caches = t_lat > 1;
-                if use_dec_caches {
-                    self.start_caches(self.decoder.num_cache_slots, false);
-                    if cache_frames.len() > self.caches.len() {
-                        bail!(
-                            "A Wan 2.2 decode has {} causal caches for {} convolutions",
-                            self.caches.len(),
-                            cache_frames.len()
-                        );
-                    }
-                    let mut address = s_base as usize + off_caches;
-                    for (slot, &frame) in self.caches.iter_mut().zip(&cache_frames) {
-                        if frame > 0 {
-                            slot.place_at(address, frame);
-                            address += GpuCausalCacheSlot::buffer_bytes(frame);
-                        }
+            // A decode of one latent frame, an image, reads no causal cache.
+            let use_dec_caches = t_lat > 1;
+            if use_dec_caches {
+                self.start_caches(self.decoder.num_cache_slots, false);
+                if cache_frames.len() > self.caches.len() {
+                    bail!(
+                        "A Wan decode has {} causal caches for {} convolutions",
+                        self.caches.len(),
+                        cache_frames.len()
+                    );
+                }
+                let mut address = s_base as usize + off_caches;
+                for (slot, &frame) in self.caches.iter_mut().zip(&cache_frames) {
+                    if frame > 0 {
+                        slot.place_at(address, frame);
+                        address += GpuCausalCacheSlot::buffer_bytes(frame);
                     }
                 }
+            }
+            if self.is_wan22 {
+                // `vae2_2.py:749-770`: `iter_ = t_lat` (1 latent frame per iteration, `first_chunk = (i == 0)`).
                 let backend = Arc::clone(&self.backend);
                 let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_dec_caches {
                     Some(&mut self.caches[..])
@@ -2621,31 +2767,15 @@ impl WanVaeEngine {
                     }
                     if let (true, Decoded::Host(out)) = (streamed, &mut decoded) {
                         let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
-                        dk_wan_nthwc_unpatchify_to_ncthw(
-                            s_base.add(off_vid_nthwc) as *const c_void,
-                            s_base.add(off_out) as *mut c_void,
-                            1,
-                            self.image_channels as i32,
-                            chunk_frames as i32,
-                            h_dec as i32,
-                            w_dec as i32,
-                            p as i32,
-                            0,
+                        let chunk = out_frame_cursor..out_frame_cursor + chunk_frames;
+                        Self::hand_over_chunk(
+                            &self.scratch,
+                            [off_vid_nthwc, off_out],
+                            video,
+                            [self.image_channels, t_vid, h_dec, w_dec, p],
+                            chunk,
                             stream,
-                        );
-                        // The chunk is `[channels, chunk_frames, h_vid, w_vid]` and the video
-                        // `[channels, t_vid, h_vid, w_vid]`: each channel's frames go to
-                        // their place among that channel's.
-                        let plane = h_vid * w_vid;
-                        for channel in 0..self.image_channels {
-                            let frames = &mut video[(channel * t_vid + out_frame_cursor) * plane..]
-                                [..chunk_frames * plane];
-                            self.scratch.copy_to_host_async(
-                                off_out + channel * chunk_frames * plane * 4,
-                                bytemuck::cast_slice_mut(frames),
-                                stream,
-                            )?;
-                        }
+                        )?;
                     }
                     out_frame_cursor += chunk_frames;
                 }
@@ -2656,9 +2786,6 @@ impl WanVaeEngine {
                 } else {
                     1 + (t_lat - 1).div_ceil(2)
                 };
-                if iter_count > 1 {
-                    self.start_caches(self.decoder.num_cache_slots, false);
-                }
                 let backend = Arc::clone(&self.backend);
                 let ops = match &self.decoder.stages {
                     WanDecoderStages::Wan21(o) => o.clone(),
@@ -2670,7 +2797,7 @@ impl WanVaeEngine {
                 let dec_mid2 = self.decoder.mid_res2.clone();
                 let dec_hg = self.decoder.head_gamma_f32_off;
                 let dec_hc = self.decoder.head_conv.clone();
-                let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if iter_count > 1 {
+                let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_dec_caches {
                     Some(&mut self.caches[..])
                 } else {
                     None
@@ -2679,6 +2806,12 @@ impl WanVaeEngine {
                 let mut out_frame_cursor = 0usize;
                 let z_frame_bytes = h_lat * w_lat * self.z_dim * 2;
                 let mid_buf0 = s_base.add(off_mid_buf) as *mut c_void;
+                let at = |offset: usize| s_base.add(offset) as *mut c_void;
+                let depths: Vec<[*mut c_void; 2]> =
+                    std::iter::once([off_buf_pool, off_buf_pool + per_level_bytes])
+                        .chain(off_deeper.iter().map(|&[first, second, _]| [first, second]))
+                        .map(|[first, second]| [at(first), at(second)])
+                        .collect();
                 let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
                 let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
                 let im2col = s_base.add(off_im2col) as *mut c_void;
@@ -2697,6 +2830,9 @@ impl WanVaeEngine {
                     let x_chunk =
                         s_base.add(off_z_conv2 + f_start * z_frame_bytes) as *const c_void;
                     let mut c_idx = 0usize;
+                    // The frame of the device's video buffer the chunk's first goes to.
+                    let held_at = if streamed { 0 } else { out_frame_cursor };
+                    let mut held_cursor = held_at;
 
                     Self::exec_cached_conv3d(
                         &backend,
@@ -2772,8 +2908,7 @@ impl WanVaeEngine {
                         chunk_t,
                         h_lat,
                         w_lat,
-                        s_base.add(off_buf_pool),
-                        per_level_bytes,
+                        &depths,
                         0,
                         0,
                         tmp_a,
@@ -2786,11 +2921,25 @@ impl WanVaeEngine {
                         caches_opt.as_deref_mut(),
                         c_idx,
                         s_base.add(off_vid_nthwc),
-                        &mut out_frame_cursor,
+                        &mut held_cursor,
                         h_dec,
                         w_dec,
                         dec_out_c,
                     )?;
+                    let chunk_frames = held_cursor - held_at;
+                    if let (true, Decoded::Host(out)) = (streamed, &mut decoded) {
+                        let video = &mut out[bi * t_vid * out_frame_elems..][..t_vid * out_frame_elems];
+                        let chunk = out_frame_cursor..out_frame_cursor + chunk_frames;
+                        Self::hand_over_chunk(
+                            &self.scratch,
+                            [off_vid_nthwc, off_out],
+                            video,
+                            [self.image_channels, t_vid, h_dec, w_dec, p],
+                            chunk,
+                            stream,
+                        )?;
+                    }
+                    out_frame_cursor += chunk_frames;
                 }
             }
 
