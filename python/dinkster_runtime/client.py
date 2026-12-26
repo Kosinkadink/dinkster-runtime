@@ -17,12 +17,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 DKSV_MAGIC = b"DKSV"
 DKSV_VERSION = 1
 _PREAMBLE_STRUCT = struct.Struct("<4sIIQ")
+_MAX_HEADER_BYTES = 16 * 1024 * 1024
+_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024 * 1024
+_ELEMENT_BYTES = {"f32": 4, "bf16": 2, "f16": 2, "i64": 8, "u32": 4, "u8": 1}
 
 
 def _auto_configure_cublaslt_env() -> None:
@@ -348,17 +353,57 @@ class DinksterCancelledError(RuntimeError):
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    if n == 0:
-        return b""
-    buf = bytearray(n)
-    mv = memoryview(buf)
-    pos = 0
-    while pos < n:
-        got = sock.recv_into(mv[pos:], n - pos)
-        if got == 0:
-            raise EOFError(f"Daemon socket closed mid-frame ({pos}/{n} bytes received)")
-        pos += got
-    return bytes(buf)
+    buf = BytesIO()
+    while buf.tell() < n:
+        chunk = sock.recv(min(n - buf.tell(), 256 * 1024))
+        if not chunk:
+            raise EOFError(f"Daemon socket closed mid-frame ({buf.tell()}/{n} bytes received)")
+        buf.write(chunk)
+    return buf.getvalue()
+
+
+def _response_descriptors(header: dict[str, Any], size: int) -> list[dict[str, Any]]:
+    # PayloadBuilder emits aligned, consecutive tensors. Check the whole
+    # layout before reading, so overlapping slices cannot amplify the frame.
+    tensors = header.get("tensors", [])
+    if not isinstance(tensors, list):
+        raise ValueError("Invalid DKSV tensor list")
+    end = 0
+    names: set[str] = set()
+    for td in tensors:
+        if not isinstance(td, dict):
+            raise ValueError("Invalid DKSV tensor descriptor")
+        name, dtype, shape = td.get("name"), td.get("dtype"), td.get("shape")
+        offset, length = td.get("byte_offset"), td.get("byte_len")
+        if (
+            not isinstance(name, str)
+            or name in names
+            or not isinstance(td.get("stream", "default"), str)
+            or not isinstance(dtype, str)
+            or dtype not in _ELEMENT_BYTES
+            or not isinstance(shape, list)
+            or type(offset) is not int
+            or offset != (end + 7) & ~7
+            or type(length) is not int
+            or length < 0
+            or offset + length > size
+            or td.get("cuda_ipc_handle_hex") is not None
+        ):
+            raise ValueError("Invalid DKSV response tensor")
+        names.add(name)
+        expected = _ELEMENT_BYTES[dtype]
+        for dim in shape:
+            if type(dim) is not int or not 0 <= dim <= _MAX_PAYLOAD_BYTES:
+                raise ValueError("Invalid DKSV tensor dimension")
+            expected *= dim
+            if expected > _MAX_PAYLOAD_BYTES:
+                raise ValueError("Oversized DKSV tensor")
+        if length != expected:
+            raise ValueError("DKSV tensor size mismatch")
+        end = offset + length
+    if end != size:
+        raise ValueError("DKSV payload size mismatch")
+    return tensors
 
 
 class DinksterDaemonClient:
@@ -400,16 +445,24 @@ class DinksterDaemonClient:
         *,
         on_progress: Any | None = None,
     ) -> DaemonResponse:
-        wire_list: list[WireTensor] = []
-        if isinstance(tensors, dict):
-            for k, v in tensors.items():
-                if isinstance(v, WireTensor):
-                    wire_list.append(v)
-                else:
-                    wire_list.append(WireTensor.from_array(k, v))
-        elif tensors is not None:
-            wire_list = list(tensors)
+        with ExitStack() as exports:
+            for tensor in tensors.values() if isinstance(tensors, dict) else tensors or []:
+                if isinstance(tensor, WireTensor):
+                    exports.callback(tensor.release_ipc)
+            if isinstance(tensors, dict):
+                wire_list = [
+                    v if isinstance(v, WireTensor) else WireTensor.from_array(k, v) for k, v in tensors.items()
+                ]
+            else:
+                wire_list = list(tensors or [])
+            response = self._exchange(header, wire_list, on_progress)
+        if not response.header.get("ok", False):
+            if response.header.get("cancelled", False):
+                raise DinksterCancelledError(response.header)
+            raise RuntimeError(f"dinkster-serve error: {response.header.get('error', 'unknown error')}")
+        return response
 
+    def _exchange(self, header: dict[str, Any], wire_list: list[WireTensor], on_progress: Any) -> DaemonResponse:
         payload_chunks: list[bytes] = []
         descs: list[dict[str, Any]] = []
         offset = 0
@@ -439,48 +492,56 @@ class DinksterDaemonClient:
         req_hdr = dict(header)
         req_hdr["tensors"] = descs
         hdr_bytes = json.dumps(req_hdr).encode("utf-8")
+        if len(hdr_bytes) > _MAX_HEADER_BYTES or offset > _MAX_PAYLOAD_BYTES:
+            raise ValueError("DKSV request exceeds frame limit")
         preamble = _PREAMBLE_STRUCT.pack(DKSV_MAGIC, DKSV_VERSION, len(hdr_bytes), offset)
-        self._sock.sendall(preamble)
-        self._sock.sendall(hdr_bytes)
-        for chunk in payload_chunks:
-            if chunk:
+        try:
+            self._sock.sendall(preamble)
+            self._sock.sendall(hdr_bytes)
+            for chunk in payload_chunks:
                 self._sock.sendall(chunk)
+            return self._receive(offset, on_progress)
+        except BaseException:
+            # A partially consumed frame cannot be reused for the next call.
+            self.close()
+            raise
 
+    def _receive(self, offset: int, on_progress: Any) -> DaemonResponse:
         progress_events: list[dict[str, Any]] = []
+        progress_bytes = 0
         while True:
             resp_pre = _recv_exact(self._sock, _PREAMBLE_STRUCT.size)
             magic, ver, resp_hdr_len, resp_pay_len = _PREAMBLE_STRUCT.unpack(resp_pre)
             if magic != DKSV_MAGIC or ver != DKSV_VERSION:
-                raise RuntimeError(
-                    f"Invalid DKSV response frame preamble: magic={magic!r}, version={ver}"
-                )
+                raise RuntimeError(f"Invalid DKSV response frame preamble: magic={magic!r}, version={ver}")
+            if resp_hdr_len > _MAX_HEADER_BYTES or resp_pay_len > _MAX_PAYLOAD_BYTES:
+                raise ValueError("DKSV response exceeds frame limit")
             resp_hdr = json.loads(_recv_exact(self._sock, resp_hdr_len).decode("utf-8"))
-            resp_pay = _recv_exact(self._sock, resp_pay_len)
+            if not isinstance(resp_hdr, dict):
+                raise ValueError("Invalid DKSV response header")
+            descriptors = _response_descriptors(resp_hdr, resp_pay_len)
             if resp_hdr.get("event") == "progress":
+                progress_bytes += resp_hdr_len
+                if descriptors or progress_bytes > _MAX_HEADER_BYTES:
+                    raise ValueError("Invalid or oversized DKSV progress stream")
                 progress_events.append(resp_hdr)
                 if on_progress is not None:
                     on_progress(resp_hdr)
                 continue
             break
 
-        for wt in wire_list:
-            wt.release_ipc()
-        if not resp_hdr.get("ok", False):
-            if resp_hdr.get("cancelled", False):
-                raise DinksterCancelledError(resp_hdr)
-            raise RuntimeError(f"dinkster-serve error: {resp_hdr.get('error', 'unknown error')}")
-
         out_tensors: dict[str, WireTensor] = {}
         out_streams: dict[str, WireTensor] = {}
-        for td in resp_hdr.get("tensors") or []:
-            bo = int(td["byte_offset"])
-            bl = int(td["byte_len"])
+        end = 0
+        for td in descriptors:
+            _recv_exact(self._sock, td["byte_offset"] - end)
+            end = td["byte_offset"] + td["byte_len"]
             wt = WireTensor(
-                name=str(td["name"]),
-                stream=str(td.get("stream", "default")),
-                dtype=str(td["dtype"]),
-                shape=tuple(int(x) for x in td["shape"]),
-                data=resp_pay[bo : bo + bl],
+                name=td["name"],
+                stream=td.get("stream", "default"),
+                dtype=td["dtype"],
+                shape=tuple(td["shape"]),
+                data=_recv_exact(self._sock, td["byte_len"]),
             )
             out_tensors[wt.name] = wt
             out_streams[wt.stream] = wt
