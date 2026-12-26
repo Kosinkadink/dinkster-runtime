@@ -451,11 +451,13 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
 /// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
-/// require N devices, e.g. `exact:2:require:ring`); `windows`, the window plan;
-/// `budgets`, the bytes each offered device may map;
+/// require N devices, e.g. `exact:2:require:ring`; `weights` takes the relative share
+/// of each device's blocks after a colon, e.g. `weights:2,1`); `windows`, the window
+/// plan; `budgets`, the bytes each offered device may map;
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
-/// The devices that run the sample are the same whatever order they are offered in.
+/// The devices that run the sample are the same whatever order they are offered in. A
+/// `weights` split runs its blocks over them in the order they are offered.
 /// Their places in `budgets` are written to `devices`, which has room for one place
 /// for each budget, in rank order. Returns how many there are and reports the decision
 /// to `dispatch`, or returns `0` with the error set.
