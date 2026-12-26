@@ -1808,17 +1808,23 @@ impl WeightArena {
     /// A scope of `kind` for the trace, named by the arena and the checkpoint its blocks
     /// are packed from.
     fn span(&self, kind: &'static str) -> dinkster_hal::span_trace::Scope {
-        if !dinkster_hal::span_trace::on() {
-            return Default::default();
+        let mut span = dinkster_hal::span_trace::scope(kind, String::new);
+        self.name_span(&mut span);
+        span
+    }
+
+    /// Names `span` as the arena's own scopes are named, and adds what it holds now.
+    pub(crate) fn name_span(&self, span: &mut dinkster_hal::span_trace::Scope) {
+        if !span.is_open() {
+            return;
         }
-        let mut span = dinkster_hal::span_trace::scope(kind, || {
+        span.name(|| {
             let from = self.host.source_file_name().unwrap_or_default();
             format!("arena {} {from}", self.arena_id)
         });
         span.set("arena", self.arena_id as u64);
         span.set("total_bytes", self.total_bytes() as u64);
         span.set("resident_bytes", self.prefix.iter().sum::<usize>() as u64);
-        span
     }
 
     /// `event.wait_on(stream)`. Where the trace times the device's streams, events queued
