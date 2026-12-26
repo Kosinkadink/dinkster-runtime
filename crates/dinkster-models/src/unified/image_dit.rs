@@ -1343,19 +1343,51 @@ impl ParkableStage for UnifiedQwenImageModel {
     }
 }
 
+impl UnifiedQwenImageModel {
+    const NO_ADAPTERS: &str = "Qwen-Image loads no static adapters through the unified engine";
+}
+
+impl ManagedResources for UnifiedQwenImageModel {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent(Self::NO_ADAPTERS),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.host_weight_owners())
+    }
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Absent(Self::NO_ADAPTERS)
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        self.engine.leave_workspace_idle();
+        self.cond_cache.leave_idle();
+        self.host_io.leave_idle();
+        Declared::Present(())
+    }
+}
+
 impl DiffusionModel for UnifiedQwenImageModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::QwenImage
     }
-    fn media_descriptor(&self) -> FamilyMediaDescriptor {
-        FamilyMediaDescriptor {
-            family_name: "qwen_image",
-            has_temporal: false,
-            temporal_wrappable: false,
-            spatial_wrappable: true,
-            temporal_chunk_rule: None,
-            secondary_temporal_profile: None,
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
+    }
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
+    }
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.control_slots.is_empty() {
+            return None;
         }
+        self.engine.replica_source()
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::qwen_image_mmdit()
     }
     fn backend(&self) -> &Arc<CudaBackend> {
         &self.backend
@@ -1555,7 +1587,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
         out_dtype: DType,
     ) -> Result<()> {
         if self.engine.is_parked() {
-            self.engine.resume_on_gpu(512 << 20)?;
+            self.engine.resume_on_gpu(0)?;
         }
         let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
         let b = (shape.b * shape.f).max(1);

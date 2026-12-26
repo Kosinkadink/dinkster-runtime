@@ -9,6 +9,7 @@ mod block_graph;
 mod flux;
 mod host_admission;
 pub mod managed;
+mod qwen_image;
 mod sampling;
 
 use anyhow::{bail, ensure, Context, Result};
