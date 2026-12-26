@@ -50,6 +50,13 @@ fn required_splits_allow_streaming_but_never_substitute_another_method() {
     assert!(refused.to_string().contains("direct link"));
     let zero = RankBudgets { granted: &[0, 100], whole: 100 };
     assert!(select_ranks(&forced, 2, Some(zero), |_, _| true).is_err());
+    let three = request("exact:3:require:sequence", H3_HEADS, 3.0);
+    let error = select_ranks(&three, 3, None, |_, _| true).unwrap_err();
+    assert!(error.to_string().contains("56 attention heads"));
+    let two = request("exact:2:require:ring", H3_HEADS, 3.0);
+    assert_eq!(chosen(&two, 4, |_, _| true).1, 2);
+    assert!(select_ranks(&two, 2, Some(zero), |_, _| true).is_err());
+    assert_eq!(chosen(&request("exact:1:auto", None, 3.0), 2, |_, _| true).0, "single");
     for mode in ["require:guidance", "require:window", "require:ring_fp8"] {
         assert!(select_ranks(&request(mode, None, 1.0), 2, None, |_, _| true).is_err());
     }

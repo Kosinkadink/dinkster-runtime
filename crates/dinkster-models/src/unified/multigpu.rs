@@ -78,22 +78,34 @@ pub struct RankBudgets<'a> {
 pub struct SamplingStrategy {
     pub mode: MultiGpuDiffusionMode,
     pub required: bool,
+    exact: Option<usize>,
 }
 
 impl SamplingStrategy {
     pub fn parse(value: &str) -> Result<Self> {
+        let (exact, value) = if let Some(rest) = value.strip_prefix("exact:") {
+            let (count, method) = rest.split_once(':').context("Expected exact:count:strategy")?;
+            let count = count.parse::<usize>().context("Invalid GPU count")?;
+            let max = dinkster_hal::multigpu::MAX_WORKGROUP_RANKS;
+            if !(1..=max).contains(&count) {
+                bail!("GPU count must be between 1 and {max}");
+            }
+            (Some(count), method)
+        } else {
+            (None, value)
+        };
         let forced = value.strip_prefix("require:");
         let mode = MultiGpuDiffusionMode::parse(forced.unwrap_or(value))?;
         if forced.is_some() && mode == MultiGpuDiffusionMode::Auto {
             bail!("Choose a specific GPU strategy to require");
         }
-        Ok(Self { mode, required: forced.is_some() })
+        Ok(Self { mode, required: forced.is_some(), exact })
     }
 }
 
 impl From<MultiGpuDiffusionMode> for SamplingStrategy {
     fn from(mode: MultiGpuDiffusionMode) -> Self {
-        Self { mode, required: false }
+        Self { mode, required: false, exact: None }
     }
 }
 
@@ -335,11 +347,38 @@ pub fn select_ranks(
     budgets: Option<RankBudgets<'_>>,
     access: impl Fn(usize, usize) -> bool,
 ) -> Result<RankSelection> {
-    use RankReason as Reason;
     if offered == 0 || budgets.is_some_and(|b| b.granted.len() != offered) {
         bail!("Expected at least one device and one budget for each");
     }
-    let offer = Offer::new(offered, budgets, request.requested.required, access)?;
+    let strategy = request.requested;
+    let mut offer = Offer::new(offered, budgets, strategy.required || strategy.exact.is_some(), access)?;
+    if let Some(count) = strategy.exact {
+        if offer.roomy.len() < count {
+            bail!("Requested exactly {count} GPUs, but only {} have memory available", offer.roomy.len());
+        }
+        offer.roomy.truncate(count);
+    }
+    let selection = choose_split(request, strategy.exact.unwrap_or(offered), offer)?;
+    let actual = selection.split(request.windows.is_some());
+    let wanted = strategy.mode.as_str();
+    if strategy.required && actual != wanted {
+        let reason = selection.declined.or(selection.limit).unwrap_or(RankReason::OneDevice);
+        bail!("Cannot run required GPU strategy {wanted}: {reason}");
+    }
+    if let Some(count) = strategy.exact {
+        if selection.ranks() != count {
+            bail!("Requested exactly {count} GPUs, but {actual} uses {}: {}", selection.ranks(), selection.reason());
+        }
+    }
+    Ok(selection)
+}
+
+fn choose_split(
+    request: &RankRequest<'_>,
+    offered: usize,
+    offer: Offer<'_, impl Fn(usize, usize) -> bool>,
+) -> Result<RankSelection> {
+    use RankReason as Reason;
     let declined = match request.requested.mode {
         MultiGpuDiffusionMode::Auto => None,
         MultiGpuDiffusionMode::Guidance => request.windows.map(|_| Reason::WindowsFirst),
@@ -382,15 +421,7 @@ pub fn select_ranks(
         None if wanted <= lanes => cause,
         None => offer.outside(),
     });
-    let selection = RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit };
-    if request.requested.required {
-        let wanted = request.requested.mode.as_str();
-        if selection.split(request.windows.is_some()) != wanted {
-            let reason = declined.or(limit).unwrap_or(Reason::OneDevice);
-            bail!("Cannot run required GPU strategy {wanted}: {reason}");
-        }
-    }
-    Ok(selection)
+    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.

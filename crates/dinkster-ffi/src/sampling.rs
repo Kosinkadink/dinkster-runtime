@@ -396,7 +396,8 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// Chooses the split and the devices for a sample before any backend is opened or
 /// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
-/// split (prefix with `require:` to reject fallback); `windows`, the window plan;
+/// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
+/// require N devices, e.g. `exact:2:require:ring`); `windows`, the window plan;
 /// `budgets`, the bytes each offered device may map;
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
