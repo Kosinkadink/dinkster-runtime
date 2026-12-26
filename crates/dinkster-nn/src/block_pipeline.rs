@@ -40,14 +40,17 @@ impl std::fmt::Display for BlockWindowDoesNotFit {
 
 impl std::error::Error for BlockWindowDoesNotFit {}
 
-/// Device memory that holds hidden state where one stage ends and the next begins.
+/// Memory of a stage's backend that holds hidden state where one stage ends and the next
+/// begins. It names the memory and does not own it: nothing here says how long the memory
+/// lives or who else uses it. `run_block_pipeline` copies between the buffers it is given,
+/// and its safety contract says what its caller answers for.
 #[derive(Debug, Clone, Copy)]
 pub struct CarriedBuf {
     pub ptr: *mut c_void,
     pub bytes: usize,
 }
 
-/// Called by a forward with the buffers of its hidden state, on the stage's backend.
+/// Called by a forward with the buffers of its hidden state and the backend they are on.
 pub type HandOver<'a> = dyn FnMut(&Arc<CudaBackend>, &[CarriedBuf]) -> Result<()> + 'a;
 
 /// How a forward over a model's block window begins and ends. The default is the whole
@@ -101,7 +104,27 @@ impl StageLink {
 ///
 /// A stage that fails ends the pass with its error and nothing is retried here: the stages
 /// before it have run and are told they may go idle.
-pub fn run_block_pipeline<Out>(
+///
+/// # Safety
+///
+/// The pass copies between the memory that the `CarriedBuf`s name, with nothing to check
+/// them against but the backend they are given with. The caller answers for every buffer
+/// that `run_stage(s, span)` lets reach `span.hand_on` and `span.receive`:
+///
+/// - It is memory of `backends[s]`, where that backend computes (device memory, or host
+///   memory for a backend that computes there), allocated for all of its `bytes`.
+/// - A buffer given to `span.hand_on` holds the stage's finished hidden state, and stays
+///   allocated and is not written from that call until `stage_idle(s)` is called.
+/// - A buffer given to `span.receive` may be written for the length of that call, and
+///   overlaps no other buffer of the pass and nothing else read or written meanwhile.
+///
+/// A model forward that takes a `BlockSpan` keeps this when `run_stage(s, span)` gives it
+/// the span, as it is or wrapped without changing the buffers, on a model whose backend is
+/// `backends[s]`, and nothing before `stage_idle(s)` lets that model's workspace go or
+/// starts another pass on it. The pass refuses a hand-over made with another backend, a
+/// null buffer, or buffers whose sizes differ between the two stages; it cannot see the
+/// rest.
+pub unsafe fn run_block_pipeline<Out>(
     backends: &[Arc<CudaBackend>],
     link: &StageLink,
     mut run_stage: impl FnMut(usize, BlockSpan<'_>) -> Result<Option<Out>>,
@@ -127,6 +150,9 @@ pub fn run_block_pipeline<Out>(
             let mut receive = |dst_be: &Arc<CudaBackend>, dst: &[CarriedBuf]| -> Result<()> {
                 if !Arc::ptr_eq(dst_be, &backends[s]) {
                     bail!("stage {s} of a block pipeline ran on a backend other than its own");
+                }
+                if dst.iter().any(|d| d.ptr.is_null()) {
+                    bail!("stage {s} of a block pipeline takes hidden state into a null buffer");
                 }
                 if dst.len() != from.len()
                     || dst.iter().zip(from).any(|(d, f)| d.bytes != f.bytes)
@@ -157,7 +183,13 @@ pub fn run_block_pipeline<Out>(
                 dst_be.bind_thread();
                 dst_be.sync_compute()
             };
-            let mut hand_on = |_: &Arc<CudaBackend>, src: &[CarriedBuf]| -> Result<()> {
+            let mut hand_on = |src_be: &Arc<CudaBackend>, src: &[CarriedBuf]| -> Result<()> {
+                if !Arc::ptr_eq(src_be, &backends[s]) {
+                    bail!("stage {s} of a block pipeline ran on a backend other than its own");
+                }
+                if src.iter().any(|f| f.ptr.is_null() || f.bytes == 0) {
+                    bail!("stage {s} of a block pipeline handed on a null or empty buffer");
+                }
                 handed = src.to_vec();
                 Ok(())
             };
@@ -200,12 +232,15 @@ pub fn run_block_pipeline<Out>(
 /// Where to cut a model's blocks so that each stage's blocks fit the device memory it has
 /// for them: `bounds[s]..bounds[s + 1]` are stage `s`'s blocks. `block_bytes` is what each
 /// block takes resident whole and `room[s]` what stage `s` can give its blocks, beside its
-/// workspace and the weights every stage holds.
+/// workspace and the weights every stage holds. Any number of stages; every stage gets at
+/// least one block.
 ///
 /// `previous` is kept when it still fits, because moving a cut reads the moved blocks
-/// again on both devices. Otherwise the blocks are shared in proportion to the room, so
-/// that each device keeps slack. `None` when the rooms together cannot hold the model with
-/// at least one block on every stage.
+/// again on both devices; a `previous` that is not a cut of these blocks over these stages
+/// is ignored. Otherwise the blocks are shared in proportion to the room, so that each
+/// device keeps slack: a stage ends at the last block within its share of the bytes, or,
+/// where no cut there leaves the later stages blocks they can hold, at the nearest block
+/// that does. `None` exactly when no cut fits.
 pub fn split_blocks_by_room(
     block_bytes: &[usize],
     room: &[usize],
@@ -215,59 +250,55 @@ pub fn split_blocks_by_room(
     if stages == 0 || blocks < stages {
         return None;
     }
+    // `bytes_to[e]` is what blocks `0..e` take together.
+    let mut bytes_to = vec![0u128; blocks + 1];
+    for (i, &bytes) in block_bytes.iter().enumerate() {
+        bytes_to[i + 1] = bytes_to[i] + bytes as u128;
+    }
+    let holds = |s: usize, start: usize, end: usize| bytes_to[end] - bytes_to[start] <= room[s] as u128;
     let fits = |bounds: &[usize]| {
         bounds.len() == stages + 1
             && bounds[0] == 0
             && bounds[stages] == blocks
-            && (0..stages).all(|s| {
-                bounds[s] < bounds[s + 1]
-                    && block_bytes[bounds[s]..bounds[s + 1]].iter().sum::<usize>() <= room[s]
-            })
+            && bounds.windows(2).all(|pair| pair[0] < pair[1])
+            && (0..stages).all(|s| holds(s, bounds[s], bounds[s + 1]))
     };
     if let Some(previous) = previous.filter(|p| fits(p)) {
         return Some(previous.to_vec());
     }
-    let total: usize = block_bytes.iter().sum();
-    let total_room: usize = room.iter().sum();
-    if total > total_room {
+    // `can[s][start]`: stages `s..` can hold blocks `start..`, one block or more each.
+    let mut can = vec![vec![false; blocks + 1]; stages + 1];
+    can[stages][blocks] = true;
+    for s in (0..stages).rev() {
+        for start in 0..blocks {
+            can[s][start] = (start + 1..=blocks)
+                .take_while(|&end| holds(s, start, end))
+                .any(|end| can[s + 1][end]);
+        }
+    }
+    if !can[0][0] {
         return None;
     }
-    // In proportion to the room: stage `s` ends at the first block that brings the bytes
-    // so far to its share.
+    let total = bytes_to[blocks];
+    let total_room: u128 = room.iter().map(|&r| r as u128).sum();
     let mut bounds = vec![0usize; stages + 1];
-    let (mut at, mut bytes_so_far, mut room_so_far) = (0usize, 0usize, 0usize);
-    for s in 0..stages - 1 {
-        room_so_far += room[s];
-        let share = (total as u128 * room_so_far as u128 / total_room.max(1) as u128) as usize;
-        let last_start = blocks - (stages - 1 - s);
-        at = (at + 1).min(last_start);
-        bytes_so_far += block_bytes[at - 1];
-        while at < last_start && bytes_so_far + block_bytes[at] <= share {
-            bytes_so_far += block_bytes[at];
-            at += 1;
-        }
-        bounds[s + 1] = at;
+    let mut room_so_far = 0u128;
+    for s in 0..stages {
+        let start = bounds[s];
+        room_so_far += room[s] as u128;
+        // What the stages so far hold when the bytes are shared in proportion to the room.
+        let share = total * room_so_far / total_room.max(1);
+        let mut ends = (start + 1..=blocks)
+            .take_while(|&end| holds(s, start, end))
+            .filter(|&end| can[s + 1][end]);
+        let first = ends.next()?;
+        bounds[s + 1] = if bytes_to[first] > share {
+            first
+        } else {
+            ends.take_while(|&end| bytes_to[end] <= share).last().unwrap_or(first)
+        };
     }
-    bounds[stages] = blocks;
-    if fits(&bounds) {
-        return Some(bounds);
-    }
-    // Blocks of unequal size can miss a share by one block: fill each stage in turn.
-    let mut at = 0usize;
-    for s in 0..stages - 1 {
-        let last_start = blocks - (stages - 1 - s);
-        let mut left = room[s];
-        let start = at;
-        while at < last_start && block_bytes[at] <= left {
-            left -= block_bytes[at];
-            at += 1;
-        }
-        if at == start {
-            return None;
-        }
-        bounds[s + 1] = at;
-    }
-    fits(&bounds).then_some(bounds)
+    Some(bounds)
 }
 
 #[cfg(test)]
@@ -310,5 +341,100 @@ mod tests {
         let bounds = split_blocks_by_room(&blocks, &[100, 60], None).unwrap();
         assert_eq!(bounds, vec![0, 3, 9]);
         assert!(blocks[bounds[1]..].iter().sum::<usize>() <= 60);
+    }
+
+    #[test]
+    fn a_cut_that_needs_a_stage_to_take_less_than_its_room_is_found() {
+        // Stage 0 has room for two blocks, and stage 1 holds a block only when stage 0
+        // takes one: the large block must start stage 2.
+        assert_eq!(split_blocks_by_room(&[1, 1, 5, 1], &[4, 1, 6], None), Some(vec![0, 1, 2, 4]));
+        // More stages than a device pair, with rooms far larger than any sum of blocks.
+        let blocks = [3usize, 3, 3, 3, 3, 3, 3, 3];
+        assert_eq!(
+            split_blocks_by_room(&blocks, &[usize::MAX; 4], None),
+            Some(vec![0, 2, 4, 6, 8])
+        );
+        assert_eq!(split_blocks_by_room(&blocks, &[6, 3, 9, 6], None), Some(vec![0, 2, 3, 6, 8]));
+    }
+
+    #[test]
+    fn a_previous_cut_that_is_not_a_cut_of_these_blocks_is_ignored() {
+        let blocks = [10usize; 10];
+        let chosen = Some(vec![0, 5, 10]);
+        for previous in [
+            &[][..],
+            &[0][..],
+            &[0, 10][..],
+            &[0, 99, 10][..],
+            &[0, 5, 99][..],
+            &[5, 5, 10][..],
+            &[0, 7, 3, 10][..],
+            &[0, 0, 10][..],
+            &[0, 10, 10][..],
+            &[1, 5, 10][..],
+        ] {
+            assert_eq!(split_blocks_by_room(&blocks, &[60, 60], Some(previous)), chosen, "{previous:?}");
+        }
+    }
+
+    /// Every cut of `blocks` blocks over `stages` stages, by trying each.
+    fn every_cut(blocks: usize, stages: usize) -> Vec<Vec<usize>> {
+        fn extend(cut: &mut Vec<usize>, blocks: usize, left: usize, out: &mut Vec<Vec<usize>>) {
+            let start = *cut.last().unwrap();
+            if left == 1 {
+                if start < blocks {
+                    cut.push(blocks);
+                    out.push(cut.clone());
+                    cut.pop();
+                }
+                return;
+            }
+            for end in start + 1..blocks {
+                cut.push(end);
+                extend(cut, blocks, left - 1, out);
+                cut.pop();
+            }
+        }
+        let mut out = Vec::new();
+        extend(&mut vec![0], blocks, stages, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_cut_is_found_exactly_when_one_fits_and_it_fits() {
+        let sizes = [1usize, 2, 5];
+        let rooms = [1usize, 2, 4, 6, 9];
+        let mut checked = 0usize;
+        for blocks in 1..=5usize {
+            for code in 0..sizes.len().pow(blocks as u32) {
+                let block_bytes: Vec<usize> =
+                    (0..blocks).map(|i| sizes[code / sizes.len().pow(i as u32) % sizes.len()]).collect();
+                for stages in 1..=3usize {
+                    for room_code in 0..rooms.len().pow(stages as u32) {
+                        let room: Vec<usize> = (0..stages)
+                            .map(|s| rooms[room_code / rooms.len().pow(s as u32) % rooms.len()])
+                            .collect();
+                        let cut_fits = |cut: &Vec<usize>| {
+                            (0..stages).all(|s| block_bytes[cut[s]..cut[s + 1]].iter().sum::<usize>() <= room[s])
+                        };
+                        let some_fits = every_cut(blocks, stages).iter().any(cut_fits);
+                        let chosen = split_blocks_by_room(&block_bytes, &room, None);
+                        assert_eq!(chosen.is_some(), some_fits, "{block_bytes:?} in {room:?}");
+                        if let Some(cut) = chosen {
+                            assert!(
+                                cut.len() == stages + 1
+                                    && cut[0] == 0
+                                    && cut[stages] == blocks
+                                    && cut.windows(2).all(|pair| pair[0] < pair[1])
+                                    && cut_fits(&cut),
+                                "{cut:?} for {block_bytes:?} in {room:?}"
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 50_000);
     }
 }

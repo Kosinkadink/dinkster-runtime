@@ -562,40 +562,46 @@ impl<S: Stage> Runner<S> {
                 let stages = RefCell::new(&mut self.stages);
                 (0..conds)
                     .map(|cond| {
-                        run_block_pipeline(
-                            &backends,
-                            link,
-                            |s, span| {
-                                let BlockSpan { receive, hand_on } = span;
-                                let hand_on: Option<&mut HandOver<'_>> = match hand_on {
-                                    Some(hand_on) => Some(hand_on),
-                                    None => None,
-                                };
-                                let mut timed;
-                                let span = match receive {
-                                    Some(inner) => {
-                                        timed = |be: &Arc<CudaBackend>, bufs: &[CarriedBuf]| {
-                                            let began = Instant::now();
-                                            let done = inner(be, bufs);
-                                            handoff.copies.set(handoff.copies.get() + 1);
-                                            handoff.bytes.set(
-                                                handoff.bytes.get()
-                                                    + bufs.iter().map(|b| b.bytes).sum::<usize>(),
-                                            );
-                                            handoff.seconds.set(
-                                                handoff.seconds.get()
-                                                    + began.elapsed().as_secs_f64(),
-                                            );
-                                            done
-                                        };
-                                        BlockSpan { receive: Some(&mut timed), hand_on }
-                                    }
-                                    None => BlockSpan { receive: None, hand_on },
-                                };
-                                stages.borrow_mut()[s].forward(x, sigma, cond, span)
-                            },
-                            |s| stages.borrow_mut()[s].idle(),
-                        )
+                        // SAFETY: `backends[s]` is the backend of `stages[s]`, whose forward
+                        // is the model's own over a span and names its own workspace. The
+                        // span reaches it with its buffers unchanged, timing aside, and a
+                        // stage's workspace is let go only by `idle`.
+                        unsafe {
+                            run_block_pipeline(
+                                &backends,
+                                link,
+                                |s, span| {
+                                    let BlockSpan { receive, hand_on } = span;
+                                    let hand_on: Option<&mut HandOver<'_>> = match hand_on {
+                                        Some(hand_on) => Some(hand_on),
+                                        None => None,
+                                    };
+                                    let mut timed;
+                                    let span = match receive {
+                                        Some(inner) => {
+                                            timed = |be: &Arc<CudaBackend>, bufs: &[CarriedBuf]| {
+                                                let began = Instant::now();
+                                                let done = inner(be, bufs);
+                                                handoff.copies.set(handoff.copies.get() + 1);
+                                                handoff.bytes.set(
+                                                    handoff.bytes.get()
+                                                        + bufs.iter().map(|b| b.bytes).sum::<usize>(),
+                                                );
+                                                handoff.seconds.set(
+                                                    handoff.seconds.get()
+                                                        + began.elapsed().as_secs_f64(),
+                                                );
+                                                done
+                                            };
+                                            BlockSpan { receive: Some(&mut timed), hand_on }
+                                        }
+                                        None => BlockSpan { receive: None, hand_on },
+                                    };
+                                    stages.borrow_mut()[s].forward(x, sigma, cond, span)
+                                },
+                                |s| stages.borrow_mut()[s].idle(),
+                            )
+                        }
                     })
                     .collect()
             }
@@ -655,6 +661,9 @@ impl<S: Stage> Runner<S> {
                             bail!("the stages disagree on the hidden state they carry");
                         }
                         for (d, &(ptr, n)) in dst.iter().zip(&from) {
+                            // SAFETY: `from` is stage 0's hidden state in its own
+                            // workspace, which stage 0 leaves as it is until `copied`
+                            // is answered below; `dst` is this stage's own workspace.
                             unsafe {
                                 copy_between_stages(clique.as_deref(), false, 1, be, d.ptr, 0, &src_be, ptr as *const c_void, n)?;
                             }

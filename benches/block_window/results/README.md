@@ -1,6 +1,8 @@
 # One run of the block window matrix
 
-- Build: `block-window-prototype-2374` at 480f486, release.
+- Build: `block-window-prototype-2374` at 480f486, release. The cut chooser was replaced
+  after this run; it gives the cut recorded in every row here, recomputed from the block
+  sizes the probes report.
 - Devices: two NVIDIA RTX PRO 6000 Blackwell Workstation Edition (97887 MiB each, driver
   595.99.02) with direct peer access, claimed alone. Limits are the budgets given to the
   backends, not the cards' capacity.
