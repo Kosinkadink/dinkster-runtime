@@ -913,7 +913,7 @@ fn a_load_is_authorized_by_its_own_grants_number_and_by_no_other() {
 /// Opens a grant for a call that decodes one 8 by 8 latent with the autoencoder at `path`.
 fn open_grant_for_decoder(path: &str) -> u64 {
     let spec = c(&format!(
-        r#"{{"weights": [{{"kind": "autoencoder_kl.decoder", "path": "{path}", "latent": [1, 8, 8]}}]}}"#
+        r#"{{"weights": [{{"kind": "autoencoder_kl.decoder", "path": {path:?}, "latent": [1, 8, 8]}}]}}"#
     ));
     let mut sizes = [0; 2];
     let grant = unsafe {
