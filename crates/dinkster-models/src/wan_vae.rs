@@ -15,7 +15,8 @@ use crate::autoencoder_kl::{
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, WorkspaceLayout};
 use dinkster_kernels::{
-    dk_bias_add_residual_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
+    dk_bias_add_residual_bf16, dk_implicit_gemm_conv2d_takes_nhwc_bf16,
+    dk_implicit_gemm_conv2d_up2x_nhwc_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
     dk_upsample2x_nearest_nhwc_bf16, dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16,
     dk_wan_dup_up_3d_bf16, dk_wan_ncthw_to_nthwc_patchify_bf16, dk_wan_nthwc_unpatchify_to_ncthw,
     dk_wan_rms_norm_nthwc_bf16, dk_wan_time_upsample2x_interleave_bf16,
@@ -340,6 +341,28 @@ impl CacheBuf {
     }
 }
 
+/// Whether a spatial upsample's convolution of `n` frames to `h_out` by `w_out` reads the
+/// frames it upsamples where they are, so that no buffer holds the upsampling: the kernel
+/// backend takes the convolution of that shape, which it writes with the values it writes
+/// for a stored upsampling, and the filters lie where it reads them. A shape that folds
+/// for some frames folds for more of them.
+fn folds_upsample(n: usize, h_out: usize, w_out: usize, conv: &Conv2dNhwcSpec) -> bool {
+    conv.w_bf16_off % 16 == 0
+        && h_out % 2 == 0
+        && w_out % 2 == 0
+        && unsafe {
+            dk_implicit_gemm_conv2d_takes_nhwc_bf16(
+                n as i32,
+                h_out as i32,
+                w_out as i32,
+                conv.c_in as i32,
+                conv.c_out as i32,
+                conv.kh as i32,
+                conv.kw as i32,
+            )
+        }
+}
+
 impl WanDecoderSpec {
     /// Whether the decoder is Wan 2.2's, the side of the pixel patch its head unfolds,
     /// and the factor its stages upscale height and width by before that.
@@ -389,7 +412,11 @@ impl WanDecoderSpec {
             if let Some(resample) = &stage.resample {
                 let frames = if resample.time_conv.is_some() { 2 } else { 1 };
                 (h, w) = (2 * h, 2 * w);
-                temporary = temporary.max(frames * h * w * resample.conv2d.c_in);
+                // A chunk's first frame goes through alone, and what folds for one frame
+                // folds for more.
+                if !folds_upsample(1, h, w, &resample.conv2d) {
+                    temporary = temporary.max(frames * h * w * resample.conv2d.c_in);
+                }
                 depth.value = depth.value.max(frames * h * w * resample.conv2d.c_out);
                 if frames == 2 {
                     depths.push(std::mem::take(&mut depth));
@@ -490,7 +517,11 @@ impl WanDecoderSpec {
                             sizes.temporary = sizes.temporary.max(t * h * w * c_in);
                         }
                         (h, w) = (2 * h, 2 * w);
-                        sizes.temporary = sizes.temporary.max(t * h * w * c_in);
+                        // The first chunk has fewer frames here than the others, and what
+                        // folds for one frame folds for more.
+                        if !folds_upsample(1, h, w, &resample.conv2d) {
+                            sizes.temporary = sizes.temporary.max(t * h * w * c_in);
+                        }
                         value = value.max(t * h * w * resample.conv2d.c_out);
                         if resample.time_conv.is_some() && t > together {
                             close(&mut sizes, depth, value);
@@ -1979,6 +2010,32 @@ impl WanVaeEngine {
 
         let h_out = h_in * 2;
         let w_out = w_in * 2;
+        if folds_upsample(cur_t, h_out, w_out, &rs.conv2d) {
+            let conv = &rs.conv2d;
+            let bias = conv.bias_f32_off.map_or(std::ptr::null(), |o| w_base.add(o) as *const f32);
+            let done = dk_implicit_gemm_conv2d_up2x_nhwc_bf16(
+                cur_ptr,
+                w_base.add(conv.w_bf16_off) as *const c_void,
+                bias,
+                std::ptr::null(),
+                0.0,
+                out_ptr,
+                cur_t as i32,
+                c_in as i32,
+                conv.c_out as i32,
+                h_out as i32,
+                w_out as i32,
+                conv.kh as i32,
+                conv.kw as i32,
+                1,
+                1,
+                stream,
+            );
+            if !done {
+                bail!("Wan VAE: the kernel backend did not take the upsampled convolution it said it takes");
+            }
+            return Ok((cur_t, h_out, w_out));
+        }
         dk_upsample2x_nearest_nhwc_bf16(
             cur_ptr,
             tmp_a,
