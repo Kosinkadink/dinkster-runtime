@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockStreamer, LinearScratch, LinearSpec, ResidentPtrs,
+    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -1215,6 +1215,148 @@ impl QwenImageEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            full_h_len,
+            full_w_len,
+            y_patch_off,
+            x_patch_off,
+            BlockSpan::whole(),
+        )
+    }
+
+    /// `forward_device` of one tile over this engine's block window, as one stage of a
+    /// forward split over devices (`dinkster_nn::run_block_pipeline`). The first stage
+    /// embeds `x_dev` and the text; a later one takes the text and image streams from
+    /// `span.receive` and reads neither. All but the last give theirs to `span.hand_on`
+    /// and write nothing to `out_dev`; the last applies the final layer. Every stage
+    /// embeds the timestep itself. With the default span and no window this is the whole
+    /// forward of one tile.
+    ///
+    /// # Safety
+    ///
+    /// As `forward_device`: the pointers name memory of this engine's backend that is
+    /// valid for the shapes given.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_span_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        span: BlockSpan<'_>,
+    ) -> Result<()> {
+        if !self.window_layers.is_empty() {
+            bail!("a forward over a span of blocks does not support context windows");
+        }
+        if b == 0 || timesteps_host.is_empty() {
+            bail!("QwenImageEngine::forward_span_device requires b >= 1 and non-empty timesteps");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        let p = self.patch_size;
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            (h_orig + (p / 2)) / p,
+            (w_orig + (p / 2)) / p,
+            0.0,
+            0.0,
+            span,
+        )
+    }
+
+    /// Limits the blocks this engine places and runs on its device to `window`, for a
+    /// forward whose other blocks run on another device, or lifts the limit with `None`.
+    /// See `BlockStreamer::set_block_window`.
+    pub fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        if window.is_some() {
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
+        self.streamer.set_block_window(window)
+    }
+
+    /// The blocks this engine is limited to, when it is.
+    pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.streamer.block_window()
+    }
+
+    /// Device memory each block takes when it is resident whole.
+    pub fn block_device_bytes(&self) -> Vec<usize> {
+        self.streamer.block_device_bytes()
+    }
+
+    /// Device memory this engine's blocks can take on its device as the device is now.
+    /// See `BlockStreamer::block_room_bytes`.
+    pub fn block_room_bytes(&self) -> usize {
+        self.streamer.block_room_bytes()
+    }
+
+    /// Only the hidden state crosses between the devices of a block window. What a later
+    /// device would need of its own is refused instead of left out: control residuals are
+    /// buffers on one device, and context windows merge tiles there.
+    fn refuse_what_a_block_window_cannot_carry(&self) -> Result<()> {
+        let controls = self.control_slots.iter().any(|s| s.is_some())
+            || self.modulated_control_ops.iter().any(|v| !v.is_empty())
+            || !self.blockwise_hooks.is_empty();
+        if controls {
+            bail!("a block window does not carry control residuals between devices; detach the controls or run the model on one device");
+        }
+        if !self.window_layers.is_empty() {
+            bail!("a block window does not support context windows; run the model on one device");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_tile(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        full_h_len: usize,
+        full_w_len: usize,
+        y_patch_off: f32,
+        x_patch_off: f32,
+        span: BlockSpan<'_>,
+    ) -> Result<()> {
+        let window = self.streamer.block_window();
+        span.blocks(window.clone(), self.num_layers)?;
+        let BlockSpan { receive, hand_on } = span;
+        if window.is_some() {
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
         let p = self.patch_size;
@@ -1323,99 +1465,108 @@ impl QwenImageEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Patchify `[B, C, 1, H, W]` -> `[B, S_img, C * 4]` (`(C, pH, pW)` order) -> `img_in`
-        let in_code = match x_dtype {
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            _ => 0,
-        };
-        dk_patchify_3d_to_bf16(
-            x_dev,
-            s_base.add(off_patch_in) as *mut c_void,
-            b as i32,
-            self.in_channels as i32,
-            1,
-            h_orig as i32,
-            w_orig as i32,
-            1,
-            p as i32,
-            p as i32,
-            in_code,
-            stream,
-        );
-
         let img_buf = s_base.add(off_img) as *mut c_void;
         let txt_buf = s_base.add(off_txt) as *mut c_void;
 
-        exec_linear(
-            &self.backend,
-            &self.img_in,
-            stem_base,
-            s_base.add(off_patch_in) as *const c_void,
-            b * s_img,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            img_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.img_in,
-                s_base.add(off_patch_in) as *const c_void,
-                img_buf,
-                hook_mid_ptr,
-                b,
-                s_img,
-                std::ptr::null(),
-                false,
-            )?;
-        }
+        // The hidden state a stage hands to the next: the text and image streams.
+        let hidden = [
+            CarriedBuf { ptr: txt_buf, bytes: b * s_txt * d * 2 },
+            CarriedBuf { ptr: img_buf, bytes: b * s_img * d * 2 },
+        ];
+        if let Some(receive) = receive {
+            receive(&self.backend, &hidden)?;
+        } else {
+            // 1. Patchify `[B, C, 1, H, W]` -> `[B, S_img, C * 4]` (`(C, pH, pW)` order) -> `img_in`
+            let in_code = match x_dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            dk_patchify_3d_to_bf16(
+                x_dev,
+                s_base.add(off_patch_in) as *mut c_void,
+                b as i32,
+                self.in_channels as i32,
+                1,
+                h_orig as i32,
+                w_orig as i32,
+                1,
+                p as i32,
+                p as i32,
+                in_code,
+                stream,
+            );
 
-        // 2. `txt = txt_in(txt_norm(context))`
-        dk_rms_norm_bf16(
-            context_bf16_dev,
-            (stem_base as *const u8).add(self.txt_norm_off) as *const c_void,
-            s_base.add(off_norm_buf) as *mut c_void,
-            (b * s_txt) as i64,
-            self.joint_attention_dim as i64,
-            QWEN_IMAGE_EPS,
-            0,
-            stream,
-        );
-        exec_linear(
-            &self.backend,
-            &self.txt_in,
-            stem_base,
-            s_base.add(off_norm_buf) as *const c_void,
-            b * s_txt,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            txt_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.txt_in,
-                s_base.add(off_norm_buf) as *const c_void,
-                txt_buf,
-                hook_mid_ptr,
-                b,
-                s_txt,
+            exec_linear(
+                &self.backend,
+                &self.img_in,
+                stem_base,
+                s_base.add(off_patch_in) as *const c_void,
+                b * s_img,
+                DType::BF16,
+                InputAct::None,
                 std::ptr::null(),
-                false,
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                img_buf,
+                &lscratch,
             )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.img_in,
+                    s_base.add(off_patch_in) as *const c_void,
+                    img_buf,
+                    hook_mid_ptr,
+                    b,
+                    s_img,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+
+            // 2. `txt = txt_in(txt_norm(context))`
+            dk_rms_norm_bf16(
+                context_bf16_dev,
+                (stem_base as *const u8).add(self.txt_norm_off) as *const c_void,
+                s_base.add(off_norm_buf) as *mut c_void,
+                (b * s_txt) as i64,
+                self.joint_attention_dim as i64,
+                QWEN_IMAGE_EPS,
+                0,
+                stream,
+            );
+            exec_linear(
+                &self.backend,
+                &self.txt_in,
+                stem_base,
+                s_base.add(off_norm_buf) as *const c_void,
+                b * s_txt,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                txt_buf,
+                &lscratch,
+            )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.txt_in,
+                    s_base.add(off_norm_buf) as *const c_void,
+                    txt_buf,
+                    hook_mid_ptr,
+                    b,
+                    s_txt,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
         }
 
         // 3. `temb = linear_2(silu(linear_1(t_sin)))` (+ optional `addition_t_embedding[0]`) -> `silu_temb = silu(temb)`
@@ -2212,6 +2363,13 @@ impl QwenImageEngine {
 
         if !has_ctrl {
             self.warmed_sigs.insert(sig);
+        }
+
+        if let Some(hand_on) = hand_on {
+            // The next stage copies the hidden state out of the scratch memory, which
+            // stays as it is until `leave_workspace_idle`.
+            self.backend.sync_compute()?;
+            return hand_on(&self.backend, &hidden);
         }
 
         // 5. `norm_out`: `scale, shift = norm_out.linear(silu_temb).chunk(2, dim=1)` (`scale` FIRST, `shift` SECOND)

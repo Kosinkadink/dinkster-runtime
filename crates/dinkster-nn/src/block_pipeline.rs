@@ -78,6 +78,22 @@ impl BlockSpan<'_> {
     pub fn is_last(&self) -> bool {
         self.hand_on.is_none()
     }
+
+    /// The blocks a forward of a model limited to `window` of its `total` blocks runs:
+    /// all of them without a window. Fails unless the forward takes hidden state exactly
+    /// when they do not start at block 0 and hands it on exactly when they do not end at
+    /// the last block.
+    pub fn blocks(&self, window: Option<std::ops::Range<usize>>, total: usize) -> Result<std::ops::Range<usize>> {
+        let blocks = window.unwrap_or(0..total);
+        if self.is_first() != (blocks.start == 0) || self.is_last() != (blocks.end == total) {
+            bail!(
+                "a forward over blocks {}..{} of {total} must take hidden state exactly when it does not start at block 0 and hand it on exactly when it does not end at the last block",
+                blocks.start,
+                blocks.end
+            );
+        }
+        Ok(blocks)
+    }
 }
 
 /// How hidden state crosses from one stage's device to the next.
@@ -325,6 +341,24 @@ pub fn plan_block_cut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_span_takes_and_hands_on_hidden_state_exactly_where_its_blocks_begin_and_end() {
+        let mut carry = |_: &Arc<CudaBackend>, _: &[CarriedBuf]| Ok(());
+        let mut other = |_: &Arc<CudaBackend>, _: &[CarriedBuf]| Ok(());
+        assert_eq!(BlockSpan::whole().blocks(None, 8).unwrap(), 0..8);
+        let first = BlockSpan { receive: None, hand_on: Some(&mut carry) };
+        assert_eq!(first.blocks(Some(0..3), 8).unwrap(), 0..3);
+        // A first stage that hands nothing on would return a prediction from 3 blocks.
+        assert!(BlockSpan::whole().blocks(Some(0..3), 8).is_err());
+        let middle = BlockSpan { receive: Some(&mut carry), hand_on: Some(&mut other) };
+        assert_eq!(middle.blocks(Some(3..5), 8).unwrap(), 3..5);
+        assert!(middle.blocks(Some(3..8), 8).is_err());
+        assert!(middle.blocks(None, 8).is_err());
+        let last = BlockSpan { receive: Some(&mut carry), hand_on: None };
+        assert_eq!(last.blocks(Some(5..8), 8).unwrap(), 5..8);
+        assert!(last.blocks(Some(0..8), 8).is_err());
+    }
 
     #[test]
     fn cuts_follow_the_room_and_a_cut_that_still_fits_is_kept() {

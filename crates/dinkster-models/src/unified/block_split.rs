@@ -95,6 +95,61 @@ pub trait BlockRanks {
     fn idle(&mut self, stage: usize);
 }
 
+/// A model that predicts one stream, as a stage of a block split.
+pub(super) trait SpanVelocity: DiffusionModel {
+    /// This stage's part of a prediction: `forward_raw_host_f32` without controls, over
+    /// the model's block window and given `span` as it is. The last stage returns the
+    /// prediction.
+    fn span_velocity(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: BlockSpan<'_>,
+    ) -> Result<Option<Vec<f32>>>;
+}
+
+/// The ranks of a family that predicts one stream, as the stages of a block split.
+pub(super) struct OneStreamRanks<'a, M> {
+    models: Vec<&'a mut M>,
+    shape: DiffusionTensorShape,
+}
+
+impl<'a, M: SpanVelocity> OneStreamRanks<'a, M> {
+    pub(super) fn boxed(
+        first: &'a mut M,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        Ok(Box::new(Self { models: ranks_of_one_family(first, peers)?, shape }))
+    }
+}
+
+impl<M: SpanVelocity> BlockRanks for OneStreamRanks<'_, M> {
+    fn stages(&self) -> usize {
+        self.models.len()
+    }
+    fn model(&mut self, stage: usize) -> &mut dyn DiffusionModel {
+        &mut *self.models[stage]
+    }
+    fn forward(
+        &mut self,
+        stage: usize,
+        primary: &[f32],
+        _secondary: &[f32],
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: BlockSpan<'_>,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let out = self.models[stage].span_velocity(primary, self.shape, sigma, cond, span)?;
+        Ok(out.map(|prediction| (prediction, Vec::new())))
+    }
+    fn idle(&mut self, stage: usize) {
+        DiffusionModel::leave_workspace_idle(&mut *self.models[stage]);
+    }
+}
+
 /// The ranks of a block split as models of one family.
 pub(super) fn ranks_of_one_family<'a, M: DiffusionModel>(
     first: &'a mut M,

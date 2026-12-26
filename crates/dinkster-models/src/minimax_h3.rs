@@ -5674,15 +5674,9 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         span: BlockSpan<'_>,
     ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
-        let BlockSpan { receive, hand_on } = span;
         let window = self.streamer.block_window();
-        let (first_block, end_block) = window.as_ref().map_or((0, NUM_LAYERS), |w| (w.start, w.end));
-        if receive.is_none() != (first_block == 0) || hand_on.is_none() != (end_block == NUM_LAYERS)
-        {
-            bail!(
-                "a forward over blocks {first_block}..{end_block} of {NUM_LAYERS} must take hidden state exactly when it does not start at block 0 and hand it on exactly when it does not end at the last block"
-            );
-        }
+        span.blocks(window.clone(), NUM_LAYERS)?;
+        let BlockSpan { receive, hand_on } = span;
         if window.is_some() && !self.control_hooks.is_empty() {
             bail!("a block window does not carry control residuals between devices");
         }

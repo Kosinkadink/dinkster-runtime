@@ -2349,17 +2349,10 @@ impl FluxEngine {
         sequence: Option<(&MultiGpuCommClique, usize)>,
         span: BlockSpan<'_>,
     ) -> Result<()> {
-        let BlockSpan { receive, hand_on } = span;
-        let total_blocks = self.depth_double + self.depth_single;
         let window = self.streamer.block_window();
-        let (first_block, end_block) =
-            window.as_ref().map_or((0, total_blocks), |w| (w.start, w.end));
-        if receive.is_none() != (first_block == 0) || hand_on.is_none() != (end_block == total_blocks)
-        {
-            bail!(
-                "a forward over blocks {first_block}..{end_block} of {total_blocks} must take hidden state exactly when it does not start at block 0 and hand it on exactly when it does not end at the last block"
-            );
-        }
+        let blocks = span.blocks(window.clone(), self.depth_double + self.depth_single)?;
+        let (first_block, end_block) = (blocks.start, blocks.end);
+        let BlockSpan { receive, hand_on } = span;
         if window.is_some() {
             if sequence.is_some() {
                 bail!("a block window and sequence splitting cannot be combined");

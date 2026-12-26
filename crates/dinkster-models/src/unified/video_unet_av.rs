@@ -138,9 +138,86 @@ impl ManagedResources for UnifiedWanModel {
     }
 }
 
+impl block_split::SpanVelocity for UnifiedWanModel {
+    fn span_velocity(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        if cond.vace_context_f32.is_some() && self.engine.has_vace() {
+            // VACE context adds to the hidden state from a buffer on one device.
+            return Err(BlockSplitRefused::Controls.into());
+        }
+        let out_elems = shape.b * self.engine.out_dim() * shape.f * shape.h * shape.w;
+        let last = span.is_last();
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        let (ctx_ptr, ctx_fp, _, clip_ptr, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let timesteps = vec![thousandfold_timestep(sigma); shape.b.max(1)];
+        unsafe {
+            self.engine.forward_span_device(
+                x_ptr,
+                DType::F32,
+                &timesteps,
+                ctx_ptr,
+                cond.b_ctx.max(1),
+                cond.s_txt,
+                ctx_fp,
+                clip_ptr,
+                cond.s_clip,
+                out_ptr,
+                DType::F32,
+                shape.b,
+                shape.f,
+                shape.h,
+                shape.w,
+                span,
+            )?;
+        }
+        if !last {
+            return Ok(None);
+        }
+        self.host_io.finish(&self.backend, out_elems).map(Some)
+    }
+}
+
+impl BlockStage for UnifiedWanModel {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        // The camera, audio and face modules of a checkpoint that has them add to the
+        // hidden state from buffers on one device, as controls do.
+        (!self.control_slots.is_empty() || !self.engine.carries_only_hidden_state())
+            .then_some(BlockSplitRefused::Controls)
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.engine.block_device_bytes()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.engine.block_window()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        self.engine.set_block_window(window)
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.engine.block_room_bytes()
+    }
+}
+
 impl DiffusionModel for UnifiedWanModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::Wan
+    }
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        Some(self)
+    }
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        block_split::OneStreamRanks::boxed(self, peers, shape)
     }
     fn managed(&self) -> Option<&dyn ManagedResources> {
         Some(self)

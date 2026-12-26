@@ -35,7 +35,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
+    BlockSpan, BlockStreamer, CarriedBuf, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -2069,6 +2069,7 @@ impl WanEngine {
             w_orig,
             0.0,
             0.0,
+            BlockSpan::whole(),
         )
     }
 
@@ -2112,7 +2113,118 @@ impl WanEngine {
             w_orig,
             y_patch_off,
             x_patch_off,
+            BlockSpan::whole(),
         )
+    }
+
+    /// `forward_device` over this engine's block window, as one stage of a forward split
+    /// over devices (`dinkster_nn::run_block_pipeline`). The first stage embeds `x_dev`;
+    /// a later one takes the hidden state from `span.receive` and does not read `x_dev`.
+    /// All but the last give theirs to `span.hand_on` and write nothing to `out_dev`; the
+    /// last applies the head. Every stage embeds the text and the timestep itself. With
+    /// the default span and no window this is the whole forward.
+    ///
+    /// # Safety
+    ///
+    /// As `forward_device`: the pointers name memory of this engine's backend that is
+    /// valid for the shapes given.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_span_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        b_ctx: usize,
+        s_txt: usize,
+        ctx_fp: u64,
+        clip_fea_bf16_dev: *const c_void,
+        s_clip: usize,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        f_orig: usize,
+        h_orig: usize,
+        w_orig: usize,
+        span: BlockSpan<'_>,
+    ) -> Result<()> {
+        if !self.window_layers.is_empty() {
+            bail!("a forward over a span of blocks does not support context windows");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        self.forward_single_window_device_ext(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            b_ctx,
+            s_txt,
+            ctx_fp,
+            clip_fea_bf16_dev,
+            s_clip,
+            None,
+            out_dev,
+            out_dtype,
+            b,
+            f_orig,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+            span,
+        )
+    }
+
+    /// Limits the blocks this engine places and runs on its device to `window`, for a
+    /// forward whose other blocks run on another device, or lifts the limit with `None`.
+    /// See `BlockStreamer::set_block_window`.
+    pub fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        if window.is_some() {
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
+        self.streamer.set_block_window(window)
+    }
+
+    /// The blocks this engine is limited to, when it is.
+    pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.streamer.block_window()
+    }
+
+    /// Device memory each block takes when it is resident whole.
+    pub fn block_device_bytes(&self) -> Vec<usize> {
+        self.streamer.block_device_bytes()
+    }
+
+    /// Device memory this engine's blocks can take on its device as the device is now.
+    /// See `BlockStreamer::block_room_bytes`.
+    pub fn block_room_bytes(&self) -> usize {
+        self.streamer.block_room_bytes()
+    }
+
+    /// Whether a forward of this engine's checkpoint adds nothing to the hidden state
+    /// but its blocks: the audio and face modules of the checkpoints that have them and
+    /// an active camera add to it from buffers on one device.
+    pub fn carries_only_hidden_state(&self) -> bool {
+        self.s2v_spec.is_none() && self.animate_spec.is_none() && self.active_camera_nhwc_bf16.is_none()
+    }
+
+    /// Only the hidden state crosses between the devices of a block window. What a later
+    /// device would need of its own is refused instead of left out: VACE, control
+    /// residuals and the camera, audio and face modules add to the hidden state from
+    /// buffers on one device, and context windows merge tiles there.
+    fn refuse_what_a_block_window_cannot_carry(&self) -> Result<()> {
+        if !self.vace_schedule_tables.is_empty() || self.modulated_block_ops.iter().any(|ops| !ops.is_empty()) {
+            bail!("a block window does not carry control residuals between devices; detach the controls or run the model on one device");
+        }
+        if !self.carries_only_hidden_state() {
+            bail!("a block window does not carry camera, audio or face conditioning between devices; run the model on one device");
+        }
+        if !self.window_layers.is_empty() {
+            bail!("a block window does not support context windows; run the model on one device");
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2832,7 +2944,17 @@ impl WanEngine {
         w_orig: usize,
         y_patch_off: f32,
         x_patch_off: f32,
+        span: BlockSpan<'_>,
     ) -> Result<()> {
+        let window = self.streamer.block_window();
+        span.blocks(window.clone(), self.num_layers)?;
+        let BlockSpan { receive, hand_on } = span;
+        if window.is_some() {
+            if vace_opt.is_some() {
+                bail!("a block window does not carry VACE context between devices; run the model on one device");
+            }
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
         let (pt, ph, pw) = self.patch_size;
@@ -3025,54 +3147,60 @@ impl WanEngine {
         let stem_base = stem[0];
         let stream = self.backend.compute_stream();
 
-        // 2. Patchify 3D `x_dev` `[B, C_in, F, H, W]` -> `patch_embedding` -> `x_buf` `[B, S_vid, dim]`
-        let in_code = match x_dtype {
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            _ => 0,
-        };
-        dk_patchify_3d_to_bf16(
-            x_dev,
-            s_base.add(off_patch_in) as *mut c_void,
-            b as i32,
-            self.in_dim as i32,
-            f_orig as i32,
-            h_orig as i32,
-            w_orig as i32,
-            pt as i32,
-            ph as i32,
-            pw as i32,
-            in_code,
-            stream,
-        );
-        exec_linear(
-            &self.backend,
-            &self.patch_embedding,
-            stem_base,
-            s_base.add(off_patch_in) as *const c_void,
-            b * s_vid,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            s_base.add(off_x) as *mut c_void,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.patch_emb,
+        // The hidden state a stage hands to the next: the video tokens.
+        let hidden = [CarriedBuf { ptr: s_base.add(off_x) as *mut c_void, bytes: b * s_vid * d * 2 }];
+        if let Some(receive) = receive {
+            receive(&self.backend, &hidden)?;
+        } else {
+            // 2. Patchify 3D `x_dev` `[B, C_in, F, H, W]` -> `patch_embedding` -> `x_buf` `[B, S_vid, dim]`
+            let in_code = match x_dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            dk_patchify_3d_to_bf16(
+                x_dev,
+                s_base.add(off_patch_in) as *mut c_void,
+                b as i32,
+                self.in_dim as i32,
+                f_orig as i32,
+                h_orig as i32,
+                w_orig as i32,
+                pt as i32,
+                ph as i32,
+                pw as i32,
+                in_code,
+                stream,
+            );
+            exec_linear(
+                &self.backend,
+                &self.patch_embedding,
+                stem_base,
                 s_base.add(off_patch_in) as *const c_void,
-                s_base.add(off_x) as *mut c_void,
-                hook_mid_ptr,
-                b,
-                s_vid,
+                b * s_vid,
+                DType::BF16,
+                InputAct::None,
                 std::ptr::null(),
-                false,
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                s_base.add(off_x) as *mut c_void,
+                &lscratch,
             )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.patch_emb,
+                    s_base.add(off_patch_in) as *const c_void,
+                    s_base.add(off_x) as *mut c_void,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
         }
 
         // 2a-ext. Optional `WanCamera` Plucker adapter, `Wan2.2-S2V` `trainable_cond_mask` + `cond_encoder` + `CausalAudioEncoder`, and `WanAnimate` `pose_patch_embedding` + `FaceEncoder`!
@@ -3735,6 +3863,13 @@ impl WanEngine {
 
         if n_vace == 0 && !has_mod_ctrl {
             self.warmed_sigs.insert(sig);
+        }
+
+        if let Some(hand_on) = hand_on {
+            // The next stage copies the hidden state out of the scratch memory, which
+            // stays as it is until `leave_workspace_idle`.
+            self.backend.sync_compute()?;
+            return hand_on(&self.backend, &hidden);
         }
 
         // 5. `head`: `LayerNorm(x) * (1 + head.modulation[1] + e) + (head.modulation[0] + e)` -> `head.head` -> 3D unpatchify!

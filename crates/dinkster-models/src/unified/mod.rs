@@ -157,7 +157,7 @@ impl DiffusionFamilyKind {
     /// Whether the family has a forward over a span of blocks, which a weights split
     /// runs on each device.
     pub fn splits_blocks(self) -> bool {
-        matches!(self, Self::MiniMaxH3 | Self::Flux1)
+        matches!(self, Self::MiniMaxH3 | Self::Flux1 | Self::Wan | Self::QwenImage)
     }
 }
 
@@ -1483,12 +1483,7 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
                 )
             }
             DiffusionFamilyKind::Wan | DiffusionFamilyKind::HunyuanVideo => {
-                let t = if sigma <= 1.0001 {
-                    sigma * 1000.0
-                } else {
-                    sigma
-                };
-                let ts = vec![t; shape.b.max(1)];
+                let ts = vec![thousandfold_timestep(sigma); shape.b.max(1)];
                 self.forward_raw_host_f32(
                     x_f32,
                     shape,
@@ -1549,6 +1544,16 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         _cond: &DiffusionConditioning,
     ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         Ok(None)
+    }
+}
+
+/// The timestep Wan and HunyuanVideo read for `sigma`: a thousandfold, unless the caller
+/// has scaled it already.
+fn thousandfold_timestep(sigma: f32) -> f32 {
+    if sigma <= 1.0001 {
+        sigma * 1000.0
+    } else {
+        sigma
     }
 }
 
