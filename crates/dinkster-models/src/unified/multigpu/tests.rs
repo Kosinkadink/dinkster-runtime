@@ -1507,16 +1507,42 @@ fn a_weights_split_moves_its_cut_when_a_device_refuses_and_runs_on_one_when_none
     assert_eq!(ranks[0].2, [vec![0..4], vec![0..5; 4]].concat());
     assert_eq!(ranks[1].2, vec![5..8; 4]);
 
+    // Ranks at rest come back with the blocks of the cut they are given, not of the one
+    // they held: a later call gives the first device less than its four blocks need.
+    for (strategy, cut) in [("weights:1,1", vec![0, 3, 8]), ("weights", vec![0, 1, 8])] {
+        let mut group = block_group(&[(100, 10), (100, 10)])?;
+        assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
+        group.workgroup.with_ranks(|ranks| {
+            for (rank, device) in ranks.iter_mut().zip([40, 100]) {
+                let model: &mut dyn std::any::Any = &mut *rank.model;
+                let blocks = model.downcast_mut::<Rank>().unwrap().blocks.as_mut().unwrap();
+                (blocks.parked, blocks.device) = (true, device);
+            }
+            Ok(())
+        })?;
+        let (split, told, ranges) = block_sample(&mut group, strategy, &[]);
+        assert_eq!(split?, whole, "{strategy}");
+        assert_eq!((told, ranges), (reported(2, "weights", ""), Some(cut)), "{strategy}");
+    }
+
     // No cut leaves both devices their blocks beside a pass. A preference runs on the
     // first rank and reports that; the other rank leaves its device.
     let mut tight = block_group(&[(1000, 0), (40, 35)])?;
     let (single, told, ranges) = block_sample(&mut tight, "weights", &[]);
     assert_eq!(single?, whole);
-    let refused = BlockSplitRefused::Memory { stage: 1 }.to_string();
+    let refused = BlockSplitRefused::Memory { stage: Some(1) }.to_string();
     assert_eq!((told, ranges), (reported(1, "single", &refused), None));
     let ranks = block_ranks_of(&mut tight);
     assert_eq!((ranks[0].0.clone(), ranks[0].1), (None, false));
     assert_eq!((ranks[1].0.clone(), ranks[1].1, ranks[1].2.len()), (None, true, 0));
+
+    // Devices whose room together is less than the blocks are refused nothing: no cut is
+    // tried, and the reason names no device.
+    let mut short = block_group(&[(40, 0), (30, 0)])?;
+    let (single, told, _) = block_sample(&mut short, "weights", &[]);
+    assert_eq!(single?, whole);
+    let unplaced = BlockSplitRefused::Memory { stage: None }.to_string();
+    assert_eq!(told, reported(1, "single", &unplaced));
 
     // A required split and an exact count fail instead, and report nothing.
     for strategy in ["require:weights", "exact:2:weights", "weights:1,1"] {

@@ -439,9 +439,11 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 /// hold the model. `access` says whether one offered device can read another's memory
 /// directly.
 ///
-/// Sequence splits run only on request. Otherwise active windows are shared out first,
-/// then the two predictions of CFG. An unavailable preference falls back in that
-/// order. A required split fails instead, including when peer setup fails at dispatch.
+/// Sequence and weights splits run only on request. A weights split takes every device
+/// that was granted memory, in the order offered, which is its stage order. Otherwise
+/// active windows are shared out first, then the two predictions of CFG. An unavailable
+/// preference falls back in that order. A required split fails instead, including when
+/// peer setup fails at dispatch.
 pub fn select_ranks(
     request: &RankRequest<'_>,
     offered: usize,

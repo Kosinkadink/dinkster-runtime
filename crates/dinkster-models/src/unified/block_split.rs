@@ -28,8 +28,9 @@ pub enum BlockSplitRefused {
     /// The blocks are not in a weight arena over one host copy.
     Backing,
     /// No cut leaves every device its blocks whole beside what a pass needs. `stage` is
-    /// the device, by its place among the stages, that was last refused memory.
-    Memory { stage: usize },
+    /// the device, by its place among the stages, that was last refused memory, if one
+    /// was: none is when the devices' room together is less than the blocks.
+    Memory { stage: Option<usize> },
 }
 
 impl std::fmt::Display for BlockSplitRefused {
@@ -48,7 +49,10 @@ impl std::fmt::Display for BlockSplitRefused {
                 write!(f, "a weights split does not support guidance perturbations")
             }
             Self::Backing => write!(f, "the model's weights are not held for a weights split"),
-            Self::Memory { stage } => write!(
+            Self::Memory { stage: None } => {
+                write!(f, "the GPUs' memory cannot hold the model's weights split among them")
+            }
+            Self::Memory { stage: Some(stage) } => write!(
                 f,
                 "the GPUs' memory cannot hold the model's weights split among them (GPU at place {stage} was refused)"
             ),
@@ -178,6 +182,24 @@ fn because(refused: anyhow::Error, cause: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// Under `DK_ARENA_TRACE=1`, prints a line for each cut a split places and each refusal
+/// that moves one.
+fn trace(line: impl FnOnce() -> String) {
+    if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
+        eprintln!("[weights] {}", line());
+    }
+}
+
+/// `stop`, which ends a sample for a refusal of its split, followed by what the device
+/// said when `refused` reports it.
+fn with_device_error(stop: anyhow::Error, refused: &anyhow::Error) -> anyhow::Error {
+    let device: Vec<String> = refused.chain().skip(1).map(ToString::to_string).collect();
+    match device.is_empty() {
+        true => stop,
+        false => anyhow::Error::msg(device.join(": ")).context(format!("{stop:#}")),
+    }
+}
+
 /// What a block split is asked to run and whom it tells what ran.
 pub(super) struct BlockRun<'a> {
     /// Relative shares of the block bytes for the stages in order, or none to share
@@ -206,7 +228,7 @@ pub(super) struct BlockSplit<'a> {
     /// A pass's working memory is not known before one has run.
     beside: usize,
     /// The stage that was last refused memory.
-    refused: usize,
+    refused: Option<usize>,
     bounds: Vec<usize>,
 }
 
@@ -241,7 +263,7 @@ impl<'a> BlockSplit<'a> {
             shares,
             cap: vec![usize::MAX; stages],
             beside: 0,
-            refused: 0,
+            refused: None,
             bounds: Vec::new(),
         })
     }
@@ -277,6 +299,15 @@ impl<'a> BlockSplit<'a> {
         &self.bounds
     }
 
+    /// Tells the stages after the first, which the sample has not prepared, its
+    /// schedule, once they are on their devices.
+    fn begin_sample(&mut self, sigmas: &[f32], substeps: &[f32]) {
+        for s in 1..self.backends.len() {
+            self.backends[s].bind_thread();
+            self.ranks.model(s).set_active_sample_sigmas(sigmas, substeps);
+        }
+    }
+
     fn window_bytes(&self, stage: usize) -> usize {
         self.block_bytes[self.bounds[stage]..self.bounds[stage + 1]].iter().sum()
     }
@@ -291,7 +322,11 @@ impl<'a> BlockSplit<'a> {
         // At least one block leaves the stage, whatever the device says it has.
         let less = self.window_bytes(stage).saturating_sub(1);
         self.cap[stage] = self.cap[stage].min(less).min(fits.unwrap_or(usize::MAX));
-        self.refused = stage;
+        self.refused = Some(stage);
+        trace(|| {
+            let (cap, beside) = (self.cap[stage] >> 20, self.beside >> 20);
+            format!("stage {stage} was refused memory for blocks {:?} and may hold {cap} MiB of blocks, with {beside} MiB held beside blocks: {error:#}", self.bounds[stage]..self.bounds[stage + 1])
+        });
         Ok(error)
     }
 
@@ -306,16 +341,17 @@ impl<'a> BlockSplit<'a> {
                 let model = self.ranks.model(s);
                 let parked = model.is_parked();
                 let stage = model.block_stage().context("A rank of a weights split lost its blocks")?;
-                if parked && stage.block_window().is_none() {
-                    // A parked model places every block it has room for when it returns.
-                    // One block stands in until the cut is known, so that the device
-                    // shows what the model holds beside its blocks.
+                if parked {
+                    // A parked model places every block of its window when it returns:
+                    // all of them without one, or those of an earlier cut. One block
+                    // stands in until this cut is known, so that the device shows what
+                    // the model holds beside its blocks.
                     stage.set_block_window(Some(s..s + 1))?;
                 }
                 if parked {
                     // Not even the weights every stage holds and one block fit.
                     model.resume_on_gpu(0).map_err(|error| match refuses_memory(&error) {
-                        true => error.context(BlockSplitRefused::Memory { stage: s }),
+                        true => error.context(BlockSplitRefused::Memory { stage: Some(s) }),
                         false => error,
                     })?;
                 }
@@ -333,9 +369,17 @@ impl<'a> BlockSplit<'a> {
             let Some(bounds) =
                 plan_block_cut(&self.block_bytes, &room, self.shares.as_deref(), previous)
             else {
+                trace(|| {
+                    let room: Vec<usize> = room.iter().map(|bytes| bytes >> 20).collect();
+                    format!("no cut for room of {room:?} MiB and shares {:?}", self.shares)
+                });
                 return Err(BlockSplitRefused::Memory { stage: self.refused }.into());
             };
             self.bounds = bounds;
+            trace(|| {
+                let room: Vec<usize> = room.iter().map(|bytes| bytes >> 20).collect();
+                format!("cut {:?} for room of {room:?} MiB and shares {:?}", self.bounds, self.shares)
+            });
             match self.place() {
                 Ok(()) => return Ok(()),
                 Err((stage, error)) => {
@@ -516,11 +560,6 @@ pub(super) fn block_velocity<'a>(
             predict_on_one_rank(model, primary, secondary, sigma, max_sigma, shape, aud_t, cond)
         }));
     }
-    for peer in peers.iter_mut() {
-        peer.backend().bind_thread();
-        peer.set_active_sample_sigmas(sigmas, substeps);
-    }
-    model.backend().bind_thread();
     enum Runs<'a> {
         Split(BlockSplit<'a>),
         Whole(Box<dyn BlockRanks + 'a>),
@@ -528,12 +567,15 @@ pub(super) fn block_velocity<'a>(
     }
     let mut split = BlockSplit::new(model.block_ranks(peers, shape, aud_t)?, shares)?;
     let mut runs = match split.start(keep) {
-        Ok(()) => Runs::Split(split),
+        Ok(()) => {
+            split.begin_sample(sigmas, substeps);
+            Runs::Split(split)
+        }
         Err(error) => {
             let Some(&refused) = error.downcast_ref::<BlockSplitRefused>() else {
                 return Err(error);
             };
-            settled(Err(refused)).map_err(|stop| stop.context(format!("{error:#}")))?;
+            settled(Err(refused)).map_err(|stop| with_device_error(stop, &error))?;
             Runs::Whole(split.abandon()?)
         }
     };
@@ -554,7 +596,7 @@ pub(super) fn block_velocity<'a>(
                     let Some(&refused) = error.downcast_ref::<BlockSplitRefused>() else {
                         return Err(error);
                     };
-                    settled(Err(refused)).map_err(|stop| stop.context(format!("{error:#}")))?;
+                    settled(Err(refused)).map_err(|stop| with_device_error(stop, &error))?;
                     let Runs::Split(split) = std::mem::replace(&mut runs, Runs::Stopped) else {
                         unreachable!()
                     };
