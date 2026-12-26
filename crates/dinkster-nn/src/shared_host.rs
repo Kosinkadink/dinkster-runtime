@@ -1671,7 +1671,7 @@ impl SharedHostWeights {
         keep: Keep,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
-        self.staged_slices_in(i, from, to, staging, keep, false, upload)
+        self.staged_slices_in(i, from, to, staging, keep, None, upload)
     }
 
     /// `staged_slices` through a staging buffer that is page-locked for the device, as far
@@ -1686,12 +1686,19 @@ impl SharedHostWeights {
     /// keeps movable, and it reclaims file cache to move them to: 2 to 4 GiB of 11 GiB
     /// moved and 6 to 12 GiB of file cache went when a model's host copies were locked
     /// after they were read, on Linux 7.0 with 47 GiB.
+    ///
+    /// With `room`, a buffer made here has at least that many bytes and is read into for
+    /// every block that fits it, where a buffer is otherwise made again for a block of
+    /// another size. A caller that reads blocks while the device computes gives the size
+    /// of its largest block: letting go of a page-locked buffer waits for all the device
+    /// has queued.
     pub(crate) fn staged_slices_page_locked(
         &self, i: usize, from: usize, to: usize,
         staging: &StagingCache,
         keep: Keep,
+        room: usize,
     ) -> Result<Vec<HostSliceHandle>> {
-        self.staged_slices_in(i, from, to, staging, keep, true, None)
+        self.staged_slices_in(i, from, to, staging, keep, Some(room), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1699,7 +1706,7 @@ impl SharedHostWeights {
         &self, i: usize, from: usize, to: usize,
         staging: &StagingCache,
         keep: Keep,
-        page_locked: bool,
+        page_locked: Option<usize>,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
@@ -1737,11 +1744,16 @@ impl SharedHostWeights {
             }
             None => (None, Vec::new(), None),
         };
-        let (mut tmp, have) = match previous {
-            Some(buf) if buf.as_slice().len() == cap.max(4096) => (buf, have),
-            _ => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
+        let room = page_locked.unwrap_or(0);
+        let fits = |buf: &AccountedHostBuffer| {
+            let len = buf.as_slice().len();
+            len == cap.max(4096) || (room > 0 && len >= cap)
         };
-        if page_locked && !tmp.is_registered() {
+        let (mut tmp, have) = match previous {
+            Some(buf) if fits(&buf) => (buf, have),
+            _ => (AccountedHostBuffer::for_repack(cap.max(room))?, Vec::new()),
+        };
+        if page_locked.is_some() && !tmp.is_registered() {
             self.try_register_with_tier1(tmp.inner());
         }
         let source = match source {
@@ -5477,13 +5489,18 @@ mod tests {
 
     /// A model placed for a pass on an execution context is read as the pass asks for its
     /// blocks: when a block's work is queued the checkpoint has given that block and the
-    /// ones before it, and nothing of the ones after. No block counts as resident until
-    /// the pass has asked for the last. A pass that is cancelled leaves the blocks it did
-    /// not reach to the next pass, which reads those and no others, and a pass that asks
-    /// for each block itself reads them the same way. A model taken off the device, or
+    /// ones before it, and of the ones after at most the next, which is read into a host
+    /// buffer meanwhile where a pass reads one block ahead. No block counts as resident
+    /// until the pass has asked for the last. A pass that is cancelled leaves the blocks
+    /// it did not reach to the next pass, the one read ahead among them, which reads those
+    /// and no others, and a pass that asks for each block itself reads them the same way.
+    /// A model taken off the device, or
     /// asked for memory, with blocks still to read leaves whole and is copied nowhere;
     /// the pass after that reads every block again. Every pass finds the bytes of the
-    /// checkpoint in every block, also where part of each block is streamed.
+    /// checkpoint in every block, also where part of each block is streamed, and in
+    /// whatever order it asks for the blocks. A block is read ahead only while the pool
+    /// has room for a second staging buffer, and no buffer outlasts the pass, however it
+    /// ended. Blocks of several sizes are read through two buffers made for the largest.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_pass_reads_the_blocks_of_a_model_placed_for_it_as_it_asks_for_them() {
@@ -5569,13 +5586,35 @@ mod tests {
             let ptrs = (0..blocks).filter(|&i| model.resident_block_ptr(i).is_some()).count();
             (model.num_resident(), ptrs, model.is_parked())
         };
+        // The blocks read beyond those a pass has asked for: the next one, where a pass
+        // reads one block ahead. A pass that stops drops it, and the next reads it again.
+        let ahead = usize::from(!cfg!(windows));
+        // Whether, as each block's work was queued, the checkpoint had given the blocks
+        // of `asked` and at most the one read ahead.
+        let given = |seen: &[usize], asked: &[usize]| {
+            seen.len() == asked.len()
+                && seen.iter().zip(asked).all(|(&bytes, &blocks)| {
+                    (blocks * len..=(blocks + ahead) * len).contains(&bytes)
+                })
+        };
 
         // Each block is read when it is asked for, and all are resident after the last.
+        let pool = HostRamPool::global();
+        let host_held = pool.held_bytes();
+        pool.reset_stats();
         let mut seen = Vec::new();
         let whole = pass(&model, &mut ctx, &mut |_| seen.push((copied(), resident(&model)))).unwrap();
-        let mut expected: Vec<_> = (1..blocks).map(|read| (read * len, (0, 0, false))).collect();
-        expected.push((weights, (blocks, blocks, false)));
-        assert_eq!((whole, seen), (false, expected));
+        let most = pool.stats().peak_held_host_bytes - host_held;
+        assert!(
+            (1 + ahead) * len <= most && most < (2 + ahead) * len,
+            "{most} bytes held for the staging buffers of {len}"
+        );
+        assert_eq!(pool.held_bytes(), host_held);
+        let (read, held): (Vec<_>, Vec<_>) = seen.into_iter().unzip();
+        let mut expected = vec![(0, 0, false); blocks - 1];
+        expected.push((blocks, blocks, false));
+        assert_eq!((whole, held, read[blocks - 1]), (false, expected, weights));
+        assert!(given(&read, &[1, 2, 3, 4, 5, 6]), "{read:?}");
         assert_eq!((model.mapped_vmm_bytes(), model.held_checkpoint_bytes()), (weights, 0));
         assert_eq!((pass(&model, &mut ctx, &mut |_| ()).unwrap(), copied()), (true, weights));
 
@@ -5584,19 +5623,35 @@ mod tests {
         model.park_to_pinned_host().unwrap();
         let start = copied();
         cancelled_at(&model, &mut ctx, 2);
-        assert_eq!((copied() - start, resident(&model)), (3 * len, (0, 0, false)));
+        assert_eq!((copied() - start, resident(&model)), ((3 + ahead) * len, (0, 0, false)));
+        assert_eq!(pool.held_bytes(), host_held);
+        let mut seen = Vec::new();
+        assert!(!pass(&model, &mut ctx, &mut |_| seen.push(copied() - start)).unwrap());
+        let before = 3 + ahead;
+        assert!(given(&seen[..3], &[before; 3]) && given(&seen[3..], &[before + 1, before + 2, before + 3]), "{seen:?}");
+        assert_eq!((seen[2], copied() - start, resident(&model)), (before * len, weights + ahead * len, (blocks, blocks, false)));
+
+        // With room in the pool for less than a second staging buffer, no block is read
+        // ahead, and one buffer is held at a time.
+        model.park_to_pinned_host().unwrap();
+        pool.set_explicit_cap_bytes(Some(pool.held_bytes() + pool.required_bytes() + len - 1));
+        let start = copied();
+        pool.reset_stats();
         let mut seen = Vec::new();
         assert!(!pass(&model, &mut ctx, &mut |_| seen.push((copied() - start) / len)).unwrap());
-        assert_eq!((seen, copied() - start, resident(&model)), (vec![3, 3, 3, 4, 5, 6], weights, (blocks, blocks, false)));
+        let most = pool.stats().peak_held_host_bytes - host_held;
+        assert!(most < 2 * len, "{most} bytes held where one staging buffer of {len} fits");
+        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6]);
+        pool.set_explicit_cap_bytes(None);
 
         // The same, and a pass that asks for each block itself reads the rest.
         model.park_to_pinned_host().unwrap();
         let start = copied();
         cancelled_at(&model, &mut ctx, 0);
-        assert_eq!((copied() - start, resident(&model)), (len, (0, 0, false)));
+        assert_eq!((copied() - start, resident(&model)), ((1 + ahead) * len, (0, 0, false)));
         let read = read_back_all_blocks(&be, &mut model, len).unwrap();
         assert!(read.concat() == packed, "a block read back wrong");
-        assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+        assert_eq!((copied() - start, resident(&model)), (weights + ahead * len, (blocks, blocks, false)));
 
         // Taken off the device with blocks still to read: nothing is copied to the host.
         model.park_to_pinned_host().unwrap();
@@ -5672,8 +5727,9 @@ mod tests {
             model.park_to_pinned_host().unwrap();
             let start = copied();
             let mut seen = Vec::new();
-            called_back(&mut model, windows, &mut |_| seen.push((copied() - start) / len)).unwrap();
-            assert_eq!((seen, resident(&model)), (vec![1, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+            called_back(&mut model, windows, &mut |_| seen.push(copied() - start)).unwrap();
+            assert!(given(&seen, &[1, 2, 3, 4, 5, 6]), "{seen:?}");
+            assert_eq!((seen[blocks - 1], resident(&model)), (weights, (blocks, blocks, false)));
             assert!(!model.streams_weights());
             called_back(&mut model, windows, &mut |_| ()).unwrap();
             assert_eq!(copied() - start, weights);
@@ -5689,11 +5745,14 @@ mod tests {
             be.clear_cancel();
             assert!(stopped.is_err());
             be.sync_all().unwrap();
-            assert_eq!((copied() - start, resident(&model)), (2 * len, (0, 0, false)));
+            assert_eq!((copied() - start, resident(&model)), ((2 + ahead) * len, (0, 0, false)));
             assert!(!model.streams_weights());
             let mut seen = Vec::new();
-            called_back(&mut model, windows, &mut |_| seen.push((copied() - start) / len)).unwrap();
-            assert_eq!((seen, resident(&model)), (vec![2, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+            called_back(&mut model, windows, &mut |_| seen.push(copied() - start)).unwrap();
+            let before = 2 + ahead;
+            assert!(given(&seen[..2], &[before; 2]), "{seen:?}");
+            assert!(given(&seen[2..], &[before + 1, before + 2, before + 3, before + 4]), "{seen:?}");
+            assert_eq!((seen[blocks - 1], resident(&model)), (weights + ahead * len, (blocks, blocks, false)));
         }
 
         // So does a pass that asks for each block itself.
@@ -5703,14 +5762,29 @@ mod tests {
         let seen: Vec<usize> = (0..blocks)
             .map(|i| {
                 asked.block(i).unwrap();
-                (copied() - start) / len
+                copied() - start
             })
             .collect();
         asked.finish().unwrap();
         be.sync_all().unwrap();
-        assert_eq!((seen, resident(&model)), (vec![1, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+        assert!(given(&seen, &[1, 2, 3, 4, 5, 6]), "{seen:?}");
+        assert_eq!((seen[blocks - 1], resident(&model)), (weights, (blocks, blocks, false)));
         assert!(read_back_all_blocks(&be, &mut model, len).unwrap().concat() == packed);
         assert_eq!(copied() - start, weights);
+
+        // Asked for in another order, each block is read when it is asked for: the block
+        // read ahead is dropped whenever another one is asked for first.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        let mut asked = model.begin_pass().unwrap();
+        for i in [0, 3, 1, 2, 5, 4] {
+            asked.block(i).unwrap();
+        }
+        asked.finish().unwrap();
+        be.sync_all().unwrap();
+        assert_eq!((copied() - start, resident(&model)), (weights + 3 * ahead * len, (blocks, blocks, false)));
+        assert!(read_back_all_blocks(&be, &mut model, len).unwrap().concat() == packed);
+        assert_eq!(pool.held_bytes(), host_held);
         drop(model);
 
         // With room for four of the six blocks beside the workspace, part of the model is
@@ -5723,6 +5797,34 @@ mod tests {
         assert!(seen[0] < 3 * len, "{} MiB were read before the first block ran", seen[0] / mib);
         assert!(model.num_resident() < blocks);
         assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+        drop(model);
+
+        // Blocks of several sizes: where a pass reads ahead, both buffers are made for
+        // the largest block, and every block is read through them.
+        be.set_budget_bytes(base + weights + 2 * workspace);
+        let sizes = [len / 2, len, len / 4, len, len / 2, len];
+        let mut model = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.first_pass.sizes", &sizes, workspace, move |st, i, sw| {
+                sw.push_aligned(&st.bytes(&format!("blk.{i}.raw"))?[..sizes[i]]);
+                Ok(())
+            },
+        ).unwrap().1;
+        let host_held = pool.held_bytes();
+        pool.reset_stats();
+        let mut asked = model.begin_pass().unwrap();
+        for (i, &size) in sizes.iter().enumerate() {
+            let mut bytes = vec![0u8; size];
+            unsafe { be.d2h_copy_sync(&mut bytes, asked.block(i).unwrap()).unwrap() };
+            assert!(bytes == packed[i * len..i * len + size], "block {i} read back wrong");
+        }
+        asked.finish().unwrap();
+        be.sync_all().unwrap();
+        let most = pool.stats().peak_held_host_bytes - host_held;
+        assert!(
+            (1 + ahead) * len <= most && most < (2 + ahead) * len,
+            "{most} bytes held for the staging buffers of {len}"
+        );
+        assert_eq!((pool.held_bytes(), resident(&model).0), (host_held, blocks));
         drop((model, watch, ctx));
         be.set_budget_bytes(budget);
         std::fs::remove_file(&ckpt).unwrap();
