@@ -188,6 +188,12 @@ fn page_runs(kept: &[bool], which: bool) -> impl Iterator<Item = (usize, usize)>
 static RING_PAGES_MAPPED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Has the next wait for the device to read staged blocks (`device_has_read_staged`)
+/// fail. A test that sets it holds the device guard.
+#[cfg(test)]
+pub(crate) static DEVICE_WAIT_FAILS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 pub(crate) fn ring_pages_mapped_in_tests() -> usize {
     RING_PAGES_MAPPED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1290,7 +1296,8 @@ impl WeightArena {
     ///
     /// Otherwise each block is read into the arena's one staging buffer once the block
     /// before it has been copied:
-    /// - without that room, so that reading ahead takes no host memory from anything else;
+    /// - without that room, so that reading ahead takes no host memory from anything else,
+    ///   and from the block on for which the system had no memory for one of the buffers;
     /// - when a block may leave its buffer on the host as its copy, because a host copy is
     ///   page-locked only once a pass streams it again, and a page-locked staging buffer
     ///   would lock it at the load;
@@ -1333,14 +1340,20 @@ impl WeightArena {
         };
         let read = &read;
         let device_has_read = || self.device_has_read_staged();
-        let loaded = std::thread::scope(|scope| -> Result<()> {
+        // The first of the loads the system gave no page-locked buffer for, if any.
+        let loaded = std::thread::scope(|scope| -> Result<Option<usize>> {
             let mut next = Some(scope.spawn(move || read(0)));
             for (k, &(i, from, ..)) in reads.iter().enumerate() {
-                let pieces = next
+                let block = next
                     .take()
                     .unwrap()
                     .join()
-                    .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))??;
+                    .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))?;
+                let pieces = match block {
+                    Ok(pieces) => pieces,
+                    Err(error) if error.is::<NoPageLockedStaging>() => return Ok(Some(k)),
+                    Err(error) => return Err(error),
+                };
                 self.backend.check_cancelled()?;
                 if k + 1 < reads.len() {
                     // The next block goes into the buffer the block before this one was
@@ -1356,10 +1369,21 @@ impl WeightArena {
                     Ok(())
                 })?;
             }
-            Ok(())
+            Ok(None)
         });
         // The buffers go only once the device has read them, however the loads went.
-        loaded.and(device_has_read())
+        let waited = device_has_read();
+        let refused = loaded.and_then(|refused| waited.map(|()| refused))?;
+        drop(caches);
+        // The pool had room for the two buffers and the system then gave none for one of
+        // them, before anything of its block was read. They are a gain and not a need:
+        // that block and those after it are read through the arena's one buffer. Every
+        // other failure of a read is the placement's.
+        for &(i, from, to) in &grown[refused.unwrap_or(grown.len())..] {
+            self.backend.check_cancelled()?;
+            self.load_on_stream(i, from, to, stream, true)?;
+        }
+        Ok(())
     }
 
     /// Whether bytes of block `i` up to `to` leave no copy on the host when they are read
@@ -1375,6 +1399,10 @@ impl WeightArena {
     /// Waits until the device has read the page-locked staging buffers copies were queued
     /// from, which are then free to be read into again or dropped.
     fn device_has_read_staged(&self) -> Result<()> {
+        #[cfg(test)]
+        if DEVICE_WAIT_FAILS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            bail!("the wait for the device failed for a test");
+        }
         if !self.host.release_sources_run_on(&self.backend) {
             bail!("the device could not be waited for to read a staged weight block");
         }
@@ -2407,6 +2435,8 @@ impl WeightArena {
             // buffer, as are the rest for this pass. Every other failure of the read is
             // the pass's.
             Err(error) if error.is::<NoPageLockedStaging>() => {
+                // The buffers go once the device has read what was queued from them.
+                self.device_has_read_staged()?;
                 self.end_read_ahead();
                 self.read_ahead_refused = true;
                 return self.load_from_host(i, 0, self.prefix[i]);

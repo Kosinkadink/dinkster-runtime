@@ -1793,6 +1793,10 @@ impl SharedHostWeights {
         if page_locked.is_some() && !tmp.is_registered() {
             self.try_register_with_tier1(tmp.inner());
         }
+        #[cfg(test)]
+        if page_locked.is_some() && tests::PAGE_LOCKED_READ_FAILS.swap(false, Ordering::Relaxed) {
+            bail!("the read into a page-locked staging buffer failed for a test");
+        }
         let source = match source {
             Some(open) => {
                 open.verify()?;
@@ -2621,6 +2625,10 @@ mod tests {
     /// they are made; `usize::MAX` for all that are asked for. A test that sets it holds
     /// the device guard.
     static PAGE_LOCKED_STAGING_LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// Has the next read into a page-locked staging buffer fail once the buffer is made.
+    pub(super) static PAGE_LOCKED_READ_FAILS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     /// Whether the system has memory for one more page-locked staging buffer.
     pub(super) fn gives_page_locked_staging() -> bool {
@@ -5554,7 +5562,9 @@ mod tests {
     /// checkpoint in every block, also where part of each block is streamed, and in
     /// whatever order it asks for the blocks. A block is read ahead only while the pool
     /// has room for a second staging buffer, and no buffer outlasts the pass, however it
-    /// ended. Blocks of several sizes are read through two buffers made for the largest.
+    /// ended. When the system has no memory for a buffer to read ahead into, the pass
+    /// reads on through one buffer; a read or a wait for the device that fails stops it.
+    /// Blocks of several sizes are read through two buffers made for the largest.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_pass_reads_the_blocks_of_a_model_placed_for_it_as_it_asks_for_them() {
@@ -5699,7 +5709,9 @@ mod tests {
         pool.set_explicit_cap_bytes(None);
 
         // With no memory for a buffer to read ahead into when it is to be made, the first
-        // or the second, the pass reads the blocks still to read through the buffer it has.
+        // or the second, the pass lets go of the one it has and reads the blocks still to
+        // read through one ordinary buffer: one buffer is held at a time, and each block
+        // is read once.
         for given in [0, 1] {
             model.park_to_pinned_host().unwrap();
             let start = copied();
@@ -5709,9 +5721,33 @@ mod tests {
             let left = PAGE_LOCKED_STAGING_LEFT.swap(usize::MAX, Ordering::Relaxed);
             assert!(!whole.unwrap() && (ahead == 0 || left == 0), "{left} of {given} buffers left");
             let most = pool.stats().peak_held_host_bytes - host_held;
-            assert!(most < (2 + given) * len, "{most} bytes held with {given} buffers to read ahead into");
+            assert!(most < 2 * len, "{most} bytes held with {given} buffers to read ahead into");
             assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
             assert_eq!(pool.held_bytes(), host_held);
+        }
+        // Nothing else that fails is passed over so, though the read after it would
+        // succeed: not a failed read into a buffer that was made, and not a failed wait
+        // for the device to read the buffers the pass lets go of. The next pass reads
+        // what the stopped one left.
+        if ahead == 1 {
+            let failed = |pass: Result<bool>| format!("{:#}", pass.unwrap_err());
+            model.park_to_pinned_host().unwrap();
+            let start = copied();
+            PAGE_LOCKED_READ_FAILS.store(true, Ordering::Relaxed);
+            let stopped = failed(pass(&model, &mut ctx, &mut |_| ()));
+            assert!(stopped.contains("failed for a test") && !PAGE_LOCKED_READ_FAILS.load(Ordering::Relaxed), "{stopped}");
+            ctx.backend().sync_all().unwrap();
+            assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+            assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+            model.park_to_pinned_host().unwrap();
+            PAGE_LOCKED_STAGING_LEFT.store(0, Ordering::Relaxed);
+            crate::weight_arena::DEVICE_WAIT_FAILS.store(true, Ordering::Relaxed);
+            let stopped = failed(pass(&model, &mut ctx, &mut |_| ()));
+            PAGE_LOCKED_STAGING_LEFT.store(usize::MAX, Ordering::Relaxed);
+            assert!(stopped.contains("wait for the device failed for a test"), "{stopped}");
+            ctx.backend().sync_all().unwrap();
+            assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+            assert_eq!((resident(&model), pool.held_bytes()), ((blocks, blocks, false), host_held));
         }
 
         // Cancelled at the first block: a pass that asks for each block itself reads the rest.
@@ -5903,8 +5939,10 @@ mod tests {
 
     /// A model that returns to the device from its checkpoint reads the next block while
     /// the device copies the current one, through a second staging buffer, only while the
-    /// pool has room for that buffer. With less room it holds one staging buffer at a time.
-    /// Either way every block is on the device as the checkpoint has it, read once.
+    /// pool has room for that buffer. With less room it holds one staging buffer at a time,
+    /// as it does from the block on for which the system has no memory for one of the two.
+    /// Either way every block is on the device as the checkpoint has it, read once. A read
+    /// or a wait for the device that fails stops the return, and the next one succeeds.
     #[cfg(not(windows))]
     #[test]
     fn a_model_returning_from_its_checkpoint_reads_ahead_only_while_the_pool_has_room() {
@@ -5957,6 +5995,34 @@ mod tests {
         assert_eq!(read, blocks * len);
         assert!(most < 2 * len, "{most} bytes held where one staging buffer of {len} fits");
         pool.set_explicit_cap_bytes(None);
+        // With no memory for the first or the second of the two buffers when it is to be
+        // made, the blocks from that one on are read through one ordinary buffer, once
+        // the device has read the buffer that was made and it is let go of.
+        for given in [0, 1] {
+            PAGE_LOCKED_STAGING_LEFT.store(given, Ordering::Relaxed);
+            let (read, most) = comes_back(&mut model);
+            let left = PAGE_LOCKED_STAGING_LEFT.swap(usize::MAX, Ordering::Relaxed);
+            assert_eq!((read, left), (blocks * len, 0), "with {given} buffers");
+            assert!(most < 2 * len, "{most} bytes held with {given} of two staging buffers");
+        }
+        // Nothing else that fails is passed over so, though the read after it would
+        // succeed: not a failed read into a buffer that was made, and not a failed wait
+        // for the device. The model stays off the device and comes back the next time.
+        let fails = |model: &mut BlockStreamer| {
+            model.park_to_pinned_host().unwrap();
+            let failed = format!("{:#}", model.resume_from_pinned_host(0).unwrap_err());
+            assert_eq!((model.is_parked(), model.num_resident()), (true, 0), "{failed}");
+            failed
+        };
+        PAGE_LOCKED_READ_FAILS.store(true, Ordering::Relaxed);
+        let failed = fails(&mut model);
+        assert!(failed.contains("failed for a test") && !PAGE_LOCKED_READ_FAILS.load(Ordering::Relaxed), "{failed}");
+        PAGE_LOCKED_STAGING_LEFT.store(0, Ordering::Relaxed);
+        crate::weight_arena::DEVICE_WAIT_FAILS.store(true, Ordering::Relaxed);
+        let failed = fails(&mut model);
+        PAGE_LOCKED_STAGING_LEFT.store(usize::MAX, Ordering::Relaxed);
+        assert!(failed.contains("wait for the device failed for a test"), "{failed}");
+        assert_eq!(comes_back(&mut model).0, blocks * len);
         drop((model, host, watch));
         remove_ckpt(&ckpt);
     }
