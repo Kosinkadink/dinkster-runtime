@@ -527,6 +527,7 @@ pub unsafe extern "C" fn dk_host_admit(
     factor_count: usize,
     out: &mut [usize; 2],
 ) -> *mut DkHostAdmission {
+    let _span = dinkster_hal::span_trace::call("dk_host_admit");
     let result = cstr_to_str(spec)
         .and_then(|json| Ok(serde_json::from_str::<AdmissionSpec>(json)?))
         .and_then(|spec| admit(&spec, live_owners(owners, count), live_owners(factors, factor_count)));
@@ -557,6 +558,7 @@ pub unsafe extern "C" fn dk_host_admission_loaded(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_admission_release(admission: *mut DkHostAdmission) {
+    let _span = dinkster_hal::span_trace::call("dk_host_admission_release");
     if !admission.is_null() {
         drop(Box::from_raw(admission));
     }
@@ -569,6 +571,7 @@ pub unsafe extern "C" fn dk_host_admission_release(admission: *mut DkHostAdmissi
 /// (`HostDemand::staging`). Returns `0`, or `-1` with the error set.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_demand(spec: *const c_char, out: &mut [usize; 8]) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_host_demand");
     let result = cstr_to_str(spec)
         .and_then(|json| Ok(serde_json::from_str::<AdmissionSpec>(json)?))
         .and_then(|spec| demand_of(&spec));

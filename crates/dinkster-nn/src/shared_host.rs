@@ -268,6 +268,7 @@ impl StagedSource {
         sw: &mut SliceBlobWriter<'_>,
     ) -> Result<()> {
         sw.reads_from(self.mapped(), self.file.as_ref().is_some_and(is_read_again));
+        let _timed = dinkster_hal::span_trace::begin(dinkster_hal::span_trace::Meter::Pack);
         match (self.repacker.as_ref(), &self.file, packed) {
             (HostRepacker::Checkpoint(_), Some(file), Some(packed)) => packed.pack(file, sw),
             (HostRepacker::Checkpoint(rep), Some(file), None) => (rep.repack_fn)(file, i, sw),
@@ -1065,6 +1066,16 @@ impl SharedHostWeights {
         slot.note_pack(trace);
         if slot.packed.is_none() {
             slot.packed = Some(Arc::new(packed));
+        }
+    }
+
+    /// The file name of the checkpoint the blocks are packed from, for a trace.
+    pub(crate) fn source_file_name(&self) -> Option<String> {
+        match self.repacker.read().unwrap().as_deref()? {
+            HostRepacker::Checkpoint(rep) => {
+                Some(rep.stamp.canonical_path.file_name()?.to_string_lossy().into_owned())
+            }
+            HostRepacker::Adapter(_) => None,
         }
     }
 

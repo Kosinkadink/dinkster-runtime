@@ -860,10 +860,26 @@ mod cuda_ffi {
     unsafe fn w_host_huge(b: usize, p: *mut *mut c_void, m: *mut usize) -> i32 { dk_host_alloc_huge_unpinned(b, p, m) }
     unsafe fn w_host_reg(p: *mut c_void, m: usize) -> i32 { dk_host_register_pinned(p, m) }
     unsafe fn w_host_free_huge(p: *mut c_void, m: usize, reg: i32) { dk_host_free_huge(p, m, reg) }
-    unsafe fn w_h2d_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_h2d_staged(ctx, d, s, b, st) }
-    unsafe fn w_d2h_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_d2h_staged(ctx, d, s, b, st) }
-    unsafe fn w_h2d(d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_h2d_async(d, s, b, st) }
-    unsafe fn w_d2h(d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_d2h_async(d, s, b, st) }
+    unsafe fn w_h2d_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 {
+        let mut timed = crate::span_trace::begin(crate::span_trace::Meter::H2d);
+        timed.bytes(b);
+        dk_memcpy_h2d_staged(ctx, d, s, b, st)
+    }
+    unsafe fn w_d2h_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 {
+        let mut timed = crate::span_trace::begin(crate::span_trace::Meter::D2h);
+        timed.bytes(b);
+        dk_memcpy_d2h_staged(ctx, d, s, b, st)
+    }
+    unsafe fn w_h2d(d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 {
+        let mut timed = crate::span_trace::begin(crate::span_trace::Meter::H2d);
+        timed.bytes(b);
+        dk_memcpy_h2d_async(d, s, b, st)
+    }
+    unsafe fn w_d2h(d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 {
+        let mut timed = crate::span_trace::begin(crate::span_trace::Meter::D2h);
+        timed.bytes(b);
+        dk_memcpy_d2h_async(d, s, b, st)
+    }
     unsafe fn w_d2d(d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_d2d_async(d, s, b, st) }
     unsafe fn w_d2d_2d(d: *mut c_void, dp: usize, s: *const c_void, sp: usize, w: usize, h: usize, st: *mut c_void) -> i32 { dk_memcpy_2d_d2d_async(d, dp, s, sp, w, h, st) }
     unsafe fn w_memset(d: *mut c_void, v: i32, b: usize, st: *mut c_void) -> i32 { dk_memset_async(d, v, b, st) }

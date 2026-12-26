@@ -72,6 +72,8 @@ pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
     if dinkster_safetensors::read_mapped_bytes_direct(dst, src) {
         return;
     }
+    let mut timed = dinkster_hal::span_trace::begin(dinkster_hal::span_trace::Meter::HostCopy);
+    timed.bytes(src.len());
     if src.len() >= (2 << 20) {
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))
