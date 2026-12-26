@@ -327,6 +327,8 @@ pub(crate) struct WeightArena {
     /// Until then the block's device memory holds nothing: the block is resident for no
     /// one, nothing is saved from it, and a pass that stops leaves it awaited.
     awaited: Vec<bool>,
+    /// Present while a pass reads the blocks it awaits one ahead of the block it asks for.
+    read_ahead: Option<ReadAhead>,
     /// The placement in hand is for a pass that is about to run (`resume_for_pass`).
     for_pass: bool,
     /// Device memory to leave free at the first placement of weights whose load placed
@@ -647,6 +649,7 @@ impl WeightArena {
             compute_done,
             parked: true,
             awaited: vec![false; n],
+            read_ahead: None,
             for_pass: false,
             deferred_headroom: 0,
             busy: false,
@@ -1299,9 +1302,8 @@ impl WeightArena {
                 (i, from, to, self.staged_keep(i, to))
             })
             .collect();
-        let leaves_no_copy = |&(i, _, _, keep): &(usize, usize, usize, Keep)| {
-            keep == Keep::Nothing || (keep == Keep::Resident && self.host.stays_in_file(i))
-        };
+        let leaves_no_copy =
+            |&(i, _, to, _): &(usize, usize, usize, Keep)| self.staged_leaves_no_copy(i, to);
         let largest = grown.iter().map(|&(i, ..)| self.dev[i].1).max().unwrap_or(0);
         if cfg!(windows)
             || grown.len() < 2
@@ -1323,15 +1325,10 @@ impl WeightArena {
             let (i, from, to, keep) = reads[k];
             // A buffer is mapped and page-locked by the driver of the device its thread is on.
             backend.bind_thread();
-            host.staged_slices_page_locked(i, from, to, &caches[k % 2], keep)
+            host.staged_slices_page_locked(i, from, to, &caches[k % 2], keep, 0)
         };
         let read = &read;
-        let device_has_read = || -> Result<()> {
-            if !host.release_sources_run_on(backend) {
-                bail!("the device could not be waited for to read a staged weight block");
-            }
-            Ok(())
-        };
+        let device_has_read = || self.device_has_read_staged();
         let loaded = std::thread::scope(|scope| -> Result<()> {
             let mut next = Some(scope.spawn(move || read(0)));
             for (k, &(i, from, ..)) in reads.iter().enumerate() {
@@ -1359,6 +1356,25 @@ impl WeightArena {
         });
         // The buffers go only once the device has read them, however the loads went.
         loaded.and(device_has_read())
+    }
+
+    /// Whether bytes of block `i` up to `to` leave no copy on the host when they are read
+    /// through a staging buffer (`staged_keep`).
+    fn staged_leaves_no_copy(&self, i: usize, to: usize) -> bool {
+        match self.staged_keep(i, to) {
+            Keep::Nothing => true,
+            Keep::Resident => self.host.stays_in_file(i),
+            Keep::Streamed => false,
+        }
+    }
+
+    /// Waits until the device has read the page-locked staging buffers copies were queued
+    /// from, which are then free to be read into again or dropped.
+    fn device_has_read_staged(&self) -> Result<()> {
+        if !self.host.release_sources_run_on(&self.backend) {
+            bail!("the device could not be waited for to read a staged weight block");
+        }
+        Ok(())
     }
 
     fn stages_blocks(&self) -> bool {
@@ -2297,12 +2313,124 @@ impl WeightArena {
     fn read_awaited(&mut self, i: usize) -> Result<()> {
         // A request that was cancelled does not wait for the blocks still to be read.
         self.backend.check_cancelled()?;
-        self.load_from_host(i, 0, self.prefix[i])?;
+        if self.read_ahead.is_some() {
+            self.read_awaited_ahead(i)?;
+        } else {
+            // The first block a pass awaits is read through the arena's own staging
+            // buffer, and the read of the next one begins once the device has it: the
+            // device has nothing to compute on until then, and a page-locked buffer made
+            // first, or meanwhile, kept a block of 368 MiB from it for 40 to 120 ms longer.
+            self.load_from_host(i, 0, self.prefix[i])?;
+            let next = (i + 1..self.dev.len())
+                .find(|&j| self.awaited[j])
+                .filter(|_| self.reads_awaited_ahead());
+            if let Some(j) = next {
+                // The blocks after this one are read through the buffers of `ReadAhead`.
+                self.staged.get_mut().unwrap().take();
+                self.start_awaited_read(j, self.prefix[j].min(self.dev[j].1));
+            }
+        }
         self.awaited[i] = false;
         if !self.awaits_blocks() {
             self.publish_gpu_resident_prefixes();
         }
         Ok(())
+    }
+
+    /// Whether a pass reads the blocks it awaits one ahead of the block it asks for, through
+    /// two page-locked staging buffers, on the terms `load_staged` reads a placement's
+    /// blocks so: no block leaves a copy on the host, and the pool has room for the second
+    /// buffer with nothing giving way. Not on Windows, where each block's tensors are
+    /// handed to the device while the reader fills the rest of the block.
+    fn reads_awaited_ahead(&self) -> bool {
+        if cfg!(windows) {
+            return false;
+        }
+        let awaited = || (0..self.dev.len()).filter(|&i| self.awaited[i]);
+        let largest = awaited().map(|i| self.caps[i]).max().unwrap_or(0);
+        awaited().nth(1).is_some()
+            && awaited().all(|i| self.staged_leaves_no_copy(i, self.prefix[i].min(self.dev[i].1)))
+            && HostRamPool::global().optional_room_bytes() >= largest
+    }
+
+    /// Starts reading the first `to` bytes of block `i`, its resident part, into the
+    /// staging buffer the device is not copying from.
+    fn start_awaited_read(&mut self, i: usize, to: usize) {
+        let keep = self.staged_keep(i, to);
+        if self.read_ahead.is_none() {
+            let room = (0..self.dev.len()).filter(|&j| self.awaited[j]).map(|j| self.caps[j]).max();
+            let caches = Arc::default();
+            self.read_ahead = Some(ReadAhead { caches, room: room.unwrap_or(0), free: 0, next: None });
+        }
+        let ahead = self.read_ahead.as_mut().unwrap();
+        let (host, backend) = (Arc::clone(&self.host), Arc::clone(&self.backend));
+        let (caches, cache, room) = (Arc::clone(&ahead.caches), ahead.free, ahead.room);
+        let read = std::thread::spawn(move || {
+            // A buffer is mapped and page-locked by the driver of the device its thread is on.
+            backend.bind_thread();
+            host.staged_slices_page_locked(i, 0, to, &caches[cache], keep, room)
+        });
+        ahead.next = Some(AwaitedRead { block: i, to, cache, read });
+    }
+
+    /// `read_awaited` through the page-locked staging buffers (`ReadAhead`): queues block
+    /// `i`'s resident part from the buffer it was read into while the block before it was
+    /// copied, and starts the read of the awaited block after it, which goes on while the
+    /// device copies this one and computes on those before. A block read ahead is in a
+    /// host buffer alone: it stays awaited until a pass asks for it, and a pass that stops
+    /// or asks for another block first drops what was read.
+    fn read_awaited_ahead(&mut self, i: usize) -> Result<()> {
+        let to = self.prefix[i].min(self.dev[i].1);
+        let begun = match self.read_ahead.as_mut().and_then(|ahead| ahead.next.take()) {
+            Some(read) if (read.block, read.to) == (i, to) => read,
+            other => {
+                if let Some(unasked) = other {
+                    // Its buffer is free once the read has returned.
+                    let _ = unasked.read.join();
+                }
+                self.start_awaited_read(i, to);
+                self.read_ahead.as_mut().and_then(|ahead| ahead.next.take()).unwrap()
+            }
+        };
+        let pieces = begun
+            .read
+            .join()
+            .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))??;
+        let next = (i + 1..self.dev.len()).find(|&j| self.awaited[j]);
+        if let Some(j) = next {
+            // The next block goes into the buffer the block before this one was copied from.
+            self.device_has_read_staged()?;
+            if let Some(ahead) = self.read_ahead.as_mut() {
+                ahead.free = 1 - begun.cache;
+            }
+            self.start_awaited_read(j, self.prefix[j].min(self.dev[j].1));
+        }
+        let stream = self.backend.dma_stream();
+        let mut at = 0;
+        self.queue_pieces(pieces, stream, |src, pinned| {
+            self.range
+                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
+            at += src.len();
+            Ok(())
+        })?;
+        if next.is_none() {
+            // The buffers go once the device has read the last block.
+            self.end_read_ahead();
+        }
+        Ok(())
+    }
+
+    /// Lets go of the buffers a pass read awaited blocks ahead through, once the device
+    /// has read them, and of the block that was read ahead and not asked for.
+    ///
+    /// A page-locked buffer is let go of only once the device has run all that is queued
+    /// on it: after the last of 30 awaited blocks of 62 this took 3.99 s, the time the
+    /// device needed for the blocks queued before. The pass queues nothing meanwhile and
+    /// the device is not kept waiting, as it has that work to run.
+    fn end_read_ahead(&mut self) {
+        if self.read_ahead.take().is_some() {
+            self.host.release_sources_run_on(&self.backend);
+        }
     }
 
     /// Reads every block a placement left to a pass, for whoever reads the resident parts
@@ -2311,6 +2439,7 @@ impl WeightArena {
         if !self.awaits_blocks() {
             return Ok(());
         }
+        self.end_read_ahead();
         for i in 0..self.dev.len() {
             if self.awaited[i] {
                 self.read_awaited(i)?;
@@ -2792,6 +2921,7 @@ impl WeightArena {
     }
 
     fn release_all(&mut self) {
+        self.end_read_ahead();
         self.staged.get_mut().unwrap().take();
         self.host.clear_gpu_resident_prefixes();
         self.clear_ring();
@@ -3610,6 +3740,7 @@ impl WeightArena {
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
+        self.end_read_ahead();
         self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;
     }
@@ -4359,6 +4490,39 @@ impl WeightArena {
     }
 }
 
+/// The staging buffers a pass reads the blocks it awaits through when it reads one block
+/// ahead, and the read of the block it asks for next.
+///
+/// As for a placement that reads every block (`load_staged`), both buffers are page-locked
+/// and the next block is read into one while the device copies the current block from the
+/// other. Here the device computes on the blocks before meanwhile as well.
+struct ReadAhead {
+    caches: Arc<[StagingCache; 2]>,
+    /// The size both buffers are made with, that of the largest block to read: neither
+    /// is made again, and so let go of, for a block of another size.
+    room: usize,
+    /// The buffer the next read goes into: the one the device is not copying from.
+    free: usize,
+    next: Option<AwaitedRead>,
+}
+
+/// The read of an awaited block's first `to` bytes into staging buffer `cache`.
+struct AwaitedRead {
+    block: usize,
+    to: usize,
+    cache: usize,
+    read: std::thread::JoinHandle<Result<Vec<HostSliceHandle>>>,
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        // The read writes into its buffer until it returns.
+        if let Some(unasked) = self.next.take() {
+            let _ = unasked.read.join();
+        }
+    }
+}
+
 impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
@@ -4366,6 +4530,7 @@ impl Drop for WeightArena {
         // unmap ring aliases before `range`, `host`, and `ring` drop. The host then lets go
         // of the buffers it kept for this backend's streams; after a wait that failed it
         // keeps them.
+        self.read_ahead = None;
         if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
             let _ = self.backend.sync_all();
         }
