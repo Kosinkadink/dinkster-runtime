@@ -5435,6 +5435,260 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// A model placed for a pass on an execution context is read as the pass asks for its
+    /// blocks: when a block's work is queued the checkpoint has given that block and the
+    /// ones before it, and nothing of the ones after. No block counts as resident until
+    /// the pass has asked for the last. A pass that is cancelled leaves the blocks it did
+    /// not reach to the next pass, which reads those and no others, and a pass that asks
+    /// for each block itself reads them the same way. A model taken off the device, or
+    /// asked for memory, with blocks still to read leaves whole and is copied nowhere;
+    /// the pass after that reads every block again. Every pass finds the bytes of the
+    /// checkpoint in every block, also where part of each block is streamed.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_pass_reads_the_blocks_of_a_model_placed_for_it_as_it_asks_for_them() {
+        use std::ffi::c_void;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.require_host_grants();
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (mib, blocks) = (1usize << 20, 6usize);
+        let (len, workspace) = (32 * mib, 64 * mib);
+        let ckpt = make_temp_ckpt("first_pass", blocks, len, 0x3b);
+        let mut ctx = crate::ExecutionContext::new_lane(&be).unwrap();
+        let (base, budget) = (be.allocated_vram_bytes(), be.vram_budget_bytes());
+        let weights = blocks * len;
+        let load = |key| {
+            BlockStreamer::build_streaming_from_checkpoint(
+                &be, &ckpt, key, &vec![len; blocks], workspace, |st, i, sw| {
+                    sw.push_aligned(st.bytes(&format!("blk.{i}.raw"))?);
+                    Ok(())
+                },
+            ).unwrap().1
+        };
+        be.set_budget_bytes(base + weights + 2 * workspace);
+        let mut model = load("test.first_pass");
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        let packed: Vec<u8> = (0..blocks)
+            .flat_map(|i| (0..len).map(move |j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x3b))
+            .collect();
+        let back = std::cell::RefCell::new(PinnedHostBuffer::alloc(blocks * len).unwrap());
+        // Runs a pass that reads every block back through the workspace, and calls
+        // `queued` as each block's work is queued. Returns whether the pass found every
+        // block on the device, once the blocks read back hold the checkpoint's bytes.
+        let pass = |model: &BlockStreamer,
+                    ctx: &mut crate::ExecutionContext,
+                    queued: &mut dyn FnMut(usize)|
+         -> Result<bool> {
+            let mut back = back.borrow_mut();
+            back.as_mut_slice().fill(0);
+            let guard = model.enter_context_pass(ctx, workspace)?;
+            let whole = guard.is_parallel_resident();
+            let scratch = ctx.ws.ptr_offset(0);
+            let dst = back.as_mut_slice().as_mut_ptr() as usize;
+            model.run_all_in_context_pass(&guard, ctx, None, |i, ptr, be| {
+                queued(i);
+                let stream = be.compute_stream();
+                unsafe { dinkster_hal::d2d_copy_async(scratch, ptr, len, stream)? };
+                let copy = unsafe {
+                    (be.hal_vtable().memcpy_d2h_async)(
+                        (dst + i * len) as *mut c_void,
+                        scratch as *const c_void,
+                        len,
+                        stream,
+                    )
+                };
+                assert_eq!(copy, 0);
+                Ok(())
+            })?;
+            guard.finish_pass(ctx)?;
+            ctx.backend().sync_all()?;
+            assert!(back.as_slice()[..blocks * len] == packed[..], "a block read back wrong");
+            Ok(whole)
+        };
+        // A pass that is cancelled as the work of block `at` is queued.
+        let cancelled_at = |model: &BlockStreamer, ctx: &mut crate::ExecutionContext, at: usize| {
+            let stopped = pass(model, ctx, &mut |i| {
+                if i == at {
+                    be.trip_cancel();
+                }
+            });
+            be.clear_cancel();
+            assert!(stopped.is_err());
+            ctx.backend().sync_all().unwrap();
+        };
+        let resident = |model: &BlockStreamer| {
+            let ptrs = (0..blocks).filter(|&i| model.resident_block_ptr(i).is_some()).count();
+            (model.num_resident(), ptrs, model.is_parked())
+        };
+
+        // Each block is read when it is asked for, and all are resident after the last.
+        let mut seen = Vec::new();
+        let whole = pass(&model, &mut ctx, &mut |_| seen.push((copied(), resident(&model)))).unwrap();
+        let mut expected: Vec<_> = (1..blocks).map(|read| (read * len, (0, 0, false))).collect();
+        expected.push((weights, (blocks, blocks, false)));
+        assert_eq!((whole, seen), (false, expected));
+        assert_eq!((model.mapped_vmm_bytes(), model.held_checkpoint_bytes()), (weights, 0));
+        assert_eq!((pass(&model, &mut ctx, &mut |_| ()).unwrap(), copied()), (true, weights));
+
+        // Cancelled at the third block: three are read, none is resident, and the next
+        // pass reads the other three.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        cancelled_at(&model, &mut ctx, 2);
+        assert_eq!((copied() - start, resident(&model)), (3 * len, (0, 0, false)));
+        let mut seen = Vec::new();
+        assert!(!pass(&model, &mut ctx, &mut |_| seen.push((copied() - start) / len)).unwrap());
+        assert_eq!((seen, copied() - start, resident(&model)), (vec![3, 3, 3, 4, 5, 6], weights, (blocks, blocks, false)));
+
+        // The same, and a pass that asks for each block itself reads the rest.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        cancelled_at(&model, &mut ctx, 0);
+        assert_eq!((copied() - start, resident(&model)), (len, (0, 0, false)));
+        let read = read_back_all_blocks(&be, &mut model, len).unwrap();
+        assert!(read.concat() == packed, "a block read back wrong");
+        assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+
+        // Taken off the device with blocks still to read: nothing is copied to the host.
+        model.park_to_pinned_host().unwrap();
+        cancelled_at(&model, &mut ctx, 1);
+        model.park_to_pinned_host().unwrap();
+        assert_eq!((model.mapped_vmm_bytes(), model.held_checkpoint_bytes(), resident(&model)), (0, 0, (0, 0, true)));
+        let start = copied();
+        assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+        assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+
+        // Asked for memory with blocks still to read: the model leaves whole.
+        model.park_to_pinned_host().unwrap();
+        cancelled_at(&model, &mut ctx, 3);
+        assert_eq!(model.mapped_vmm_bytes(), weights);
+        be.reclaim_vram_to_run(weights + workspace);
+        assert_eq!((model.mapped_vmm_bytes(), model.held_checkpoint_bytes(), resident(&model)), (0, 0, (0, 0, true)));
+        let start = copied();
+        assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+        assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+
+        // It leaves whole also when none of its blocks was read and one block's memory
+        // more than is free is asked for, as a model does whose blocks the device alone
+        // holds.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        drop(model.begin_pass().unwrap());
+        assert_eq!((copied() - start, model.mapped_vmm_bytes(), resident(&model)), (0, weights, (0, 0, false)));
+        be.reclaim_vram_to_run(be.free_device_bytes() + len);
+        assert_eq!((model.mapped_vmm_bytes(), model.held_checkpoint_bytes(), resident(&model)), (0, 0, (0, 0, true)));
+
+        // Held whole for code that reads the blocks where they are: the blocks still to
+        // read are read first.
+        cancelled_at(&model, &mut ctx, 1);
+        let start = copied();
+        let held = model.hold_resident().unwrap();
+        assert_eq!((copied() - start, resident(&model)), (4 * len, (blocks, blocks, false)));
+        for i in 0..blocks {
+            let mut bytes = vec![0u8; len];
+            unsafe { be.d2h_copy_sync(&mut bytes, model.resident_block_ptr(i).unwrap()).unwrap() };
+            assert!(bytes == packed[i * len..(i + 1) * len], "block {i} was held unread");
+        }
+        drop(held);
+
+        // A pass that is called back for each block, over one window or two, places a
+        // model it finds off the device the same way.
+        let called_back = |model: &mut BlockStreamer,
+                           windows: usize,
+                           queued: &mut dyn FnMut(usize)|
+         -> Result<()> {
+            let mut back = back.borrow_mut();
+            back.as_mut_slice().fill(0);
+            let dst = back.as_mut_slice().as_mut_ptr() as usize;
+            model.run_windows(&vec![None; windows], |window, i, ptr, be| {
+                if window == 0 {
+                    queued(i);
+                }
+                let copy = unsafe {
+                    (be.hal_vtable().memcpy_d2h_async)(
+                        (dst + i * len) as *mut c_void,
+                        ptr,
+                        len,
+                        be.compute_stream(),
+                    )
+                };
+                assert_eq!(copy, 0);
+                Ok(())
+            })?;
+            be.sync_all()?;
+            assert!(back.as_slice()[..blocks * len] == packed[..], "a block read back wrong");
+            Ok(())
+        };
+        for windows in [1, 2] {
+            model.park_to_pinned_host().unwrap();
+            let start = copied();
+            let mut seen = Vec::new();
+            called_back(&mut model, windows, &mut |_| seen.push((copied() - start) / len)).unwrap();
+            assert_eq!((seen, resident(&model)), (vec![1, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+            assert!(!model.streams_weights());
+            called_back(&mut model, windows, &mut |_| ()).unwrap();
+            assert_eq!(copied() - start, weights);
+
+            // Cancelled at the second block: the next pass reads the other four.
+            model.park_to_pinned_host().unwrap();
+            let start = copied();
+            let stopped = called_back(&mut model, windows, &mut |i| {
+                if i == 1 {
+                    be.trip_cancel();
+                }
+            });
+            be.clear_cancel();
+            assert!(stopped.is_err());
+            be.sync_all().unwrap();
+            assert_eq!((copied() - start, resident(&model)), (2 * len, (0, 0, false)));
+            assert!(!model.streams_weights());
+            let mut seen = Vec::new();
+            called_back(&mut model, windows, &mut |_| seen.push((copied() - start) / len)).unwrap();
+            assert_eq!((seen, resident(&model)), (vec![2, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+        }
+
+        // So does a pass that asks for each block itself.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        let mut asked = model.begin_pass().unwrap();
+        let seen: Vec<usize> = (0..blocks)
+            .map(|i| {
+                asked.block(i).unwrap();
+                (copied() - start) / len
+            })
+            .collect();
+        asked.finish().unwrap();
+        be.sync_all().unwrap();
+        assert_eq!((seen, resident(&model)), (vec![1, 2, 3, 4, 5, 6], (blocks, blocks, false)));
+        assert!(read_back_all_blocks(&be, &mut model, len).unwrap().concat() == packed);
+        assert_eq!(copied() - start, weights);
+        drop(model);
+
+        // With room for four of the six blocks beside the workspace, part of the model is
+        // streamed in every pass. The resident parts are read as the first pass asks.
+        be.set_budget_bytes(base + 4 * len + workspace);
+        let model = load("test.first_pass.streamed");
+        let start = copied();
+        let mut seen = Vec::new();
+        assert!(!pass(&model, &mut ctx, &mut |_| seen.push(copied() - start)).unwrap());
+        assert!(seen[0] < 3 * len, "{} MiB were read before the first block ran", seen[0] / mib);
+        assert!(model.num_resident() < blocks);
+        assert!(!pass(&model, &mut ctx, &mut |_| ()).unwrap());
+        drop((model, watch, ctx));
+        be.set_budget_bytes(budget);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
     /// A model that was left in its checkpoint while the device held it whole, and is then
     /// given less device memory than its largest block, is read one operation at a time.
     /// The first pass reads each block from the checkpoint once, and the blocks stay on
