@@ -536,6 +536,7 @@ pub unsafe extern "C" fn dk_managed_grant_open(
     factor_count: usize,
     out: &mut [usize; 2],
 ) -> u64 {
+    let _span = dinkster_hal::span_trace::call("dk_managed_grant_open");
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let opened = (|| -> Result<(u64, [usize; 2])> {
         let GrantSpec { admission: spec, latent } = serde_json::from_str(cstr_to_str(spec)?)?;
@@ -633,6 +634,7 @@ pub unsafe extern "C" fn dk_managed_grant_assign_device(
 /// returns.
 #[no_mangle]
 pub extern "C" fn dk_managed_grant_close(grant: u64) {
+    let _span = dinkster_hal::span_trace::call("dk_managed_grant_close");
     let core = grants().lock().unwrap().get(&grant).map(|held| Arc::clone(&held.core));
     if let Some(core) = core {
         core.close();
@@ -746,6 +748,7 @@ pub unsafe extern "C" fn dk_managed_flux_sampler_create(
     count: usize,
     checkpoint: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_flux_sampler_create");
     into_handle(diffusion(
         grant,
         granted_backends(handles, count),
@@ -774,6 +777,7 @@ pub unsafe extern "C" fn dk_managed_qwen_image_sampler_create(
     count: usize,
     checkpoint: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_qwen_image_sampler_create");
     into_handle(diffusion(
         grant,
         granted_backends(handles, count),
@@ -795,6 +799,7 @@ pub unsafe extern "C" fn dk_managed_wan_sampler_create(
     count: usize,
     checkpoint: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_wan_sampler_create");
     into_handle(diffusion(
         grant,
         granted_backends(handles, count),
@@ -821,6 +826,7 @@ pub unsafe extern "C" fn dk_managed_h3_sampler_create(
     checkpoint: *const c_char,
     adapters: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_h3_sampler_create");
     let loaded = cstr_to_str(adapters)
         .and_then(|files| Ok(serde_json::from_str(files)?))
         .and_then(|files| {
@@ -845,6 +851,7 @@ pub unsafe extern "C" fn dk_managed_diffusion_add_replica(
     handle: *mut DkDiffusionHandle,
     backend: *const DkBackendHandle,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_managed_diffusion_add_replica");
     status((|| {
         let running = run(grant)?;
         let handle = handle.as_mut().context("Null diffusion handle")?;
@@ -901,6 +908,7 @@ pub unsafe extern "C" fn dk_managed_flux_text_encoder_create(
     clip_checkpoint: *const c_char,
     t5_checkpoint: *const c_char,
 ) -> *mut DkFluxTextEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_flux_text_encoder_create");
     stage(
         grant,
         backend,
@@ -920,6 +928,7 @@ pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkQwenImageTextEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_qwen_image_text_encoder_create");
     stage(
         grant,
         backend,
@@ -936,6 +945,7 @@ pub unsafe extern "C" fn dk_managed_vae_engine_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkVaeEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_vae_engine_create");
     stage(
         grant,
         backend,
@@ -953,6 +963,7 @@ pub unsafe extern "C" fn dk_managed_qwen3vl_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkQwen3VlEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_qwen3vl_encoder_create");
     stage(
         grant,
         backend,
@@ -969,6 +980,7 @@ pub unsafe extern "C" fn dk_managed_h3_frame_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_h3_frame_encoder_create");
     stage(
         grant,
         backend,
@@ -985,6 +997,7 @@ pub unsafe extern "C" fn dk_managed_minimax_video_vae_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_minimax_video_vae_create");
     stage(
         grant,
         backend,
@@ -1001,6 +1014,7 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkMiniMaxAudioVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_minimax_audio_vae_create");
     stage(
         grant,
         backend,
@@ -1016,6 +1030,7 @@ pub unsafe extern "C" fn dk_managed_wan_text_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkWanTextEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_wan_text_encoder_create");
     stage(
         grant,
         backend,
@@ -1032,6 +1047,7 @@ pub unsafe extern "C" fn dk_managed_wan_video_vae_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkWanVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_managed_wan_video_vae_create");
     stage(
         grant,
         backend,

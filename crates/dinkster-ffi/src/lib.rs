@@ -657,6 +657,7 @@ pub extern "C" fn dk_last_error_message() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn dk_backend_create(budget_bytes: usize) -> *mut DkBackendHandle {
+    let _span = dinkster_hal::span_trace::call("dk_backend_create");
     match CudaBackend::new(budget_bytes) {
         Ok(backend) => Box::into_raw(Box::new(DkBackendHandle { backend })),
         Err(e) => {
@@ -668,6 +669,7 @@ pub extern "C" fn dk_backend_create(budget_bytes: usize) -> *mut DkBackendHandle
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_backend_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -694,6 +696,7 @@ pub unsafe extern "C" fn dk_backend_pool_residency(
     out: *mut DkPoolResidency,
     size: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_backend_pool_residency");
     if h.is_null() || out.is_null() || size != std::mem::size_of::<DkPoolResidency>() {
         return -1;
     }
@@ -729,6 +732,7 @@ pub unsafe extern "C" fn dk_backend_pool_stats(
     out: *mut u64,
     cap: usize,
 ) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_backend_pool_stats");
     if h.is_null() {
         return 0;
     }
@@ -759,6 +763,7 @@ pub unsafe extern "C" fn dk_backend_memory_telemetry(
     out: *mut u64,
     cap: usize,
 ) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_backend_memory_telemetry");
     if h.is_null() {
         return 0;
     }
@@ -818,6 +823,7 @@ pub unsafe extern "C" fn dk_backend_hardware_delta_bytes(h: *const DkBackendHand
 /// restores the previous limit; released pages remain available to the host.
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_resize_budget(h: *const DkBackendHandle, bytes: usize) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_backend_resize_budget");
     if h.is_null() || bytes == 0 {
         return 0;
     }
@@ -846,6 +852,7 @@ fn resize_budget(be: &CudaBackend, bytes: usize) -> usize {
 /// excluding pages retained for reuse. Idle models may be parked.
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_reclaim_vram(h: *const DkBackendHandle, bytes: usize) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_backend_reclaim_vram");
     if h.is_null() {
         return 0;
     }
@@ -873,6 +880,7 @@ pub unsafe extern "C" fn dk_backend_set_host_reclaimer(
 /// comes before the engine is created.
 #[no_mangle]
 pub unsafe extern "C" fn dk_read_file_ahead(path: *const c_char) {
+    let _span = dinkster_hal::span_trace::call("dk_read_file_ahead");
     if let Ok(p) = cstr_to_str(path) {
         dinkster_nn::read_file_ahead(std::path::Path::new(p));
     }
@@ -900,6 +908,7 @@ pub unsafe extern "C" fn dk_h3_engine_create(
     prehoist_ts_len: usize,
     extra_vmm_headroom_bytes: usize,
 ) -> *mut DkH3EngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_h3_engine_create");
     let res = (|| -> Result<DkH3EngineHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
@@ -958,6 +967,7 @@ pub unsafe extern "C" fn dk_h3_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_engine_destroy(h: *mut DkH3EngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_h3_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -977,6 +987,7 @@ pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
     ts_ptr: *const f32,
     ts_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_prehoist_sigmas");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -1004,6 +1015,7 @@ pub unsafe extern "C" fn dk_h3_refine_text(
     text_len: usize,
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_refine_text");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
@@ -1033,6 +1045,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_standalone(
     text_len: usize,
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_refine_text_standalone");
     let res = (|| -> Result<()> {
         if backend_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text_standalone");
@@ -1078,6 +1091,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_with_hooks(
     text_len: usize,
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_refine_text_with_hooks");
     let res = (|| -> Result<()> {
         if backend_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text_with_hooks");
@@ -1133,6 +1147,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
     out_vel_v_ptr: *mut f32,
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_forward_velocity");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1316,6 +1331,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
     out_dtype_code: i32,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_forward_velocity_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1437,6 +1453,7 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
     init_ctx_tok: usize,
     attn_json: *const c_char,
 ) -> *mut DkLtx2EngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_engine_create");
     let res = (|| -> Result<DkLtx2EngineHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
@@ -1474,6 +1491,7 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_ltx2_engine_destroy(h: *mut DkLtx2EngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -1501,6 +1519,7 @@ pub unsafe extern "C" fn dk_ltx2_park_to_host(
     h: *mut DkLtx2EngineHandle,
     out_freed: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_park_to_host");
     if h.is_null() {
         return -1;
     }
@@ -1525,6 +1544,7 @@ pub unsafe extern "C" fn dk_ltx2_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_resume_on_gpu");
     if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
         set_err(&e);
         return -1;
@@ -1560,6 +1580,7 @@ pub unsafe extern "C" fn dk_ltx2_prehoist_sigmas(
     sigmas_ptr: *const f32,
     sigmas_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_prehoist_sigmas");
     if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
         set_err(&e);
         return -1;
@@ -1581,6 +1602,7 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text(
     out_a_bf16_u8: *mut u8,
     out_s_conn: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_preprocess_text");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1618,6 +1640,7 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text_standalone(
     out_a_bf16_u8: *mut u8,
     out_s_conn: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_preprocess_text_standalone");
     let res = (|| -> Result<()> {
         if backend_h.is_null()
             || raw_ctx_f32_ptr.is_null()
@@ -1665,6 +1688,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
     out_vel_v_ptr: *mut f32,
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_forward_velocity");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1738,6 +1762,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device(
     out_dtype_code: i32,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_forward_velocity_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1821,6 +1846,7 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
     out_dtype_code: i32,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ltx2_forward_velocity_device_lanes");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -1939,6 +1965,7 @@ pub unsafe extern "C" fn dk_diffusion_mapped_bytes(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_park_rank(h: &mut DkDiffusionHandle, rank: usize) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_diffusion_park_rank");
     h.execution.resting().park_rank(rank).unwrap_or_else(|error| {
         set_err(&error);
         usize::MAX
@@ -2033,6 +2060,7 @@ pub unsafe extern "C" fn dk_llm_estimate_generation(
     output: *mut u8,
     capacity: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_llm_estimate_generation");
     let result = (|| -> Result<()> {
         let mode = llm_mode(count, mode)?;
         if granularities.is_null() || count > dinkster_hal::multigpu::MAX_WORKGROUP_RANKS || output.is_null() {
@@ -2068,6 +2096,7 @@ pub unsafe extern "C" fn dk_llm_engine_create(
     max_prefill_len: usize,
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_llm_engine_create");
     dk_llm_engine_create_on_backends(
         &backend_h,
         1,
@@ -2089,6 +2118,7 @@ pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
     max_prefill_len: usize,
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_llm_engine_create_on_backends");
     let res = (|| -> Result<DkLlmEngineHandle> {
         let backends = assigned_backends(handles, count)?;
         let mode = llm_mode(count, mode)?;
@@ -2122,6 +2152,7 @@ pub unsafe extern "C" fn dk_llm_engine_resident_ram_bytes(h: *const DkLlmEngineH
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_destroy(h: *mut DkLlmEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_llm_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -2142,6 +2173,7 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_llm_generate");
     if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
         set_err(&e);
         return -1;
@@ -2170,6 +2202,7 @@ pub unsafe extern "C" fn dk_llm_generate_with_penalties(
     repetition_penalty: f32,
     presence_penalty: f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_llm_generate_with_penalties");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
@@ -2228,6 +2261,7 @@ pub unsafe extern "C" fn dk_unet_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkUnetEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_unet_engine_create");
     let res = (|| -> Result<DkUnetEngineHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
@@ -2253,6 +2287,7 @@ pub unsafe extern "C" fn dk_unet_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_unet_engine_destroy(h: *mut DkUnetEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_unet_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -2267,6 +2302,7 @@ pub unsafe extern "C" fn dk_unet_reset_step_state(h: *mut DkUnetEngineHandle) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_unet_detach_animatediff(h: *mut DkUnetEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_unet_detach_animatediff");
     if !h.is_null() {
         (*h).engine.detach_animatediff();
     }
@@ -2287,6 +2323,7 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
     fuse_str: *const c_char,
     closed_loop: i32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_unet_attach_animatediff");
     let res = (|| -> Result<()> {
         // The motion module loads onto the UNet's backend without a grant.
         ensure_no_managed_call(Ungranted::Load)?;
@@ -2367,6 +2404,7 @@ pub unsafe extern "C" fn dk_unet_forward_device(
     w_in: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_unet_forward_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -2420,6 +2458,7 @@ pub unsafe extern "C" fn dk_vae_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkVaeEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_vae_engine_create");
     into_handle(
         ungranted_backend(backend_h)
             .and_then(|backend| load_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
@@ -2455,6 +2494,7 @@ fn into_handle<T>(loaded: Result<T>) -> *mut T {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_vae_engine_destroy(h: *mut DkVaeEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_vae_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -2481,6 +2521,7 @@ pub unsafe extern "C" fn dk_vae_decode_device(
     w_lat: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_vae_decode_device");
     let res = (|| -> Result<()> {
         if h.is_null() || z_dev_ptr.is_null() || out_dev_ptr.is_null() {
             bail!("Null pointer passed to dk_vae_decode_device");
@@ -2517,6 +2558,7 @@ pub unsafe extern "C" fn dk_vae_encode_host_f32(
     w_img: usize,
     out_lat_ptr: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_vae_encode_host_f32");
     let res = (|| -> Result<()> {
         if h.is_null() || img_nchw_ptr.is_null() || out_lat_ptr.is_null() {
             bail!("Null pointer passed to dk_vae_encode_host_f32");
@@ -2547,6 +2589,7 @@ pub unsafe extern "C" fn dk_flux_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkFluxEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_flux_engine_create");
     let res = (|| -> Result<DkFluxEngineHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
@@ -2572,6 +2615,7 @@ pub unsafe extern "C" fn dk_flux_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_engine_destroy(h: *mut DkFluxEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_flux_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -2605,6 +2649,7 @@ pub unsafe extern "C" fn dk_flux_forward_device(
     w_orig: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_forward_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -2662,6 +2707,7 @@ pub unsafe extern "C" fn dk_wan_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkWanEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_wan_engine_create");
     let res = (|| -> Result<DkWanEngineHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle");
@@ -2687,6 +2733,7 @@ pub unsafe extern "C" fn dk_wan_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_engine_destroy(h: *mut DkWanEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_wan_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -2722,6 +2769,7 @@ pub unsafe extern "C" fn dk_wan_forward_device(
     w_orig: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_forward_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -3045,6 +3093,7 @@ pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_clear_static_lora_merge(h: *mut DkH3EngineHandle) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_clear_static_lora_merge");
     let res = (|| -> Result<()> {
         // The engine reads its weights back from its checkpoint, without a grant.
         ensure_no_managed_call(Ungranted::Load)?;
@@ -3158,6 +3207,7 @@ pub unsafe extern "C" fn dk_backend_create_on_device(
     device_ordinal: usize,
     budget_bytes: usize,
 ) -> *mut DkBackendHandle {
+    let _span = dinkster_hal::span_trace::call("dk_backend_create_on_device");
     match CudaBackend::new_on_device(device_ordinal, budget_bytes) {
         Ok(backend) => Box::into_raw(Box::new(DkBackendHandle { backend })),
         Err(e) => {
@@ -3176,6 +3226,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
     max_seq_len: usize,
     max_prefill_len: usize,
 ) -> *mut DkMgpuLlmHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_llm_engine_create");
     let res = (|| -> Result<DkMgpuLlmHandle> {
         ensure_no_managed_call(Ungranted::Load)?;
         let mode_s = if mode_cstr.is_null() {
@@ -3209,6 +3260,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_llm_engine_destroy(h: *mut DkMgpuLlmHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_llm_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -3229,6 +3281,7 @@ pub unsafe extern "C" fn dk_mgpu_llm_generate(
     out_gen_len: *mut usize,
     out_metrics_f64: *mut f64, // [6]: [prefill_ms, decode_ms, total_ms, prefill_tps, decode_tps, eff_gbps]
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_llm_generate");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_ids_ptr.is_null() {
@@ -3278,6 +3331,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_flux_engine_create");
     flux_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
         FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
@@ -3289,6 +3343,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_engine_create_on_backends(
     count: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuFluxHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_flux_engine_create_on_backends");
     flux_handle(assigned_backends(handles, count).and_then(|backends| {
         FluxMultiGpuEngine::load_on_backends(backends, cstr_to_str(ckpt_path)?)
     }))
@@ -3309,6 +3364,7 @@ fn flux_handle(result: Result<FluxMultiGpuEngine>) -> *mut DkMgpuFluxHandle {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_flux_engine_destroy(h: *mut DkMgpuFluxHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_flux_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -3362,6 +3418,7 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_flux_forward_f32");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
@@ -3434,6 +3491,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
     per_gpu_budget_bytes: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_wan_engine_create");
     wan_handle(ensure_no_managed_call(Ungranted::Load).and_then(|()| {
         UniversalMultiGpuEngine::spawn(num_gpus, per_gpu_budget_bytes, cstr_to_str(ckpt_path)?)
     }))
@@ -3445,6 +3503,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_engine_create_on_backends(
     count: usize,
     ckpt_path: *const c_char,
 ) -> *mut DkMgpuWanHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_wan_engine_create_on_backends");
     wan_handle(assigned_backends(handles, count).and_then(|backends| {
         UniversalMultiGpuEngine::spawn_on_backends(backends, cstr_to_str(ckpt_path)?)
     }))
@@ -3478,11 +3537,13 @@ fn diffusion_handle(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_wan_engine_destroy(h: *mut DkMgpuWanHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_wan_engine_destroy");
     dk_mgpu_diffusion_engine_destroy(h);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_diffusion_engine_destroy(h: *mut DkDiffusionHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_diffusion_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -3531,6 +3592,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_wan_forward_f32");
     let res = (|| -> Result<()> {
         // The handle lends its engine to a call that carries no grant, and asks once
         // whether such a call may start, before any other argument is read. With no
@@ -3655,6 +3717,7 @@ pub unsafe extern "C" fn dk_flux_read_pv_skip_stats(
     out_skipped: *mut u64,
     out_total: *mut u64,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_read_pv_skip_stats");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkFluxEngineHandle");
@@ -3706,6 +3769,7 @@ pub unsafe extern "C" fn dk_wan_read_pv_skip_stats(
     out_skipped: *mut u64,
     out_total: *mut u64,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_read_pv_skip_stats");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkWanEngineHandle");
@@ -3739,6 +3803,7 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
     out_rgb_hwc_ptr: *mut f32,
     out_rgb_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_image_vae_decode_f32");
     let res = (|| -> Result<()> {
         if backend_h.is_null() || latent_chw_ptr.is_null() || out_rgb_hwc_ptr.is_null() {
             bail!("Null pointer in dk_minimax_image_vae_decode_f32");
@@ -3814,6 +3879,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkQwen3VlEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_create");
     into_handle(
         ungranted_backend(backend_h)
             .and_then(|backend| load_qwen3vl(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
@@ -3836,6 +3902,7 @@ fn load_qwen3vl(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_encoder_destroy(h: *mut DkQwen3VlEncoderHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -3858,6 +3925,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
     out_hidden_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_encode");
     let res = (|| -> Result<()> {
         if h.is_null()
             || token_ids_ptr.is_null()
@@ -3907,6 +3975,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
     out_hidden_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_encode_images");
     let res = (|| -> Result<()> {
         if h.is_null()
             || token_ids_ptr.is_null()
@@ -3980,6 +4049,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
     prefix_tags_ptr: *const i64,
     prefix_len: usize,
 ) -> *mut DkQwen3VlPrefixHandle {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_cache_prefix");
     let res = (|| -> Result<DkQwen3VlPrefixHandle> {
         if h.is_null() || prefix_ids_ptr.is_null() || prefix_tags_ptr.is_null() {
             bail!("Null pointer in dk_qwen3vl_encoder_cache_prefix");
@@ -4001,6 +4071,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen3vl_prefix_destroy(p: *mut DkQwen3VlPrefixHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_prefix_destroy");
     if !p.is_null() {
         drop(Box::from_raw(p));
     }
@@ -4016,6 +4087,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
     out_hidden_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_encode_with_prefix");
     let res = (|| -> Result<()> {
         if h.is_null()
             || prefix_h.is_null()
@@ -4052,6 +4124,7 @@ pub unsafe extern "C" fn dk_qwen3vl_park_to_host(
     h: *mut DkQwen3VlEncoderHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
@@ -4077,6 +4150,7 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_resume_on_gpu");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
@@ -4116,6 +4190,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxAudioVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_audio_vae_create");
     into_handle(
         ungranted_backend(backend_h)
             .and_then(|backend| load_audio_vae(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
@@ -4133,6 +4208,7 @@ fn load_audio_vae(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_minimax_audio_vae_destroy(h: *mut DkMiniMaxAudioVaeHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_audio_vae_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -4148,6 +4224,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
     out_waveform_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_audio_vae_decode_f32");
     let res = (|| -> Result<()> {
         if h.is_null() || latent_f32_ptr.is_null() || out_waveform_f32_ptr.is_null() {
             bail!("Null pointer in dk_minimax_audio_vae_decode_f32");
@@ -4199,6 +4276,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
     h: *mut DkMiniMaxAudioVaeHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_audio_vae_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkMiniMaxAudioVaeHandle");
@@ -4277,6 +4355,7 @@ pub unsafe extern "C" fn dk_h3_frame_encoder_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_h3_frame_encoder_create");
     video_vae_handle(backend_h, ckpt_path, true)
 }
 
@@ -4285,6 +4364,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkMiniMaxVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_create");
     video_vae_handle(backend_h, ckpt_path, false)
 }
 
@@ -4321,6 +4401,7 @@ fn load_video_vae(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_minimax_video_vae_destroy(h: *mut DkMiniMaxVideoVaeHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -4356,6 +4437,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
     out_frames_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_decode_f32");
     let res = (|| -> Result<()> {
         if h.is_null() || latent_f32_ptr.is_null() || out_frames_f32_ptr.is_null() {
             bail!("Null pointer in dk_minimax_video_vae_decode_f32");
@@ -4398,6 +4480,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_frame_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_encode_frame_f32");
     dk_minimax_video_vae_encode_f32(h, pixels_ptr, 1, height, width, out_ptr, out_len)
 }
 
@@ -4412,6 +4495,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_encode_f32(
     out_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_encode_f32");
     let res = (|| -> Result<()> {
         if h.is_null() || pixels_ptr.is_null() || out_ptr.is_null() {
             bail!("Null pointer in dk_minimax_video_vae_encode_f32");
@@ -4460,6 +4544,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
     h: *mut DkMiniMaxVideoVaeHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
@@ -4517,6 +4602,7 @@ pub unsafe extern "C" fn dk_nextdit_engine_create(
     bh: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkNextDiTEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_nextdit_engine_create");
     let res = (|| -> Result<DkNextDiTEngineHandle> {
         if bh.is_null() {
             bail!("Null DkBackendHandle");
@@ -4543,6 +4629,7 @@ pub unsafe extern "C" fn dk_nextdit_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_nextdit_engine_destroy(h: *mut DkNextDiTEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_nextdit_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -4566,6 +4653,7 @@ pub unsafe extern "C" fn dk_nextdit_forward_device(
     out_dtype_code: i32,
     caller_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_nextdit_forward_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -4612,6 +4700,7 @@ pub unsafe extern "C" fn dk_nextdit_park_to_host(
     h: *mut DkNextDiTEngineHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_nextdit_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkNextDiTEngineHandle");
@@ -4637,6 +4726,7 @@ pub unsafe extern "C" fn dk_nextdit_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_nextdit_resume_on_gpu");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -4662,6 +4752,7 @@ pub unsafe extern "C" fn dk_qwen_image_engine_create(
     bh: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkQwenImageEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_engine_create");
     let res = (|| -> Result<DkQwenImageEngineHandle> {
         if bh.is_null() {
             bail!("Null DkBackendHandle");
@@ -4688,6 +4779,7 @@ pub unsafe extern "C" fn dk_qwen_image_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen_image_engine_destroy(h: *mut DkQwenImageEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -4709,6 +4801,7 @@ pub unsafe extern "C" fn dk_qwen_image_forward_device(
     lat_w: usize,
     caller_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_forward_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -4753,6 +4846,7 @@ pub unsafe extern "C" fn dk_qwen_image_park_to_host(
     h: *mut DkQwenImageEngineHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkQwenImageEngineHandle");
@@ -4778,6 +4872,7 @@ pub unsafe extern "C" fn dk_qwen_image_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_resume_on_gpu");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -4803,6 +4898,7 @@ pub unsafe extern "C" fn dk_wan_vae_engine_create(
     bh: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkWanVaeEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_engine_create");
     let res = (|| -> Result<DkWanVaeEngineHandle> {
         if bh.is_null() {
             bail!("Null DkBackendHandle");
@@ -4829,6 +4925,7 @@ pub unsafe extern "C" fn dk_wan_vae_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_vae_engine_destroy(h: *mut DkWanVaeEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -4865,6 +4962,7 @@ pub unsafe extern "C" fn dk_wan_vae_decode_device(
     w_lat: usize,
     caller_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_decode_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || z_dev.is_null() || out_dev.is_null() {
@@ -4902,6 +5000,7 @@ pub unsafe extern "C" fn dk_wan_vae_encode_device(
     w_vid: usize,
     caller_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_encode_device");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || x_dev.is_null() || out_mu_dev.is_null() {
@@ -4931,6 +5030,7 @@ pub unsafe extern "C" fn dk_wan_vae_park_to_host(
     h: *mut DkWanVaeEngineHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkWanVaeEngineHandle");
@@ -4956,6 +5056,7 @@ pub unsafe extern "C" fn dk_wan_vae_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_vae_resume_on_gpu");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -4981,6 +5082,7 @@ pub unsafe extern "C" fn dk_clip_text_engine_create(
     bh: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkClipTextEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_clip_text_engine_create");
     let res = (|| -> Result<DkClipTextEngineHandle> {
         if bh.is_null() {
             bail!("Null DkBackendHandle");
@@ -4999,6 +5101,7 @@ pub unsafe extern "C" fn dk_clip_text_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_clip_text_engine_destroy(h: *mut DkClipTextEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_clip_text_engine_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -5033,6 +5136,7 @@ pub unsafe extern "C" fn dk_clip_text_encode_ids(
     out_pooled_f32: *mut f32,
     out_proj_pooled_f32: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_clip_text_encode_ids");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() {
@@ -5082,6 +5186,7 @@ pub unsafe extern "C" fn dk_clip_text_park_to_host(
     h: *mut DkClipTextEngineHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_clip_text_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkClipTextEngineHandle");
@@ -5107,6 +5212,7 @@ pub unsafe extern "C" fn dk_clip_text_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_clip_text_resume_on_gpu");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -5132,6 +5238,7 @@ pub unsafe extern "C" fn dk_t5_encoder_create(
     bh: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkT5EncoderEngineHandle {
+    let _span = dinkster_hal::span_trace::call("dk_t5_encoder_create");
     let res = (|| -> Result<DkT5EncoderEngineHandle> {
         if bh.is_null() {
             bail!("Null DkBackendHandle");
@@ -5150,6 +5257,7 @@ pub unsafe extern "C" fn dk_t5_encoder_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_t5_encoder_destroy(h: *mut DkT5EncoderEngineHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_t5_encoder_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -5181,6 +5289,7 @@ pub unsafe extern "C" fn dk_t5_encoder_encode_ids(
     seq_len: usize,
     out_hidden_f32: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_t5_encoder_encode_ids");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || token_ids_ptr.is_null() || out_hidden_f32.is_null() {
@@ -5209,6 +5318,7 @@ pub unsafe extern "C" fn dk_t5_encoder_park_to_host(
     h: *mut DkT5EncoderEngineHandle,
     out_freed_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_t5_encoder_park_to_host");
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkT5EncoderEngineHandle");
@@ -5234,6 +5344,7 @@ pub unsafe extern "C" fn dk_t5_encoder_resume_on_gpu(
     headroom_bytes: usize,
     out_mapped_bytes: *mut usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_t5_encoder_resume_on_gpu");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() {
@@ -5260,6 +5371,7 @@ pub unsafe extern "C" fn dk_ffi_attention_capabilities(
     out_cudnn_version: *mut usize,
     out_has_sage3_nvfp4: *mut i32,
 ) {
+    let _span = dinkster_hal::span_trace::call("dk_ffi_attention_capabilities");
     if !out_has_cudnn.is_null() {
         *out_has_cudnn = i32::from(dinkster_kernels::dk_has_cudnn_sdpa());
     }
@@ -5276,6 +5388,7 @@ pub unsafe extern "C" fn dk_ffi_attention_prewarm(
     workspace_ptr: *mut c_void,
     workspace_bytes: usize,
 ) {
+    let _span = dinkster_hal::span_trace::call("dk_ffi_attention_prewarm");
     dinkster_kernels::dk_set_attention_workspace(workspace_ptr, workspace_bytes);
     dinkster_kernels::dk_prewarm_fa_tma_ws();
     dinkster_kernels::dk_prewarm_sage3_nvfp4();
@@ -5311,6 +5424,7 @@ pub unsafe extern "C" fn dk_ffi_attention_fwd(
     total_steps: usize,
     stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_ffi_attention_fwd");
     let res = (|| -> Result<()> {
         let p_str = if policy_name.is_null() {
             "auto_exact"
@@ -5412,6 +5526,7 @@ pub unsafe extern "C" fn dk_prepare_seed_noise_f32(
     batch_inds_len: usize,
     out_f32: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_prepare_seed_noise_f32");
     let res = (|| -> Result<()> {
         if shape_ptr.is_null() || out_f32.is_null() || ndim == 0 {
             bail!("dk_prepare_seed_noise_f32 received null pointer or zero rank");
@@ -5468,6 +5583,7 @@ pub extern "C" fn dk_host_ram_pool_announce_load_bytes(bytes: usize) {
 /// be read from their checkpoint again. Returns the bytes freed.
 #[no_mangle]
 pub extern "C" fn dk_host_ram_pool_release(bytes: usize) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_host_ram_pool_release");
     dinkster_hal::HostRamPool::global().release(bytes)
 }
 
@@ -5495,6 +5611,7 @@ pub extern "C" fn dk_report_inproc_external_vram_bytes(device_ordinal: i32, byte
 /// host-RAM assertions see settled physical counters immediately.
 #[no_mangle]
 pub extern "C" fn dk_flush_async_host_decommits() {
+    let _span = dinkster_hal::span_trace::call("dk_flush_async_host_decommits");
     dinkster_hal::flush_async_host_decommits();
 }
 
@@ -5507,6 +5624,7 @@ pub extern "C" fn dk_flush_async_host_decommits() {
 /// sets no commit limit).
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_host_ram_pool_stats");
     if out_stats.is_null() || len < 11 {
         return -1;
     }
@@ -5554,6 +5672,7 @@ pub struct DkExecutionContextHandle {
 pub unsafe extern "C" fn dk_execution_context_create(
     backend_h: *const DkBackendHandle,
 ) -> *mut DkExecutionContextHandle {
+    let _span = dinkster_hal::span_trace::call("dk_execution_context_create");
     let res = (|| -> Result<DkExecutionContextHandle> {
         if backend_h.is_null() {
             bail!("Null DkBackendHandle in dk_execution_context_create");
@@ -5576,6 +5695,7 @@ pub unsafe extern "C" fn dk_execution_context_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_execution_context_destroy(h: *mut DkExecutionContextHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_execution_context_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -5607,6 +5727,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
     out_hidden_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen3vl_encoder_encode_with_ctx");
     let res = (|| -> Result<()> {
         if h.is_null()
             || ctx_h.is_null()
@@ -5647,6 +5768,7 @@ pub unsafe extern "C" fn dk_h3_refine_text_with_ctx(
     text_len: usize,
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_refine_text_with_ctx");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || ctx_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
@@ -5693,6 +5815,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_with_ctx(
     out_vel_v_ptr: *mut f32,
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_h3_forward_velocity_with_ctx");
     let res = (|| -> Result<()> {
         ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null()
@@ -5820,6 +5943,7 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
     out_waveform_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_audio_vae_decode_f32_with_ctx");
     let res = (|| -> Result<()> {
         if h.is_null()
             || ctx_h.is_null()
@@ -5869,6 +5993,7 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
     out_frames_f32_ptr: *mut f32,
     out_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_minimax_video_vae_decode_f32_with_ctx");
     let res = (|| -> Result<()> {
         if h.is_null()
             || ctx_h.is_null()

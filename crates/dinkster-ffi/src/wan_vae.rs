@@ -55,6 +55,7 @@ pub unsafe extern "C" fn dk_wan_video_vae_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkWanVideoVaeHandle {
+    let _span = dinkster_hal::span_trace::call("dk_wan_video_vae_create");
     into_handle(ungranted_backend(backend).and_then(|backend| {
         load_wan_video_vae(backend, cstr_to_str(checkpoint)?, Keep::Ungranted)
     }))
@@ -62,6 +63,7 @@ pub unsafe extern "C" fn dk_wan_video_vae_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_video_vae_destroy(h: *mut DkWanVideoVaeHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_wan_video_vae_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -70,6 +72,7 @@ pub unsafe extern "C" fn dk_wan_video_vae_destroy(h: *mut DkWanVideoVaeHandle) {
 /// Channels of the latents the VAE decodes.
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_video_vae_latent_channels(h: &DkWanVideoVaeHandle) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_wan_video_vae_latent_channels");
     h.latent_channels
 }
 
@@ -105,6 +108,7 @@ pub unsafe extern "C" fn dk_wan_video_vae_decode_f32(
     video: *mut f32,
     video_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_video_vae_decode_f32");
     status((|| {
         let h = h.as_mut().context("Null Wan VAE handle")?;
         let latent_len = [h.latent_channels, frames, height, width]
@@ -148,6 +152,7 @@ pub unsafe extern "C" fn dk_wan_video_vae_weight_owners(
 /// `usize::MAX` after an error.
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_video_vae_park(h: *mut DkWanVideoVaeHandle) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_wan_video_vae_park");
     let freed = h
         .as_mut()
         .context("Null Wan VAE handle")

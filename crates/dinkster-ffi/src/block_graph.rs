@@ -19,6 +19,7 @@ pub struct DkBlockGraphHandle {
 /// `BlockGraphValidationError {json}`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_block_graph_validate(graph_json: *const c_char, ckpt_path: *const c_char) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_block_graph_validate");
     let res = (|| -> Result<()> {
         validate_json(cstr_to_str(graph_json)?, cstr_to_str(ckpt_path)?).map(|_| ())
     })();
@@ -39,6 +40,7 @@ pub unsafe extern "C" fn dk_block_graph_create(
     graph_json: *const c_char,
     ckpt_path: *const c_char,
 ) -> *mut DkBlockGraphHandle {
+    let _span = dinkster_hal::span_trace::call("dk_block_graph_create");
     let res = (|| -> Result<DkBlockGraphHandle> {
         let backend = Arc::clone(crate::ungranted_backend(bh)?);
         let engine = BlockGraphEngine::load(&backend, cstr_to_str(graph_json)?, cstr_to_str(ckpt_path)?)?;
@@ -60,6 +62,7 @@ pub unsafe extern "C" fn dk_block_graph_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_block_graph_destroy(h: *mut DkBlockGraphHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_block_graph_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -72,6 +75,7 @@ pub unsafe extern "C" fn dk_block_graph_num_resident(h: *const DkBlockGraphHandl
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_block_graph_park(h: *mut DkBlockGraphHandle) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_block_graph_park");
     let res = (|| -> Result<()> {
         let Some(handle) = h.as_mut() else {
             bail!("Null DkBlockGraphHandle");
@@ -101,6 +105,7 @@ pub unsafe extern "C" fn dk_block_graph_run(
     n_io: usize,
     caller_stream: *mut c_void,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_block_graph_run");
     let res = (|| -> Result<()> {
         crate::ensure_no_managed_call(crate::Ungranted::Call)?;
         let Some(handle) = h.as_mut() else {

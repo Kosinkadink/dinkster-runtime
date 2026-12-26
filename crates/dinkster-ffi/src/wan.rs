@@ -70,6 +70,7 @@ pub unsafe extern "C" fn dk_wan_sampler_create(
     count: usize,
     checkpoint: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_wan_sampler_create");
     diffusion_handle(
         assigned_backends(handles, count).and_then(|backends| {
             let path = cstr_to_str(checkpoint)?;
@@ -134,6 +135,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<DkDispatch>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_sample_f32");
     status(dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         let h = handle.as_mut().context("Null diffusion handle")?;
         let granted = crate::sampling::granted_ranks(ranks, rank_count)?;
@@ -258,6 +260,7 @@ pub unsafe extern "C" fn dk_wan_text_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkWanTextEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_wan_text_encoder_create");
     into_handle(ungranted_backend(backend).and_then(|backend| {
         load_wan_text_encoder(backend, cstr_to_str(checkpoint)?, Keep::Ungranted)
     }))
@@ -282,6 +285,7 @@ pub(crate) fn load_wan_text_encoder(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_text_encoder_destroy(h: *mut DkWanTextEncoderHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_wan_text_encoder_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -313,6 +317,7 @@ pub unsafe extern "C" fn dk_wan_text_encode(
     text: *mut f32,
     text_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_wan_text_encode");
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Wan text encoder handle")?;
         let (_running, encoder) = h.execution.run()?;
@@ -346,6 +351,7 @@ pub unsafe extern "C" fn dk_wan_text_encoder_weight_owners(
 /// `usize::MAX` after an error.
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_text_encoder_park(h: *mut DkWanTextEncoderHandle) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_wan_text_encoder_park");
     let freed = h
         .as_mut()
         .context("Null Wan text encoder handle")

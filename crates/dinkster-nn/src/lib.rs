@@ -85,6 +85,8 @@ fn par_copy_bytes_of(dst: &mut [u8], src: &[u8], reread: bool) {
     if read {
         return;
     }
+    let mut timed = dinkster_hal::span_trace::begin(dinkster_hal::span_trace::Meter::HostCopy);
+    timed.bytes(src.len());
     if src.len() >= (2 << 20) {
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))

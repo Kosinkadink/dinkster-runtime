@@ -110,6 +110,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<DkDispatch>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_sample_f32");
     status(dinkster_hal::with_cancel_probe(
         cancelled,
         || -> Result<()> {
@@ -255,6 +256,7 @@ pub(crate) fn load_qwen_image_text_encoder(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_qwen_image_text_encoder_destroy(h: *mut DkQwenImageTextEncoderHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_text_encoder_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -289,6 +291,7 @@ pub unsafe extern "C" fn dk_qwen_image_text_encode(
     text: *mut f32,
     text_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_text_encode");
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Qwen-Image text encoder handle")?;
         let (_running, encoder) = h.execution.run()?;
@@ -327,6 +330,7 @@ pub unsafe extern "C" fn dk_qwen_image_text_encoder_weight_owners(
 pub unsafe extern "C" fn dk_qwen_image_text_encoder_park(
     h: *mut DkQwenImageTextEncoderHandle,
 ) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_qwen_image_text_encoder_park");
     let freed = (|| -> Result<usize> {
         let h = h.as_mut().context("Null Qwen-Image text encoder handle")?;
         h.execution.at_rest_mut().park()

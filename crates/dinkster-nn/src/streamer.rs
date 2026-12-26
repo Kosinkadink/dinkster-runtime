@@ -1519,6 +1519,16 @@ impl BlockStreamer {
         let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
             .context("reserving the weight arena's address range")?;
         let num_blocks = block_caps_bytes.len();
+        let mut span = dinkster_hal::span_trace::scope("load", || {
+            format!("arena {} of {num_blocks} blocks", arena.arena_id())
+        });
+        span.set("arena", arena.arena_id() as u64);
+        span.set("total_bytes", block_caps_bytes.iter().sum::<usize>() as u64);
+        let pack_timed = |i: usize, sw: &mut SliceBlobWriter<'_>| {
+            let _timed = dinkster_hal::span_trace::begin(dinkster_hal::span_trace::Meter::Pack);
+            pack_into_pinned(i, sw)
+        };
+        let pack_into_pinned = &pack_timed;
         // Managed loads already reserve their staging space. Clear any load announcement
         // without asking idle models to make room for optional checkpoint copies.
         let pool = dinkster_hal::HostRamPool::global();

@@ -3125,7 +3125,12 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
                 .then(|| (m.file.clone(), offset, m.used.clone()))
         });
         range.is_some_and(|(file, offset, used)| {
+            use dinkster_hal::span_trace::{self, FileBytes, Meter};
+            let mut timed = span_trace::begin(Meter::Read);
+            timed.bytes(src.len());
             let read = file.read(dst, offset);
+            let how = if read { FileBytes::Buffered } else { FileBytes::Mapped };
+            span_trace::file_bytes(&used.path, how, src.len() as u64);
             if read {
                 used.reader_copied_bytes
                     .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -3199,6 +3204,7 @@ impl Drop for ReadBuffer {
 #[cfg(target_os = "linux")]
 mod direct_read {
     use super::{MappingUse, ReadBuffer, OPEN_MAPPINGS};
+    use dinkster_hal::span_trace::{self, FileBytes, Meter};
     use rayon::prelude::*;
     use std::fs::File;
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -3361,6 +3367,11 @@ mod direct_read {
             return false;
         };
         let file_off = addr - mapping_addr;
+        let mut timed = span_trace::begin(Meter::Read);
+        timed.bytes(src.len());
+        let traced = |how: FileBytes, bytes: usize| {
+            span_trace::file_bytes(&mapping.path, how, bytes as u64);
+        };
         // Only bytes a read delivered count as copied: what a failed read leaves to a copy
         // out of the mapping does not.
         let copied = |bytes: usize| {
@@ -3376,10 +3387,12 @@ mod direct_read {
             if read {
                 copied(src.len());
             }
+            traced(if read { FileBytes::Buffered } else { FileBytes::Mapped }, src.len());
             return read;
         }
         let file = if past_cache {
             let Some(file) = direct_file(&mapping) else {
+                traced(FileBytes::Mapped, src.len());
                 return false;
             };
             // Bytes the reader fetches itself: reading them ahead into the file cache
@@ -3401,8 +3414,10 @@ mod direct_read {
                 let direct = file.is_some_and(|file| !in_file_cache(s) && read_chunk(file, off, d));
                 if direct || read_cached(&mapping, off, d) {
                     copied(d.len());
+                    traced(if direct { FileBytes::Direct } else { FileBytes::Buffered }, d.len());
                 } else {
                     d.copy_from_slice(s);
+                    traced(FileBytes::Mapped, d.len());
                 }
             });
         // Rebuilding a discarded block can read outside an OpenFileReadAhead scope.

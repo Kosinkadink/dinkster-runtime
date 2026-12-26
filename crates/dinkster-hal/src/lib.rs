@@ -97,6 +97,7 @@ pub enum BackendKind {
 }
 
 pub mod traits;
+pub mod span_trace;
 pub use traits::*;
 
 pub mod pool;
@@ -1397,6 +1398,7 @@ impl CudaBackend {
 
     pub fn sync_compute(&self) -> Result<()> {
         self.bind_thread();
+        let _timed = span_trace::begin(span_trace::Meter::WaitCompute);
         let rc = unsafe { (self.hal.stream_sync)(self.compute_stream()) };
         if rc != 0 {
             bail!("compute stream sync failed: {rc}");
@@ -1406,6 +1408,7 @@ impl CudaBackend {
 
     pub fn sync_dma(&self) -> Result<()> {
         self.bind_thread();
+        let _timed = span_trace::begin(span_trace::Meter::WaitDma);
         let rc = unsafe { (self.hal.stream_sync)(self.dma_stream()) };
         if rc != 0 {
             bail!("dma stream sync failed: {rc}");
@@ -1899,6 +1902,7 @@ impl Drop for CudaBackend {
     fn drop(&mut self) {
         self.bind_thread();
         let _ = self.sync_all();
+        span_trace::settle_device_waits();
         if let Some(mut span) = self.library_workspace.lock().unwrap().take() {
             self.pool.free(self, &mut span);
         }
@@ -1998,6 +2002,7 @@ impl GpuEvent {
 
     pub fn wait_on(&self, stream: *mut c_void) -> Result<()> {
         self.bind_ctx();
+        span_trace::count(span_trace::Meter::StreamWait);
         let rc = unsafe { (self.hal.stream_wait_event)(stream, self.ev) };
         if rc != 0 {
             bail!("dk_stream_wait_event failed");
@@ -2007,6 +2012,7 @@ impl GpuEvent {
 
     pub fn synchronize(&self) -> Result<()> {
         self.bind_ctx();
+        let _timed = span_trace::begin(span_trace::Meter::WaitEvent);
         let rc = unsafe { (self.hal.event_sync)(self.ev) };
         if rc != 0 {
             bail!("dk_event_sync failed");

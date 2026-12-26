@@ -347,6 +347,9 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
+    /// Under `DK_SPAN_TRACE`: the open pass, and how many passes have begun.
+    pass_span: dinkster_hal::span_trace::Scope,
+    passes_begun: u64,
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
     /// A pass has streamed since this model last took the device's stage turn from another
@@ -647,6 +650,8 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
+            pass_span: Default::default(),
+            passes_begun: 0,
             stage_ceiling: None,
             streamed_in_turn: false,
             placed_after_refusal: false,
@@ -1790,6 +1795,58 @@ impl WeightArena {
     /// twice. Any other failure is returned as it is, with the arena parked
     /// (`park_unplaced`).
     fn refit(&mut self, avail_bytes: usize) -> Result<()> {
+        let mut span = self.span("placement");
+        span.set("avail_bytes", avail_bytes as u64);
+        let refitted = self.refit_traced(avail_bytes);
+        if span.is_open() {
+            span.set("resident_after_bytes", self.prefix.iter().sum::<usize>() as u64);
+            span.set("failed", refitted.is_err() as u64);
+        }
+        refitted
+    }
+
+    /// A scope of `kind` for the trace, named by the arena and the checkpoint its blocks
+    /// are packed from.
+    fn span(&self, kind: &'static str) -> dinkster_hal::span_trace::Scope {
+        if !dinkster_hal::span_trace::on() {
+            return Default::default();
+        }
+        let mut span = dinkster_hal::span_trace::scope(kind, || {
+            let from = self.host.source_file_name().unwrap_or_default();
+            format!("arena {} {from}", self.arena_id)
+        });
+        span.set("arena", self.arena_id as u64);
+        span.set("total_bytes", self.total_bytes() as u64);
+        span.set("resident_bytes", self.prefix.iter().sum::<usize>() as u64);
+        span
+    }
+
+    /// `event.wait_on(stream)`. Where the trace times the device's streams, events queued
+    /// on `stream` before and after the wait say how long the stream waited; a thread of
+    /// the trace waits for them, and nothing queued here does.
+    fn wait_traced(backend: &Arc<CudaBackend>, event: &GpuEvent, stream: *mut c_void) -> Result<()> {
+        use dinkster_hal::span_trace::{self, Meter};
+        if !span_trace::device_on() {
+            return event.wait_on(stream);
+        }
+        let meter = if stream == backend.dma_stream() {
+            Meter::DeviceCopiesWait
+        } else if stream == backend.compute_stream() {
+            Meter::DeviceWaitsForCopies
+        } else {
+            // A stream of another device, whose events this arena does not make.
+            return event.wait_on(stream);
+        };
+        let before = GpuEvent::new_on(backend)?;
+        before.record(stream)?;
+        event.wait_on(stream)?;
+        let after = GpuEvent::new_on(backend)?;
+        after.record(stream)?;
+        span_trace::device_wait(stream as usize, meter, before, after);
+        Ok(())
+    }
+
+    fn refit_traced(&mut self, avail_bytes: usize) -> Result<()> {
         self.remake_lost_merges()?;
         let is_wddm = self.backend.pool().is_wddm(&self.backend);
         let max_attempts = 6usize;
@@ -2920,7 +2977,7 @@ impl WeightArena {
                     p = q;
                 }
                 if p < end {
-                    self.compute_done[self.streamed[j]].wait_on(dma_stream)?;
+                    Self::wait_traced(&self.backend, &self.compute_done[self.streamed[j]], dma_stream)?;
                     j += 1;
                 }
             }
@@ -2957,10 +3014,10 @@ impl WeightArena {
             // Every copy queued from here on follows all that the last pass read, and all
             // work queued from here on follows every copy queued so far.
             if op.last_compute != NONE {
-                op.compute_ev[op.last_compute as usize].wait_on(dma_stream)?;
+                Self::wait_traced(&self.backend, &op.compute_ev[op.last_compute as usize], dma_stream)?;
             }
             if op.last_batch != NONE {
-                op.dma_ev[op.last_batch as usize].wait_on(compute_stream)?;
+                Self::wait_traced(&self.backend, &op.dma_ev[op.last_batch as usize], compute_stream)?;
             }
         }
         op.reader.fill(NONE);
@@ -3062,7 +3119,7 @@ impl WeightArena {
                 q += 1;
             }
             if let Some(wait) = wait {
-                op.compute_ev[wait as usize].wait_on(dma_stream)?;
+                Self::wait_traced(&self.backend, &op.compute_ev[wait as usize], dma_stream)?;
                 op.dma_waited = wait;
             }
             let _ = ring;
@@ -3268,7 +3325,7 @@ impl WeightArena {
             .op_fill(op, i, p0, p1, op.consumed, false)?
             .unwrap_or(NONE);
         if depends != NONE && (op.compute_waited == NONE || depends > op.compute_waited) {
-            op.dma_ev[depends as usize].wait_on(compute_stream)?;
+            Self::wait_traced(&self.backend, &op.dma_ev[depends as usize], compute_stream)?;
             op.compute_waited = depends;
         }
         let n = op.anns;
@@ -3303,6 +3360,22 @@ impl WeightArena {
     }
 
     pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
+        if dinkster_hal::span_trace::on() {
+            self.passes_begun += 1;
+            let mut span = self.span("pass");
+            span.set("pass", self.passes_begun);
+            span.set("streams_bytes", self.total_bytes().saturating_sub(self.prefix.iter().sum()) as u64);
+            self.pass_span = span;
+        }
+        let began = self.begin_traced_pass_on(pass_backend);
+        if began.is_err() {
+            let mut span = std::mem::take(&mut self.pass_span);
+            span.set("failed", 1);
+        }
+        began
+    }
+
+    fn begin_traced_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
@@ -3365,7 +3438,7 @@ impl WeightArena {
             self.prefetched = false;
         } else {
             // Nothing later in this pass may overwrite a tail the last pass still reads.
-            self.compute_done[last].wait_on(dma_stream)?;
+            Self::wait_traced(&self.backend, &self.compute_done[last], dma_stream)?;
         }
         self.wait_cursor = 0;
         self.pass_open = true;
@@ -3390,6 +3463,13 @@ impl WeightArena {
 
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
+        let mut span = std::mem::take(&mut self.pass_span);
+        if span.is_open() {
+            span.set("copied_ahead_bytes", self.copied_ahead.get() as u64);
+            span.set("copied_late_bytes", self.copied_late.get() as u64);
+            span.set("link_bytes_per_s", self.link_rate.unwrap_or(0.0) as u64);
+        }
+        drop(span);
         self.busy = false;
         self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;
@@ -3404,7 +3484,7 @@ impl WeightArena {
             self.load_from_host(i, from, to)?;
         }
         self.dma_done[i].record(self.backend.dma_stream())?;
-        self.dma_done[i].wait_on(compute_stream)?;
+        Self::wait_traced(&self.backend, &self.dma_done[i], compute_stream)?;
         self.by_op.as_mut().unwrap().pending_fixed[i].clear();
         Ok(())
     }
@@ -3426,7 +3506,7 @@ impl WeightArena {
             if self.next_copy <= k {
                 self.queue_streamed(k)?;
             }
-            self.dma_done[i].wait_on(compute_stream)?;
+            Self::wait_traced(&self.backend, &self.dma_done[i], compute_stream)?;
             if self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
                 self.merge_on_arrival_streamed_block(i, compute_stream)?;
             }

@@ -31,6 +31,7 @@ pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_with_adapters(
     checkpoint: *const c_char,
     adapters: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_mgpu_diffusion_engine_create_with_adapters");
     diffusion_handle(
         assigned_backends(handles, count).and_then(|backends| {
             let files = serde_json::from_str(cstr_to_str(adapters)?)?;
@@ -46,6 +47,7 @@ pub unsafe extern "C" fn dk_diffusion_add_replica(
     handle: &mut DkDiffusionHandle,
     backend: &DkBackendHandle,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_diffusion_add_replica");
     // A managed handle is refused before the backend is claimed for loads without a grant.
     let added = handle.execution.run_ungranted().and_then(|engine| {
         engine.add_replica(crate::ungranted_backend(backend)?.clone())
@@ -410,6 +412,7 @@ pub unsafe extern "C" fn dk_diffusion_sampling_devices(
     devices: *mut usize,
     dispatch: Option<DkDispatch>,
 ) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_diffusion_sampling_devices");
     let result = cstr_to_str(spec)
         .and_then(|json| Ok(serde_json::from_str::<RankSpec>(json)?))
         .and_then(sampling_devices)
@@ -442,6 +445,7 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     width: usize,
     audio_frames: usize,
 ) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_h3_sampling_ranks_v2");
     let result = parse_window_spec(windows).and_then(|windows| {
         let family = DiffusionFamilyKind::MiniMaxH3;
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
@@ -1161,6 +1165,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<DkDispatch>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_sample_conditioned_av_f32_with_events_v11");
     sample_conditioned_av(
         handle,
         granted_ranks(ranks, rank_count),
@@ -1230,6 +1235,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_sample_conditioned_av_f32_with_events_v10");
     sample_conditioned_av(
         handle,
         Ok((0..granted).collect()),

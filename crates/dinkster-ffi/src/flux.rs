@@ -69,6 +69,7 @@ pub unsafe extern "C" fn dk_flux_sampler_create(
     count: usize,
     checkpoint: *const c_char,
 ) -> *mut DkDiffusionHandle {
+    let _span = dinkster_hal::span_trace::call("dk_flux_sampler_create");
     diffusion_handle(
         assigned_backends(handles, count).and_then(|backends| {
             let path = cstr_to_str(checkpoint)?;
@@ -265,6 +266,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32_v2(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<DkDispatch>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_sample_f32_v2");
     let Ok(strategy) = cstr_to_str(strategy).map_err(|e| crate::set_err(&e)) else {
         return -1;
     };
@@ -292,6 +294,7 @@ pub unsafe extern "C" fn dk_flux_sample_f32(
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_sample_f32");
     sample(
         handle, Ok(vec![0]), seed, steps, cfg, sampler, "auto", positive, negative, height,
         width, latent, latent_len, cancelled, progress, None,
@@ -339,6 +342,7 @@ pub unsafe extern "C" fn dk_flux_text_encoder_create(
     clip_checkpoint: *const c_char,
     t5_checkpoint: *const c_char,
 ) -> *mut DkFluxTextEncoderHandle {
+    let _span = dinkster_hal::span_trace::call("dk_flux_text_encoder_create");
     into_handle(ungranted_backend(backend).and_then(|backend| {
         let (clip, t5) = (cstr_to_str(clip_checkpoint)?, cstr_to_str(t5_checkpoint)?);
         load_text_encoder(backend, clip, t5, Keep::Ungranted)
@@ -370,6 +374,7 @@ pub(crate) fn load_text_encoder(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_text_encoder_destroy(h: *mut DkFluxTextEncoderHandle) {
+    let _span = dinkster_hal::span_trace::call("dk_flux_text_encoder_destroy");
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
@@ -406,6 +411,7 @@ pub unsafe extern "C" fn dk_flux_text_encode(
     pooled: *mut f32,
     pooled_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_text_encode");
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
         let (_running, encoders) = h.execution.run()?;
@@ -454,6 +460,7 @@ pub unsafe extern "C" fn dk_flux_text_encoder_weight_owners(
 /// `usize::MAX` after an error.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_text_encoder_park(h: *mut DkFluxTextEncoderHandle) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_flux_text_encoder_park");
     let freed = (|| -> Result<usize> {
         let h = h.as_mut().context("Null Flux text encoder handle")?;
         h.execution.at_rest_mut().park()
@@ -494,6 +501,7 @@ pub unsafe extern "C" fn dk_flux_vae_decode_f32(
     image: *mut f32,
     image_len: usize,
 ) -> i32 {
+    let _span = dinkster_hal::span_trace::call("dk_flux_vae_decode_f32");
     status((|| -> Result<()> {
         let h = h.as_mut().context("Null VAE handle")?;
         let (_running, engine) =
@@ -542,6 +550,7 @@ pub unsafe extern "C" fn dk_flux_vae_weight_owners(h: &DkVaeEngineHandle) -> *mu
 /// after an error.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_vae_park(h: *mut DkVaeEngineHandle) -> usize {
+    let _span = dinkster_hal::span_trace::call("dk_flux_vae_park");
     let freed = h
         .as_mut()
         .context("Null VAE handle")
