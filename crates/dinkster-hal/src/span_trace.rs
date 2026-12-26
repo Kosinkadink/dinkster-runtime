@@ -27,6 +27,24 @@
 //! - `stream_wait`: waits of one device stream for another's event that were queued.
 //!   The device does the waiting, so only their number is known.
 //!
+//! Three more meters tell setting a model's work up from running it: `graph_capture` is
+//! the time from the start of a device graph's capture to its end, in which the work is
+//! recorded and not run; `graph_launch` is the calls that run a captured graph, with the
+//! host's time in them; `prewarm` is the calls that prepare a matrix product's plan.
+//! The first pass over an arena captures and later ones launch, so the two show apart
+//! in the lines of the passes.
+//!
+//! Every line also has `host_pool_bytes` and `host_required_bytes`, what the host memory
+//! pool counted as held and as required by running work when the scope ended. A pass has in addition what the host held of its arena's blocks then:
+//! `packed_copies_bytes`, copies of packed blocks that their checkpoint packs again;
+//! `produced_bytes`, bytes kept of what packs produced, which the checkpoint also
+//! rebuilds; `unbacked_copies_bytes`, copies nothing else holds; and `staging_bytes`,
+//! the buffer the pass read blocks into, which is given up when the pass ends. Of the
+//! first two it says what the blocks gained (`kept_bytes`) and lost (`dropped_bytes`)
+//! during the pass, block by block and net, and the same between the arena's last pass
+//! and this one (`kept_before_bytes`, `dropped_before_bytes`), which is where a load's
+//! copies and what another model's pressure took show.
+//!
 //! `files` holds, for each weight file by name, the bytes read past the file cache
 //! (`direct`), through it (`buffered`), and left to a copy out of the mapping (`mapped`).
 //! Where the system says which pages its file cache holds (Linux), `direct` bytes were
@@ -76,9 +94,12 @@ pub enum Meter {
     StreamWait,
     DeviceWaitsForCopies,
     DeviceCopiesWait,
+    GraphCapture,
+    GraphLaunch,
+    Prewarm,
 }
 
-const METERS: usize = 11;
+const METERS: usize = 14;
 const NAMES: [&str; METERS] = [
     "read",
     "host_copy",
@@ -91,6 +112,9 @@ const NAMES: [&str; METERS] = [
     "stream_wait",
     "device_waits_for_copies",
     "device_copies_wait",
+    "graph_capture",
+    "graph_launch",
+    "prewarm",
 ];
 
 /// How bytes of a weight file reached a pack.
@@ -389,6 +413,12 @@ impl Drop for Scope {
         for (key, value) in &open.fields {
             line.push_str(&format!(",\"{key}\":{value}"));
         }
+        let pool = crate::HostRamPool::global();
+        line.push_str(&format!(
+            ",\"host_pool_bytes\":{},\"host_required_bytes\":{}",
+            pool.held_bytes(),
+            pool.required_bytes()
+        ));
         for (i, name) in NAMES.iter().enumerate() {
             let [calls, bytes, ns, wall_ns] =
                 std::array::from_fn(|k| end.meters[i][k] - open.at.meters[i][k]);
@@ -482,5 +512,25 @@ pub fn settle_device_waits() {
     let began = Instant::now();
     while WATCHED.load(Relaxed) > 0 && began.elapsed().as_secs() < 10 {
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Timed>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Says that this thread began capturing a device graph.
+#[inline(always)]
+pub fn graph_capture_began() {
+    if on() {
+        CAPTURE.with(|capture| *capture.borrow_mut() = Some(begin(Meter::GraphCapture)));
+    }
+}
+
+/// Says that this thread's capture of a device graph ended.
+#[inline(always)]
+pub fn graph_capture_ended() {
+    if on() {
+        CAPTURE.with(|capture| capture.borrow_mut().take());
     }
 }

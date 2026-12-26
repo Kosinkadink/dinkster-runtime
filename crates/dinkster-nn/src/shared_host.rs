@@ -1081,6 +1081,31 @@ impl SharedHostWeights {
         }
     }
 
+    /// For a trace: of each block, the bytes the host holds a copy of that the checkpoint
+    /// packs again, the bytes it holds a copy of that nothing else holds, and the bytes
+    /// kept of what the block's pack produced, which the checkpoint also rebuilds.
+    pub(crate) fn traced_block_bytes(&self) -> Vec<[usize; 3]> {
+        let rebuilt = self.has_disk_repacker();
+        self.blocks
+            .iter()
+            .map(|block| {
+                let slot = block.lock().unwrap();
+                let copies: usize = slot.pieces.iter().map(|piece| piece.len).sum();
+                let produced = slot.packed.as_ref().map_or(0, |packed| packed.produced.0.len());
+                if rebuilt && !slot.dirty_host_mutation && !slot.merge_lost {
+                    [copies, 0, produced]
+                } else {
+                    [0, copies, produced]
+                }
+            })
+            .collect()
+    }
+
+    /// For a trace: the bytes of the buffer `staging` reads blocks into.
+    pub(crate) fn traced_staging_bytes(staging: &mut StagingCache) -> usize {
+        staging.get_mut().unwrap().as_ref().map_or(0, |staged| staged.buf.as_slice().len())
+    }
+
     /// The file name of the checkpoint the blocks are packed from, for a trace.
     pub(crate) fn source_file_name(&self) -> Option<String> {
         match self.repacker.read().unwrap().as_deref()? {

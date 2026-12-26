@@ -1451,6 +1451,7 @@ impl CudaBackend {
     }
 
     pub fn prewarm_gemm(&self, m: usize, n: usize, k: usize, dtype_code: i32, has_bias: bool) -> Result<()> {
+        let _timed = span_trace::begin(span_trace::Meter::Prewarm);
         let rc = unsafe {
             (self.hal.gemm_prewarm)(
                 self.raw.as_ptr(),
@@ -1813,6 +1814,7 @@ impl CudaBackend {
         if rc != 0 {
             bail!("dk_graph_begin_capture failed: {rc}");
         }
+        span_trace::graph_capture_began();
         self.capturing_graph.store(true, Ordering::Release);
         Ok(())
     }
@@ -1820,6 +1822,7 @@ impl CudaBackend {
     pub fn end_graph_capture(&self) -> Result<CudaGraph> {
         let mut exec: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { (self.hal.graph_end_capture)(self.raw.as_ptr(), &mut exec) };
+        span_trace::graph_capture_ended();
         self.capturing_graph.store(false, Ordering::Release);
         if rc != 0 || exec.is_null() {
             bail!("dk_graph_end_capture failed: {rc}");
@@ -1834,6 +1837,7 @@ impl CudaBackend {
     pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
         self.check_cancelled()?;
         self.bind_thread();
+        let _timed = span_trace::begin(span_trace::Meter::GraphLaunch);
         let rc = unsafe { (self.hal.graph_launch)(self.raw.as_ptr(), graph.exec) };
         if rc != 0 {
             bail!("dk_graph_launch failed: {rc}");

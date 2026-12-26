@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Summarizes DK_SPAN_TRACE files: one line for each exported call, in order.
 
-    python scripts/span_trace_summary.py TRACE.<pid>.jsonl [...] [--min-ms 50] [--since UNIX_S]
+    python scripts/span_trace_summary.py TRACE.<pid>.jsonl [...] [--min-ms 50] [--since UNIX_S] [--passes]
 
 A call's line gives when it began (seconds after the first line of its file, or after
 --since), how long it took, the passes each weight arena began inside it (one pass is one
 forward of the model that owns the arena), and what the process's meters gained while it
-was open. Calls shorter than --min-ms are counted at the end instead of listed. See
+was open. Calls shorter than --min-ms are counted at the end instead of listed. With
+--passes, each pass, placement and load inside a call gets a line of its own, with what
+the host held of the arena's blocks. See
 crates/dinkster-hal/src/span_trace.rs for what each meter measures.
 """
 import argparse
@@ -15,7 +17,7 @@ import json
 
 METERS = [
     "read", "host_copy", "pack", "h2d", "d2h", "wait_compute", "wait_dma", "wait_event",
-    "device_waits_for_copies", "device_copies_wait",
+    "device_waits_for_copies", "device_copies_wait", "graph_capture", "graph_launch", "prewarm",
 ]
 
 
@@ -40,11 +42,30 @@ def meters(scope):
     return parts
 
 
+HOST = [
+    ("kept_before_bytes", "kept before"),
+    ("dropped_before_bytes", "dropped before"),
+    ("kept_bytes", "kept"),
+    ("dropped_bytes", "dropped"),
+    ("packed_copies_bytes", "packed copies"),
+    ("produced_bytes", "produced"),
+    ("unbacked_copies_bytes", "unbacked copies"),
+    ("staging_bytes", "staging"),
+    ("host_pool_bytes", "host pool"),
+    ("host_required_bytes", "host required"),
+]
+
+
+def host(scope):
+    return ", ".join(f"{label} {scope[key] >> 20} MiB" for key, label in HOST if key in scope)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
     ap.add_argument("--min-ms", type=float, default=50.0)
     ap.add_argument("--since", type=float)
+    ap.add_argument("--passes", action="store_true")
     args = ap.parse_args()
     for path in args.files:
         scopes = [json.loads(line) for line in open(path) if line.strip()]
@@ -76,6 +97,13 @@ def main():
                 print(f"    {len(group)} x {kind} of {name}: {total:.3f}s{extra}")
             for part in meters(call):
                 print(f"    {part}")
+            for s in sorted(within, key=lambda s: s["t"]) if args.passes else []:
+                number = f" {s['pass']}" if "pass" in s else ""
+                print(f"    +{s['t'] - origin:10.3f}s {s['dur']:9.3f}s  {s['kind']}{number} of {s['name']}")
+                if host(s):
+                    print(f"        {host(s)}")
+                for part in meters(s):
+                    print(f"        {part}")
         if short:
             print(f"calls shorter than {args.min_ms:g} ms:")
             for name, n in short.most_common():

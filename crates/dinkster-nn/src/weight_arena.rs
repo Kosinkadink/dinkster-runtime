@@ -350,6 +350,9 @@ pub(crate) struct WeightArena {
     /// Under `DK_SPAN_TRACE`: the open pass, and how many passes have begun.
     pass_span: dinkster_hal::span_trace::Scope,
     passes_begun: u64,
+    /// Under `DK_SPAN_TRACE`: what the host held of each block that its checkpoint
+    /// rebuilds, when the trace last looked.
+    host_seen: Vec<usize>,
     /// Avoid repeatedly reloading weights while the same pressure persists.
     stage_ceiling: Option<StageCeiling>,
     /// A pass has streamed since this model last took the device's stage turn from another
@@ -652,6 +655,7 @@ impl WeightArena {
             traced_copies: (0, 0),
             pass_span: Default::default(),
             passes_begun: 0,
+            host_seen: Vec::new(),
             stage_ceiling: None,
             streamed_in_turn: false,
             placed_after_refusal: false,
@@ -1803,6 +1807,26 @@ impl WeightArena {
             span.set("failed", refitted.is_err() as u64);
         }
         refitted
+    }
+
+    /// For the trace: what the blocks gained and lost, block by block, of the host bytes
+    /// their checkpoint rebuilds since this was last asked, and what the host holds of
+    /// the blocks now: copies the checkpoint packs again, copies nothing else holds, and
+    /// bytes kept of what packs produced.
+    fn host_bytes_since_seen(&mut self) -> (u64, u64, [u64; 3]) {
+        let now = self.host.traced_block_bytes();
+        self.host_seen.resize(now.len(), 0);
+        let (mut kept, mut dropped, mut held) = (0u64, 0u64, [0u64; 3]);
+        for (seen, block) in self.host_seen.iter_mut().zip(&now) {
+            let rebuilt = block[0] + block[2];
+            kept += rebuilt.saturating_sub(*seen) as u64;
+            dropped += seen.saturating_sub(rebuilt) as u64;
+            *seen = rebuilt;
+            for (total, bytes) in held.iter_mut().zip(block) {
+                *total += *bytes as u64;
+            }
+        }
+        (kept, dropped, held)
     }
 
     /// A scope of `kind` for the trace, named by the arena and the checkpoint its blocks
@@ -3365,6 +3389,9 @@ impl WeightArena {
             let mut span = self.span("pass");
             span.set("pass", self.passes_begun);
             span.set("streams_bytes", self.total_bytes().saturating_sub(self.prefix.iter().sum()) as u64);
+            let (kept, dropped, _) = self.host_bytes_since_seen();
+            span.set("kept_before_bytes", kept);
+            span.set("dropped_before_bytes", dropped);
             self.pass_span = span;
         }
         let began = self.begin_traced_pass_on(pass_backend);
@@ -3468,6 +3495,14 @@ impl WeightArena {
             span.set("copied_ahead_bytes", self.copied_ahead.get() as u64);
             span.set("copied_late_bytes", self.copied_late.get() as u64);
             span.set("link_bytes_per_s", self.link_rate.unwrap_or(0.0) as u64);
+            let (kept, dropped, [packed_copies, unbacked_copies, produced]) = self.host_bytes_since_seen();
+            span.set("kept_bytes", kept);
+            span.set("dropped_bytes", dropped);
+            span.set("packed_copies_bytes", packed_copies);
+            span.set("produced_bytes", produced);
+            span.set("unbacked_copies_bytes", unbacked_copies);
+            let staging = crate::shared_host::SharedHostWeights::traced_staging_bytes(&mut self.staged);
+            span.set("staging_bytes", staging as u64);
         }
         drop(span);
         self.busy = false;
