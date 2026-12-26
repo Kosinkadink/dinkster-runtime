@@ -248,6 +248,9 @@ def _get_ffi() -> ctypes.CDLL:
             "h3_sampler_create": ([grant, ctypes.POINTER(handle), size, path, path], handle),
             "diffusion_add_replica": ([grant, handle, handle], ctypes.c_int32),
             "flux_text_encoder_create": ([grant, handle, path, path], handle),
+            "qwen3vl_encoder_create_on_backends": (
+                [grant, ctypes.POINTER(handle), size, path, path], handle
+            ),
         }
         for stage in ("vae_engine", "qwen3vl_encoder", "h3_frame_encoder",
                       "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder",
@@ -856,6 +859,8 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), _DISPATCH
     ]
     lib.dk_diffusion_sampling_devices.restype = ctypes.c_size_t
+    lib.dk_text_encoder_devices.argtypes = lib.dk_diffusion_sampling_devices.argtypes
+    lib.dk_text_encoder_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
     lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
@@ -1014,6 +1019,16 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_minimax_video_vae_park_to_host.restype = ctypes.c_int32
     lib.dk_qwen3vl_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.dk_qwen3vl_encoder_create.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_encoder_create_on_backends.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p
+    ]
+    lib.dk_qwen3vl_encoder_create_on_backends.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_encoder_dispatch.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen3vl_encoder_dispatch.restype = ctypes.c_char_p
+    lib.dk_qwen3vl_mapped_bytes_by_device.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t
+    ]
+    lib.dk_qwen3vl_mapped_bytes_by_device.restype = ctypes.c_size_t
     lib.dk_qwen3vl_encoder_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_qwen3vl_encoder_destroy.restype = None
     lib.dk_qwen3vl_encoder_hidden_size.argtypes = [ctypes.c_void_p]
@@ -5512,6 +5527,46 @@ def sampling_ranks(
     return RankPlan(*chosen[0], tuple(devices[:count]))
 
 
+def text_encoder_ranks(
+    weights: Sequence[dict[str, Any]], budgets: Sequence[int], *, strategy: str = "auto",
+    ordinals: Sequence[int] | None = None,
+) -> RankPlan:
+    """Choose a text encoder's layout and devices before opening a backend or reading a
+    weight.
+
+    `weights` names what the encoder runs, as for `host_demand`; `budgets` are the bytes
+    each offered device may map; `ordinals` are the CUDA ordinals of the offered devices
+    when they are not their places in `budgets`, and the reason names devices by them.
+    `strategy` is asked in the words of a sampler's: `auto`, `pp` (a pipeline with a
+    stage on each device) or `tp` (a tensor parallel rank on each), `require:` before a
+    split that must not fall back, and `exact:N:` before either for a device count that
+    must be met, so `exact:1:auto` is the whole encoder on one device.
+
+    The plan's `split` is the method to load the encoder with, `single`, `pp` or `tp`,
+    and its `devices` are the device of a whole encoder or those of the stages or ranks
+    in order. `auto` keeps the encoder whole on a device that holds it and otherwise
+    makes a pipeline of the fewest devices that hold it together. A preferred split that
+    cannot run falls back to the whole encoder and `reason` says why. A required split
+    or an exact count that cannot run raises, and so does a split asked of an encoder
+    that has none in the runtime.
+    """
+    lib = _get_ffi()
+    chosen: list[tuple[int, str, str]] = []
+
+    def report(ranks: int, method: bytes, reason: bytes) -> bool:
+        chosen.append((ranks, method.decode(), reason.decode()))
+        return True
+
+    spec = _host_spec(
+        weights, budgets=list(budgets), strategy=strategy, ordinals=list(ordinals or ())
+    )
+    devices = (ctypes.c_size_t * len(budgets))()
+    count = lib.dk_text_encoder_devices(spec, devices, _DISPATCH(report))
+    if not count:
+        _raise_last_err(lib, "dk_text_encoder_devices")
+    return RankPlan(*chosen[0], tuple(devices[:count]))
+
+
 class _SampleEvents:
     """The callbacks of one sampling call. ctypes cannot propagate an exception across
     the callback boundary: the first one a callback raises stops the call and is kept
@@ -5790,14 +5845,17 @@ def managed_grant(
         lib.dk_managed_grant_close(number)
 
 
-def _load(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any) -> int:
+def _load(
+    lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any, suffix: str = ""
+) -> int:
     """Load a stage through `dk_<stage>_create`, or under `grant` through its managed
-    counterpart, and return the handle."""
+    counterpart, and return the handle. `suffix` names another load of the stage, such
+    as `_on_backends`."""
     if grant is None:
-        name = f"dk_{stage}_create"
+        name = f"dk_{stage}_create{suffix}"
         handle = getattr(lib, name)(*args)
     else:
-        name = f"dk_managed_{stage}_create"
+        name = f"dk_managed_{stage}_create{suffix}"
         handle = getattr(lib, name)(grant.number, *args)
     if not handle:
         _raise_last_err(lib, name)
@@ -6406,17 +6464,36 @@ class DinksterQwen3VlEncoder:
 
     An encoder loaded with `grant=` runs each call under the `grant=` that call passes.
     Its vision tower loads with the first prompt that has images, under a grant that
-    declared it."""
+    declared it.
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
-                 grant: ManagedGrant | None = None) -> None:
+    `backend` is the device of a whole encoder, or a sequence of the devices of a split
+    one, with `method` as `text_encoder_ranks` chose it: `pp` for a pipeline with a stage
+    on each device, in their order, or `tp` for a tensor parallel rank on each, which a
+    grant has to have declared with `tp_ranks` of that many. A split encoder encodes
+    text. Prompts with images and cached prefixes run on a whole encoder only and are
+    refused on a split one. A load the runtime cannot make as asked raises, and nothing
+    stands in for it."""
+
+    def __init__(self, backend: DinksterBackend | Sequence[DinksterBackend],
+                 checkpoint_path: str | Path, *, grant: ManagedGrant | None = None,
+                 method: str = "single") -> None:
         self._lib = _get_ffi()
-        self.backend = backend
+        self.backends = (backend,) if isinstance(backend, DinksterBackend) else tuple(backend)
+        if not self.backends:
+            raise ValueError("Expected at least one backend")
+        self.backend = self.backends[0]
+        handles = (ctypes.c_void_p * len(self.backends))(*(be._handle for be in self.backends))
         self._handle = _load(
-            self._lib, "qwen3vl_encoder", grant, backend._handle,
-            str(checkpoint_path).encode("utf-8"),
+            self._lib, "qwen3vl_encoder", grant, handles, len(handles), method.encode(),
+            str(checkpoint_path).encode("utf-8"), suffix="_on_backends",
         )
         self.hidden_size = int(self._lib.dk_qwen3vl_encoder_hidden_size(self._handle))
+        # What the encoder runs as: its `method`, its `parts` in the order of
+        # `backends` with the `device`, `backend` kind, `layers` and `rank` of each, the
+        # `handoff` between them and the `activations` a pass keeps.
+        self.dispatch: dict[str, Any] = json.loads(
+            self._lib.dk_qwen3vl_encoder_dispatch(self._handle)
+        )
         self._weight_owners = self._lib.dk_qwen3vl_weight_owners(self._handle)
         self._vision_owners = None
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
@@ -6591,6 +6668,13 @@ class DinksterQwen3VlEncoder:
     @property
     def mapped_vmm_bytes(self) -> int:
         return self._lib.dk_qwen3vl_mapped_vmm_bytes(self._handle) if self._handle else 0
+
+    def mapped_bytes_by_rank(self) -> list[int]:
+        """Device bytes each part of the encoder holds now, in the order of `backends`."""
+        sizes = (ctypes.c_size_t * len(self.backends))()
+        if self._handle:
+            self._lib.dk_qwen3vl_mapped_bytes_by_device(self._handle, sizes, len(sizes))
+        return list(sizes)
 
     def park_to_host(self) -> int:
         freed = ctypes.c_size_t(0)
