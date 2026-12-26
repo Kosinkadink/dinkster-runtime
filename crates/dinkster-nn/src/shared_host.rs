@@ -5890,6 +5890,119 @@ mod tests {
         std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
     }
 
+    /// Disposable control: a pass placed for the device whole is cancelled with blocks
+    /// unread, the device then has room for less than a block, and the next pass reads the
+    /// weights one operation at a time. Every block then holds the checkpoint's bytes.
+    #[test]
+    fn control_a_partly_read_placement_that_turns_to_streaming_by_operation_reads_every_block() {
+        use std::ffi::c_void;
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let (mib, head, blocks) = (1usize << 20, 4096usize, 4usize);
+        let ops: Vec<(usize, usize)> = [24usize, 10, 40, 16]
+            .iter()
+            .scan(head, |at, m| {
+                let start = *at;
+                *at += m * mib;
+                Some((start, m * mib))
+            })
+            .collect();
+        let len = head + 90 * mib;
+        let ckpt = make_temp_ckpt("control_by_op", blocks, len, 0x6d);
+        be.require_host_grants();
+        let pool = HostRamPool::global();
+        pool.set_explicit_cap_bytes(None);
+        let _fast = OnFastStorage::new();
+        let (base, budget) = (be.allocated_vram_bytes(), be.vram_budget_bytes());
+        let pack_ops = ops.clone();
+        let mut model = BlockStreamer::build_streaming_from_checkpoint(
+            &be, &ckpt, "test.control_by_op", &vec![len; blocks], 0, move |st, i, sw| {
+                let bytes = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(&bytes[..head]);
+                for &(start, n) in &pack_ops {
+                    let at = sw.push_aligned(&bytes[start..start + n]);
+                    sw.note_op(at, at + n);
+                }
+                Ok(())
+            },
+        ).unwrap().1;
+        let watch = SafetensorsFile::open(&ckpt).unwrap();
+        let copied = || watch.reader_copied_bytes() as usize;
+        let packed: Vec<Vec<u8>> = (0..blocks)
+            .map(|i| (0..len).map(|j| ((i as u8).wrapping_mul(37).wrapping_add((j % 251) as u8)) ^ 0x6d).collect())
+            .collect();
+        let mut back: Vec<PinnedHostBuffer> =
+            (0..blocks).map(|_| PinnedHostBuffer::alloc(len).unwrap()).collect();
+        // Runs a pass that reads the head and each operation of every block once the
+        // operation is announced, cancelled as block `stop`'s work is queued. Returns the
+        // blocks that read back wrong, or the pass's error.
+        let mut pass = |model: &mut BlockStreamer, stop: Option<usize>| -> Result<Vec<usize>> {
+            for b in back.iter_mut() {
+                b.as_mut_slice().fill(0);
+            }
+            let dst: Vec<usize> =
+                back.iter_mut().map(|b| b.as_mut_slice().as_mut_ptr() as usize).collect();
+            let ran = model.run_all(None, |i, ptr, dev| {
+                if stop == Some(i) {
+                    be.trip_cancel();
+                }
+                let stream = dev.compute_stream();
+                let copy = |at: usize, n: usize| unsafe {
+                    (dev.hal_vtable().memcpy_d2h_async)(
+                        (dst[i] + at) as *mut c_void,
+                        (ptr as *const u8).add(at) as *const c_void,
+                        n,
+                        stream,
+                    )
+                };
+                assert_eq!(copy(0, head), 0);
+                for &(at, n) in &ops {
+                    crate::weights_in_use(unsafe { (ptr as *const u8).add(at) } as *const c_void, stream)?;
+                    assert_eq!(copy(at, n), 0);
+                }
+                Ok(())
+            });
+            be.clear_cancel();
+            be.sync_all().unwrap();
+            ran?;
+            Ok((0..blocks).filter(|&i| back[i].as_slice()[..len] != packed[i][..]).collect())
+        };
+        let state = |model: &BlockStreamer| (model.num_resident(), model.mapped_vmm_bytes(), model.is_parked());
+
+        // Placed for the pass with room for every block, and cancelled at the second:
+        // two blocks are read, two are mapped and unread, and none counts as resident.
+        be.set_budget_bytes(base + blocks * len + 64 * mib);
+        let start = copied();
+        assert!(pass(&mut model, Some(1)).is_err());
+        let read = copied() - start;
+        eprintln!("CONTROL after the cancelled pass: read {} of {} bytes, state {:?}", read, blocks * len, state(&model));
+        assert!(read >= 2 * (len - head) && read <= 2 * len, "{read} bytes read");
+        assert_eq!(state(&model).0, 0);
+        assert!(state(&model).1 >= blocks * len && !state(&model).2);
+
+        // Room for the heads and a ring of 60 MiB: less than a block, more than an operation.
+        be.set_budget_bytes(base + 60 * mib + blocks * be.vmm_granularity());
+        let start = copied();
+        let wrong = pass(&mut model, None).unwrap();
+        eprintln!("CONTROL after the pass by operation: read {} bytes, state {:?}, wrong blocks {:?}", copied() - start, state(&model), wrong);
+        assert!(model.mapped_vmm_bytes() < len, "the model is not streamed by operation");
+        assert!(wrong.is_empty(), "blocks {wrong:?} read back wrong");
+        for _ in 0..2 {
+            assert!(pass(&mut model, None).unwrap().is_empty());
+        }
+        drop(pass);
+        drop((model, watch));
+        be.set_budget_bytes(budget);
+        std::fs::remove_file(&ckpt).unwrap();
+        std::fs::remove_dir(ckpt.parent().unwrap()).unwrap();
+    }
+
     /// A model on a backend with no budget set comes back to the device from its
     /// checkpoint. Without room for host copies its blocks pass through one buffer, one
     /// after another, and none is kept; with room they are all read into copies that stay.

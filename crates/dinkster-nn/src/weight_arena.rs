@@ -2083,6 +2083,7 @@ impl WeightArena {
     /// no ring is behind the tails, and each block's tail is all that its resident part
     /// leaves of it: the caller places again or parks.
     fn apply(&mut self, plan: Plan, avail_bytes: usize) -> std::result::Result<(), Unplaced> {
+        CONTROL_UNREAD.with(|unread| *unread.borrow_mut() = self.awaited.clone());
         let old_res_prefix = self.resident_prefix();
         let old_by_op = self.by_op.is_some();
         let n = self.dev.len();
@@ -2297,12 +2298,51 @@ impl WeightArena {
     fn read_awaited(&mut self, i: usize) -> Result<()> {
         // A request that was cancelled does not wait for the blocks still to be read.
         self.backend.check_cancelled()?;
-        self.load_from_host(i, 0, self.prefix[i])?;
+        if std::env::var_os("DK_CONTROL_DELAY_DMA").is_some() {
+            self.control_delayed_read(i)?;
+        } else {
+            self.load_from_host(i, 0, self.prefix[i])?;
+        }
         self.awaited[i] = false;
         if !self.awaits_blocks() {
             self.publish_gpu_resident_prefixes();
         }
         Ok(())
+    }
+
+    /// Disposable control, not product code: block `i`'s resident part is queued from
+    /// page-locked memory behind DK_CONTROL_DELAY_DMA copies of other bytes into the same
+    /// place, all on the copy stream, so the block's own copy has not run when this
+    /// returns.
+    fn control_delayed_read(&mut self, i: usize) -> Result<()> {
+        use std::sync::OnceLock;
+        static JUNK: OnceLock<(usize, usize)> = OnceLock::new();
+        let cache = CONTROL_CACHE.get_or_init(|| Box::leak(Box::new(StagingCache::default())));
+        let &(junk, junk_len) = JUNK.get_or_init(|| {
+            let buf = Box::leak(Box::new(dinkster_hal::PinnedHostBuffer::alloc(64 << 20).unwrap()));
+            buf.as_mut_slice().fill(0xa5);
+            (buf.as_mut_slice().as_mut_ptr() as usize, 64 << 20)
+        });
+        let junk = unsafe { std::slice::from_raw_parts(junk as *const u8, junk_len) };
+        let rounds: usize = std::env::var("DK_CONTROL_DELAY_DMA").unwrap().parse().unwrap();
+        let to = self.prefix[i].min(self.dev[i].1);
+        let keep = self.staged_keep(i, to);
+        let pieces = self.host.staged_slices_page_locked(i, 0, to, cache, keep)?;
+        assert!(pieces.iter().all(|piece| piece.is_registered()), "control: a piece is not page-locked");
+        let stream = self.backend.dma_stream();
+        for _ in 0..rounds {
+            for at in (0..to).step_by(junk_len) {
+                let n = junk_len.min(to - at);
+                self.range.copy_from_host(self.dev[i].0 + at, &junk[..n], stream, true)?;
+            }
+        }
+        let mut at = 0;
+        self.queue_pieces(pieces, stream, |src, pinned| {
+            self.range
+                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
+            at += src.len();
+            Ok(())
+        })
     }
 
     /// Reads every block a placement left to a pass, for whoever reads the resident parts
@@ -2690,7 +2730,12 @@ impl WeightArena {
                 let at = self.dev[i].0 + p * small;
                 self.range.map(at, (q - p) * small).map_err(|error| self.stopped_mapping(error))?;
                 kept_spans.push(at);
-                if defer_fixed {
+                let trusts_unread = std::env::var_os("DK_CONTROL_BY_OP_TRUSTS_UNREAD").is_some()
+                    && CONTROL_UNREAD.with(|unread| unread.borrow().get(i) == Some(&true));
+                if trusts_unread {
+                    // Counter-control: what the device held of an unread block is taken
+                    // for the block's bytes.
+                } else if defer_fixed {
                     pending.push((p * small, q * small));
                 } else {
                     to_load.push((i, p * small, q * small));
@@ -3610,6 +3655,11 @@ impl WeightArena {
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
+        if let Some(cache) = CONTROL_CACHE.get() {
+            // Control: the pass has queued its work; its page-locked buffers go.
+            cache.lock().unwrap().take();
+            self.host.release_sources_run_on(&self.backend);
+        }
         self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;
     }
@@ -4357,6 +4407,14 @@ impl WeightArena {
         }
         Ok(())
     }
+}
+
+/// Disposable control: the page-locked buffer `control_delayed_read` reads blocks into.
+static CONTROL_CACHE: std::sync::OnceLock<&'static StagingCache> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Disposable control: the blocks that were still to be read when the last placement began.
+    static CONTROL_UNREAD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Drop for WeightArena {
