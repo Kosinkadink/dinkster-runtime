@@ -28,7 +28,9 @@ use crate::{
     EpilogueMode, ExecutionContext, InputAct, LinearEncoding, LinearScratch, LinearSpec,
 };
 use anyhow::{bail, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
+use dinkster_hal::multigpu::{
+    MultiGpuCommClique, PeerRankFailedError, RankPassGuard, RankRendezvous,
+};
 use dinkster_hal::{d2d_copy_async, CudaBackend, GpuEvent, PinnedHostBuffer};
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_lse_ring_update_bf16_checked, dk_mgpu_allreduce_1cta_bf16,
@@ -1764,6 +1766,134 @@ pub unsafe fn exec_usp2d_attention_bf16(
         q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
         o_stride_b, o_stride_s, b, s_local, hq, hkv, head_dim, is_causal, usp,
     )
+}
+
+/// One rank's part of a sequence-split pass: the tokens it holds and where it meets the
+/// other ranks.
+///
+/// Dropped before `finish`, by an early return or a panic, it marks the rank failed, which
+/// ends the waits of its peers, and drains the rank's device. A rank that holds something
+/// its queued work reads, such as a weight lease, moves this into a binding declared after
+/// it, so the drain comes first.
+pub struct SequenceRank<'a> {
+    pub rank: usize,
+    pub clique: &'a MultiGpuCommClique,
+    pub config: Usp2dConfig,
+    /// Tokens of the whole sequence, without the padding that makes every rank's share
+    /// the same length.
+    pub tokens: usize,
+    rendezvous: &'a RankRendezvous,
+    pass: RankPassGuard<'a>,
+}
+
+impl<'a> SequenceRank<'a> {
+    /// Tokens each rank runs, padding included.
+    pub fn local(&self) -> usize {
+        self.config.partition_seq(self.tokens).1
+    }
+
+    /// The first token of the sequence this rank holds.
+    pub fn first(&self) -> usize {
+        self.rank * self.local()
+    }
+
+    /// How many of this rank's tokens are not padding.
+    pub fn valid(&self) -> usize {
+        self.tokens.saturating_sub(self.first()).min(self.local())
+    }
+
+    /// Returns once every rank has called it, or with an error as soon as one has failed.
+    /// The ranks meet before any of them waits in a kernel for another.
+    pub fn meet(&self) -> Result<()> {
+        self.rendezvous.wait()
+    }
+
+    /// The state this rank's attention exchanges through. It creates the events Ring
+    /// needs, so a rank makes it before it meets the others.
+    pub fn attention<'b>(
+        &self,
+        backend: &'b Arc<CudaBackend>,
+        ws_base: *mut u8,
+        layout: &Usp2dScratchLayout,
+    ) -> Result<Usp2dAttentionContext<'b>>
+    where
+        'a: 'b,
+    {
+        Usp2dAttentionContext::new(
+            self.clique,
+            backend,
+            self.config,
+            self.rank,
+            self.tokens,
+            ws_base,
+            layout,
+        )
+    }
+
+    /// Ends the rank's pass without the failure signal.
+    pub fn finish(self) {
+        self.pass.finish();
+    }
+}
+
+/// Runs one sequence-split pass over `tokens` tokens: `run` once for each rank of `clique`,
+/// with that rank's lane, on a thread bound to the rank's device that carries the caller's
+/// cancellation probe and attention step. `run` ends with `SequenceRank::finish`.
+///
+/// Returns what each rank returned, in rank order, for `settle_rank_pass`.
+pub fn run_sequence_ranks<L: Send, T: Send>(
+    clique: &MultiGpuCommClique,
+    config: Usp2dConfig,
+    tokens: usize,
+    lanes: impl IntoIterator<Item = L>,
+    run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
+) -> Vec<Result<T>> {
+    let rendezvous = RankRendezvous::new(clique.world_size());
+    let attention_step = crate::current_attention_step_context();
+    std::thread::scope(|s| {
+        let (rendezvous, run) = (&rendezvous, &run);
+        let handles: Vec<_> = lanes
+            .into_iter()
+            .enumerate()
+            .map(|(rank, lane)| {
+                let run_rank = move || {
+                    let pass = RankPassGuard::new(clique, rendezvous, rank);
+                    let _attention = attention_step.install();
+                    clique.backend(rank).bind_thread();
+                    run(SequenceRank { rank, clique, config, tokens, rendezvous, pass }, lane)
+                };
+                s.spawn(dinkster_hal::inherit_cancel_probe(run_rank))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => bail!("A rank of a sequence-split pass panicked"),
+            })
+            .collect()
+    })
+}
+
+/// What every rank of a pass returned, in rank order, once the ranks have been joined.
+/// When one failed, the group is drained and then `drained` runs, where the caller gives
+/// up scratch that queued work could still have read. The error is the original failure
+/// rather than a peer's notice that it stopped waiting.
+pub fn settle_rank_pass<T>(
+    clique: &MultiGpuCommClique,
+    results: Vec<Result<T>>,
+    drained: impl FnOnce(),
+) -> Result<Vec<T>> {
+    if results.iter().all(Result::is_ok) {
+        return results.into_iter().collect();
+    }
+    clique.reset_sequences_sync()?;
+    drained();
+    let cause = results
+        .into_iter()
+        .filter_map(Result::err)
+        .find(|err| !err.is::<PeerRankFailedError>());
+    Err(cause.unwrap_or_else(|| PeerRankFailedError.into()))
 }
 
 // ============================================================================

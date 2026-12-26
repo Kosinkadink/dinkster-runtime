@@ -14,7 +14,7 @@
 use crate::host_demand::{ComputedDemand, HostDemand, SampleSchedule};
 use crate::host_layout::{CheckpointHost, HostLayout, HostSpec};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
+use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
@@ -6678,437 +6678,413 @@ impl MiniMaxH3Model {
 
         // The rank threads meet twice on the host: before any of them waits in a kernel, and
         // after the part of the pass they run together.
-        let rendezvous = RankRendezvous::new(p);
-        let attention_step = dinkster_nn::current_attention_step_context();
-        let rank_results: Vec<Result<Option<(Vec<f32>, Vec<f32>)>>> = std::thread::scope(|s| {
+        let rank_results = {
             let geo_ref = &geo;
             let unique_t_ref = &unique_t;
             let seg_pad_ref = &seg_ids_padded;
             let cos_pad_ref = &cos_padded;
             let sin_pad_ref = &sin_padded;
             let final_seg_ref = &final_seg_ids;
-            let rendezvous_ref = &rendezvous;
-            let mut handles = Vec::with_capacity(p);
+            let lanes = ranks_and_ctxs.iter_mut().map(|(model, ctx)| (*model, &mut **ctx));
+            let run_rank = |pass_guard: dinkster_nn::SequenceRank<'_>,
+                            (m_cur, ctx_cur): (&MiniMaxH3Model, &mut ExecutionContext)|
+             -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                let rank = pass_guard.rank;
+                ctx_cur.check_cancelled()?;
+                let has_non_int8_attn = m_cur.specs.iter().any(|b| {
+                    [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                        !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+                    })
+                });
+                let cap_s = if rank == 0 {
+                    seq_len.max(s_local).max(1024)
+                } else {
+                    s_local.max(1024)
+                };
+                let wsl = WorkspaceLayout::plan(
+                    ctx_cur.backend(),
+                    cap_s,
+                    max_embed,
+                    unique_t_ref.len().max(4),
+                    256,
+                    m_cur.v_out_spec.out_features,
+                    attn_cfg,
+                    has_non_int8_attn,
+                );
+                let usp_scratch = Usp2dScratchLayout::plan(
+                    wsl.total_ws,
+                    usp_cfg,
+                    1,
+                    seq_len,
+                    NUM_HEADS,
+                    HEAD_DIM,
+                );
+                let off_h_full = align256(wsl.total_ws + usp_scratch.total_bytes);
+                let total_ws = if rank == 0 {
+                    align256(off_h_full + s_padded * HIDDEN_SIZE * 2)
+                } else {
+                    off_h_full
+                };
 
-            for (rank, (m_ref, ctx_ref)) in ranks_and_ctxs.iter_mut().enumerate() {
-                let m_cur = *m_ref;
-                let ctx_cur: &mut ExecutionContext = *ctx_ref;
-                let run_rank = move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
-                    let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
-                    let _attention = attention_step.install();
-                    ctx_cur.backend().bind_thread();
-                    ctx_cur.check_cancelled()?;
-                    let has_non_int8_attn = m_cur.specs.iter().any(|b| {
-                        [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
-                            !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
-                        })
-                    });
-                    let cap_s = if rank == 0 {
-                        seq_len.max(s_local).max(1024)
-                    } else {
-                        s_local.max(1024)
-                    };
-                    let wsl = WorkspaceLayout::plan(
-                        ctx_cur.backend(),
-                        cap_s,
-                        max_embed,
-                        unique_t_ref.len().max(4),
-                        256,
-                        m_cur.v_out_spec.out_features,
-                        attn_cfg,
-                        has_non_int8_attn,
-                    );
-                    let usp_scratch = Usp2dScratchLayout::plan(
-                        wsl.total_ws,
-                        usp_cfg,
-                        1,
-                        seq_len,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                    );
-                    let off_h_full = align256(wsl.total_ws + usp_scratch.total_bytes);
-                    let total_ws = if rank == 0 {
-                        align256(off_h_full + s_padded * HIDDEN_SIZE * 2)
-                    } else {
-                        off_h_full
-                    };
+                let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
+                // On error notify peers and drain this lane before dropping the weight lease.
+                let pass_guard = pass_guard;
+                let be_lane = Arc::clone(ctx_cur.backend());
+                let stream = be_lane.compute_stream();
 
-                    let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
-                    // On error notify peers and drain this lane before dropping the weight lease.
-                    let pass_guard = pass_guard;
-                    let be_lane = Arc::clone(ctx_cur.backend());
-                    let stream = be_lane.compute_stream();
-
-                    if ctx_cur.mark_prewarmed(((s_local as u64) << 32) | 0x5553_5032) {
-                        let _held = m_cur.streamer.hold_addresses();
-                        if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
-                            let scratch = LinearScratch {
-                                q_act_i8: ctx_cur.ws.ptr_offset(wsl.off_qi8) as *mut i8,
-                                row_scales: ctx_cur.ws.ptr_offset(wsl.off_rsc) as *mut f32,
-                                c_i32: ctx_cur.ws.ptr_offset(wsl.off_ci32) as *mut i32,
-                                act_buf: ctx_cur.ws.ptr_offset(wsl.off_act),
-                            };
-                            unsafe {
-                                let (qkv_proj_scratch, out_proj_scratch) =
-                                    wsl.seq_scratch(&ctx_cur.ws, s_local);
+                if ctx_cur.mark_prewarmed(((s_local as u64) << 32) | 0x5553_5032) {
+                    let _held = m_cur.streamer.hold_addresses();
+                    if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
+                        let scratch = LinearScratch {
+                            q_act_i8: ctx_cur.ws.ptr_offset(wsl.off_qi8) as *mut i8,
+                            row_scales: ctx_cur.ws.ptr_offset(wsl.off_rsc) as *mut f32,
+                            c_i32: ctx_cur.ws.ptr_offset(wsl.off_ci32) as *mut i32,
+                            act_buf: ctx_cur.ws.ptr_offset(wsl.off_act),
+                        };
+                        unsafe {
+                            let (qkv_proj_scratch, out_proj_scratch) =
+                                wsl.seq_scratch(&ctx_cur.ws, s_local);
+                            prewarm_linear_exec(
+                                &be_lane,
+                                &m_cur.specs[0].qkv_proj,
+                                dummy_blob,
+                                ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                s_local,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                &qkv_proj_scratch,
+                            )?;
+                            prewarm_linear_exec(
+                                &be_lane,
+                                &m_cur.specs[0].out_proj,
+                                dummy_blob,
+                                ctx_cur.ws.ptr_offset(wsl.off_attn),
+                                s_local,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                &out_proj_scratch,
+                            )?;
+                            let mut m_rem = s_local;
+                            while m_rem > 0 {
+                                let tm = m_rem.min(wsl.mlp_tile_m);
                                 prewarm_linear_exec(
                                     &be_lane,
-                                    &m_cur.specs[0].qkv_proj,
+                                    &m_cur.specs[0].fc1,
                                     dummy_blob,
                                     ctx_cur.ws.ptr_offset(wsl.off_norm),
-                                    s_local,
+                                    tm,
                                     DType::BF16,
                                     InputAct::None,
                                     std::ptr::null(),
                                     ctx_cur.ws.ptr_offset(wsl.off_qkv),
-                                    &qkv_proj_scratch,
+                                    &scratch,
                                 )?;
                                 prewarm_linear_exec(
                                     &be_lane,
-                                    &m_cur.specs[0].out_proj,
+                                    &m_cur.specs[0].fc2,
                                     dummy_blob,
-                                    ctx_cur.ws.ptr_offset(wsl.off_attn),
-                                    s_local,
-                                    DType::BF16,
-                                    InputAct::None,
-                                    std::ptr::null(),
                                     ctx_cur.ws.ptr_offset(wsl.off_qkv),
-                                    &out_proj_scratch,
+                                    tm,
+                                    DType::BF16,
+                                    InputAct::SwiGlu,
+                                    std::ptr::null(),
+                                    ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                    &scratch,
                                 )?;
-                                let mut m_rem = s_local;
-                                while m_rem > 0 {
-                                    let tm = m_rem.min(wsl.mlp_tile_m);
-                                    prewarm_linear_exec(
-                                        &be_lane,
-                                        &m_cur.specs[0].fc1,
-                                        dummy_blob,
-                                        ctx_cur.ws.ptr_offset(wsl.off_norm),
-                                        tm,
-                                        DType::BF16,
-                                        InputAct::None,
-                                        std::ptr::null(),
-                                        ctx_cur.ws.ptr_offset(wsl.off_qkv),
-                                        &scratch,
-                                    )?;
-                                    prewarm_linear_exec(
-                                        &be_lane,
-                                        &m_cur.specs[0].fc2,
-                                        dummy_blob,
-                                        ctx_cur.ws.ptr_offset(wsl.off_qkv),
-                                        tm,
-                                        DType::BF16,
-                                        InputAct::SwiGlu,
-                                        std::ptr::null(),
-                                        ctx_cur.ws.ptr_offset(wsl.off_norm),
-                                        &scratch,
-                                    )?;
-                                    m_rem -= tm;
-                                }
+                                m_rem -= tm;
                             }
                         }
                     }
+                }
 
-                    let (block_mods, final_mods) =
-                        m_cur.adaln.eval_step_mods(&be_lane, unique_t_ref)?;
-                    let tok_start = rank * s_local;
-                    let tok_end = tok_start + s_local;
-                    ctx_cur.ws.upload_slice(
-                        wsl.off_seg_ids,
-                        &seg_pad_ref[tok_start..tok_end],
-                        stream,
-                    )?;
-                    // Always upload rank-local RoPE slice (`s_local` tokens) and invalidate single-GPU RoPE tag.
-                    let _ = ctx_cur.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - (rank as u64));
-                    ctx_cur.ws.upload_slice(
-                        wsl.off_cos,
-                        &cos_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
-                        stream,
-                    )?;
-                    ctx_cur.ws.upload_slice(
-                        wsl.off_sin,
-                        &sin_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
-                        stream,
-                    )?;
-                    ctx_cur
-                        .ws
-                        .upload_slice(wsl.off_step_mods, &block_mods, stream)?;
+                let (block_mods, final_mods) =
+                    m_cur.adaln.eval_step_mods(&be_lane, unique_t_ref)?;
+                let tok_start = pass_guard.first();
+                let tok_end = tok_start + s_local;
+                ctx_cur.ws.upload_slice(
+                    wsl.off_seg_ids,
+                    &seg_pad_ref[tok_start..tok_end],
+                    stream,
+                )?;
+                // Always upload rank-local RoPE slice (`s_local` tokens) and invalidate single-GPU RoPE tag.
+                let _ = ctx_cur.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - (rank as u64));
+                ctx_cur.ws.upload_slice(
+                    wsl.off_cos,
+                    &cos_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
+                    stream,
+                )?;
+                ctx_cur.ws.upload_slice(
+                    wsl.off_sin,
+                    &sin_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
+                    stream,
+                )?;
+                ctx_cur
+                    .ws
+                    .upload_slice(wsl.off_step_mods, &block_mods, stream)?;
 
-                    let off_v_stage = wsl.off_act;
-                    let off_a_stage = align256(off_v_stage + v_elems * 4);
-                    let slice_bytes = s_local * HIDDEN_SIZE * 2;
-                    let (bar_seq, bar_ready) = clique.barrier_ptrs(rank);
+                let off_v_stage = wsl.off_act;
+                let off_a_stage = align256(off_v_stage + v_elems * 4);
+                let slice_bytes = s_local * HIDDEN_SIZE * 2;
+                let (bar_seq, bar_ready) = clique.barrier_ptrs(rank);
 
-                    // 1. Rank 0 embeds full `[seq_len, HIDDEN_SIZE]`, pads tail to `s_padded`, and
-                    //    scatters each rank's `[s_local, HIDDEN_SIZE]` slice via P2P.
-                    if rank == 0 {
-                        ctx_cur.ws.upload_slice(off_v_stage, video_x, stream)?;
-                        if a_elems > 0 {
-                            ctx_cur
-                                .ws
-                                .upload_slice(off_a_stage, audio_carried, stream)?;
-                        }
-                        let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
-                        let ax_dev = if a_elems > 0 {
-                            ctx_cur.ws.ptr_offset(off_a_stage)
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        unsafe {
-                            if s_padded > seq_len {
-                                dinkster_hal::memset_async(
-                                    ctx_cur
-                                        .ws
-                                        .ptr_offset(off_h_full + seq_len * HIDDEN_SIZE * 2),
-                                    0,
-                                    (s_padded - seq_len) * HIDDEN_SIZE * 2,
-                                    stream,
-                                )?;
-                            }
-                            m_cur.embed_and_pack_into_device_with_ws(
-                                &be_lane,
-                                &ctx_cur.ws,
-                                &wsl,
-                                geo_ref,
-                                refined_text_bf16,
-                                vx_dev,
-                                vid_t,
-                                orig_h,
-                                orig_w,
-                                ax_dev,
-                                aud_t,
-                                DType::F32,
-                                ctx_cur.ws.ptr_offset(off_h_full),
-                            )?;
-                            dinkster_hal::d2d_copy_async(
-                                ctx_cur.ws.ptr_offset(wsl.off_h),
-                                ctx_cur.ws.ptr_offset(off_h_full) as *const c_void,
-                                slice_bytes,
+                // 1. Rank 0 embeds full `[seq_len, HIDDEN_SIZE]`, pads tail to `s_padded`, and
+                //    scatters each rank's `[s_local, HIDDEN_SIZE]` slice via P2P.
+                if rank == 0 {
+                    ctx_cur.ws.upload_slice(off_v_stage, video_x, stream)?;
+                    if a_elems > 0 {
+                        ctx_cur
+                            .ws
+                            .upload_slice(off_a_stage, audio_carried, stream)?;
+                    }
+                    let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                    let ax_dev = if a_elems > 0 {
+                        ctx_cur.ws.ptr_offset(off_a_stage)
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    unsafe {
+                        if s_padded > seq_len {
+                            dinkster_hal::memset_async(
+                                ctx_cur
+                                    .ws
+                                    .ptr_offset(off_h_full + seq_len * HIDDEN_SIZE * 2),
+                                0,
+                                (s_padded - seq_len) * HIDDEN_SIZE * 2,
                                 stream,
                             )?;
-                            for peer_r in 1..p {
+                        }
+                        m_cur.embed_and_pack_into_device_with_ws(
+                            &be_lane,
+                            &ctx_cur.ws,
+                            &wsl,
+                            geo_ref,
+                            refined_text_bf16,
+                            vx_dev,
+                            vid_t,
+                            orig_h,
+                            orig_w,
+                            ax_dev,
+                            aud_t,
+                            DType::F32,
+                            ctx_cur.ws.ptr_offset(off_h_full),
+                        )?;
+                        dinkster_hal::d2d_copy_async(
+                            ctx_cur.ws.ptr_offset(wsl.off_h),
+                            ctx_cur.ws.ptr_offset(off_h_full) as *const c_void,
+                            slice_bytes,
+                            stream,
+                        )?;
+                        for peer_r in 1..p {
+                            p2p_copy_stream_to_peer(
+                                clique,
+                                clique.large_rank_ptr(peer_r),
+                                clique.backend(peer_r),
+                                ctx_cur
+                                    .ws
+                                    .ptr_offset(off_h_full + peer_r * slice_bytes)
+                                    as *const c_void,
+                                &be_lane,
+                                slice_bytes,
+                                stream,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+
+                // Allocate `Usp2dAttentionContext` events BEFORE entering any cross-rank GPU
+                // spin-barrier so no rank calls `cudaEventCreate` / driver APIs while a sibling
+                // stream on the same physical GPU is spinning in `dk_mgpu_system_barrier`.
+                let ws_base = ctx_cur.ws.ptr_offset(0) as *mut u8;
+                let usp_ctx = pass_guard.attention(&be_lane, ws_base, &usp_scratch)?;
+                pass_guard.meet()?;
+
+                unsafe {
+                    dk_mgpu_system_barrier(
+                        bar_seq,
+                        bar_ready,
+                        rank as i32,
+                        p as i32,
+                        stream,
+                    );
+                    if rank > 0 {
+                        dinkster_hal::d2d_copy_async(
+                            ctx_cur.ws.ptr_offset(wsl.off_h),
+                            clique.large_rank_ptr(rank) as *const c_void,
+                            slice_bytes,
+                            stream,
+                        )?;
+                    }
+                    dk_mgpu_system_barrier(
+                        bar_seq,
+                        bar_ready,
+                        rank as i32,
+                        p as i32,
+                        stream,
+                    );
+                }
+
+                // 2. Run all 50 DiT blocks on `s_local` tokens with `exec_usp2d_attention_bf16`.
+                let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+                let num_mod_segs = 3 * unique_t_ref.len();
+                let specs_ref = &m_cur.specs;
+                let layout_ref = &geo_ref.layout;
+                let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
+                m_cur.streamer.run_all_in_context_pass(
+                    &guard,
+                    ctx_cur,
+                    None,
+                    |bi, blob_ptr, be| unsafe {
+                        let ws_ref = &*ws_ptr_raw;
+                        Self::exec_one_block_on_state_ext(
+                            specs_ref,
+                            &wsl,
+                            ws_ref,
+                            None,
+                            bi,
+                            bi,
+                            blob_ptr,
+                            be,
+                            ws_ref.ptr_offset(wsl.off_h),
+                            ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
+                            ws_ref.ptr_offset(wsl.off_cos) as *const f32,
+                            ws_ref.ptr_offset(wsl.off_sin) as *const f32,
+                            ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
+                            num_mod_segs,
+                            s_local,
+                            sigma,
+                            0.0,
+                            1.0,
+                            layout_ref,
+                            attn_cfg,
+                            Some(&usp_ctx),
+                        )
+                    },
+                )?;
+
+                // 3. Gather `[s_local, HIDDEN_SIZE]` slices back to Rank 0's `off_h_full`.
+                let valid_rows = pass_guard.valid();
+                let valid_bytes = valid_rows * HIDDEN_SIZE * 2;
+                unsafe {
+                    if rank == 0 {
+                        if valid_bytes > 0 {
+                            dinkster_hal::d2d_copy_async(
+                                ctx_cur.ws.ptr_offset(off_h_full),
+                                ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
+                                valid_bytes,
+                                stream,
+                            )?;
+                        }
+                    } else if valid_bytes > 0 {
+                        dinkster_hal::d2d_copy_async(
+                            clique.large_rank_ptr(rank),
+                            ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
+                            valid_bytes,
+                            stream,
+                        )?;
+                    }
+                    dk_mgpu_system_barrier(
+                        bar_seq,
+                        bar_ready,
+                        rank as i32,
+                        p as i32,
+                        stream,
+                    );
+                    if rank == 0 {
+                        for peer_r in 1..p {
+                            let peer_valid =
+                                seq_len.saturating_sub(peer_r * s_local).min(s_local);
+                            if peer_valid > 0 {
+                                // Pull from `clique.large_rank_ptr(peer_r)` into Rank 0's local
+                                // `off_h_full`: on direct-P2P hosts `cuMemcpyPeerAsync` runs on
+                                // Rank 0's `stream`; on non-P2P hosts `large_rank_ptr(peer_r)`
+                                // is a coherent portable mapped buffer so passing `&be_lane` as
+                                // `src_be` queues async `cudaMemcpyHostToDevice` on `stream`
+                                // with `0` `cudaEventCreate` calls while peers wait in barrier!
+                                let eff_src_be = if clique.has_direct_p2p() {
+                                    clique.backend(peer_r)
+                                } else {
+                                    &be_lane
+                                };
                                 p2p_copy_stream_to_peer(
                                     clique,
-                                    clique.large_rank_ptr(peer_r),
-                                    clique.backend(peer_r),
                                     ctx_cur
                                         .ws
-                                        .ptr_offset(off_h_full + peer_r * slice_bytes)
-                                        as *const c_void,
+                                        .ptr_offset(off_h_full + peer_r * slice_bytes),
                                     &be_lane,
-                                    slice_bytes,
+                                    clique.large_rank_ptr(peer_r) as *const c_void,
+                                    eff_src_be,
+                                    peer_valid * HIDDEN_SIZE * 2,
                                     stream,
                                     None,
                                 )?;
                             }
                         }
                     }
+                    dk_mgpu_system_barrier(
+                        bar_seq,
+                        bar_ready,
+                        rank as i32,
+                        p as i32,
+                        stream,
+                    );
+                }
+                be_lane.sync_compute()?;
+                // A request can arrive while the last queued blocks run on the GPU.
+                ctx_cur.check_cancelled()?;
+                pass_guard.meet()?;
 
-                    // Allocate `Usp2dAttentionContext` events BEFORE entering any cross-rank GPU
-                    // spin-barrier so no rank calls `cudaEventCreate` / driver APIs while a sibling
-                    // stream on the same physical GPU is spinning in `dk_mgpu_system_barrier`.
-                    let ws_base = ctx_cur.ws.ptr_offset(0) as *mut u8;
-                    let usp_ctx = Usp2dAttentionContext::new(
-                        clique,
-                        &be_lane,
-                        usp_cfg,
-                        rank,
-                        seq_len,
-                        ws_base,
-                        &usp_scratch,
-                    )?;
-                    rendezvous_ref.wait()?;
-
-                    unsafe {
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                        if rank > 0 {
-                            dinkster_hal::d2d_copy_async(
-                                ctx_cur.ws.ptr_offset(wsl.off_h),
-                                clique.large_rank_ptr(rank) as *const c_void,
-                                slice_bytes,
-                                stream,
-                            )?;
-                        }
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                    }
-
-                    // 2. Run all 50 DiT blocks on `s_local` tokens with `exec_usp2d_attention_bf16`.
-                    let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
-                    let num_mod_segs = 3 * unique_t_ref.len();
-                    let specs_ref = &m_cur.specs;
-                    let layout_ref = &geo_ref.layout;
-                    let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
-                    m_cur.streamer.run_all_in_context_pass(
-                        &guard,
-                        ctx_cur,
-                        None,
-                        |bi, blob_ptr, be| unsafe {
-                            let ws_ref = &*ws_ptr_raw;
-                            Self::exec_one_block_on_state_ext(
-                                specs_ref,
-                                &wsl,
-                                ws_ref,
-                                None,
-                                bi,
-                                bi,
-                                blob_ptr,
-                                be,
-                                ws_ref.ptr_offset(wsl.off_h),
-                                ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
-                                ws_ref.ptr_offset(wsl.off_cos) as *const f32,
-                                ws_ref.ptr_offset(wsl.off_sin) as *const f32,
-                                ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
-                                num_mod_segs,
-                                s_local,
-                                sigma,
-                                0.0,
-                                1.0,
-                                layout_ref,
-                                attn_cfg,
-                                Some(&usp_ctx),
-                            )
-                        },
-                    )?;
-
-                    // 3. Gather `[s_local, HIDDEN_SIZE]` slices back to Rank 0's `off_h_full`.
-                    let valid_rows = seq_len.saturating_sub(rank * s_local).min(s_local);
-                    let valid_bytes = valid_rows * HIDDEN_SIZE * 2;
-                    unsafe {
-                        if rank == 0 {
-                            if valid_bytes > 0 {
-                                dinkster_hal::d2d_copy_async(
-                                    ctx_cur.ws.ptr_offset(off_h_full),
-                                    ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
-                                    valid_bytes,
-                                    stream,
-                                )?;
-                            }
-                        } else if valid_bytes > 0 {
-                            dinkster_hal::d2d_copy_async(
-                                clique.large_rank_ptr(rank),
-                                ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
-                                valid_bytes,
-                                stream,
-                            )?;
-                        }
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                        if rank == 0 {
-                            for peer_r in 1..p {
-                                let peer_valid =
-                                    seq_len.saturating_sub(peer_r * s_local).min(s_local);
-                                if peer_valid > 0 {
-                                    // Pull from `clique.large_rank_ptr(peer_r)` into Rank 0's local
-                                    // `off_h_full`: on direct-P2P hosts `cuMemcpyPeerAsync` runs on
-                                    // Rank 0's `stream`; on non-P2P hosts `large_rank_ptr(peer_r)`
-                                    // is a coherent portable mapped buffer so passing `&be_lane` as
-                                    // `src_be` queues async `cudaMemcpyHostToDevice` on `stream`
-                                    // with `0` `cudaEventCreate` calls while peers wait in barrier!
-                                    let eff_src_be = if clique.has_direct_p2p() {
-                                        clique.backend(peer_r)
-                                    } else {
-                                        &be_lane
-                                    };
-                                    p2p_copy_stream_to_peer(
-                                        clique,
-                                        ctx_cur
-                                            .ws
-                                            .ptr_offset(off_h_full + peer_r * slice_bytes),
-                                        &be_lane,
-                                        clique.large_rank_ptr(peer_r) as *const c_void,
-                                        eff_src_be,
-                                        peer_valid * HIDDEN_SIZE * 2,
-                                        stream,
-                                        None,
-                                    )?;
-                                }
-                            }
-                        }
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                    }
-                    be_lane.sync_compute()?;
-                    // A request can arrive while the last queued blocks run on the GPU.
-                    ctx_cur.check_cancelled()?;
-                    rendezvous_ref.wait()?;
-
-                    if rank == 0 {
-                        let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
-                        let ax_dev = if a_elems > 0 {
-                            ctx_cur.ws.ptr_offset(off_a_stage)
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        unsafe {
-                            m_cur.run_final_layer_to_device_with_ws(
-                                &be_lane,
-                                &ctx_cur.ws,
-                                &wsl,
-                                geo_ref,
-                                ctx_cur.ws.ptr_offset(off_h_full),
-                                &final_mods,
-                                final_seg_ref,
-                                unique_t_ref.len(),
-                                vid_t,
-                                orig_h,
-                                orig_w,
-                                aud_t,
-                                sigma,
-                                vx_dev,
-                                ax_dev,
-                                DType::F32,
-                            )?;
-                        }
-                        let vv = ctx_cur.ws.download_vec::<f32>(off_v_stage, v_elems)?;
-                        let va = if a_elems > 0 {
-                            ctx_cur.ws.download_vec::<f32>(off_a_stage, a_elems)?
-                        } else {
-                            Vec::new()
-                        };
-                        guard.finish_pass(ctx_cur)?;
-                        ctx_cur.leave_workspace_idle();
-                        pass_guard.finish();
-                        Ok(Some((vv, va)))
+                if rank == 0 {
+                    let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                    let ax_dev = if a_elems > 0 {
+                        ctx_cur.ws.ptr_offset(off_a_stage)
                     } else {
-                        be_lane.sync_compute()?;
-                        guard.finish_pass(ctx_cur)?;
-                        ctx_cur.leave_workspace_idle();
-                        pass_guard.finish();
-                        Ok(None)
+                        std::ptr::null_mut()
+                    };
+                    unsafe {
+                        m_cur.run_final_layer_to_device_with_ws(
+                            &be_lane,
+                            &ctx_cur.ws,
+                            &wsl,
+                            geo_ref,
+                            ctx_cur.ws.ptr_offset(off_h_full),
+                            &final_mods,
+                            final_seg_ref,
+                            unique_t_ref.len(),
+                            vid_t,
+                            orig_h,
+                            orig_w,
+                            aud_t,
+                            sigma,
+                            vx_dev,
+                            ax_dev,
+                            DType::F32,
+                        )?;
                     }
-                };
-                handles.push(s.spawn(dinkster_hal::inherit_cancel_probe(run_rank)));
-            }
-
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(r) => r,
-                    Err(_) => bail!("MiniMax-H3 2D USP rank worker panicked"),
-                })
-                .collect()
-        });
+                    let vv = ctx_cur.ws.download_vec::<f32>(off_v_stage, v_elems)?;
+                    let va = if a_elems > 0 {
+                        ctx_cur.ws.download_vec::<f32>(off_a_stage, a_elems)?
+                    } else {
+                        Vec::new()
+                    };
+                    guard.finish_pass(ctx_cur)?;
+                    ctx_cur.leave_workspace_idle();
+                    pass_guard.finish();
+                    Ok(Some((vv, va)))
+                } else {
+                    be_lane.sync_compute()?;
+                    guard.finish_pass(ctx_cur)?;
+                    ctx_cur.leave_workspace_idle();
+                    pass_guard.finish();
+                    Ok(None)
+                }
+            };
+            dinkster_nn::run_sequence_ranks(clique, usp_cfg, seq_len, lanes, run_rank)
+        };
 
         ExecutionContext::finish_rank_pass(ranks_and_ctxs, clique, rank_results)?
             .context("forward_usp2d_velocity: missing rank 0 output")
