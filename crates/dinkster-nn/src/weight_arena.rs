@@ -321,6 +321,14 @@ pub(crate) struct WeightArena {
     dma_done: Vec<GpuEvent>,
     compute_done: Vec<GpuEvent>,
     parked: bool,
+    /// Blocks whose resident part is mapped and not read yet. A placement made for a pass
+    /// that is about to run leaves each block to be read when the pass asks for it
+    /// (`acquire`), so the device computes on the first blocks while the next are read.
+    /// Until then the block's device memory holds nothing: the block is resident for no
+    /// one, nothing is saved from it, and a pass that stops leaves it awaited.
+    awaited: Vec<bool>,
+    /// The placement in hand is for a pass that is about to run (`resume_for_pass`).
+    for_pass: bool,
     /// Device memory to leave free at the first placement of weights whose load placed
     /// nothing (`defer_placement`).
     deferred_headroom: usize,
@@ -638,6 +646,8 @@ impl WeightArena {
             dma_done,
             compute_done,
             parked: true,
+            awaited: vec![false; n],
+            for_pass: false,
             deferred_headroom: 0,
             busy: false,
             yielding: false,
@@ -683,7 +693,7 @@ impl WeightArena {
     /// How many blocks are on the device whole.
     #[inline]
     pub(crate) fn num_resident(&self) -> usize {
-        if self.parked || self.by_op.is_some() || self.restore_pending() {
+        if self.parked || self.by_op.is_some() || self.restore_pending() || self.awaits_blocks() {
             0
         } else {
             self.dev.len() - self.streamed.len()
@@ -700,9 +710,25 @@ impl WeightArena {
         }
     }
 
+    /// How many blocks from the first on a pass reads where they are, without asking for
+    /// them: those of `resident_prefix` before the first one still to be read (`awaited`).
+    pub(crate) fn ready_prefix(&self) -> usize {
+        let whole = self.resident_prefix();
+        self.awaited[..whole].iter().position(|&awaited| awaited).unwrap_or(whole)
+    }
+
     #[inline]
     pub(crate) fn is_resident(&self, i: usize) -> bool {
-        !self.parked && self.by_op.is_none() && self.tail_pages[i] == 0 && !self.restore_pending()
+        !self.parked
+            && self.by_op.is_none()
+            && self.tail_pages[i] == 0
+            && !self.restore_pending()
+            && !self.awaits_blocks()
+    }
+
+    /// Whether the resident part of any block is still to be read (`awaited`).
+    fn awaits_blocks(&self) -> bool {
+        self.awaited.iter().any(|&awaited| awaited)
     }
 
     // Resident pointer users can bypass begin_pass, where interrupted writes are repaired.
@@ -1058,6 +1084,9 @@ impl WeightArena {
             self.range.unmap(self.dev[i].0 + at);
         }
         self.prefix[i] = to;
+        if to == 0 {
+            self.awaited[i] = false;
+        }
     }
 
     #[inline]
@@ -1375,7 +1404,7 @@ impl WeightArena {
         let unsaved: Vec<(usize, usize, usize)> = (0..self.dev.len())
             .filter_map(|i| {
                 let from = keep(i);
-                let to = self.prefix[i].min(self.host_start(i)).min(self.dev[i].1);
+                let to = self.on_device_alone(i).min(self.dev[i].1);
                 (from < to).then_some((i, from, to))
             })
             .collect();
@@ -1502,6 +1531,9 @@ impl WeightArena {
 
     /// What the host lacks of block `i` and the device holds.
     fn on_device_alone(&self, i: usize) -> usize {
+        if self.awaited[i] {
+            return 0;
+        }
         self.prefix[i].min(self.host_start(i))
     }
 
@@ -1619,7 +1651,7 @@ impl WeightArena {
             self.host.clear_gpu_resident_prefixes();
         } else {
             let eff: Vec<usize> = (0..self.dev.len())
-                .map(|i| self.prefix[i].min(self.dev[i].1))
+                .map(|i| if self.awaited[i] { 0 } else { self.prefix[i].min(self.dev[i].1) })
                 .collect();
             self.host.set_gpu_resident_prefixes(&eff);
         }
@@ -2075,6 +2107,8 @@ impl WeightArena {
         // What is resident from here on was loaded before this placement began.
         let before = self.prefix.clone();
         if plan.by_op {
+            // Streaming by operation maps and reads what it keeps itself.
+            self.awaited.fill(false);
             let placed = (|| {
                 if !self.yielding && !self.stages_blocks() {
                     let reqs: Vec<(usize, usize, usize)> =
@@ -2131,7 +2165,7 @@ impl WeightArena {
         }
         let mut needed_host: Vec<(usize, usize, usize)> = Vec::new();
         for i in 0..n {
-            let from = before[i];
+            let from = if self.awaited[i] { 0 } else { before[i] };
             let need_end = if plan.tail_pages[i] > 0 && !self.yielding {
                 self.dev[i].1
             } else {
@@ -2204,10 +2238,22 @@ impl WeightArena {
                 }
             }
         }
+        // A block that was awaited has nothing of what was mapped before.
         let grown: Vec<(usize, usize, usize)> = (0..n)
-            .filter(|&i| self.prefix[i] > before[i])
-            .map(|i| (i, before[i], self.prefix[i]))
+            .map(|i| (i, if self.awaited[i] { 0 } else { before[i] }, self.prefix[i]))
+            .filter(|&(_, from, to)| to > from)
             .collect();
+        if self.reads_at_acquire() {
+            // The pass reads these blocks as it asks for each. A request that was
+            // cancelled places nothing, as when the blocks are read here.
+            if !grown.is_empty() {
+                self.backend.check_cancelled()?;
+            }
+            for &(i, ..) in &grown {
+                self.awaited[i] = true;
+            }
+            return Ok(());
+        }
         if self.stages_blocks() {
             self.load_staged(&grown)?;
         } else {
@@ -2219,6 +2265,9 @@ impl WeightArena {
                 }
             }
         }
+        for &(i, ..) in &grown {
+            self.awaited[i] = false;
+        }
         if !grown.is_empty() {
             self.backend.sync_dma()?;
         }
@@ -2226,6 +2275,49 @@ impl WeightArena {
             self.staged.get_mut().unwrap().take();
         }
         Ok(())
+    }
+
+    /// Whether the placement in hand leaves the resident part of each block it maps to be
+    /// read when a pass asks for the block (`awaited`). It does for a pass that is about
+    /// to run, and while blocks are awaited from such a placement, so that a change made
+    /// before the pass reads nothing either. Only blocks staged from a checkpoint that
+    /// gives every one of them again are left so: what a pass that stops has not read is
+    /// then missing from nowhere else. A model that gives memory back reads nothing, and
+    /// one with adapters merged into its weights merges into what a placement has read.
+    fn reads_at_acquire(&self) -> bool {
+        (self.for_pass || self.awaits_blocks())
+            && !self.yielding
+            && !self.static_lora.as_ref().is_some_and(|c| c.merges_adapters())
+            && self.stages_blocks()
+            && self.host.can_park_without_copy()
+    }
+
+    /// Queues the read of block `i`'s resident part, which a placement left to the pass.
+    /// The block stays awaited when the read stops part way.
+    fn read_awaited(&mut self, i: usize) -> Result<()> {
+        // A request that was cancelled does not wait for the blocks still to be read.
+        self.backend.check_cancelled()?;
+        self.load_from_host(i, 0, self.prefix[i])?;
+        self.awaited[i] = false;
+        if !self.awaits_blocks() {
+            self.publish_gpu_resident_prefixes();
+        }
+        Ok(())
+    }
+
+    /// Reads every block a placement left to a pass, for whoever reads the resident parts
+    /// without one, and waits until the device holds them.
+    fn read_awaited_blocks(&mut self) -> Result<()> {
+        if !self.awaits_blocks() {
+            return Ok(());
+        }
+        for i in 0..self.dev.len() {
+            if self.awaited[i] {
+                self.read_awaited(i)?;
+            }
+        }
+        self.staged.get_mut().unwrap().take();
+        self.backend.sync_dma()
     }
 
     /// Makes each block's tail all that its resident part leaves of it, as when no ring is
@@ -2462,6 +2554,14 @@ impl WeightArena {
         {
             return 0;
         }
+        // Blocks awaited by a pass that has not read them hold nothing, and the checkpoint
+        // gives the others again: the model leaves whole, with nothing to copy or read.
+        if self.awaits_blocks() && self.host.can_park_without_copy() {
+            let held = self.held_bytes();
+            self.release_all();
+            HostRamPool::global().settle_idle();
+            return held;
+        }
         // A copy of what leaves in part would be counted by no admission. The model then
         // gives way whole (`give_way`), which leaves the blocks to their checkpoint.
         if host_copy_is_uncounted(&self.backend)
@@ -2547,6 +2647,7 @@ impl WeightArena {
             self.park_unplaced();
             return Err(unplaced.error);
         }
+        self.read_awaited_blocks()?;
         self.backend.sync_dma()
     }
 
@@ -2696,6 +2797,7 @@ impl WeightArena {
         self.clear_ring();
         self.range.unmap_all();
         self.prefix.fill(0);
+        self.awaited.fill(false);
         for i in 0..self.dev.len() {
             self.tail_pages[i] = self.max_tail_pages(i);
         }
@@ -2752,6 +2854,17 @@ impl WeightArena {
         if result.is_err() && !self.parked {
             self.discard_failed_placement()?;
         }
+        result
+    }
+
+    /// `resume` for a pass that is about to run and asks for every block it reads
+    /// (`acquire`): the blocks are mapped as `resume` maps them, and each one's resident
+    /// part is read when the pass asks for it (`awaited`), where `resume` reads them all
+    /// before it returns.
+    pub(crate) fn resume_for_pass(&mut self, avail_bytes: usize) -> Result<()> {
+        self.for_pass = true;
+        let result = self.resume(avail_bytes);
+        self.for_pass = false;
         result
     }
 
@@ -3515,6 +3628,16 @@ impl WeightArena {
         Ok(())
     }
 
+    /// `acquire`, with whether the block's resident part was read by this call (`awaited`).
+    pub(crate) fn acquire_for_pass(
+        &mut self,
+        i: usize,
+        compute_stream: *mut c_void,
+    ) -> Result<(*const c_void, bool)> {
+        let read_now = self.awaited[i];
+        Ok((self.acquire(i, compute_stream)?, read_now))
+    }
+
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
     /// and returns its address.
     pub(crate) fn acquire(
@@ -3527,15 +3650,25 @@ impl WeightArena {
             // The code that runs the block's operations announces each one.
             return Ok(self.block_ptr(i));
         }
+        let awaited = self.awaited[i];
+        if awaited {
+            self.read_awaited(i)?;
+        }
         if self.tail_pages[i] > 0 {
             let k = self.stream_idx[i];
             if self.next_copy <= k {
                 self.queue_streamed(k)?;
+            } else if awaited {
+                // The tail's copy was queued before the resident part's.
+                self.dma_done[i].record(self.backend.dma_stream())?;
             }
             self.dma_done[i].wait_on(compute_stream)?;
             if self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
                 self.merge_on_arrival_streamed_block(i, compute_stream)?;
             }
+        } else if awaited {
+            self.dma_done[i].record(self.backend.dma_stream())?;
+            self.dma_done[i].wait_on(compute_stream)?;
         }
         Ok(self.block_ptr(i))
     }
@@ -3661,6 +3794,7 @@ impl WeightArena {
         if !ready {
             return Ok(());
         }
+        self.read_awaited_blocks()?;
         self.backend.sync_dma()?;
         let stream = self.backend.compute_stream();
         let n_blocks = self.dev.len();
@@ -4107,6 +4241,7 @@ impl WeightArena {
         if active.is_none() {
             *active = Some(self.begin_host_merge()?);
         }
+        self.read_awaited_blocks()?;
         self.host.apply_host_byte_updates(updates, dirty)?;
         let dma = self.backend.dma_stream();
         let mut any_dev = false;
