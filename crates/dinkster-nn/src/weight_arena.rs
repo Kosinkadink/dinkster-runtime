@@ -320,6 +320,8 @@ pub(crate) struct WeightArena {
     dma_done: Vec<GpuEvent>,
     compute_done: Vec<GpuEvent>,
     parked: bool,
+    /// For the trace: why the give-back in hand did what it did.
+    give_back_why: &'static str,
     /// Device memory to leave free at the first placement of weights whose load placed
     /// nothing (`defer_placement`).
     deferred_headroom: usize,
@@ -640,6 +642,7 @@ impl WeightArena {
             dma_done,
             compute_done,
             parked: true,
+            give_back_why: "",
             deferred_headroom: 0,
             busy: false,
             yielding: false,
@@ -2411,12 +2414,76 @@ impl WeightArena {
     /// block addresses are leased. A fully resident model starts streaming when it gives
     /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
     fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
-        if self.parked
-            || self.busy
-            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
-            || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
-        {
+        let span = self.give_back_begin(bytes);
+        let freed = self.reclaim_untraced(bytes, idle);
+        self.give_back_end(span, if idle { "reclaim of an idle holder" } else { "reclaim" }, freed);
+        freed
+    }
+
+    /// Why the arena gives nothing back now, if it does not: the conditions `reclaim` and
+    /// `give_way` share.
+    fn keeps_all_because(&self) -> Option<&'static str> {
+        if self.parked {
+            Some("refused: it is off the device")
+        } else if self.busy {
+            Some("refused: a pass is running")
+        } else if self.leases.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            Some("refused: block addresses are leased")
+        } else if self.backend.is_capturing_graph() {
+            Some("refused: a graph is being captured")
+        } else if self.backend.sync_all().is_err() {
+            Some("refused: the device did not finish its queued work")
+        } else {
+            None
+        }
+    }
+
+    /// Starts the trace's line for memory this arena is asked to give back or gives back
+    /// of its own accord: the bytes asked, what it held, and what the device's system
+    /// said the process owed (WDDM) when it was asked.
+    fn give_back_begin(&mut self, asked: usize) -> dinkster_hal::span_trace::Scope {
+        self.give_back_why = "";
+        let mut span = self.span("give_back");
+        if span.is_open() {
+            let pool = self.backend.pool();
+            span.set("asked_bytes", asked as u64);
+            span.set("held_before_bytes", self.held_bytes() as u64);
+            span.set("wddm_owed_bytes", pool.wddm_overcommit_bytes(&self.backend) as u64);
+            span.set("wddm_clamped", pool.is_wddm_vram_clamped(&self.backend) as u64);
+            span.set("free_before_bytes", self.backend.free_device_bytes() as u64);
+        }
+        span
+    }
+
+    /// Ends the line `give_back_begin` started: the path taken, the reason the arena
+    /// gave for what it did, the bytes freed, and whether it left the device whole.
+    fn give_back_end(
+        &mut self,
+        mut span: dinkster_hal::span_trace::Scope,
+        path: &'static str,
+        freed: usize,
+    ) {
+        if !span.is_open() {
+            return;
+        }
+        let why = match self.give_back_why {
+            "" if freed > 0 => "gave back",
+            "" => "gave nothing",
+            why => why,
+        };
+        span.name(|| {
+            let from = self.host.source_file_name().unwrap_or_default();
+            format!("{path}: {why}: arena {} {from}", self.arena_id)
+        });
+        span.set("freed_bytes", freed as u64);
+        span.set("held_after_bytes", self.held_bytes() as u64);
+        span.set("left_whole", self.parked as u64);
+        span.set("free_after_bytes", self.backend.free_device_bytes() as u64);
+    }
+
+    fn reclaim_untraced(&mut self, bytes: usize, idle: bool) -> usize {
+        if let Some(why) = self.keeps_all_because() {
+            self.give_back_why = why;
             return 0;
         }
         // A copy of what leaves in part would be counted by no admission. The model then
@@ -2424,6 +2491,7 @@ impl WeightArena {
         if host_copy_is_uncounted(&self.backend)
             && (0..self.dev.len()).any(|i| self.on_device_alone(i) > 0)
         {
+            self.give_back_why = "refused: a copy of what leaves in part would be counted by no admission";
             return 0;
         }
         // A refit can repack missing blocks even while yielding (for example
@@ -2448,6 +2516,13 @@ impl WeightArena {
         if in_place && freed == 0 {
             return 0;
         }
+        if freed > 0 {
+            self.give_back_why = if in_place {
+                "gave back in place, leaving what left to the checkpoint"
+            } else {
+                "gave back through a smaller placement"
+            };
+        }
         if !idle && freed > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
@@ -2459,20 +2534,25 @@ impl WeightArena {
     /// Gives all device memory back when no pass is running; the next pass puts back what
     /// then fits.
     fn give_way(&mut self) -> usize {
-        if self.parked
-            || self.busy
-            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
-            || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
-        {
+        let span = self.give_back_begin(self.held_bytes());
+        let freed = self.give_way_untraced();
+        self.give_back_end(span, "give way whole", freed);
+        freed
+    }
+
+    fn give_way_untraced(&mut self) -> usize {
+        if let Some(why) = self.keeps_all_because() {
+            self.give_back_why = why;
             return 0;
         }
         let mut freed = if self.backend.requires_host_grants() {
             if !self.host.can_park_without_copy() {
+                self.give_back_why = "refused: the checkpoint cannot give every block again";
                 return 0;
             }
             let held = self.held_bytes();
             self.release_all();
+            self.give_back_why = "left whole, every block left to its checkpoint";
             held
         } else {
             self.park().unwrap_or(0)
@@ -2690,11 +2770,22 @@ impl WeightArena {
         if self.parked {
             return Ok(0);
         }
+        let path = match reason {
+            SaveReason::ParkForOwnPass => "park for its own pass",
+            _ => "park",
+        };
+        let inner = self.give_back_why;
+        let span = self.give_back_begin(self.held_bytes());
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0, reason)?;
-        self.backend.sync_dma()?;
-        self.release_all();
-        Ok(freed)
+        let parked = self
+            .save_to_host(|_| 0, reason)
+            .and_then(|()| self.backend.sync_dma())
+            .map(|()| self.release_all());
+        self.give_back_why = if parked.is_ok() { "left whole" } else { "failed" };
+        self.give_back_end(span, path, if parked.is_ok() { freed } else { 0 });
+        // A park inside another give-back leaves that one's reason as it was.
+        self.give_back_why = inner;
+        parked.map(|()| freed)
     }
 
     /// Maps what fits in `avail_bytes` and loads it from the host copy.
@@ -2770,6 +2861,22 @@ impl WeightArena {
         if self.parked || bytes == 0 {
             return Ok(0);
         }
+        let inner = self.give_back_why;
+        let span = self.give_back_begin(bytes);
+        let freed = self.shrink_untraced(bytes);
+        if self.give_back_why.is_empty() {
+            self.give_back_why = match &freed {
+                Ok(0) => "nothing to give and still run",
+                Ok(_) => "smaller placement",
+                Err(_) => "failed",
+            };
+        }
+        self.give_back_end(span, "shrink", *freed.as_ref().unwrap_or(&0));
+        self.give_back_why = inner;
+        freed
+    }
+
+    fn shrink_untraced(&mut self, bytes: usize) -> Result<usize> {
         let held = self.held_bytes();
         let max_keep = held.saturating_sub(bytes);
         if self.backend.pool().is_wddm_vram_clamped(&self.backend) {
@@ -2779,8 +2886,10 @@ impl WeightArena {
             // is still owed, the asker has it leave whole (`give_way`), and it is not read
             // back in between.
             if self.give_back_spill(bytes)? || self.yielding {
+                self.give_back_why = "WDDM: gave back what the system said was owed, and no more";
                 return Ok(held.saturating_sub(self.held_bytes()));
             }
+            self.give_back_why = "WDDM: memory was still owed, so it left whole and came back into what was free";
             // On Windows WDDM, unsigned free VRAM clamps at 0 under external overcommit, hiding
             // how many GiB another process took until this arena releases its handles. Park to
             // host once so the driver unclamps to true remaining physical VRAM, then resume into
@@ -2807,7 +2916,19 @@ impl WeightArena {
     /// (`PhysicalVmmPool::wddm_overcommit_bytes`).
     pub(crate) fn give_back_spill(&mut self, at_least: usize) -> Result<bool> {
         let backend = Arc::clone(&self.backend);
-        self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend))
+        let inner = self.give_back_why;
+        let span = self.give_back_begin(at_least);
+        let held = self.held_bytes();
+        let settled =
+            self.shrink_out_of_spill(at_least, &|| backend.pool().wddm_overcommit_bytes(&backend));
+        self.give_back_why = match &settled {
+            Ok(true) => "nothing is owed any more",
+            Ok(false) => "memory is still owed",
+            Err(_) => "failed",
+        };
+        self.give_back_end(span, "give back what WDDM says is owed", held.saturating_sub(self.held_bytes()));
+        self.give_back_why = inner;
+        settled
     }
 
     /// Gives back the device memory this process owes on a WDDM device, which `spill` reads
@@ -2861,14 +2982,23 @@ impl WeightArena {
     fn shrink_in_place(&mut self, bytes: usize) -> usize {
         if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
         {
+            self.give_back_why = if self.by_op.is_some() {
+                "refused in place: it streams by operation"
+            } else if self.static_lora.is_some() {
+                "refused in place: adapters are merged on the device"
+            } else {
+                "refused in place: the checkpoint cannot give every block again"
+            };
             return 0;
         }
         let held = self.held_bytes();
         let target = held.saturating_sub(bytes).max(self.min_bytes());
         if target >= held {
+            self.give_back_why = "refused in place: it holds the least it runs in";
             return 0;
         }
         let Some(plan) = self.plan_without_reads(target) else {
+            self.give_back_why = "refused in place: the smaller placement would stream by operation";
             return 0;
         };
         let moved = self
@@ -2879,6 +3009,7 @@ impl WeightArena {
         if moved.is_err() {
             // Part way through, the host has nothing to put back: everything goes.
             self.release_all();
+            self.give_back_why = "the smaller placement failed part way, so it left whole";
         }
         held.saturating_sub(self.held_bytes())
     }

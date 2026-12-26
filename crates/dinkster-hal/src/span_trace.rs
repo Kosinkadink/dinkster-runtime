@@ -8,7 +8,8 @@
 //! A line is a scope that has ended: an exported call (`call`), one forward of a model
 //! over its blocks (`forward`), what precedes the model's own work in a forward
 //! (`enter`), a pass over a weight arena's blocks (`pass`), a change of what an arena
-//! holds on the device (`placement`), or a weight load (`load`). It carries
+//! holds on the device (`placement`), device memory an arena is asked for or gives back
+//! (`give_back`, named by the path taken and the reason), or a weight load (`load`). It carries
 //! when the scope began (`t`, seconds since the Unix epoch), how long it took (`dur`,
 //! seconds), the thread it ended on, and what each meter gained in the whole process while
 //! it was open. Scopes nest, and a scope's gains include those of the scopes inside it and

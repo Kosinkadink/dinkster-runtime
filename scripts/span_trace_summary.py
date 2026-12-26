@@ -10,7 +10,9 @@ model's own work in them (enter), the passes, placements and loads of each weigh
 and what the process's meters gained while it was open. Scopes of one kind can overlap,
 on two threads or one inside another: where they do, the time during which at least one
 was open (wall) is given beside their sum. Calls shorter than --min-ms are counted at the
-end instead of listed.
+end instead of listed. After the calls, each time a weight arena gave device memory back
+is listed with the path it took and why, the bytes asked and freed, what it held and the
+device had free before and after, and what a WDDM system said the process owed.
 
 With --window, the time between two moments, such as those a node's journal gives for
 its start and end, is split into what was inside exported calls and what was not, and
@@ -173,6 +175,27 @@ def main():
         for kind, label in (("forward", "forwards in all:"), ("pass", "passes begun in all:")):
             count = collections.Counter(s["name"] for s in scopes if s["kind"] == kind)
             print(label, ", ".join(f"{n} of {name}" for name, n in count.items()) or "none")
+        gave = sorted((s for s in scopes if s["kind"] == "give_back"), key=lambda s: s["t"])
+        if gave:
+            print("device memory given back, each with the call or forward it happened in:")
+        outer = [s for s in scopes if s["kind"] in ("call", "forward")]
+        for s in gave:
+            end = s["t"] + s["dur"]
+            around = [
+                o
+                for o in outer
+                if o["thread"] == s["thread"] and o["t"] <= s["t"] and end <= o["t"] + o["dur"] + 1e-6
+            ]
+            where = min(around, key=lambda o: o["dur"])["name"] if around else "no call or forward"
+            mib = lambda key: s.get(key, 0) >> 20
+            print(
+                f"+{s['t'] - origin:10.3f}s {s['dur']:7.3f}s  {s['name']}\n"
+                f"    asked {mib('asked_bytes')} MiB, freed {mib('freed_bytes')} MiB,"
+                f" held {mib('held_before_bytes')} -> {mib('held_after_bytes')} MiB,"
+                f" device free {mib('free_before_bytes')} -> {mib('free_after_bytes')} MiB,"
+                f" WDDM owed {mib('wddm_owed_bytes')} MiB{' (clamped)' if s.get('wddm_clamped') else ''}"
+                f"{'; left the device whole' if s.get('left_whole') else ''}; in {where}"
+            )
         if args.window:
             reconcile([s for s in scopes if s["kind"] != "trace"], *args.window)
 
