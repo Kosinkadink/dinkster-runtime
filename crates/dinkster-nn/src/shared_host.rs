@@ -306,6 +306,24 @@ pub(crate) fn is_read_again(file: &SafetensorsFile) -> bool {
     }
 }
 
+/// The system gave no memory for a page-locked staging buffer
+/// (`SharedHostWeights::staged_slices_page_locked`). Nothing of the block was read. Reading
+/// through such a buffer is the caller's choice, so a caller with an ordinary staging
+/// buffer reads the block through that instead; any other failure of the read is not this.
+#[derive(Debug)]
+pub(crate) struct NoPageLockedStaging {
+    bytes: usize,
+    cause: String,
+}
+
+impl std::fmt::Display for NoPageLockedStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no memory for a page-locked staging buffer of {} bytes: {}", self.bytes, self.cause)
+    }
+}
+
+impl std::error::Error for NoPageLockedStaging {}
+
 /// What may stay on the host of bytes an arena reads through its staging buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Keep {
@@ -1751,7 +1769,26 @@ impl SharedHostWeights {
         };
         let (mut tmp, have) = match previous {
             Some(buf) if fits(&buf) => (buf, have),
-            _ => (AccountedHostBuffer::for_repack(cap.max(room))?, Vec::new()),
+            _ => {
+                let bytes = cap.max(room);
+                #[cfg(test)]
+                let refused = page_locked.is_some() && !tests::gives_page_locked_staging();
+                #[cfg(not(test))]
+                let refused = false;
+                let made = if refused {
+                    Err(anyhow::anyhow!("refused by a test"))
+                } else {
+                    AccountedHostBuffer::for_repack(bytes)
+                };
+                match made {
+                    Ok(buf) => (buf, Vec::new()),
+                    // The caller chose this buffer over an ordinary one and is told so.
+                    Err(error) if page_locked.is_some() => {
+                        return Err(NoPageLockedStaging { bytes, cause: format!("{error:#}") }.into());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         };
         if page_locked.is_some() && !tmp.is_registered() {
             self.try_register_with_tier1(tmp.inner());
@@ -2579,6 +2616,23 @@ mod tests {
     /// guard, as every test that packs checkpoint blocks does.
     pub(crate) static FAST_STORAGE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+
+    /// The page-locked staging buffers the system still has memory for, on whatever thread
+    /// they are made; `usize::MAX` for all that are asked for. A test that sets it holds
+    /// the device guard.
+    static PAGE_LOCKED_STAGING_LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// Whether the system has memory for one more page-locked staging buffer.
+    pub(super) fn gives_page_locked_staging() -> bool {
+        match PAGE_LOCKED_STAGING_LEFT.load(Ordering::Relaxed) {
+            usize::MAX => true,
+            0 => false,
+            left => {
+                PAGE_LOCKED_STAGING_LEFT.store(left - 1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
 
     /// Has the tests' checkpoints count as being on fast storage until dropped.
     pub(crate) struct OnFastStorage;
@@ -5644,7 +5698,23 @@ mod tests {
         assert_eq!(seen, vec![1, 2, 3, 4, 5, 6]);
         pool.set_explicit_cap_bytes(None);
 
-        // The same, and a pass that asks for each block itself reads the rest.
+        // With no memory for a buffer to read ahead into when it is to be made, the first
+        // or the second, the pass reads the blocks still to read through the buffer it has.
+        for given in [0, 1] {
+            model.park_to_pinned_host().unwrap();
+            let start = copied();
+            pool.reset_stats();
+            PAGE_LOCKED_STAGING_LEFT.store(given, Ordering::Relaxed);
+            let whole = pass(&model, &mut ctx, &mut |_| ());
+            let left = PAGE_LOCKED_STAGING_LEFT.swap(usize::MAX, Ordering::Relaxed);
+            assert!(!whole.unwrap() && (ahead == 0 || left == 0), "{left} of {given} buffers left");
+            let most = pool.stats().peak_held_host_bytes - host_held;
+            assert!(most < (2 + given) * len, "{most} bytes held with {given} buffers to read ahead into");
+            assert_eq!((copied() - start, resident(&model)), (weights, (blocks, blocks, false)));
+            assert_eq!(pool.held_bytes(), host_held);
+        }
+
+        // Cancelled at the first block: a pass that asks for each block itself reads the rest.
         model.park_to_pinned_host().unwrap();
         let start = copied();
         cancelled_at(&model, &mut ctx, 0);

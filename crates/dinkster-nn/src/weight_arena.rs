@@ -34,8 +34,8 @@
 
 use super::*;
 use crate::shared_host::{
-    AccountedHostBuffer, HostSliceHandle, Keep, SharedHostActiveGuard, SharedHostWeights,
-    StagingCache,
+    AccountedHostBuffer, HostSliceHandle, Keep, NoPageLockedStaging, SharedHostActiveGuard,
+    SharedHostWeights, StagingCache,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -329,6 +329,9 @@ pub(crate) struct WeightArena {
     awaited: Vec<bool>,
     /// Present while a pass reads the blocks it awaits one ahead of the block it asks for.
     read_ahead: Option<ReadAhead>,
+    /// The system gave no memory for a buffer to read ahead into: the pass reads the rest
+    /// of its blocks through the arena's own buffer, and the next pass asks again.
+    read_ahead_refused: bool,
     /// The placement in hand is for a pass that is about to run (`resume_for_pass`).
     for_pass: bool,
     /// Device memory to leave free at the first placement of weights whose load placed
@@ -650,6 +653,7 @@ impl WeightArena {
             parked: true,
             awaited: vec![false; n],
             read_ahead: None,
+            read_ahead_refused: false,
             for_pass: false,
             deferred_headroom: 0,
             busy: false,
@@ -2343,7 +2347,7 @@ impl WeightArena {
     /// buffer with nothing giving way. Not on Windows, where each block's tensors are
     /// handed to the device while the reader fills the rest of the block.
     fn reads_awaited_ahead(&self) -> bool {
-        if cfg!(windows) {
+        if cfg!(windows) || self.read_ahead_refused {
             return false;
         }
         let awaited = || (0..self.dev.len()).filter(|&i| self.awaited[i]);
@@ -2392,10 +2396,23 @@ impl WeightArena {
                 self.read_ahead.as_mut().and_then(|ahead| ahead.next.take()).unwrap()
             }
         };
-        let pieces = begun
+        let read = begun
             .read
             .join()
-            .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))??;
+            .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))?;
+        let pieces = match read {
+            Ok(pieces) => pieces,
+            // The pool had room for a second buffer and the system then gave none. Reading
+            // ahead is a gain and not a need: the block is read through the arena's own
+            // buffer, as are the rest for this pass. Every other failure of the read is
+            // the pass's.
+            Err(error) if error.is::<NoPageLockedStaging>() => {
+                self.end_read_ahead();
+                self.read_ahead_refused = true;
+                return self.load_from_host(i, 0, self.prefix[i]);
+            }
+            Err(error) => return Err(error),
+        };
         let next = (i + 1..self.dev.len()).find(|&j| self.awaited[j]);
         if let Some(j) = next {
             // The next block goes into the buffer the block before this one was copied from.
@@ -2922,6 +2939,7 @@ impl WeightArena {
 
     fn release_all(&mut self) {
         self.end_read_ahead();
+        self.read_ahead_refused = false;
         self.staged.get_mut().unwrap().take();
         self.host.clear_gpu_resident_prefixes();
         self.clear_ring();
@@ -3741,6 +3759,7 @@ impl WeightArena {
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
         self.end_read_ahead();
+        self.read_ahead_refused = false;
         self.staged.get_mut().unwrap().take();
         self.active_host_guard = None;
     }
