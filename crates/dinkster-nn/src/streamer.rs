@@ -2652,6 +2652,21 @@ impl BlockStreamer {
         }
     }
 
+    /// Device memory this streamer's blocks can take on its device as the device is now:
+    /// what they hold and what is free, less what the arena leaves free at the start of a
+    /// stage. A pass's working memory beside the blocks is not known before one has run,
+    /// so a block window chosen by this can still be refused memory in its first pass.
+    /// Zero for blocks outside a weight arena.
+    pub fn block_room_bytes(&self) -> usize {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => {
+                let a = a.0.lock().unwrap();
+                (a.held_bytes() + self.backend.free_device_bytes()).saturating_sub(a.stage_floor(0))
+            }
+            _ => 0,
+        }
+    }
+
     /// The blocks this streamer is limited to, when it is.
     pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
         match &self.resident_storage {

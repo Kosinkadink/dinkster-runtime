@@ -235,19 +235,30 @@ pub unsafe fn run_block_pipeline<Out>(
 /// workspace and the weights every stage holds. Any number of stages; every stage gets at
 /// least one block.
 ///
-/// `previous` is kept when it still fits, because moving a cut reads the moved blocks
+/// Without `shares` the blocks are shared in proportion to the room, so that each device
+/// keeps slack: a stage ends at the last block within its share of the bytes, or, where no
+/// cut there leaves the later stages blocks they can hold, at the nearest block that does.
+/// `previous` is then kept when it still fits, because moving a cut reads the moved blocks
 /// again on both devices; a `previous` that is not a cut of these blocks over these stages
-/// is ignored. Otherwise the blocks are shared in proportion to the room, so that each
-/// device keeps slack: a stage ends at the last block within its share of the bytes, or,
-/// where no cut there leaves the later stages blocks they can hold, at the nearest block
-/// that does. `None` exactly when no cut fits.
-pub fn split_blocks_by_room(
+/// is ignored.
+///
+/// `shares` asks for the bytes in those proportions instead, one positive share for each
+/// stage: a stage ends at the block nearest its share among the cuts that fit, so the
+/// ranges differ from the shares where a block boundary or a device's room makes them.
+/// `previous` is not consulted.
+///
+/// `None` exactly when no cut fits, or when `shares` are not one positive share a stage.
+pub fn plan_block_cut(
     block_bytes: &[usize],
     room: &[usize],
+    shares: Option<&[u32]>,
     previous: Option<&[usize]>,
 ) -> Option<Vec<usize>> {
     let (blocks, stages) = (block_bytes.len(), room.len());
     if stages == 0 || blocks < stages {
+        return None;
+    }
+    if shares.is_some_and(|shares| shares.len() != stages || shares.contains(&0)) {
         return None;
     }
     // `bytes_to[e]` is what blocks `0..e` take together.
@@ -263,7 +274,7 @@ pub fn split_blocks_by_room(
             && bounds.windows(2).all(|pair| pair[0] < pair[1])
             && (0..stages).all(|s| holds(s, bounds[s], bounds[s + 1]))
     };
-    if let Some(previous) = previous.filter(|p| fits(p)) {
+    if let Some(previous) = previous.filter(|p| shares.is_none() && fits(p)) {
         return Some(previous.to_vec());
     }
     // `can[s][start]`: stages `s..` can hold blocks `start..`, one block or more each.
@@ -280,21 +291,28 @@ pub fn split_blocks_by_room(
         return None;
     }
     let total = bytes_to[blocks];
-    let total_room: u128 = room.iter().map(|&r| r as u128).sum();
+    // What each stage weighs in the sharing: its requested share, or its room.
+    let weight = |s: usize| shares.map_or(room[s] as u128, |shares| shares[s] as u128);
+    let all_weight: u128 = (0..stages).map(weight).sum();
     let mut bounds = vec![0usize; stages + 1];
-    let mut room_so_far = 0u128;
+    let mut weight_so_far = 0u128;
     for s in 0..stages {
         let start = bounds[s];
-        room_so_far += room[s] as u128;
-        // What the stages so far hold when the bytes are shared in proportion to the room.
-        // The share is only a preference among cuts that fit: where the product is past
-        // what the arithmetic holds, the first cut that fits is taken.
-        let share = total.checked_mul(room_so_far).map(|product| product / total_room.max(1));
+        weight_so_far += weight(s);
+        // What the stages so far hold when the bytes are shared by weight. The share is
+        // only a preference among cuts that fit: where the product is past what the
+        // arithmetic holds, the first cut that fits is taken.
+        let share = total.checked_mul(weight_so_far).map(|product| product / all_weight.max(1));
         let mut ends = (start + 1..=blocks)
             .take_while(|&end| holds(s, start, end))
             .filter(|&end| can[s + 1][end]);
         let first = ends.next()?;
         bounds[s + 1] = match share {
+            // The nearest cut to a requested share, the earlier of two equally near.
+            Some(share) if shares.is_some() => std::iter::once(first)
+                .chain(ends)
+                .min_by_key(|&end| bytes_to[end].abs_diff(share))
+                .unwrap_or(first),
             Some(share) if bytes_to[first] <= share => {
                 ends.take_while(|&end| bytes_to[end] <= share).last().unwrap_or(first)
             }
@@ -312,24 +330,24 @@ mod tests {
     fn cuts_follow_the_room_and_a_cut_that_still_fits_is_kept() {
         let blocks = [10usize; 10];
         // Equal rooms cut in the middle; unequal rooms move the cut toward the larger.
-        assert_eq!(split_blocks_by_room(&blocks, &[60, 60], None), Some(vec![0, 5, 10]));
-        assert_eq!(split_blocks_by_room(&blocks, &[80, 40], None), Some(vec![0, 6, 10]));
-        assert_eq!(split_blocks_by_room(&blocks, &[30, 90], None), Some(vec![0, 2, 10]));
+        assert_eq!(plan_block_cut(&blocks, &[60, 60], None, None), Some(vec![0, 5, 10]));
+        assert_eq!(plan_block_cut(&blocks, &[80, 40], None, None), Some(vec![0, 6, 10]));
+        assert_eq!(plan_block_cut(&blocks, &[30, 90], None, None), Some(vec![0, 2, 10]));
         // A previous cut stays while both sides fit, and moves when one no longer does.
         assert_eq!(
-            split_blocks_by_room(&blocks, &[80, 40], Some(&[0, 7, 10])),
+            plan_block_cut(&blocks, &[80, 40], None, Some(&[0, 7, 10])),
             Some(vec![0, 7, 10])
         );
         assert_eq!(
-            split_blocks_by_room(&blocks, &[60, 60], Some(&[0, 7, 10])),
+            plan_block_cut(&blocks, &[60, 60], None, Some(&[0, 7, 10])),
             Some(vec![0, 5, 10])
         );
         // Rooms that together cannot hold the model, or one too small for a block.
-        assert_eq!(split_blocks_by_room(&blocks, &[40, 50], None), None);
-        assert_eq!(split_blocks_by_room(&blocks, &[5, 200], None), None);
+        assert_eq!(plan_block_cut(&blocks, &[40, 50], None, None), None);
+        assert_eq!(plan_block_cut(&blocks, &[5, 200], None, None), None);
         // One stage is the whole model when it fits.
-        assert_eq!(split_blocks_by_room(&blocks, &[100], None), Some(vec![0, 10]));
-        assert_eq!(split_blocks_by_room(&blocks, &[99], None), None);
+        assert_eq!(plan_block_cut(&blocks, &[100], None, None), Some(vec![0, 10]));
+        assert_eq!(plan_block_cut(&blocks, &[99], None, None), None);
     }
 
     #[test]
@@ -339,9 +357,9 @@ mod tests {
         let total: usize = blocks.iter().sum();
         assert_eq!(total, 150);
         // The share by bytes would put the cut inside the third block; it cannot fit there.
-        let bounds = split_blocks_by_room(&blocks, &[70, 100], None).unwrap();
+        let bounds = plan_block_cut(&blocks, &[70, 100], None, None).unwrap();
         assert_eq!(bounds, vec![0, 2, 9]);
-        let bounds = split_blocks_by_room(&blocks, &[100, 60], None).unwrap();
+        let bounds = plan_block_cut(&blocks, &[100, 60], None, None).unwrap();
         assert_eq!(bounds, vec![0, 3, 9]);
         assert!(blocks[bounds[1]..].iter().sum::<usize>() <= 60);
     }
@@ -350,31 +368,61 @@ mod tests {
     fn a_cut_that_needs_a_stage_to_take_less_than_its_room_is_found() {
         // Stage 0 has room for two blocks, and stage 1 holds a block only when stage 0
         // takes one: the large block must start stage 2.
-        assert_eq!(split_blocks_by_room(&[1, 1, 5, 1], &[4, 1, 6], None), Some(vec![0, 1, 2, 4]));
+        assert_eq!(plan_block_cut(&[1, 1, 5, 1], &[4, 1, 6], None, None), Some(vec![0, 1, 2, 4]));
         // More stages than a device pair, with rooms far larger than any sum of blocks.
         let blocks = [3usize, 3, 3, 3, 3, 3, 3, 3];
         assert_eq!(
-            split_blocks_by_room(&blocks, &[usize::MAX; 4], None),
+            plan_block_cut(&blocks, &[usize::MAX; 4], None, None),
             Some(vec![0, 2, 4, 6, 8])
         );
-        assert_eq!(split_blocks_by_room(&blocks, &[6, 3, 9, 6], None), Some(vec![0, 2, 3, 6, 8]));
+        assert_eq!(plan_block_cut(&blocks, &[6, 3, 9, 6], None, None), Some(vec![0, 2, 3, 6, 8]));
     }
 
     #[test]
     fn blocks_and_rooms_of_the_largest_size_are_cut_without_overflow() {
         // The proportional share of these is past 128 bits; a cut that fits is still found.
         assert_eq!(
-            split_blocks_by_room(&[usize::MAX; 2], &[usize::MAX; 2], None),
+            plan_block_cut(&[usize::MAX; 2], &[usize::MAX; 2], None, None),
             Some(vec![0, 1, 2])
         );
         assert_eq!(
-            split_blocks_by_room(&[usize::MAX; 3], &[usize::MAX; 2], None),
+            plan_block_cut(&[usize::MAX; 3], &[usize::MAX; 2], None, None),
             None
         );
         assert_eq!(
-            split_blocks_by_room(&[usize::MAX, 1, usize::MAX - 1], &[usize::MAX; 2], None),
+            plan_block_cut(&[usize::MAX, 1, usize::MAX - 1], &[usize::MAX; 2], None, None),
             Some(vec![0, 1, 3])
         );
+    }
+
+    #[test]
+    fn requested_shares_cut_at_the_nearest_block_that_fits() {
+        let blocks = [10usize; 12];
+        let roomy = [usize::MAX; 2];
+        // Two parts to one of twelve equal blocks, either way round.
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[2, 1]), None), Some(vec![0, 8, 12]));
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 2]), None), Some(vec![0, 4, 12]));
+        // A share between two blocks takes the nearer, and the earlier of two equally near.
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[3, 2]), None), Some(vec![0, 7, 12]));
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 1]), Some(&[0, 9, 12])), Some(vec![0, 6, 12]));
+        assert_eq!(plan_block_cut(&blocks[..5], &roomy, Some(&[1, 1]), None), Some(vec![0, 2, 5]));
+        // Room that cannot hold a share moves the cut to the nearest one it can hold.
+        assert_eq!(plan_block_cut(&blocks, &[50, 200], Some(&[2, 1]), None), Some(vec![0, 5, 12]));
+        assert_eq!(plan_block_cut(&blocks, &[200, 30], Some(&[1, 2]), None), Some(vec![0, 9, 12]));
+        assert_eq!(plan_block_cut(&blocks, &[50, 60], Some(&[1, 1]), None), None);
+        // Three stages, and a share so small that its stage still gets one block.
+        assert_eq!(
+            plan_block_cut(&blocks, &[usize::MAX; 3], Some(&[1, 2, 1]), None),
+            Some(vec![0, 3, 9, 12])
+        );
+        assert_eq!(
+            plan_block_cut(&blocks, &[usize::MAX; 3], Some(&[1, 1000, 1]), None),
+            Some(vec![0, 1, 11, 12])
+        );
+        // Shares are one positive share for each stage.
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 0]), None), None);
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 1, 1]), None), None);
+        assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[u32::MAX, u32::MAX]), None), Some(vec![0, 6, 12]));
     }
 
     #[test]
@@ -393,7 +441,7 @@ mod tests {
             &[0, 10, 10][..],
             &[1, 5, 10][..],
         ] {
-            assert_eq!(split_blocks_by_room(&blocks, &[60, 60], Some(previous)), chosen, "{previous:?}");
+            assert_eq!(plan_block_cut(&blocks, &[60, 60], None, Some(previous)), chosen, "{previous:?}");
         }
     }
 
@@ -438,7 +486,7 @@ mod tests {
                             (0..stages).all(|s| block_bytes[cut[s]..cut[s + 1]].iter().sum::<usize>() <= room[s])
                         };
                         let some_fits = every_cut(blocks, stages).iter().any(cut_fits);
-                        let chosen = split_blocks_by_room(&block_bytes, &room, None);
+                        let chosen = plan_block_cut(&block_bytes, &room, None, None);
                         assert_eq!(chosen.is_some(), some_fits, "{block_bytes:?} in {room:?}");
                         if let Some(cut) = chosen {
                             assert!(
