@@ -3501,8 +3501,6 @@ impl WeightArena {
             span.set("packed_copies_bytes", packed_copies);
             span.set("produced_bytes", produced);
             span.set("unbacked_copies_bytes", unbacked_copies);
-            let staging = crate::shared_host::SharedHostWeights::traced_staging_bytes(&mut self.staged);
-            span.set("staging_bytes", staging as u64);
         }
         drop(span);
         self.busy = false;

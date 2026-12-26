@@ -128,7 +128,9 @@ impl AccountedHostBuffer {
         }
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
         buf.use_ordinary_pages();
-        Ok(Self::owned(buf))
+        let buf = Self::owned(buf);
+        dinkster_hal::span_trace::count_bytes(dinkster_hal::span_trace::Meter::PackBuffer, buf.accounted_bytes);
+        Ok(buf)
     }
 
     /// Counts `buf` in the pool from here until it is dropped, whoever holds it meanwhile.
@@ -1099,11 +1101,6 @@ impl SharedHostWeights {
                 }
             })
             .collect()
-    }
-
-    /// For a trace: the bytes of the buffer `staging` reads blocks into.
-    pub(crate) fn traced_staging_bytes(staging: &mut StagingCache) -> usize {
-        staging.get_mut().unwrap().as_ref().map_or(0, |staged| staged.buf.as_slice().len())
     }
 
     /// The file name of the checkpoint the blocks are packed from, for a trace.

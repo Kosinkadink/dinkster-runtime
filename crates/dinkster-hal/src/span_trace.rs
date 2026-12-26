@@ -26,6 +26,9 @@
 //!   event where the untraced runtime already waits. None is added.
 //! - `stream_wait`: waits of one device stream for another's event that were queued.
 //!   The device does the waiting, so only their number is known.
+//! - `pack_buffer`: host buffers made for packs to write blocks into, with their bytes
+//!   and no time. Such a buffer is given up when the work that read through it ends, or
+//!   becomes a block's host copy, which a pass counts in `kept_bytes`.
 //!
 //! Three more meters tell setting a model's work up from running it: `graph_capture` is
 //! the time from the start of a device graph's capture to its end, in which the work is
@@ -38,8 +41,7 @@
 //! pool counted as held and as required by running work when the scope ended. A pass has in addition what the host held of its arena's blocks then:
 //! `packed_copies_bytes`, copies of packed blocks that their checkpoint packs again;
 //! `produced_bytes`, bytes kept of what packs produced, which the checkpoint also
-//! rebuilds; `unbacked_copies_bytes`, copies nothing else holds; and `staging_bytes`,
-//! the buffer the pass read blocks into, which is given up when the pass ends. Of the
+//! rebuilds; and `unbacked_copies_bytes`, copies nothing else holds. Of the
 //! first two it says what the blocks gained (`kept_bytes`) and lost (`dropped_bytes`)
 //! during the pass, block by block and net, and the same between the arena's last pass
 //! and this one (`kept_before_bytes`, `dropped_before_bytes`), which is where a load's
@@ -97,9 +99,10 @@ pub enum Meter {
     GraphCapture,
     GraphLaunch,
     Prewarm,
+    PackBuffer,
 }
 
-const METERS: usize = 14;
+const METERS: usize = 15;
 const NAMES: [&str; METERS] = [
     "read",
     "host_copy",
@@ -115,6 +118,7 @@ const NAMES: [&str; METERS] = [
     "graph_capture",
     "graph_launch",
     "prewarm",
+    "pack_buffer",
 ];
 
 /// How bytes of a weight file reached a pack.
@@ -299,6 +303,18 @@ pub fn count(meter: Meter) {
     if on() {
         if let Some(trace) = trace() {
             trace.meters[meter as usize].calls.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Counts a call of `meter` that is not timed, and the bytes it made or moved.
+#[inline(always)]
+pub fn count_bytes(meter: Meter, bytes: usize) {
+    if on() {
+        if let Some(trace) = trace() {
+            let state = &trace.meters[meter as usize];
+            state.calls.fetch_add(1, Relaxed);
+            state.bytes.fetch_add(bytes as u64, Relaxed);
         }
     }
 }

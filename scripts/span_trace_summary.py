@@ -33,6 +33,9 @@ def meters(scope):
             continue
         size = f" {gib(m['bytes'])}" if m["bytes"] else ""
         parts.append(f"{name}{size} {m['wall_s']:.3f}s ({m['calls']} calls, {m['s']:.3f}s summed)")
+    if scope.get("pack_buffer"):
+        made = scope["pack_buffer"]
+        parts.append(f"pack_buffer {gib(made['bytes'])} in {made['calls']} made")
     if scope.get("stream_wait"):
         parts.append(f"stream_wait {scope['stream_wait']['calls']} queued")
     for name, f in scope.get("files", {}).items():
@@ -50,7 +53,6 @@ HOST = [
     ("packed_copies_bytes", "packed copies"),
     ("produced_bytes", "produced"),
     ("unbacked_copies_bytes", "unbacked copies"),
-    ("staging_bytes", "staging"),
     ("host_pool_bytes", "host pool"),
     ("host_required_bytes", "host required"),
 ]
