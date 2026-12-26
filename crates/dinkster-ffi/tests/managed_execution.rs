@@ -58,6 +58,11 @@ unsafe fn managed_loads(
     note("wan_sampler", !dk_managed_wan_sampler_create(grant, &backend, 1, path).is_null());
     note("wan_text_encoder", !dk_managed_wan_text_encoder_create(grant, backend, path).is_null());
     note("wan_video_vae", !dk_managed_wan_video_vae_create(grant, backend, path).is_null());
+    note("qwen_image_sampler", !dk_managed_qwen_image_sampler_create(grant, &backend, 1, path).is_null());
+    note(
+        "qwen_image_text_encoder",
+        !dk_managed_qwen_image_text_encoder_create(grant, backend, path).is_null(),
+    );
     loads
 }
 
@@ -166,8 +171,8 @@ extern "C" {
 
 /// What each export that opens weights without a grant on a backend it is handed says
 /// of a checkpoint that is not there, by export name: the forms without a grant of the
-/// stages a call can run under one, the older entry points of Flux.1, MiniMax H3 and Wan,
-/// and the families that have no managed form.
+/// stages a call can run under one, the older entry points of Flux.1, MiniMax H3, Wan and
+/// Qwen-Image, and the families that have no managed form.
 unsafe fn loads_without_a_grant(
     backend: *const DkBackendHandle,
     path: *const c_char,
@@ -196,7 +201,7 @@ unsafe fn loads_without_a_grant(
         "dk_mgpu_diffusion_engine_create_with_adapters",
         !dk_mgpu_diffusion_engine_create_with_adapters(&backend, 1, path, empty.as_ptr()).is_null(),
     );
-    // The older entry points of Flux.1, MiniMax H3 and Wan.
+    // The older entry points of Flux.1, MiniMax H3, Wan and Qwen-Image.
     note("dk_flux_engine_create", !dk_flux_engine_create(backend, path).is_null());
     note(
         "dk_mgpu_flux_engine_create_on_backends",
@@ -226,6 +231,7 @@ unsafe fn loads_without_a_grant(
         !dk_mgpu_wan_engine_create_on_backends(&backend, 1, path).is_null(),
     );
     note("dk_wan_vae_engine_create", !dk_wan_vae_engine_create(backend, path).is_null());
+    note("dk_qwen_image_engine_create", !dk_qwen_image_engine_create(backend, path).is_null());
     // Families that have no managed form.
     note("dk_block_graph_create", !dk_block_graph_create(backend, empty.as_ptr(), path).is_null());
     note("dk_unet_engine_create", !dk_unet_engine_create(backend, path).is_null());
@@ -248,7 +254,6 @@ unsafe fn loads_without_a_grant(
         !dk_llm_engine_create_on_backends(&backend, 1, mode.as_ptr(), path, 0, 0, 0.0).is_null(),
     );
     note("dk_nextdit_engine_create", !dk_nextdit_engine_create(backend, path).is_null());
-    note("dk_qwen_image_engine_create", !dk_qwen_image_engine_create(backend, path).is_null());
     said
 }
 
@@ -411,8 +416,8 @@ fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() 
         // the backend that already serves loads without a grant, one nothing has used,
         // and the backends a load would open for itself.
         let grant = open("[]");
-        // These are all the loads without a grant, and the managed loads are all that
-        // stand in their place.
+        // These are all the loads without a grant, and the managed loads are those that
+        // stand in their place and those of stages that load under a grant alone.
         let name = |(name, _): &(&'static str, String)| *name;
         let mut called: Vec<_> = loads_without_a_grant(own, path).iter().map(name).collect();
         called.extend(loads_on_their_own_backends(path).iter().map(name));
@@ -431,6 +436,7 @@ fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() 
                 ManagedForm::Export(name) => Some(name.to_string()),
                 _ => None,
             })
+            .chain(LOADS_UNDER_A_GRANT_ALONE.iter().map(|name| name.to_string()))
             .collect();
         in_their_place.sort_unstable();
         assert_eq!(managed, in_their_place);
@@ -454,7 +460,7 @@ fn no_load_without_a_grant_starts_in_the_process_while_a_managed_call_is_open() 
 }
 
 mod support;
-use support::ungranted::{ManagedForm, LOADS_WITHOUT_A_GRANT};
+use support::ungranted::{ManagedForm, LOADS_UNDER_A_GRANT_ALONE, LOADS_WITHOUT_A_GRANT};
 
 // An export of a module the crate does not open to Rust, declared as a C caller declares
 // it.
