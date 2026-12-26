@@ -2380,6 +2380,108 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A range that lies across the fourth gibibyte of a file, as most of a large
+    /// checkpoint lies past it, holds the file's bytes there, through the file object
+    /// opened for overlapped reads as through the synchronous ones.
+    #[test]
+    #[cfg(windows)]
+    fn checkpoint_reads_past_four_gibibytes_hold_the_bytes_at_their_offsets() {
+        use std::os::windows::fs::FileExt;
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                file: RawHandle, code: u32, input: *const std::ffi::c_void, input_size: u32,
+                output: *mut std::ffi::c_void, output_size: u32, returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        const FSCTL_SET_SPARSE: u32 = 0x000900c4;
+        const MIB: usize = 1 << 20;
+        let path = std::env::temp_dir().join(format!("dk_past_4g_{}.bin", std::process::id()));
+        let start = (4usize << 30) - 3 * MIB - 7;
+        let data: Vec<u8> = (0..12 * MIB + 11).map(|i| ((i * 19 + i / 4093) % 251) as u8).collect();
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        // A sparse file takes no room on the disk for the gibibytes before the data, and
+        // no time to fill them with zeros. Where a file cannot be sparse, it takes both.
+        let mut returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0,
+                &mut returned, std::ptr::null_mut(),
+            );
+        }
+        let mut written = 0;
+        while written < data.len() {
+            written += file.seek_write(&data[written..], (start + written) as u64).unwrap();
+        }
+        drop(file);
+        let reader = WindowsReader::new(File::open(&path).unwrap());
+        assert!(reader.overlapped().is_some());
+        let mut dst = vec![0xa5u8; data.len()];
+        assert!(reader.read(&mut dst, start));
+        assert!(dst == data, "overlapped requests read other bytes");
+        dst.fill(0xa5);
+        assert!(reader.read_in_lanes(&mut dst, start));
+        assert!(dst == data, "the synchronous file objects read other bytes");
+        // Past the data the file ends.
+        assert!(!reader.read(&mut dst, start + 1));
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// An overlapped request that the system does not complete at once is waited for: it
+    /// returns with the bytes that arrive later, and fails when what it reads from goes
+    /// away instead. A pipe stands for a file whose bytes are not in memory, which a
+    /// file written by a test is not.
+    #[test]
+    #[cfg(windows)]
+    fn an_overlapped_request_is_waited_for_until_it_completes() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+        use std::time::{Duration, Instant};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16, open_mode: u32, pipe_mode: u32, instances: u32, out_buffer: u32,
+                in_buffer: u32, timeout: u32, security: *const std::ffi::c_void,
+            ) -> RawHandle;
+        }
+        const PIPE_ACCESS_INBOUND: u32 = 1;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+        const ERROR_BROKEN_PIPE: i32 = 109;
+        let name = format!(r"\\.\pipe\dk_overlapped_{}", std::process::id());
+        let wide: Vec<u16> = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect();
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(), PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, 0, 1, 0, 1 << 16, 0, std::ptr::null(),
+            )
+        };
+        assert!(pipe != -1isize as RawHandle);
+        let pipe = unsafe { OwnedHandle::from_raw_handle(pipe) };
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&name).unwrap();
+        let sent: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let (pause, sent) = (Duration::from_millis(300), &sent);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(pause);
+                writer.write_all(sent).unwrap();
+                std::thread::sleep(pause);
+                // Closes the pipe's other end while the second request is in flight.
+                drop(writer);
+            });
+            let mut got = vec![0u8; 8192];
+            let asked = Instant::now();
+            let n = read_overlapped(&pipe, &mut got, 0).unwrap();
+            assert!(asked.elapsed() >= pause - Duration::from_millis(50));
+            assert_eq!(&got[..n], &sent[..]);
+            let error = read_overlapped(&pipe, &mut got, 0).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_BROKEN_PIPE));
+        });
+    }
+
     /// A range read in requests that are in flight together holds the file's bytes, at
     /// offsets and lengths that divide unevenly. The requests are for consecutive 2 MiB
     /// of the range and a last one for what remains, as many in flight at once as were
