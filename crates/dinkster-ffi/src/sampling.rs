@@ -12,12 +12,11 @@ use dinkster_models::{
     unified::{
         ConditioningBuffer, ControlSlotSpec, DiffusionConditioning, DiffusionFamilyKind,
         DiffusionTensorShape, H3UnifiedCondExt, HostCopy, RankBudgets, RankRequest,
-        RankSelection, UniversalMultiGpuEngine,
+        RankSelection, SamplingStrategy, UniversalMultiGpuEngine,
     },
 };
 use dinkster_nn::window_plan::CompositeWindowPlan;
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode,
     torch_cpu_rng::{apply_freenoise, prepare_multistream_seed_noise_f32},
     CFGGuider, FixedPrefix, SamplerKind,
 };
@@ -340,7 +339,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
         })
         .transpose()?;
     let request = RankRequest {
-        requested: MultiGpuDiffusionMode::parse(sample.strategy)?,
+        requested: SamplingStrategy::parse(sample.strategy)?,
         sequence_heads: traits.family.sequence_heads(),
         steps,
         cfg,
@@ -397,7 +396,9 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// Chooses the split and the devices for a sample before any backend is opened or
 /// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
-/// split; `windows`, the window plan; `budgets`, the bytes each offered device may map;
+/// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
+/// require N devices, e.g. `exact:2:require:ring`); `windows`, the window plan;
+/// `budgets`, the bytes each offered device may map;
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
 /// The devices that run the sample are the same whatever order they are offered in.
@@ -736,7 +737,7 @@ unsafe fn sample_conditioned_av(
                 secondary_lanes: 64,
             });
         }
-        let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+        let mode = SamplingStrategy::parse(cstr_to_str(strategy)?)?;
         let mut noise = noise.into_iter();
         let out = call.engine.sample_f32(
             &granted,
@@ -1296,6 +1297,8 @@ mod tests {
         // A sequence split does not run with controls, and CFG keeps the second device.
         assert_eq!(h3_ranks(4, 20, 4.0, "sequence", true, ""), 2);
         assert_eq!(h3_ranks(4, 20, 1.0, "ring", true, ""), 1);
+        assert_eq!(h3_ranks(4, 20, 4.0, "require:sequence", true, ""), 0);
+        assert_eq!(h3_ranks(4, 20, 4.0, "require:guidance", true, ""), 2);
 
         // 33 frames in windows of 9 that overlap by 3 are five windows a step.
         let windows = r#"{"temporal": {"schedule": "standard_static", "fuse_method": "pyramid",

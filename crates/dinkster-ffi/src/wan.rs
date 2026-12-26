@@ -20,14 +20,14 @@ use dinkster_models::{
     text_encoders::{SpieceUnigramTokenizer, T5EncoderEngine},
     unified::{
         ConditioningBuffer, DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape,
-        UniversalMultiGpuEngine,
+        SamplingStrategy, UniversalMultiGpuEngine,
     },
     wan::{samples_from_text_alone, simple_sample_schedule},
 };
 use dinkster_nn::control_slots::wan_process_latent_out_inplace;
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
+    torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
     SamplerKind,
 };
 use std::ffi::c_char;
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
         let call = h.execution.run_sample(&granted, steps, name, sampled)?;
         let running = call.running.as_ref();
         ensure!(call.engine.family_kind() == DiffusionFamilyKind::Wan, "Expected Wan");
-        let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+        let mode = SamplingStrategy::parse(cstr_to_str(strategy)?)?;
         ensure!(cfg.is_finite(), "Invalid CFG");
         ensure!(
             SamplerKind::default_sde_eta(name) == 0.0,

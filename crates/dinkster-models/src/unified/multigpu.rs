@@ -72,10 +72,47 @@ pub struct RankBudgets<'a> {
     pub whole: usize,
 }
 
+/// Plain strategy names are preferences. A required strategy may be slower, but
+/// must never turn into a different benchmark after admission or peer setup.
+#[derive(Clone, Copy, Debug)]
+pub struct SamplingStrategy {
+    pub mode: MultiGpuDiffusionMode,
+    pub required: bool,
+    exact: Option<usize>,
+}
+
+impl SamplingStrategy {
+    pub fn parse(value: &str) -> Result<Self> {
+        let (exact, value) = if let Some(rest) = value.strip_prefix("exact:") {
+            let (count, method) = rest.split_once(':').context("Expected exact:count:strategy")?;
+            let count = count.parse::<usize>().context("Invalid GPU count")?;
+            let max = dinkster_hal::multigpu::MAX_WORKGROUP_RANKS;
+            if !(1..=max).contains(&count) {
+                bail!("GPU count must be between 1 and {max}");
+            }
+            (Some(count), method)
+        } else {
+            (None, value)
+        };
+        let forced = value.strip_prefix("require:");
+        let mode = MultiGpuDiffusionMode::parse(forced.unwrap_or(value))?;
+        if forced.is_some() && mode == MultiGpuDiffusionMode::Auto {
+            bail!("Choose a specific GPU strategy to require");
+        }
+        Ok(Self { mode, required: forced.is_some(), exact })
+    }
+}
+
+impl From<MultiGpuDiffusionMode> for SamplingStrategy {
+    fn from(mode: MultiGpuDiffusionMode) -> Self {
+        Self { mode, required: false, exact: None }
+    }
+}
+
 /// What a sample asks of the devices it is offered.
 #[derive(Clone, Copy)]
 pub struct RankRequest<'a> {
-    pub requested: MultiGpuDiffusionMode,
+    pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
     pub steps: usize,
@@ -211,14 +248,16 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     /// load. A device that is granted nothing never has room.
     ///
     /// Without budgets every offered device is taken to hold the model.
-    fn new(offered: usize, budgets: Option<RankBudgets<'a>>, access: A) -> Result<Self> {
+    fn new(offered: usize, budgets: Option<RankBudgets<'a>>, required: bool, access: A) -> Result<Self> {
         let mut roomy: Vec<usize> = (0..offered).collect();
         if let Some(budgets) = budgets {
             let most = budgets.granted.iter().copied().max().unwrap_or(0);
             if most == 0 {
                 bail!("No offered device was granted memory for the model");
             }
-            let enough = most.min(budgets.whole);
+            // An unequal grant can still stream. Only the allocator knows the
+            // actual minimum, and it enforces each grant even for forced runs.
+            let enough = if required { 1 } else { most.min(budgets.whole).max(1) };
             roomy.retain(|&device| budgets.granted[device] >= enough);
         }
         let small = (0..offered).find(|device| !roomy.contains(device));
@@ -252,11 +291,13 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
         if offered == 1 {
             return Err(Reason::OneDevice);
         }
-        let ring = matches!(request.requested, MultiGpuDiffusionMode::Ring { .. });
+        let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
         // Ulysses saves less of a step than Ring and loses that to a rank that reads
         // weights again: with one it measured slower than a single device. The devices
         // with room are granted alike, so the whole model fits all of them or none.
-        if let Some(budgets) = self.budgets.filter(|b| !ring && b.granted[self.roomy[0]] < b.whole) {
+        if let Some(budgets) = self.budgets.filter(|b| {
+            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
+        }) {
             let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
             return Err(Reason::Budget { rank: rank.unwrap_or(0) });
         }
@@ -298,20 +339,47 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 /// directly.
 ///
 /// Sequence splits run only on request. Otherwise active windows are shared out first,
-/// then the two predictions of CFG. A request that cannot run falls back to that order
-/// and says why, so it never takes a second GPU away from CFG.
+/// then the two predictions of CFG. An unavailable preference falls back in that
+/// order. A required split fails instead, including when peer setup fails at dispatch.
 pub fn select_ranks(
     request: &RankRequest<'_>,
     offered: usize,
     budgets: Option<RankBudgets<'_>>,
     access: impl Fn(usize, usize) -> bool,
 ) -> Result<RankSelection> {
-    use RankReason as Reason;
     if offered == 0 || budgets.is_some_and(|b| b.granted.len() != offered) {
         bail!("Expected at least one device and one budget for each");
     }
-    let offer = Offer::new(offered, budgets, access)?;
-    let declined = match request.requested {
+    let strategy = request.requested;
+    let mut offer = Offer::new(offered, budgets, strategy.required || strategy.exact.is_some(), access)?;
+    if let Some(count) = strategy.exact {
+        if offer.roomy.len() < count {
+            bail!("Requested exactly {count} GPUs, but only {} have memory available", offer.roomy.len());
+        }
+        offer.roomy.truncate(count);
+    }
+    let selection = choose_split(request, strategy.exact.unwrap_or(offered), offer)?;
+    let actual = selection.split(request.windows.is_some());
+    let wanted = strategy.mode.as_str();
+    if strategy.required && actual != wanted {
+        let reason = selection.declined.or(selection.limit).unwrap_or(RankReason::OneDevice);
+        bail!("Cannot run required GPU strategy {wanted}: {reason}");
+    }
+    if let Some(count) = strategy.exact {
+        if selection.ranks() != count {
+            bail!("Requested exactly {count} GPUs, but {actual} uses {}: {}", selection.ranks(), selection.reason());
+        }
+    }
+    Ok(selection)
+}
+
+fn choose_split(
+    request: &RankRequest<'_>,
+    offered: usize,
+    offer: Offer<'_, impl Fn(usize, usize) -> bool>,
+) -> Result<RankSelection> {
+    use RankReason as Reason;
+    let declined = match request.requested.mode {
         MultiGpuDiffusionMode::Auto => None,
         MultiGpuDiffusionMode::Guidance => request.windows.map(|_| Reason::WindowsFirst),
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
@@ -1008,7 +1076,7 @@ impl UniversalMultiGpuEngine {
     pub fn sample_f32(
         &mut self,
         granted: &[usize],
-        mode: MultiGpuDiffusionMode,
+        mode: impl Into<SamplingStrategy>,
         guider: &CFGGuider<'_>,
         init_latent_f32: Vec<f32>,
         init_secondary_f32: Vec<f32>,
@@ -1028,7 +1096,7 @@ impl UniversalMultiGpuEngine {
             .then(|| self.window_plan(shape, aud_t, window_layers))
             .transpose()?;
         let request = RankRequest {
-            requested: mode,
+            requested: mode.into(),
             sequence_heads: self.family_kind.sequence_heads(),
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
