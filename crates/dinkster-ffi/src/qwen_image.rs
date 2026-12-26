@@ -23,10 +23,11 @@ use dinkster_models::{
     qwen_image_text::{QwenImageTextEncoder, QwenImageTokenizer, QWEN_IMAGE_TEXT_WIDTH},
     unified::{
         ConditioningBuffer, DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape,
+        SamplingStrategy,
     },
 };
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
+    torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
     SamplerKind,
 };
 use std::ffi::c_char;
@@ -123,7 +124,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
                 call.engine.family_kind() == DiffusionFamilyKind::QwenImage,
                 "Expected Qwen-Image"
             );
-            let mode = MultiGpuDiffusionMode::parse(cstr_to_str(strategy)?)?;
+            let mode = SamplingStrategy::parse(cstr_to_str(strategy)?)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
             ensure!(
                 SamplerKind::default_sde_eta(name) == 0.0,

@@ -5,7 +5,7 @@ const H3_HEADS: Option<usize> = Some(crate::minimax_h3::NUM_HEADS);
 
 fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'static> {
     RankRequest {
-        requested: MultiGpuDiffusionMode::parse(requested).unwrap(),
+        requested: SamplingStrategy::parse(requested).unwrap(),
         sequence_heads: heads,
         steps: 3,
         cfg,
@@ -37,6 +37,22 @@ fn placed(
     let granted = RankBudgets { granted: budgets, whole: 100 };
     let selection = select_ranks(request, budgets.len(), Some(granted), access).unwrap();
     (selection.split(request.windows.is_some()), selection.devices.clone(), selection.reason())
+}
+
+#[test]
+fn required_splits_allow_streaming_but_never_substitute_another_method() {
+    let forced = request("require:sequence", H3_HEADS, 3.0);
+    let budgets = RankBudgets { granted: &[90, 70], whole: 100 };
+    let linked = select_ranks(&forced, 2, Some(budgets), |_, _| true).unwrap();
+    assert_eq!(linked.split(false), "sequence");
+    assert_eq!(linked.devices, [0, 1]);
+    let refused = select_ranks(&forced, 2, Some(budgets), |a, b| a < b).unwrap_err();
+    assert!(refused.to_string().contains("direct link"));
+    let zero = RankBudgets { granted: &[0, 100], whole: 100 };
+    assert!(select_ranks(&forced, 2, Some(zero), |_, _| true).is_err());
+    for mode in ["require:guidance", "require:window", "require:ring_fp8"] {
+        assert!(select_ranks(&request(mode, None, 1.0), 2, None, |_, _| true).is_err());
+    }
 }
 
 #[test]
@@ -167,7 +183,7 @@ fn the_devices_with_room_for_the_model_run_a_sample_whatever_order_they_are_offe
     let ulysses = request("sequence", H3_HEADS, 2.0);
     let small = |device| format!("GPU {device}'s memory grant keeps too little of the model on it");
     for split in [&cfg, &ring] {
-        let name = if split.requested.is_sequence() { "ring" } else { "guidance" };
+        let name = if split.requested.mode.is_sequence() { "ring" } else { "guidance" };
         // Both hold the model, or neither does and they are granted alike.
         for budgets in [[400, 100], [100, 400], [50, 50]] {
             assert_eq!(placed(split, &budgets, all), (name, vec![0, 1], String::new()));

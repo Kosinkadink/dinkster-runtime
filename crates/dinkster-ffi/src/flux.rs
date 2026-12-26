@@ -23,13 +23,13 @@ use dinkster_models::{
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
     unified::{
         ConditioningBuffer, DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape,
-        UniversalMultiGpuEngine,
+        SamplingStrategy, UniversalMultiGpuEngine,
     },
 };
 use dinkster_hal::{CudaBackend, HostWeightOwner};
 use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode, torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
+    torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
     SamplerKind,
 };
 use std::ffi::c_char;
@@ -151,7 +151,7 @@ unsafe fn sample(
                 call.engine.family_kind() == DiffusionFamilyKind::Flux1,
                 "Expected Flux.1"
             );
-            let mode = MultiGpuDiffusionMode::parse(strategy)?;
+            let mode = SamplingStrategy::parse(strategy)?;
             ensure!(cfg.is_finite(), "Invalid CFG");
             ensure!(
                 SamplerKind::default_sde_eta(name) == 0.0,
