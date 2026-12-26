@@ -4649,6 +4649,7 @@ pub fn pool_stats(backend: &CudaBackend) -> dinkster_hal::PoolStats {
     backend.pool().stats()
 }
 
+pub mod block_pipeline;
 pub mod linear_exec;
 pub mod multigpu_primitives;
 mod resident_weights;
@@ -4659,6 +4660,7 @@ pub use weight_arena::{
     weights_at_once, weights_in_use,
 };
 
+pub use block_pipeline::*;
 pub use linear_exec::*;
 pub use multigpu_primitives::*;
 pub use resident_weights::{PinnedWeights, ResidentWeights};
