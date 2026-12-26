@@ -346,7 +346,10 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
         __syncthreads();
     }
 
-    // Fused bias + scaled residual epilogue (vectorized __nv_bfloat162 stores when c_out is even)
+    // Fused bias + scaled residual epilogue. An even c_out stores two outputs at a time; an
+    // odd one starts every other output row on an odd element, where a two-element store
+    // would be misaligned, so it stores them one at a time.
+    const bool pairs = (c_out & 1) == 0;
     const int r0 = lane >> 2;
     const int r1 = r0 + 8;
     const int c0 = (lane & 3) * 2;
@@ -367,7 +370,7 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
         #pragma unroll
         for (int ni = 0; ni < N_TILES; ++ni) {
             int64_t gn0 = n_cta + warp_n + ni * 8 + c0;
-            if (gn0 + 1 < c_out) {
+            if (pairs && gn0 + 1 < c_out) {
                 if (gm0 >= m_lo && gm0 < m_total) {
                     int64_t off0 = (gm0 - m_lo) * c_out + gn0;
                     float v0 = acc[mi][ni][0] + bias_pair[ni][0];
@@ -392,18 +395,22 @@ __global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
                     *reinterpret_cast<__nv_bfloat162*>(out_bf16 + off1) =
                         __floats2bfloat162_rn(v2, v3);
                 }
-            } else if (gn0 < c_out) {
-                if (gm0 >= m_lo && gm0 < m_total) {
-                    int64_t off0 = (gm0 - m_lo) * c_out + gn0;
-                    float v0 = acc[mi][ni][0] + bias_pair[ni][0];
-                    if (has_resid) v0 += resid_scale * __bfloat162float(resid_bf16[off0]);
-                    out_bf16[off0] = __float2bfloat16(v0);
-                }
-                if (gm1 >= m_lo && gm1 < m_total) {
-                    int64_t off1 = (gm1 - m_lo) * c_out + gn0;
-                    float v2 = acc[mi][ni][2] + bias_pair[ni][0];
-                    if (has_resid) v2 += resid_scale * __bfloat162float(resid_bf16[off1]);
-                    out_bf16[off1] = __float2bfloat16(v2);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    if (gn0 + e >= c_out) continue;
+                    if (gm0 >= m_lo && gm0 < m_total) {
+                        int64_t off0 = (gm0 - m_lo) * c_out + gn0 + e;
+                        float v0 = acc[mi][ni][e] + bias_pair[ni][e];
+                        if (has_resid) v0 += resid_scale * __bfloat162float(resid_bf16[off0]);
+                        out_bf16[off0] = __float2bfloat16(v0);
+                    }
+                    if (gm1 >= m_lo && gm1 < m_total) {
+                        int64_t off1 = (gm1 - m_lo) * c_out + gn0 + e;
+                        float v2 = acc[mi][ni][2 + e] + bias_pair[ni][e];
+                        if (has_resid) v2 += resid_scale * __bfloat162float(resid_bf16[off1]);
+                        out_bf16[off1] = __float2bfloat16(v2);
+                    }
                 }
             }
         }
@@ -797,7 +804,10 @@ static bool implicit_gemm_conv_dispatch(
     int64_t x_skip = 0
 ) {
     if (b_count <= 0 || t_out <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || c_out <= 0) return false;
-    if ((c_in % 16) != 0 || (c_out % 2) != 0) return false;
+    // The causal 3D convolution takes an odd c_out, as a video decoder's last convolution
+    // has; the 2D ones leave it to their callers' other route.
+    const bool is_2d = (t_x == 1 && t_out == 1 && t_cache == 0 && t_pad_zeros == 0 && kt == 1 && st == 1);
+    if ((c_in % 16) != 0 || (is_2d && (c_out % 2) != 0)) return false;
     if ((reinterpret_cast<uintptr_t>(x_bf16) & 15) != 0 || (reinterpret_cast<uintptr_t>(w_bf16) & 15) != 0) return false;
     if (cache_bf16 != nullptr && t_cache > 0 && (reinterpret_cast<uintptr_t>(cache_bf16) & 15) != 0) return false;
 
@@ -818,7 +828,6 @@ static bool implicit_gemm_conv_dispatch(
     const int64_t m_total = static_cast<int64_t>(b_count) * t_out * h_out * w_out;
     const int k_vol = kt * kh * kw;
     const int64_t im2col_bytes = m_total * static_cast<int64_t>(k_vol) * c_in * 2;
-    const bool is_2d = (t_x == 1 && t_out == 1 && t_cache == 0 && t_pad_zeros == 0 && kt == 1 && st == 1);
     const bool use_bn128 = ((c_in % 32) == 0 && c_out >= 128 && m_total >= 4096);
     const int bn_eff = use_bn128 ? 128 : 64;
     const unsigned int grid_x = static_cast<unsigned int>((c_out + bn_eff - 1) / bn_eff);
