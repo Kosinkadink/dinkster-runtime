@@ -47,10 +47,10 @@ fn least_budget_with_the_same_video(path: &str, wan22: bool, most: usize, least:
     reached
 }
 
-/// With room for every chunk whole a Wan 2.2 decode runs them whole. With less it gives
-/// the frames each temporal upsample makes to the later stages one at a time, and with
-/// less again it keeps in host memory the frames its causal convolutions hold from chunk
-/// to chunk, those of the smallest frames first. The budgets pass through all of them.
+/// With room for every chunk whole a decode runs them whole. With less it gives the
+/// frames each temporal upsample makes to the later layers one at a time, and with less
+/// again it keeps in host memory the frames its causal convolutions hold from chunk to
+/// chunk, those of the smallest frames first. The budgets pass through all of them.
 #[test]
 #[ignore = "needs DINKSTER_WAN_VAE, the path of a Wan 2.2 autoencoder checkpoint"]
 fn a_wan22_video_decodes_to_the_same_values_in_every_way() {
@@ -60,8 +60,7 @@ fn a_wan22_video_decodes_to_the_same_values_in_every_way() {
     assert!(least <= 2048, "the decode needed {least} MiB");
 }
 
-/// A Wan 2.1 decode has one way to run its chunks, and with less device memory keeps in
-/// host memory the frames its causal convolutions hold from chunk to chunk.
+/// A Wan 2.1 decode has the same ways, over chunks of two latent frames.
 #[test]
 #[ignore = "needs DINKSTER_WAN21_VAE, the path of a Wan 2.1 autoencoder checkpoint"]
 fn a_wan21_video_decodes_to_the_same_values_in_every_way() {
