@@ -59,6 +59,7 @@ from .qwen_image import (
     DinksterQwenImageTextEncoder,
     qwen_image_route_supports,
 )
+from .wan_vae import DinksterWanVideoVae
 
 __version__ = "0.1.7"
 
@@ -97,6 +98,7 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "DinksterWanVideoVae",
     "ManagedGrant",
     "RankPlan",
     "WireTensor",
