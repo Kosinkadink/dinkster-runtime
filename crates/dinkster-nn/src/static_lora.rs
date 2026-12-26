@@ -637,6 +637,15 @@ impl StaticLoraArenaController {
         !self.merged_host_dirty.is_empty()
     }
 
+    /// Whether an adapter is merged into the weights, on the device as they arrive or on
+    /// the host, or a merge that failed is still to be undone. Sites alone merge nothing.
+    pub(crate) fn merges_adapters(&self) -> bool {
+        self.on_arrival.is_some()
+            || !self.merged_host_dirty.is_empty()
+            || self.merged_host_source.is_some()
+            || self.restore_pending
+    }
+
     pub(crate) fn merged_host_source(&self) -> Option<&MergedHostSource> {
         self.merged_host_source.as_ref()
     }

@@ -2555,10 +2555,12 @@ impl BlockStreamer {
     }
 
     /// Puts weights that gave all their device memory to another user back on the device
-    /// before a pass. A streamer outside the weight arena is resumed by its owner.
+    /// before a pass that asks the arena for every block it reads, so the arena may leave
+    /// each block to be read when the pass asks for it. A streamer outside the weight arena
+    /// is resumed by its owner.
     fn place_if_parked(&mut self) -> Result<()> {
         if matches!(self.resident_storage, ResidentStorage::Paged(_)) && self.is_parked() {
-            self.resume_from_pinned_host(0)?;
+            self.place_parked(0, true)?;
         }
         if self.is_parked() {
             bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before a pass");
@@ -2937,6 +2939,16 @@ impl BlockStreamer {
         let pass = ArenaPass(Arc::clone(a));
         a.0.lock().unwrap().begin_pass()?;
         Ok(Some(pass))
+    }
+
+    /// How many blocks from the first on the pass that has begun reads where they are. It
+    /// asks the arena for the others, among them every block from the first one a
+    /// placement left to the pass to read.
+    fn blocks_read_in_place(&self) -> usize {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => a.0.lock().unwrap().ready_prefix(),
+            _ => self.num_resident,
+        }
     }
 
     fn sync_arena_view(&mut self) {
@@ -3510,6 +3522,12 @@ impl BlockStreamer {
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.place_parked(headroom_bytes, false)
+    }
+
+    /// `resume_from_pinned_host`. `for_pass` says that a pass which asks the arena for
+    /// every block it reads is about to run (`WeightArena::resume_for_pass`).
+    fn place_parked(&mut self, headroom_bytes: usize, for_pass: bool) -> Result<usize> {
         if matches!(self.resident_storage, ResidentStorage::Host(_)) {
             return Ok(0);
         }
@@ -3532,7 +3550,8 @@ impl BlockStreamer {
             let headroom_bytes = headroom_bytes.max(deferred);
             let (avail, fell_short) =
                 Self::reclaim_until_runnable_on(&self.backend, &a, unused, headroom_bytes);
-            if let Err(error) = a.resume(avail) {
+            let placed = if for_pass { a.resume_for_pass(avail) } else { a.resume(avail) };
+            if let Err(error) = placed {
                 if a.is_parked() {
                     a.defer_placement(deferred);
                 }
@@ -4084,7 +4103,7 @@ impl BlockStreamer {
                 .as_ref()
                 .is_some_and(|c| c.has_on_arrival());
             if !a.is_parked()
-                && a.resident_prefix() == self.num_blocks
+                && a.ready_prefix() == self.num_blocks
                 && !a.pages_by_op()
                 && !has_oa
                 && deficit == 0
@@ -4242,7 +4261,7 @@ impl BlockStreamer {
                         avail = avail.min(cap);
                     }
                 }
-                a.resume(avail)?;
+                a.resume_for_pass(avail)?;
                 if !was_parked {
                     a.latch_stage_ceiling();
                 } else if fell_short {
@@ -4267,7 +4286,7 @@ impl BlockStreamer {
                 ctx.backend().sync_all()?;
                 let unused = ctx.backend().free_device_bytes();
                 let (avail, _) = Self::reclaim_until_runnable_on(ctx.backend(), &a, unused, 0);
-                a.resume(avail)?;
+                a.resume_for_pass(avail)?;
                 arena_epoch = a.epoch();
             }
         }
@@ -4357,11 +4376,11 @@ impl BlockStreamer {
                 let headroom_bytes = be.pool().driver_headroom(&be);
                 let unused = be.free_device_bytes();
                 let (avail, _) = Self::reclaim_until_runnable_on(&be, &ag, unused, headroom_bytes);
-                ag.resume(avail)?;
+                ag.resume_for_pass(avail)?;
             }
             ag.begin_pass_on(&be)?;
             arena_epoch = ag.epoch();
-            num_resident = ag.resident_prefix();
+            num_resident = ag.ready_prefix();
             let lease = ag.lease_addresses();
             (Some(pass), Some(lease))
         } else {
@@ -4484,11 +4503,14 @@ impl BlockStreamer {
             let _paging = by_op.then(|| PagingScope::enter(a));
             let eff_bucket = if by_op { None } else { bucket_idx };
             for i in num_resident..self.num_blocks {
-                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
+                let (ptr, read_now) = a.0.lock().unwrap().acquire_for_pass(i, compute_stream)?;
+                // A block read as this pass asks for it is resident from the next pass on,
+                // which runs it in the graph of the resident blocks: none is captured of
+                // it alone.
                 Self::exec_block_maybe_graphed(
                     &be,
                     graph_buckets,
-                    eff_bucket,
+                    if read_now { None } else { eff_bucket },
                     i,
                     ptr,
                     &mut run_block,
@@ -4614,6 +4636,7 @@ impl BlockStreamer {
             }
         }
         let _pass = self.begin_arena_pass()?;
+        let num_resident = self.blocks_read_in_place();
         let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
         unsafe {
             dk_set_attention_workspace(ws_ptr, ws_cap);
@@ -4639,7 +4662,7 @@ impl BlockStreamer {
 
         let dma_stream = self.backend.dma_stream();
         let compute_stream = self.backend.compute_stream();
-        let num_streamed = self.num_blocks - self.num_resident;
+        let num_streamed = self.num_blocks - num_resident;
         let k_slots = self.stream_slots.len();
 
         // Kick off async H2D prefetch for first `k_slots` (2 or 3) streamed blocks IMMEDIATELY so they transfer
@@ -4675,12 +4698,12 @@ impl BlockStreamer {
         //    so cross-block SM tail warps overlap continuously with `< 15 us` total launch overhead,
         //    staying well within CUDA 12.9 TMA descriptor limits on 48-layer dual-stream AV models
         //    while enabling sub-step `check_cancelled()` responsiveness every 8 blocks!
-        if self.num_resident > 0 {
+        if num_resident > 0 {
             let mut ran_whole_prefix = false;
             if let Some(b_idx) = bucket_idx {
                 if let Some((cap_n, ref chunks)) = self.graph_buckets[b_idx].resident_prefix_chunks
                 {
-                    if cap_n == self.num_resident {
+                    if cap_n == num_resident {
                         for cg in chunks {
                             self.backend.launch_graph(cg)?;
                         }
@@ -4690,12 +4713,12 @@ impl BlockStreamer {
                     }
                 }
                 if !ran_whole_prefix && !self.graph_buckets[b_idx].resident_prefix_failed {
-                    let n_chunks = self.num_resident.div_ceil(PREFIX_GRAPH_CHUNK_BLOCKS);
+                    let n_chunks = num_resident.div_ceil(PREFIX_GRAPH_CHUNK_BLOCKS);
                     let mut captured_chunks = Vec::with_capacity(n_chunks);
                     let mut chunk_failed_at: Option<usize> = None;
                     for ci in 0..n_chunks {
                         let c0 = ci * PREFIX_GRAPH_CHUNK_BLOCKS;
-                        let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(self.num_resident);
+                        let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(num_resident);
                         self.backend.begin_graph_capture()?;
                         let mut run_res = Ok(());
                         for i in c0..c1 {
@@ -4725,7 +4748,7 @@ impl BlockStreamer {
                     }
                     if let Some(rem_start) = chunk_failed_at {
                         self.graph_buckets[b_idx].resident_prefix_failed = true;
-                        for i in rem_start..self.num_resident {
+                        for i in rem_start..num_resident {
                             let ptr = self.resident_storage.block_ptr(i);
                             Self::exec_block_maybe_graphed(
                                 &self.backend,
@@ -4739,13 +4762,13 @@ impl BlockStreamer {
                         ran_whole_prefix = true;
                     } else {
                         self.graph_buckets[b_idx].resident_prefix_chunks =
-                            Some((self.num_resident, captured_chunks));
+                            Some((num_resident, captured_chunks));
                         ran_whole_prefix = true;
                     }
                 }
             }
             if !ran_whole_prefix {
-                for i in 0..self.num_resident {
+                for i in 0..num_resident {
                     let ptr = self.resident_storage.block_ptr(i);
                     Self::exec_block_maybe_graphed(
                         &self.backend,
@@ -4766,12 +4789,15 @@ impl BlockStreamer {
             let by_op = a.0.lock().unwrap().pages_by_op();
             let _paging = by_op.then(|| PagingScope::enter(a));
             let bucket_idx = if by_op { None } else { bucket_idx };
-            for i in self.num_resident..self.num_blocks {
-                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
+            for i in num_resident..self.num_blocks {
+                let (ptr, read_now) = a.0.lock().unwrap().acquire_for_pass(i, compute_stream)?;
+                // A block read as this pass asks for it is resident from the next pass on,
+                // which runs it in the graph of the resident blocks: none is captured of
+                // it alone.
                 Self::exec_block_maybe_graphed(
                     &self.backend,
                     &mut self.graph_buckets,
-                    bucket_idx,
+                    if read_now { None } else { bucket_idx },
                     i,
                     ptr,
                     &mut run_block,
@@ -4795,7 +4821,7 @@ impl BlockStreamer {
                 // Zero-CPU-copy & zero-CPU-sync hardware PCIe DMA fast path!
                 let p_slice = unsafe { std::slice::from_raw_parts(p_ptr, p_len) };
                 for s_idx in 0..num_streamed {
-                    let i = self.num_resident + s_idx;
+                    let i = num_resident + s_idx;
                     let slot_i = s_idx % k_slots;
                     let ptr = self.stream_slots[slot_i].as_ptr();
 
@@ -4823,7 +4849,7 @@ impl BlockStreamer {
                 }
             } else if self.host_slots.is_some() {
                 for s_idx in 0..num_streamed {
-                    let i = self.num_resident + s_idx;
+                    let i = num_resident + s_idx;
                     let parity = s_idx % 2;
                     let ptr = self.stream_slots[parity].as_ptr();
 
@@ -4892,6 +4918,7 @@ impl BlockStreamer {
             }
         }
         let _pass = self.begin_arena_pass()?;
+        let num_resident = self.blocks_read_in_place();
         let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
         unsafe {
             dk_set_attention_workspace(ws_ptr, ws_cap);
@@ -4928,7 +4955,7 @@ impl BlockStreamer {
 
         let dma_stream = self.backend.dma_stream();
         let compute_stream = self.backend.compute_stream();
-        let num_streamed = self.num_blocks - self.num_resident;
+        let num_streamed = self.num_blocks - num_resident;
         let k_slots = self.stream_slots.len();
 
         if k_slots > 0 && num_streamed > 0 {
@@ -4959,7 +4986,7 @@ impl BlockStreamer {
         }
 
         // 1. Resident blocks `0..num_resident` across all `K` windows
-        for i in 0..self.num_resident {
+        for i in 0..num_resident {
             let ptr = self.resident_storage.block_ptr(i);
             for (w, &b_idx) in bucket_indices.iter().enumerate() {
                 let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
@@ -4981,16 +5008,17 @@ impl BlockStreamer {
             // ring once for each window, where a whole tail serves every window.
             let by_op = a.0.lock().unwrap().pages_by_op();
             let _paging = by_op.then(|| PagingScope::enter(a));
-            for i in self.num_resident..self.num_blocks {
-                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
+            for i in num_resident..self.num_blocks {
+                let (ptr, read_now) = a.0.lock().unwrap().acquire_for_pass(i, compute_stream)?;
                 for (w, &b_idx) in bucket_indices.iter().enumerate() {
                     let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
                         run_block_for_window(w, bi, p, be)
                     };
+                    // As in `run_all` for a block read as this pass asks for it.
                     Self::exec_block_maybe_graphed(
                         &self.backend,
                         &mut self.graph_buckets,
-                        if by_op { None } else { b_idx },
+                        if by_op || read_now { None } else { b_idx },
                         i,
                         ptr,
                         &mut cb,
@@ -5014,7 +5042,7 @@ impl BlockStreamer {
             if let Some((p_ptr, p_len, spans)) = pinned_tail_spans {
                 let p_slice = unsafe { std::slice::from_raw_parts(p_ptr, p_len) };
                 for s_idx in 0..num_streamed {
-                    let i = self.num_resident + s_idx;
+                    let i = num_resident + s_idx;
                     let slot_i = s_idx % k_slots;
                     let ptr = self.stream_slots[slot_i].as_ptr();
 
@@ -5047,7 +5075,7 @@ impl BlockStreamer {
                 }
             } else if self.host_slots.is_some() {
                 for s_idx in 0..num_streamed {
-                    let i = self.num_resident + s_idx;
+                    let i = num_resident + s_idx;
                     let parity = s_idx % 2;
                     let ptr = self.stream_slots[parity].as_ptr();
 
@@ -5347,6 +5375,86 @@ mod tests {
         left_without_host_memory(&model, held);
         call(&mut model, [4.0, 2.0, 3.0, 4.0])?;
 
+        drop(model);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A model with sites for adapters and no adapter is read as its pass asks for each
+    /// block, like a model without sites. An adapter added while blocks are still to be
+    /// read, merged on the device as blocks arrive or on the host, is in the block it
+    /// changes in every pass after that, whether the pass that stopped had read that
+    /// block or not, and is gone from it once it is removed.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn an_adapter_added_while_blocks_are_still_to_be_read_is_merged_into_them() -> Result<()> {
+        use crate::adapter_hooks::AdapterHookSpec;
+        use crate::static_lora::StaticLoraStorageMode;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_adapter_awaited_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (base, block) = write_four_blocks(&dir, [1.0, 2.0, 3.0, 4.0]);
+        // An adapter that adds three to every weight of the third block.
+        let adapter = dir.join("adapter.safetensors");
+        dinkster_safetensors::write_f32_safetensors(&adapter, &[
+            ("c.lora_A.weight", &[1, 1024], &[1.0; 1024]),
+            ("c.lora_B.weight", &[1024, 1], &[3.0; 1024]),
+        ])?;
+
+        be.require_host_grants();
+        assert!(be.open_managed_grant());
+        let (sites, mut model) = load_four_blocks(&be, &base, block)?;
+        model.register_static_lora_sites(sites);
+        check_four_blocks(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        assert_eq!(model.num_resident(), 4);
+
+        for mode in [StaticLoraStorageMode::OnArrival, StaticLoraStorageMode::MergedHost] {
+            for stop_at in [1, 2] {
+                // The model leaves the device, and the pass that brings it back stops as
+                // the work of block `stop_at` is queued. The blocks after it are still to
+                // be read, so none counts as resident.
+                assert!(model.park_to_pinned_host()? > 0);
+                let stopped = model.run_all(None, |i, _, be| {
+                    if i == stop_at {
+                        be.trip_cancel();
+                    }
+                    Ok(())
+                });
+                be.clear_cancel();
+                assert!(stopped.is_err());
+                be.sync_all()?;
+                assert_eq!((model.num_resident(), model.is_parked()), (0, false));
+
+                let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
+                assert_eq!(model.apply_static_lora_merge(Some(mode), &[hook], Some(&base))?, 1);
+                check_four_blocks(&mut model, [1.0, 2.0, 6.0, 4.0])?;
+                check_four_blocks(&mut model, [1.0, 2.0, 6.0, 4.0])?;
+
+                // With the adapter in its weights the model is read whole before a pass
+                // that brings it back queues any work.
+                assert!(model.park_to_pinned_host()? > 0);
+                let stopped = model.run_all(None, |_, _, be| {
+                    be.trip_cancel();
+                    Ok(())
+                });
+                be.clear_cancel();
+                assert!(stopped.is_err());
+                be.sync_all()?;
+                assert_eq!((model.num_resident(), model.is_parked()), (4, false));
+                check_four_blocks(&mut model, [1.0, 2.0, 6.0, 4.0])?;
+                model.apply_static_lora_merge(None, &[], Some(&base))?;
+                check_four_blocks(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+            }
+        }
+        be.close_managed_grant();
         drop(model);
         std::fs::remove_dir_all(dir)?;
         Ok(())
