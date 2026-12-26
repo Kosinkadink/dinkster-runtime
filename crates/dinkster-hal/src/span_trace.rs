@@ -5,13 +5,26 @@
 //! `<path>.<pid>.jsonl`; `DK_SPAN_TRACE=1` writes them to standard error. Unset, empty or
 //! `0`, nothing is recorded and every hook is one relaxed load.
 //!
-//! A line is a scope that has ended: an exported call (`call`), a pass over a weight
-//! arena's blocks (`pass`, one per forward of the model that owns the arena), a change of
-//! what an arena holds on the device (`placement`), or a weight load (`load`). It carries
+//! A line is a scope that has ended: an exported call (`call`), one forward of a model
+//! over its blocks (`forward`), what precedes the model's own work in a forward
+//! (`enter`), a pass over a weight arena's blocks (`pass`), a change of what an arena
+//! holds on the device (`placement`), or a weight load (`load`). It carries
 //! when the scope began (`t`, seconds since the Unix epoch), how long it took (`dur`,
 //! seconds), the thread it ended on, and what each meter gained in the whole process while
 //! it was open. Scopes nest, and a scope's gains include those of the scopes inside it and
 //! of other threads.
+//!
+//! A `forward` begins before the model's weights are placed and before it waits for its
+//! turn on the device, and ends when the model gives the pass up: for a pass that had the
+//! device to itself, after it has waited for the device to finish, and otherwise when
+//! its last work is queued. Its `enter` begins with it and ends when the model may start
+//! its own work: placements, the wait for another model's pass, and waits for the device
+//! that placing takes are inside it, so the forward less its `enter` is the model's work.
+//! Where the model hands the blocks a closure for each, `enter` also covers the start of
+//! the `pass`. A model whose blocks are all on the device and that shares it with other
+//! work has a `forward` and no `pass`, since nothing is streamed. `route` says which:
+//! 0 with the device to itself, 1 sharing the device, 2 computing in host memory,
+//! 3 on the stream of the weights' own backend, where the model entered no lane.
 //!
 //! A meter counts calls, bytes, the seconds its calls took added up (`s`), and the seconds
 //! during which at least one of them was running (`wall_s`):
@@ -383,6 +396,13 @@ impl Scope {
     #[inline(always)]
     pub fn is_open(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Names the scope, for one that began before what names it could be asked.
+    pub fn name(&mut self, name: impl FnOnce() -> String) {
+        if let Some(open) = &mut self.0 {
+            open.name = name();
+        }
     }
 
     /// Adds a number to the scope's line.

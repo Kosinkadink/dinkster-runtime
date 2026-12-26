@@ -210,6 +210,8 @@ pub struct BlockPass {
     compute_stream: *mut c_void,
     /// The block the work being queued reads.
     open: Option<usize>,
+    /// The forward the pass is, for the trace; after `_pass`, so it ends last.
+    _forward: dinkster_hal::span_trace::Scope,
 }
 
 impl BlockPass {
@@ -340,6 +342,8 @@ pub(crate) enum ContextPassKind<'a> {
 pub struct ContextPassGuard<'a> {
     pub(crate) kind: ContextPassKind<'a>,
     pub(crate) stem_ptrs: Option<ResidentPtrs>,
+    /// The forward the pass is, for the trace; last, so it ends when the rest is given up.
+    span: dinkster_hal::span_trace::Scope,
 }
 
 impl<'a> ContextPassGuard<'a> {
@@ -372,7 +376,7 @@ impl<'a> ContextPassGuard<'a> {
     /// compute stream and marks `ctx.ws` idle BEFORE releasing `_gpu_lock` so a concurrent
     /// workflow waiting on the same GPU can reclaim `ctx.ws`'s pages cleanly if needed.
     pub fn finish_pass(self, ctx: &mut crate::ExecutionContext) -> Result<()> {
-        let Self { kind, stem_ptrs } = self;
+        let Self { kind, stem_ptrs, span: _forward } = self;
         drop(stem_ptrs);
         match kind {
             ContextPassKind::ParallelResident { .. } => Ok(()),
@@ -4050,6 +4054,35 @@ impl BlockStreamer {
         ctx: &mut crate::ExecutionContext,
         ws_bytes: usize,
     ) -> Result<ContextPassGuard<'a>> {
+        let (mut forward, enter) = self.forward_spans();
+        let entered = self.enter_untraced_context_pass(ctx, ws_bytes);
+        drop(enter);
+        match entered {
+            Ok(mut guard) => {
+                forward.set(
+                    "route",
+                    match guard.kind {
+                        ContextPassKind::SerializedPaged { .. } => 0,
+                        ContextPassKind::ParallelResident { .. } => 1,
+                        ContextPassKind::HostInPlace { .. } => 2,
+                    },
+                );
+                guard.span = forward;
+                Ok(guard)
+            }
+            Err(e) => {
+                forward.set("failed", 1);
+                Err(e)
+            }
+        }
+    }
+
+    /// `enter_context_pass` without the scopes of the trace.
+    fn enter_untraced_context_pass<'a>(
+        &'a self,
+        ctx: &mut crate::ExecutionContext,
+        ws_bytes: usize,
+    ) -> Result<ContextPassGuard<'a>> {
         ctx.backend().bind_thread();
         ctx.check_cancelled()?;
         self.ensure_arena_linear_scratch_unlocked(ctx.backend())?;
@@ -4064,6 +4097,7 @@ impl BlockStreamer {
             return Ok(ContextPassGuard {
                 kind: ContextPassKind::HostInPlace { ws_ptr, blocks },
                 stem_ptrs,
+                span: Default::default(),
             });
         }
         let ResidentStorage::Paged(a_arc) = &self.resident_storage else {
@@ -4125,6 +4159,7 @@ impl BlockStreamer {
                         _lease: lease,
                     },
                     stem_ptrs: fast_stem.unwrap(),
+                    span: Default::default(),
                 });
             }
             drop(lease);
@@ -4292,7 +4327,28 @@ impl BlockStreamer {
                 ws_ptr,
             },
             stem_ptrs,
+            span: Default::default(),
         })
+    }
+
+    /// For the trace: the scope of one forward over the blocks, and inside it the scope
+    /// of what precedes the model's own work. Both begin before the weights are asked
+    /// anything, and take their name from them afterwards.
+    fn forward_spans(
+        &self,
+    ) -> (dinkster_hal::span_trace::Scope, dinkster_hal::span_trace::Scope) {
+        let mut forward = dinkster_hal::span_trace::scope("forward", String::new);
+        if !forward.is_open() {
+            return Default::default();
+        }
+        let mut enter = dinkster_hal::span_trace::scope("enter", String::new);
+        for span in [&mut forward, &mut enter] {
+            match &self.resident_storage {
+                ResidentStorage::Paged(a) => a.0.lock().unwrap().name_span(span),
+                _ => span.name(|| "blocks outside a weight arena".to_string()),
+            }
+        }
+        (forward, enter)
     }
 
     /// Runs all `0..num_blocks` on `ctx` inside an already-entered `ContextPassGuard`.
@@ -4575,6 +4631,8 @@ impl BlockStreamer {
     /// graphs are captured. Only a model whose weights are in the weight arena has such a
     /// pass.
     pub fn begin_pass(&mut self) -> Result<BlockPass> {
+        let (mut forward, enter) = self.forward_spans();
+        forward.set("route", 3);
         let stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         self.backend.check_cancelled()?;
@@ -4595,6 +4653,7 @@ impl BlockStreamer {
         }
         prewarm_attention_kernels();
         let by_op = arena.0.lock().unwrap().pages_by_op();
+        drop(enter);
         Ok(BlockPass {
             _stem: stem_held,
             _paging: by_op.then(|| PagingScope::enter(&arena)),
@@ -4602,12 +4661,29 @@ impl BlockStreamer {
             _pass: pass,
             compute_stream: self.backend.compute_stream(),
             open: None,
+            _forward: forward,
         })
     }
 
     /// Executes all `0..num_blocks` in order, overlapping `dma_stream` lookahead into `slot[0..1]`
     /// with resident block execution `0..num_resident` AND replaying multi-bucket `CudaGraph`s!
-    pub fn run_all<F>(&mut self, graph_sig: Option<u64>, mut run_block: F) -> Result<()>
+    pub fn run_all<F>(&mut self, graph_sig: Option<u64>, run_block: F) -> Result<()>
+    where
+        F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
+    {
+        let mut spans = self.forward_spans();
+        spans.0.set("route", 3);
+        self.run_all_in(spans, graph_sig, run_block)
+    }
+
+    /// `run_all` as the forward of `spans`, which began when its caller's work on the
+    /// weights did.
+    fn run_all_in<F>(
+        &mut self,
+        (_forward, enter): (dinkster_hal::span_trace::Scope, dinkster_hal::span_trace::Scope),
+        graph_sig: Option<u64>,
+        mut run_block: F,
+    ) -> Result<()>
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
@@ -4624,6 +4700,7 @@ impl BlockStreamer {
             }
         }
         let _pass = self.begin_arena_pass()?;
+        drop(enter);
         let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
         unsafe {
             dk_set_attention_workspace(ws_ptr, ws_cap);
@@ -4880,6 +4957,8 @@ impl BlockStreamer {
     where
         F: FnMut(usize, usize, *const c_void, &CudaBackend) -> Result<()>,
     {
+        let mut spans = self.forward_spans();
+        spans.0.set("route", 3);
         let _stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         let _host_blocks = self.hold_host_blocks()?;
@@ -4888,10 +4967,11 @@ impl BlockStreamer {
             return Ok(());
         }
         if window_sigs.len() == 1 {
-            return self.run_all(window_sigs[0], |bi, ptr, be| {
+            return self.run_all_in(spans, window_sigs[0], |bi, ptr, be| {
                 run_block_for_window(0, bi, ptr, be)
             });
         }
+        let (_forward, enter) = spans;
 
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
@@ -4902,6 +4982,7 @@ impl BlockStreamer {
             }
         }
         let _pass = self.begin_arena_pass()?;
+        drop(enter);
         let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
         unsafe {
             dk_set_attention_workspace(ws_ptr, ws_cap);
