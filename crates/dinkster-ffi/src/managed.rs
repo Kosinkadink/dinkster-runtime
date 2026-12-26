@@ -2049,7 +2049,7 @@ mod tests {
     fn a_part_only_some_calls_use_needs_a_grant_that_declares_it() {
         let _device = dinkster_hal::device_test_guard();
         let backend = CudaBackend::new(BUDGET).unwrap();
-        let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into() };
+        let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into(), tp_ranks: None };
         let grant = |weights| {
             let grant = Arc::new(ManagedGrant::new(weights, 1));
             grant.assign_device(&backend).unwrap();

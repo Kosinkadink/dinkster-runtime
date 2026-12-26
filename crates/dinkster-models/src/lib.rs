@@ -24,6 +24,7 @@ pub mod qwen_image_text;
 pub mod sd3_hidream;
 pub mod structural_concat;
 pub mod tae;
+pub mod text_encoder_group;
 pub mod text_encoders;
 pub mod three_d;
 pub mod tiled_nd;

@@ -150,11 +150,11 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::H3FrameEncoder { path }
         | WeightSpec::H3VideoDecoder { path, .. }
         | WeightSpec::H3AudioDecoder { path, .. }
-        | WeightSpec::Qwen3VlText { path }
+        | WeightSpec::Qwen3VlText { path, .. }
         | WeightSpec::Qwen3VlVision { path }
         | WeightSpec::ClipText { path }
         | WeightSpec::T5Text { path }
-        | WeightSpec::Qwen25VlText { path }
+        | WeightSpec::Qwen25VlText { path, .. }
         | WeightSpec::AutoencoderKlDecoder { path, .. }
         | WeightSpec::Flux1Diffusion { path }
         | WeightSpec::QwenImageDiffusion { path }
@@ -887,6 +887,11 @@ pub trait AtRest {
     /// Device bytes the model holds now.
     fn mapped_bytes(&self) -> usize;
 
+    /// `mapped_bytes` for each device the model is loaded on, in their order.
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        vec![self.mapped_bytes()]
+    }
+
     /// The host copies of the weights every call on the model uses.
     fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>>;
 
@@ -959,6 +964,10 @@ impl AtRest for MiniMaxAudioVaeDecoder {
 impl AtRest for QwenImageTextEncoder {
     fn mapped_bytes(&self) -> usize {
         self.mapped_vmm_bytes()
+    }
+
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        self.mapped_bytes_by_part()
     }
 
     fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
