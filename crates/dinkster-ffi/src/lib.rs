@@ -11,6 +11,8 @@ mod host_admission;
 pub mod managed;
 mod qwen_image;
 mod sampling;
+mod wan;
+mod wan_vae;
 
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};

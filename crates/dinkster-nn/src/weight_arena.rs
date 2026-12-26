@@ -35,6 +35,7 @@
 use super::*;
 use crate::shared_host::{
     AccountedHostBuffer, HostSliceHandle, Keep, SharedHostActiveGuard, SharedHostWeights,
+    StagingCache,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -1148,20 +1149,25 @@ impl WeightArena {
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
         if staged {
-            // An arena that is giving memory back keeps nothing. Otherwise a block that
-            // has been read whole may stay on the host. Bytes read into the block's
-            // resident part are the device's from here on, and a block its checkpoint
-            // holds then stays there; bytes past it are read again for every pass.
-            let keep = if self.yielding {
-                Keep::Nothing
-            } else if to <= self.prefix[i] {
-                Keep::Resident
-            } else {
-                Keep::Streamed
-            };
+            let keep = self.staged_keep(i, to);
             return self.host.staged_slices(i, from, to, &self.staged, keep, upload);
         }
         self.host.host_slices(i, from, to)
+    }
+
+    /// What may stay on the host of bytes of block `i` up to `to` that are read through a
+    /// staging buffer. An arena that is giving memory back keeps nothing. Otherwise a block
+    /// that has been read whole may stay on the host. Bytes read into the block's resident
+    /// part are the device's from here on, and a block its checkpoint holds then stays
+    /// there; bytes past it are read again for every pass.
+    fn staged_keep(&self, i: usize, to: usize) -> Keep {
+        if self.yielding {
+            Keep::Nothing
+        } else if to <= self.prefix[i] {
+            Keep::Resident
+        } else {
+            Keep::Streamed
+        }
     }
 
     /// The backend `stream` is a stream of: this arena's, or that of the pass it is in.
@@ -1213,6 +1219,16 @@ impl WeightArena {
         } else {
             self.slices(i, from, to, staged, None)?
         };
+        self.queue_pieces(pieces, stream, copy)
+    }
+
+    /// Gives `copy` each of `pieces` to queue on `stream`, as `upload_slices_from` says.
+    fn queue_pieces(
+        &self,
+        pieces: Vec<HostSliceHandle>,
+        stream: *mut c_void,
+        mut copy: impl FnMut(&[u8], bool) -> Result<()>,
+    ) -> Result<()> {
         let backend = self.stream_backend(stream);
         for piece in pieces {
             let queued = backend
@@ -1222,6 +1238,98 @@ impl WeightArena {
             copy(piece.as_slice(), queued.is_some())?;
         }
         Ok(())
+    }
+
+    /// Queues the load of bytes `from..to` of each block of `grown`, which are mapped, read
+    /// from the checkpoint through a staging buffer, one block after another: a request
+    /// that was cancelled does not wait for the rest of them.
+    ///
+    /// Blocks of which no copy stays on the host are read through two staging buffers:
+    /// the next block is read while the device copies the current one, both buffers
+    /// page-locked so that the copy is the device's own work. Read into one pageable
+    /// buffer and copied from there once the read had returned, 6.2 GiB of a text encoder
+    /// took 0.56 s to read from the file cache and 0.62 s to copy. The two buffers are
+    /// made while the pool has room for a second with nothing giving way, and are dropped
+    /// once the device has read the last block.
+    ///
+    /// Otherwise each block is read into the arena's one staging buffer once the block
+    /// before it has been copied:
+    /// - without that room, so that reading ahead takes no host memory from anything else;
+    /// - when a block may leave its buffer on the host as its copy, because a host copy is
+    ///   page-locked only once a pass streams it again, and a page-locked staging buffer
+    ///   would lock it at the load;
+    /// - on Windows, where `upload_slices_from` already hands each tensor of a block to
+    ///   the device while the reader fills the rest of it. The two buffers would replace
+    ///   that overlap, and they have been measured on Linux only.
+    fn load_staged(&self, grown: &[(usize, usize, usize)]) -> Result<()> {
+        let stream = self.backend.dma_stream();
+        let reads: Vec<(usize, usize, usize, Keep)> = grown
+            .iter()
+            .map(|&(i, from, to)| {
+                let to = to.min(self.dev[i].1);
+                (i, from, to, self.staged_keep(i, to))
+            })
+            .collect();
+        let leaves_no_copy = |&(i, _, _, keep): &(usize, usize, usize, Keep)| {
+            keep == Keep::Nothing || (keep == Keep::Resident && self.host.stays_in_file(i))
+        };
+        let largest = grown.iter().map(|&(i, ..)| self.dev[i].1).max().unwrap_or(0);
+        if cfg!(windows)
+            || grown.len() < 2
+            || !reads.iter().all(leaves_no_copy)
+            || HostRamPool::global().optional_room_bytes() < largest
+        {
+            for &(i, from, to) in grown {
+                self.backend.check_cancelled()?;
+                self.load_on_stream(i, from, to, stream, true)?;
+            }
+            return Ok(());
+        }
+        self.backend.check_cancelled()?;
+        // What the arena's own staging buffer holds is not asked for by these loads.
+        self.staged.lock().unwrap().take();
+        let caches = [StagingCache::default(), StagingCache::default()];
+        let (host, backend) = (&*self.host, &self.backend);
+        let read = |k: usize| {
+            let (i, from, to, keep) = reads[k];
+            // A buffer is mapped and page-locked by the driver of the device its thread is on.
+            backend.bind_thread();
+            host.staged_slices_page_locked(i, from, to, &caches[k % 2], keep)
+        };
+        let read = &read;
+        let device_has_read = || -> Result<()> {
+            if !host.release_sources_run_on(backend) {
+                bail!("the device could not be waited for to read a staged weight block");
+            }
+            Ok(())
+        };
+        let loaded = std::thread::scope(|scope| -> Result<()> {
+            let mut next = Some(scope.spawn(move || read(0)));
+            for (k, &(i, from, ..)) in reads.iter().enumerate() {
+                let pieces = next
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))??;
+                self.backend.check_cancelled()?;
+                if k + 1 < reads.len() {
+                    // The next block goes into the buffer the block before this one was
+                    // copied from.
+                    device_has_read()?;
+                    next = Some(scope.spawn(move || read(k + 1)));
+                }
+                let mut at = from;
+                self.queue_pieces(pieces, stream, |src, pinned| {
+                    self.range
+                        .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
+                    at += src.len();
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        });
+        // The buffers go only once the device has read them, however the loads went.
+        loaded.and(device_has_read())
     }
 
     fn stages_blocks(&self) -> bool {
@@ -2096,24 +2204,22 @@ impl WeightArena {
                 }
             }
         }
-        let mut grew_any = false;
-        for i in 0..n {
-            let (from, to) = (before[i], self.prefix[i]);
-            if to > from {
-                // Blocks staged from their checkpoint are read here, one after another:
-                // a request that was cancelled does not wait for the rest of them.
-                if self.stages_blocks() {
-                    self.backend.check_cancelled()?;
-                }
+        let grown: Vec<(usize, usize, usize)> = (0..n)
+            .filter(|&i| self.prefix[i] > before[i])
+            .map(|i| (i, before[i], self.prefix[i]))
+            .collect();
+        if self.stages_blocks() {
+            self.load_staged(&grown)?;
+        } else {
+            for &(i, from, to) in &grown {
                 if through_staging.contains(&i) {
                     self.load_through_staging(i, from, to)?;
                 } else {
                     self.load_from_host(i, from, to)?;
                 }
-                grew_any = true;
             }
         }
-        if grew_any {
+        if !grown.is_empty() {
             self.backend.sync_dma()?;
         }
         if !through_staging.is_empty() {

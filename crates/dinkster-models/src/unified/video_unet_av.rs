@@ -5,7 +5,7 @@ use super::*;
 enum WanLoadedSlot {
     StructuralConcat {
         runner: WanStructuralConcatRunner,
-        concat_vmm: Option<VmmAllocation>,
+        concat_vmm: Option<ManagedWorkspace>,
     },
     WanVace {
         vace_context_f32: Arc<ConditioningBuffer>,
@@ -22,7 +22,7 @@ enum WanLoadedSlot {
         f_lat: usize,
         h_lat: usize,
         w_lat: usize,
-        ctrl_in_vmm: Option<VmmAllocation>,
+        ctrl_in_vmm: Option<ManagedWorkspace>,
     },
     WanCamera {
         rays_f32: Arc<ConditioningBuffer>,
@@ -111,9 +111,48 @@ impl ParkableStage for UnifiedWanModel {
     }
 }
 
+impl UnifiedWanModel {
+    const NO_ADAPTERS: &str = "Wan loads no static adapters through the unified engine";
+}
+
+impl ManagedResources for UnifiedWanModel {
+    fn declaration() -> Declaration {
+        Declaration {
+            host_weights: Declared::Present(()),
+            adapter_factors: Declared::Absent(Self::NO_ADAPTERS),
+            idle_workspace: Declared::Present(()),
+        }
+    }
+
+    fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.host_weight_owners())
+    }
+    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Absent(Self::NO_ADAPTERS)
+    }
+    fn leave_workspace_idle(&mut self) -> Declared<()> {
+        self.engine.leave_workspace_idle();
+        self.cond_cache.leave_idle();
+        self.host_io.leave_idle();
+        Declared::Present(())
+    }
+}
+
 impl DiffusionModel for UnifiedWanModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::Wan
+    }
+    fn managed(&self) -> Option<&dyn ManagedResources> {
+        Some(self)
+    }
+    fn managed_mut(&mut self) -> Option<&mut dyn ManagedResources> {
+        Some(self)
+    }
+    fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
+        if !self.control_slots.is_empty() {
+            return None;
+        }
+        self.engine.replica_source()
     }
     fn media_descriptor(&self) -> FamilyMediaDescriptor {
         let mut md = FamilyMediaDescriptor::wan_video_dit();
@@ -718,15 +757,9 @@ impl DiffusionModel for UnifiedWanModel {
                                 step_ss.x_norm,
                             )?
                         };
-                        let need = (cat_f32.len() * 4).max(256);
-                        if concat_vmm
-                            .as_ref()
-                            .map(|v| v.mapped_bytes() < need)
-                            .unwrap_or(true)
-                        {
-                            *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
-                        }
-                        let cv = concat_vmm.as_ref().unwrap();
+                        let cv =
+                            concat_vmm.get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
+                        cv.fit((cat_f32.len() * 4).max(256))?;
                         cv.copy_from_host_async(
                             0,
                             bytemuck::cast_slice(&cat_f32),
@@ -812,15 +845,9 @@ impl DiffusionModel for UnifiedWanModel {
                                 );
                             }
                         }
-                        let need = (packed.len() * 4).max(256);
-                        if ctrl_in_vmm
-                            .as_ref()
-                            .map(|v| v.mapped_bytes() < need)
-                            .unwrap_or(true)
-                        {
-                            *ctrl_in_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
-                        }
-                        let cv = ctrl_in_vmm.as_ref().unwrap();
+                        let cv =
+                            ctrl_in_vmm.get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
+                        cv.fit((packed.len() * 4).max(256))?;
                         cv.copy_from_host_async(
                             0,
                             bytemuck::cast_slice(&packed),

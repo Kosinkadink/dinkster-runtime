@@ -136,11 +136,13 @@ fn a_decode_is_held_to_what_its_call_declared_for_that_decoder() {
     let kl = |path: &str, latent| WeightSpec::AutoencoderKlDecoder { path: path.into(), latent };
     let video = |latent| WeightSpec::H3VideoDecoder { path: "video.safetensors".into(), latent };
     let audio = |steps| WeightSpec::H3AudioDecoder { path: "audio.safetensors".into(), steps };
+    let wan = |latent| WeightSpec::WanVideoDecoder { path: "wan.safetensors".into(), latent };
     let call = declared(vec![
         kl("vae.safetensors", [1, 8, 8]),
         kl("large.safetensors", [4, 64, 64]),
         video([17, 48, 84]),
         audio(93),
+        wan([5, 44, 80]),
     ]);
 
     assert_eq!(call(kl("vae.safetensors", [1, 8, 8])), Ok(()));
@@ -159,6 +161,11 @@ fn a_decode_is_held_to_what_its_call_declared_for_that_decoder() {
     for larger in [[18, 48, 84], [17, 49, 84], [17, 48, 85]] {
         let refused = call(video(larger)).unwrap_err();
         assert!(refused.contains("[17, 48, 84]"), "{refused}");
+    }
+    assert_eq!(call(wan([5, 44, 80])), Ok(()));
+    for larger in [[6, 44, 80], [5, 45, 80], [5, 44, 81]] {
+        let refused = call(wan(larger)).unwrap_err();
+        assert!(refused.contains("[5, 44, 80]"), "{refused}");
     }
     assert_eq!(call(audio(93)), Ok(()));
     let refused = call(audio(94)).unwrap_err();
@@ -970,13 +977,13 @@ fn a_family_states_what_it_holds_before_a_weight_is_read() {
         DiffusionFamilyKind::Flux1,
         DiffusionFamilyKind::MiniMaxH3,
         DiffusionFamilyKind::QwenImage,
+        DiffusionFamilyKind::Wan,
     ] {
         verify_declaration(family.as_str(), family_declaration(family).as_ref()).unwrap();
     }
     for family in [
         DiffusionFamilyKind::Flux2,
         DiffusionFamilyKind::Chroma,
-        DiffusionFamilyKind::Wan,
         DiffusionFamilyKind::Ltx2,
         DiffusionFamilyKind::ConvUNet,
     ] {
