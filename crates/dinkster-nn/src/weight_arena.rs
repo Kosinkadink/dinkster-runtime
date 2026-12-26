@@ -35,6 +35,7 @@
 use super::*;
 use crate::shared_host::{
     AccountedHostBuffer, HostSliceHandle, Keep, SharedHostActiveGuard, SharedHostWeights,
+    StagingCache,
 };
 use dinkster_hal::pool::StageCeiling;
 use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
@@ -1240,13 +1241,17 @@ impl WeightArena {
     }
 
     /// Queues the load of bytes `from..to` of each block of `grown`, which are mapped, read
-    /// from the checkpoint through the staging buffer, one block after another: a request
+    /// from the checkpoint through a staging buffer, one block after another: a request
     /// that was cancelled does not wait for the rest of them.
     ///
-    /// While the device copies a block, the next is read into a second staging buffer. That
-    /// buffer is made while the pool has room for it with nothing giving way, and lives
-    /// until the last block is queued; without it each block is read once the one before
-    /// it has been copied.
+    /// With a second staging buffer the next block is read while the device copies the
+    /// current one, both buffers page-locked so that the copy is the device's own work: read
+    /// into one buffer and copied from there once the read has returned, 6.2 GiB of a text
+    /// encoder took 0.56 s to read from the file cache and 0.62 s to copy. The two buffers
+    /// are made while the pool has room for a second with nothing giving way, and are
+    /// dropped once the device has read the last block. Without that room, and on Windows,
+    /// each block is read into the arena's staging buffer once the one before it has been
+    /// copied.
     fn load_staged(&self, grown: &[(usize, usize, usize)]) -> Result<()> {
         let stream = self.backend.dma_stream();
         let largest = grown.iter().map(|&(i, ..)| self.dev[i].1).max().unwrap_or(0);
@@ -1260,8 +1265,9 @@ impl WeightArena {
             }
             return Ok(());
         }
-        let ahead = crate::shared_host::StagingCache::default();
-        let caches = [&self.staged, &ahead];
+        // What the arena's own staging buffer holds is not asked for by these loads.
+        self.staged.lock().unwrap().take();
+        let caches = [StagingCache::default(), StagingCache::default()];
         let (host, backend) = (&*self.host, &self.backend);
         let reads: Vec<(usize, usize, usize, Keep)> = grown
             .iter()
@@ -1272,12 +1278,18 @@ impl WeightArena {
             .collect();
         let read = |k: usize| {
             let (i, from, to, keep) = reads[k];
-            // The buffer is mapped by the driver of the device its thread is on.
+            // A buffer is mapped and page-locked by the driver of the device its thread is on.
             backend.bind_thread();
-            host.staged_slices(i, from, to, caches[k % 2], keep, None)
+            host.staged_slices_page_locked(i, from, to, &caches[k % 2], keep)
         };
         let read = &read;
-        std::thread::scope(|scope| {
+        let device_has_read = || -> Result<()> {
+            if !host.release_sources_run_on(backend) {
+                bail!("the device could not be waited for to read a staged weight block");
+            }
+            Ok(())
+        };
+        let loaded = std::thread::scope(|scope| -> Result<()> {
             let mut next = Some(scope.spawn(move || read(0)));
             for (k, &(i, from, ..)) in reads.iter().enumerate() {
                 let pieces = next
@@ -1287,6 +1299,9 @@ impl WeightArena {
                     .map_err(|_| anyhow::anyhow!("reading weight block {i} panicked"))??;
                 self.backend.check_cancelled()?;
                 if k + 1 < reads.len() {
+                    // The next block goes into the buffer the block before this one was
+                    // copied from.
+                    device_has_read()?;
                     next = Some(scope.spawn(move || read(k + 1)));
                 }
                 let mut at = from;
@@ -1298,7 +1313,9 @@ impl WeightArena {
                 })?;
             }
             Ok(())
-        })
+        });
+        // The buffers go only once the device has read them, however the loads went.
+        loaded.and(device_has_read())
     }
 
     fn stages_blocks(&self) -> bool {

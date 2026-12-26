@@ -1665,6 +1665,37 @@ impl SharedHostWeights {
         keep: Keep,
         upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
     ) -> Result<Vec<HostSliceHandle>> {
+        self.staged_slices_in(i, from, to, staging, keep, false, upload)
+    }
+
+    /// `staged_slices` through a staging buffer that is page-locked for the device, as far
+    /// as the quota of page-locked memory allows, so that the device copies the bytes while
+    /// the caller reads the next block into another buffer. The caller hands each slice to
+    /// `queueing_from` as any page-locked piece, and has the device read a buffer
+    /// (`release_sources_run_on`) before it asks for a block through the same `staging`
+    /// again.
+    ///
+    /// A buffer made here is locked before the block is read into it. Pages that already
+    /// hold bytes when they are locked are moved by the system when they lie in memory it
+    /// keeps movable, and it reclaims file cache to move them to: 3 GiB of 11 GiB moved
+    /// and up to 6 GiB of file cache went when a model's host copies were locked after
+    /// they were read, on Linux 7.0 with 47 GiB.
+    pub(crate) fn staged_slices_page_locked(
+        &self, i: usize, from: usize, to: usize,
+        staging: &StagingCache,
+        keep: Keep,
+    ) -> Result<Vec<HostSliceHandle>> {
+        self.staged_slices_in(i, from, to, staging, keep, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn staged_slices_in(
+        &self, i: usize, from: usize, to: usize,
+        staging: &StagingCache,
+        keep: Keep,
+        page_locked: bool,
+        upload: Option<&mut dyn FnMut(&[u8]) -> Result<()>>,
+    ) -> Result<Vec<HostSliceHandle>> {
         let slot = self.blocks[i].lock().unwrap();
         let to = to.min(slot.packed_len);
         if from >= to {
@@ -1704,6 +1735,9 @@ impl SharedHostWeights {
             Some(buf) if buf.as_slice().len() == cap.max(4096) => (buf, have),
             _ => (AccountedHostBuffer::for_repack(cap)?, Vec::new()),
         };
+        if page_locked && !tmp.is_registered() {
+            self.try_register_with_tier1(tmp.inner());
+        }
         let source = match source {
             Some(open) => {
                 open.verify()?;
