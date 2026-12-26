@@ -2240,61 +2240,31 @@ fn run_hoisted_token_refiner(
         );
     }
     backend.bind_thread();
-    let ref_cap = token_refiner_capacity(st)?;
+    // The layout gives the refiner's size and the shapes of its linears, which are all that
+    // its workspace and its adapters are sized by. Both are mapped before the weights. A
+    // request made once the weights are on a full device is met by its newest holder, and
+    // weights in one block give memory back only by leaving the device whole, to be loaded
+    // a second time for the pass.
+    let mut layout = WindowBlobSink::measure();
+    let (cond_shape, block_shapes, _) = pack_refiner(st, &mut layout)?;
+    let ref_cap = layout.next_offset();
     let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
-    let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
-        backend,
-        st.path(),
-        "minimax_h3.token_refiner",
-        &[ref_cap],
-        0,
-        |st, _, sw| pack_refiner(st, sw),
-    )
-    .context("Failed to load the MiniMax H3 token refiner")?;
-    let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
     let stream = backend.compute_stream();
 
     // Hook site 0 is `condition_proj`; block i's four linears are sites 1 + 4 i onwards.
     let (bypass_hooks, merge_hooks): (Vec<AdapterHookSpec>, Vec<AdapterHookSpec>) =
         lora_hooks.into_iter().partition(|h| h.force_bypass);
-    if !merge_hooks.is_empty() && weights.in_weight_arena() {
-        let mut ref_sites = vec![StaticLoraLayerSite {
-            block_idx: 0,
-            checkpoint_prefix: "condition_proj".to_string(),
-            spec: cond_proj.clone(),
-        }];
-        for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
-            for (name, spec) in [
-                ("attn.qkv_proj", qkv),
-                ("attn.out_proj", out_p),
-                ("mlp.fc1", fc1),
-                ("mlp.fc2", fc2),
-            ] {
-                ref_sites.push(StaticLoraLayerSite {
-                    block_idx: 0,
-                    checkpoint_prefix: format!("token_refiner.blocks.{i}.{name}"),
-                    spec: spec.clone(),
-                });
-            }
-        }
-        weights.register_static_lora_sites(ref_sites);
-        weights.apply_static_lora_merge(
-            Some(StaticLoraStorageMode::OnArrival),
-            &merge_hooks,
-            None,
-        )?;
-    }
     let hook_rt = if bypass_hooks.is_empty() {
         None
     } else {
         let mut targets = vec![LayerTargetDesc::single(
             "condition_proj".to_string(),
             "condition_proj".to_string(),
-            cond_proj.in_features,
-            cond_proj.out_features,
+            cond_shape.in_features,
+            cond_shape.out_features,
             false,
         )];
-        for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
+        for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in block_shapes.iter().enumerate() {
             for (name, spec) in [
                 ("attn.qkv_proj", qkv),
                 ("attn.out_proj", out_p),
@@ -2336,6 +2306,44 @@ fn run_hoisted_token_refiner(
 
     let ws = ManagedWorkspace::with_bytes(backend, total_ws)?;
     ws.upload_slice(off_in_f32, qwen_hidden, stream)?;
+
+    let (mut packed, mut weights) = BlockStreamer::build_streaming_from_checkpoint(
+        backend,
+        st.path(),
+        "minimax_h3.token_refiner",
+        &[ref_cap],
+        0,
+        |st, _, sw| pack_refiner(st, sw),
+    )
+    .context("Failed to load the MiniMax H3 token refiner")?;
+    let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
+    if !merge_hooks.is_empty() && weights.in_weight_arena() {
+        let mut ref_sites = vec![StaticLoraLayerSite {
+            block_idx: 0,
+            checkpoint_prefix: "condition_proj".to_string(),
+            spec: cond_proj.clone(),
+        }];
+        for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
+            for (name, spec) in [
+                ("attn.qkv_proj", qkv),
+                ("attn.out_proj", out_p),
+                ("mlp.fc1", fc1),
+                ("mlp.fc2", fc2),
+            ] {
+                ref_sites.push(StaticLoraLayerSite {
+                    block_idx: 0,
+                    checkpoint_prefix: format!("token_refiner.blocks.{i}.{name}"),
+                    spec: spec.clone(),
+                });
+            }
+        }
+        weights.register_static_lora_sites(ref_sites);
+        weights.apply_static_lora_merge(
+            Some(StaticLoraStorageMode::OnArrival),
+            &merge_hooks,
+            None,
+        )?;
+    }
 
     let scratch = LinearScratch {
         q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
