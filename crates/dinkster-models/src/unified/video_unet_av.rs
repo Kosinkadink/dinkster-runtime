@@ -113,6 +113,69 @@ impl ParkableStage for UnifiedWanModel {
 
 impl UnifiedWanModel {
     const NO_ADAPTERS: &str = "Wan loads no static adapters through the unified engine";
+
+    /// One prediction for the latent `x_f32` with its tokens divided among `ranks`: the
+    /// same checkpoint on each device of `clique`, in rank order. Every rank embeds and
+    /// runs its own tokens and holds its own copy of the text, so the ranks exchange
+    /// nothing but self-attention. The first rank puts the result together.
+    pub fn forward_sequence_f32(
+        ranks: &mut [&mut UnifiedWanModel],
+        clique: &dinkster_hal::multigpu::MultiGpuCommClique,
+        config: dinkster_nn::Usp2dConfig,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+    ) -> Result<Vec<f32>> {
+        if ranks.len() != config.world_size() || clique.world_size() != ranks.len() {
+            bail!(
+                "A sequence split among {} ranks was given {} models and {} devices",
+                config.world_size(),
+                ranks.len(),
+                clique.world_size()
+            );
+        }
+        if shape.b != 1 || cond.b_ctx > 1 {
+            bail!("Wan sequence splitting runs one latent with one prompt at a time");
+        }
+        if ranks.iter().any(|rank| !rank.control_slots.is_empty()) || cond.vace_context_f32.is_some()
+        {
+            bail!("Wan sequence splitting does not support controls");
+        }
+        let (f, h, w) = (shape.f, shape.h, shape.w);
+        let tokens = ranks[0].engine.sequence_tokens(f, h, w);
+        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
+        let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedWanModel| {
+            let x_dev = model.host_io.input(&model.backend, x_f32)?;
+            let (text, key, _, clip, _) = model.cond_cache.ensure_cond(&model.backend, cond)?;
+            unsafe {
+                model.engine.forward_sequence_rank(
+                    rank,
+                    x_dev,
+                    DType::F32,
+                    timesteps,
+                    text,
+                    cond.s_txt,
+                    key,
+                    clip,
+                    cond.s_clip,
+                    f,
+                    h,
+                    w,
+                )
+            }
+        };
+        let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
+        let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
+        let first = &mut *ranks[0];
+        first.backend.bind_thread();
+        let out_elems = first.engine.out_dim() * f * h * w;
+        let out_dev = first.host_io.output(&first.backend, out_elems)?;
+        unsafe {
+            first.engine.unpatchify_sequence_rows(&rows, out_dev, DType::F32, f, h, w)?;
+        }
+        first.host_io.finish(&first.backend, out_elems)
+    }
 }
 
 impl ManagedResources for UnifiedWanModel {
@@ -141,6 +204,37 @@ impl ManagedResources for UnifiedWanModel {
 impl DiffusionModel for UnifiedWanModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::Wan
+    }
+
+    fn sequence_heads(&self) -> Option<usize> {
+        self.engine.sequence_heads()
+    }
+
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+        _conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        let group = SequenceRanks::new(self, peers, config, |ranks, config| {
+            let heads = ranks[0].engine.sequence_heads();
+            let Some(heads) = heads.filter(|_| ranks.iter().all(|r| r.engine.sequence_heads() == heads))
+            else {
+                bail!("Wan sequence splitting requires matching models that have a sequence split");
+            };
+            let tokens = ranks[0].engine.sequence_tokens(shape.f, shape.h, shape.w);
+            Ok(config.required_large_cap_bytes(shape.b, tokens, heads, heads, 128))
+        })?;
+        let SequenceRanks { mut models, clique, config, .. } = group;
+        Ok(Box::new(move |video, _audio, sigma, cond| {
+            // The timestep `eval_velocity_host_f32` gives a Wan model.
+            let timestep = if sigma <= 1.0001 { sigma * 1000.0 } else { sigma };
+            let out =
+                Self::forward_sequence_f32(&mut models, &clique, config, video, shape, &[timestep], cond)?;
+            Ok((out, Vec::new()))
+        }))
     }
     fn managed(&self) -> Option<&dyn ManagedResources> {
         Some(self)
@@ -2162,6 +2256,10 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             return None;
         }
         self.engine.replica_source()
+    }
+
+    fn sequence_heads(&self) -> Option<usize> {
+        Some(crate::minimax_h3::NUM_HEADS)
     }
 
     fn sequence_velocity<'a>(

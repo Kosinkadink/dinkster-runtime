@@ -269,34 +269,42 @@ impl WeightSpec {
 pub struct SamplingTraits {
     pub family: DiffusionFamilyKind,
     pub media: FamilyMediaDescriptor,
+    /// Attention heads the model's sequence split divides among ranks, if it has one.
+    pub sequence_heads: Option<usize>,
     /// The call attaches controls to the model.
     pub controlled: bool,
 }
 
 impl WeightSpec {
     /// The traits of the diffusion model these weights sample with, or `None` for
-    /// weights that do not sample.
-    pub fn sampling(&self) -> Option<SamplingTraits> {
-        let (family, media, controlled) = match self {
+    /// weights that do not sample. Wan states its attention heads in its checkpoint,
+    /// whose header this reads.
+    pub fn sampling(&self) -> Result<Option<SamplingTraits>> {
+        let (family, media, sequence_heads, controlled) = match self {
             Self::H3Diffusion { controls, .. } => (
                 DiffusionFamilyKind::MiniMaxH3,
                 FamilyMediaDescriptor::minimax_h3_av(),
+                Some(crate::minimax_h3::NUM_HEADS),
                 !controls.is_empty(),
             ),
             Self::Flux1Diffusion { .. } => {
-                (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), false)
+                (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), None, false)
             }
             Self::QwenImageDiffusion { .. } => (
                 DiffusionFamilyKind::QwenImage,
                 FamilyMediaDescriptor::qwen_image_mmdit(),
+                None,
                 false,
             ),
-            Self::WanDiffusion { .. } => {
-                (DiffusionFamilyKind::Wan, FamilyMediaDescriptor::wan_video_dit(), false)
-            }
-            _ => return None,
+            Self::WanDiffusion { path } => (
+                DiffusionFamilyKind::Wan,
+                FamilyMediaDescriptor::wan_video_dit(),
+                crate::wan::sequence_heads(path)?,
+                false,
+            ),
+            _ => return Ok(None),
         };
-        Some(SamplingTraits { family, media, controlled })
+        Ok(Some(SamplingTraits { family, media, sequence_heads, controlled }))
     }
 }
 

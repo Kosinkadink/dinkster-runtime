@@ -341,7 +341,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
         .transpose()?;
     let request = RankRequest {
         requested: MultiGpuDiffusionMode::parse(sample.strategy)?,
-        sequence_heads: traits.family.sequence_heads(),
+        sequence_heads: traits.sequence_heads,
         steps,
         cfg,
         has_negative: runs_negative(cfg),
@@ -359,8 +359,11 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
 }
 
 fn sampling_devices(spec: RankSpec) -> Result<Planned> {
-    let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
-    let (Some(traits), None) = (sampled.next(), sampled.next()) else {
+    let mut sampled = Vec::new();
+    for weights in &spec.weights {
+        sampled.extend(weights.sampling()?);
+    }
+    let (Some(traits), None) = (sampled.pop(), sampled.pop()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
     // What a rank maps does not depend on the schedule: rows computed for one stay on
@@ -445,8 +448,9 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     let result = parse_window_spec(windows).and_then(|windows| {
         let family = DiffusionFamilyKind::MiniMaxH3;
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
+        let sequence_heads = Some(dinkster_models::minimax_h3::NUM_HEADS);
         let planned = plan_ranks(PlannedSample {
-            traits: SamplingTraits { family, media, controlled },
+            traits: SamplingTraits { family, media, sequence_heads, controlled },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             secondary: audio_frames,
             windows,

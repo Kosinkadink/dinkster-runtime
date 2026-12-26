@@ -524,6 +524,8 @@ pub struct UniversalMultiGpuEngine {
     adapters: Vec<(crate::DiskSourceStamp, f32)>,
     host_weights: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>,
     family_kind: DiffusionFamilyKind,
+    /// Attention heads the model's sequence split divides among ranks, if it has one.
+    sequence_heads: Option<usize>,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
@@ -612,6 +614,7 @@ impl UniversalMultiGpuEngine {
             let model = load_any_diffusion_model(&be, &path)?;
             if rank == 0 {
                 let _ = meta_tx.send((
+                    model.sequence_heads(),
                     model.media_descriptor(),
                     model.in_channels(),
                     model.out_channels(),
@@ -625,10 +628,15 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
-            meta_rx
-                .recv()
-                .context("Failed to receive Rank 0 model metadata")?;
+        let (
+            sequence_heads,
+            media_desc,
+            in_channels,
+            out_channels,
+            secondary_per_t,
+            context_dim,
+            patch_size,
+        ) = meta_rx.recv().context("Failed to receive Rank 0 model metadata")?;
         let host_weights = workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
 
         Ok(Self {
@@ -636,6 +644,7 @@ impl UniversalMultiGpuEngine {
             adapters: Vec::new(),
             host_weights,
             family_kind,
+            sequence_heads,
             media_desc,
             in_channels,
             out_channels,
@@ -1029,7 +1038,7 @@ impl UniversalMultiGpuEngine {
             .transpose()?;
         let request = RankRequest {
             requested: mode,
-            sequence_heads: self.family_kind.sequence_heads(),
+            sequence_heads: self.sequence_heads,
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),

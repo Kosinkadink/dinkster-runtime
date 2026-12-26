@@ -1,0 +1,152 @@
+//! Transformers small enough to load anywhere, with two attention heads of 128, and what
+//! the tests of their sequence splits share.
+
+// Each test file uses part of this.
+#![allow(dead_code)]
+
+use anyhow::Result;
+use dinkster_hal::multigpu::MultiGpuCommClique;
+use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend};
+use dinkster_nn::Usp2dConfig;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Width of the tiny models.
+pub const DIM: usize = 256;
+pub const HEADS: usize = DIM / 128;
+pub const TEXT_DIM: usize = 64;
+pub const LATENT_CHANNELS: usize = 16;
+/// Values of a patch of 2 by 2 latent values.
+const PATCH: usize = 4 * LATENT_CHANNELS;
+
+/// The tensors of a checkpoint by name and shape.
+#[derive(Default)]
+struct Tensors(Vec<(String, Vec<usize>)>);
+
+impl Tensors {
+    fn tensor(&mut self, name: &str, shape: &[usize]) {
+        self.0.push((name.to_string(), shape.to_vec()));
+    }
+
+    fn linear(&mut self, name: &str, out: usize, input: usize) {
+        self.tensor(&format!("{name}.weight"), &[out, input]);
+        self.tensor(&format!("{name}.bias"), &[out]);
+    }
+
+    /// Writes the tensors to a new file in the system's temporary directory and returns
+    /// its path. Values differ from weight to weight, so every token's prediction depends
+    /// on every other token's, and norm scales stay near one. `name` keeps the files of
+    /// tests that run beside each other apart.
+    fn write(&self, name: &str) -> PathBuf {
+        let mut header = String::from("{");
+        let mut data = Vec::new();
+        let mut state = 0x2374_u32;
+        for (name, shape) in &self.0 {
+            let start = data.len();
+            let scale = name.contains("norm") && !name.ends_with(".bias");
+            for _ in 0..shape.iter().product::<usize>() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                let value = if scale { 1.0 + noise * 0.1 } else { noise * 0.2 };
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            write!(
+                header,
+                r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{}]}},"#,
+                data.len()
+            )
+            .unwrap();
+        }
+        header.pop();
+        header.push('}');
+        while header.len() % 8 != 0 {
+            header.push(' ');
+        }
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        let path = std::env::temp_dir()
+            .join(format!("dinkster-tiny-{}-{name}.safetensors", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+}
+
+/// Writes a Wan text-to-video transformer of about 2.5 million weights: patches of 1 by 2
+/// by 2 and three blocks. `extra` names tensors of one value to add.
+pub fn write_tiny_wan(name: &str, extra: &[&str]) -> PathBuf {
+    const FFN: usize = 512;
+    let mut tensors = Tensors::default();
+    tensors.tensor("patch_embedding.weight", &[DIM, LATENT_CHANNELS, 1, 2, 2]);
+    tensors.tensor("patch_embedding.bias", &[DIM]);
+    tensors.linear("text_embedding.0", DIM, TEXT_DIM);
+    tensors.linear("text_embedding.2", DIM, DIM);
+    tensors.linear("time_embedding.0", DIM, 256);
+    tensors.linear("time_embedding.2", DIM, DIM);
+    tensors.linear("time_projection.1", 6 * DIM, DIM);
+    tensors.tensor("head.modulation", &[1, 2, DIM]);
+    tensors.linear("head.head", PATCH, DIM);
+    for block in 0..3 {
+        let block = format!("blocks.{block}");
+        tensors.tensor(&format!("{block}.modulation"), &[1, 6, DIM]);
+        for attention in ["self_attn", "cross_attn"] {
+            for part in ["q", "k", "v", "o"] {
+                tensors.linear(&format!("{block}.{attention}.{part}"), DIM, DIM);
+            }
+            tensors.tensor(&format!("{block}.{attention}.norm_q.weight"), &[DIM]);
+            tensors.tensor(&format!("{block}.{attention}.norm_k.weight"), &[DIM]);
+        }
+        tensors.tensor(&format!("{block}.norm3.weight"), &[DIM]);
+        tensors.tensor(&format!("{block}.norm3.bias"), &[DIM]);
+        tensors.linear(&format!("{block}.ffn.0"), FFN, DIM);
+        tensors.linear(&format!("{block}.ffn.2"), DIM, FFN);
+    }
+    for name in extra {
+        tensors.tensor(name, &[1]);
+    }
+    tensors.write(name)
+}
+
+/// Values that differ from one element to the next in every direction.
+pub fn values(count: usize, seed: usize) -> Vec<f32> {
+    (0..count).map(|at| (((at + seed) * 2_654_435_761) % 1999) as f32 / 999.5 - 1.0).collect()
+}
+
+/// The largest difference between two predictions, as a part of the largest value.
+pub fn difference(split: &[f32], whole: &[f32]) -> f32 {
+    assert_eq!(split.len(), whole.len());
+    let largest = whole.iter().fold(0f32, |most, value| most.max(value.abs()));
+    assert!(largest > 0.01, "the prediction is nearly zero");
+    let apart = split.iter().zip(whole).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+    apart / largest
+}
+
+/// Whether this process can run ranks that share its first CUDA device. A process may do
+/// that only when it starts CUDA with `CUDA_MODULE_LOADING=EAGER`, which this sets, so a
+/// test calls it before anything opens the device and is the only test in its file.
+pub fn ranks_can_share_a_device() -> Result<bool> {
+    if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
+    Ok(BackendRegistry::resolve_default_kind()? == BackendKind::Cuda
+        && CudaBackend::device_count() > 0)
+}
+
+/// A device of 1 GiB on the first CUDA device, for one rank.
+pub fn rank_device() -> Result<Arc<CudaBackend>> {
+    let backend = CudaBackend::new_on_device(0, 1 << 30)?;
+    backend.bind_thread();
+    Ok(backend)
+}
+
+/// What the ranks on `backends` exchange the attention of `tokens` tokens through.
+pub fn clique(
+    backends: Vec<Arc<CudaBackend>>,
+    config: Usp2dConfig,
+    tokens: usize,
+) -> Result<Arc<MultiGpuCommClique>> {
+    let bytes = config.required_large_cap_bytes(1, tokens, HEADS, HEADS, 128);
+    MultiGpuCommClique::new(backends, 16384, bytes)
+}

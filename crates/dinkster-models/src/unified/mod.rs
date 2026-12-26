@@ -144,15 +144,6 @@ impl DiffusionFamilyKind {
                 | Self::Ltx2
         )
     }
-
-    /// Attention heads the family's `sequence_velocity` divides among ranks. A family
-    /// without one has no sequence split to select.
-    pub fn sequence_heads(self) -> Option<usize> {
-        match self {
-            Self::MiniMaxH3 => Some(crate::minimax_h3::NUM_HEADS),
-            _ => None,
-        }
-    }
 }
 
 /// Canonical `[B, C, F, H, W]` latent tensor shape (`F == 1` for 2D `[B, C, H, W]` image models).
@@ -1315,6 +1306,12 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         }
     }
 
+    /// Attention heads `sequence_velocity` divides among ranks, or `None` for a model
+    /// that has no sequence split to select.
+    fn sequence_heads(&self) -> Option<usize> {
+        None
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         _peers: &'a mut [&mut dyn DiffusionModel],
@@ -1563,17 +1560,26 @@ impl ReusableHostIo {
         x_f32: &[f32],
         out_elems: usize,
     ) -> Result<(*const c_void, *mut c_void)> {
+        Ok((self.input(backend, x_f32)?, self.output(backend, out_elems)?))
+    }
+
+    /// Room on the device for `out_elems` values that `finish` reads back.
+    fn output(&mut self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<*mut c_void> {
+        let ov = self
+            .out_vmm
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        ov.fit((out_elems * 4).max(256))?;
+        Ok(ov.ptr_offset(0))
+    }
+
+    /// Uploads `x_f32` for a pass that writes its output elsewhere.
+    fn input(&mut self, backend: &Arc<CudaBackend>, x_f32: &[f32]) -> Result<*const c_void> {
         let iv = self
             .in_vmm
             .get_or_insert_with(|| ManagedWorkspace::new(backend));
         iv.fit((x_f32.len() * 4).max(256))?;
         iv.copy_from_host_async(0, bytemuck::cast_slice(x_f32), backend.compute_stream())?;
-        let in_ptr = iv.as_ptr();
-        let ov = self
-            .out_vmm
-            .get_or_insert_with(|| ManagedWorkspace::new(backend));
-        ov.fit((out_elems * 4).max(256))?;
-        Ok((in_ptr, ov.ptr_offset(0)))
+        Ok(iv.as_ptr())
     }
 
     fn finish(&self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<Vec<f32>> {
