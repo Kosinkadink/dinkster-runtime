@@ -4,7 +4,7 @@
 //! models without a grant, and refuses every load without a grant while a managed call is
 //! open in the process, with every call that would start then on a model loaded without
 //! one. A real decoder loaded under a grant runs only under the live grant its own caller
-//! bound.
+//! bound. A grant reads a call's spec as an admission alone reads it.
 
 use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
@@ -786,4 +786,92 @@ fn no_call_on_a_model_loaded_without_a_grant_starts_while_a_managed_call_is_open
         dk_backend_destroy(managed);
     }
     support::remove(&path);
+}
+
+// The admission a caller outside managed execution makes, declared as a C caller declares
+// it: its module is not open to Rust.
+extern "C" {
+    fn dk_host_admit(
+        spec: *const c_char,
+        owners: *const std::ffi::c_void,
+        count: usize,
+        factors: *const std::ffi::c_void,
+        factor_count: usize,
+        out: &mut [usize; 2],
+    ) -> *mut std::ffi::c_void;
+    fn dk_host_admission_release(admission: *mut std::ffi::c_void);
+}
+
+/// What one of the two entries that admit a call makes of `spec`: the host bytes the call
+/// has to be able to allocate, or what the entry said in refusing. `dk_managed_grant_open`
+/// when `grant` is set, `dk_host_admit` otherwise.
+fn admitted(spec: &str, grant: bool) -> Result<usize, String> {
+    let text = CString::new(spec).unwrap();
+    let mut sizes = [usize::MAX; 2];
+    unsafe {
+        if grant {
+            let none = std::ptr::null();
+            let number = dk_managed_grant_open(text.as_ptr(), none, 0, none, 0, &mut sizes);
+            if number == 0 {
+                return Err(last_error());
+            }
+            dk_managed_grant_close(number);
+        } else {
+            let none = std::ptr::null();
+            let admission = dk_host_admit(text.as_ptr(), none, 0, none, 0, &mut sizes);
+            if admission.is_null() {
+                return Err(last_error());
+            }
+            dk_host_admission_release(admission);
+        }
+    }
+    Ok(sizes[0])
+}
+
+/// A grant reads a call's spec as an admission alone reads it. A key either of them reads
+/// is refused when the spec gives it twice, by name and at every depth, so neither keeps
+/// one of two values. A key neither reads is admitted by both and counts nothing: callers
+/// of the admission send a schedule that says more than its steps and sampler.
+#[test]
+fn a_grant_reads_a_calls_spec_as_an_admission_alone_reads_it() {
+    let _device = dinkster_hal::device_test_guard();
+    let both = |call: &str| {
+        let spec = format!(r#"{{"weights": [], {call}}}"#);
+        (admitted(&spec, false), admitted(&spec, true))
+    };
+
+    for (key, twice) in [
+        ("weights", r#""weights": []"#),
+        ("extra", r#""extra": 9, "extra": 9"#),
+        ("extra", r#""extra": 9, "extra": 7"#),
+        ("ranks", r#""ranks": 1, "ranks": 2"#),
+        ("schedule", r#""schedule": {"steps": 20, "sampler": "euler"}, "schedule": null"#),
+        ("steps", r#""schedule": {"steps": 20, "steps": 8, "sampler": "euler"}"#),
+        ("sampler", r#""schedule": {"steps": 20, "sampler": "euler", "sampler": "heun"}"#),
+        ("cfg", r#""conditioning": {"cfg": 1.0, "cfg": 3.5, "positive": {"shape": [6]}}"#),
+        ("shape", r#""conditioning": {"cfg": 1.0, "positive": {"shape": [6], "shape": [7]}}"#),
+    ] {
+        let duplicate = format!("duplicate field `{key}`");
+        let (alone, granted) = both(twice);
+        for refused in [alone, granted] {
+            assert!(
+                refused.as_ref().is_err_and(|said| said.contains(&duplicate)),
+                "{twice}: {refused:?}"
+            );
+        }
+    }
+    // The sample a call may draw is the one key only the grant reads.
+    let (alone, granted) = both(r#""latent": [1, 16, 96, 128], "latent": [1, 16, 96, 128]"#);
+    assert_eq!(alone, Ok(0));
+    assert!(granted.is_err_and(|said| said.contains("duplicate field `latent`")));
+
+    for unread in [
+        r#""extra": 9"#,
+        r#""extra": 9, "surprise": {"extra": 7}"#,
+        r#""extra": 9, "schedule": {"steps": 20, "sampler": "euler"}"#,
+        r#""extra": 9, "schedule": {"steps": 20, "sampler": "euler", "shift": 3.0}"#,
+        r#""extra": 9, "schedule": {"steps": 20, "sampler": "euler"}, "latent": [1, 16, 96, 128]"#,
+    ] {
+        assert_eq!(both(unread), (Ok(9), Ok(9)), "{unread}");
+    }
 }
