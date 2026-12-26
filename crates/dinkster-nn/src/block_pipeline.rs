@@ -287,15 +287,18 @@ pub fn split_blocks_by_room(
         let start = bounds[s];
         room_so_far += room[s] as u128;
         // What the stages so far hold when the bytes are shared in proportion to the room.
-        let share = total * room_so_far / total_room.max(1);
+        // The share is only a preference among cuts that fit: where the product is past
+        // what the arithmetic holds, the first cut that fits is taken.
+        let share = total.checked_mul(room_so_far).map(|product| product / total_room.max(1));
         let mut ends = (start + 1..=blocks)
             .take_while(|&end| holds(s, start, end))
             .filter(|&end| can[s + 1][end]);
         let first = ends.next()?;
-        bounds[s + 1] = if bytes_to[first] > share {
-            first
-        } else {
-            ends.take_while(|&end| bytes_to[end] <= share).last().unwrap_or(first)
+        bounds[s + 1] = match share {
+            Some(share) if bytes_to[first] <= share => {
+                ends.take_while(|&end| bytes_to[end] <= share).last().unwrap_or(first)
+            }
+            _ => first,
         };
     }
     Some(bounds)
@@ -355,6 +358,23 @@ mod tests {
             Some(vec![0, 2, 4, 6, 8])
         );
         assert_eq!(split_blocks_by_room(&blocks, &[6, 3, 9, 6], None), Some(vec![0, 2, 3, 6, 8]));
+    }
+
+    #[test]
+    fn blocks_and_rooms_of_the_largest_size_are_cut_without_overflow() {
+        // The proportional share of these is past 128 bits; a cut that fits is still found.
+        assert_eq!(
+            split_blocks_by_room(&[usize::MAX; 2], &[usize::MAX; 2], None),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            split_blocks_by_room(&[usize::MAX; 3], &[usize::MAX; 2], None),
+            None
+        );
+        assert_eq!(
+            split_blocks_by_room(&[usize::MAX, 1, usize::MAX - 1], &[usize::MAX; 2], None),
+            Some(vec![0, 1, 3])
+        );
     }
 
     #[test]
