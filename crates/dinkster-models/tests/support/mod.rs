@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub const DIM: usize = 256;
 pub const HEADS: usize = DIM / 128;
 pub const TEXT_DIM: usize = 64;
+pub const POOLED_DIM: usize = 32;
 pub const LATENT_CHANNELS: usize = 16;
 /// Values of a patch of 2 by 2 latent values.
 const PATCH: usize = 4 * LATENT_CHANNELS;
@@ -106,6 +107,42 @@ pub fn write_tiny_wan(name: &str, extra: &[&str]) -> PathBuf {
     for name in extra {
         tensors.tensor(name, &[1]);
     }
+    tensors.write(name)
+}
+
+/// Writes a Flux.1 transformer of about 7 million weights, with guidance: patches of 2 by
+/// 2, two double blocks and two single blocks.
+pub fn write_tiny_flux(name: &str) -> PathBuf {
+    const MLP: usize = 4 * DIM;
+    let mut tensors = Tensors::default();
+    tensors.linear("img_in", DIM, PATCH);
+    tensors.linear("txt_in", DIM, TEXT_DIM);
+    for (embedder, input) in [("time_in", 256), ("vector_in", POOLED_DIM), ("guidance_in", 256)] {
+        tensors.linear(&format!("{embedder}.in_layer"), DIM, input);
+        tensors.linear(&format!("{embedder}.out_layer"), DIM, DIM);
+    }
+    for block in 0..2 {
+        for stream in ["img", "txt"] {
+            let block = format!("double_blocks.{block}.{stream}");
+            tensors.linear(&format!("{block}_mod.lin"), 6 * DIM, DIM);
+            tensors.linear(&format!("{block}_attn.qkv"), 3 * DIM, DIM);
+            tensors.tensor(&format!("{block}_attn.norm.query_norm.scale"), &[128]);
+            tensors.tensor(&format!("{block}_attn.norm.key_norm.scale"), &[128]);
+            tensors.linear(&format!("{block}_attn.proj"), DIM, DIM);
+            tensors.linear(&format!("{block}_mlp.0"), MLP, DIM);
+            tensors.linear(&format!("{block}_mlp.2"), DIM, MLP);
+        }
+    }
+    for block in 0..2 {
+        let block = format!("single_blocks.{block}");
+        tensors.linear(&format!("{block}.modulation.lin"), 3 * DIM, DIM);
+        tensors.linear(&format!("{block}.linear1"), 3 * DIM + MLP, DIM);
+        tensors.linear(&format!("{block}.linear2"), DIM, DIM + MLP);
+        tensors.tensor(&format!("{block}.norm.query_norm.scale"), &[128]);
+        tensors.tensor(&format!("{block}.norm.key_norm.scale"), &[128]);
+    }
+    tensors.linear("final_layer.adaLN_modulation.1", 2 * DIM, DIM);
+    tensors.linear("final_layer.linear", PATCH, DIM);
     tensors.write(name)
 }
 

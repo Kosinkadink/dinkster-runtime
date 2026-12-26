@@ -150,6 +150,95 @@ impl ParkableStage for UnifiedFluxModel {
 
 impl UnifiedFluxModel {
     const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
+
+    /// One prediction for the latent `x_f32` with its text tokens and its rows divided
+    /// among `ranks`: the same checkpoint on each device of `clique`, in rank order.
+    /// Every rank holds a slice of the text and a band of the latent, the same number of
+    /// tokens and rows as the others, and the ranks exchange attention alone.
+    pub fn forward_sequence_f32(
+        ranks: &mut [&mut UnifiedFluxModel],
+        clique: &dinkster_hal::multigpu::MultiGpuCommClique,
+        config: dinkster_nn::Usp2dConfig,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+    ) -> Result<Vec<f32>> {
+        let count = ranks.len();
+        if count != config.world_size() || clique.world_size() != count {
+            bail!(
+                "A sequence split among {} ranks was given {count} models and {} devices",
+                config.world_size(),
+                clique.world_size()
+            );
+        }
+        if shape.b != 1 || shape.f != 1 || cond.b_ctx > 1 {
+            bail!("Flux sequence splitting runs one image with one prompt at a time");
+        }
+        if ranks.iter().any(|rank| !rank.control_slots.is_empty()) {
+            bail!("Flux sequence splitting does not support controls");
+        }
+        let (height, width) = (shape.h, shape.w);
+        let patch = ranks[0].engine.patch_size();
+        let (patch_rows, patch_columns) = ((height + patch / 2) / patch, (width + patch / 2) / patch);
+        if height % count != 0 || patch_rows % count != 0 || cond.s_txt % count != 0 {
+            bail!(
+                "Flux sequence splitting needs {height} latent rows and {} text tokens to divide among {count} ranks",
+                cond.s_txt
+            );
+        }
+        let (rows, text) = (height / count, cond.s_txt / count);
+        let out_channels = ranks[0].engine.out_channels();
+        let band_elems = out_channels * rows * width;
+        let tokens = cond.s_txt + patch_rows * patch_columns;
+        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
+        let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedFluxModel| {
+            let at = rank.rank;
+            let mut band = Vec::with_capacity(shape.c * rows * width);
+            for channel in 0..shape.c {
+                let start = (channel * height + at * rows) * width;
+                band.extend_from_slice(&x_f32[start..start + rows * width]);
+            }
+            let (x_dev, out_dev) = model.host_io.prepare(&model.backend, &band, band_elems)?;
+            let own = at * text..(at + 1) * text;
+            let (text_dev, pooled_dev) =
+                model.cond_cache.ensure_text_tokens(&model.backend, cond, own)?;
+            let guidance = cond.guidance.map(|guidance| [guidance]);
+            model.engine.clear_control_residual_slots();
+            model.engine.clear_uso_post_txt_prefix();
+            model.engine.clear_kontext_refs();
+            unsafe {
+                model.engine.forward_sequence_rank(
+                    rank,
+                    x_dev,
+                    DType::F32,
+                    timesteps,
+                    text_dev,
+                    text,
+                    pooled_dev,
+                    guidance.as_ref().map(|guidance| guidance.as_slice()),
+                    out_dev,
+                    DType::F32,
+                    1,
+                    rows,
+                    width,
+                    (at * (patch_rows / count)) as f32,
+                )?;
+            }
+            model.host_io.finish(&model.backend, band_elems)
+        };
+        let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
+        let bands = dinkster_nn::settle_rank_pass(clique, results, || ())?;
+        let mut out = vec![0.0f32; out_channels * height * width];
+        for (at, band) in bands.iter().enumerate() {
+            for channel in 0..out_channels {
+                let start = (channel * height + at * rows) * width;
+                out[start..start + rows * width]
+                    .copy_from_slice(&band[channel * rows * width..(channel + 1) * rows * width]);
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl ManagedResources for UnifiedFluxModel {
@@ -178,6 +267,37 @@ impl ManagedResources for UnifiedFluxModel {
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
+    }
+
+    fn sequence_heads(&self) -> Option<usize> {
+        Some(self.engine.num_heads())
+    }
+
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+        conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        let group = SequenceRanks::new(self, peers, config, |ranks, config| {
+            let heads = ranks[0].engine.num_heads();
+            if ranks.iter().any(|rank| rank.engine.num_heads() != heads) {
+                bail!("Flux sequence splitting requires matching models");
+            }
+            let patch = ranks[0].engine.patch_size();
+            let image = ((shape.h + patch / 2) / patch) * ((shape.w + patch / 2) / patch);
+            let text = conditions.iter().map(|cond| cond.s_txt).max().unwrap_or(0);
+            Ok(config.required_large_cap_bytes(shape.b, text + image, heads, heads, 128))
+        })?;
+        let SequenceRanks { mut models, clique, config, .. } = group;
+        Ok(Box::new(move |image, _audio, sigma, cond| {
+            // The timestep `eval_velocity_host_f32` gives a Flux model.
+            let out =
+                Self::forward_sequence_f32(&mut models, &clique, config, image, shape, &[sigma], cond)?;
+            Ok((out, Vec::new()))
+        }))
     }
     fn media_descriptor(&self) -> FamilyMediaDescriptor {
         FamilyMediaDescriptor::flux_mmdit()

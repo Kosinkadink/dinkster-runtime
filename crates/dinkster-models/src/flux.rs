@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockStreamer, LinearScratch, LinearSpec,
+    BlockStreamer, LinearScratch, LinearSpec, SequenceRank,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -199,6 +199,25 @@ struct SingleBlockSpec {
 enum FluxBlockSpec {
     Double(DoubleBlockSpec),
     Single(SingleBlockSpec),
+}
+
+/// One rank's place in a forward whose text and rows are divided among ranks.
+#[derive(Clone, Copy)]
+struct FluxSequence<'a> {
+    clique: &'a MultiGpuCommClique,
+    rank: usize,
+    config: Usp2dConfig,
+    /// Whether the engine meets no other clique for as long as it lives, so the block
+    /// graphs it records stay good for its later passes.
+    fixed_clique: bool,
+}
+
+/// `FluxEngine::num_heads` of the checkpoint at `ckpt_path`, without loading it: the
+/// heads a sequence split divides among ranks. Every Flux variant has heads of 128.
+pub fn sequence_heads(ckpt_path: impl AsRef<Path>) -> Result<usize> {
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    let pfx = detect_flux_prefix(&st)?;
+    Ok(st.meta(&format!("{pfx}img_in.weight"))?.shape[0] / 128)
 }
 
 fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
@@ -1646,6 +1665,10 @@ impl FluxEngine {
         self.patch_size
     }
 
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
     pub fn context_in_dim(&self) -> usize {
         self.context_in_dim
     }
@@ -2328,6 +2351,97 @@ impl FluxEngine {
         )
     }
 
+    /// One rank's part of a prediction whose text tokens and latent rows are divided
+    /// among the ranks of `rank.clique`, the same number of each on every rank and in
+    /// rank order: `s_txt` tokens of the text and a band of `h_orig` rows that starts at
+    /// patch row `y_patch_off`. Every block runs on them with attention exchanged
+    /// through `rank`. Writes the band's prediction to `out_dev` and waits for it.
+    ///
+    /// # Safety
+    /// The pointers are on this engine's device and hold what the lengths say.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_sequence_rank(
+        &mut self,
+        rank: SequenceRank<'_>,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        y_bf16_dev: *const c_void,
+        guidance_host: Option<&[f32]>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        y_patch_off: f32,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.backend, rank.clique.backend(rank.rank)) {
+            bail!("Flux rank {} does not run on its rank's device", rank.rank);
+        }
+        if !self.num_heads.is_multiple_of(rank.config.ulysses_degree) {
+            bail!(
+                "{} attention heads do not divide among {} ranks",
+                self.num_heads,
+                rank.config.ulysses_degree
+            );
+        }
+        // Each of these reads tokens another rank holds or stands in for the attention
+        // the ranks exchange.
+        let refused = [
+            (self.hook_rt.is_some(), "adapter hooks"),
+            (!self.window_layers.is_empty(), "context windows"),
+            (self.pv_skip_eps.is_some(), "PV-skip attention"),
+            (self.uso_post_txt_prefix.is_some(), "style references"),
+            (!self.kontext_refs.is_empty(), "reference latents"),
+            (
+                self.control_double_slots.iter().chain(&self.control_single_slots).any(Option::is_some)
+                    || self.modulated_double_ops.iter().chain(&self.modulated_single_ops).any(|ops| !ops.is_empty()),
+                "control residuals",
+            ),
+        ];
+        if let Some((_, what)) = refused.iter().find(|(set, _)| *set) {
+            bail!("Flux sequence splitting does not support {what}");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        // A rank that fails drains its device before others may take its weights: until
+        // its peers learn of it, queued work can wait on them and reads these addresses.
+        let _stem = self.stem_head.hold_all()?;
+        let _blocks = self.streamer.hold_addresses();
+        let rank = rank;
+        rank.meet()?;
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            y_bf16_dev,
+            guidance_host,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            y_patch_off,
+            0.0,
+            Some(FluxSequence {
+                clique: rank.clique,
+                rank: rank.rank,
+                config: rank.config,
+                fixed_clique: false,
+            }),
+        )?;
+        self.backend.sync_compute()?;
+        // A request can arrive while the last queued blocks run on the device.
+        self.backend.check_cancelled()?;
+        rank.finish();
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn forward_tile(
         &mut self,
@@ -2345,7 +2459,7 @@ impl FluxEngine {
         w_orig: usize,
         y_patch_off: f32,
         x_patch_off: f32,
-        sequence: Option<(&MultiGpuCommClique, usize)>,
+        sequence: Option<FluxSequence<'_>>,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
@@ -2366,7 +2480,7 @@ impl FluxEngine {
         let d = self.hidden_size;
         let rot_pairs = self.head_dim / 2;
 
-        let txt_offset = sequence.map_or(0, |(_, rank)| rank * s_txt);
+        let txt_offset = sequence.map_or(0, |sequence| sequence.rank * s_txt);
         let pe_ptr =
             self.ensure_pe_table(h_len, w_len, s_txt, txt_offset, y_patch_off, x_patch_off)?;
         let align = |v: usize| (v + 255) & !255;
@@ -2495,37 +2609,58 @@ impl FluxEngine {
             .map(|h| h.scratch_bytes_for_rows(max_rows))
             .unwrap_or(4096);
 
-        let s_base = self.ensure_scratch(cur)?;
-        let usp = if let Some((clique, rank)) = sequence {
-            let cfg = Usp2dConfig::new(clique.world_size(), 1, false)?;
+        // Every rank holds as many text tokens and image rows as the others, so the
+        // sequence the ranks share has no padding.
+        let usp_layout = sequence.map(|FluxSequence { config: cfg, .. }| {
             let global_tokens = s_tot * cfg.world_size();
-            // QKV has consumed the normalized input before attention writes its result.
-            let layout = Usp2dScratchLayout::plan(
-                off_norm_buf,
-                cfg,
-                b,
-                global_tokens,
-                self.num_heads,
-                self.head_dim,
-            );
-            if layout.total_bytes > norm_buf_bytes {
-                bail!("Flux sequence attention exceeds the normalization workspace");
+            let plan = |base| {
+                Usp2dScratchLayout::plan(base, cfg, b, global_tokens, self.num_heads, self.head_dim)
+            };
+            // Ulysses keeps only the attention output, which fits where the normalized
+            // input was: QKV has consumed it before attention writes its result. Ring
+            // also accumulates across its steps and takes memory of its own.
+            let layout = plan(off_norm_buf);
+            if layout.total_bytes <= norm_buf_bytes && cfg.ring_degree == 1 {
+                return (layout, global_tokens);
             }
-            Some(
-                Usp2dAttentionContext::new(
+            let layout = plan(cur);
+            cur = align(cur) + layout.total_bytes;
+            (layout, global_tokens)
+        });
+
+        let s_base = self.ensure_scratch(cur)?;
+        let usp = match (sequence, &usp_layout) {
+            (
+                Some(FluxSequence { clique, rank, config: cfg, .. }),
+                Some((layout, global_tokens)),
+            ) => {
+                let context = Usp2dAttentionContext::new(
                     clique,
                     &self.backend,
                     cfg,
                     rank,
-                    global_tokens,
+                    *global_tokens,
                     s_base,
-                    &layout,
-                )?
-                .with_split_prefix(s_txt)?,
-            )
-        } else {
-            None
+                    layout,
+                )?;
+                // Each rank holds a slice of the text and a band of the image. BF16
+                // Ulysses gives every head its keys in the order one rank holds them, so
+                // its sums are the sums of one rank. Ring and FP8 round differently from
+                // one rank whatever the order.
+                Some(if cfg.ring_degree == 1 && !cfg.p2p_fp8 {
+                    context.with_split_prefix(s_txt)?
+                } else {
+                    context
+                })
+            }
+            _ => None,
         };
+        // A recorded graph holds the addresses of the clique it was recorded with. Ring
+        // waits on events between its steps, which a replayed graph cannot, and FP8 packs
+        // each transfer for the values it holds.
+        let replayable = sequence.is_none_or(|sequence| {
+            sequence.fixed_clique && sequence.config.ring_degree == 1 && !sequence.config.p2p_fp8
+        });
         let stem_base = stem[0];
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
@@ -2971,15 +3106,15 @@ impl FluxEngine {
             || self.modulated_single_ops.iter().any(|v| !v.is_empty())
             || s_uso > 0
             || !self.kontext_refs.is_empty();
-        // A sequence worker has a fixed clique and no hooks. Its local band can
-        // have the same dimensions as a tile but captures peer transfers.
+        // A sequence worker has no hooks. Its local band can have the same dimensions
+        // as a tile but captures peer transfers.
         let graph_kind = if usp.is_some() { 0x554C } else { hook_mask };
         let sig = (graph_kind << 48)
             | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
             | ((h_len as u64) << 14)
             | (w_len as u64);
-        let graph_sig = if !has_ctrl && self.warmed_sigs.contains(&sig) {
+        let graph_sig = if !has_ctrl && replayable && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -4007,7 +4142,7 @@ impl FluxEngine {
                 }
             })?;
 
-        if !has_ctrl {
+        if !has_ctrl && replayable {
             self.warmed_sigs.insert(sig);
         }
 
@@ -4927,7 +5062,12 @@ impl FluxMultiGpuEngine {
                                             w_orig,
                                             y_patch_off,
                                             0.0,
-                                            Some((&cl, rank)),
+                                            Some(FluxSequence {
+                                                clique: &cl,
+                                                rank,
+                                                config: Usp2dConfig::new(cl.world_size(), 1, false)?,
+                                                fixed_clique: true,
+                                            }),
                                         )?;
                                     }
                                     let mut out = vec![0.0f32; out_elems];

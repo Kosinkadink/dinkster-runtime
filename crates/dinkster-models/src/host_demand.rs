@@ -277,8 +277,8 @@ pub struct SamplingTraits {
 
 impl WeightSpec {
     /// The traits of the diffusion model these weights sample with, or `None` for
-    /// weights that do not sample. Wan states its attention heads in its checkpoint,
-    /// whose header this reads.
+    /// weights that do not sample. Flux and Wan state their attention heads in their
+    /// checkpoints, whose headers this reads.
     pub fn sampling(&self) -> Result<Option<SamplingTraits>> {
         let (family, media, sequence_heads, controlled) = match self {
             Self::H3Diffusion { controls, .. } => (
@@ -287,9 +287,12 @@ impl WeightSpec {
                 Some(crate::minimax_h3::NUM_HEADS),
                 !controls.is_empty(),
             ),
-            Self::Flux1Diffusion { .. } => {
-                (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), None, false)
-            }
+            Self::Flux1Diffusion { path } => (
+                DiffusionFamilyKind::Flux1,
+                FamilyMediaDescriptor::flux_mmdit(),
+                Some(crate::flux::sequence_heads(path)?),
+                false,
+            ),
             Self::QwenImageDiffusion { .. } => (
                 DiffusionFamilyKind::QwenImage,
                 FamilyMediaDescriptor::qwen_image_mmdit(),
