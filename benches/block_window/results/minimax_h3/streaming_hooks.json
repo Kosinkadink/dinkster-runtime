@@ -1,0 +1,56 @@
+{
+  "adapter_hooks": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+  "against": {
+    "closeness": {
+      "cosine": 1.0000000000000002,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference_hooks"
+  },
+  "cards": [
+    {
+      "allocated_gib": 14.971,
+      "blocks_on_device_whole": 0,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": 15.0,
+      "peak_gib": 14.982,
+      "refused": 0,
+      "weight_ring_gib": 0.375,
+      "weights_gib": 11.633,
+      "window": null,
+      "workspace_gib": 2.295
+    }
+  ],
+  "case": "one",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 30.524,
+  "label": "streaming_hooks",
+  "limits_gib": [
+    15.0
+  ],
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "41a3259cf2d41a6b",
+    "first_sample_seconds": 9.836,
+    "first_sample_step_seconds": [
+      2.7359,
+      2.3321,
+      2.3875,
+      2.3776
+    ],
+    "handoff": null,
+    "median_sample_seconds": 9.4213,
+    "median_step_seconds": 2.3616,
+    "sample_seconds": [
+      9.3899,
+      9.4213,
+      9.4605
+    ],
+    "samples_identical_to_first": true
+  }
+}

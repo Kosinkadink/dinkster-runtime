@@ -1,0 +1,94 @@
+{
+  "adapter_hooks": null,
+  "against": {
+    "closeness": {
+      "cosine": 0.9999999999999999,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference"
+  },
+  "bounds": [
+    0,
+    17,
+    57
+  ],
+  "cards": [
+    {
+      "allocated_gib": 12.133,
+      "blocks_on_device_whole": 17,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": 13.0,
+      "peak_gib": 12.994,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 10.945,
+      "window": [
+        0,
+        17
+      ],
+      "workspace_gib": 0.582
+    },
+    {
+      "allocated_gib": 12.75,
+      "blocks_on_device_whole": 40,
+      "device": 1,
+      "exportable_gib": 0.0,
+      "limit_gib": 13.0,
+      "peak_gib": 12.994,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 11.563,
+      "window": [
+        17,
+        57
+      ],
+      "workspace_gib": 0.582
+    }
+  ],
+  "case": "pipeline",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 22.449,
+  "label": "pipeline_host",
+  "limits_gib": [
+    13.0,
+    13.0
+  ],
+  "link": {
+    "kind": "host memory"
+  },
+  "model": "flux1 latent 128x128",
+  "one_host_copy": true,
+  "reserve_gib": 1.5,
+  "room_gib": [
+    11.5,
+    11.5
+  ],
+  "set_windows_seconds": 0.481,
+  "steps": 4,
+  "timing": {
+    "digest": "255647a161f37d01",
+    "first_sample_seconds": 0.989,
+    "first_sample_step_seconds": [
+      0.2992,
+      0.2366,
+      0.2267,
+      0.2261
+    ],
+    "handoff": {
+      "copies_per_sample": 4,
+      "mib_per_copy": 25.5,
+      "milliseconds_per_copy": 4.52
+    },
+    "median_sample_seconds": 0.9042,
+    "median_step_seconds": 0.226,
+    "sample_seconds": [
+      0.9052,
+      0.9042,
+      0.9035
+    ],
+    "samples_identical_to_first": true
+  }
+}

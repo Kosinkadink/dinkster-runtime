@@ -1,0 +1,56 @@
+{
+  "adapter_hooks": null,
+  "against": {
+    "closeness": {
+      "cosine": 0.9999999999999999,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference"
+  },
+  "cards": [
+    {
+      "allocated_gib": 12.986,
+      "blocks_on_device_whole": 0,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": 13.0,
+      "peak_gib": 13.0,
+      "refused": 0,
+      "weight_ring_gib": 0.438,
+      "weights_gib": 11.355,
+      "window": null,
+      "workspace_gib": 0.582
+    }
+  ],
+  "case": "one",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 22.449,
+  "label": "streaming",
+  "limits_gib": [
+    13.0
+  ],
+  "model": "flux1 latent 128x128",
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "255647a161f37d01",
+    "first_sample_seconds": 1.972,
+    "first_sample_step_seconds": [
+      0.6148,
+      0.417,
+      0.4718,
+      0.4678
+    ],
+    "handoff": null,
+    "median_sample_seconds": 1.6835,
+    "median_step_seconds": 0.4213,
+    "sample_seconds": [
+      1.6866,
+      1.6835,
+      1.6834
+    ],
+    "samples_identical_to_first": true
+  }
+}

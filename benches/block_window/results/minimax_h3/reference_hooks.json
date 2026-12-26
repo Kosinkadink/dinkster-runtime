@@ -1,0 +1,47 @@
+{
+  "adapter_hooks": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+  "against": null,
+  "cards": [
+    {
+      "allocated_gib": 22.689,
+      "blocks_on_device_whole": 50,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": null,
+      "peak_gib": 30.957,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 19.727,
+      "window": null,
+      "workspace_gib": 2.295
+    }
+  ],
+  "case": "one",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 30.524,
+  "label": "reference_hooks",
+  "limits_gib": [],
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "41a3259cf2d41a6b",
+    "first_sample_seconds": 8.683,
+    "first_sample_step_seconds": [
+      2.24,
+      2.1412,
+      2.1461,
+      2.1526
+    ],
+    "handoff": null,
+    "median_sample_seconds": 8.727,
+    "median_step_seconds": 2.1837,
+    "sample_seconds": [
+      8.6527,
+      8.727,
+      8.7773
+    ],
+    "samples_identical_to_first": true
+  }
+}

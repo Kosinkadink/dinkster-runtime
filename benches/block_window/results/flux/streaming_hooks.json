@@ -1,0 +1,56 @@
+{
+  "adapter_hooks": "uso-flux1-dit-lora-v1.safetensors",
+  "against": {
+    "closeness": {
+      "cosine": 1.0,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference_hooks"
+  },
+  "cards": [
+    {
+      "allocated_gib": 13.473,
+      "blocks_on_device_whole": 0,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": 13.5,
+      "peak_gib": 13.502,
+      "refused": 0,
+      "weight_ring_gib": 0.375,
+      "weights_gib": 11.867,
+      "window": null,
+      "workspace_gib": 0.586
+    }
+  ],
+  "case": "one",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 22.617,
+  "label": "streaming_hooks",
+  "limits_gib": [
+    13.5
+  ],
+  "model": "flux1 latent 128x128",
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "073b346d4cc68ea6",
+    "first_sample_seconds": 1.863,
+    "first_sample_step_seconds": [
+      0.5663,
+      0.4415,
+      0.4085,
+      0.4465
+    ],
+    "handoff": null,
+    "median_sample_seconds": 1.6312,
+    "median_step_seconds": 0.4081,
+    "sample_seconds": [
+      1.6703,
+      1.6305,
+      1.6312
+    ],
+    "samples_identical_to_first": true
+  }
+}

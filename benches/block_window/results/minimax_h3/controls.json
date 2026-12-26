@@ -1,0 +1,17 @@
+{
+  "adapter_hooks": null,
+  "case": "controls",
+  "cfg": 1.0,
+  "forward_over_a_window_with_a_control": "a block window does not carry control residuals between devices",
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 30.578,
+  "label": "controls",
+  "limits_gib": [
+    13.0,
+    13.0
+  ],
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "reserve_gib": 3.5,
+  "steps": 4,
+  "window_on_a_model_with_a_control": "a block window does not carry control residuals between devices; detach the controls or run the model on one device"
+}

@@ -1,0 +1,94 @@
+{
+  "adapter_hooks": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+  "against": {
+    "closeness": {
+      "cosine": 1.0000000000000002,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference_hooks"
+  },
+  "bounds": [
+    0,
+    25,
+    50
+  ],
+  "cards": [
+    {
+      "allocated_gib": 13.705,
+      "blocks_on_device_whole": 25,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": 15.0,
+      "peak_gib": 14.982,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 10.742,
+      "window": [
+        0,
+        25
+      ],
+      "workspace_gib": 2.295
+    },
+    {
+      "allocated_gib": 13.705,
+      "blocks_on_device_whole": 25,
+      "device": 1,
+      "exportable_gib": 0.0,
+      "limit_gib": 15.0,
+      "peak_gib": 14.982,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 10.742,
+      "window": [
+        25,
+        50
+      ],
+      "workspace_gib": 2.295
+    }
+  ],
+  "case": "pipeline",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 32.33,
+  "label": "pipeline_hooks_host",
+  "limits_gib": [
+    15.0,
+    15.0
+  ],
+  "link": {
+    "kind": "host memory"
+  },
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "one_host_copy": true,
+  "reserve_gib": 5.5,
+  "room_gib": [
+    9.5,
+    9.5
+  ],
+  "set_windows_seconds": 0.477,
+  "steps": 4,
+  "timing": {
+    "digest": "41a3259cf2d41a6b",
+    "first_sample_seconds": 9.313,
+    "first_sample_step_seconds": [
+      2.4579,
+      2.2784,
+      2.2942,
+      2.2818
+    ],
+    "handoff": {
+      "copies_per_sample": 4,
+      "mib_per_copy": 162.7,
+      "milliseconds_per_copy": 104.53
+    },
+    "median_sample_seconds": 9.1241,
+    "median_step_seconds": 2.2896,
+    "sample_seconds": [
+      9.1093,
+      9.1241,
+      9.1522
+    ],
+    "samples_identical_to_first": true
+  }
+}

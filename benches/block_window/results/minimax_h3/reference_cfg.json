@@ -1,0 +1,47 @@
+{
+  "adapter_hooks": null,
+  "against": null,
+  "cards": [
+    {
+      "allocated_gib": 20.938,
+      "blocks_on_device_whole": 50,
+      "device": 0,
+      "exportable_gib": 0.0,
+      "limit_gib": null,
+      "peak_gib": 30.957,
+      "refused": 0,
+      "weight_ring_gib": 0.0,
+      "weights_gib": 17.975,
+      "window": null,
+      "workspace_gib": 2.289
+    }
+  ],
+  "case": "one",
+  "cfg": 3.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 30.524,
+  "label": "reference_cfg",
+  "limits_gib": [],
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "6a330152c25a18dd",
+    "first_sample_seconds": 15.665,
+    "first_sample_step_seconds": [
+      3.9072,
+      3.8994,
+      3.9201,
+      3.9346
+    ],
+    "handoff": null,
+    "median_sample_seconds": 16.0271,
+    "median_step_seconds": 4.0124,
+    "sample_seconds": [
+      15.851,
+      16.0271,
+      16.0419
+    ],
+    "samples_identical_to_first": true
+  }
+}

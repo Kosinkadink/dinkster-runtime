@@ -1,0 +1,235 @@
+{
+  "a_cut_that_fits_is_kept": true,
+  "adapter_hooks": null,
+  "against": {
+    "closeness": {
+      "cosine": 0.9999999999999999,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference"
+  },
+  "case": "moving",
+  "cfg": 1.0,
+  "cut_moved_back_against_first": {
+    "cosine": 0.9999999999999999,
+    "identical": true,
+    "max_abs_difference": 0.0
+  },
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 22.449,
+  "label": "moving",
+  "limits_gib": [
+    13.0,
+    15.0
+  ],
+  "link": {
+    "direct_peer_access": true,
+    "kind": "clique"
+  },
+  "model": "flux1 latent 128x128",
+  "moved_cut_against_first": {
+    "cosine": 0.9999999999999999,
+    "identical": true,
+    "max_abs_difference": 0.0
+  },
+  "phases": [
+    {
+      "bounds": [
+        0,
+        16,
+        57
+      ],
+      "cards": [
+        {
+          "allocated_gib": 11.502,
+          "blocks_on_device_whole": 16,
+          "device": 0,
+          "exportable_gib": 0.006,
+          "limit_gib": 13.0,
+          "peak_gib": 13.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 10.309,
+          "window": [
+            0,
+            16
+          ],
+          "workspace_gib": 0.582
+        },
+        {
+          "allocated_gib": 13.393,
+          "blocks_on_device_whole": 41,
+          "device": 1,
+          "exportable_gib": 0.006,
+          "limit_gib": 15.0,
+          "peak_gib": 15.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 12.199,
+          "window": [
+            16,
+            57
+          ],
+          "workspace_gib": 0.582
+        }
+      ],
+      "set_windows_seconds": 0.435,
+      "timing": {
+        "digest": "255647a161f37d01",
+        "first_sample_seconds": 0.96,
+        "first_sample_step_seconds": [
+          0.2873,
+          0.2253,
+          0.2234,
+          0.2232
+        ],
+        "handoff": {
+          "copies_per_sample": 4,
+          "mib_per_copy": 25.5,
+          "milliseconds_per_copy": 1.46
+        },
+        "median_sample_seconds": 0.8953,
+        "median_step_seconds": 0.2239,
+        "sample_seconds": [
+          0.8965,
+          0.8953,
+          0.8951
+        ],
+        "samples_identical_to_first": true
+      }
+    },
+    {
+      "bounds": [
+        0,
+        14,
+        57
+      ],
+      "cards": [
+        {
+          "allocated_gib": 10.229,
+          "blocks_on_device_whole": 14,
+          "device": 0,
+          "exportable_gib": 0.006,
+          "limit_gib": 13.0,
+          "peak_gib": 13.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 9.035,
+          "window": [
+            0,
+            14
+          ],
+          "workspace_gib": 0.582
+        },
+        {
+          "allocated_gib": 14.666,
+          "blocks_on_device_whole": 43,
+          "device": 1,
+          "exportable_gib": 0.006,
+          "limit_gib": 15.0,
+          "peak_gib": 15.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 13.473,
+          "window": [
+            14,
+            57
+          ],
+          "workspace_gib": 0.582
+        }
+      ],
+      "set_windows_seconds": 0.06,
+      "timing": {
+        "digest": "255647a161f37d01",
+        "first_sample_seconds": 0.898,
+        "first_sample_step_seconds": [
+          0.2255,
+          0.2243,
+          0.2242,
+          0.2243
+        ],
+        "handoff": {
+          "copies_per_sample": 4,
+          "mib_per_copy": 25.5,
+          "milliseconds_per_copy": 1.45
+        },
+        "median_sample_seconds": 0.8987,
+        "median_step_seconds": 0.2246,
+        "sample_seconds": [
+          0.8987,
+          0.8984,
+          0.8987
+        ],
+        "samples_identical_to_first": true
+      }
+    },
+    {
+      "bounds": [
+        0,
+        16,
+        57
+      ],
+      "cards": [
+        {
+          "allocated_gib": 11.502,
+          "blocks_on_device_whole": 16,
+          "device": 0,
+          "exportable_gib": 0.006,
+          "limit_gib": 13.0,
+          "peak_gib": 13.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 10.309,
+          "window": [
+            0,
+            16
+          ],
+          "workspace_gib": 0.582
+        },
+        {
+          "allocated_gib": 13.393,
+          "blocks_on_device_whole": 41,
+          "device": 1,
+          "exportable_gib": 0.006,
+          "limit_gib": 15.0,
+          "peak_gib": 15.0,
+          "refused": 0,
+          "weight_ring_gib": 0.0,
+          "weights_gib": 12.199,
+          "window": [
+            16,
+            57
+          ],
+          "workspace_gib": 0.582
+        }
+      ],
+      "set_windows_seconds": 0.06,
+      "timing": {
+        "digest": "255647a161f37d01",
+        "first_sample_seconds": 0.898,
+        "first_sample_step_seconds": [
+          0.2253,
+          0.2243,
+          0.2243,
+          0.224
+        ],
+        "handoff": {
+          "copies_per_sample": 4,
+          "mib_per_copy": 25.5,
+          "milliseconds_per_copy": 1.47
+        },
+        "median_sample_seconds": 0.8988,
+        "median_step_seconds": 0.2247,
+        "sample_seconds": [
+          0.8993,
+          0.8981,
+          0.8988
+        ],
+        "samples_identical_to_first": true
+      }
+    }
+  ],
+  "reserve_gib": 1.5,
+  "steps": 4
+}

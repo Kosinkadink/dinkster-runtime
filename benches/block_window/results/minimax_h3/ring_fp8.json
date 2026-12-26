@@ -1,0 +1,75 @@
+{
+  "adapter_hooks": null,
+  "against": {
+    "closeness": {
+      "cosine": 0.9962931093438246,
+      "identical": false,
+      "max_abs_difference": 1.645878255367279
+    },
+    "reference": "reference"
+  },
+  "cards": [
+    {
+      "allocated_gib": 12.99,
+      "blocks_on_device_whole": 0,
+      "device": 0,
+      "exportable_gib": 0.879,
+      "limit_gib": 13.0,
+      "peak_gib": 12.99,
+      "refused": 0,
+      "weight_ring_gib": 0.438,
+      "weights_gib": 8.131,
+      "window": null,
+      "workspace_gib": 2.875
+    },
+    {
+      "allocated_gib": 12.988,
+      "blocks_on_device_whole": 0,
+      "device": 1,
+      "exportable_gib": 0.879,
+      "limit_gib": 13.0,
+      "peak_gib": 12.99,
+      "refused": 0,
+      "weight_ring_gib": 0.375,
+      "weights_gib": 9.443,
+      "window": null,
+      "workspace_gib": 1.623
+    }
+  ],
+  "case": "ring_fp8",
+  "cfg": 1.0,
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 30.578,
+  "label": "ring_fp8",
+  "limits_gib": [
+    13.0,
+    13.0
+  ],
+  "link": {
+    "direct_peer_access": true,
+    "kind": "clique"
+  },
+  "model": "minimax_h3 latent 17x45x80, audio 93",
+  "one_host_copy": true,
+  "reserve_gib": 0.0,
+  "steps": 4,
+  "timing": {
+    "digest": "45f68c48774cd9b7",
+    "first_sample_seconds": 5.345,
+    "first_sample_step_seconds": [
+      1.6373,
+      1.138,
+      1.2391,
+      1.3298
+    ],
+    "handoff": null,
+    "median_sample_seconds": 4.5976,
+    "median_step_seconds": 1.1519,
+    "sample_seconds": [
+      4.6422,
+      4.5838,
+      4.5976
+    ],
+    "samples_identical_to_first": true
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "adapter_hooks": null,
+  "against": {
+    "closeness": {
+      "cosine": 0.9999999999999999,
+      "identical": true,
+      "max_abs_difference": 0.0
+    },
+    "reference": "reference"
+  },
+  "cards": [
+    {
+      "allocated_gib": 12.992,
+      "blocks_on_device_whole": 0,
+      "device": 0,
+      "exportable_gib": 0.006,
+      "limit_gib": 13.0,
+      "peak_gib": 12.998,
+      "refused": 0,
+      "weight_ring_gib": 0.438,
+      "weights_gib": 11.355,
+      "window": null,
+      "workspace_gib": 0.582
+    },
+    {
+      "allocated_gib": 13.0,
+      "blocks_on_device_whole": 0,
+      "device": 1,
+      "exportable_gib": 0.006,
+      "limit_gib": 13.0,
+      "peak_gib": 13.0,
+      "refused": 0,
+      "weight_ring_gib": 0.375,
+      "weights_gib": 12.016,
+      "window": null,
+      "workspace_gib": 0.0
+    }
+  ],
+  "case": "refusal",
+  "cfg": 1.0,
+  "forced_bounds": [
+    0,
+    56,
+    57
+  ],
+  "host_held_gib": 0.0,
+  "host_peak_held_gib": 22.449,
+  "label": "refusal",
+  "limits_gib": [
+    13.0,
+    13.0
+  ],
+  "link": {
+    "direct_peer_access": true,
+    "kind": "clique"
+  },
+  "model": "flux1 latent 128x128",
+  "pass_error": "blocks 0..56 need 22526 MiB on the device whole and 11962 MiB is available",
+  "pass_error_is_block_window_does_not_fit": true,
+  "reserve_gib": 1.5,
+  "room_gib": [
+    11.5,
+    11.5
+  ],
+  "set_windows": "accepted in 0.127 s; the pass decides",
+  "split_for_these_rooms": [
+    0,
+    17,
+    57
+  ],
+  "steps": 4,
+  "timing_after_lifting_windows": {
+    "digest": "255647a161f37d01",
+    "first_sample_seconds": 2.397,
+    "first_sample_step_seconds": [
+      0.9822,
+      0.417,
+      0.4998,
+      0.4972
+    ],
+    "handoff": null,
+    "median_sample_seconds": 1.6852,
+    "median_step_seconds": 0.4217,
+    "sample_seconds": [
+      1.688,
+      1.685,
+      1.6852
+    ],
+    "samples_identical_to_first": true
+  }
+}
