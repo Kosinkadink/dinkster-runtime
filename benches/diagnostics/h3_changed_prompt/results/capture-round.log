@@ -1,0 +1,33 @@
+claimed CUDA_VISIBLE_DEVICES=GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d
+expected control a838747bfde7bcd7458620ebe39c903e122ea94b06d733f461fa4769203f6db2
+2026-12-26T04:59:51Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       12032      337379          27      170306      503528
+Swap:           8191           0        8191
+2026-12-26T04:59:52Z start native-control-repeat
+2026-12-26T05:02:17Z end native-control-repeat rc=0 mp4 sha256=[a838747bfde7bcd7458620ebe39c903e122ea94b06d733f461fa4769203f6db2 ]
+2026-12-26T05:02:17Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       12068      336129          27      171519      503491
+Swap:           8191           0        8191
+2026-12-26T05:02:47Z start native-control-round
+2026-12-26T05:05:08Z end native-control-round rc=0 mp4 sha256=[0e8989cdd3dddb71298c5f4f9a8ed3958892fe208e10ed2ba5945a415e419f8e ]
+2026-12-26T05:05:08Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       12049      334983          27      172685      503511
+Swap:           8191           0        8191
+2026-12-26T05:05:38Z start native-control-round-weights
+2026-12-26T05:08:00Z end native-control-round-weights rc=0 mp4 sha256=[2a4ab308f66636d92c16fee6973b1a8dbe54df2e35c2aeb9c6c4513e177af4fe ]
+2026-12-26T05:08:00Z
+0, GPU-0f958c03-d0e7-c064-2677-79d5d0285e61, 573 MiB
+1, GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d, 15 MiB
+2, GPU-66e690fe-c321-d3f3-5192-17a757c711f5, 15 MiB
+Mem:          515560       12124      333741          27      173852      503436
+Swap:           8191           0        8191
+2026-12-26T05:08:00Z DONE

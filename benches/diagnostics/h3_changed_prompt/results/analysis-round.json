@@ -1,0 +1,706 @@
+{
+ "guards": {
+  "control_mp4": [
+   "a838747bfde7bcd7458620ebe39c903e122ea94b06d733f461fa4769203f6db2"
+  ],
+  "repeat_mp4": [
+   "a838747bfde7bcd7458620ebe39c903e122ea94b06d733f461fa4769203f6db2"
+  ],
+  "round_mp4": [
+   "0e8989cdd3dddb71298c5f4f9a8ed3958892fe208e10ed2ba5945a415e419f8e"
+  ],
+  "weights_mp4": [
+   "2a4ab308f66636d92c16fee6973b1a8dbe54df2e35c2aeb9c6c4513e177af4fe"
+  ],
+  "error_files": [],
+  "repeat_trace_files": 84,
+  "repeat_trace_files_differing_from_control": [],
+  "control_notes_pass": {
+   "native-control": true,
+   "native-control-repeat": true,
+   "native-control-round": true,
+   "native-control-round-weights": true
+  },
+  "injection_equal": true,
+  "rounding": {
+   "native-control-round": {
+    "tensors": [
+     "audio_patch_proj.bias",
+     "audio_patch_proj.weight",
+     "final_layer.audio_out.bias",
+     "final_layer.audio_out.weight",
+     "final_layer.video_out.bias",
+     "final_layer.video_out.weight",
+     "time_embedder.proj_in.bias",
+     "time_embedder.proj_in.weight",
+     "time_embedder.proj_out.bias",
+     "time_embedder.proj_out.weight",
+     "video_patch_proj.bias",
+     "video_patch_proj.weight"
+    ],
+    "reads": 40,
+    "processes": 1,
+    "values_changed_fraction": {
+     "audio_patch_proj.bias": 1.0,
+     "audio_patch_proj.weight": 1.0,
+     "final_layer.audio_out.bias": 1.0,
+     "final_layer.audio_out.weight": 0.9999,
+     "final_layer.video_out.bias": 1.0,
+     "final_layer.video_out.weight": 1.0,
+     "time_embedder.proj_in.bias": 1.0,
+     "time_embedder.proj_in.weight": 0.9902,
+     "time_embedder.proj_out.bias": 1.0,
+     "time_embedder.proj_out.weight": 1.0,
+     "video_patch_proj.bias": 0.9998,
+     "video_patch_proj.weight": 1.0
+    }
+   },
+   "native-control-round-weights": {
+    "tensors": [
+     "audio_patch_proj.weight",
+     "final_layer.audio_out.weight",
+     "final_layer.video_out.weight",
+     "time_embedder.proj_in.weight",
+     "time_embedder.proj_out.weight",
+     "video_patch_proj.weight"
+    ],
+    "reads": 6,
+    "processes": 1,
+    "values_changed_fraction": {
+     "audio_patch_proj.weight": 1.0,
+     "final_layer.audio_out.weight": 0.9999,
+     "final_layer.video_out.weight": 1.0,
+     "time_embedder.proj_in.weight": 0.9902,
+     "time_embedder.proj_out.weight": 1.0,
+     "video_patch_proj.weight": 1.0
+    }
+   }
+  },
+  "repeat_noted_no_rounding": true,
+  "repeat_equals_control": true,
+  "all_pass": true
+ },
+ "native-control": {
+  "initial_noise_bit_equal_to_stock": [
+   true,
+   true
+  ],
+  "steps": [
+   {
+    "step": 0,
+    "state_video": 0.0,
+    "prediction_video": 0.17479,
+    "state_audio": 0.0,
+    "prediction_audio": 0.17512
+   },
+   {
+    "step": 1,
+    "state_video": 0.00138,
+    "prediction_video": 0.9141,
+    "state_audio": 0.00061,
+    "prediction_audio": 0.20497
+   },
+   {
+    "step": 2,
+    "state_video": 0.0095,
+    "prediction_video": 0.98929,
+    "state_audio": 0.00182,
+    "prediction_audio": 0.85983
+   },
+   {
+    "step": 3,
+    "state_video": 0.0157,
+    "prediction_video": 1.01403,
+    "state_audio": 0.00824,
+    "prediction_audio": 0.79799
+   },
+   {
+    "step": 4,
+    "state_video": 0.02213,
+    "prediction_video": 1.0102,
+    "state_audio": 0.01303,
+    "prediction_audio": 0.62623
+   },
+   {
+    "step": 5,
+    "state_video": 0.0294,
+    "prediction_video": 1.07088,
+    "state_audio": 0.01965,
+    "prediction_audio": 0.60351
+   },
+   {
+    "step": 6,
+    "state_video": 0.03822,
+    "prediction_video": 1.04215,
+    "state_audio": 0.02688,
+    "prediction_audio": 0.69826
+   },
+   {
+    "step": 7,
+    "state_video": 0.04813,
+    "prediction_video": 0.99067,
+    "state_audio": 0.03692,
+    "prediction_audio": 0.50007
+   },
+   {
+    "step": 8,
+    "state_video": 0.0592,
+    "prediction_video": 0.95922,
+    "state_audio": 0.04187,
+    "prediction_audio": 0.54075
+   },
+   {
+    "step": 9,
+    "state_video": 0.07214,
+    "prediction_video": 0.94079,
+    "state_audio": 0.04806,
+    "prediction_audio": 0.55008
+   },
+   {
+    "step": 10,
+    "state_video": 0.08746,
+    "prediction_video": 0.93375,
+    "state_audio": 0.05824,
+    "prediction_audio": 0.55209
+   },
+   {
+    "step": 11,
+    "state_video": 0.10604,
+    "prediction_video": 0.92769,
+    "state_audio": 0.07354,
+    "prediction_audio": 0.56688
+   },
+   {
+    "step": 12,
+    "state_video": 0.12907,
+    "prediction_video": 0.91907,
+    "state_audio": 0.09264,
+    "prediction_audio": 0.60977
+   },
+   {
+    "step": 13,
+    "state_video": 0.158,
+    "prediction_video": 0.91393,
+    "state_audio": 0.11906,
+    "prediction_audio": 0.62778
+   },
+   {
+    "step": 14,
+    "state_video": 0.19577,
+    "prediction_video": 0.91025,
+    "state_audio": 0.15469,
+    "prediction_audio": 0.62153
+   },
+   {
+    "step": 15,
+    "state_video": 0.2468,
+    "prediction_video": 0.9091,
+    "state_audio": 0.19922,
+    "prediction_audio": 0.62122
+   },
+   {
+    "step": 16,
+    "state_video": 0.31884,
+    "prediction_video": 0.90951,
+    "state_audio": 0.25856,
+    "prediction_audio": 0.61569
+   },
+   {
+    "step": 17,
+    "state_video": 0.42415,
+    "prediction_video": 0.9104,
+    "state_audio": 0.33447,
+    "prediction_audio": 0.60662
+   },
+   {
+    "step": 18,
+    "state_video": 0.58049,
+    "prediction_video": 0.91122,
+    "state_audio": 0.42309,
+    "prediction_audio": 0.58576
+   },
+   {
+    "step": 19,
+    "state_video": 0.78102,
+    "prediction_video": 0.91167,
+    "state_audio": 0.49963,
+    "prediction_audio": 0.55942
+   }
+  ],
+  "step_0_prediction_by_latent_frame_video": [
+   0.075,
+   0.07,
+   0.069,
+   0.063,
+   0.066,
+   0.076,
+   0.108,
+   0.228,
+   0.314,
+   0.398,
+   0.536,
+   0.367,
+   0.21,
+   0.148,
+   0.129,
+   0.082,
+   0.106
+  ],
+  "end_state_video": 0.91167,
+  "end_state_audio": 0.55942,
+  "end_state_video_by_latent_frame": [
+   0.611,
+   0.492,
+   0.521,
+   0.49,
+   0.477,
+   0.606,
+   1.043,
+   0.951,
+   1.52,
+   1.483,
+   1.507,
+   1.587,
+   1.029,
+   0.807,
+   0.747,
+   0.759,
+   0.77
+  ]
+ },
+ "native-control-round": {
+  "initial_noise_bit_equal_to_stock": [
+   true,
+   true
+  ],
+  "steps": [
+   {
+    "step": 0,
+    "state_video": 0.0,
+    "prediction_video": 0.03992,
+    "state_audio": 0.0,
+    "prediction_audio": 0.12594
+   },
+   {
+    "step": 1,
+    "state_video": 0.00032,
+    "prediction_video": 0.24241,
+    "state_audio": 0.00044,
+    "prediction_audio": 0.12097
+   },
+   {
+    "step": 2,
+    "state_video": 0.00246,
+    "prediction_video": 0.49775,
+    "state_audio": 0.00099,
+    "prediction_audio": 0.4033
+   },
+   {
+    "step": 3,
+    "state_video": 0.0067,
+    "prediction_video": 0.56188,
+    "state_audio": 0.00388,
+    "prediction_audio": 0.53887
+   },
+   {
+    "step": 4,
+    "state_video": 0.01033,
+    "prediction_video": 0.62424,
+    "state_audio": 0.00807,
+    "prediction_audio": 0.33839
+   },
+   {
+    "step": 5,
+    "state_video": 0.01438,
+    "prediction_video": 0.67512,
+    "state_audio": 0.01129,
+    "prediction_audio": 0.38389
+   },
+   {
+    "step": 6,
+    "state_video": 0.01972,
+    "prediction_video": 0.70173,
+    "state_audio": 0.01629,
+    "prediction_audio": 0.43607
+   },
+   {
+    "step": 7,
+    "state_video": 0.02631,
+    "prediction_video": 0.69865,
+    "state_audio": 0.02267,
+    "prediction_audio": 0.42061
+   },
+   {
+    "step": 8,
+    "state_video": 0.03402,
+    "prediction_video": 0.68192,
+    "state_audio": 0.03068,
+    "prediction_audio": 0.38175
+   },
+   {
+    "step": 9,
+    "state_video": 0.04286,
+    "prediction_video": 0.64933,
+    "state_audio": 0.03675,
+    "prediction_audio": 0.37246
+   },
+   {
+    "step": 10,
+    "state_video": 0.05294,
+    "prediction_video": 0.62955,
+    "state_audio": 0.04492,
+    "prediction_audio": 0.3938
+   },
+   {
+    "step": 11,
+    "state_video": 0.06486,
+    "prediction_video": 0.61122,
+    "state_audio": 0.05552,
+    "prediction_audio": 0.44766
+   },
+   {
+    "step": 12,
+    "state_video": 0.07946,
+    "prediction_video": 0.59779,
+    "state_audio": 0.07144,
+    "prediction_audio": 0.47926
+   },
+   {
+    "step": 13,
+    "state_video": 0.09777,
+    "prediction_video": 0.58902,
+    "state_audio": 0.09172,
+    "prediction_audio": 0.49958
+   },
+   {
+    "step": 14,
+    "state_video": 0.12158,
+    "prediction_video": 0.58491,
+    "state_audio": 0.12012,
+    "prediction_audio": 0.50583
+   },
+   {
+    "step": 15,
+    "state_video": 0.15392,
+    "prediction_video": 0.58183,
+    "state_audio": 0.15723,
+    "prediction_audio": 0.50601
+   },
+   {
+    "step": 16,
+    "state_video": 0.19959,
+    "prediction_video": 0.5801,
+    "state_audio": 0.20604,
+    "prediction_audio": 0.49652
+   },
+   {
+    "step": 17,
+    "state_video": 0.26635,
+    "prediction_video": 0.58156,
+    "state_audio": 0.26692,
+    "prediction_audio": 0.48295
+   },
+   {
+    "step": 18,
+    "state_video": 0.36656,
+    "prediction_video": 0.58419,
+    "state_audio": 0.33568,
+    "prediction_audio": 0.46231
+   },
+   {
+    "step": 19,
+    "state_video": 0.49833,
+    "prediction_video": 0.58868,
+    "state_audio": 0.39306,
+    "prediction_audio": 0.44047
+   }
+  ],
+  "step_0_prediction_by_latent_frame_video": [
+   0.019,
+   0.017,
+   0.017,
+   0.017,
+   0.019,
+   0.023,
+   0.035,
+   0.043,
+   0.075,
+   0.09,
+   0.115,
+   0.082,
+   0.043,
+   0.03,
+   0.026,
+   0.02,
+   0.041
+  ],
+  "end_state_video": 0.58868,
+  "end_state_audio": 0.44047,
+  "end_state_video_by_latent_frame": [
+   0.43,
+   0.401,
+   0.417,
+   0.39,
+   0.375,
+   0.492,
+   0.649,
+   0.659,
+   0.965,
+   0.913,
+   0.552,
+   1.041,
+   0.674,
+   0.536,
+   0.499,
+   0.548,
+   0.5
+  ],
+  "step_0_prediction_against_control": {
+   "video": 0.14338,
+   "audio": 0.12914,
+   "video_by_latent_frame": [
+    0.081,
+    0.073,
+    0.071,
+    0.065,
+    0.072,
+    0.088,
+    0.116,
+    0.222,
+    0.243,
+    0.286,
+    0.333,
+    0.239,
+    0.159,
+    0.122,
+    0.112,
+    0.083,
+    0.086
+   ]
+  },
+  "step_0_error_cosine_against_control_error": [
+   0.6665,
+   0.6189
+  ]
+ },
+ "native-control-round-weights": {
+  "initial_noise_bit_equal_to_stock": [
+   true,
+   true
+  ],
+  "steps": [
+   {
+    "step": 0,
+    "state_video": 0.0,
+    "prediction_video": 0.07026,
+    "state_audio": 0.0,
+    "prediction_audio": 0.11671
+   },
+   {
+    "step": 1,
+    "state_video": 0.00056,
+    "prediction_video": 0.46081,
+    "state_audio": 0.00041,
+    "prediction_audio": 0.126
+   },
+   {
+    "step": 2,
+    "state_video": 0.0047,
+    "prediction_video": 0.64136,
+    "state_audio": 0.00113,
+    "prediction_audio": 0.76627
+   },
+   {
+    "step": 3,
+    "state_video": 0.00843,
+    "prediction_video": 0.66775,
+    "state_audio": 0.00694,
+    "prediction_audio": 0.50366
+   },
+   {
+    "step": 4,
+    "state_video": 0.0127,
+    "prediction_video": 0.69983,
+    "state_audio": 0.00843,
+    "prediction_audio": 0.44021
+   },
+   {
+    "step": 5,
+    "state_video": 0.01767,
+    "prediction_video": 0.77471,
+    "state_audio": 0.01363,
+    "prediction_audio": 0.45084
+   },
+   {
+    "step": 6,
+    "state_video": 0.02404,
+    "prediction_video": 0.77247,
+    "state_audio": 0.01947,
+    "prediction_audio": 0.55743
+   },
+   {
+    "step": 7,
+    "state_video": 0.03142,
+    "prediction_video": 0.76181,
+    "state_audio": 0.02821,
+    "prediction_audio": 0.41682
+   },
+   {
+    "step": 8,
+    "state_video": 0.04,
+    "prediction_video": 0.7472,
+    "state_audio": 0.03419,
+    "prediction_audio": 0.44899
+   },
+   {
+    "step": 9,
+    "state_video": 0.0499,
+    "prediction_video": 0.72375,
+    "state_audio": 0.04087,
+    "prediction_audio": 0.45355
+   },
+   {
+    "step": 10,
+    "state_video": 0.06129,
+    "prediction_video": 0.69713,
+    "state_audio": 0.05077,
+    "prediction_audio": 0.51831
+   },
+   {
+    "step": 11,
+    "state_video": 0.07467,
+    "prediction_video": 0.6865,
+    "state_audio": 0.06532,
+    "prediction_audio": 0.58467
+   },
+   {
+    "step": 12,
+    "state_video": 0.09142,
+    "prediction_video": 0.67621,
+    "state_audio": 0.08668,
+    "prediction_audio": 0.60709
+   },
+   {
+    "step": 13,
+    "state_video": 0.11244,
+    "prediction_video": 0.67179,
+    "state_audio": 0.11291,
+    "prediction_audio": 0.61208
+   },
+   {
+    "step": 14,
+    "state_video": 0.13997,
+    "prediction_video": 0.66679,
+    "state_audio": 0.14792,
+    "prediction_audio": 0.59754
+   },
+   {
+    "step": 15,
+    "state_video": 0.17705,
+    "prediction_video": 0.66357,
+    "state_audio": 0.19092,
+    "prediction_audio": 0.5934
+   },
+   {
+    "step": 16,
+    "state_video": 0.22933,
+    "prediction_video": 0.66339,
+    "state_audio": 0.24761,
+    "prediction_audio": 0.58325
+   },
+   {
+    "step": 17,
+    "state_video": 0.306,
+    "prediction_video": 0.66429,
+    "state_audio": 0.31868,
+    "prediction_audio": 0.56936
+   },
+   {
+    "step": 18,
+    "state_video": 0.42032,
+    "prediction_video": 0.66645,
+    "state_audio": 0.3993,
+    "prediction_audio": 0.54646
+   },
+   {
+    "step": 19,
+    "state_video": 0.56937,
+    "prediction_video": 0.66915,
+    "state_audio": 0.46666,
+    "prediction_audio": 0.52224
+   }
+  ],
+  "step_0_prediction_by_latent_frame_video": [
+   0.034,
+   0.03,
+   0.026,
+   0.027,
+   0.036,
+   0.042,
+   0.039,
+   0.071,
+   0.136,
+   0.162,
+   0.22,
+   0.152,
+   0.085,
+   0.056,
+   0.046,
+   0.022,
+   0.04
+  ],
+  "end_state_video": 0.66915,
+  "end_state_audio": 0.52224,
+  "end_state_video_by_latent_frame": [
+   0.475,
+   0.433,
+   0.442,
+   0.412,
+   0.397,
+   0.509,
+   0.892,
+   0.846,
+   1.251,
+   1.057,
+   0.578,
+   1.091,
+   0.671,
+   0.556,
+   0.53,
+   0.59,
+   0.659
+  ],
+  "step_0_prediction_against_control": {
+   "video": 0.11316,
+   "audio": 0.1412,
+   "video_by_latent_frame": [
+    0.067,
+    0.06,
+    0.061,
+    0.057,
+    0.059,
+    0.08,
+    0.106,
+    0.181,
+    0.182,
+    0.22,
+    0.248,
+    0.18,
+    0.122,
+    0.098,
+    0.092,
+    0.075,
+    0.079
+   ]
+  },
+  "step_0_error_cosine_against_control_error": [
+   0.8655,
+   0.521
+  ]
+ },
+ "step_0_prediction_weights_only_against_weights_and_biases": {
+  "video": 0.04358,
+  "audio": 0.09532
+ },
+ "stock_prediction_step_1_against_step_0_video": 0.75731
+}

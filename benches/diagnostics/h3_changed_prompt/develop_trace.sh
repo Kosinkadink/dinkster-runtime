@@ -5,6 +5,7 @@
 # with the step trace.
 #   develop_trace.sh --plan
 #   develop_trace.sh --approve sha256:DIGEST_FROM_PLAN --yes
+# WHEELS names another folder that holds the one runtime wheel (default: wheels).
 set -euo pipefail
 F=$(cd "$(dirname "$0")" && pwd)
 source "$F/../tools/environment.sh"
@@ -15,6 +16,6 @@ for name in models conditioning sampling latent utilities video image; do
 done
 dkenv develop --source "$R/Dinkster" --pack-source "$F/managed-minimax" "${packs[@]}" \
   --library-source "$N/dinkster-pack-helpers" \
-  --library-source "$(ls "$F"/wheels/dinkster_runtime-*.whl)" \
+  --library-source "$(ls "${WHEELS:-$F/wheels}"/dinkster_runtime-*.whl)" \
   --variant linux-nvidia --variants "$R/dk/variants.toml" --data "$R/dk/store" \
   --port "$DINKSTER_PORT" "$@"

@@ -1,0 +1,6 @@
+{"name":"time_embedder.proj_in.weight","values":1376256,"changed":1362817,"pid":185569}
+{"name":"time_embedder.proj_out.weight","values":14450688,"changed":14450356,"pid":185569}
+{"name":"video_patch_proj.weight","values":516096,"changed":516072,"pid":185569}
+{"name":"audio_patch_proj.weight","values":172032,"changed":172029,"pid":185569}
+{"name":"final_layer.video_out.weight","values":516096,"changed":516079,"pid":185569}
+{"name":"final_layer.audio_out.weight","values":172032,"changed":172023,"pid":185569}

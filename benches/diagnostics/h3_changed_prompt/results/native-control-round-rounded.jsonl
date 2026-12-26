@@ -1,0 +1,12 @@
+{"name":"audio_patch_proj.bias","values":5376,"changed":5376,"pid":183651}
+{"name":"audio_patch_proj.weight","values":172032,"changed":172029,"pid":183651}
+{"name":"final_layer.audio_out.bias","values":32,"changed":32,"pid":183651}
+{"name":"final_layer.audio_out.weight","values":172032,"changed":172023,"pid":183651}
+{"name":"final_layer.video_out.bias","values":96,"changed":96,"pid":183651}
+{"name":"final_layer.video_out.weight","values":516096,"changed":516079,"pid":183651}
+{"name":"time_embedder.proj_in.bias","values":5376,"changed":5376,"pid":183651}
+{"name":"time_embedder.proj_in.weight","values":1376256,"changed":1362817,"pid":183651}
+{"name":"time_embedder.proj_out.bias","values":2688,"changed":2688,"pid":183651}
+{"name":"time_embedder.proj_out.weight","values":14450688,"changed":14450356,"pid":183651}
+{"name":"video_patch_proj.bias","values":5376,"changed":5375,"pid":183651}
+{"name":"video_patch_proj.weight","values":516096,"changed":516072,"pid":183651}

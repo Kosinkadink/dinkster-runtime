@@ -690,6 +690,47 @@ impl SafetensorsFile {
             DType::F8E4M3 => raw.iter().map(|&b| fp8_e4m3fn_to_f32(b)).collect(),
             other => bail!("Cannot convert {name} ({other:?}) directly to f32 vec"),
         };
+        // Lane-only diagnostic, not product code: when `<temp dir>/lane-h3-bf16-island`
+        // exists, the float32 layers of a MiniMax-H3 checkpoint are returned as a loader
+        // that casts them to BF16 holds them, and each rounded tensor is noted there. With
+        // a file `weights-only` in that folder the biases are left as stored.
+        let mut out = out;
+        if m.dtype == DType::F32
+            && [
+                "time_embedder.",
+                "video_patch_proj.",
+                "audio_patch_proj.",
+                "final_layer.video_out.",
+                "final_layer.audio_out.",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
+        {
+            let dir = std::env::temp_dir().join("lane-h3-bf16-island");
+            if dir.is_dir() && !(name.ends_with(".bias") && dir.join("weights-only").is_file()) {
+                let mut changed = 0usize;
+                for v in out.iter_mut() {
+                    let rounded = bf16::from_f32(*v).to_f32();
+                    changed += usize::from(rounded.to_bits() != v.to_bits());
+                    *v = rounded;
+                }
+                let noted = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("rounded.jsonl"))
+                    .and_then(|mut log| {
+                        writeln!(
+                            log,
+                            "{{\"name\":\"{name}\",\"values\":{},\"changed\":{changed},\"pid\":{}}}",
+                            out.len(),
+                            std::process::id(),
+                        )
+                    });
+                if let Err(error) = noted {
+                    bail!("lane-h3-bf16-island: {name} was rounded but not noted: {error}");
+                }
+            }
+        }
         Ok(out)
     }
 
