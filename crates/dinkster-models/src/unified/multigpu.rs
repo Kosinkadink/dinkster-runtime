@@ -55,7 +55,10 @@ fn split_guidance<T>(
     has_windows: bool,
 ) -> Result<Option<&T>> {
     match mode.with_windows(has_windows)? {
-        MultiGpuDiffusionMode::Sequence | MultiGpuDiffusionMode::Ring { .. } | MultiGpuDiffusionMode::Window => Ok(None),
+        MultiGpuDiffusionMode::Sequence
+        | MultiGpuDiffusionMode::Ring { .. }
+        | MultiGpuDiffusionMode::Window
+        | MultiGpuDiffusionMode::Blocks => Ok(None),
         MultiGpuDiffusionMode::Auto | MultiGpuDiffusionMode::Guidance => {
             Ok(negative.filter(|_| workers >= 2 && (cfg_scale - 1.0).abs() > 1e-6))
         }
@@ -79,14 +82,21 @@ pub struct SamplingStrategy {
     pub mode: MultiGpuDiffusionMode,
     pub required: bool,
     exact: Option<usize>,
+    /// Relative shares of the block bytes for the stages of a weights split, in stage
+    /// order, when the request names them. A share is never zero; the rest is unused.
+    shares: [u32; dinkster_hal::multigpu::MAX_WORKGROUP_RANKS],
 }
 
 impl SamplingStrategy {
+    /// `strategy`, `require:strategy` to reject fallback, and an outer `exact:N:` to
+    /// require N devices. `weights` takes the relative share of each device's blocks
+    /// after a colon, such as `weights:2,1`: the shares name the devices of the split in
+    /// stage order, so there are as many as devices and none is zero.
     pub fn parse(value: &str) -> Result<Self> {
+        let max = dinkster_hal::multigpu::MAX_WORKGROUP_RANKS;
         let (exact, value) = if let Some(rest) = value.strip_prefix("exact:") {
             let (count, method) = rest.split_once(':').context("Expected exact:count:strategy")?;
             let count = count.parse::<usize>().context("Invalid GPU count")?;
-            let max = dinkster_hal::multigpu::MAX_WORKGROUP_RANKS;
             if !(1..=max).contains(&count) {
                 bail!("GPU count must be between 1 and {max}");
             }
@@ -95,17 +105,45 @@ impl SamplingStrategy {
             (None, value)
         };
         let forced = value.strip_prefix("require:");
-        let mode = MultiGpuDiffusionMode::parse(forced.unwrap_or(value))?;
+        let (name, listed) = match forced.unwrap_or(value).split_once(':') {
+            Some((name, shares)) => (name, Some(shares)),
+            None => (forced.unwrap_or(value), None),
+        };
+        let mode = MultiGpuDiffusionMode::parse(name)?;
         if forced.is_some() && mode == MultiGpuDiffusionMode::Auto {
             bail!("Choose a specific GPU strategy to require");
         }
-        Ok(Self { mode, required: forced.is_some(), exact })
+        let mut shares = [0; dinkster_hal::multigpu::MAX_WORKGROUP_RANKS];
+        if let Some(listed) = listed {
+            if mode != MultiGpuDiffusionMode::Blocks {
+                bail!("Only weights takes shares, as in weights:2,1");
+            }
+            let listed: Vec<&str> = listed.split(',').collect();
+            if !(2..=max).contains(&listed.len()) {
+                bail!("weights takes a share for each of 2 to {max} GPUs");
+            }
+            if exact.is_some_and(|count| count != listed.len()) {
+                bail!("exact:{} conflicts with {} weights shares", exact.unwrap(), listed.len());
+            }
+            for (share, text) in shares.iter_mut().zip(listed) {
+                *share = text.trim().parse().ok().filter(|&share| share > 0).with_context(|| {
+                    format!("Invalid weights share '{text}': expected a positive whole number")
+                })?;
+            }
+        }
+        Ok(Self { mode, required: forced.is_some(), exact, shares })
+    }
+
+    /// The shares a weights request names, one for each stage in order.
+    pub fn shares(&self) -> Option<&[u32]> {
+        let named = self.shares.iter().take_while(|&&share| share > 0).count();
+        (named > 0).then(|| &self.shares[..named])
     }
 }
 
 impl From<MultiGpuDiffusionMode> for SamplingStrategy {
     fn from(mode: MultiGpuDiffusionMode) -> Self {
-        Self { mode, required: false, exact: None }
+        Self { mode, required: false, exact: None, shares: Default::default() }
     }
 }
 
@@ -120,6 +158,8 @@ pub struct RankRequest<'a> {
     pub has_negative: bool,
     pub windows: Option<&'a CompositeWindowPlan>,
     pub controlled: bool,
+    /// Whether the family has a forward over a span of blocks, which a weights split runs.
+    pub splits_blocks: bool,
 }
 
 /// Why a sample does not run the split it asked for, or runs on fewer devices than it
@@ -138,6 +178,10 @@ pub enum RankReason {
     Heads { heads: usize, ranks: usize },
     Budget { rank: usize },
     GroupSize,
+    /// The offered devices' grants together are less than the model's weights.
+    WeightsBudget,
+    /// A weights split does not run for the model or the sample as they are.
+    Weights(BlockSplitRefused),
 }
 
 impl RankReason {
@@ -177,6 +221,10 @@ impl std::fmt::Display for RankReason {
                 "at most {} GPUs work together",
                 dinkster_hal::multigpu::MAX_WORKGROUP_RANKS
             ),
+            Self::WeightsBudget => {
+                write!(f, "the GPUs' memory grants together cannot hold the model's weights")
+            }
+            Self::Weights(refused) => refused.fmt(f),
         }
     }
 }
@@ -184,7 +232,7 @@ impl std::fmt::Display for RankReason {
 /// The split a sample runs and the devices that run it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankSelection {
-    /// `Auto` or the accepted sequence split.
+    /// `Auto`, or the accepted sequence or weights split.
     pub mode: MultiGpuDiffusionMode,
     /// The offered devices that run the sample, by their place in the offer, in rank
     /// order: the first is rank zero.
@@ -203,7 +251,7 @@ impl RankSelection {
     pub fn split(&self, windowed: bool) -> &'static str {
         match self.mode {
             _ if self.ranks() == 1 => "single",
-            mode if mode.is_sequence() => mode.as_str(),
+            mode if mode.is_sequence() || mode == MultiGpuDiffusionMode::Blocks => mode.as_str(),
             _ if windowed => "window",
             _ => "guidance",
         }
@@ -231,6 +279,9 @@ struct Offer<'a, A> {
     roomy: Vec<usize>,
     /// The first device that is left out for what it was granted, if one is.
     small: Option<usize>,
+    /// The devices that were granted any memory, as `roomy` lists its own. A weights
+    /// split gives each of them the blocks its grant holds, so a small grant takes part.
+    granted: Vec<usize>,
     budgets: Option<RankBudgets<'a>>,
     access: A,
 }
@@ -250,7 +301,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     /// Without budgets every offered device is taken to hold the model.
     fn new(offered: usize, budgets: Option<RankBudgets<'a>>, required: bool, access: A) -> Result<Self> {
         let mut roomy: Vec<usize> = (0..offered).collect();
+        let mut granted = roomy.clone();
         if let Some(budgets) = budgets {
+            granted.retain(|&device| budgets.granted[device] > 0);
             let most = budgets.granted.iter().copied().max().unwrap_or(0);
             if most == 0 {
                 bail!("No offered device was granted memory for the model");
@@ -262,7 +315,55 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
         }
         let small = (0..offered).find(|device| !roomy.contains(device));
         roomy.truncate(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
-        Ok(Self { roomy, small, budgets, access })
+        granted.truncate(dinkster_hal::multigpu::MAX_WORKGROUP_RANKS);
+        Ok(Self { roomy, small, granted, budgets, access })
+    }
+
+    /// The devices of a requested weights split, in stage order, and why they are fewer
+    /// than offered, or why the split cannot run. Shares the request names are one for
+    /// each device of the split, so a request that names more than can run is an error.
+    ///
+    /// What each device's grant holds beside its blocks is not known here, so only a
+    /// split whose grants together are less than the weights is ruled out for memory.
+    /// The cut is chosen, and can still be refused, when the devices are measured.
+    fn blocks(
+        &self,
+        request: &RankRequest<'_>,
+        offered: usize,
+    ) -> Result<std::result::Result<(Vec<usize>, Option<RankReason>), RankReason>> {
+        use RankReason as Reason;
+        let stages = match request.requested.shares() {
+            Some(shares) if shares.len() > self.granted.len() => bail!(
+                "The weights shares name {} GPUs, but {} can take part",
+                shares.len(),
+                self.granted.len()
+            ),
+            Some(shares) => shares.len(),
+            None => self.granted.len(),
+        };
+        let outside = match (0..offered).find(|device| !self.granted.contains(device)) {
+            Some(rank) => Reason::Budget { rank },
+            None => Reason::GroupSize,
+        };
+        Ok(if !request.splits_blocks {
+            Err(Reason::Weights(BlockSplitRefused::Unsupported))
+        } else if request.windows.is_some() {
+            Err(Reason::WindowsFirst)
+        } else if request.controlled {
+            Err(Reason::Weights(BlockSplitRefused::Controls))
+        } else if offered == 1 {
+            Err(Reason::OneDevice)
+        } else if stages < 2 {
+            Err(outside)
+        } else if self.budgets.is_some_and(|budgets| {
+            let all = self.granted[..stages].iter().map(|&device| budgets.granted[device]);
+            all.fold(0usize, usize::saturating_add) < budgets.whole
+        }) {
+            Err(Reason::WeightsBudget)
+        } else {
+            let named = request.requested.shares().is_some();
+            Ok((self.granted[..stages].to_vec(), (!named && stages < offered).then_some(outside)))
+        })
     }
 
     /// Why the devices without room are left out of work that could use them.
@@ -357,6 +458,7 @@ pub fn select_ranks(
             bail!("Requested exactly {count} GPUs, but only {} have memory available", offer.roomy.len());
         }
         offer.roomy.truncate(count);
+        offer.granted.truncate(count);
     }
     let selection = choose_split(request, strategy.exact.unwrap_or(offered), offer)?;
     let actual = selection.split(request.windows.is_some());
@@ -383,6 +485,12 @@ fn choose_split(
         MultiGpuDiffusionMode::Auto => None,
         MultiGpuDiffusionMode::Guidance => request.windows.map(|_| Reason::WindowsFirst),
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
+        mode @ MultiGpuDiffusionMode::Blocks => match offer.blocks(request, offered)? {
+            Ok((devices, limit)) => {
+                return Ok(RankSelection { mode, devices, declined: None, limit })
+            }
+            Err(reason) => Some(reason),
+        },
         mode => match offer.sequence(request, offered) {
             Ok((devices, limit)) => {
                 return Ok(RankSelection { mode, devices, declined: None, limit })
@@ -598,6 +706,19 @@ pub struct UniversalMultiGpuEngine {
     secondary_per_t: (usize, usize),
     context_dim: usize,
     patch_size: usize,
+    /// The ranks and shares of the weights split the last sample ran, whose cut those
+    /// ranks still hold. None once a sample fails or runs another way.
+    block_cut: Option<(Vec<usize>, Option<Vec<u32>>)>,
+    /// The blocks each device ran in the last sample, when it ran a weights split.
+    block_ranges: Option<BlockRanges>,
+}
+
+/// The blocks each device of a weights split ran: `bounds[s]..bounds[s + 1]` on the
+/// device with ordinal `ordinals[s]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockRanges {
+    pub ordinals: Vec<usize>,
+    pub bounds: Vec<usize>,
 }
 
 type HostWeights = Vec<Arc<dyn dinkster_hal::HostWeightOwner>>;
@@ -710,7 +831,16 @@ impl UniversalMultiGpuEngine {
             secondary_per_t,
             context_dim,
             patch_size,
+            block_cut: None,
+            block_ranges: None,
         })
+    }
+
+    /// The blocks each device ran in the last `sample_f32`, when that sample ran a
+    /// weights split to its end. None after a sample that failed, was cancelled or ran
+    /// another way, including one that gave the split up for one device.
+    pub fn block_ranges(&self) -> Option<&BlockRanges> {
+        self.block_ranges.as_ref()
     }
 
     /// Consume the engine so a partially adapted group cannot escape a failed load.
@@ -1095,16 +1225,21 @@ impl UniversalMultiGpuEngine {
         let plan = (!window_layers.is_empty())
             .then(|| self.window_plan(shape, aud_t, window_layers))
             .transpose()?;
+        let strategy: SamplingStrategy = mode.into();
         let request = RankRequest {
-            requested: mode.into(),
+            requested: strategy,
             sequence_heads: self.family_kind.sequence_heads(),
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),
             windows: plan.as_ref(),
             controlled: !controls.is_empty(),
+            splits_blocks: self.family_kind.splits_blocks(),
         };
-        let mut result = self.workgroup.with_active_ranks(granted, |ranks| {
+        // What the last sample left is this one's only if it runs the same split.
+        let last_cut = self.block_cut.take();
+        self.block_ranges = None;
+        let (mut result, cut) = self.workgroup.with_active_ranks(granted, |ranks| {
             let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
             // The caller's grant already reflects each device's budget.
             let select = |linked: bool| {
@@ -1125,14 +1260,60 @@ impl UniversalMultiGpuEngine {
                 selection = select(false)?;
             }
             let mode = selection.mode;
-            // Every granted rank holds the model, so the selection takes the first of them.
-            let ranks = &mut ranks[..selection.ranks()];
-            on_dispatch(ranks.len(), selection.split(plan.is_some()), &selection.reason())?;
+            let weights = mode == MultiGpuDiffusionMode::Blocks;
             let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
+            if !weights {
+                // The ranks of an earlier weights split hold only their own blocks.
+                block_split::lift_block_windows(&mut models, selection.ranks())?;
+            }
+            // Every granted rank holds the model, so the selection takes the first of them.
+            models.truncate(selection.ranks());
+            let stages = models.len();
+            let reason = selection.reason();
+            // A weights split is reported once a prediction has run over its cut, or
+            // when it is given up: until then nothing says what the sample runs.
+            let mut dispatch = Some(on_dispatch);
+            let mut cut: Option<Vec<usize>> = None;
+            let shares = strategy.shares().map(<[u32]>::to_vec);
+            let key = (granted[..stages].to_vec(), shares.clone());
+            let must = strategy.required || strategy.exact.is_some_and(|count| count > 1);
+            let blocks = match weights {
+                true => Some(BlockRun {
+                    shares,
+                    keep: last_cut.as_ref() == Some(&key),
+                    settled: Box::new(|ran: std::result::Result<&[usize], BlockSplitRefused>| {
+                        cut = ran.ok().map(<[usize]>::to_vec);
+                        match (ran, dispatch.take()) {
+                            (Ok(_), Some(dispatch)) => dispatch(stages, mode.as_str(), &reason),
+                            (Ok(_), None) => Ok(()),
+                            (Err(refused), _) if strategy.required => {
+                                bail!("Cannot run required GPU strategy {}: {refused}", mode.as_str())
+                            }
+                            (Err(refused), _) if must => bail!(
+                                "Requested exactly {stages} GPUs, but {} cannot run: {refused}",
+                                mode.as_str()
+                            ),
+                            (Err(refused), Some(dispatch)) => {
+                                dispatch(1, "single", &refused.to_string())
+                            }
+                            (Err(refused), None) => bail!(
+                                "The {} split stopped after it was reported: {refused}",
+                                mode.as_str()
+                            ),
+                        }
+                    }),
+                }),
+                false => {
+                    let dispatch = dispatch.take().expect("not yet reported");
+                    dispatch(stages, selection.split(plan.is_some()), &reason)?;
+                    None
+                }
+            };
             // Idle replicas have no grant for this job. Scope hints and control
             // weights to the same loan as the sampler, including failed loads.
             let loaded = models.iter_mut().try_for_each(|model| -> Result<()> {
-                if model.is_parked() {
+                // A weights split places each rank itself, with the blocks it is given.
+                if model.is_parked() && !weights {
                     model.backend().bind_thread();
                     model.resume_on_gpu(0)?;
                 }
@@ -1142,9 +1323,10 @@ impl UniversalMultiGpuEngine {
                 }
                 Ok(())
             });
-            let output = loaded.and_then(|()| sample_diffusion_gang_borrowed_f32(
+            let output = loaded.and_then(|()| sample_gang(
                 &mut models,
                 mode,
+                blocks,
                 guider,
                 init_latent_f32,
                 init_secondary_f32,
@@ -1161,8 +1343,14 @@ impl UniversalMultiGpuEngine {
                     model.clear_control_slots();
                 }
             }
-            output
+            let ordinals = backends[..stages].iter().map(|backend| backend.device_ordinal());
+            let ranges = cut.map(|bounds| (key, BlockRanges { ordinals: ordinals.collect(), bounds }));
+            Ok((output?, ranges))
         })?;
+        if let Some((key, ranges)) = cut {
+            self.block_cut = Some(key);
+            self.block_ranges = Some(ranges);
+        }
         result.load_s = self.max_load_seconds();
         Ok(result)
     }
@@ -1174,6 +1362,39 @@ impl UniversalMultiGpuEngine {
 pub fn sample_diffusion_gang_borrowed_f32(
     ranks: &mut [&mut dyn DiffusionModel],
     mode: MultiGpuDiffusionMode,
+    guider_template: &CFGGuider<'_>,
+    init_latent_f32: Vec<f32>,
+    init_secondary_f32: Vec<f32>,
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+    sigmas: &[f32],
+    pos_cond: &DiffusionConditioning,
+    neg_cond: Option<&DiffusionConditioning>,
+    window_layers: &[WindowPlanLayer],
+) -> Result<GuiderSampleResult> {
+    sample_gang(
+        ranks,
+        mode,
+        None,
+        guider_template,
+        init_latent_f32,
+        init_secondary_f32,
+        shape,
+        aud_t,
+        sigmas,
+        pos_cond,
+        neg_cond,
+        window_layers,
+    )
+}
+
+/// `sample_diffusion_gang_borrowed_f32`. `blocks` is what a weights split is asked to
+/// run and whom it tells; without it the split shares the blocks by room and tells no one.
+#[allow(clippy::too_many_arguments)]
+fn sample_gang(
+    ranks: &mut [&mut dyn DiffusionModel],
+    mode: MultiGpuDiffusionMode,
+    blocks: Option<BlockRun<'_>>,
     guider_template: &CFGGuider<'_>,
     init_latent_f32: Vec<f32>,
     init_secondary_f32: Vec<f32>,
@@ -1210,6 +1431,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
             *first,
             peers,
             mode,
+            blocks,
             guider_template,
             init_latent_f32,
             init_secondary_f32,

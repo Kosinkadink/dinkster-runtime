@@ -4398,6 +4398,64 @@ impl FluxEngine {
         self.streamer.set_block_window(window)
     }
 
+    /// `forward_device` of one tile over this engine's block window, as one stage of a
+    /// forward split over devices (`dinkster_nn::run_block_pipeline`): see
+    /// `forward_span_host_f32` for what a stage reads and returns. A stage that takes
+    /// hidden state reads neither `x_dev` nor the text, and only the last writes `out_dev`.
+    ///
+    /// # Safety
+    ///
+    /// As `forward_device`: the pointers name memory of this engine's backend that is
+    /// valid for the shapes given.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_span_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        y_bf16_dev: *const c_void,
+        guidance_host: Option<&[f32]>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        span: BlockSpan<'_>,
+    ) -> Result<()> {
+        if !self.window_layers.is_empty() {
+            bail!("a forward over a span of blocks does not support context windows");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            y_bf16_dev,
+            guidance_host,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+            None,
+            span,
+        )
+    }
+
+    /// Device memory this engine's blocks can take on its device as the device is now.
+    /// See `BlockStreamer::block_room_bytes`.
+    pub fn block_room_bytes(&self) -> usize {
+        self.streamer.block_room_bytes()
+    }
+
     /// The backend this engine's weights and passes are on.
     pub fn backend(&self) -> &Arc<CudaBackend> {
         &self.backend
@@ -5442,6 +5500,9 @@ impl FluxMultiGpuEngine {
                 Ok(vp)
             }
             MultiGpuDiffusionMode::Ring { .. } => bail!("Flux does not support ring attention"),
+            MultiGpuDiffusionMode::Blocks => {
+                bail!("This Flux engine does not split weights; sample through the universal engine")
+            }
             MultiGpuDiffusionMode::Auto => unreachable!(),
         }
     }

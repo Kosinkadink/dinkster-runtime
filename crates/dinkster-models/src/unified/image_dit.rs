@@ -175,9 +175,113 @@ impl ManagedResources for UnifiedFluxModel {
     }
 }
 
+impl UnifiedFluxModel {
+    /// One stage's part of a prediction split over devices by blocks: `forward_raw_host_f32`
+    /// without controls, over this model's block window.
+    fn span_velocity(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        let lanes = (shape.b * shape.f).max(1);
+        let out_elems = lanes * self.engine.out_channels() * shape.h * shape.w;
+        let last = span.is_last();
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let guidance = cond.guidance.map(|g| [g]);
+        let timesteps = vec![sigma; shape.b.max(1)];
+        unsafe {
+            self.engine.forward_span_device(
+                x_ptr,
+                DType::F32,
+                &timesteps,
+                ctx_ptr,
+                cond.s_txt,
+                y_ptr,
+                guidance.as_ref().map(|g| g.as_slice()),
+                out_ptr,
+                DType::F32,
+                lanes,
+                shape.h,
+                shape.w,
+                span,
+            )?;
+        }
+        if !last {
+            return Ok(None);
+        }
+        self.host_io.finish(&self.backend, out_elems).map(Some)
+    }
+}
+
+impl BlockStage for UnifiedFluxModel {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        (!self.control_slots.is_empty()).then_some(BlockSplitRefused::Controls)
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.engine.block_device_bytes()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.engine.block_window()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        self.engine.set_block_window(window)
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.engine.block_room_bytes()
+    }
+}
+
+struct FluxBlockRanks<'a> {
+    models: Vec<&'a mut UnifiedFluxModel>,
+    shape: DiffusionTensorShape,
+}
+
+impl BlockRanks for FluxBlockRanks<'_> {
+    fn stages(&self) -> usize {
+        self.models.len()
+    }
+    fn model(&mut self, stage: usize) -> &mut dyn DiffusionModel {
+        &mut *self.models[stage]
+    }
+    fn forward(
+        &mut self,
+        stage: usize,
+        primary: &[f32],
+        _secondary: &[f32],
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let out = self.models[stage].span_velocity(primary, self.shape, sigma, cond, span)?;
+        Ok(out.map(|image| (image, Vec::new())))
+    }
+    fn idle(&mut self, stage: usize) {
+        DiffusionModel::leave_workspace_idle(&mut *self.models[stage]);
+    }
+}
+
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
+    }
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        // Only Flux.1 has been run over a span of blocks.
+        match self.kind.splits_blocks() {
+            true => Some(self),
+            false => None,
+        }
+    }
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        Ok(Box::new(FluxBlockRanks { models: block_split::ranks_of_one_family(self, peers)?, shape }))
     }
     fn media_descriptor(&self) -> FamilyMediaDescriptor {
         FamilyMediaDescriptor::flux_mmdit()

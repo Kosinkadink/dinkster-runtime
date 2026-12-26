@@ -2135,6 +2135,88 @@ impl ManagedResources for UnifiedMiniMaxH3Model {
     }
 }
 
+impl BlockStage for UnifiedMiniMaxH3Model {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        if !self.fun_slots.is_empty() {
+            Some(BlockSplitRefused::Controls)
+        } else if !self.window_layers.is_empty() {
+            Some(BlockSplitRefused::Windows)
+        } else if !self.refiner_hooks.is_empty() {
+            // `load_static_loras` merges adapters into the weights as they arrive.
+            Some(BlockSplitRefused::MergedAdapters)
+        } else {
+            None
+        }
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.engine.block_device_bytes()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.engine.block_window()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        self.engine.set_block_window(window)
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.engine.block_room_bytes()
+    }
+}
+
+/// MiniMax-H3 ranks as the stages of a weights split. A stage's forward runs on a
+/// context of its own, beside the scratch its model keeps for a whole forward.
+struct H3BlockRanks<'a> {
+    models: Vec<&'a mut UnifiedMiniMaxH3Model>,
+    contexts: Vec<dinkster_nn::ExecutionContext>,
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+}
+
+impl BlockRanks for H3BlockRanks<'_> {
+    fn stages(&self) -> usize {
+        self.models.len()
+    }
+    fn model(&mut self, stage: usize) -> &mut dyn DiffusionModel {
+        &mut *self.models[stage]
+    }
+    fn forward(
+        &mut self,
+        stage: usize,
+        video: &[f32],
+        audio: &[f32],
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        // Refined text is kept with the prompt for the first rank, as when it runs alone.
+        self.models[0].backend.bind_thread();
+        let (text, tags, h3, attn) = self.models[0].resolve_refined_text_and_tags(cond)?;
+        let (shape, aud_t) = (self.shape, if audio.is_empty() { 0 } else { self.aud_t });
+        let model = &mut *self.models[stage];
+        model.backend.bind_thread();
+        let ctx = &mut self.contexts[stage];
+        model.engine.with_adapter_hooks_placed(|engine| {
+            engine.forward_span_velocity_with_context(
+                ctx,
+                &text,
+                &tags,
+                video,
+                if aud_t > 0 { audio } else { &[] },
+                shape.f,
+                shape.h,
+                shape.w,
+                aud_t,
+                sigma,
+                h3,
+                &attn,
+                span,
+            )
+        })
+    }
+    fn idle(&mut self, stage: usize) {
+        self.contexts[stage].leave_workspace_idle();
+    }
+}
+
 impl DiffusionModel for UnifiedMiniMaxH3Model {
     fn load_static_loras(&mut self, mut hooks: Vec<AdapterHookSpec>) -> Result<()> {
         self.engine.set_static_lora_merge(
@@ -2162,6 +2244,35 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             return None;
         }
         self.engine.replica_source()
+    }
+
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        Some(self)
+    }
+
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        if shape.b != 1 || shape.c != 24 {
+            bail!("Invalid MiniMax-H3 input shape for a weights split");
+        }
+        let mut models = block_split::ranks_of_one_family(self, peers)?;
+        let image = models[0].engine.is_image_model();
+        if models.iter().any(|rank| rank.engine.is_image_model() != image) {
+            bail!("The ranks of a MiniMax-H3 weights split must be the same model");
+        }
+        let mut contexts = Vec::with_capacity(models.len());
+        for model in models.iter_mut() {
+            model.backend.bind_thread();
+            // No control runs under a block window: none stays set from an earlier sample.
+            model.engine.clear_control_hooks();
+            contexts.push(dinkster_nn::ExecutionContext::from_backend(&model.backend));
+        }
+        let aud_t = if image { 0 } else { aud_t };
+        Ok(Box::new(H3BlockRanks { models, contexts, shape, aud_t }))
     }
 
     fn sequence_velocity<'a>(

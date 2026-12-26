@@ -114,6 +114,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
     status(dinkster_hal::with_cancel_probe(
         cancelled,
         || -> Result<()> {
+            crate::sampling::forget_weight_ranges();
             let h = handle.as_mut().context("Null diffusion handle")?;
             let granted = crate::sampling::granted_ranks(ranks, rank_count)?;
             let name = cstr_to_str(sampler)?;
@@ -233,6 +234,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
                     *dst = z * std + mean;
                 }
             }
+            crate::sampling::keep_weight_ranges(handle, call.engine.block_ranges());
             Ok(())
         },
     ))

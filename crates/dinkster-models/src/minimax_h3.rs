@@ -5644,6 +5644,12 @@ impl MiniMaxH3Model {
         self.streamer.block_device_bytes()
     }
 
+    /// Device memory this model's blocks can take on its device as the device is now.
+    /// See `BlockStreamer::block_room_bytes`.
+    pub fn block_room_bytes(&self) -> usize {
+        self.streamer.block_room_bytes()
+    }
+
     /// `forward_raw_velocity_with_context` over this model's block window, as one stage of
     /// a forward split over devices (`dinkster_nn::run_block_pipeline`). The first stage
     /// embeds the inputs; a later one takes the `[seq_len, HIDDEN_SIZE]` hidden state from
