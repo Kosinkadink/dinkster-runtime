@@ -189,10 +189,7 @@ impl SafetensorsFile {
                 addr: self.mmap.as_ptr() as usize,
                 used: std::sync::Arc::clone(&mapping_use),
                 #[cfg(windows)]
-                file: std::sync::Arc::new(WindowsReader {
-                    mapped: file,
-                    readers: std::sync::OnceLock::new(),
-                }),
+                file: std::sync::Arc::new(WindowsReader::new(file)),
             });
             drop(open);
             self.mapping_use = Some(mapping_use);
@@ -2309,8 +2306,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A checkpoint is read from the file that was mapped, through the file objects
-    /// opened for concurrent reads as through the mapped one, also once its path names
+    /// A checkpoint is read from the file that was mapped, through the file object
+    /// opened for overlapped reads as through the mapped one, also once its path names
     /// another file.
     #[test]
     #[cfg(windows)]
@@ -2329,7 +2326,8 @@ mod tests {
         std::fs::rename(&path, &moved).unwrap();
         write(&other);
         let source = archive.bytes("w").unwrap();
-        // All but a byte of the tensor is read by several file objects, a mebibyte by one.
+        // All but a byte of the tensor is read in overlapped requests, a mebibyte in one
+        // request of the mapped file object.
         for range in [1..data.len(), 7..(1 << 20) + 7] {
             let mut dst = vec![0; range.len()];
             assert!(read_mapped_bytes_direct(&mut dst, &source[range.clone()]));
@@ -2339,6 +2337,124 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&moved).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A range read from the file object opened for overlapped reads holds the file's
+    /// bytes up to the file's last byte, in a range of whole requests and in one that ends
+    /// in part of a request. A range that runs past the end of the file fails, whether
+    /// the file ends inside a request or where one begins. The file objects opened for
+    /// concurrent reads, which a file that cannot be opened for overlapped reads is read
+    /// through, give the same.
+    #[test]
+    #[cfg(windows)]
+    fn overlapped_checkpoint_reads_are_exact_and_end_with_the_file() {
+        const MIB: usize = 1 << 20;
+        let path = std::env::temp_dir().join(format!("dk_overlapped_{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..20 * MIB + 4099).map(|i| ((i * 13 + i / 4093) % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let reader = WindowsReader::new(File::open(&path).unwrap());
+        assert!(reader.overlapped().is_some());
+        let whole = |offset: usize, len: usize, read: &dyn Fn(&mut [u8], usize) -> bool| {
+            let mut dst = vec![0xa5u8; len];
+            (read(&mut dst, offset), data.get(offset..offset + len) == Some(&dst[..]))
+        };
+        let overlapped = |dst: &mut [u8], offset: usize| reader.read(dst, offset);
+        let lanes = |dst: &mut [u8], offset: usize| reader.read_in_lanes(dst, offset);
+        for read in [&overlapped as &dyn Fn(&mut [u8], usize) -> bool, &lanes] {
+            assert_eq!(whole(4099, 16 * MIB, read), (true, true));
+            assert_eq!(whole(3, 9 * MIB + 7, read), (true, true));
+            assert_eq!(whole(data.len() - 8 * MIB, 8 * MIB, read), (true, true));
+            assert_eq!(whole(data.len() - 9 * MIB - 5, 9 * MIB + 5, read), (true, true));
+            // The file ends a byte before the range does, and 2 MiB before it does.
+            assert!(!whole(data.len() - 8 * MIB, 8 * MIB + 1, read).0);
+            assert!(!whole(data.len() - 8 * MIB, 10 * MIB, read).0);
+            assert!(!whole(data.len(), 8 * MIB, read).0);
+        }
+        // Ranges read at the same time each hold their own bytes.
+        [5..12 * MIB, 7 * MIB + 1..data.len(), 11 * MIB..19 * MIB + 3].into_par_iter().for_each(|range| {
+            let mut dst = vec![0; range.len()];
+            assert!(reader.read(&mut dst, range.start));
+            assert!(dst == data[range]);
+        });
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A range read in requests that are in flight together holds the file's bytes, at
+    /// offsets and lengths that divide unevenly. The requests are for consecutive 2 MiB
+    /// of the range and a last one for what remains, as many in flight at once as were
+    /// allowed, or as there are requests when those are fewer, and never more. A read that
+    /// delivers less than was asked is continued where it stopped. A request that fails,
+    /// or that runs out of file, fails the whole read, and is the last one started when
+    /// requests are made one at a time.
+    #[test]
+    fn a_range_is_read_in_consecutive_requests_of_two_mebibytes_several_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const MIB: usize = 1 << 20;
+        let file: Vec<u8> = (0..41 * MIB + 77).map(|i| ((i * 37 + i / 4099) % 253) as u8).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap();
+        // Reads `len` bytes from `offset` with `outstanding` requests allowed in flight, of
+        // a source that delivers at most `most` bytes for a request and fails the requests
+        // `fails` picks. Each request stays in flight until as many are as the read should
+        // have at once. Returns whether the read succeeded, whether it holds the file's
+        // bytes, the requests made, as (file offset, bytes asked), in the file's order,
+        // and the most that were in flight together.
+        let read = |offset: usize, len: usize, outstanding: usize, most: usize, fails: &(dyn Fn(usize) -> bool + Sync)| {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let (flying, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let together = outstanding.min(len.div_ceil(2 * MIB));
+            let mut dst = vec![0u8; len];
+            let done = pool.install(|| {
+                read_in_requests(&mut dst, offset, outstanding, |part, at| {
+                    let at = at as usize;
+                    asked.lock().unwrap().push((at, part.len()));
+                    peak.fetch_max(flying.fetch_add(1, SeqCst) + 1, SeqCst);
+                    let waited = std::time::Instant::now();
+                    while peak.load(SeqCst) < together && waited.elapsed().as_secs() < 10 {
+                        std::thread::yield_now();
+                    }
+                    flying.fetch_sub(1, SeqCst);
+                    if fails(at) {
+                        return Err(std::io::Error::other("the read failed"));
+                    }
+                    let n = part.len().min(most).min(file.len().saturating_sub(at));
+                    part[..n].copy_from_slice(&file[at..at + n]);
+                    Ok(n)
+                })
+            });
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            (done, done && file.get(offset..offset + len) == Some(&dst[..]), asked, peak.into_inner())
+        };
+        let never = |_: usize| false;
+
+        // 8 MiB and a byte are four requests and one for the byte, all in flight at once
+        // when eight may be, and two at a time when two may be.
+        let five: Vec<_> = (0..4).map(|i| (5 + i * 2 * MIB, 2 * MIB)).chain([(5 + 8 * MIB, 1)]).collect();
+        assert_eq!(read(5, 8 * MIB + 1, 8, usize::MAX, &never), (true, true, five.clone(), 5));
+        assert_eq!(read(5, 8 * MIB + 1, 2, usize::MAX, &never), (true, true, five, 2));
+        // Forty mebibytes are twenty requests, eight in flight at once, up to the file's
+        // last byte.
+        let end = file.len() - 40 * MIB;
+        let twenty: Vec<_> = (0..20).map(|i| (end + i * 2 * MIB, 2 * MIB)).collect();
+        assert_eq!(read(end, 40 * MIB, 8, usize::MAX, &never), (true, true, twenty, 8));
+        // A range shorter than a request is one request.
+        assert_eq!(read(4097, 123, 8, usize::MAX, &never), (true, true, vec![(4097, 123)], 1));
+
+        // A source that delivers part of what is asked is asked for the rest from where it
+        // stopped, and never for more than 2 MiB.
+        let (done, right, asked, peak) = read(3, 10 * MIB - 3, 8, MIB - 3, &never);
+        assert!(done && right && peak == 5);
+        assert!(asked.len() > 10 && asked.iter().all(|&(_, bytes)| bytes <= 2 * MIB));
+        // The third of six requests fails: with one request at a time no fourth is made.
+        let third = |at: usize| at == 3 + 4 * MIB;
+        let (done, _, asked, peak) = read(3, 12 * MIB, 1, usize::MAX, &third);
+        assert!(!done && peak == 1);
+        assert_eq!(asked, (0..3).map(|i| (3 + i * 2 * MIB, 2 * MIB)).collect::<Vec<_>>());
+        assert!(!read(3, 12 * MIB, 8, usize::MAX, &third).0);
+        // The file ends before the range does: inside a request, and where one begins.
+        assert!(!read(file.len() - 9 * MIB, 9 * MIB + 1, 8, usize::MAX, &never).0);
+        assert!(!read(file.len() - 8 * MIB, 10 * MIB, 8, usize::MAX, &never).0);
     }
 
     /// A range read through several file objects at once holds the file's bytes, at
@@ -2850,36 +2966,81 @@ struct OpenMapping {
 struct WindowsReader {
     mapped: File,
     readers: std::sync::OnceLock<Vec<File>>,
+    /// The mapped file opened once more for overlapped reads, `None` when it could not be.
+    /// Never read through `File`: a synchronous read of this object returns before the
+    /// request completes.
+    overlapped: std::sync::OnceLock<Option<std::os::windows::io::OwnedHandle>>,
 }
 
 #[cfg(windows)]
 impl WindowsReader {
+    fn new(mapped: File) -> Self {
+        WindowsReader {
+            mapped,
+            readers: std::sync::OnceLock::new(),
+            overlapped: std::sync::OnceLock::new(),
+        }
+    }
+
     fn read(&self, dst: &mut [u8], offset: usize) -> bool {
         use std::os::windows::fs::FileExt;
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 
         if dst.len() < 8 << 20 {
             return fill_from(dst, offset, dst.len(), |part, at| self.mapped.seek_read(part, at));
         }
+        match self.overlapped() {
+            Some(file) => read_in_requests(dst, offset, OUTSTANDING_REQUESTS, |part, at| {
+                read_overlapped(file, part, at)
+            }),
+            None => self.read_in_lanes(dst, offset),
+        }
+    }
+
+    /// Opens the mapped object again, never its path, with the file flags given. The
+    /// mapping owns the input handle; a successful reopen returns a new handle that the
+    /// caller owns.
+    fn reopen(&self, flags: u32) -> Option<std::os::windows::io::RawHandle> {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+        }
+        const GENERIC_READ: u32 = 0x80000000;
+        const SHARE_READ_WRITE_DELETE: u32 = 1 | 2 | 4;
+        let handle = unsafe {
+            ReOpenFile(self.mapped.as_raw_handle(), GENERIC_READ, SHARE_READ_WRITE_DELETE, flags)
+        };
+        (handle != -1isize as RawHandle).then_some(handle)
+    }
+
+    /// The file object for overlapped reads. Requests on it are not queued behind one
+    /// another as on a synchronous file object, so one object carries all of them.
+    fn overlapped(&self) -> Option<&std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+        const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+        self.overlapped
+            .get_or_init(|| {
+                self.reopen(FILE_FLAG_OVERLAPPED)
+                    .map(|handle| unsafe { OwnedHandle::from_raw_handle(handle) })
+            })
+            .as_ref()
+    }
+
+    /// Reads through the mapped file object and up to three synchronous ones more, for a
+    /// file that could not be opened for overlapped reads.
+    fn read_in_lanes(&self, dst: &mut [u8], offset: usize) -> bool {
+        use std::os::windows::fs::FileExt;
+        use std::os::windows::io::FromRawHandle;
+
         // Duplicated handles share a synchronous file object's I/O queue. Reopen the
-        // mapped object, never its path, so disjoint ranges can be in flight together.
+        // mapped object so disjoint ranges can be in flight together.
         let readers = self.readers.get_or_init(|| {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
-            }
-            const GENERIC_READ: u32 = 0x80000000;
-            const SHARE_READ_WRITE_DELETE: u32 = 1 | 2 | 4;
             let mut files = Vec::new();
             for _ in 0..3 {
-                // The mapping owns the input handle. Each successful reopen returns
-                // a new owned handle, closed by File when this mapping goes away.
-                let handle = unsafe {
-                    ReOpenFile(self.mapped.as_raw_handle(), GENERIC_READ, SHARE_READ_WRITE_DELETE, 0)
-                };
-                if handle == -1isize as RawHandle {
-                    break;
-                }
+                let Some(handle) = self.reopen(0) else { break };
+                // Closed by File when this mapping goes away.
                 files.push(unsafe { File::from_raw_handle(handle) });
             }
             files
@@ -2891,11 +3052,124 @@ impl WindowsReader {
     }
 }
 
-/// The most one request asks of a file object when several read a range together. Four
-/// file objects gave a higher rate on an NVMe disk in requests of this size than in one
-/// request each for a quarter of a tensor.
+/// Reads into `part` from byte `at` of `file`, a file object opened for overlapped reads,
+/// and returns once the request has completed, however it ends: until then the request
+/// writes to `part` and to the record of its state, which both live in this call.
+#[cfg(windows)]
+fn read_overlapped(
+    file: &std::os::windows::io::OwnedHandle,
+    part: &mut [u8],
+    at: u64,
+) -> std::io::Result<usize> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: RawHandle,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            security: *const std::ffi::c_void, manual_reset: i32, signaled: i32, name: *const u16,
+        ) -> RawHandle;
+        fn ReadFile(
+            file: RawHandle, buffer: *mut u8, bytes: u32, read: *mut u32, overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            file: RawHandle, overlapped: *mut Overlapped, read: *mut u32, wait: i32,
+        ) -> i32;
+    }
+    const ERROR_IO_PENDING: i32 = 997;
+    const STATUS_PENDING: usize = 0x103;
+
+    // Each request waits on an event of its own: the file object is signaled when any of
+    // the requests on it completes.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut request = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: at as u32,
+        offset_high: (at >> 32) as u32,
+        event: event.as_raw_handle(),
+    };
+    // The system writes the request's state through this pointer until it completes.
+    let request = std::ptr::addr_of_mut!(request);
+    let file = file.as_raw_handle();
+    let ask = part.len().min(0x7fff_f000) as u32;
+    let mut read = 0u32;
+    if unsafe { ReadFile(file, part.as_mut_ptr(), ask, &mut read, request) } != 0 {
+        return Ok(read as usize);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_IO_PENDING) {
+        // The request was not started, as at the end of the file.
+        return Err(error);
+    }
+    loop {
+        if unsafe { GetOverlappedResult(file, request, &mut read, 1) } != 0 {
+            return Ok(read as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        if unsafe { std::ptr::addr_of!((*request).internal).read_volatile() } != STATUS_PENDING {
+            return Err(error);
+        }
+        // The wait failed, not the request, which is still in flight.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The most one request asks of a file object when several requests read a range
+/// together. Four file objects gave a higher rate on an NVMe disk in requests of this size
+/// than in one request each for a quarter of a tensor.
 #[cfg(any(windows, test))]
 const LANE_REQUEST: usize = 2 << 20;
+
+/// The requests of one range that are in flight together on the file object opened for
+/// overlapped reads.
+#[cfg(windows)]
+const OUTSTANDING_REQUESTS: usize = 8;
+
+/// Fills `dst` with the bytes from `offset` on of the file `read_at` reads, in requests
+/// for consecutive `LANE_REQUEST` bytes of the range and a last one for what remains, up
+/// to `outstanding` of them in flight at once. Requests are started in the order of the
+/// file. False when a read fails or the file ends first: a reader that sees the failure
+/// starts no further request. Every request in flight completes before this returns, as
+/// it does when a read panics.
+#[cfg(any(windows, test))]
+fn read_in_requests(
+    dst: &mut [u8],
+    offset: usize,
+    outstanding: usize,
+    read_at: impl Fn(&mut [u8], u64) -> std::io::Result<usize> + Sync,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let failed = AtomicBool::new(false);
+    let readers = outstanding.min(dst.len().div_ceil(LANE_REQUEST));
+    let requests = std::sync::Mutex::new(dst.chunks_mut(LANE_REQUEST).enumerate());
+    rayon::scope(|scope| {
+        for _ in 0..readers {
+            scope.spawn(|_| loop {
+                if failed.load(Relaxed) {
+                    break;
+                }
+                let Some((index, part)) = requests.lock().unwrap().next() else { break };
+                if !fill_from(part, offset + index * LANE_REQUEST, LANE_REQUEST, &read_at) {
+                    failed.store(true, Relaxed);
+                }
+            });
+        }
+    });
+    !failed.into_inner()
+}
 
 /// Fills `dst` with the bytes from `offset` on of the file `read_at` reads, in requests
 /// of at most `request` bytes. False when a read fails or the file ends first.
