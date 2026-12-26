@@ -25,7 +25,7 @@ use dinkster_nn::{par_copy_bytes, BlobSink, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -634,8 +634,19 @@ impl GpuCausalCacheSlot {
     }
 }
 
+/// The encoder's weights, which only an encode reads: the checkpoint's `conv1` and its
+/// encoder as one block of their own.
+struct WanEncoderWeights {
+    weights: BlockStreamer,
+    weight_bytes: usize,
+    conv1: CausalConv3dSpec, // [2 * z_dim, 2 * z_dim, 1, 1, 1]
+    spec: WanEncoderSpec,
+}
+
 pub struct WanVaeEngine {
     backend: Arc<CudaBackend>,
+    ckpt_path: PathBuf,
+    /// The decoder's weights, `conv2` and the decoder: all that a decode reads.
     weights: BlockStreamer,
     weight_bytes: usize,
 
@@ -645,10 +656,11 @@ pub struct WanVaeEngine {
     patch_size: usize,
     spatial_upscale_factor: usize,
 
-    conv1: CausalConv3dSpec, // [2 * z_dim, 2 * z_dim, 1, 1, 1]
     conv2: CausalConv3dSpec, // [z_dim, z_dim, 1, 1, 1]
     decoder: WanDecoderSpec,
-    encoder: Option<WanEncoderSpec>,
+    /// Loaded by the first encode, so a handle that only decodes holds no encoder weight
+    /// on the host or the device.
+    encoder: Option<WanEncoderWeights>,
 
     scratch: ManagedWorkspace,
     /// The causal caches of the last encode or decode, which hold memory only while one
@@ -674,7 +686,7 @@ impl WanVaeEngine {
     ) -> Result<(usize, usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let mut layout = WindowBlobSink::measure();
-        let (_, _, decoder, _) = Self::pack(&st, &mut layout)?;
+        let (_, decoder) = Self::pack_decoder(&st, &mut layout)?;
         let (_, patch_size, upscale) = decoder.geometry();
         let channels = decoder.head_conv.c_out / (patch_size * patch_size);
         let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * t_lat.saturating_sub(1) };
@@ -693,18 +705,18 @@ impl WanVaeEngine {
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let mut layout = WindowBlobSink::measure();
-        Self::pack(st, &mut layout)?;
-        let ((conv1, conv2, decoder, encoder), weights, weight_bytes) =
-            BlockStreamer::build_checkpoint_block(
-                backend,
-                st,
-                "wan_vae.weights",
-                layout,
-                |st, writer| Self::pack(st, writer),
-            )?;
+        Self::pack_decoder(st, &mut layout)?;
+        let ((conv2, decoder), weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+            backend,
+            st,
+            "wan_vae.decoder",
+            layout,
+            |st, writer| Self::pack_decoder(st, writer),
+        )?;
         let (is_wan22, patch_size, spatial_upscale_factor) = decoder.geometry();
         Ok(Self {
             backend: Arc::clone(backend),
+            ckpt_path: st.path().to_path_buf(),
             weights,
             weight_bytes,
             is_wan22,
@@ -712,24 +724,16 @@ impl WanVaeEngine {
             image_channels: decoder.head_conv.c_out / (patch_size * patch_size),
             patch_size,
             spatial_upscale_factor,
-            conv1,
             conv2,
             decoder,
-            encoder,
+            encoder: None,
             scratch: ManagedWorkspace::new(backend),
             caches: Vec::new(),
         })
     }
 
-    fn pack(
-        st: &SafetensorsFile,
-        builder: &mut impl BlobSink,
-    ) -> Result<(
-        CausalConv3dSpec,
-        CausalConv3dSpec,
-        WanDecoderSpec,
-        Option<WanEncoderSpec>,
-    )> {
+    /// The prefix of the checkpoint's VAE keys and whether they are a Wan 2.2 VAE's.
+    fn key_layout(st: &SafetensorsFile) -> Result<(&'static str, bool)> {
         let pfx = if st.contains("decoder.conv1.weight") {
             ""
         } else if st.contains("vae.decoder.conv1.weight") {
@@ -737,12 +741,17 @@ impl WanVaeEngine {
         } else {
             bail!("Checkpoint does not match Wan 2.1 / 2.2 3D VAE (missing decoder.conv1.weight)")
         };
-
         let is_wan22 = st.contains(&format!(
             "{pfx}decoder.upsamples.0.upsamples.0.residual.2.weight"
         ));
+        Ok((pfx, is_wan22))
+    }
 
-        let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), builder)?;
+    fn pack_decoder(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(CausalConv3dSpec, WanDecoderSpec)> {
+        let (pfx, is_wan22) = Self::key_layout(st)?;
         let conv2 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv2"), builder)?;
 
         // Pack Decoder
@@ -847,9 +856,19 @@ impl WanVaeEngine {
             max_channels: dec_max_ch,
             num_cache_slots: dec_cache_slots + 4,
         };
+        Ok((conv2, decoder))
+    }
 
-        // Pack Optional Encoder
-        let encoder = if st.contains(&format!("{pfx}encoder.conv1.weight")) {
+    fn pack_encoder(
+        st: &SafetensorsFile,
+        builder: &mut impl BlobSink,
+    ) -> Result<(CausalConv3dSpec, WanEncoderSpec)> {
+        let (pfx, is_wan22) = Self::key_layout(st)?;
+        if !st.contains(&format!("{pfx}encoder.conv1.weight")) {
+            bail!("WanVAE checkpoint does not include encoder weights");
+        }
+        let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), builder)?;
+        {
             let enc_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.conv1"), builder)?;
             let mut enc_max_ch = enc_conv1.c_out;
             let mut enc_cache_slots = 1 + 2 + 2 + 1;
@@ -942,7 +961,7 @@ impl WanVaeEngine {
             let enc_head_conv =
                 pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.head.2"), builder)?;
 
-            Some(WanEncoderSpec {
+            Ok((conv1, WanEncoderSpec {
                 conv1: enc_conv1,
                 stages: enc_stages,
                 mid_res0: enc_mid_res0,
@@ -952,12 +971,28 @@ impl WanVaeEngine {
                 head_conv: enc_head_conv,
                 max_channels: enc_max_ch,
                 num_cache_slots: enc_cache_slots + 4,
-            })
-        } else {
-            None
-        };
+            }))
+        }
+    }
 
-        Ok((conv1, conv2, decoder, encoder))
+    /// Loads the encoder's weights when an encode first needs them.
+    fn encoder(&mut self) -> Result<&WanEncoderWeights> {
+        if self.encoder.is_none() {
+            let st = SafetensorsFile::open(&self.ckpt_path).with_context(|| {
+                format!("Failed to open WanVAE checkpoint {:?}", self.ckpt_path)
+            })?;
+            let mut layout = WindowBlobSink::measure();
+            Self::pack_encoder(&st, &mut layout)?;
+            let ((conv1, spec), weights, weight_bytes) = BlockStreamer::build_checkpoint_block(
+                &self.backend,
+                &st,
+                "wan_vae.encoder",
+                layout,
+                |st, writer| Self::pack_encoder(st, writer),
+            )?;
+            self.encoder = Some(WanEncoderWeights { weights, weight_bytes, conv1, spec });
+        }
+        Ok(self.encoder.as_ref().unwrap())
     }
 
     pub fn is_wan22(&self) -> bool {
@@ -982,13 +1017,15 @@ impl WanVaeEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights.mapped_vmm_bytes()
+            + self.encoder.as_ref().map_or(0, |encoder| encoder.weights.mapped_vmm_bytes())
             + self.scratch.mapped_bytes()
             + self.caches.iter().map(|slot| slot.memory.mapped_bytes()).sum::<usize>()
     }
 
     /// The host copies of the checkpoint this engine reads its weights from.
     pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.weights.host_weight_owners().map(|host| host as Arc<_>).collect()
+        let encoder = self.encoder.iter().flat_map(|encoder| encoder.weights.host_weight_owners());
+        self.weights.host_weight_owners().chain(encoder).map(|host| host as Arc<_>).collect()
     }
 
     /// Starts `count` empty causal caches for one encode or decode.
@@ -2821,11 +2858,10 @@ impl WanVaeEngine {
         h_vid: usize,
         w_vid: usize,
     ) -> Result<()> {
-        let enc = self
-            .encoder
-            .as_ref()
-            .context("WanVAE checkpoint does not include encoder weights")?
-            .clone();
+        let (enc, enc_conv1) = {
+            let encoder = self.encoder()?;
+            (encoder.spec.clone(), encoder.conv1.clone())
+        };
         let p = self.patch_size;
         let sp_up = self.spatial_upscale_factor;
         if h_vid % (sp_up * p) != 0 || w_vid % (sp_up * p) != 0 {
@@ -2929,7 +2965,7 @@ impl WanVaeEngine {
         cur += align(IM2COL_TILE_CAP_BYTES);
 
         // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let weights = self.weights.hold_all()?;
+        let weights = self.encoder.as_ref().unwrap().weights.hold_all()?;
         self.scratch.fit(cur)?;
         let s_base = self.scratch.ptr_offset(0) as *mut u8;
         let w_base = weights[0] as *const u8;
@@ -3254,7 +3290,7 @@ impl WanVaeEngine {
             // `mu, log_var = self.conv1(out).chunk(2, dim=1)` -> extract `mu` (`0..z_dim`)
             CausalConv3dSpec::exec_causal_conv3d_raw(
                 &self.backend,
-                &self.conv1,
+                &enc_conv1,
                 w_base,
                 s_base.add(off_enc_out) as *const c_void,
                 t_lat,
@@ -3492,7 +3528,7 @@ impl WanVaeEngine {
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         ExactFootprint::new(
             "wan_vae",
-            self.weight_bytes,
+            self.weight_bytes + self.encoder.as_ref().map_or(0, |encoder| encoder.weight_bytes),
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -3506,6 +3542,7 @@ impl ParkableStage for WanVaeEngine {
 
     fn is_parked(&self) -> bool {
         self.weights.is_parked()
+            && self.encoder.as_ref().is_none_or(|encoder| encoder.weights.is_parked())
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -3516,10 +3553,17 @@ impl ParkableStage for WanVaeEngine {
             freed += slot.memory.release()?;
         }
         freed += self.weights.park_to_pinned_host()?;
+        if let Some(encoder) = &mut self.encoder {
+            freed += encoder.weights.park_to_pinned_host()?;
+        }
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
-        self.weights.resume_from_pinned_host(headroom_bytes)
+        let mut resumed = self.weights.resume_from_pinned_host(headroom_bytes)?;
+        if let Some(encoder) = &mut self.encoder {
+            resumed += encoder.weights.resume_from_pinned_host(headroom_bytes)?;
+        }
+        Ok(resumed)
     }
 }
