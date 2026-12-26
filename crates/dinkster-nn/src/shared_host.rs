@@ -1065,6 +1065,12 @@ impl SharedHostWeights {
         slot.stays_in_file()
     }
 
+    /// Whether block `i` stays in its checkpoint while the device holds it whole, no host
+    /// copy of it being made.
+    pub(crate) fn stays_in_file(&self, i: usize) -> bool {
+        self.blocks[i].lock().unwrap().stays_in_file()
+    }
+
     /// Keeps what the pack of block `i` produced, out of `blob`, which holds the packed
     /// block, when the pool has room for it (`admits_produced`). With the checkpoint it
     /// packs the block again. The pool counts it as it counts a host copy.

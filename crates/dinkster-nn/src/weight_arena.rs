@@ -1244,19 +1244,31 @@ impl WeightArena {
     /// from the checkpoint through a staging buffer, one block after another: a request
     /// that was cancelled does not wait for the rest of them.
     ///
-    /// With a second staging buffer the next block is read while the device copies the
-    /// current one, both buffers page-locked so that the copy is the device's own work: read
-    /// into one buffer and copied from there once the read has returned, 6.2 GiB of a text
-    /// encoder took 0.56 s to read from the file cache and 0.62 s to copy. The two buffers
-    /// are made while the pool has room for a second with nothing giving way, and are
-    /// dropped once the device has read the last block. Without that room, and on Windows,
-    /// each block is read into the arena's staging buffer once the one before it has been
-    /// copied.
+    /// Blocks of which no copy stays on the host are read through two staging buffers:
+    /// the next block is read while the device copies the current one, both buffers
+    /// page-locked so that the copy is the device's own work. Read into one pageable
+    /// buffer and copied from there once the read had returned, 6.2 GiB of a text encoder
+    /// took 0.56 s to read from the file cache and 0.62 s to copy. The two buffers are
+    /// made while the pool has room for a second with nothing giving way, and are dropped
+    /// once the device has read the last block. Without that room, on Windows, and when
+    /// a block may leave its buffer on the host as its copy, each block is read into the
+    /// arena's staging buffer once the one before it has been copied.
     fn load_staged(&self, grown: &[(usize, usize, usize)]) -> Result<()> {
         let stream = self.backend.dma_stream();
+        let reads: Vec<(usize, usize, usize, Keep)> = grown
+            .iter()
+            .map(|&(i, from, to)| {
+                let to = to.min(self.dev[i].1);
+                (i, from, to, self.staged_keep(i, to))
+            })
+            .collect();
+        let leaves_no_copy = |&(i, _, _, keep): &(usize, usize, usize, Keep)| {
+            keep == Keep::Nothing || (keep == Keep::Resident && self.host.stays_in_file(i))
+        };
         let largest = grown.iter().map(|&(i, ..)| self.dev[i].1).max().unwrap_or(0);
         if cfg!(windows)
             || grown.len() < 2
+            || !reads.iter().all(leaves_no_copy)
             || HostRamPool::global().optional_room_bytes() < largest
         {
             for &(i, from, to) in grown {
@@ -1265,17 +1277,11 @@ impl WeightArena {
             }
             return Ok(());
         }
+        self.backend.check_cancelled()?;
         // What the arena's own staging buffer holds is not asked for by these loads.
         self.staged.lock().unwrap().take();
         let caches = [StagingCache::default(), StagingCache::default()];
         let (host, backend) = (&*self.host, &self.backend);
-        let reads: Vec<(usize, usize, usize, Keep)> = grown
-            .iter()
-            .map(|&(i, from, to)| {
-                let to = to.min(self.dev[i].1);
-                (i, from, to, self.staged_keep(i, to))
-            })
-            .collect();
         let read = |k: usize| {
             let (i, from, to, keep) = reads[k];
             // A buffer is mapped and page-locked by the driver of the device its thread is on.
