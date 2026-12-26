@@ -291,6 +291,10 @@ pub(crate) struct WeightArena {
     prefix: Vec<usize>,
     /// Ring pages each block's tail takes.
     tail_pages: Vec<usize>,
+    /// The blocks `start..end` this device runs when the model's other blocks run on
+    /// another device. Those blocks are resident whole or the placement is refused
+    /// (`BlockWindowDoesNotFit`); the others hold no device memory and are never streamed.
+    window: Option<(usize, usize)>,
     /// Shared `1x` portable host copy across multi-GPU ranks and concurrent handles, with
     /// Two-Tier `HostRamPool` pin-unregistration and `EvictedToDisk` reload.
     host: Arc<SharedHostWeights>,
@@ -621,6 +625,7 @@ impl WeightArena {
             ring_pos: vec![0; n],
             prefix: vec![0; n],
             tail_pages: vec![0; n],
+            window: None,
             streamed: Vec::new(),
             stream_idx: vec![0; n],
             caps: aligned_caps.to_vec(),
@@ -663,9 +668,84 @@ impl WeightArena {
         self.arena_id
     }
 
+    /// Device memory that holds every block this device runs whole.
     #[inline]
     pub(crate) fn total_bytes(&self) -> usize {
-        self.caps.iter().sum()
+        let (start, end) = self.window.unwrap_or((0, self.caps.len()));
+        self.caps[start..end].iter().sum()
+    }
+
+    #[inline]
+    pub(crate) fn window(&self) -> Option<(usize, usize)> {
+        self.window
+    }
+
+    /// Whether adapters are merged into these weights, on the device or in the host copy.
+    fn has_merged_adapters(&self) -> bool {
+        self.static_lora.as_ref().is_some_and(|c| {
+            c.has_on_arrival()
+                || c.has_merged_host_dirty()
+                || c.merged_host_source().is_some()
+                || c.restore_pending
+        })
+    }
+
+    /// Whether this device runs block `i`.
+    #[inline]
+    fn in_window(&self, i: usize) -> bool {
+        self.window.is_none_or(|(start, end)| start <= i && i < end)
+    }
+
+    /// Device memory each block takes when resident whole.
+    pub(crate) fn block_caps(&self) -> &[usize] {
+        &self.caps
+    }
+
+    /// The address of a block that is on the device whole, when there is one.
+    pub(crate) fn any_resident_ptr(&self) -> Option<*const c_void> {
+        let (start, end) = self.window.unwrap_or((0, self.dev.len()));
+        (start..end).find(|&i| self.is_resident(i)).map(|i| self.block_ptr(i))
+    }
+
+    /// Limits the arena to blocks `start..end`, or lifts the limit with `None`. A placed
+    /// arena moves within the memory it holds and the device has free: what leaves is
+    /// unmapped, what joins is read from the host copy, and what stays is not read again.
+    /// When that memory cannot run the new blocks the arena is parked instead, so that the
+    /// next pass places them with whatever other holders give up, and fails with
+    /// `BlockWindowDoesNotFit` when a window still does not fit. No device work may be
+    /// queued against the arena.
+    pub(crate) fn set_window(&mut self, window: Option<(usize, usize)>) -> Result<()> {
+        if self.window == window {
+            return Ok(());
+        }
+        if let Some((start, end)) = window {
+            if start >= end || end > self.dev.len() {
+                bail!(
+                    "block window {start}..{end} is not a range of this model's {} blocks",
+                    self.dev.len()
+                );
+            }
+        }
+        if self.busy || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            bail!("the block window cannot change while a pass or a holder of block addresses uses the weights");
+        }
+        if window.is_some() && self.has_merged_adapters() {
+            // Merged adapters are tracked per site of every block; a window has not been
+            // taught which of them left the device.
+            bail!("a block window is not supported on weights with merged adapters");
+        }
+        self.window = window;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.parked {
+            return Ok(());
+        }
+        let avail = self.held_bytes() + self.backend.free_device_bytes();
+        if self.can_run_in(avail) {
+            // A placement that stops leaves the arena parked, which the next pass resumes.
+            self.refit(avail.min(self.total_bytes()))?;
+            return self.backend.sync_dma();
+        }
+        self.park_for(SaveReason::ParkForOwnPass).map(drop)
     }
 
     #[inline]
@@ -701,7 +781,11 @@ impl WeightArena {
 
     #[inline]
     pub(crate) fn is_resident(&self, i: usize) -> bool {
-        !self.parked && self.by_op.is_none() && self.tail_pages[i] == 0 && !self.restore_pending()
+        !self.parked
+            && self.by_op.is_none()
+            && self.tail_pages[i] == 0
+            && self.in_window(i)
+            && !self.restore_pending()
     }
 
     // Resident pointer users can bypass begin_pass, where interrupted writes are repaired.
@@ -727,11 +811,17 @@ impl WeightArena {
     /// tail of fewer pages than the block has whole ends at the block's end; a block
     /// streamed whole starts its tail at the block's start.
     fn prefix_for(&self, i: usize, tail_pages: usize) -> usize {
+        if !self.in_window(i) {
+            return 0;
+        }
         self.caps[i].saturating_sub(tail_pages * self.page)
     }
 
     /// The ring pages block `i`'s tail takes beside what the device holds of the block now.
     fn tail_beside_held(&self, i: usize) -> usize {
+        if !self.in_window(i) {
+            return 0;
+        }
         (self.caps[i] - self.prefix[i]).div_ceil(self.page)
     }
 
@@ -766,6 +856,23 @@ impl WeightArena {
     }
 
     fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
+        if let Some((start, end)) = self.window {
+            let needed_bytes = self.total_bytes();
+            if needed_bytes > avail_bytes {
+                return Err(crate::BlockWindowDoesNotFit {
+                    start,
+                    end,
+                    needed_bytes,
+                    available_bytes: avail_bytes,
+                }
+                .into());
+            }
+            return Ok(Plan {
+                tail_pages: vec![0; self.dev.len()],
+                ring_pages: 0,
+                by_op: false,
+            });
+        }
         let staged = self.stages_blocks();
         match self.plan_blocks(avail_bytes, whole_lookahead, staged) {
             // Keep checkpoint reads contiguous whenever a staged block fits.
@@ -904,6 +1011,9 @@ impl WeightArena {
     /// The plan that streams by operation in `avail_bytes`, when the pages that must stay
     /// resident and a ring for the largest operation fit.
     fn plan_by_op(&self, avail_bytes: usize) -> Option<Plan> {
+        if self.window.is_some() {
+            return None;
+        }
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
         let (kept, least_ring) = self.by_op_floor();
@@ -2661,6 +2771,9 @@ impl WeightArena {
     /// The least device memory the model runs in: a ring for the longest tail, with no
     /// lookahead, and what each block keeps resident beside it.
     pub(crate) fn min_bytes(&self) -> usize {
+        if self.window.is_some() {
+            return self.total_bytes();
+        }
         let n = self.dev.len();
         let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
         let resident: usize = (0..n)
@@ -2677,6 +2790,9 @@ impl WeightArena {
     /// device whole while it runs. Below it layers are read in row tiles, which takes
     /// scratch memory for their output.
     fn min_bytes_whole_ops(&self) -> usize {
+        if self.window.is_some() {
+            return self.total_bytes();
+        }
         let small = self.backend.vmm_granularity().max(1);
         let (kept, least_ring) = self.by_op_floor();
         if least_ring == 0 {

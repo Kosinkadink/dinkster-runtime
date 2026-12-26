@@ -1301,8 +1301,39 @@ pub fn current_guidance_graph_tag() -> u64 {
     current_guidance_perturbation().graph_tag()
 }
 
+std::thread_local! {
+    static TLS_BLOCK_WINDOW: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The blocks `start..end` that the block loops of a pass on this thread run, for a model
+/// whose other blocks run on another device. Every pass enters one, with `None` when it
+/// runs all its blocks, so that a pass begun inside another is not limited by the outer one.
+pub struct BlockWindowScope {
+    prev: Option<(usize, usize)>,
+}
+
+impl BlockWindowScope {
+    pub fn enter(window: Option<(usize, usize)>) -> Self {
+        Self { prev: TLS_BLOCK_WINDOW.with(|c| c.replace(window)) }
+    }
+}
+
+impl Drop for BlockWindowScope {
+    fn drop(&mut self) {
+        TLS_BLOCK_WINDOW.with(|c| c.set(self.prev));
+    }
+}
+
+/// Whether the pass on this thread leaves block `block_idx` out: guidance skips it, or it
+/// is outside the pass's block window.
 #[inline]
 pub fn is_block_skipped(block_idx: usize) -> bool {
+    if let Some((start, end)) = TLS_BLOCK_WINDOW.with(|c| c.get()) {
+        if block_idx < start || block_idx >= end {
+            return true;
+        }
+    }
     if block_idx >= 128 {
         return false;
     }

@@ -40,7 +40,8 @@ use dinkster_nn::{
         SequentialWarmupConfig, WindowPlanLayer,
     },
     computed_store::{ComputedPlan, ComputedRow, ComputedStore},
-    BlobBuilder, BlobSink, BlockStreamer, ExecutionContext, GpuLoraMerger, LinearScratch,
+    BlobBuilder, BlobSink, BlockSpan, BlockStreamer, CarriedBuf, ExecutionContext, GpuLoraMerger,
+    LinearScratch,
     LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
     WindowBlobSink,
 };
@@ -3024,7 +3025,7 @@ impl MiniMaxH3Model {
         self.streamer.factor_owner()
     }
 
-    pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
         let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.host_owner()];
         for host in self.streamer.host_weight_owners() {
             owners.push(host);
@@ -3482,7 +3483,7 @@ impl MiniMaxH3Model {
         self.a_patch_spec.is_none()
     }
 
-    pub(crate) fn sequence_capacity(
+    pub fn sequence_capacity(
         &self,
         cfg: Usp2dConfig,
         text_len: usize,
@@ -5585,6 +5586,80 @@ impl MiniMaxH3Model {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_span_velocity_with_context(
+            ctx,
+            refined_text_bf16,
+            token_tags,
+            video_x,
+            audio_carried,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            sigma,
+            cond,
+            attn_cfg,
+            BlockSpan::whole(),
+        )?
+        .context("a whole forward returned no prediction")
+    }
+
+    /// Limits the blocks this model places and runs on its device to `window`, for a
+    /// forward whose other blocks run on another device, or lifts the limit with `None`.
+    /// See `BlockStreamer::set_block_window`.
+    pub fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        if window.is_some() && !self.control_hooks.is_empty() {
+            bail!("a block window does not carry control residuals between devices; detach the controls or run the model on one device");
+        }
+        self.streamer.set_block_window(window)
+    }
+
+    /// The blocks this model is limited to, when it is.
+    pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.streamer.block_window()
+    }
+
+    /// Device memory each block takes when it is resident whole.
+    pub fn block_device_bytes(&self) -> Vec<usize> {
+        self.streamer.block_device_bytes()
+    }
+
+    /// `forward_raw_velocity_with_context` over this model's block window, as one stage of
+    /// a forward split over devices (`dinkster_nn::run_block_pipeline`). The first stage
+    /// embeds the inputs; a later one takes the `[seq_len, HIDDEN_SIZE]` hidden state from
+    /// `span.receive`. All but the last give theirs to `span.hand_on` and return `None`;
+    /// the last applies the final layer and returns the prediction. Every stage computes
+    /// its own step constants. With the default span and no window this is the whole
+    /// forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_span_velocity_with_context(
+        &self,
+        ctx: &mut ExecutionContext,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+        span: BlockSpan<'_>,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let BlockSpan { receive, hand_on } = span;
+        let window = self.streamer.block_window();
+        let (first_block, end_block) = window.as_ref().map_or((0, NUM_LAYERS), |w| (w.start, w.end));
+        if receive.is_none() != (first_block == 0) || hand_on.is_none() != (end_block == NUM_LAYERS)
+        {
+            bail!(
+                "a forward over blocks {first_block}..{end_block} of {NUM_LAYERS} must take hidden state exactly when it does not start at block 0 and hand it on exactly when it does not end at the last block"
+            );
+        }
+        if window.is_some() && !self.control_hooks.is_empty() {
+            bail!("a block window does not carry control residuals between devices");
+        }
         ctx.backend().bind_thread();
         ctx.check_cancelled()?;
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
@@ -5756,9 +5831,11 @@ impl MiniMaxH3Model {
 
         let off_v_stage = wsl.off_act;
         let off_a_stage = align256(off_v_stage + v_elems * 4);
-        ctx.ws.upload_slice(off_v_stage, video_x, stream)?;
-        if a_elems > 0 {
-            ctx.ws.upload_slice(off_a_stage, audio_carried, stream)?;
+        if receive.is_none() {
+            ctx.ws.upload_slice(off_v_stage, video_x, stream)?;
+            if a_elems > 0 {
+                ctx.ws.upload_slice(off_a_stage, audio_carried, stream)?;
+            }
         }
         let vx_dev = ctx.ws.ptr_offset(off_v_stage);
         let ax_dev = if a_elems > 0 {
@@ -5775,22 +5852,29 @@ impl MiniMaxH3Model {
         }
         ctx.ws.upload_slice(wsl.off_step_mods, &block_mods, stream)?;
 
-        unsafe {
-            self.embed_and_pack_into_device_with_ws(
-                &be_lane,
-                &ctx.ws,
-                &wsl,
-                &geo,
-                refined_text_bf16,
-                vx_dev,
-                vid_t,
-                orig_h,
-                orig_w,
-                ax_dev,
-                aud_t,
-                DType::F32,
-                ctx.ws.ptr_offset(wsl.off_h),
-            )?;
+        let hidden = [CarriedBuf {
+            ptr: ctx.ws.ptr_offset(wsl.off_h),
+            bytes: seq_len * HIDDEN_SIZE * 2,
+        }];
+        match receive {
+            Some(receive) => receive(&be_lane, &hidden)?,
+            None => unsafe {
+                self.embed_and_pack_into_device_with_ws(
+                    &be_lane,
+                    &ctx.ws,
+                    &wsl,
+                    &geo,
+                    refined_text_bf16,
+                    vx_dev,
+                    vid_t,
+                    orig_h,
+                    orig_w,
+                    ax_dev,
+                    aud_t,
+                    DType::F32,
+                    ctx.ws.ptr_offset(wsl.off_h),
+                )?;
+            },
         }
 
         let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
@@ -5832,6 +5916,15 @@ impl MiniMaxH3Model {
                 )
             })?;
 
+        if let Some(hand_on) = hand_on {
+            // The next stage copies the hidden state out of this workspace, which stays
+            // as it is until the caller lets it go idle.
+            be_lane.sync_compute()?;
+            hand_on(&be_lane, &hidden)?;
+            drop(guard);
+            return Ok(None);
+        }
+
         unsafe {
             self.run_final_layer_to_device_with_ws(
                 &be_lane,
@@ -5861,7 +5954,7 @@ impl MiniMaxH3Model {
         };
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
-        Ok((vv, va))
+        Ok(Some((vv, va)))
     }
 
     /// Evaluates `B >= 2` independent lanes (e.g. `CFG` positive + negative conditioning with

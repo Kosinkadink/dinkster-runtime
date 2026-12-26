@@ -950,6 +950,60 @@ pub unsafe fn p2p_handoff_bf16_activation(
     Ok(())
 }
 
+/// Copies `bytes` from `src` on stage `from` to `dst` on stage `to`, where the stages run
+/// consecutive layers or blocks of one model on their own backends. With `chained` the copy
+/// is queued on the source stage's stream behind its work, directly between the two devices,
+/// and nothing waits for it; otherwise the source stage's work is finished first. With a
+/// `clique`, which is over the stages' backends in stage order, the copy goes between its
+/// ranks. Stages without one copy through host memory, which is where a backend that
+/// computes in host memory has the bytes already.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn copy_between_stages(
+    clique: Option<&MultiGpuCommClique>,
+    chained: bool,
+    to: usize,
+    dst_be: &CudaBackend,
+    dst: *mut c_void,
+    from: usize,
+    src_be: &CudaBackend,
+    src: *const c_void,
+    bytes: usize,
+) -> Result<()> {
+    if chained {
+        return dinkster_hal::d2d_peer_copy_async(
+            dst,
+            dst_be,
+            src,
+            src_be,
+            bytes,
+            src_be.compute_stream(),
+        );
+    }
+    if let Some(clique) = clique {
+        return clique.copy_between_ranks(dst, to, src, from, bytes, None);
+    }
+    match (src_be.computes_in_host_memory(), dst_be.computes_in_host_memory()) {
+        (true, true) => {
+            src_be.sync_compute()?;
+            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes);
+            Ok(())
+        }
+        (true, false) => {
+            src_be.sync_compute()?;
+            dst_be.h2d_copy_sync(dst, std::slice::from_raw_parts(src as *const u8, bytes))
+        }
+        // The copy is queued behind the source stage's work and waited for.
+        (false, true) => {
+            src_be.d2h_copy_sync(std::slice::from_raw_parts_mut(dst as *mut u8, bytes), src)
+        }
+        (false, false) => {
+            let mut bounce = vec![0u8; bytes];
+            src_be.d2h_copy_sync(&mut bounce, src)?;
+            dst_be.h2d_copy_sync(dst, &bounce)
+        }
+    }
+}
+
 use std::sync::Arc;
 
 // ============================================================================

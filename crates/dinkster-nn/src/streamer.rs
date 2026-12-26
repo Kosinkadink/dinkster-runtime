@@ -2622,6 +2622,46 @@ impl BlockStreamer {
         Ok(())
     }
 
+    /// Limits the blocks this streamer places and runs to `window`, for a model whose other
+    /// blocks run on another device, or lifts the limit with `None`. The window's blocks are
+    /// resident whole in every pass: a pass on a device that cannot hold them fails with
+    /// `BlockWindowDoesNotFit`, which a caller answers by lifting the window and running the
+    /// model on one device. Only blocks in a weight arena can be limited.
+    pub fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            if window.is_none() {
+                return Ok(());
+            }
+            bail!("only blocks in a weight arena can be limited to a block window");
+        };
+        self.backend.bind_thread();
+        self.backend.sync_all()?;
+        a.0.lock().unwrap().set_window(window.map(|w| (w.start, w.end)))?;
+        self.sync_arena_view();
+        Ok(())
+    }
+
+    /// Device memory each block takes when it is resident whole, for choosing which blocks
+    /// a device's memory can hold. Empty for blocks outside a weight arena.
+    pub fn block_device_bytes(&self) -> Vec<usize> {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => a.0.lock().unwrap().block_caps().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The blocks this streamer is limited to, when it is.
+    pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => a.0.lock().unwrap().window().map(|(s, e)| s..e),
+            _ => None,
+        }
+    }
+
+    fn block_window_scope(&self) -> crate::runtime_ext::BlockWindowScope {
+        crate::runtime_ext::BlockWindowScope::enter(self.block_window().map(|w| (w.start, w.end)))
+    }
+
     /// Whether the blocks are in a weight arena.
     pub fn in_weight_arena(&self) -> bool {
         matches!(self.resident_storage, ResidentStorage::Paged(_))
@@ -2695,6 +2735,9 @@ impl BlockStreamer {
             bail!("hold_resident needs blocks in the weight arena");
         };
         let mut a = a.0.lock().unwrap();
+        if a.window().is_some() {
+            bail!("blocks limited to a block window cannot all be held on the device");
+        }
         if a.num_resident() < self.num_blocks {
             self.backend.sync_all()?;
             let total = a.total_bytes();
@@ -2811,6 +2854,9 @@ impl BlockStreamer {
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             bail!("static LoRA arena merge requires WeightArena storage");
         };
+        if mode.is_some() && self.block_window().is_some() {
+            bail!("adapters cannot be merged into weights limited to a block window");
+        }
         let arc_a = Arc::clone(a);
         let merge_host = |hooks: &[crate::adapter_hooks::AdapterHookSpec]| -> Result<usize> {
             let (mut ctrl, source) = {
@@ -3728,7 +3774,8 @@ impl BlockStreamer {
         // The lease is taken first, so the arena cannot shrink between the check and it.
         let lease = self.hold_addresses();
         let host = self.hold_host_blocks()?;
-        if self.num_resident() == self.num_blocks {
+        // Under a block window the other blocks have addresses and no memory.
+        if self.block_window().is_none() && self.num_resident() == self.num_blocks {
             Ok(Some(ResidentPtrs {
                 ptrs: (0..self.num_blocks)
                     .map(|i| self.resident_storage.block_ptr(i))
@@ -3771,8 +3818,7 @@ impl BlockStreamer {
         if let ResidentStorage::Paged(a) = &self.resident_storage {
             // Asked of the arena itself: it may have given its memory away since this
             // streamer last looked.
-            let a = a.0.lock().unwrap();
-            return a.is_resident(0).then(|| a.block_ptr(0));
+            return a.0.lock().unwrap().any_resident_ptr();
         }
         if matches!(self.resident_storage, ResidentStorage::Host(_)) {
             return None;
@@ -4299,6 +4345,7 @@ impl BlockStreamer {
         let be = Arc::clone(ctx.backend());
         be.bind_thread();
         be.check_cancelled()?;
+        let _block_window = self.block_window_scope();
         let (ws_ptr, ws_cap) = be.workspace_ptr_and_cap();
         unsafe {
             dk_set_attention_workspace(ws_ptr, ws_cap);
@@ -4415,6 +4462,10 @@ impl BlockStreamer {
                     for ci in 0..n_chunks {
                         let c0 = ci * PREFIX_GRAPH_CHUNK_BLOCKS;
                         let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(num_resident);
+                        // Nothing to capture where the pass leaves every block out.
+                        if (c0..c1).all(crate::runtime_ext::is_block_skipped) {
+                            continue;
+                        }
                         be.begin_graph_capture()?;
                         let mut run_res = Ok(());
                         for i in c0..c1 {
@@ -4565,6 +4616,9 @@ impl BlockStreamer {
     /// graphs are captured. Only a model whose weights are in the weight arena has such a
     /// pass.
     pub fn begin_pass(&mut self) -> Result<BlockPass> {
+        if self.block_window().is_some() {
+            bail!("a pass that asks for its blocks one by one does not support a block window");
+        }
         let stem_held = self.hold_stem()?;
         self.place_if_parked()?;
         self.backend.check_cancelled()?;
@@ -4605,6 +4659,7 @@ impl BlockStreamer {
         self.place_if_parked()?;
         let _host_blocks = self.hold_host_blocks()?;
         self.backend.check_cancelled()?;
+        let _block_window = self.block_window_scope();
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
             if self.skip_next_entry_govern {
@@ -4696,6 +4751,10 @@ impl BlockStreamer {
                     for ci in 0..n_chunks {
                         let c0 = ci * PREFIX_GRAPH_CHUNK_BLOCKS;
                         let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(self.num_resident);
+                        // Nothing to capture where the pass leaves every block out.
+                        if (c0..c1).all(crate::runtime_ext::is_block_skipped) {
+                            continue;
+                        }
                         self.backend.begin_graph_capture()?;
                         let mut run_res = Ok(());
                         for i in c0..c1 {
@@ -4874,6 +4933,7 @@ impl BlockStreamer {
         self.place_if_parked()?;
         let _host_blocks = self.hold_host_blocks()?;
         self.backend.check_cancelled()?;
+        let _block_window = self.block_window_scope();
         if window_sigs.is_empty() {
             return Ok(());
         }
