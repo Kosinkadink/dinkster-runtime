@@ -16,7 +16,9 @@
 //! same with `_negative` for the second prompt of a `--cfg` run.
 //!
 //! Cases: `probe` (what one device holds beside the blocks, for `--reserve`), `one` (one
-//! device under `--limits`), `pipeline`, `guidance` (one whole model per device, one
+//! device under `--limits`), `pipeline`, `overlapped` (a pipeline whose second stage runs
+//! one prediction of a `--cfg` step while the first stage runs the other; the overlap is
+//! this example's, not the shared runner's), `guidance` (one whole model per device, one
 //! prediction each), `ring` and `ring_fp8` (MiniMax-H3), `moving` (the cut between the
 //! devices moves between samples), `refusal` (windows that cannot be placed, then the
 //! same models without windows) and `controls` (what a block window must refuse).
@@ -35,8 +37,8 @@ use dinkster_models::minimax_h3::{
 use dinkster_nn::adapter_hooks::AdapterHookSpec;
 use dinkster_nn::runtime_ext::AttentionConfig;
 use dinkster_nn::{
-    pool_stats, run_block_pipeline, split_blocks_by_room, BlockSpan, BlockWindowDoesNotFit,
-    CarriedBuf, ExecutionContext, HandOver, StageLink, Usp2dConfig,
+    copy_between_stages, pool_stats, run_block_pipeline, split_blocks_by_room, BlockSpan,
+    BlockWindowDoesNotFit, CarriedBuf, ExecutionContext, HandOver, StageLink, Usp2dConfig,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -278,23 +280,26 @@ impl Stage for H3Stage {
     ) -> Result<Option<Latents>> {
         let g = &self.given;
         let [t, h, w, a] = g.dims;
+        let ctx = &mut self.ctx;
         Ok(self
             .model
-            .forward_span_velocity_with_context(
-                &mut self.ctx,
-                &g.refined[cond],
-                &g.tags[cond],
-                &x[0],
-                &x[1],
-                t,
-                h,
-                w,
-                a,
-                sigma,
-                &g.cond,
-                &g.attn,
-                span,
-            )?
+            .with_adapter_hooks_placed(|model| {
+                model.forward_span_velocity_with_context(
+                    ctx,
+                    &g.refined[cond],
+                    &g.tags[cond],
+                    &x[0],
+                    &x[1],
+                    t,
+                    h,
+                    w,
+                    a,
+                    sigma,
+                    &g.cond,
+                    &g.attn,
+                    span,
+                )
+            })?
             .map(|(video, audio)| vec![video, audio]))
     }
 
@@ -509,6 +514,9 @@ enum Plan {
     One,
     /// Each prediction through the stages in order, each running its block window.
     Pipeline,
+    /// The same, with the two predictions of a guided step overlapped: the second stage
+    /// runs the first prediction while the first stage runs the second.
+    Overlapped,
     /// One prediction on each stage at the same time, each holding the whole model.
     Guidance,
     Ring { fp8: bool },
@@ -591,6 +599,7 @@ impl<S: Stage> Runner<S> {
                     })
                     .collect()
             }
+            Plan::Overlapped => self.predict_overlapped(x, sigma, conds),
             Plan::Guidance => {
                 if conds == 1 {
                     return Ok(vec![self.stages[0]
@@ -618,6 +627,84 @@ impl<S: Stage> Runner<S> {
                 (0..conds).map(|cond| S::ring(&mut self.stages, &clique, fp8, x, sigma, cond)).collect()
             }
         }
+    }
+
+    /// The predictions of one step through two stages, with stage 1 running a prediction's
+    /// blocks while stage 0 runs the next prediction's. Stage 0 waits until stage 1 has
+    /// copied its hidden state before it writes the next one over it.
+    fn predict_overlapped(&mut self, x: &Latents, sigma: f32, conds: usize) -> Result<Vec<Latents>> {
+        if self.stages.len() != 2 {
+            bail!("overlapped predictions are written for two stages");
+        }
+        let clique = self.clique.clone();
+        let (first, second) = self.stages.split_at_mut(1);
+        let first = &mut first[0];
+        let src_be = Arc::clone(first.backend());
+        let second = OnItsThread(&mut second[0]);
+        let (hand, handed) = std::sync::mpsc::channel::<(usize, Vec<(usize, usize)>)>();
+        let (copied, was_copied) = std::sync::mpsc::channel::<()>();
+        let (ran, peer) = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || -> Result<(Vec<Latents>, usize, usize, f64)> {
+                let second = second;
+                let mut outs = Vec::new();
+                let (mut copies, mut bytes, mut seconds) = (0usize, 0usize, 0f64);
+                for (cond, from) in handed {
+                    let mut receive = |be: &Arc<CudaBackend>, dst: &[CarriedBuf]| -> Result<()> {
+                        let began = Instant::now();
+                        if dst.len() != from.len() || dst.iter().zip(&from).any(|(d, f)| d.bytes != f.1) {
+                            bail!("the stages disagree on the hidden state they carry");
+                        }
+                        for (d, &(ptr, n)) in dst.iter().zip(&from) {
+                            unsafe {
+                                copy_between_stages(clique.as_deref(), false, 1, be, d.ptr, 0, &src_be, ptr as *const c_void, n)?;
+                            }
+                            bytes += n;
+                        }
+                        be.bind_thread();
+                        be.sync_compute()?;
+                        copies += 1;
+                        seconds += began.elapsed().as_secs_f64();
+                        let _ = copied.send(());
+                        Ok(())
+                    };
+                    let span = BlockSpan { receive: Some(&mut receive), hand_on: None };
+                    outs.push(
+                        second.0.forward(x, sigma, cond, span)?.context("the last stage returned no prediction")?,
+                    );
+                }
+                Ok((outs, copies, bytes, seconds))
+            });
+            let mut run_first = || -> Result<()> {
+                for cond in 0..conds {
+                    first.backend().bind_thread();
+                    let mut from = Vec::new();
+                    let mut hand_on = |_: &Arc<CudaBackend>, src: &[CarriedBuf]| -> Result<()> {
+                        from = src.iter().map(|b| (b.ptr as usize, b.bytes)).collect();
+                        Ok(())
+                    };
+                    first.forward(x, sigma, cond, BlockSpan { receive: None, hand_on: Some(&mut hand_on) })?;
+                    // A stage 1 that failed has hung up; its error is reported below.
+                    if hand.send((cond, from)).is_err() || was_copied.recv().is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            let ran = run_first();
+            drop(hand);
+            (ran, peer.join().expect("the second stage's thread panicked"))
+        });
+        for stage in &mut self.stages {
+            stage.backend().bind_thread();
+            stage.idle();
+        }
+        self.stages[0].backend().bind_thread();
+        ran?;
+        let (outs, copies, bytes, seconds) = peer?;
+        self.handoff.copies.set(self.handoff.copies.get() + copies);
+        self.handoff.bytes.set(self.handoff.bytes.get() + bytes);
+        self.handoff.seconds.set(self.handoff.seconds.get() + seconds);
+        Ok(outs)
     }
 
     /// One sample: plain Euler from `noise` over `sigmas`. Returns the latents and the
@@ -1026,7 +1113,7 @@ fn run<F: Family>(family: &F, args: &Args) -> Result<Value> {
             put("against", against_reference(args, &out.last)?);
             save(args, &args.label, &out.last)?;
         }
-        "pipeline" => {
+        "pipeline" | "overlapped" => {
             let mut stages = open(family, args, 2)?;
             put("one_host_copy", json!(one_host_copy(&stages)));
             let (blocks, room, bounds) = split(&stages, args, None);
@@ -1043,7 +1130,8 @@ fn run<F: Family>(family: &F, args: &Args) -> Result<Value> {
             put("set_windows_seconds", json!(round(placing, 3)));
             let (link, clique, how) = link_for(&stages, &args.link, 0)?;
             put("link", how);
-            let mut runner = Runner { stages, plan: Plan::Pipeline, link: Some(link), clique, handoff: Handoff::default() };
+            let plan = if args.case == "overlapped" { Plan::Overlapped } else { Plan::Pipeline };
+            let mut runner = Runner { stages, plan, link: Some(link), clique, handoff: Handoff::default() };
             let out = timed(&mut runner, &noise, &sigmas, args)?;
             put("timing", out.record);
             put("cards", json!(runner.stages.iter().map(card).collect::<Vec<_>>()));

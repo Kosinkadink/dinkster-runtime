@@ -3605,6 +3605,26 @@ impl MiniMaxH3Model {
             .unwrap_or(0))
     }
 
+    /// Runs `forward`, one forward of this model on an explicit context, with the adapter
+    /// hooks' matrices placed for it. Such a forward takes the model by shared reference
+    /// and so cannot place them itself: without this it fails once hooks are attached.
+    /// The matrices are held whole beside a model that is whole on its device, or its
+    /// block window, and streamed beside one that streams.
+    pub fn with_adapter_hooks_placed<T>(
+        &mut self,
+        forward: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let pass = match self.hook_rt.as_mut() {
+            Some(hooks) => hooks.begin_pass(self.streamer.streams_weights())?,
+            None => None,
+        };
+        let out = forward(self);
+        if let Some(pass) = pass {
+            pass.finish()?;
+        }
+        out
+    }
+
     pub fn clear_adapter_hooks(&mut self) {
         if self.hook_rt.is_some() {
             let _ = self.backend.sync_all();
