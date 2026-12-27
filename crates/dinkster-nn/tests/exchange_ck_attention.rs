@@ -259,6 +259,12 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
                 let (int8, report) = scheduled(REQUIRED, || through(&rows))?;
                 ran(&report, "ring");
                 assert_eq!(int8, split, "{ring} ranks through host memory, INT8");
+                // Keys and values sent as FP8 arrive the same either way.
+                let packed = Usp2dConfig::new(1, ring, true)?;
+                let direct = divided(&backends, packed, &rows)?;
+                assert_ne!(direct, bf16, "FP8 transfers left the result as it was");
+                let hosted = divided_over(Link::Host, &backends, packed, &rows)?;
+                assert_eq!(hosted, direct, "{ring} ranks through host memory, FP8 transfers");
             }
         }
     }
