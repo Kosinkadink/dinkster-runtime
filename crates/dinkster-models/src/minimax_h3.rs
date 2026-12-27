@@ -2965,16 +2965,23 @@ fn pack_block(
     Ok(DitBlockSpec { norm1_off, norm2_off, q_norm_off, k_norm_off, qkv_proj, out_proj, fc1, fc2 })
 }
 
-fn block_layout(st: &SafetensorsFile) -> impl Iterator<Item = Result<(usize, DitBlockSpec)>> + '_ {
-    (0..NUM_LAYERS).map(|i| {
+/// A pack-time adapter can change the stored layout. Arena adapters are applied later.
+fn block_layout<'a>(
+    st: &'a SafetensorsFile,
+    lora: Option<(&'a LoraArchive, &'a GpuLoraMerger)>,
+) -> impl Iterator<Item = Result<(usize, DitBlockSpec)>> + 'a {
+    (0..NUM_LAYERS).map(move |i| {
         let mut layout = WindowBlobSink::measure();
-        let block = pack_block(st, i, None, &mut layout)?;
+        let block = pack_block(st, i, lora, &mut layout)?;
         Ok((layout.next_offset(), block))
     })
 }
 
-fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
-    block_layout(st).map(|entry| entry.map(|(bytes, _)| bytes)).collect()
+fn block_capacities(
+    st: &SafetensorsFile,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+) -> Result<Vec<usize>> {
+    block_layout(st, lora).map(|entry| entry.map(|(bytes, _)| bytes)).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -3036,7 +3043,7 @@ impl MiniMaxH3Model {
         };
         let mut denoiser = AdapterFactorLayout::default();
         let mut caps = Vec::with_capacity(NUM_LAYERS + 2);
-        for (i, entry) in block_layout(&st).enumerate() {
+        for (i, entry) in block_layout(&st, None).enumerate() {
             let (bytes, block) = entry?;
             caps.push(bytes);
             if !archives.is_empty() {
@@ -3196,8 +3203,6 @@ impl MiniMaxH3Model {
         // hand; the capacities given at load are only a first layout.
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(st)?;
-
         // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
         // a different packed layout when a LoRA is attached (notably GGUF).
         let arena_lora = lora_ckpt.filter(|_| {
@@ -3219,6 +3224,7 @@ impl MiniMaxH3Model {
             .map(|_| GpuLoraMerger::new(backend, 1024 << 20))
             .transpose()?;
         let lora_opt = lora_archive.as_ref().zip(merger.as_ref());
+        let block_caps = block_capacities(st, lora_opt)?;
         let (specs, mut streamer) = if lora_opt.is_none() {
             BlockStreamer::build_streaming_from_checkpoint(
                 backend,
@@ -3430,7 +3436,7 @@ impl MiniMaxH3Model {
         );
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(&st)?;
+        let block_caps = block_capacities(&st, None)?;
 
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,

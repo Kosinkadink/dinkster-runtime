@@ -286,6 +286,15 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         Ok(())
     };
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { group_size, svd, .. } => {
+            let tile = tela::tile_rows(spec.in_features, *group_size, svd.rank)?;
+            for rows in [m.min(tile), m % tile] {
+                if rows != 0 {
+                    backend.prewarm_gemm(rows, svd.rank, spec.in_features, DType::BF16.gemm_code(), false)?;
+                }
+            }
+            Ok(())
+        }
         LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
         }
@@ -870,6 +879,7 @@ pub fn reserve_linear_kernel_scratch_for_epilogue(
     let needs_f32_beta = epilogue == EpilogueMode::AddBeforeRound;
     let (n, k) = (spec.out_features, spec.in_features);
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { .. } => {}
         LinearEncoding::Int8ConvRot { .. } => {
             let out_code = act_dtype.gemm_code();
             // Never read: a probed launch returns before it touches its arguments.
@@ -3860,6 +3870,44 @@ pub unsafe fn exec_linear_with_workspace(
                 out,
                 stream,
             )
+        }
+        LinearEncoding::TelaW4A8 { group_size, w_q4_off, scales_off, bias_off, svd } => {
+            if act_dtype != DType::BF16 || scratch.c_i32.is_null() {
+                bail!("Tela W4A8 requires BF16 input and dequantization scratch");
+            }
+            let (xa, _) = eval_dense_input_act_into(
+                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+            )?;
+            let tile = tela::tile_rows(k, *group_size, svd.rank)?;
+            for start in (0..m).step_by(tile) {
+                let rows = tile.min(m - start);
+                let input = xa.byte_add(start * k * 2);
+                let codes = scratch.c_i32.cast::<i8>();
+                let mid = codes.add(rows * k).cast::<c_void>();
+                backend.gemm_float_raw(
+                    input, base_u8.add(svd.down_bf16_off).cast(), std::ptr::null(), mid,
+                    rows, svd.rank, k, DType::BF16, 1.0, 0.0,
+                )?;
+                let args = dinkster_kernels::vtable::TelaW4A8 {
+                    x: input,
+                    smooth: base_u8.add(svd.smooth_off.unwrap()).cast(),
+                    weights: base_u8.add(*w_q4_off),
+                    scales: base_u8.add(*scales_off).cast(),
+                    mid,
+                    up: base_u8.add(svd.up_bf16_off).cast(),
+                    bias: bias_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast()),
+                    residual: residual_in_out.wrapping_byte_add(start * n * 2),
+                    gate: gate_or_scale,
+                    segments: if seg_ids.is_null() { seg_ids } else { seg_ids.add(start) },
+                    out: out.byte_add(start * n * 2),
+                    codes,
+                    act_scales: mid.byte_add(rows * svd.rank * 2),
+                    m: rows.try_into()?, n: n.try_into()?, k: k.try_into()?,
+                    rank: svd.rank.try_into()?, group: *group_size as i32, epilogue: epilogue as i32,
+                };
+                dinkster_kernels::dk_tela_w4a8(&args, stream)?;
+            }
+            Ok(())
         }
         LinearEncoding::W4A8ConvRot {
             bits,

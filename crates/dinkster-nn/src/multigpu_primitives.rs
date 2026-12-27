@@ -82,6 +82,77 @@ pub enum LinearShardMode {
     RowShardAllReduce,
 }
 
+/// Projections sharing an input, stored separately or as one matrix in sibling order.
+pub struct ProjectionGroup {
+    names: Vec<String>,
+    widths: Vec<usize>,
+}
+
+impl ProjectionGroup {
+    /// The following projection consumes the first sibling's width. Remaining
+    /// siblings have equal widths (K and V, or the other half of a gated MLP).
+    pub fn resolve(
+        st: &SafetensorsFile, base: &str, fused: &str, parts: &[&str], output: &str, input: usize,
+    ) -> Result<Self> {
+        let fused = format!("{base}.{fused}");
+        let names: Vec<_> = parts.iter().map(|p| format!("{base}.{p}")).collect();
+        let (hidden, first) = st.linear_logical_shape(&format!("{base}.{output}"))?;
+        if hidden != input || first == 0 || parts.len() < 2 {
+            bail!("Incompatible output projection at {base}");
+        }
+        let (names, widths) = if st.has_linear(&fused) {
+            if names.iter().any(|p| st.has_linear(p)) {
+                bail!("Ambiguous fused and separate projections at {base}");
+            }
+            let (total, k) = st.linear_logical_shape(&fused)?;
+            if k != input || total <= first || (total - first) % (parts.len() - 1) != 0 {
+                bail!("Incompatible fused shape at {fused}");
+            }
+            let mut widths = vec![(total - first) / (parts.len() - 1); parts.len()];
+            widths[0] = first;
+            (vec![fused], widths)
+        } else {
+            let mut widths = Vec::new();
+            for p in &names {
+                let (n, k) = st.linear_logical_shape(p)?;
+                if k != input || n == 0 {
+                    bail!("Incompatible projection at {p}");
+                }
+                widths.push(n);
+            }
+            (names, widths)
+        };
+        if widths[0] != first || widths[1..].iter().any(|&w| w != widths[1])
+            || (parts.len() == 2 && widths[1] != first) {
+            bail!("Incompatible sibling widths at {base}: {widths:?}");
+        }
+        Ok(Self { names, widths })
+    }
+
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
+    }
+
+    pub fn estimated_bytes(&self, st: &SafetensorsFile, dtype: DType, ranks: usize) -> Result<usize> {
+        self.names.iter().try_fold(0, |bytes, p| {
+            Ok(bytes + estimate_sharded_linear_bytes(st, p, dtype, LinearShardMode::ColShard, ranks)?)
+        })
+    }
+
+    pub fn pack(&self, st: &SafetensorsFile, dtype: DType, tp: TpShardConfig, b: &mut impl BlobSink) -> Result<LinearSpec> {
+        if !tp.is_sharded() || self.names.len() > 1 {
+            let names: Vec<_> = self.names.iter().map(String::as_str).collect();
+            return pack_combined_linears_sharded(st, &names, dtype, tp, b);
+        }
+        let start = b.next_offset();
+        let spec = crate::pack_combined_linears_col_sharded_pieces(
+            st, &[&self.names[0]], &self.widths, tp.rank, tp.world_size, dtype, b,
+        )?;
+        crate::note_linear_op(b, start, &spec);
+        Ok(spec)
+    }
+}
+
 /// Estimates packed byte capacity for a sharded linear layer on one `TP` rank.
 pub fn estimate_sharded_linear_bytes(
     st: &SafetensorsFile,
@@ -94,7 +165,15 @@ pub fn estimate_sharded_linear_bytes(
     if world_size <= 1 || mode == LinearShardMode::Replicated {
         return Ok(full);
     }
-    if let dinkster_safetensors::QuantSpec::AsymW4A8Int8 { bits: bits @ (3 | 5 | 6), group_size, .. } = st.module_quant_spec(prefix)? {
+    let spec = st.module_quant_spec(prefix)?;
+    // One correction factor stays whole on every rank. Measure rank zero because
+    // it also holds the bias when peers sum input shards.
+    if matches!(spec, dinkster_safetensors::QuantSpec::TelaW4A8 { .. }) {
+        let mut layout = crate::WindowBlobSink::measure();
+        pack_linear_sharded(st, prefix, compute_dtype, mode, TpShardConfig { rank: 0, world_size }, &mut layout)?;
+        return Ok(layout.next_offset());
+    }
+    if let dinkster_safetensors::QuantSpec::AsymW4A8Int8 { bits: bits @ (3 | 5 | 6), group_size, .. } = spec {
         let (mut n, mut k) = st.linear_logical_shape(prefix)?;
         if mode == LinearShardMode::ColShard {
             n /= world_size;
