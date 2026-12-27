@@ -299,6 +299,9 @@ struct Rank {
     states: Option<fn(&Rank) -> Declared<HostWeights>>,
 }
 
+/// The kind of control the sequence split of a `Rank` runs with.
+const JOINS_CHANNELS: &str = "joins channels";
+
 impl ManagedResources for Rank {
     fn declaration() -> Declaration {
         UnifiedMiniMaxH3Model::declaration()
@@ -342,6 +345,10 @@ impl DiffusionModel for Rank {
 
     fn leave_workspace_idle(&mut self) {
         self.active = false;
+    }
+
+    fn sequence_split_takes(&self, control: &ControlSlotSpec) -> bool {
+        control.kind_override.as_deref() == Some(JOINS_CHANNELS)
     }
 
     fn sequence_velocity<'a>(
@@ -893,6 +900,49 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     assert_eq!(sample(1., &[])?, base);
     assert!(sample(2., &slots).is_err());
     assert_eq!(sample(1., &[])?, base);
+    Ok(())
+}
+
+/// A control stops a requested sequence split unless the model's split runs with it. The
+/// ranks of this group have no link between them, so no split runs here: the reason a
+/// sample gives for running on one rank says which check stopped it.
+#[test]
+fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Result<()> {
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    let mut chosen = |controls: &[ControlSlotSpec]| {
+        let mut chosen = None;
+        let _ = group.sample_f32(
+            &[0, 1],
+            MultiGpuDiffusionMode::Sequence,
+            &CFGGuider { cfg_scale: 1., sampler: SamplerKind::Euler, ..Default::default() },
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.],
+            &cond,
+            None,
+            &[],
+            controls,
+            |ranks, split, reason| {
+                chosen = Some((ranks, split.to_string(), reason.to_string()));
+                Ok(())
+            },
+        );
+        chosen.expect("the sample was dispatched")
+    };
+    let joins = ControlSlotSpec { kind_override: Some(JOINS_CHANNELS.into()), ..Default::default() };
+    let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
+    assert!(chosen(&[]).2.starts_with(unlinked));
+    assert!(chosen(&[joins.clone()]).2.starts_with(unlinked));
+    let (ranks, split, reason) = chosen(&[joins, ControlSlotSpec::default()]);
+    assert_eq!((ranks, split.as_str()), (1, "single"));
+    assert!(reason.starts_with("sequence splitting does not support control latents"), "{reason}");
     Ok(())
 }
 

@@ -83,18 +83,28 @@ impl Tensors {
 /// Writes a Wan text-to-video transformer of about 2.5 million weights: patches of 1 by 2
 /// by 2 and three blocks. `extra` names tensors of one value to add.
 pub fn write_tiny_wan(name: &str, extra: &[&str]) -> PathBuf {
-    wan(DIM, 512, 3, extra).write(name, true)
+    wan(DIM, LATENT_CHANNELS, 512, 3, extra).write(name, true)
+}
+
+/// Channels an image-to-video Wan reads beside the latent's: four of a mask and the
+/// image's latent.
+pub const IMAGE_CHANNELS: usize = 4 + LATENT_CHANNELS;
+
+/// `write_tiny_wan` for image-to-video as Wan 2.2 does it: the image is channels joined
+/// to the latent.
+pub fn write_tiny_image_wan(name: &str) -> PathBuf {
+    wan(DIM, LATENT_CHANNELS + IMAGE_CHANNELS, 512, 3, &[]).write(name, true)
 }
 
 /// Writes the header of a Wan text-to-video transformer of `width` and `blocks` blocks,
 /// as Wan 2.1 and 2.2 publish them, with a hole for its weights.
 pub fn write_wan_header(name: &str, width: usize, blocks: usize) -> PathBuf {
-    wan(width, 4 * width, blocks, &[]).write(name, false)
+    wan(width, LATENT_CHANNELS, 4 * width, blocks, &[]).write(name, false)
 }
 
-fn wan(dim: usize, ffn: usize, blocks: usize, extra: &[&str]) -> Tensors {
+fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> Tensors {
     let mut tensors = Tensors::default();
-    tensors.tensor("patch_embedding.weight", &[dim, LATENT_CHANNELS, 1, 2, 2]);
+    tensors.tensor("patch_embedding.weight", &[dim, reads, 1, 2, 2]);
     tensors.tensor("patch_embedding.bias", &[dim]);
     tensors.linear("text_embedding.0", dim, TEXT_DIM);
     tensors.linear("text_embedding.2", dim, dim);

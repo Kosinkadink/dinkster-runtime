@@ -1312,6 +1312,13 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         None
     }
 
+    /// Whether the model's sequence split runs with `control` attached. A split divides
+    /// the tokens among ranks, so it takes a control that changes nothing they divide,
+    /// and by default none.
+    fn sequence_split_takes(&self, _control: &ControlSlotSpec) -> bool {
+        false
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         _peers: &'a mut [&mut dyn DiffusionModel],
