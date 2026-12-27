@@ -16,6 +16,9 @@ pub enum MultiGpuDiffusionMode {
     Window,
     Sequence,
     Ring { fp8: bool },
+    /// The model's blocks split over the devices in order, each device holding its own.
+    /// Its name is `weights`.
+    Blocks,
 }
 
 impl MultiGpuDiffusionMode {
@@ -28,6 +31,7 @@ impl MultiGpuDiffusionMode {
     pub fn with_windows(self, active: bool) -> Result<Self> {
         match (self, active) {
             (mode, true) if mode.is_sequence() => bail!("Sequence splitting cannot run with active windows"),
+            (Self::Blocks, true) => bail!("A weights split cannot run with active windows"),
             (_, true) => Ok(Self::Window),
             (_, false) => Ok(self),
         }
@@ -41,6 +45,7 @@ impl MultiGpuDiffusionMode {
             "sequence" | "ulysses" => Self::Sequence,
             "ring" => Self::Ring { fp8: false },
             "ring_fp8" => Self::Ring { fp8: true },
+            "weights" => Self::Blocks,
             _ => bail!("Unsupported mgpu_mode '{s}'"),
         })
     }
@@ -53,6 +58,7 @@ impl MultiGpuDiffusionMode {
             Self::Sequence => "sequence",
             Self::Ring { fp8: false } => "ring",
             Self::Ring { fp8: true } => "ring_fp8",
+            Self::Blocks => "weights",
         }
     }
 }

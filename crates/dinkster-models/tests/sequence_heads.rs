@@ -77,6 +77,7 @@ fn the_planner_gives_each_wan_width_the_ranks_its_heads_divide_among() -> Result
                 has_negative: false,
                 windows: None,
                 controlled: false,
+                splits_blocks: false,
             };
             let selection = select_ranks(&request, offered, None, |_, _| true)?;
             sequence_config(selection.mode, selection.ranks())

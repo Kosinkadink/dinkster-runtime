@@ -275,6 +275,59 @@ pub(crate) fn report_dispatch(
     Ok(())
 }
 
+thread_local! {
+    /// The handle and the block ranges of the weights split that this thread's last
+    /// sampling call ran to its end, when it ran one.
+    static WEIGHT_RANGES: std::cell::RefCell<Option<(usize, dinkster_models::unified::BlockRanges)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Starts a sampling call on this thread: what the call before it ran is forgotten.
+pub(crate) fn forget_weight_ranges() {
+    WEIGHT_RANGES.with(|kept| kept.borrow_mut().take());
+}
+
+/// Ends a sampling call on `handle` that returns its sample, with the blocks each
+/// device ran when it ran a weights split.
+pub(crate) fn keep_weight_ranges(
+    handle: *const DkDiffusionHandle,
+    ranges: Option<&dinkster_models::unified::BlockRanges>,
+) {
+    WEIGHT_RANGES.with(|kept| *kept.borrow_mut() = ranges.map(|ranges| (handle as usize, ranges.clone())));
+}
+
+/// The blocks each device ran in the calling thread's last sampling call, when that
+/// call was on `handle`, returned its sample and ran a `weights` split to its end.
+/// Device `ordinals[s]` ran blocks `starts[s]..ends[s]`, in stage order; each array has
+/// room for `capacity` entries, and at most that many are written. Returns the number of
+/// devices of the split, or `0` when the call ran another way, including when it gave a
+/// `weights` split up for one device, failed, or was made on another handle or thread.
+/// The handle is only compared, so this may be called while other threads use it.
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_weight_ranges(
+    handle: *const DkDiffusionHandle,
+    ordinals: *mut usize,
+    starts: *mut usize,
+    ends: *mut usize,
+    capacity: usize,
+) -> usize {
+    WEIGHT_RANGES.with(|kept| {
+        let kept = kept.borrow();
+        let Some((_, ranges)) = kept.as_ref().filter(|(of, _)| *of == handle as usize) else {
+            return 0;
+        };
+        let stages = ranges.ordinals.len();
+        if !ordinals.is_null() && !starts.is_null() && !ends.is_null() {
+            for s in 0..stages.min(capacity) {
+                *ordinals.add(s) = ranges.ordinals[s];
+                *starts.add(s) = ranges.bounds[s];
+                *ends.add(s) = ranges.bounds[s + 1];
+            }
+        }
+        stages
+    })
+}
+
 fn auto() -> String {
     "auto".into()
 }
@@ -346,6 +399,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
         has_negative: runs_negative(cfg),
         windows: plan.as_ref(),
         controlled: traits.controlled,
+        splits_blocks: traits.family.splits_blocks(),
     };
     let selection = dinkster_models::unified::select_ranks(
         &request,
@@ -397,11 +451,13 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
 /// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
-/// require N devices, e.g. `exact:2:require:ring`); `windows`, the window plan;
-/// `budgets`, the bytes each offered device may map;
+/// require N devices, e.g. `exact:2:require:ring`; `weights` takes the relative share
+/// of each device's blocks after a colon, e.g. `weights:2,1`); `windows`, the window
+/// plan; `budgets`, the bytes each offered device may map;
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
-/// The devices that run the sample are the same whatever order they are offered in.
+/// The devices that run the sample are the same whatever order they are offered in. A
+/// `weights` split runs its blocks over them in the order they are offered.
 /// Their places in `budgets` are written to `devices`, which has room for one place
 /// for each budget, in rank order. Returns how many there are and reports the decision
 /// to `dispatch`, or returns `0` with the error set.
@@ -588,6 +644,7 @@ unsafe fn sample_conditioned_av(
     dispatch: impl FnOnce(usize, &str, &str) -> Result<()>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
+        forget_weight_ranges();
         let h = handle.as_mut().context("Null diffusion handle")?;
         let granted = granted?;
         let name = cstr_to_str(sampler)?;
@@ -761,6 +818,7 @@ unsafe fn sample_conditioned_av(
         );
         std::ptr::copy_nonoverlapping(out.final_video_latent.as_ptr(), video, video_len);
         std::ptr::copy_nonoverlapping(out.final_audio_latent.as_ptr(), audio, audio_len);
+        keep_weight_ranges(handle, call.engine.block_ranges());
         Ok(())
     });
     match result {
