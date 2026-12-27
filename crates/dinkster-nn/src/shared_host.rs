@@ -2227,8 +2227,15 @@ impl HostRamReclaimer for SharedHostWeights {
     }
 
     fn drop_paged_out_host_bytes(&self) -> usize {
-        // A page-locked piece is in memory; only what was written of a piece is asked about.
         let paged_out = |slot: &SharedBlockSlot| {
+            // Probe what give_up_blocks would release. A cold pack beside a partial
+            // host copy is no reason to give up the copy.
+            if slot.pieces.is_empty() {
+                return slot.packed.as_ref().is_some_and(|packed| {
+                    dinkster_hal::any_page_out_of_memory(&packed.produced.0)
+                });
+            }
+            // A page-locked piece is in memory; only what was written is asked about.
             slot.pieces.iter().any(|p| {
                 !p.buf.inner().is_page_locked()
                     && dinkster_hal::any_page_out_of_memory(&p.buf.as_slice()[..p.len])
@@ -3433,7 +3440,7 @@ mod tests {
         let pool = HostRamPool::global();
         pool.set_explicit_cap_bytes(None);
         let _fast = OnFastStorage::new();
-        const TENSOR: usize = (512 << 10) + 100;
+        const TENSOR: usize = (1152 << 10) + 100;
         const TABLES: [usize; 2] = [300, 77];
         const KIB: usize = 1 << 10;
         // A tensor pushed from the file, one computed when it is asked for, a file tensor
@@ -3654,6 +3661,28 @@ mod tests {
 
         drop((staging, loaded, passes, streamed, host, watch));
         assert_eq!(pool.held_bytes(), base);
+
+        // A reader keeps even a paged-out pack alive. Once idle, it gives up only
+        // the produced bytes and the next read rebuilds the full block from disk.
+        let host = new_host();
+        let read = || {
+            bytes(host.staged_slices(0, 0, len, &StagingCache::default(), whole, None).unwrap())
+        };
+        assert_eq!(read(), blocks[0]);
+        let reader = host.blocks[0].lock().unwrap().packed.clone().unwrap();
+        assert_eq!(pool.give_up_paged_out(), 0);
+        let middle = &reader.produced.0[128 * KIB..128 * KIB + (2 << 20)];
+        // No read of the discarded pages follows, even through the retained handle.
+        unsafe {
+            dinkster_hal::host_ram_pool::page_out_for_test(middle.as_ptr().cast_mut(), middle.len());
+        }
+        assert_eq!(pool.give_up_paged_out(), 0);
+        drop(reader);
+        assert_eq!(pool.give_up_paged_out(), produced);
+        assert_eq!(pool.held_bytes(), base);
+        assert_eq!(read(), blocks[0]);
+        assert_eq!(host.held_host_bytes(), produced);
+        drop(host);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }

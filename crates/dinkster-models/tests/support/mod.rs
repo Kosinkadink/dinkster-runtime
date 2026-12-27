@@ -110,11 +110,12 @@ pub fn write_wan_header(name: &str, width: usize) -> PathBuf {
     wan(width, LATENT_CHANNELS, 4 * width, 1, &[]).write(name, false)
 }
 
-/// `write_wan_header` of the tiny width with its matrices stored as FP8. Without
+/// The header of a one-block Wan of `width` that reads `reads` channels, with its
+/// matrices stored as FP8, and a hole for its weights: 0.4 GB for the widest. Without
 /// `input_scales` each layer rounds its activations on a scale it takes from the rows of
 /// a call; with them, on the scale the checkpoint stores for the layer.
-pub fn write_fp8_wan_header(name: &str, input_scales: bool) -> PathBuf {
-    let mut tensors = wan(DIM, LATENT_CHANNELS, 512, 1, &[]);
+pub fn write_fp8_wan_header(name: &str, width: usize, reads: usize, input_scales: bool) -> PathBuf {
+    let mut tensors = wan(width, reads, 4 * width, 1, &[]);
     tensors.1 = true;
     let matrices: Vec<_> =
         tensors.0.iter().filter(|(_, shape)| shape.len() == 2).map(|(name, _)| name.clone()).collect();
@@ -160,6 +161,16 @@ fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> T
 /// of 2 by 2, two double blocks and two single blocks. Two heads make about 7 million
 /// weights and six about 60 million.
 pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
+    flux(heads).write(name, true)
+}
+
+/// The header of `write_tiny_flux` with two heads and its matrices stored as FP8 without
+/// activation scales, and a hole for its weights.
+pub fn write_fp8_flux_header(name: &str) -> PathBuf {
+    Tensors(flux(HEADS).0, true).write(name, false)
+}
+
+fn flux(heads: usize) -> Tensors {
     const TIMESTEP: usize = 256;
     let dim = heads * 128;
     let mlp = 4 * dim;
@@ -192,12 +203,22 @@ pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
     }
     tensors.linear("final_layer.adaLN_modulation.1", 2 * dim, dim);
     tensors.linear("final_layer.linear", PATCH, dim);
-    tensors.write(name, true)
+    tensors
 }
 
 /// Writes a Qwen-Image transformer of two blocks with `heads` attention heads of 128 and
 /// patches of 2 by 2. Six heads make about 45 million weights.
 pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
+    qwen_image(heads).write(name, true)
+}
+
+/// The header of `write_tiny_qwen_image` with two heads and its matrices stored as FP8
+/// without activation scales, and a hole for its weights.
+pub fn write_fp8_qwen_image_header(name: &str) -> PathBuf {
+    Tensors(qwen_image(HEADS).0, true).write(name, false)
+}
+
+fn qwen_image(heads: usize) -> Tensors {
     let dim = heads * 128;
     let mut tensors = Tensors::default();
     tensors.linear("img_in", dim, PATCH);
@@ -223,7 +244,7 @@ pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
     }
     tensors.linear("norm_out.linear", 2 * dim, dim);
     tensors.linear("proj_out", PATCH, dim);
-    tensors.write(name, true)
+    tensors
 }
 
 /// Values that differ from one element to the next in every direction.

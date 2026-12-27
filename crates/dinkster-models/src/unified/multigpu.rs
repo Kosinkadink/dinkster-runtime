@@ -163,9 +163,9 @@ pub struct RankRequest<'a> {
     pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
-    /// The ranks of a sequence split would round by the rows each holds
-    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
-    pub rounds_by_share: bool,
+    /// What the checkpoint gets of a sequence split when its ranks would round by the
+    /// rows each holds, and `None` when they would not.
+    pub share_rounding: Option<ShareRounding>,
     pub steps: usize,
     pub cfg: f32,
     pub has_negative: bool,
@@ -174,6 +174,44 @@ pub struct RankRequest<'a> {
     /// Whether the family has a forward over a span of blocks, which a weights split runs.
     pub splits_blocks: bool,
 }
+
+/// What a sequence split does with a checkpoint whose layers round by the rows of a
+/// call (`dinkster_nn::rounds_activations_by_call`): ranks that each hold a share of the
+/// tokens do not compute what one device computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareRounding {
+    /// No sequence split runs.
+    Refused,
+    /// A head split runs on request and reports `ROUNDS_BY_SHARE`; Ring does not run.
+    HeadSplitReported,
+}
+
+impl ShareRounding {
+    /// What the checkpoint `st` of `family` gets. A head split runs for Qwen-Image and
+    /// for the 14B text-to-video Wan network.
+    ///
+    /// The evidence is decoded 20-step samples of Qwen-Image and of Wan 2.1 T2V 14B, one
+    /// prompt and seed each, whose head split is as far from the full precision
+    /// checkpoint as FP8 on one device is (comfy-vibe-station#2374, comment 8114270433).
+    /// Wan 2.2's 14B text-to-video checkpoints hold the same tensors, so they are
+    /// eligible by their architecture; no sample of them was decoded and nothing is
+    /// claimed of their quality. Ring and every other model have no such sample.
+    pub fn of(st: &SafetensorsFile, family: DiffusionFamilyKind) -> Result<Option<Self>> {
+        if !dinkster_nn::rounds_activations_by_call(st)? {
+            return Ok(None);
+        }
+        let shown = match family {
+            DiffusionFamilyKind::QwenImage => true,
+            DiffusionFamilyKind::Wan => crate::wan::is_text_to_video_14b(st)?,
+            _ => false,
+        };
+        Ok(Some(if shown { Self::HeadSplitReported } else { Self::Refused }))
+    }
+}
+
+/// What a sample reports of a head split whose ranks round by the rows each holds.
+pub const ROUNDS_BY_SHARE: &str = "each GPU scales this checkpoint's FP8 activations by the \
+    tokens it holds, so the output can differ from the one-GPU output, most at few steps";
 
 /// Why a sample does not run the split it asked for, or runs on fewer devices than it
 /// was offered. `rank` is the first offered device left out, by its place in the offer.
@@ -262,6 +300,8 @@ pub struct RankSelection {
     pub declined: Option<RankReason>,
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
+    /// The head split that runs reports `ROUNDS_BY_SHARE`.
+    pub rounds_by_share: bool,
     /// The first device of a Ring split, by its place in the offer, that has no direct
     /// link to those before it. Every device of the split then passes its keys and
     /// values to the next through host memory, also where two of them have a link, and
@@ -283,8 +323,8 @@ impl RankSelection {
         }
     }
 
-    /// Empty when the requested split runs on every offered device as it would over
-    /// direct links.
+    /// Empty when the requested split runs on every offered device, over direct links,
+    /// as one device would run the sample.
     pub fn reason(&self) -> String {
         self.reason_naming(|place| place)
     }
@@ -295,6 +335,7 @@ impl RankSelection {
         let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
         let mut parts: Vec<_> =
             self.declined.iter().chain(&limit).map(|r| r.naming(&name).to_string()).collect();
+        parts.extend(self.rounds_by_share.then(|| ROUNDS_BY_SHARE.to_string()));
         if let Some(place) = self.through_host {
             parts.push(format!(
                 "GPU {} has no usable direct link to the GPUs before it, so every GPU of Ring \
@@ -422,8 +463,11 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     ) -> std::result::Result<(Vec<usize>, Option<RankReason>, Option<usize>), RankReason> {
         use RankReason as Reason;
         let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
-        if request.rounds_by_share {
-            return Err(Reason::RoundsByShare);
+        let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
+        match request.share_rounding {
+            Some(ShareRounding::HeadSplitReported) if !ring => {}
+            Some(_) => return Err(Reason::RoundsByShare),
+            None => {}
         }
         if request.windows.is_some() {
             return Err(Reason::WindowsFirst);
@@ -434,7 +478,6 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
         if offered == 1 {
             return Err(Reason::OneDevice);
         }
-        let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
         // The first device without a direct link in both directions to those before it.
         let unlinked = (1..self.roomy.len()).find(|&next| {
             let (peers, device) = (&self.roomy[..next], self.roomy[next]);
@@ -555,7 +598,8 @@ fn choose_split(
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
         mode @ MultiGpuDiffusionMode::Blocks => match offer.blocks(request, offered)? {
             Ok((devices, limit)) => {
-                return Ok(RankSelection { mode, devices, declined: None, limit, through_host: None })
+                let (rounds_by_share, through_host) = (false, None);
+                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share, through_host })
             }
             Err(reason) => Some(reason),
         },
@@ -567,7 +611,8 @@ fn choose_split(
                     }
                     mode => mode,
                 };
-                return Ok(RankSelection { mode, devices, declined: None, limit, through_host })
+                let rounds_by_share = request.share_rounding.is_some();
+                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share, through_host })
             }
             Err(reason) => Some(reason),
         },
@@ -603,7 +648,8 @@ fn choose_split(
         None if wanted <= lanes => cause,
         None => offer.outside(),
     });
-    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit, through_host: None })
+    let mode = MultiGpuDiffusionMode::Auto;
+    Ok(RankSelection { mode, devices, declined, limit, rounds_by_share: false, through_host: None })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -780,8 +826,9 @@ pub struct UniversalMultiGpuEngine {
     family_kind: DiffusionFamilyKind,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     sequence_heads: Option<usize>,
-    /// The ranks of a sequence split would round by the rows each holds.
-    rounds_by_share: bool,
+    /// What the checkpoint gets of a sequence split when its ranks would round by the
+    /// rows each holds.
+    share_rounding: Option<ShareRounding>,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
@@ -873,7 +920,7 @@ impl UniversalMultiGpuEngine {
         let st_meta = SafetensorsFile::open(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         let family_kind = detect_diffusion_family(&st_meta)?;
-        let rounds_by_share = dinkster_nn::rounds_activations_by_call(&st_meta)?;
+        let share_rounding = ShareRounding::of(&st_meta, family_kind)?;
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
@@ -915,7 +962,7 @@ impl UniversalMultiGpuEngine {
             host_weights,
             family_kind,
             sequence_heads,
-            rounds_by_share,
+            share_rounding,
             media_desc,
             in_channels,
             out_channels,
@@ -1332,7 +1379,7 @@ impl UniversalMultiGpuEngine {
         let request = RankRequest {
             requested: strategy,
             sequence_heads: self.sequence_heads,
-            rounds_by_share: self.rounds_by_share,
+            share_rounding: self.share_rounding,
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),
