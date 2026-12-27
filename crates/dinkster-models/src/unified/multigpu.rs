@@ -1221,11 +1221,17 @@ impl UniversalMultiGpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Samples on the `granted` ranks, or on the first of them that the split uses.
-    /// The first rank named is the sample's rank zero.
+    /// Samples on the `granted` ranks, or on those of them the split uses, in the order
+    /// they are named: the first that runs is the sample's rank zero.
+    ///
+    /// `budgets` say what the device of each granted rank may map, in that order, for a
+    /// call whose devices were chosen from those budgets: the split and the ranks are
+    /// then the ones `select_ranks` chooses from them, as the caller's plan did. Without
+    /// budgets every granted rank is taken to hold the model.
     pub fn sample_f32(
         &mut self,
         granted: &[usize],
+        budgets: Option<RankBudgets<'_>>,
         mode: impl Into<SamplingStrategy>,
         guider: &CFGGuider<'_>,
         init_latent_f32: Vec<f32>,
@@ -1267,9 +1273,8 @@ impl UniversalMultiGpuEngine {
                 true => RankRequest { controlled: controls.iter().any(stops), ..request },
                 false => request,
             };
-            // The caller's grant already reflects each device's budget.
             let select = |linked: bool| {
-                select_ranks(&request, ranks.len(), None, |a, b| {
+                select_ranks(&request, ranks.len(), budgets, |a, b| {
                     linked
                         && (backends[a].kind() != dinkster_hal::BackendKind::Cuda
                             || CudaBackend::can_access_peer(
@@ -1280,19 +1285,27 @@ impl UniversalMultiGpuEngine {
             };
             let mut selection = select(true)?;
             // Even when the driver advertises access, enabling it on these contexts can fail.
-            if selection.mode.is_sequence()
-                && !CudaBackend::enable_p2p_clique(&backends[..selection.ranks()])?
-            {
+            let chosen = |selection: &RankSelection| -> Vec<_> {
+                selection.devices.iter().map(|&place| backends[place].clone()).collect()
+            };
+            if selection.mode.is_sequence() && !CudaBackend::enable_p2p_clique(&chosen(&selection))? {
                 selection = select(false)?;
             }
             let mode = selection.mode;
             let weights = mode == MultiGpuDiffusionMode::Blocks;
-            let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
+            // The ranks the selection chose come first, in its order, which is the order
+            // they were granted in: budgets can leave out a rank before one that runs.
+            let left_out = (0..ranks.len()).filter(|place| !selection.devices.contains(place));
+            let order: Vec<usize> = selection.devices.iter().copied().chain(left_out).collect();
+            let backends: Vec<_> = order.iter().map(|&place| backends[place].clone()).collect();
+            let granted: Vec<usize> = order.iter().map(|&place| granted[place]).collect();
+            let mut lent: Vec<_> = ranks.iter_mut().map(|r| Some(r.model.as_mut())).collect();
+            let mut models: Vec<_> =
+                order.iter().map(|&place| lent[place].take().expect("a place is named once")).collect();
             if !weights {
                 // The ranks of an earlier weights split hold only their own blocks.
                 block_split::lift_block_windows(&mut models, selection.ranks())?;
             }
-            // Every granted rank holds the model, so the selection takes the first of them.
             models.truncate(selection.ranks());
             let stages = models.len();
             let reason = selection.reason();

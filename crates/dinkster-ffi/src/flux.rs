@@ -216,6 +216,7 @@ unsafe fn sample(
                     .context("Missing seeded noise")?;
             let out = call.engine.sample_f32(
                 &granted,
+                crate::managed::GrantedBudgets::of(&call.budgets),
                 mode,
                 &guider,
                 noise,

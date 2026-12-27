@@ -454,14 +454,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
 }
 
 fn sampling_devices(spec: RankSpec) -> Result<Planned> {
-    // What a rank maps does not depend on the schedule: rows computed for one stay on
-    // the host.
-    let (mut whole, mut sampled) = (0, Vec::new());
-    for weights in &spec.weights {
-        let (demand, traits) = weights.planned(None)?;
-        whole += demand.streamed + demand.factors;
-        sampled.extend(traits);
-    }
+    let (whole, mut sampled) = dinkster_models::host_demand::whole_on_device(&spec.weights)?;
     let (Some(traits), None) = (sampled.pop(), sampled.pop()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
@@ -501,7 +494,9 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
 /// The devices that run the sample are the same whatever order they are offered in. A
-/// `weights` split runs its blocks over them in the order they are offered.
+/// `weights` split runs its blocks over them in the order they are offered. A sample
+/// under a grant makes this choice again from the limit its grant assigned each device
+/// it is handed, so it runs the split and the devices chosen here from those limits.
 /// Their places in `budgets` are written to `devices`, which has room for one place
 /// for each budget, in rank order. Returns how many there are and reports the decision
 /// to `dispatch`, or returns `0` with the error set.
@@ -858,6 +853,7 @@ unsafe fn sample_conditioned_av(
         let mut noise = noise.into_iter();
         let out = call.engine.sample_f32(
             &granted,
+            crate::managed::GrantedBudgets::of(&call.budgets),
             mode,
             &guider,
             noise.next().unwrap(),

@@ -5513,7 +5513,10 @@ def sampling_ranks(
 
     The devices chosen are the same whatever order they are offered in: those that are
     granted enough for the whole model, or, when none is, as much as the one granted
-    the most. The sampler takes the devices it is granted in their order.
+    the most. The sampler takes the devices it is granted in their order. Under a grant it
+    makes the same choice from the limit the grant assigned each device, so it runs this
+    plan's split on this plan's devices also when it is handed a device the plan left out.
+    A sampler under no grant takes every device it is handed to hold the model.
 
     `strategy` is a split's name, `require:` before it to fail when it cannot run, and
     `exact:N:` before that to fail unless N devices run. `weights` splits the model's

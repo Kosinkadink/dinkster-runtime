@@ -339,6 +339,12 @@ impl ManagedGrant {
         }
     }
 
+    /// The bytes a rank maps to keep the weights the call declared whole on its device,
+    /// as the plan that chose the call's devices counted them.
+    pub fn whole_on_device(&self) -> Result<usize> {
+        Ok(crate::host_demand::whole_on_device(&self.weights)?.0)
+    }
+
     /// The grant for a call that also declared `sample`.
     pub fn sampling(mut self, sample: DeclaredSample) -> Self {
         self.sample = sample;

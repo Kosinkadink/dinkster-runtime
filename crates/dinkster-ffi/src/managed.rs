@@ -51,7 +51,7 @@ use crate::{
     DkMiniMaxVideoVaeHandle, DkQwen3VlEncoderHandle, DkVaeEngineHandle, DkWeightOwners,
 };
 use anyhow::{bail, ensure, Context, Result};
-use dinkster_hal::CudaBackend;
+use dinkster_hal::{ComputeBackend, CudaBackend};
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::text_encoder_group::EncoderMethod;
@@ -60,7 +60,7 @@ use dinkster_models::managed::{
     ManagedGrant, Resting, Running, SampledLatent,
 };
 use dinkster_models::unified::{
-    DiffusionConditioning, DiffusionFamilyKind, UniversalMultiGpuEngine,
+    DiffusionConditioning, DiffusionFamilyKind, RankBudgets, UniversalMultiGpuEngine,
 };
 use dinkster_models::unified::HostCopy;
 use dinkster_models::wan::samples_from_text_alone;
@@ -190,6 +190,23 @@ pub(crate) struct Sampling<'a, T> {
     pub(crate) running: Option<Call>,
     pub(crate) engine: &'a mut T,
     weights: Option<(&'static str, PathBuf)>,
+    /// The budgets the sampler chooses its split and ranks from, as the plan of the
+    /// call's devices did. A call under no grant has none: it samples what it is asked.
+    pub(crate) budgets: Option<GrantedBudgets>,
+}
+
+/// What the device of each rank a call samples on may map under the call's grant, in
+/// the order the call names the ranks, and the bytes a rank maps to keep the declared
+/// weights whole.
+pub(crate) struct GrantedBudgets {
+    limits: Vec<usize>,
+    whole: usize,
+}
+
+impl GrantedBudgets {
+    pub(crate) fn of(budgets: &Option<Self>) -> Option<RankBudgets<'_>> {
+        budgets.as_ref().map(|held| RankBudgets { granted: &held.limits, whole: held.whole })
+    }
 }
 
 impl<T> Sampling<'_, T> {
@@ -352,15 +369,20 @@ impl<T> Execution<T> {
         match &mut self.0 {
             Kept::Ungranted(engine) => {
                 Self::direct()?;
-                Ok(Sampling { running: None, engine, weights: None })
+                Ok(Sampling { running: None, engine, weights: None, budgets: None })
             }
             Kept::Managed(bound) => {
                 let running = bound.begin()?;
                 let loaded = bound.held.loaded_from().first();
                 let weights = loaded.map(|loaded| (loaded.role, loaded.path.clone()));
+                // A device's limit is the budget its grant assigned it.
+                let limit = |&rank: &usize| bound.held.backends().get(rank).map(|device| device.vram_budget_bytes());
+                let limits: Option<Vec<usize>> = ranks.iter().map(limit).collect();
                 let engine = bound.held.run_on_ranks(&running, ranks)?;
                 running.authorize_sample(steps, sampler, latent)?;
-                Ok(Sampling { running: Some(running), engine, weights })
+                let whole = running.whole_on_device()?;
+                let budgets = limits.map(|limits| GrantedBudgets { limits, whole });
+                Ok(Sampling { running: Some(running), engine, weights, budgets })
             }
         }
     }

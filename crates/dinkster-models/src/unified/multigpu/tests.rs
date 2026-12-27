@@ -1002,6 +1002,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
     let mut sample = |guider: &CFGGuider<'_>| {
         pool.sample_f32(
             &[0, 1],
+            None,
             MultiGpuDiffusionMode::Guidance,
             guider,
             vec![0.4; 24],
@@ -1054,6 +1055,7 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     let mut sample = |cfg, controls: &[ControlSlotSpec]| {
         group.sample_f32(
             &[0, 1],
+            None,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider { cfg_scale: cfg, sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -1092,6 +1094,7 @@ fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Re
         let mut chosen = None;
         let _ = group.sample_f32(
             &[0, 1],
+            None,
             MultiGpuDiffusionMode::Sequence,
             &CFGGuider { cfg_scale: 1., sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -1120,6 +1123,82 @@ fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Re
     Ok(())
 }
 
+/// A call whose devices were chosen from budgets samples what that choice was, on the
+/// ranks it chose. The ranks compute in host memory, which has no direct link: a head
+/// split the budgets allow is tried and declined for the link, and one they do not allow
+/// is declined for the budget and never tried.
+#[test]
+fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Result<()> {
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    // What a sample reported, and how many predictions each rank ran, by its index.
+    let mut sampled = |ranks: &[usize], granted: Option<&[usize]>, strategy: &str| {
+        let mut told = Vec::new();
+        let result = group.sample_f32(
+            ranks,
+            granted.map(|granted| RankBudgets { granted, whole: 100 }),
+            SamplingStrategy::parse(strategy)?,
+            &CFGGuider { cfg_scale: 2., sampler: SamplerKind::Euler, ..Default::default() },
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.],
+            &cond,
+            Some(&cond),
+            &[],
+            &[],
+            |ranks, split, reason| {
+                told.push((ranks, split.to_string(), reason.to_string()));
+                Ok(())
+            },
+        );
+        let ran = group.workgroup.with_ranks(|ranks| {
+            Ok(ranks
+                .iter_mut()
+                .map(|rank| {
+                    let model: &mut dyn std::any::Any = &mut *rank.model;
+                    std::mem::take(&mut model.downcast_mut::<Rank>().unwrap().calls).len()
+                })
+                .collect::<Vec<_>>())
+        })?;
+        result.map(|_| (told, ran))
+    };
+    let small = |device| format!("GPU {device}'s memory grant keeps too little of the model on it");
+    let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
+    let told = |ranks, split: &str, reason: &str| vec![(ranks, split.to_string(), reason.to_string())];
+
+    // Granted alike less than the model, a preferred head split gives way to split CFG
+    // for the grants, as its plan said. Granted the whole model, it is tried.
+    let (reported, ran) = sampled(&[0, 1], Some(&[50, 50]), "sequence")?;
+    assert_eq!((reported, ran), (told(2, "guidance", &small(0)), vec![1, 1]));
+    let (reported, _) = sampled(&[0, 1], Some(&[100, 100]), "sequence")?;
+    assert_eq!(reported, told(2, "guidance", unlinked));
+    // A required head split and a call with no budgets are tried whatever is granted.
+    let refused = sampled(&[0, 1], Some(&[50, 50]), "require:sequence").unwrap_err().to_string();
+    assert!(refused.contains(unlinked), "{refused}");
+    let (reported, _) = sampled(&[0, 1], None, "sequence")?;
+    assert_eq!(reported, told(2, "guidance", unlinked));
+
+    // The rank that is granted less is left out, whichever place it was named at, and
+    // the other runs both predictions.
+    for (ranks, granted, alone) in [([0, 1], [50, 100], 1), ([0, 1], [100, 50], 0), ([1, 0], [50, 100], 0)] {
+        let (reported, ran) = sampled(&ranks, Some(&granted), "auto")?;
+        let left_out = usize::from(granted[0] == 100);
+        assert_eq!(reported, told(1, "single", &small(left_out)), "{ranks:?} {granted:?}");
+        let mut expected = vec![0, 0];
+        expected[alone] = 2;
+        assert_eq!(ran, expected, "{ranks:?} {granted:?}");
+    }
+    // Without budgets both run one each, as before.
+    assert_eq!(sampled(&[0, 1], None, "auto")?, (told(2, "guidance", ""), vec![1, 1]));
+    Ok(())
+}
+
 /// The second rank of this group cannot take a control, which shows whether it ran.
 #[test]
 fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
@@ -1134,6 +1213,7 @@ fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
         let mut count = 0;
         group.sample_f32(
             ranks,
+            None,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider { cfg_scale: 2., sampler: SamplerKind::Euler, ..Default::default() },
             vec![0.4; 24],
@@ -1195,6 +1275,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
         });
         group.sample_f32(
             &(0..granted).collect::<Vec<_>>(),
+            None,
             MultiGpuDiffusionMode::Auto,
             &CFGGuider {
                 cfg_scale: cfg,
@@ -1313,6 +1394,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         assert_eq!(single.calls.iter().any(|call| call.3), warmup > 0);
         let sampled = resident.sample_f32(
             &[0, 1],
+            None,
             mode,
             &guider,
             vec![0.4; 136],
@@ -1383,6 +1465,7 @@ fn block_sample(group: &mut UniversalMultiGpuEngine, strategy: &str, controls: &
     let granted: Vec<usize> = (0..group.world_size()).collect();
     let sampled = group.sample_f32(
         &granted,
+        None,
         SamplingStrategy::parse(strategy).unwrap(),
         &CFGGuider { cfg_scale: 2.0, sampler: SamplerKind::Euler, ..Default::default() },
         vec![0.4; 24],
