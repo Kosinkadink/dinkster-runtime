@@ -46,16 +46,51 @@ impl Tensors {
     /// test keeps such a file small. `name` keeps the files of tests that run beside each
     /// other apart.
     fn write(&self, name: &str, values: bool) -> PathBuf {
+        self.write_stored(name, values, false)
+    }
+
+    /// `write` with values and every matrix of whole thirty-twos of inputs stored as
+    /// MXFP8: FP8 weights of about the sizes `write` gives them, and a scale of two to the
+    /// power zero for every 32 of them.
+    fn write_mxfp8(&self, name: &str) -> PathBuf {
+        self.write_stored(name, true, true)
+    }
+
+    fn write_stored(&self, name: &str, values: bool, mxfp8: bool) -> PathBuf {
         let mut header = String::from("{");
         let mut data = Vec::new();
         let mut data_len = 0;
         let mut state = 0x2374_u32;
+        let mut entry = |header: &mut String, name: &str, dtype: &str, shape: &[usize], bytes: usize| {
+            let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            write!(
+                header,
+                r#""{name}":{{"dtype":"{dtype}","shape":[{shape}],"data_offsets":[{data_len},{}]}},"#,
+                data_len + bytes
+            )
+            .unwrap();
+            data_len += bytes;
+        };
         for (name, shape) in &self.0 {
-            let start = data_len;
             let count = shape.iter().product::<usize>();
-            let fp8 = self.1 && shape.len() == 2 && name.ends_with(".weight");
+            let matrix = shape.len() == 2 && name.ends_with(".weight");
+            let fp8 = self.1 && matrix;
             assert!(!(fp8 && values), "FP8 matrices are written as a hole");
-            data_len += if fp8 { count } else { count * 4 };
+            if mxfp8 && matrix && shape[1] % 32 == 0 {
+                // From 1/32 to 15/128 of either sign.
+                data.extend((0..count).map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 8) & 0x80 | (2 + (state >> 16 & 1)) << 3 | (state >> 20) & 7) as u8
+                }));
+                entry(&mut header, name, "F8_E4M3", shape, count);
+                // Stored in the order the native product reads them, which fills the rows
+                // up to a whole number of 128 and the blocks to one of four.
+                let scales = [shape[0].div_ceil(128) * 128, (shape[1] / 32).div_ceil(4) * 4];
+                let bytes = scales[0] * scales[1];
+                data.extend(std::iter::repeat_n(127u8, bytes));
+                entry(&mut header, &name.replace(".weight", ".weight_scale"), "U8", &scales, bytes);
+                continue;
+            }
             let scale = name.contains("norm") && !name.ends_with(".bias") && shape.len() == 1;
             for _ in 0..if values { count } else { 0 } {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -63,13 +98,8 @@ impl Tensors {
                 let value = if scale { 1.0 + noise * 0.1 } else { noise * 0.2 };
                 data.extend_from_slice(&value.to_le_bytes());
             }
-            let dtype = if fp8 { "F8_E4M3" } else { "F32" };
-            let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
-            write!(
-                header,
-                r#""{name}":{{"dtype":"{dtype}","shape":[{shape}],"data_offsets":[{start},{data_len}]}},"#
-            )
-            .unwrap();
+            let (dtype, bytes) = if fp8 { ("F8_E4M3", count) } else { ("F32", count * 4) };
+            entry(&mut header, name, dtype, shape, bytes);
         }
         header.pop();
         header.push('}');
@@ -92,6 +122,11 @@ impl Tensors {
 /// by 2 and three blocks. `extra` names tensors of one value to add.
 pub fn write_tiny_wan(name: &str, extra: &[&str]) -> PathBuf {
     wan(DIM, LATENT_CHANNELS, 512, 3, extra).write(name, true)
+}
+
+/// `write_tiny_wan` with its matrices stored as MXFP8.
+pub fn write_tiny_mxfp8_wan(name: &str) -> PathBuf {
+    wan(DIM, LATENT_CHANNELS, 512, 3, &[]).write_mxfp8(name)
 }
 
 /// Channels an image-to-video Wan reads beside the latent's: four of a mask and the
@@ -164,6 +199,11 @@ pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
     flux(heads).write(name, true)
 }
 
+/// `write_tiny_flux` with its matrices stored as MXFP8.
+pub fn write_tiny_mxfp8_flux(name: &str, heads: usize) -> PathBuf {
+    flux(heads).write_mxfp8(name)
+}
+
 /// The header of `write_tiny_flux` with two heads and its matrices stored as FP8 without
 /// activation scales, and a hole for its weights.
 pub fn write_fp8_flux_header(name: &str) -> PathBuf {
@@ -210,6 +250,11 @@ fn flux(heads: usize) -> Tensors {
 /// patches of 2 by 2. Six heads make about 45 million weights.
 pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
     qwen_image(heads).write(name, true)
+}
+
+/// `write_tiny_qwen_image` with its matrices stored as MXFP8.
+pub fn write_tiny_mxfp8_qwen_image(name: &str, heads: usize) -> PathBuf {
+    qwen_image(heads).write_mxfp8(name)
 }
 
 /// The header of `write_tiny_qwen_image` with two heads and its matrices stored as FP8

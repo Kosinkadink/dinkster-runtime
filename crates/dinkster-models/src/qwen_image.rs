@@ -29,7 +29,8 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, AddressLease,
-    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs,
+    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearRows, LinearScratch, LinearSpec,
+    ResidentPtrs,
     SequenceRank, StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
@@ -1416,6 +1417,16 @@ impl QwenImageEngine {
         let d = self.dim;
         let ffn = self.mlp_hidden_dim;
         let rot_pairs = self.head_dim / 2;
+        // What a layer is told of a call over a rank's share of the text or of the image:
+        // the rows one device multiplies for all of it. A layer that multiplies some row
+        // counts another way than others then multiplies as that device would.
+        let (rows_txt, rows_img) = match &share {
+            Some(share) => (
+                LinearRows::share_of(b * s_txt, b * share.text),
+                LinearRows::share_of(b * s_img, b * s_img_all),
+            ),
+            None => ((b * s_txt).into(), (b * s_img).into()),
+        };
 
         let pe_ptr = self.ensure_pe_table(
             h_len,
@@ -1571,6 +1582,10 @@ impl QwenImageEngine {
                 Some(held) => (held.second.start, held.second.len()),
                 None => (0, b * s_img),
             };
+            let rows_img_in = match &held {
+                Some(_) => LinearRows::share_of(img_rows, b * s_img_all),
+                None => img_rows.into(),
+            };
             if img_rows < b * s_img {
                 dinkster_hal::memset_async(
                     (img_buf as *mut u8).add(img_rows * d * 2) as *mut c_void,
@@ -1584,7 +1599,7 @@ impl QwenImageEngine {
                 &self.img_in,
                 stem_base,
                 s_base.add(off_patch_in + img_first * self.img_in.in_features * 2) as *const c_void,
-                img_rows,
+                rows_img_in,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -1625,7 +1640,7 @@ impl QwenImageEngine {
                 &self.txt_in,
                 stem_base,
                 s_base.add(off_norm_buf) as *const c_void,
-                b * s_txt,
+                rows_txt,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -1919,7 +1934,7 @@ impl QwenImageEngine {
                     &blk.img_qkv,
                     blk_gpu_ptr,
                     norm_buf_ptr,
-                    b * s_img,
+                    rows_img,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -1970,7 +1985,7 @@ impl QwenImageEngine {
                     &blk.txt_qkv,
                     blk_gpu_ptr,
                     norm_buf_ptr,
-                    b * s_txt,
+                    rows_txt,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2142,7 +2157,7 @@ impl QwenImageEngine {
                     &blk.img_out,
                     blk_gpu_ptr,
                     img_attn_src,
-                    b * s_img,
+                    rows_img,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2187,7 +2202,7 @@ impl QwenImageEngine {
                     &blk.txt_add_out,
                     blk_gpu_ptr,
                     txt_attn_src,
-                    b * s_txt,
+                    rows_txt,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2253,7 +2268,7 @@ impl QwenImageEngine {
                     &blk.img_mlp_0,
                     blk_gpu_ptr,
                     norm_buf_ptr,
-                    b * s_img,
+                    rows_img,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2292,7 +2307,7 @@ impl QwenImageEngine {
                     &blk.img_mlp_2,
                     blk_gpu_ptr,
                     mlp_act_ptr,
-                    b * s_img,
+                    rows_img,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2358,7 +2373,7 @@ impl QwenImageEngine {
                     &blk.txt_mlp_0,
                     blk_gpu_ptr,
                     norm_buf_ptr,
-                    b * s_txt,
+                    rows_txt,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2397,7 +2412,7 @@ impl QwenImageEngine {
                     &blk.txt_mlp_2,
                     blk_gpu_ptr,
                     mlp_act_ptr,
-                    b * s_txt,
+                    rows_txt,
                     DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
@@ -2542,7 +2557,7 @@ impl QwenImageEngine {
             &self.proj_out,
             stem_base,
             norm_buf_ptr,
-            b * s_img,
+            rows_img,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),

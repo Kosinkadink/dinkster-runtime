@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, AddressLease,
-    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, SequenceRank,
+    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearRows, LinearScratch, LinearSpec, SequenceRank,
     StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
@@ -2540,6 +2540,20 @@ impl FluxEngine {
         let s_tot = s_txt + s_img;
         let d = self.hidden_size;
         let rot_pairs = self.head_dim / 2;
+        // What a layer is told of a call over a rank's share of the text, of the image or
+        // of both: the rows one device multiplies for all of them. A layer that multiplies
+        // some row counts another way than others then multiplies as that device would.
+        let text_all = sequence.as_ref().and_then(|sequence| sequence.share.as_ref()).map(|share| share.text);
+        let rows = |held: usize, unsplit: usize| match text_all {
+            Some(_) => LinearRows::share_of(b * held, b * unsplit),
+            None => LinearRows::from(b * held),
+        };
+        let text_all = text_all.unwrap_or(s_txt);
+        let rows_txt = rows(s_txt, text_all);
+        let rows_txt_in = rows(s_txt_raw, text_all);
+        let rows_img = rows(s_img, s_img_all);
+        let rows_img_target = rows(s_img_target, s_img_all);
+        let rows_tot = rows(s_tot, text_all + s_img_all);
 
         let txt_offset = match (&sequence, held) {
             (_, Some(held)) => held.first.start,
@@ -2886,6 +2900,10 @@ impl FluxEngine {
                 Some(held) => (held.second.start, held.second.len()),
                 None => (0, b * s_img),
             };
+            let rows_img_in = match &held {
+                Some(_) => LinearRows::share_of(img_rows, b * s_img_all),
+                None => img_rows.into(),
+            };
             if img_rows < b * s_img {
                 dinkster_hal::memset_async(
                     (img_buf as *mut u8).add(img_rows * d * 2) as *mut c_void,
@@ -2899,7 +2917,7 @@ impl FluxEngine {
                 &self.img_in,
                 stem_base,
                 s_base.add(off_patch_in + img_first * patch_feat * 2) as *const c_void,
-                img_rows,
+                rows_img_in,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -2950,7 +2968,7 @@ impl FluxEngine {
                 &self.txt_in,
                 stem_base,
                 txt_src,
-                b * s_txt_raw,
+                rows_txt_in,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -3427,7 +3445,7 @@ impl FluxEngine {
                             &db.img_qkv,
                             blk_gpu_ptr,
                             norm_buf_ptr,
-                            b * s_img,
+                            rows_img,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -3478,7 +3496,7 @@ impl FluxEngine {
                             &db.txt_qkv,
                             blk_gpu_ptr,
                             norm_buf_ptr,
-                            b * s_txt,
+                            rows_txt,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -3659,7 +3677,7 @@ impl FluxEngine {
                             &db.img_proj,
                             blk_gpu_ptr,
                             img_attn_src,
-                            b * s_img,
+                            rows_img,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -3704,7 +3722,7 @@ impl FluxEngine {
                             &db.txt_proj,
                             blk_gpu_ptr,
                             txt_attn_src,
-                            b * s_txt,
+                            rows_txt,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -3775,6 +3793,7 @@ impl FluxEngine {
                             proj_out_ptr,
                             b,
                             s_img,
+                            rows_img,
                             &lscratch,
                             hook_rt_ref,
                             (dh.img_mlp_0, dh.img_mlp_2),
@@ -3827,6 +3846,7 @@ impl FluxEngine {
                             proj_out_ptr,
                             b,
                             s_txt,
+                            rows_txt,
                             &lscratch,
                             hook_rt_ref,
                             (dh.txt_mlp_0, dh.txt_mlp_2),
@@ -3953,7 +3973,7 @@ impl FluxEngine {
                             &sb.linear1,
                             blk_gpu_ptr,
                             norm_buf_ptr,
-                            b * s_tot,
+                            rows_tot,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -4173,7 +4193,7 @@ impl FluxEngine {
                             &sb.linear2,
                             blk_gpu_ptr,
                             cat_buf_ptr as *const c_void,
-                            b * s_tot,
+                            rows_tot,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -4356,7 +4376,7 @@ impl FluxEngine {
             &self.final_linear,
             stem_base,
             norm_buf_ptr,
-            b * s_img_target,
+            rows_img_target,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -4462,12 +4482,12 @@ impl FluxEngine {
         out_buf: *mut c_void,
         b_lanes: usize,
         s_tok: usize,
+        rows: LinearRows,
         lscratch: &LinearScratch,
         hook_rt: Option<&AdapterHookRuntime>,
         hook_ids: (usize, usize),
         hook_mid: *mut c_void,
     ) -> Result<()> {
-        let rows = b_lanes * s_tok;
         match mlp {
             FluxMlpSpec::Standard {
                 fc1,
@@ -4532,7 +4552,7 @@ impl FluxEngine {
                         fc1.out_features as i64,
                         act_mid_buf,
                         *mlp_hidden_dim as i64,
-                        rows as i64,
+                        (b_lanes * s_tok) as i64,
                         *mlp_hidden_dim as i32,
                         *act_type,
                         be.compute_stream(),
@@ -4608,7 +4628,7 @@ impl FluxEngine {
                     gate_up.out_features as i64,
                     act_mid_buf,
                     *mlp_hidden_dim as i64,
-                    rows as i64,
+                    (b_lanes * s_tok) as i64,
                     *mlp_hidden_dim as i32,
                     2,
                     be.compute_stream(),

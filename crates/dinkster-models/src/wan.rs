@@ -35,7 +35,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear_with_workspace as exec_linear, pack_combined_linears,
-    pack_linear, BlobSink, LinearWorkspace,
+    pack_linear, BlobSink, LinearRows, LinearWorkspace,
     BlockSpan, BlockStreamer, CarriedBuf, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
     SequenceRank, Usp2dAttentionContext, Usp2dScratchLayout,
 };
@@ -2322,6 +2322,7 @@ impl WanEngine {
         b: usize,
         b_ctx: usize,
         s_vid: usize,
+        s_vid_unsplit: usize,
         s_txt: usize,
         s_clip: usize,
         d: usize,
@@ -2345,6 +2346,9 @@ impl WanEngine {
         lscratch: &LinearWorkspace<'_>,
         usp: Option<&Usp2dAttentionContext<'_>>,
     ) -> Result<()> {
+        // A rank holds `s_vid` of the tokens one device runs, and a layer that multiplies
+        // some row counts another way than others multiplies as that device would.
+        let rows_vid = LinearRows::share_of(b * s_vid, b * s_vid_unsplit);
         let b_stream = be.compute_stream();
         let blk_u8 = blk_gpu_ptr as *const u8;
         let base_mod = blk_u8.add(blk.modulation_off);
@@ -2374,7 +2378,7 @@ impl WanEngine {
             &blk.self_qkv,
             blk_gpu_ptr,
             norm_buf_ptr,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2525,7 +2529,7 @@ impl WanEngine {
             &blk.self_o,
             blk_gpu_ptr,
             attn_out_ptr,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2600,7 +2604,7 @@ impl WanEngine {
             &blk.cross_q,
             blk_gpu_ptr,
             cross_in,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2878,7 +2882,7 @@ impl WanEngine {
             &blk.cross_o,
             blk_gpu_ptr,
             attn_out_ptr,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2928,7 +2932,7 @@ impl WanEngine {
             &blk.ffn_0,
             blk_gpu_ptr,
             norm_buf_ptr,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2972,7 +2976,7 @@ impl WanEngine {
                 &blk.ffn_2,
                 blk_gpu_ptr,
                 lscratch.scratch.act_buf,
-                b * s_vid,
+                rows_vid,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -3002,7 +3006,7 @@ impl WanEngine {
                 &blk.ffn_2,
                 blk_gpu_ptr,
                 qkv_ff_ptr as *const c_void,
-                b * s_vid,
+                rows_vid,
                 DType::BF16,
                 InputAct::GeluTanh,
                 std::ptr::null(),
@@ -3082,6 +3086,10 @@ impl WanEngine {
             }
             None => (0, s_all, s_all),
         };
+        // What a layer is told of a call over this rank's tokens: the rows one device
+        // multiplies for all of them. The patch embedding is a dense layer, which
+        // multiplies every row count the same way.
+        let rows_vid = LinearRows::share_of(b * s_vid, b * s_all);
         let d = self.dim;
         let rot_pairs = self.head_dim / 2;
 
@@ -3602,12 +3610,14 @@ impl WanEngine {
             stream,
         )?;
         let n_mod = b * mod_s;
+        // Timesteps of their own for the tokens are a rank's share of them as well.
+        let rows_mod = if mod_s > 1 { LinearRows::share_of(n_mod, b * s_all) } else { n_mod.into() };
         exec_linear(
             &self.backend,
             &self.time_emb_0,
             stem_base,
             s_base.add(off_t_sin) as *const c_void,
-            n_mod,
+            rows_mod,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -3642,7 +3652,7 @@ impl WanEngine {
             &self.time_emb_2,
             stem_base,
             s_base.add(off_e_silu) as *const c_void,
-            n_mod,
+            rows_mod,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -3677,7 +3687,7 @@ impl WanEngine {
             &self.time_proj_1,
             stem_base,
             s_base.add(off_e_silu) as *const c_void,
-            n_mod,
+            rows_mod,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -3816,6 +3826,7 @@ impl WanEngine {
                 b,
                 b_ctx,
                 s_vid,
+                s_all,
                 s_txt,
                 s_clip,
                 d,
@@ -3891,6 +3902,7 @@ impl WanEngine {
                             mod_s,
                             b,
                             b_ctx,
+                            s_vid,
                             s_vid,
                             s_txt,
                             0, // VACE blocks attend over text tokens only (`context_img_len = None`)
@@ -4077,7 +4089,7 @@ impl WanEngine {
             &self.head_linear,
             stem_base,
             norm_buf_ptr,
-            b * s_vid,
+            rows_vid,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
