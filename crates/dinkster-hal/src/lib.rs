@@ -1821,11 +1821,29 @@ impl CudaBackend {
         if rc != 0 || exec.is_null() {
             bail!("dk_graph_end_capture failed: {rc}");
         }
-        Ok(CudaGraph {
+        let graph = CudaGraph {
             hal: self.hal,
             cuda_ordinal: (self.kind == BackendKind::Cuda).then(|| self.device_ordinal() as i32),
             exec,
-        })
+        };
+        #[cfg(dk_has_cuda_hal)]
+        if self.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_cuda_graph_upload(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32;
+            }
+            // CUDA otherwise allocates graph storage on first launch. Upload submits no
+            // kernels, so it alone can be retried without running a block twice. CUDA
+            // does not report the allocation size; ask for one pool page on refusal.
+            let upload = || unsafe { dk_cuda_graph_upload(self.raw.as_ptr(), graph.exec) };
+            let mut rc = upload();
+            if rc == -2 && self.pool.reclaim(self.pool.page_bytes(self), false, None) > 0 {
+                rc = upload();
+            }
+            if rc != 0 {
+                bail!("dk_cuda_graph_upload failed: {rc}");
+            }
+        }
+        Ok(graph)
     }
 
     pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
