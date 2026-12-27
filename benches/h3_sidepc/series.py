@@ -25,6 +25,11 @@ if "-capture-" in tag:
     capture = Path(tag + "-capture").resolve()
     capture.mkdir()
     os.environ["H3_CAPTURE"] = str(capture)
+    if tag.startswith("stock-"):
+        os.environ["CUDA_INJECTION64_PATH"] = str(
+            Path("profile74.dll").resolve(strict=True)
+        )
+        os.environ["SM86_TRACE"] = str(capture / "stock")
 os.environ.update(
     PYTHONPATH=str(Path("comfy").resolve()),
     HF_HUB_OFFLINE="1",

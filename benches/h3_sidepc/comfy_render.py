@@ -101,22 +101,21 @@ def main():
             dispatch.clear()
             comfy.quant_ops.ck.int8_attention = record
             vae.optimized_attention = other
+            begin_ns = time.time_ns()
         pixels = video.decode(x).cpu()[0]
         torch.cuda.synchronize()
         sound = time.monotonic()
         if capture:
+            print("decode_utc_ns", i, begin_ns, time.time_ns())
             comfy.quant_ops.ck.int8_attention = original
             vae.optimized_attention = fallback
             print("decoder", i, dict(dispatch))
             assert dispatch.total() and not dispatch["optimized"]
             for name, value in [("video", x), ("audio", y)]:
-                print(
-                    name,
-                    i,
-                    hashlib.sha256(
-                        value.cpu().float().contiguous().numpy()
-                    ).hexdigest(),
-                )
+                raw = value.cpu().float().contiguous().numpy()
+                print(name, i, hashlib.sha256(raw).hexdigest())
+                with (Path(capture) / f"{i}-{name}.latent").open("xb") as f:
+                    raw.tofile(f)
             with (Path(capture) / f"{i}.f32").open("xb") as f:
                 pixels.float().contiguous().numpy().tofile(f)
         track = vae_decode_audio(audio, {"samples": y})
