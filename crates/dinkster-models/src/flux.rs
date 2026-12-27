@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockStreamer, LinearScratch, LinearSpec,
+    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -2325,6 +2325,7 @@ impl FluxEngine {
             y_patch_off,
             x_patch_off,
             None,
+            BlockSpan::whole(),
         )
     }
 
@@ -2346,7 +2347,18 @@ impl FluxEngine {
         y_patch_off: f32,
         x_patch_off: f32,
         sequence: Option<(&MultiGpuCommClique, usize)>,
+        span: BlockSpan<'_>,
     ) -> Result<()> {
+        let window = self.streamer.block_window();
+        let blocks = span.blocks(window.clone(), self.depth_double + self.depth_single)?;
+        let (first_block, end_block) = (blocks.start, blocks.end);
+        let BlockSpan { receive, hand_on } = span;
+        if window.is_some() {
+            if sequence.is_some() {
+                bail!("a block window and sequence splitting cannot be combined");
+            }
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
         let p = self.patch_size;
@@ -2537,110 +2549,7 @@ impl FluxEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Patchify target `x_dev` (+ optional `Flux.1-Kontext` / `Flux.2` reference latents) -> `patch_in` -> `img_in`.
-        let in_code = match x_dtype {
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            _ => 0,
-        };
-        let patch_feat = self.img_in.in_features;
-        if self.kontext_refs.is_empty() {
-            dk_patchify_3d_to_bf16(
-                x_dev,
-                s_base.add(off_patch_in) as *mut c_void,
-                b as i32,
-                self.in_channels as i32,
-                1,
-                h_orig as i32,
-                w_orig as i32,
-                1,
-                p as i32,
-                p as i32,
-                in_code,
-                stream,
-            );
-        } else {
-            dk_patchify_3d_to_bf16(
-                x_dev,
-                s_base.add(off_norm_buf) as *mut c_void,
-                b as i32,
-                self.in_channels as i32,
-                1,
-                h_orig as i32,
-                w_orig as i32,
-                1,
-                p as i32,
-                p as i32,
-                in_code,
-                stream,
-            );
-            dk_copy_2d_strided_bf16(
-                s_base.add(off_norm_buf) as *const c_void,
-                (s_img_target * patch_feat) as i64,
-                patch_feat as i64,
-                s_base.add(off_patch_in) as *mut c_void,
-                (s_img * patch_feat) as i64,
-                patch_feat as i64,
-                b as i32,
-                s_img_target as i32,
-                patch_feat as i32,
-                stream,
-            );
-            let mut tok_off = s_img_target;
-            for r in &self.kontext_refs {
-                let r_code = match r.dtype {
-                    DType::BF16 => 1,
-                    DType::F16 => 2,
-                    _ => 0,
-                };
-                let rh_len = (r.h_orig + (p / 2)) / p;
-                let rw_len = (r.w_orig + (p / 2)) / p;
-                let s_ref = rh_len * rw_len;
-                let rb = r.b.max(1).min(b);
-                dk_patchify_3d_to_bf16(
-                    r.dev_addr as *const c_void,
-                    s_base.add(off_norm_buf) as *mut c_void,
-                    rb as i32,
-                    self.out_channels as i32,
-                    1,
-                    r.h_orig as i32,
-                    r.w_orig as i32,
-                    1,
-                    p as i32,
-                    p as i32,
-                    r_code,
-                    stream,
-                );
-                // Note: for `Flux.1-Kontext` `in_channels == out_channels == 16` (`patch_feat == 64`).
-                let r_feat = self.out_channels * p * p;
-                if r_feat != patch_feat {
-                    dinkster_hal::memset_async(
-                        s_base.add(off_patch_in + tok_off * patch_feat * 2) as *mut c_void,
-                        0,
-                        s_ref * patch_feat * 2,
-                        stream,
-                    )?;
-                }
-                for bi in 0..b {
-                    let src_bi = bi.min(rb - 1);
-                    dk_copy_2d_strided_bf16(
-                        s_base.add(off_norm_buf + src_bi * s_ref * r_feat * 2) as *const c_void,
-                        (s_ref * r_feat) as i64,
-                        r_feat as i64,
-                        s_base.add(off_patch_in + (bi * s_img + tok_off) * patch_feat * 2)
-                            as *mut c_void,
-                        (s_img * patch_feat) as i64,
-                        patch_feat as i64,
-                        1,
-                        s_ref as i32,
-                        r_feat.min(patch_feat) as i32,
-                        stream,
-                    );
-                }
-                tok_off += s_ref;
-            }
-        }
-
+        let depth_double_blocks = self.depth_double;
         // For `b == 1`, `txt_buf` and `img_buf` live directly inside `joint_x` (`[S_txt; S_img]`, zero transition copy)
         let txt_buf = if b == 1 {
             s_base.add(off_joint_x) as *mut c_void
@@ -2653,98 +2562,219 @@ impl FluxEngine {
             s_base.add(off_img_sep) as *mut c_void
         };
 
-        exec_linear(
-            &self.backend,
-            &self.img_in,
-            stem_base,
-            s_base.add(off_patch_in) as *const c_void,
-            b * s_img,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            img_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.img_in,
-                s_base.add(off_patch_in) as *const c_void,
-                img_buf,
-                hook_mid_ptr,
-                b,
-                s_img,
-                std::ptr::null(),
-                false,
-            )?;
-        }
-
-        // 2. `txt_norm` (optional) + `txt_in` (+ optional `USO` post-`txt_in` style prefix)
-        let txt_src = if let Some(tn_off) = self.txt_norm_off {
-            dk_rms_norm_bf16(
-                context_bf16_dev,
-                (stem_base as *const u8).add(tn_off) as *const c_void,
-                s_base.add(off_norm_buf) as *mut c_void,
-                (b * s_txt_raw) as i64,
-                self.context_in_dim as i64,
-                FLUX_QK_RMS_EPS,
-                0,
-                stream,
-            );
-            s_base.add(off_norm_buf) as *const c_void
-        } else {
-            context_bf16_dev
-        };
-        let txt_in_dst = if s_uso > 0 {
-            s_base.add(off_txt_raw_in) as *mut c_void
-        } else {
-            txt_buf
-        };
-        exec_linear(
-            &self.backend,
-            &self.txt_in,
-            stem_base,
-            txt_src,
-            b * s_txt_raw,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            txt_in_dst,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.txt_in,
-                txt_src,
-                txt_in_dst,
-                hook_mid_ptr,
-                b,
-                s_txt_raw,
-                std::ptr::null(),
-                false,
-            )?;
-        }
-        if s_uso > 0 {
-            for bi in 0..b {
-                let uso_bi = bi.min(b_uso.saturating_sub(1));
-                let dst_u = (txt_buf as *mut u8).add(bi * s_txt * d * 2) as *mut c_void;
-                let src_u = (uso_addr as *const u8).add(uso_bi * s_uso * d * 2) as *const c_void;
-                dinkster_hal::d2d_copy_async(dst_u, src_u, s_uso * d * 2, stream)?;
-                let dst_t = (txt_buf as *mut u8).add((bi * s_txt + s_uso) * d * 2) as *mut c_void;
-                let src_t = (txt_in_dst as *const u8).add(bi * s_txt_raw * d * 2) as *const c_void;
-                dinkster_hal::d2d_copy_async(dst_t, src_t, s_txt_raw * d * 2, stream)?;
+        // The hidden state where a stage ends at block `at`: the text and image streams
+        // until the first single block has joined them, and the joint sequence after.
+        let joint_x_buf = s_base.add(off_joint_x) as *mut c_void;
+        let hidden_at = |at: usize| -> Vec<CarriedBuf> {
+            if b == 1 || at > depth_double_blocks {
+                vec![CarriedBuf { ptr: joint_x_buf, bytes: b * s_tot * d * 2 }]
+            } else {
+                vec![
+                    CarriedBuf { ptr: txt_buf, bytes: b * s_txt * d * 2 },
+                    CarriedBuf { ptr: img_buf, bytes: b * s_img * d * 2 },
+                ]
             }
-        }
+        };
+        if let Some(receive) = receive {
+            receive(&self.backend, &hidden_at(first_block))?;
+        } else {
+            // 1. Patchify target `x_dev` (+ optional `Flux.1-Kontext` / `Flux.2` reference latents) -> `patch_in` -> `img_in`.
+            let in_code = match x_dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            let patch_feat = self.img_in.in_features;
+            if self.kontext_refs.is_empty() {
+                dk_patchify_3d_to_bf16(
+                    x_dev,
+                    s_base.add(off_patch_in) as *mut c_void,
+                    b as i32,
+                    self.in_channels as i32,
+                    1,
+                    h_orig as i32,
+                    w_orig as i32,
+                    1,
+                    p as i32,
+                    p as i32,
+                    in_code,
+                    stream,
+                );
+            } else {
+                dk_patchify_3d_to_bf16(
+                    x_dev,
+                    s_base.add(off_norm_buf) as *mut c_void,
+                    b as i32,
+                    self.in_channels as i32,
+                    1,
+                    h_orig as i32,
+                    w_orig as i32,
+                    1,
+                    p as i32,
+                    p as i32,
+                    in_code,
+                    stream,
+                );
+                dk_copy_2d_strided_bf16(
+                    s_base.add(off_norm_buf) as *const c_void,
+                    (s_img_target * patch_feat) as i64,
+                    patch_feat as i64,
+                    s_base.add(off_patch_in) as *mut c_void,
+                    (s_img * patch_feat) as i64,
+                    patch_feat as i64,
+                    b as i32,
+                    s_img_target as i32,
+                    patch_feat as i32,
+                    stream,
+                );
+                let mut tok_off = s_img_target;
+                for r in &self.kontext_refs {
+                    let r_code = match r.dtype {
+                        DType::BF16 => 1,
+                        DType::F16 => 2,
+                        _ => 0,
+                    };
+                    let rh_len = (r.h_orig + (p / 2)) / p;
+                    let rw_len = (r.w_orig + (p / 2)) / p;
+                    let s_ref = rh_len * rw_len;
+                    let rb = r.b.max(1).min(b);
+                    dk_patchify_3d_to_bf16(
+                        r.dev_addr as *const c_void,
+                        s_base.add(off_norm_buf) as *mut c_void,
+                        rb as i32,
+                        self.out_channels as i32,
+                        1,
+                        r.h_orig as i32,
+                        r.w_orig as i32,
+                        1,
+                        p as i32,
+                        p as i32,
+                        r_code,
+                        stream,
+                    );
+                    // Note: for `Flux.1-Kontext` `in_channels == out_channels == 16` (`patch_feat == 64`).
+                    let r_feat = self.out_channels * p * p;
+                    if r_feat != patch_feat {
+                        dinkster_hal::memset_async(
+                            s_base.add(off_patch_in + tok_off * patch_feat * 2) as *mut c_void,
+                            0,
+                            s_ref * patch_feat * 2,
+                            stream,
+                        )?;
+                    }
+                    for bi in 0..b {
+                        let src_bi = bi.min(rb - 1);
+                        dk_copy_2d_strided_bf16(
+                            s_base.add(off_norm_buf + src_bi * s_ref * r_feat * 2) as *const c_void,
+                            (s_ref * r_feat) as i64,
+                            r_feat as i64,
+                            s_base.add(off_patch_in + (bi * s_img + tok_off) * patch_feat * 2)
+                                as *mut c_void,
+                            (s_img * patch_feat) as i64,
+                            patch_feat as i64,
+                            1,
+                            s_ref as i32,
+                            r_feat.min(patch_feat) as i32,
+                            stream,
+                        );
+                    }
+                    tok_off += s_ref;
+                }
+            }
 
+            exec_linear(
+                &self.backend,
+                &self.img_in,
+                stem_base,
+                s_base.add(off_patch_in) as *const c_void,
+                b * s_img,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                img_buf,
+                &lscratch,
+            )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.img_in,
+                    s_base.add(off_patch_in) as *const c_void,
+                    img_buf,
+                    hook_mid_ptr,
+                    b,
+                    s_img,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+
+            // 2. `txt_norm` (optional) + `txt_in` (+ optional `USO` post-`txt_in` style prefix)
+            let txt_src = if let Some(tn_off) = self.txt_norm_off {
+                dk_rms_norm_bf16(
+                    context_bf16_dev,
+                    (stem_base as *const u8).add(tn_off) as *const c_void,
+                    s_base.add(off_norm_buf) as *mut c_void,
+                    (b * s_txt_raw) as i64,
+                    self.context_in_dim as i64,
+                    FLUX_QK_RMS_EPS,
+                    0,
+                    stream,
+                );
+                s_base.add(off_norm_buf) as *const c_void
+            } else {
+                context_bf16_dev
+            };
+            let txt_in_dst = if s_uso > 0 {
+                s_base.add(off_txt_raw_in) as *mut c_void
+            } else {
+                txt_buf
+            };
+            exec_linear(
+                &self.backend,
+                &self.txt_in,
+                stem_base,
+                txt_src,
+                b * s_txt_raw,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                txt_in_dst,
+                &lscratch,
+            )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.txt_in,
+                    txt_src,
+                    txt_in_dst,
+                    hook_mid_ptr,
+                    b,
+                    s_txt_raw,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            if s_uso > 0 {
+                for bi in 0..b {
+                    let uso_bi = bi.min(b_uso.saturating_sub(1));
+                    let dst_u = (txt_buf as *mut u8).add(bi * s_txt * d * 2) as *mut c_void;
+                    let src_u = (uso_addr as *const u8).add(uso_bi * s_uso * d * 2) as *const c_void;
+                    dinkster_hal::d2d_copy_async(dst_u, src_u, s_uso * d * 2, stream)?;
+                    let dst_t = (txt_buf as *mut u8).add((bi * s_txt + s_uso) * d * 2) as *mut c_void;
+                    let src_t = (txt_in_dst as *const u8).add(bi * s_txt_raw * d * 2) as *const c_void;
+                    dinkster_hal::d2d_copy_async(dst_t, src_t, s_txt_raw * d * 2, stream)?;
+                }
+            }
+
+        }
         // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)` (or Chroma `Approximator`)
         if let Some(ref approx) = self.chroma_approx {
             Self::run_chroma_approximator(
@@ -4011,6 +4041,13 @@ impl FluxEngine {
             self.warmed_sigs.insert(sig);
         }
 
+        if let Some(hand_on) = hand_on {
+            // The next stage copies the hidden state out of the scratch memory, which
+            // stays as it is until `leave_workspace_idle`.
+            self.backend.sync_compute()?;
+            return hand_on(&self.backend, &hidden_at(end_block));
+        }
+
         // 5. Extract target `img = joint_x[:, s_txt : s_txt + s_img_target, :]` -> `final_layer` -> `unpatchify`.
         let final_img_src = if b == 1 {
             s_base.add(off_joint_x + s_txt * d * 2) as *const c_void
@@ -4342,6 +4379,106 @@ impl FluxEngine {
                 Ok(())
             }
         }
+    }
+
+    /// Limits the blocks this engine places and runs on its device to `window`, for a
+    /// forward whose other blocks run on another device, or lifts the limit with `None`.
+    /// See `BlockStreamer::set_block_window`.
+    pub fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        if window.is_some() {
+            self.refuse_what_a_block_window_cannot_carry()?;
+        }
+        self.streamer.set_block_window(window)
+    }
+
+    /// `forward_device` of one tile over this engine's block window, as one stage of a
+    /// forward split over devices (`dinkster_nn::run_block_pipeline`). The first stage
+    /// embeds the inputs; a later one takes the hidden state from `span.receive` and reads
+    /// neither `x_dev` nor the text. All but the last give theirs to `span.hand_on`; only
+    /// the last applies the final layer and writes `out_dev`. Every stage computes its own
+    /// step constants from the timestep, guidance and pooled vector.
+    ///
+    /// # Safety
+    ///
+    /// As `forward_device`: the pointers name memory of this engine's backend that is
+    /// valid for the shapes given.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_span_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        y_bf16_dev: *const c_void,
+        guidance_host: Option<&[f32]>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        span: BlockSpan<'_>,
+    ) -> Result<()> {
+        if !self.window_layers.is_empty() {
+            bail!("a forward over a span of blocks does not support context windows");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            y_bf16_dev,
+            guidance_host,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+            None,
+            span,
+        )
+    }
+
+    /// Device memory this engine's blocks can take on its device as the device is now.
+    /// See `BlockStreamer::block_room_bytes`.
+    pub fn block_room_bytes(&self) -> usize {
+        self.streamer.block_room_bytes()
+    }
+
+    /// The blocks this engine is limited to, when it is.
+    pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.streamer.block_window()
+    }
+
+    /// Device memory each block takes when it is resident whole.
+    pub fn block_device_bytes(&self) -> Vec<usize> {
+        self.streamer.block_device_bytes()
+    }
+
+    /// Only the hidden state crosses between the devices of a block window. What a later
+    /// device would need of its own is refused instead of left out: control residuals and
+    /// reference latents are buffers on one device, and context windows merge tiles there.
+    fn refuse_what_a_block_window_cannot_carry(&self) -> Result<()> {
+        let controls = self.control_double_slots.iter().any(|s| s.is_some())
+            || self.control_single_slots.iter().any(|s| s.is_some())
+            || self.modulated_double_ops.iter().any(|v| !v.is_empty())
+            || self.modulated_single_ops.iter().any(|v| !v.is_empty());
+        if controls {
+            bail!("a block window does not carry control residuals between devices; detach the controls or run the model on one device");
+        }
+        if self.uso_post_txt_prefix.is_some() || !self.kontext_refs.is_empty() {
+            bail!("a block window does not carry reference tokens between devices; run the model on one device");
+        }
+        if !self.window_layers.is_empty() {
+            bail!("a block window does not support context windows; run the model on one device");
+        }
+        Ok(())
     }
 
     /// Host convenience method for CLI / Rust tests.
@@ -4928,6 +5065,7 @@ impl FluxMultiGpuEngine {
                                             y_patch_off,
                                             0.0,
                                             Some((&cl, rank)),
+                                            BlockSpan::whole(),
                                         )?;
                                     }
                                     let mut out = vec![0.0f32; out_elems];
@@ -5271,6 +5409,9 @@ impl FluxMultiGpuEngine {
                 Ok(vp)
             }
             MultiGpuDiffusionMode::Ring { .. } => bail!("Flux does not support ring attention"),
+            MultiGpuDiffusionMode::Blocks => {
+                bail!("This Flux engine does not split weights; sample through the universal engine")
+            }
             MultiGpuDiffusionMode::Auto => unreachable!(),
         }
     }

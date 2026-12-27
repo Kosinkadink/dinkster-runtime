@@ -873,6 +873,9 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), _DISPATCH
     ]
     lib.dk_diffusion_sampling_devices.restype = ctypes.c_size_t
+    sizes = ctypes.POINTER(ctypes.c_size_t)
+    lib.dk_diffusion_weight_ranges.argtypes = [ctypes.c_void_p, sizes, sizes, sizes, ctypes.c_size_t]
+    lib.dk_diffusion_weight_ranges.restype = ctypes.c_size_t
     lib.dk_text_encoder_devices.argtypes = lib.dk_diffusion_sampling_devices.argtypes
     lib.dk_text_encoder_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
@@ -5561,6 +5564,15 @@ def sampling_ranks(
     The devices chosen are the same whatever order they are offered in: those that are
     granted enough for the whole model, or, when none is, as much as the one granted
     the most. The sampler takes the devices it is granted in their order.
+
+    `strategy` is a split's name, `require:` before it to fail when it cannot run, and
+    `exact:N:` before that to fail unless N devices run. `weights` splits the model's
+    blocks over every device that was granted memory, in the order they are offered, and
+    takes the relative share of each after a colon, as in `weights:2,1`: one share for
+    each device of the split. Required shares run the cut they name, each device ending at
+    the block nearest its share, or the sample fails when a device cannot hold its blocks.
+    Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
+    then names the cut that ran and the one the shares ask for.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []
@@ -5697,6 +5709,22 @@ class _DiffusionRanks:
             if self._lib.dk_diffusion_mapped_bytes(self._handle, sizes, len(sizes)):
                 _raise_last_err(self._lib, "dk_diffusion_mapped_bytes")
             return tuple(sizes)
+
+    def weight_ranges(self) -> tuple[tuple[int, int, int], ...]:
+        """The blocks each device ran in the calling thread's last sampling call, when that
+        call was on this sampler, returned its sample and ran a `weights` split to its end:
+        `(device ordinal, first block, end block)` for each device in stage order. Empty
+        when the call ran another way, also when it gave a `weights` split up for one
+        device, and when it failed."""
+        with self._lock:
+            if not self._handle:
+                return ()
+            capacity = len(self.backends)
+            ordinals, starts, ends = ((ctypes.c_size_t * capacity)() for _ in range(3))
+            count = self._lib.dk_diffusion_weight_ranges(
+                self._handle, ordinals, starts, ends, capacity
+            )
+            return tuple(zip(ordinals[:count], starts[:count], ends[:count]))
 
     def park_rank(self, rank: int) -> int:
         with self._lock:
@@ -6021,7 +6049,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         The sample may run on the ranks loaded on `backends`, the first of them as its
         rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
         split from `strategy`, takes the first of those ranks the split uses, and
-        reports its choice to `dispatch`.
+        reports its choice to `dispatch`, again when a later prediction of a preferred
+        weights split moves its cut or leaves it no cut and the sample goes on with one
+        device.
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")

@@ -175,9 +175,82 @@ impl ManagedResources for UnifiedFluxModel {
     }
 }
 
+impl block_split::SpanVelocity for UnifiedFluxModel {
+    fn span_velocity(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        let lanes = (shape.b * shape.f).max(1);
+        let out_elems = lanes * self.engine.out_channels() * shape.h * shape.w;
+        let last = span.is_last();
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let guidance = cond.guidance.map(|g| [g]);
+        let timesteps = vec![sigma; shape.b.max(1)];
+        unsafe {
+            self.engine.forward_span_device(
+                x_ptr,
+                DType::F32,
+                &timesteps,
+                ctx_ptr,
+                cond.s_txt,
+                y_ptr,
+                guidance.as_ref().map(|g| g.as_slice()),
+                out_ptr,
+                DType::F32,
+                lanes,
+                shape.h,
+                shape.w,
+                span,
+            )?;
+        }
+        if !last {
+            return Ok(None);
+        }
+        self.host_io.finish(&self.backend, out_elems).map(Some)
+    }
+}
+
+impl BlockStage for UnifiedFluxModel {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        (!self.control_slots.is_empty()).then_some(BlockSplitRefused::Controls)
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.engine.block_device_bytes()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.engine.block_window()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        self.engine.set_block_window(window)
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.engine.block_room_bytes()
+    }
+}
+
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
+    }
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        // Flux.2 and Chroma have no forward over a span of blocks.
+        match self.kind.splits_blocks() {
+            true => Some(self),
+            false => None,
+        }
+    }
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        block_split::OneStreamRanks::boxed(self, peers, shape)
     }
     fn media_descriptor(&self) -> FamilyMediaDescriptor {
         FamilyMediaDescriptor::flux_mmdit()
@@ -1370,9 +1443,75 @@ impl ManagedResources for UnifiedQwenImageModel {
     }
 }
 
+impl block_split::SpanVelocity for UnifiedQwenImageModel {
+    fn span_velocity(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        let lanes = (shape.b * shape.f).max(1);
+        let out_elems = lanes * self.engine.out_channels() * shape.h * shape.w;
+        let last = span.is_last();
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let timesteps = vec![sigma; shape.b.max(1)];
+        unsafe {
+            self.engine.forward_span_device(
+                x_ptr,
+                DType::F32,
+                &timesteps,
+                ctx_ptr,
+                cond.s_txt,
+                out_ptr,
+                DType::F32,
+                lanes,
+                shape.h,
+                shape.w,
+                span,
+            )?;
+        }
+        if !last {
+            return Ok(None);
+        }
+        self.host_io.finish(&self.backend, out_elems).map(Some)
+    }
+}
+
+impl BlockStage for UnifiedQwenImageModel {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        (!self.control_slots.is_empty()).then_some(BlockSplitRefused::Controls)
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.engine.block_device_bytes()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.engine.block_window()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        self.engine.set_block_window(window)
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.engine.block_room_bytes()
+    }
+}
+
 impl DiffusionModel for UnifiedQwenImageModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::QwenImage
+    }
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        Some(self)
+    }
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        block_split::OneStreamRanks::boxed(self, peers, shape)
     }
     fn managed(&self) -> Option<&dyn ManagedResources> {
         Some(self)

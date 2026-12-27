@@ -135,6 +135,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
     dispatch: Option<DkDispatch>,
 ) -> i32 {
     status(dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
+        crate::sampling::forget_weight_ranges();
         let h = handle.as_mut().context("Null diffusion handle")?;
         let _attention = h.attention_scope();
         let granted = crate::sampling::granted_ranks(ranks, rank_count)?;
@@ -220,7 +221,9 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
         ensure!(out.final_video_latent.len() == latent_len, "Unexpected sampled latent shape");
         let result = std::slice::from_raw_parts_mut(latent, latent_len);
         result.copy_from_slice(&out.final_video_latent);
-        wan_process_latent_out_inplace(result, channels)
+        wan_process_latent_out_inplace(result, channels)?;
+        crate::sampling::keep_weight_ranges(handle, call.engine.block_ranges());
+        Ok(())
     }))
 }
 

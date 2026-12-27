@@ -12,6 +12,7 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
         has_negative: true,
         windows: None,
         controlled: false,
+        splits_blocks: heads.is_some(),
     }
 }
 
@@ -297,6 +298,145 @@ struct Rank {
     backing: HostWeights,
     /// What the rank states of its host weights as a port. `None` states nothing.
     states: Option<fn(&Rank) -> Declared<HostWeights>>,
+    blocks: Option<Blocks>,
+}
+
+/// The blocks a rank splits with others: what they take on a device, what its device
+/// has, and what a pass needs beside them, which a split learns only by running one.
+struct Blocks {
+    bytes: Vec<usize>,
+    window: Option<std::ops::Range<usize>>,
+    device: usize,
+    pass: usize,
+    /// What a pass of the unconditional prediction needs beside the blocks, when that is
+    /// not what the conditional one needs.
+    unconditional_pass: Option<usize>,
+    parked: bool,
+    /// The blocks of every pass the rank ran, and how often its window was set.
+    ran: Vec<std::ops::Range<usize>>,
+    windows_set: usize,
+    hidden: Vec<f32>,
+}
+
+impl Blocks {
+    fn on(device: usize, pass: usize) -> Self {
+        Self {
+            bytes: vec![10; 8],
+            window: None,
+            device,
+            pass,
+            unconditional_pass: None,
+            parked: false,
+            ran: Vec::new(),
+            windows_set: 0,
+            hidden: Vec::new(),
+        }
+    }
+
+    fn embed(video: &[f32], audio: &[f32], sigma: f32, cond: &DiffusionConditioning) -> Vec<f32> {
+        let lane = if cond.is_uncond_lane { -0.3 } else { 0.2 };
+        video.iter().chain(audio).map(|x| x * sigma + lane).collect()
+    }
+
+    /// Blocks do not commute, so a pass that ran them out of order shows.
+    fn run(hidden: &mut [f32], block: usize) {
+        for value in hidden {
+            *value = *value * 0.75 + block as f32 * 0.125;
+        }
+    }
+
+    fn refused(
+        &self,
+        window: &std::ops::Range<usize>,
+        cond: &DiffusionConditioning,
+    ) -> Option<dinkster_nn::BlockWindowDoesNotFit> {
+        let needed_bytes: usize = self.bytes[window.clone()].iter().sum();
+        let pass = self.unconditional_pass.filter(|_| cond.is_uncond_lane).unwrap_or(self.pass);
+        (needed_bytes + pass > self.device).then(|| dinkster_nn::BlockWindowDoesNotFit {
+            start: window.start,
+            end: window.end,
+            needed_bytes,
+            available_bytes: self.device - pass,
+        })
+    }
+}
+
+impl BlockStage for Rank {
+    fn block_split_refused(&self) -> Option<BlockSplitRefused> {
+        self.controlled.then_some(BlockSplitRefused::Controls)
+    }
+    fn block_device_bytes(&self) -> Vec<usize> {
+        self.blocks.as_ref().unwrap().bytes.clone()
+    }
+    fn block_window(&self) -> Option<std::ops::Range<usize>> {
+        self.blocks.as_ref().unwrap().window.clone()
+    }
+    fn set_block_window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<()> {
+        let blocks = self.blocks.as_mut().unwrap();
+        blocks.windows_set += usize::from(blocks.window != window);
+        blocks.window = window;
+        Ok(())
+    }
+    fn block_room_bytes(&self) -> usize {
+        self.blocks.as_ref().unwrap().device
+    }
+}
+
+struct RankStages<'a>(Vec<&'a mut Rank>);
+
+impl BlockRanks for RankStages<'_> {
+    fn stages(&self) -> usize {
+        self.0.len()
+    }
+    fn model(&mut self, stage: usize) -> &mut dyn DiffusionModel {
+        &mut *self.0[stage]
+    }
+    fn forward(
+        &mut self,
+        stage: usize,
+        video: &[f32],
+        audio: &[f32],
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        span: dinkster_nn::BlockSpan<'_>,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let rank = &mut *self.0[stage];
+        let backend = rank.backend.clone();
+        let blocks = rank.blocks.as_mut().unwrap();
+        assert!(!blocks.parked, "a parked rank ran a pass");
+        let window = blocks.window.clone().context("a stage ran without a window")?;
+        if let Some(refused) = blocks.refused(&window, cond) {
+            return Err(refused.into());
+        }
+        let dinkster_nn::BlockSpan { receive, hand_on } = span;
+        assert_eq!(receive.is_none(), window.start == 0);
+        assert_eq!(hand_on.is_none(), window.end == blocks.bytes.len());
+        let bytes = (video.len() + audio.len()) * size_of::<f32>();
+        match receive {
+            None => blocks.hidden = Blocks::embed(video, audio, sigma, cond),
+            Some(receive) => {
+                blocks.hidden = vec![f32::NAN; video.len() + audio.len()];
+                let into = dinkster_nn::CarriedBuf { ptr: blocks.hidden.as_mut_ptr().cast(), bytes };
+                receive(&backend, &[into])?;
+            }
+        }
+        for block in window.clone() {
+            Blocks::run(&mut blocks.hidden, block);
+        }
+        blocks.ran.push(window);
+        match hand_on {
+            Some(hand_on) => {
+                let from = dinkster_nn::CarriedBuf { ptr: blocks.hidden.as_mut_ptr().cast(), bytes };
+                hand_on(&backend, &[from])?;
+                Ok(None)
+            }
+            None => {
+                let (video, audio) = blocks.hidden.split_at(video.len());
+                Ok(Some((video.to_vec(), audio.to_vec())))
+            }
+        }
+    }
+    fn idle(&mut self, _: usize) {}
 }
 
 impl ManagedResources for Rank {
@@ -319,19 +459,43 @@ impl ParkableStage for Rank {
         "window probe"
     }
     fn is_parked(&self) -> bool {
-        false
+        self.blocks.as_ref().is_some_and(|blocks| blocks.parked)
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        unreachable!()
+        self.blocks.as_mut().unwrap().parked = true;
+        Ok(0)
     }
     fn resume_on_gpu(&mut self, _: usize) -> Result<usize> {
-        unreachable!()
+        let blocks = self.blocks.as_mut().unwrap();
+        let all = 0..blocks.bytes.len();
+        let conditional = DiffusionConditioning::default();
+        if let Some(refused) = blocks.refused(&blocks.window.clone().unwrap_or(all), &conditional) {
+            return Err(refused.into());
+        }
+        blocks.parked = false;
+        Ok(0)
     }
 }
 
 impl DiffusionModel for Rank {
     fn managed(&self) -> Option<&dyn ManagedResources> {
         self.states.is_some().then_some(self as &dyn ManagedResources)
+    }
+
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        match self.blocks {
+            Some(_) => Some(self),
+            None => None,
+        }
+    }
+
+    fn block_ranks<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        _: DiffusionTensorShape,
+        _: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        Ok(Box::new(RankStages(block_split::ranks_of_one_family(self, peers)?)))
     }
 
     fn set_active_sample_sigmas(&mut self, _: &[f32], _: &[f32]) {
@@ -497,6 +661,16 @@ impl DiffusionModel for Rank {
         _: Option<(usize, usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.backend.check_cancelled()?;
+        if let Some(blocks) = &mut self.blocks {
+            assert!(!blocks.parked && blocks.window.is_none(), "a whole pass ran under a block window");
+            let mut hidden = Blocks::embed(video, audio, sigma, cond);
+            for block in 0..blocks.bytes.len() {
+                Blocks::run(&mut hidden, block);
+            }
+            blocks.ran.push(0..blocks.bytes.len());
+            let (video, audio) = hidden.split_at(video.len());
+            return Ok((video.to_vec(), audio.to_vec()));
+        }
         let carry = cond.h3_ext.as_ref().is_some_and(|ext| {
             let Some(mask) = &ext.h3_cond.denoise_mask else {
                 return false;
@@ -534,6 +708,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
             start: 0,
             active: false,
             mesh: None,
+            blocks: None,
             backing: Vec::new(),
         states: None,
         };
@@ -550,6 +725,8 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         secondary_per_t: (0, 0),
         context_dim: 1,
         patch_size: 1,
+        block_cut: None,
+        block_ranges: None,
     })
 }
 
@@ -615,6 +792,7 @@ fn a_rank_joins_a_managed_group_only_if_it_holds_what_the_family_stated() -> Res
                 start: 0,
                 active: false,
                 mesh: None,
+            blocks: None,
                 backing: backing.clone(),
                 states,
             }))
@@ -761,6 +939,7 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         start: 0,
         active: false,
         mesh: None,
+            blocks: None,
         backing: Vec::new(),
         states: None,
     };
@@ -801,6 +980,9 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::parse(name)?)?;
         assert_eq!(first.mesh, Some((1, 2, fp8)));
     }
+    // Borrowed models have no engine that gives them their other blocks back.
+    let refused = run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
     assert_eq!(result.final_video_latent, expected.final_video_latent);
     assert_eq!(result.final_audio_latent, expected.final_audio_latent);
     Ok(())
@@ -1022,6 +1204,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
         start: 0,
         active: false,
         mesh: None,
+            blocks: None,
         backing: Vec::new(),
         states: None,
     };
@@ -1122,5 +1305,411 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
             );
         }
     }
+    Ok(())
+}
+
+/// A group whose ranks split eight blocks of ten bytes: rank `r` computes in host memory
+/// that has `devices[r].0` bytes for it, of which a pass takes `devices[r].1` beside blocks.
+fn block_group(devices: &[(usize, usize)]) -> Result<UniversalMultiGpuEngine> {
+    let mut group = engine(devices.len())?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    group.workgroup.with_ranks(|ranks| {
+        for (rank, &(device, pass)) in ranks.iter_mut().zip(devices) {
+            let model: &mut dyn std::any::Any = &mut *rank.model;
+            let rank = model.downcast_mut::<Rank>().unwrap();
+            rank.blocks = Some(Blocks::on(device, pass));
+        }
+        Ok(())
+    })?;
+    Ok(group)
+}
+
+/// What a sample of a block group returned, what it reported, and the ranges it left.
+type BlockSample = (Result<Vec<f32>>, Vec<(usize, String, String)>, Option<Vec<usize>>);
+
+fn block_sample(group: &mut UniversalMultiGpuEngine, strategy: &str, controls: &[ControlSlotSpec]) -> BlockSample {
+    let cond = DiffusionConditioning::default();
+    let mut reported = Vec::new();
+    let granted: Vec<usize> = (0..group.world_size()).collect();
+    let sampled = group.sample_f32(
+        &granted,
+        SamplingStrategy::parse(strategy).unwrap(),
+        &CFGGuider { cfg_scale: 2.0, sampler: SamplerKind::Euler, ..Default::default() },
+        vec![0.4; 24],
+        vec![-0.2; 32],
+        DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+        16,
+        &[1., 0.6, 0.],
+        &cond,
+        Some(&cond),
+        &[],
+        controls,
+        |ranks, split, reason| {
+            reported.push((ranks, split.to_string(), reason.to_string()));
+            Ok(())
+        },
+    );
+    let ranges = group.block_ranges().map(|ranges| {
+        assert_eq!(ranges.ordinals, vec![0; ranges.bounds.len() - 1]);
+        ranges.bounds.clone()
+    });
+    (sampled.map(|out| [out.final_video_latent, out.final_audio_latent].concat()), reported, ranges)
+}
+
+/// What each rank of a block group holds: its window, whether it left its device, the
+/// passes it ran and how often its window changed.
+fn block_ranks_of(
+    group: &mut UniversalMultiGpuEngine,
+) -> Vec<(Option<std::ops::Range<usize>>, bool, Vec<std::ops::Range<usize>>, usize)> {
+    group
+        .workgroup
+        .with_ranks(|ranks| {
+            Ok(ranks
+                .iter_mut()
+                .map(|rank| {
+                    let model: &mut dyn std::any::Any = &mut *rank.model;
+                    let blocks = model.downcast_mut::<Rank>().unwrap().blocks.as_mut().unwrap();
+                    let ran = std::mem::take(&mut blocks.ran);
+                    (blocks.window.clone(), blocks.parked, ran, blocks.windows_set)
+                })
+                .collect())
+        })
+        .unwrap()
+}
+
+fn reported(ranks: usize, split: &str, reason: &str) -> Vec<(usize, String, String)> {
+    vec![(ranks, split.to_string(), reason.to_string())]
+}
+
+/// The reason a weights split gives when the devices' memory moved the cut its shares
+/// ask for: the blocks each stage but the last ends at, as run and as asked.
+fn moved(ran: &[usize], asked: &[usize]) -> String {
+    format!("the GPUs' memory holds the weights cut at blocks {ran:?}, not at the {asked:?} the shares ask for")
+}
+
+#[test]
+fn a_weights_request_names_its_shares_and_devices() {
+    let parse = |value: &str| SamplingStrategy::parse(value).map_err(|error| error.to_string());
+    let plain = parse("weights").unwrap();
+    assert_eq!((plain.mode, plain.mode.as_str()), (MultiGpuDiffusionMode::Blocks, "weights"));
+    assert!(!plain.required && plain.shares().is_none());
+    assert_eq!(parse("weights:2,1").unwrap().shares(), Some(&[2, 1][..]));
+    let all = parse("exact:3:require:weights:4, 1,3").unwrap();
+    assert!(all.required);
+    assert_eq!((all.exact, all.shares()), (Some(3), Some(&[4, 1, 3][..])));
+    assert_eq!(parse("exact:2:weights").unwrap().exact, Some(2));
+
+    // Shares are one positive share for each of two or more devices, of weights alone.
+    for refused in [
+        "weights:2,0",
+        "weights:2,",
+        "weights:2,-1",
+        "weights:1.5,1",
+        "weights:3",
+        "weights:",
+        "weights:1,1,1,1,1,1,1,1,1",
+        "exact:3:weights:2,1",
+        "exact:1:weights:2,1",
+        "ring:2,1",
+        "require:auto:1,1",
+    ] {
+        assert!(parse(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn a_weights_split_takes_every_device_that_was_granted_memory() {
+    let all = |_, _| true;
+    let weights = |strategy: &str| request(strategy, H3_HEADS, 2.0);
+    let select = |strategy: &str, granted: &[usize]| {
+        let budgets = RankBudgets { granted, whole: 100 };
+        select_ranks(&weights(strategy), granted.len(), Some(budgets), all)
+            .map(|chosen| (chosen.split(false), chosen.devices.clone(), chosen.reason()))
+            .map_err(|error| error.to_string())
+    };
+    let ran = |split, devices: &[usize], reason: &str| Ok((split, devices.to_vec(), reason.to_string()));
+    // A small grant holds the blocks it can, which no other split lets it do.
+    assert_eq!(select("weights", &[5, 100]), ran("weights", &[0, 1], ""));
+    assert_eq!(select("weights", &[60, 5, 50]), ran("weights", &[0, 1, 2], ""));
+    assert_eq!(select("auto", &[5, 100]).unwrap().0, "single");
+    // A device that was granted nothing holds no block.
+    assert_eq!(
+        select("weights", &[60, 0, 50]),
+        ran("weights", &[0, 2], "GPU 1's memory grant keeps too little of the model on it")
+    );
+    // Grants that together are less than the weights cannot hold them, whatever the cut.
+    let short = "the GPUs' memory grants together cannot hold the model's weights";
+    let declined = select("weights", &[40, 50]).unwrap();
+    assert_eq!((declined.0, declined.1), ("single", vec![1]));
+    assert!(declined.2.starts_with(short), "{}", declined.2);
+    assert!(select("require:weights", &[40, 50]).unwrap_err().contains(short));
+    // What a grant holds beside its blocks is not known here, so a split that may fit runs.
+    assert_eq!(select("require:weights", &[50, 50]), ran("weights", &[0, 1], ""));
+
+    // Shares name the devices of the split in the order they are offered.
+    assert_eq!(select("weights:2,1", &[60, 50, 70]), ran("weights", &[0, 1], ""));
+    assert_eq!(select("exact:2:weights", &[60, 50, 70]), ran("weights", &[0, 1], ""));
+    assert!(select("weights:1,1,1", &[60, 0, 70]).unwrap_err().contains("name 3 GPUs, but 2 can take part"));
+    assert!(select("weights:1,1,1", &[60, 70]).is_err());
+
+    // Windows and controls stay on one device each, and a family without a forward
+    // over a span has nothing to split. A preference falls back and says why.
+    let controlled = RankRequest { controlled: true, ..weights("weights") };
+    let declined = select_ranks(&controlled, 2, None, all).unwrap();
+    assert_eq!(declined.split(false), "guidance");
+    assert_eq!(declined.declined, Some(RankReason::Weights(BlockSplitRefused::Controls)));
+    let required = RankRequest { controlled: true, ..weights("require:weights") };
+    assert!(select_ranks(&required, 2, None, all).is_err());
+    let whole = RankRequest { splits_blocks: false, ..weights("weights") };
+    let declined = select_ranks(&whole, 2, None, all).unwrap();
+    assert_eq!(declined.declined, Some(RankReason::Weights(BlockSplitRefused::Unsupported)));
+    assert_eq!(select_ranks(&weights("weights"), 1, None, all).unwrap().declined, Some(RankReason::OneDevice));
+    // An exact count binds a preference too: the fallback uses two devices or fails.
+    let one = RankRequest { controlled: true, cfg: 1.0, ..weights("exact:2:weights") };
+    assert!(select_ranks(&one, 2, None, all).is_err());
+}
+
+#[test]
+fn a_weights_split_samples_what_one_rank_samples_and_says_which_blocks_ran_where() -> Result<()> {
+    let (whole, told, ranges) = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]);
+    let whole = whole?;
+    assert_eq!((told, ranges), (reported(1, "single", ""), None));
+
+    // Two devices with room for half the blocks and a pass each.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    let (split, told, ranges) = block_sample(&mut group, "weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 4, 8])));
+    let ranks = block_ranks_of(&mut group);
+    assert_eq!((ranks[0].0.clone(), ranks[1].0.clone()), (Some(0..4), Some(4..8)));
+    // Two predictions a step for two steps, every one over both stages in order.
+    assert_eq!(ranks[0].2, vec![0..4; 4]);
+    assert_eq!(ranks[1].2, vec![4..8; 4]);
+
+    // The same request runs the cut the ranks hold: nothing is placed again.
+    let (again, told, ranges) = block_sample(&mut group, "weights", &[]);
+    assert_eq!(again?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 4, 8])));
+    assert_eq!(block_ranks_of(&mut group).iter().map(|rank| rank.3).collect::<Vec<_>>(), [1, 1]);
+
+    // Shares move the cut, and the ranges say where it is. Three quarters of the bytes
+    // end at block 6; the first device holds five blocks beside a pass, and a
+    // preference says that its memory moved the cut.
+    let (shared, told, ranges) = block_sample(&mut group, "weights:3,1", &[]);
+    assert_eq!(shared?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", &moved(&[5], &[6])), Some(vec![0, 5, 8])));
+    let roomy = &mut block_group(&[(1000, 0), (1000, 0), (1000, 0)])?;
+    let (three, told, ranges) = block_sample(roomy, "weights:1,2,1", &[]);
+    assert_eq!(three?, whole);
+    assert_eq!((told, ranges), (reported(3, "weights", ""), Some(vec![0, 2, 6, 8])));
+
+    // Another split lifts the windows: both ranks hold the model whole again.
+    let (guided, told, ranges) = block_sample(&mut group, "auto", &[]);
+    assert_eq!(guided?, whole);
+    assert_eq!((told, ranges), (reported(2, "guidance", ""), None));
+    assert!(block_ranks_of(&mut group).iter().all(|rank| rank.0.is_none() && !rank.1));
+    Ok(())
+}
+
+#[test]
+fn required_shares_run_their_own_cut_or_fail() -> Result<()> {
+    let whole = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]).0?;
+    let unheld = |stage| BlockSplitRefused::Shares { stage }.to_string();
+
+    // Halves run as asked on devices whose room would cut the blocks at 5 and at 3.
+    for devices in [[(100, 0), (50, 0)], [(50, 0), (100, 0)]] {
+        let mut group = block_group(&devices)?;
+        let (split, told, ranges) = block_sample(&mut group, "require:weights:1,1", &[]);
+        assert_eq!(split?, whole);
+        assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 4, 8])));
+    }
+
+    // Three quarters end at block 6. The first device holds five blocks beside a pass,
+    // which its first pass shows: nothing is reported, no block moves to the other
+    // device, and no prediction runs.
+    for strategy in ["require:weights:3,1", "exact:2:require:weights:3,1"] {
+        let mut group = block_group(&[(60, 10), (60, 10)])?;
+        let (failed, told, ranges) = block_sample(&mut group, strategy, &[]);
+        let error = format!("{:#}", failed.unwrap_err());
+        assert!(error.starts_with("Cannot run required GPU strategy weights: "), "{error}");
+        assert!(error.contains(&unheld(0)), "{error}");
+        assert_eq!((told, ranges), (Vec::new(), None), "{strategy}");
+        let ranks = block_ranks_of(&mut group);
+        assert_eq!((ranks[0].0.clone(), ranks[1].0.clone()), (Some(0..6), Some(6..8)));
+        assert!(ranks.iter().all(|rank| rank.2.is_empty()), "{strategy}");
+    }
+
+    // The later device is the one that cannot hold its share.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    let error = format!("{:#}", block_sample(&mut group, "require:weights:1,3", &[]).0.unwrap_err());
+    assert!(error.contains(&unheld(1)), "{error}");
+
+    // A preference for the same shares runs the cut the memory holds and says so, also
+    // with an exact count. The required shares then do not run the cut it left.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    for strategy in ["weights:3,1", "exact:2:weights:3,1"] {
+        let (split, told, ranges) = block_sample(&mut group, strategy, &[]);
+        assert_eq!(split?, whole, "{strategy}");
+        assert_eq!((told, ranges), (reported(2, "weights", &moved(&[5], &[6])), Some(vec![0, 5, 8])));
+    }
+    let (failed, told, ranges) = block_sample(&mut group, "require:weights:3,1", &[]);
+    assert!(format!("{:#}", failed.unwrap_err()).contains(&unheld(0)));
+    assert_eq!((told, ranges), (Vec::new(), None));
+
+    // A required split without shares still cuts by room and moves its cut.
+    let mut group = block_group(&[(80, 10), (60, 30)])?;
+    let (split, told, ranges) = block_sample(&mut group, "require:weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 5, 8])));
+    Ok(())
+}
+
+#[test]
+fn a_weights_split_says_what_a_later_prediction_makes_of_it() -> Result<()> {
+    let whole = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]).0?;
+    // The unconditional prediction needs 30 bytes on the first device beside its blocks
+    // where the conditional one, which runs first, needs 10: halves fit the first
+    // prediction and not the second, which leaves the first device three blocks.
+    let group = |second: usize| -> Result<UniversalMultiGpuEngine> {
+        let mut group = block_group(&[(60, 10), (second, 10)])?;
+        group.workgroup.with_ranks(|ranks| {
+            let model: &mut dyn std::any::Any = &mut *ranks[0].model;
+            model.downcast_mut::<Rank>().unwrap().blocks.as_mut().unwrap().unconditional_pass = Some(30);
+            Ok(())
+        })?;
+        Ok(group)
+    };
+    let halves = reported(2, "weights", "");
+
+    // Shares whose cut moved are reported again with the cut that ran. A cut by room
+    // that moved has nothing new to say.
+    let (split, told, ranges) = block_sample(&mut group(60)?, "weights:1,1", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!(told, [halves.clone(), reported(2, "weights", &moved(&[3], &[4]))].concat());
+    assert_eq!(ranges, Some(vec![0, 3, 8]));
+    let (split, told, ranges) = block_sample(&mut group(60)?, "weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (halves.clone(), Some(vec![0, 3, 8])));
+
+    // A second device that holds four blocks beside a pass cannot take a fifth: a
+    // preference goes on on the first rank and says so, a required split and an exact
+    // count fail.
+    let refused = BlockSplitRefused::Memory { stage: Some(1) }.to_string();
+    let (single, told, ranges) = block_sample(&mut group(50)?, "weights:1,1", &[]);
+    assert_eq!(single?, whole);
+    assert_eq!(told, [halves.clone(), reported(1, "single", &refused)].concat());
+    assert_eq!(ranges, None);
+    for strategy in ["require:weights", "exact:2:weights"] {
+        let (failed, told, ranges) = block_sample(&mut group(50)?, strategy, &[]);
+        assert!(format!("{:#}", failed.unwrap_err()).contains(&refused), "{strategy}");
+        assert_eq!((told, ranges), (halves.clone(), None), "{strategy}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ranks_that_split_their_blocks_run_whole_in_the_step_calls_after() -> Result<()> {
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
+    let cond = DiffusionConditioning::default();
+    let step = |group: &UniversalMultiGpuEngine, mode| {
+        group.eval_dual_step_f32(
+            mode,
+            &[0.4; 24],
+            &[-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            0.5,
+            StepInput::Sigma { max_sigma: 1.0 },
+            0,
+            &cond,
+            Some(&cond),
+            2.0,
+            &[],
+        )
+    };
+    // One step is no weights split. Each rank of a split CFG step runs every block.
+    let refused = step(&group, MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
+    step(&group, MultiGpuDiffusionMode::Guidance)?;
+    let ranks = block_ranks_of(&mut group);
+    assert!(ranks.iter().all(|rank| rank.0.is_none() && rank.2.last() == Some(&(0..8))));
+    Ok(())
+}
+
+#[test]
+fn a_weights_split_moves_its_cut_when_a_device_refuses_and_runs_on_one_when_none_fits() -> Result<()> {
+    let whole = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]).0?;
+
+    // The second device needs 30 bytes for a pass, which only its first pass shows:
+    // the cut by room gives it four blocks, and it holds three beside a pass.
+    let mut group = block_group(&[(80, 10), (60, 30)])?;
+    let (split, told, ranges) = block_sample(&mut group, "weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 5, 8])));
+    let ranks = block_ranks_of(&mut group);
+    // The pass that was refused counts for nothing: its first stage ran again.
+    assert_eq!(ranks[0].2, [vec![0..4], vec![0..5; 4]].concat());
+    assert_eq!(ranks[1].2, vec![5..8; 4]);
+
+    // Ranks at rest come back with the blocks of the cut they are given, not of the one
+    // they held: a later call gives the first device less than its four blocks need.
+    let halves = moved(&[3], &[4]);
+    for (strategy, cut, reason) in [("weights:1,1", vec![0, 3, 8], halves.as_str()), ("weights", vec![0, 1, 8], "")] {
+        let mut group = block_group(&[(100, 10), (100, 10)])?;
+        assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
+        group.workgroup.with_ranks(|ranks| {
+            for (rank, device) in ranks.iter_mut().zip([40, 100]) {
+                let model: &mut dyn std::any::Any = &mut *rank.model;
+                let blocks = model.downcast_mut::<Rank>().unwrap().blocks.as_mut().unwrap();
+                (blocks.parked, blocks.device) = (true, device);
+            }
+            Ok(())
+        })?;
+        let (split, told, ranges) = block_sample(&mut group, strategy, &[]);
+        assert_eq!(split?, whole, "{strategy}");
+        assert_eq!((told, ranges), (reported(2, "weights", reason), Some(cut)), "{strategy}");
+    }
+
+    // No cut leaves both devices their blocks beside a pass. A preference runs on the
+    // first rank and reports that; the other rank leaves its device.
+    let mut tight = block_group(&[(1000, 0), (40, 35)])?;
+    let (single, told, ranges) = block_sample(&mut tight, "weights", &[]);
+    assert_eq!(single?, whole);
+    let refused = BlockSplitRefused::Memory { stage: Some(1) }.to_string();
+    assert_eq!((told, ranges), (reported(1, "single", &refused), None));
+    let ranks = block_ranks_of(&mut tight);
+    assert_eq!((ranks[0].0.clone(), ranks[0].1), (None, false));
+    assert_eq!((ranks[1].0.clone(), ranks[1].1, ranks[1].2.len()), (None, true, 0));
+
+    // Devices whose room together is less than the blocks are refused nothing: no cut is
+    // tried, and the reason names no device.
+    let mut short = block_group(&[(40, 0), (30, 0)])?;
+    let (single, told, _) = block_sample(&mut short, "weights", &[]);
+    assert_eq!(single?, whole);
+    let unplaced = BlockSplitRefused::Memory { stage: None }.to_string();
+    assert_eq!(told, reported(1, "single", &unplaced));
+
+    // A required split and an exact count fail instead, and report nothing.
+    for strategy in ["require:weights", "exact:2:weights", "weights:1,1"] {
+        let mut tight = block_group(&[(1000, 0), (40, 35)])?;
+        let (failed, told, ranges) = block_sample(&mut tight, strategy, &[]);
+        let single = strategy == "weights:1,1";
+        assert_eq!(failed.is_ok(), single, "{strategy}");
+        assert_eq!((told.len(), ranges), (usize::from(single), None), "{strategy}");
+        if let Err(error) = failed {
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+    }
+
+    // A control is refused before anything is placed, and the sample that carries one
+    // leaves no ranges of the split before it behind.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
+    let (_, told, ranges) = block_sample(&mut group, "weights", &[ControlSlotSpec::default()]);
+    assert_eq!(told.first().map(|told| told.1.as_str()), Some("guidance"));
+    assert_eq!(ranges, None);
     Ok(())
 }

@@ -141,6 +141,7 @@ unsafe fn sample(
     status(dinkster_hal::with_cancel_probe(
         cancelled,
         || -> Result<()> {
+            crate::sampling::forget_weight_ranges();
             let h = handle.as_mut().context("Null diffusion handle")?;
             let _attention = h.attention_scope();
             let granted = granted?;
@@ -236,6 +237,7 @@ unsafe fn sample(
             for (dst, &z) in result.iter_mut().zip(&out.final_video_latent) {
                 *dst = z / FLUX1_LATENT_SCALE + FLUX1_LATENT_SHIFT;
             }
+            crate::sampling::keep_weight_ranges(handle, call.engine.block_ranges());
             Ok(())
         },
     ))

@@ -153,6 +153,12 @@ impl DiffusionFamilyKind {
             _ => None,
         }
     }
+
+    /// Whether the family has a forward over a span of blocks, which a weights split
+    /// runs on each device.
+    pub fn splits_blocks(self) -> bool {
+        matches!(self, Self::MiniMaxH3 | Self::Flux1 | Self::Wan | Self::QwenImage)
+    }
 }
 
 /// Canonical `[B, C, F, H, W]` latent tensor shape (`F == 1` for 2D `[B, C, H, W]` image models).
@@ -1326,6 +1332,22 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         bail!("{} does not support sequence splitting", self.family_name())
     }
 
+    /// This model as one stage of a weights split, when its family has a forward over
+    /// a span of blocks.
+    fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
+        None
+    }
+
+    /// This model and `peers` as the stages of a weights split, in that order.
+    fn block_ranks<'a>(
+        &'a mut self,
+        _peers: &'a mut [&mut dyn DiffusionModel],
+        _shape: DiffusionTensorShape,
+        _aud_t: usize,
+    ) -> Result<Box<dyn BlockRanks + 'a>> {
+        bail!("{} does not split its weights over GPUs", self.family_name())
+    }
+
     fn family_kind(&self) -> DiffusionFamilyKind;
     fn family_name(&self) -> &'static str {
         self.family_kind().as_str()
@@ -1461,12 +1483,7 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
                 )
             }
             DiffusionFamilyKind::Wan | DiffusionFamilyKind::HunyuanVideo => {
-                let t = if sigma <= 1.0001 {
-                    sigma * 1000.0
-                } else {
-                    sigma
-                };
-                let ts = vec![t; shape.b.max(1)];
+                let ts = vec![thousandfold_timestep(sigma); shape.b.max(1)];
                 self.forward_raw_host_f32(
                     x_f32,
                     shape,
@@ -1527,6 +1544,16 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
         _cond: &DiffusionConditioning,
     ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         Ok(None)
+    }
+}
+
+/// The timestep Wan and HunyuanVideo read for `sigma`: a thousandfold, unless the caller
+/// has scaled it already.
+fn thousandfold_timestep(sigma: f32) -> f32 {
+    if sigma <= 1.0001 {
+        sigma * 1000.0
+    } else {
+        sigma
     }
 }
 
@@ -1975,6 +2002,7 @@ fn sample_with_ranks(
     model: &mut dyn DiffusionModel,
     peers: &mut [&mut dyn DiffusionModel],
     mode: MultiGpuDiffusionMode,
+    blocks: Option<BlockRun<'_>>,
     guider_template: &CFGGuider<'_>,
     init_latent_f32: Vec<f32>,
     init_secondary_f32: Vec<f32>,
@@ -2395,32 +2423,12 @@ fn sample_with_ranks(
             _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false)?,
         };
         model.sequence_velocity(peers, config, shape, eff_aud_t, &conditions)?
+    } else if mode == MultiGpuDiffusionMode::Blocks {
+        let run = blocks.context("A weights split samples through UniversalMultiGpuEngine::sample_f32")?;
+        block_velocity(model, peers, run, &guider, shape, eff_aud_t, sigmas, &substeps)?
     } else {
         Box::new(|primary, secondary, sigma, cond| {
-            if shape.b == 1 && cond.is_uncond_lane {
-                model.update_hook_step_scales(sigma, max_sigma, 2, Some(&[0., 1.]))?;
-            } else {
-                model.update_hook_step_scales(sigma, max_sigma, shape.b.max(1), None)?;
-            }
-            model.update_control_step(
-                sigma,
-                max_sigma,
-                None,
-                Some(shape.f.max(1)),
-                None,
-                (0., 1.),
-                (0., 1.),
-            )?;
-            model.eval_dual_velocity_host_f32(
-                primary,
-                secondary,
-                shape,
-                eff_aud_t,
-                sigma,
-                cond,
-                (0., 0.),
-                None,
-            )
+            predict_on_one_rank(model, primary, secondary, sigma, max_sigma, shape, eff_aud_t, cond)
         })
     };
     let mut adapter = VelocityAdapter { forward, resident };
@@ -2475,11 +2483,14 @@ pub fn sample_diffusion_model_f32(
 }
 
 mod audio_3d;
+mod block_split;
 mod image_dit;
 mod multigpu;
 mod video_unet_av;
 
 pub use audio_3d::*;
+pub use block_split::{BlockRanks, BlockSplitRefused, BlockStage};
+use block_split::{block_velocity, predict_on_one_rank, BlockCut, BlockRun};
 pub use image_dit::*;
 pub use multigpu::*;
 pub use video_unet_av::*;
