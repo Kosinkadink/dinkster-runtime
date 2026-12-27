@@ -2886,6 +2886,13 @@ int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
     return 0;
 }
 
+int dk_cuda_graph_upload(DkCudaContext* ctx, void* exec) {
+    bind_ctx(ctx);
+    cudaError_t err = cudaGraphUpload(reinterpret_cast<cudaGraphExec_t>(exec), ctx->compute_stream);
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    return -static_cast<int>(err);
+}
+
 int dk_graph_launch(DkCudaContext* ctx, void* exec) {
     bind_ctx(ctx);
     // The negated CUDA error code, so the caller's message says why the launch failed.
