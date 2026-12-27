@@ -2708,9 +2708,9 @@ impl WanEngine {
             (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
         };
 
-        // A transformer self-attention schedule does not apply to the separate text/image KVs.
         let mut cross = dinkster_nn::current_attention_step_context();
-        let _cross_attention = cross.schedule.take().map(|_| cross.install());
+        cross.site = dinkster_kernels::AttentionSite::TextCross;
+        let _cross_attention = cross.install();
         let kv_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_txt * d };
         flash_attn_bf16_strided_out_checked(
             q_buf_ptr,
@@ -2824,6 +2824,9 @@ impl WanEngine {
                     (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
                 };
                 let clip_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_clip * d };
+                let mut image = dinkster_nn::current_attention_step_context();
+                image.site = dinkster_kernels::AttentionSite::ImageCross;
+                let _image_attention = image.install();
                 flash_attn_bf16_strided_out_checked(
                     q_buf_ptr,
                     s_vid * d,

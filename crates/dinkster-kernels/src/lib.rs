@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use std::ffi::c_void;
 
 mod attention_schedule;
-pub use attention_schedule::AttentionSchedule;
+pub use attention_schedule::{AttentionSchedule, AttentionSite};
 
 pub mod dispatch;
 pub use dispatch::*;
@@ -2099,6 +2099,7 @@ pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
 #[derive(Debug, Clone)]
 pub struct AttentionStepContext {
     pub schedule: Option<std::sync::Arc<AttentionSchedule>>,
+    pub site: AttentionSite,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
     pub options: AttentionOptions,
@@ -2110,6 +2111,7 @@ impl Default for AttentionStepContext {
     fn default() -> Self {
         Self {
             schedule: None,
+            site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
             options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
@@ -2129,6 +2131,7 @@ impl AttentionStepContext {
     pub fn with_options(options: AttentionOptions, step_idx: usize, total_steps: usize) -> Self {
         Self {
             schedule: None,
+            site: AttentionSite::SelfAttention,
             active: true,
             policy: options.policy,
             options,
@@ -2213,6 +2216,7 @@ std::thread_local! {
     static TLS_ATTN_STEP_CTX: std::cell::RefCell<AttentionStepContext> =
         const { std::cell::RefCell::new(AttentionStepContext {
             schedule: None,
+            site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
             options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
@@ -3280,7 +3284,11 @@ unsafe fn flash_attn_strided_out_dispatch(
 ) -> Result<()> {
     use AttentionPrecisionPolicy as Method;
     let ctx = current_attention_step_context();
-    let scheduled = ctx.schedule.as_ref().zip(current_attention_block_index());
+    let scheduled = ctx
+        .schedule
+        .as_ref()
+        .filter(|_| ctx.site != AttentionSite::Exchange)
+        .zip(current_attention_block_index());
     let mut opts = ctx.effective_options();
     let mut eff_policy = ctx.resolve_effective_policy();
     if let Some((plan, block)) = scheduled {
@@ -3289,10 +3297,28 @@ unsafe fn flash_attn_strided_out_dispatch(
     }
     let requested = eff_policy;
     let require = scheduled.is_some_and(|(plan, _)| plan.require);
+    // Wan image keys explicitly opt out of Sage attention because it can produce NaNs.
+    let image_restricted = scheduled.is_some()
+        && ctx.site == AttentionSite::ImageCross
+        && matches!(
+            requested,
+            Method::Sage2Fp8 | Method::Sage3NvFp4 | Method::SageInt8Fp8
+        );
+    if image_restricted {
+        if require {
+            bail!(
+                "Required {} unavailable for Wan image cross-attention at step {}, block {:?}",
+                requested.as_str(), ctx.step_idx, current_attention_block_index()
+            );
+        }
+        eff_policy = Method::AutoExact;
+    }
     let done = |actual: &'static str| {
         if let Some((plan, block)) = scheduled {
             let reason = if actual == requested.as_str() || requested == Method::AutoExact {
                 None
+            } else if image_restricted {
+                Some("Wan image cross-attention disables Sage attention")
             } else if sq != skv || hq != hkv || is_causal {
                 Some("Requested kernel declined this attention layout")
             } else if head_dim != 128 && matches!(requested, Method::SageInt8Fp8 | Method::SolSparse | Method::SparkSparse) {
@@ -3302,7 +3328,7 @@ unsafe fn flash_attn_strided_out_dispatch(
             } else {
                 Some("Requested kernel unavailable for this device, shape or managed workspace")
             };
-            plan.record(ctx.step_idx, block, requested, actual, reason);
+            plan.record(&ctx, block, requested, actual, reason);
         }
         Ok(())
     };
@@ -3513,7 +3539,7 @@ unsafe fn flash_attn_strided_out_dispatch(
     }
 
     if require && matches!(eff_policy, Method::CkInt8 | Method::SageInt8Fp8 | Method::Sage3NvFp4 | Method::Sage2Fp8) {
-        bail!("Required {} unavailable at step {}, block {:?} for {sq}x{skv}, width {head_dim}, scratch {ws_cap}", requested.as_str(), ctx.step_idx, current_attention_block_index());
+        bail!("Required {} unavailable at step {}, block {:?}, site {:?} for {sq}x{skv}, width {head_dim}, scratch {ws_cap}", requested.as_str(), ctx.step_idx, current_attention_block_index(), ctx.site);
     }
     if let Some(actual) = run_exact_attn_hierarchy(
         eff_policy,

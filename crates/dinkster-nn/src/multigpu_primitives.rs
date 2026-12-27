@@ -2020,7 +2020,8 @@ impl<'a> SequenceRank<'a> {
 /// the attention method a schedule asks for cannot run in it. Before any rank starts,
 /// `AttentionStepContext::for_exchange` settles the schedule for every block of the
 /// pass: a preferred method is reported as replaced, a required one fails here, and the
-/// ranks run exact attention.
+/// ranks run exact attention in the exchange. Attention a rank runs outside it, as Wan's
+/// over its text and image, keeps the schedule.
 ///
 /// Returns what each rank returned, in rank order, for `settle_rank_pass`.
 pub fn run_sequence_ranks<L: Send, T: Send>(
