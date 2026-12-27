@@ -1690,6 +1690,10 @@ impl FluxEngine {
         self.num_heads
     }
 
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
     pub fn context_in_dim(&self) -> usize {
         self.context_in_dim
     }

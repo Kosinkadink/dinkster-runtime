@@ -135,7 +135,10 @@ __device__ __forceinline__ void qk_int_sv_i8_attn_body(
   // the fused probability path, which benchmarks faster on Ada.
   constexpr bool use_fused_fp32_probabilities = fuse_fp32_probabilities;
 #else
-  constexpr bool use_fused_fp32_probabilities = true;
+  // A kernel that returns the row statistic takes the choice as given: the fused path
+  // sums probabilities after rounding them to UINT8, which is not the row's mass.
+  constexpr bool use_fused_fp32_probabilities =
+      fuse_fp32_probabilities || !return_lse;
 #endif
   constexpr uint32_t QK_SMEM_STRIDE =
       (DTypeQK == DataType::kInt8) ? (head_dim) : (head_dim / 2);

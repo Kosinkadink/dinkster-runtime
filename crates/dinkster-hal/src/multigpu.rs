@@ -71,12 +71,31 @@ impl MultiGpuCommClique {
         small_ring_elems: usize,
         large_cap_bytes: usize,
     ) -> Result<Arc<Self>> {
+        Self::linked(backends, small_ring_elems, large_cap_bytes, true)
+    }
+
+    /// `new` for ranks that exchange through host memory whether or not their devices
+    /// have peer access, as the ranks of devices without it do.
+    pub fn through_host_memory(
+        backends: Vec<Arc<CudaBackend>>,
+        small_ring_elems: usize,
+        large_cap_bytes: usize,
+    ) -> Result<Arc<Self>> {
+        Self::linked(backends, small_ring_elems, large_cap_bytes, false)
+    }
+
+    fn linked(
+        backends: Vec<Arc<CudaBackend>>,
+        small_ring_elems: usize,
+        large_cap_bytes: usize,
+        direct: bool,
+    ) -> Result<Arc<Self>> {
         let world_size = backends.len();
         if world_size == 0 || world_size > MAX_WORKGROUP_RANKS {
             bail!("MultiGpuCommClique requires 1..={MAX_WORKGROUP_RANKS} GPUs, got {world_size}");
         }
         backends[0].bind_thread();
-        let all_p2p = CudaBackend::enable_p2p_clique(&backends)?;
+        let all_p2p = CudaBackend::enable_p2p_clique(&backends)? && direct;
         let ctrl_mapped = MappedPortableBuffer::alloc(Self::CONTROL_BYTES)?;
         ctrl_mapped.zero_host();
 

@@ -5546,7 +5546,8 @@ class RankPlan(NamedTuple):
     `reason` says why the requested split or some offered devices are not used, and is
     empty when they all are. It also says when a head split runs a checkpoint whose FP8
     layers each GPU scales by the tokens it holds, since the output can then differ from
-    the one-GPU output."""
+    the one-GPU output. The report a sample makes after a sequence split also says there
+    what the split ran for an attention method the sample names."""
 
     ranks: int
     split: str
@@ -5575,13 +5576,21 @@ def sampling_ranks(
     A sampler under no grant takes every device it is handed to hold the model.
 
     `strategy` is a split's name, `require:` before it to fail when it cannot run, and
-    `exact:N:` before that to fail unless N devices run. `weights` splits the model's
+    `exact:N:` before that to fail unless N devices run. `sequence`, and `ring` as a
+    preference, run only on devices with direct links between them. A required `ring`
+    or `ring_fp8` also runs on devices without them: every device then passes keys and
+    values through host memory, which is slow, and the reason says so with a warning that
+    the sample also logs. Nothing else runs a sequence split without direct links: a
+    preference falls back, and a required head split fails. `weights` splits the model's
     blocks over every device that was granted memory, in the order they are offered, and
     takes the relative share of each after a colon, as in `weights:2,1`: one share for
     each device of the split. Required shares run the cut they name, each device ending at
     the block nearest its share, or the sample fails when a device cannot hold its blocks.
     Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
-    then names the cut that ran and the one the shares ask for.
+    then names the cut that ran and the one the shares ask for. A sequence split of a
+    sample that names an attention method without a schedule reports again after the
+    sample, with this plan's reason and then what its passes ran: the method, or exact
+    attention in its place and why.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []
@@ -5679,11 +5688,19 @@ class _SampleEvents:
             count = _get_ffi().dk_sampling_dispatched_ranks(places, ranks)
             return tuple(places[:count])
 
-        self.dispatch = _DISPATCH() if dispatch is None else _DISPATCH(
-            lambda ranks, split, reason: report(
-                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode(), devices(ranks)))
-            )
-        )
+        warned = False
+
+        def told(ranks: int, split: bytes, reason: bytes) -> bool:
+            nonlocal warned
+            plan = RankPlan(ranks, split.decode(), reason.decode(), devices(ranks))
+            if "Warning: " in plan.reason and not warned:
+                # A sample is warned once of what it was told to run and is slow, such as
+                # Ring through host memory, also when nothing reads its dispatch.
+                warned = True
+                logging.warning("dinkster-runtime: %s on %d GPUs: %s", plan.split, ranks, plan.reason)
+            return True if dispatch is None else report(lambda: dispatch(plan))
+
+        self.dispatch = _DISPATCH(told)
 
 
 class _DiffusionRanks:

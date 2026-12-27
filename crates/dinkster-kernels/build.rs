@@ -772,6 +772,7 @@ fn main() {
         ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
         ("ck_quant_v_int8", "cuda/ck/sage_attention/quant_v_int8.cu"),
         ("ck_sage_launcher", "cuda/ck/sage_attention/sage_attn_launcher.cu"),
+        ("ck_sage_partial", "cuda/ck/sage_attention/sage_attn_partial.cu"),
         ("ck_sol_attn", "cuda/ck/sage_attention/sol_attn.cu"),
         ("ck_sol_preprocess", "cuda/ck/sage_attention/sol_attn_preprocess.cu"),
         ("ck_sol_producer", "cuda/ck/sage_attention/sol_attn_producer.cu"),

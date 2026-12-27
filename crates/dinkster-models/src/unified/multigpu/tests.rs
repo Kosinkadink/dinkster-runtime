@@ -158,6 +158,37 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
 
+    // A required Ring needs no link: every device with room takes part, and they all
+    // exchange through host memory, which the reason says. A preference for Ring,
+    // above, and a head split still need the link.
+    let hosted = |place| {
+        format!(
+            "GPU {place} has no usable direct link to the GPUs before it, so every GPU of \
+             Ring passes keys and values through host memory. Warning: this is slower than a \
+             direct link and may be slower than one GPU"
+        )
+    };
+    assert_eq!(chosen(&request("require:ring", H3_HEADS, 2.0), 4, unlinked), ("ring", 4, hosted(1)));
+    assert_eq!(chosen(&request("require:ring_fp8", H3_HEADS, 1.0), 2, |_, _| false), ("ring_fp8", 2, hosted(1)));
+    let partly = select_ranks(&request("require:ring", H3_HEADS, 1.0), 4, None, one_way).unwrap();
+    assert_eq!((partly.devices.len(), partly.through_host), (4, Some(3)));
+    assert_eq!(partly.mode, MultiGpuDiffusionMode::Ring { fp8: false, through_host: true });
+    assert_eq!(chosen(&request("require:ring", H3_HEADS, 1.0), 4, all), ("ring", 4, String::new()));
+    // Linked devices, and every preference, exchange over their links.
+    for (strategy, access) in [("require:ring", true), ("ring", true), ("ring", false)] {
+        let linked = select_ranks(&request(strategy, H3_HEADS, 1.0), 2, None, |_, _| access).unwrap();
+        assert_ne!(linked.mode, MultiGpuDiffusionMode::Ring { fp8: false, through_host: true }, "{strategy}");
+    }
+    let granted = RankBudgets { granted: &[0, 40, 90], whole: 100 };
+    let some = select_ranks(&request("require:ring", H3_HEADS, 1.0), 3, Some(granted), |_, _| false).unwrap();
+    assert_eq!((some.devices.clone(), some.through_host), (vec![1, 2], Some(2)));
+    assert_eq!(some.reason(), format!("GPU 0's memory grant keeps too little of the model on it; {}", hosted(2)));
+    let refused = select_ranks(&request("require:sequence", H3_HEADS, 1.0), 2, None, unlinked).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Cannot run required GPU strategy sequence: GPU 1 has no usable direct link to the GPUs before it"
+    );
+
     // A checkpoint whose ranks would each round on a scale of their own gets no sequence
     // split, whatever the devices: a preference runs what the sample otherwise would and
     // says why, and a requirement fails. Its other splits are as any checkpoint's.
@@ -197,6 +228,9 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         ("single", 1, format!("{rounds}; each step needs one prediction"))
     );
     let required = select_ranks(&shown("require:ring", 1.0), 2, None, all).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy ring: {rounds}"));
+    // Host memory is no way around the rounding: without links it is refused the same.
+    let required = select_ranks(&shown("require:ring", 1.0), 2, None, unlinked).unwrap_err();
     assert_eq!(required.to_string(), format!("Cannot run required GPU strategy ring: {rounds}"));
     assert_eq!(
         chosen(&shown("sequence", 1.0), 2, unlinked),
@@ -404,7 +438,9 @@ struct Rank {
     preparations: usize,
     start: usize,
     active: bool,
-    mesh: Option<(usize, usize, bool)>,
+    /// The head and ring degrees of its last sequence split, whether keys and values
+    /// went as FP8, and whether through host memory.
+    mesh: Option<(usize, usize, bool, bool)>,
     backing: HostWeights,
     /// What the rank states of its host weights as a port. `None` states nothing.
     states: Option<fn(&Rank) -> Declared<HostWeights>>,
@@ -633,11 +669,14 @@ impl DiffusionModel for Rank {
         aud_t: usize,
         _: &[&DiffusionConditioning],
     ) -> Result<Box<SequenceVelocity<'a>>> {
-        self.mesh = Some((config.ulysses_degree, config.ring_degree, config.p2p_fp8));
+        self.mesh = Some((config.ulysses_degree, config.ring_degree, config.p2p_fp8, config.through_host));
         let [peer] = peers else {
             bail!("expected two ranks")
         };
+        let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
         Ok(Box::new(move |video, audio, sigma, cond| {
+            // A model settles the attention of each pass before its ranks start.
+            dinkster_nn::current_attention_step_context().for_exchange(1, video.len(), exchange, &[])?;
             let (v, _) = self.eval_dual_velocity_host_f32(
                 video,
                 audio,
@@ -1095,10 +1134,10 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
     assert!(!reference.active && !first.active && !second.active);
     assert_eq!(first.calls, reference.calls);
     assert_eq!(second.calls, reference.calls);
-    assert_eq!(first.mesh, Some((2, 1, false)));
+    assert_eq!(first.mesh, Some((2, 1, false, false)));
     for (name, fp8) in [("ring", false), ("ring_fp8", true)] {
         run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::parse(name)?)?;
-        assert_eq!(first.mesh, Some((1, 2, fp8)));
+        assert_eq!(first.mesh, Some((1, 2, fp8, false)));
     }
     // Borrowed models have no engine that gives them their other blocks back.
     let refused = run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).err();
@@ -1339,6 +1378,68 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
     assert_eq!((reported, ran), (told(&[1, 2], "guidance", &small(0)), vec![0, 1, 1]));
     let (reported, ran) = sample(&mut three, &[2, 0, 1], Some(&[100, 50, 100]), "auto")?;
     assert_eq!((reported, ran), (told(&[0, 2], "guidance", &small(1)), vec![0, 1, 1]));
+    Ok(())
+}
+
+/// A sample that names an attention method without a schedule is told, when its
+/// sequence split has run, what the split's exchanges ran for the method. The ranks
+/// compute in host memory, which has no direct link, so a required Ring runs them.
+#[test]
+fn a_sequence_split_tells_a_sample_what_it_ran_for_the_method_the_sample_names() -> Result<()> {
+    use dinkster_nn::{AttentionOptions, AttentionPrecisionPolicy as Method};
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    // What a sample that names `method`, for sequences of at least `least` tokens, reports.
+    let mut told = |method: Method, least: u32| -> Result<Vec<String>> {
+        let mut told = Vec::new();
+        let options = AttentionOptions { min_tokens: least, ..AttentionOptions::from_policy(method) };
+        let guider = CFGGuider {
+            cfg_scale: 2.,
+            sampler: SamplerKind::Euler,
+            attention_policy: method,
+            attention_options: Some(options),
+            ..Default::default()
+        };
+        group.sample_f32(
+            &[0, 1],
+            None,
+            SamplingStrategy::parse("require:ring")?,
+            &guider,
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.5, 0.],
+            &cond,
+            Some(&cond),
+            &[],
+            &[],
+            |ranks, split, reason| {
+                told.push(format!("{} {split}: {reason}", ranks.len()));
+                Ok(())
+            },
+        )?;
+        Ok(told)
+    };
+    let ring = "2 ring: GPU 1 has no usable direct link to the GPUs before it, so every GPU of Ring \
+                passes keys and values through host memory. Warning: this is slower than a direct \
+                link and may be slower than one GPU";
+    // Exact attention by request says nothing more.
+    assert_eq!(told(Method::AutoExact, 0)?, [ring]);
+    assert_eq!(told(Method::CkInt8, 0)?, [ring.to_string(), format!("{ring}; ck_int8 attention ran in ring")]);
+    let short = "ck_int8 attention gave way to exact attention in ring: Sequence is below the \
+                 quantized attention threshold";
+    assert_eq!(told(Method::CkInt8, 1 << 20)?, [ring.to_string(), format!("{ring}; {short}")]);
+    // The ranks were told to pass keys and values through host memory.
+    let mesh = group.workgroup.with_ranks(|ranks| {
+        let model: &mut dyn std::any::Any = &mut *ranks[0].model;
+        Ok(model.downcast_mut::<Rank>().unwrap().mesh)
+    })?;
+    assert_eq!(mesh, Some((1, 2, false, true)));
     Ok(())
 }
 

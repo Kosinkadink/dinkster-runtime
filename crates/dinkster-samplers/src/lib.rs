@@ -1767,7 +1767,8 @@ impl<'a> CFGGuider<'a> {
                 step_idx + step_idx_offset,
                 steps + step_idx_offset,
             );
-            attention.schedule = dinkster_nn::current_attention_step_context().schedule;
+            let outer = dinkster_nn::current_attention_step_context();
+            (attention.schedule, attention.exchanged) = (outer.schedule, outer.exchanged);
             let _attn_step_guard = attention.install();
             let ts0 = Instant::now();
             let sigma = sigmas[step_idx];
