@@ -1129,9 +1129,10 @@ pub struct Usp2dConfig {
     pub ulysses_degree: usize,
     pub ring_degree: usize,
     pub p2p_fp8: bool,
-    /// Ring among ranks without peer access: each rank keeps the keys and values it
-    /// attends over on its own device and passes them on through host memory. Set by
-    /// `for_clique`.
+    /// Ring among ranks without a direct link: each rank keeps the keys and values it
+    /// attends over on its own device and passes them on through host memory, with one
+    /// copy out and one in at each ring step. Much slower than a direct link, so it runs
+    /// only where it is asked for (`through_host_memory`).
     pub through_host: bool,
 }
 
@@ -1151,14 +1152,39 @@ impl Usp2dConfig {
         })
     }
 
-    /// The configuration for ranks that exchange through `clique`. Ring alone needs
-    /// nothing of a link but that one rank's keys and values reach the next, so without
-    /// peer access it moves them through host memory. A head split writes from a kernel
-    /// into every peer's memory and keeps the group's own buffers.
-    pub fn for_clique(mut self, clique: &MultiGpuCommClique) -> Self {
-        self.through_host =
-            self.ring_degree > 1 && self.ulysses_degree == 1 && !clique.has_direct_p2p();
-        self
+    /// Ring that passes keys and values from one rank to the next through host memory,
+    /// for ranks without a direct link. Only Ring alone can: all it needs of a link is
+    /// that one rank's keys and values reach the next. A head split writes from a kernel
+    /// into every peer's memory.
+    pub fn through_host_memory(mut self) -> Result<Self> {
+        if self.ring_degree < 2 || self.ulysses_degree != 1 {
+            bail!("Only Ring alone passes keys and values through host memory");
+        }
+        self.through_host = true;
+        Ok(self)
+    }
+
+    /// Refuses ranks that cannot exchange through `clique` as this configuration says.
+    /// Ranks without a direct link run nothing but a Ring that was asked to go through
+    /// host memory: their shared buffers lie in host memory, which attention kernels
+    /// would read and write across the bus, row by row.
+    pub fn ensure_runs_in(&self, clique: &MultiGpuCommClique) -> Result<()> {
+        match (clique.has_direct_p2p(), self.through_host) {
+            (true, false) | (false, true) => Ok(()),
+            (true, true) => bail!(
+                "Ring was asked to pass keys and values through host memory, but its GPUs \
+                 exchange over direct links"
+            ),
+            (false, false) if self.ulysses_degree > 1 => bail!(
+                "The GPUs of this sequence split have no direct link to each other, and a \
+                 head split needs one"
+            ),
+            (false, false) => bail!(
+                "The GPUs of this sequence split have no direct link to each other. Ring \
+                 runs without one only when it is asked to pass keys and values through \
+                 host memory, which is much slower"
+            ),
+        }
     }
 
     #[inline]
@@ -1364,12 +1390,7 @@ impl<'a> Usp2dAttentionContext<'a> {
             );
         }
         let slot_cap_bytes = (clique.large_cap_bytes() / cfg.peer_slots()) & !255;
-        if cfg != cfg.for_clique(clique) {
-            bail!(
-                "A sequence exchange was configured for another group of ranks than the one it \
-                 runs in (Usp2dConfig::for_clique)"
-            );
-        }
+        cfg.ensure_runs_in(clique)?;
         if cfg.through_host && layout.kv_slot_bytes == 0 {
             bail!("Ring through host memory was given scratch planned without its key and value slots");
         }
@@ -2313,7 +2334,7 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
 ) -> Result<Vec<Result<T>>> {
-    let config = config.for_clique(clique);
+    config.ensure_runs_in(clique)?;
     let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
     let calls = attention.calls(clique, config, tokens);
     let attention_step =

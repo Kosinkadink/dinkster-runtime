@@ -37,7 +37,14 @@ impl<'a, M: DiffusionModel> SequenceRanks<'a, M> {
             .iter()
             .map(dinkster_nn::ExecutionContext::from_backend)
             .collect();
-        let clique = dinkster_hal::multigpu::MultiGpuCommClique::new(backends, 16384, bytes)?;
+        // Ranks exchange through host memory only where the sample's plan chose that,
+        // and then all of them do.
+        use dinkster_hal::multigpu::MultiGpuCommClique as Clique;
+        let clique = match config.through_host {
+            true => Clique::through_host_memory(backends, 16384, bytes)?,
+            false => Clique::new(backends, 16384, bytes)?,
+        };
+        config.ensure_runs_in(&clique)?;
         Ok(Self {
             models,
             contexts,
@@ -257,7 +264,8 @@ pub struct RankSelection {
     pub limit: Option<RankReason>,
     /// The first device of a Ring split, by its place in the offer, that has no direct
     /// link to those before it. Every device of the split then passes its keys and
-    /// values to the next through host memory, also where two of them have a link.
+    /// values to the next through host memory, also where two of them have a link, and
+    /// `mode` says so. Only a required Ring is given this, and its reason warns of it.
     pub through_host: Option<usize>,
 }
 
@@ -290,7 +298,8 @@ impl RankSelection {
         if let Some(place) = self.through_host {
             parts.push(format!(
                 "GPU {} has no usable direct link to the GPUs before it, so every GPU of Ring \
-                 passes keys and values through host memory",
+                 passes keys and values through host memory. Warning: this is slower than a \
+                 direct link and may be slower than one GPU",
                 name(place)
             ));
         }
@@ -495,8 +504,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 ///
 /// Sequence and weights splits run only on request. A head split, and a preference for
 /// Ring, take only devices with direct links between them. A required Ring takes
-/// devices without them too, and passes keys and values through host memory. A weights split takes every device
-/// that was granted memory, in the order offered, which is its stage order. Otherwise
+/// devices without them too, passes keys and values through host memory, and warns in
+/// its reason that this is slow. Nothing else runs a sequence split without direct
+/// links. A weights split takes every device that was granted memory, in the order offered, which is its stage order. Otherwise
 /// active windows are shared out first, then the two predictions of CFG. An unavailable
 /// preference falls back in that order. A required split fails instead, including when
 /// peer setup fails at dispatch.
@@ -551,6 +561,12 @@ fn choose_split(
         },
         mode => match offer.sequence(request, offered) {
             Ok((devices, limit, through_host)) => {
+                let mode = match mode {
+                    MultiGpuDiffusionMode::Ring { fp8, .. } => {
+                        MultiGpuDiffusionMode::Ring { fp8, through_host: through_host.is_some() }
+                    }
+                    mode => mode,
+                };
                 return Ok(RankSelection { mode, devices, declined: None, limit, through_host })
             }
             Err(reason) => Some(reason),

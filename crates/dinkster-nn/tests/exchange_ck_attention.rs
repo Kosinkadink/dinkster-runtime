@@ -350,7 +350,8 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             // Ranks without peer access pass keys and values through host memory and
             // attend over the same rows.
             if heads == 1 {
-                let through = |rows| divided_over(Link::Host, &backends, config, rows);
+                let hosted = config.through_host_memory()?;
+                let through = |rows| divided_over(Link::Host, &backends, hosted, rows);
                 assert_eq!(through(&rows)?, bf16, "{ring} ranks through host memory");
                 let (int8, report) = scheduled(REQUIRED, || through(&rows))?;
                 ran(&report, "ring");
@@ -359,8 +360,18 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
                 let packed = Usp2dConfig::new(1, ring, true)?;
                 let direct = divided(&backends, packed, &rows)?;
                 assert_ne!(direct, bf16, "FP8 transfers left the result as it was");
-                let hosted = divided_over(Link::Host, &backends, packed, &rows)?;
+                let hosted = divided_over(Link::Host, &backends, packed.through_host_memory()?, &rows)?;
                 assert_eq!(hosted, direct, "{ring} ranks through host memory, FP8 transfers");
+                // Ranks without a direct link run nothing they were not asked to run
+                // through host memory, and linked ranks do not run that.
+                let refused = |link, config| divided_over(link, &backends, config, &rows).unwrap_err().to_string();
+                assert!(refused(Link::Host, config).contains("no direct link"), "{}", refused(Link::Host, config));
+                assert!(refused(Link::Direct, config.through_host_memory()?).contains("direct links"));
+            } else {
+                // A head split never runs over buffers in host memory.
+                assert!(config.through_host_memory().is_err());
+                let refused = divided_over(Link::Host, &backends, config, &rows).unwrap_err();
+                assert!(refused.to_string().contains("a head split needs one"), "{refused}");
             }
         }
     }
