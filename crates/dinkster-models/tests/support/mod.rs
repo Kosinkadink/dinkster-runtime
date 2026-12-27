@@ -330,34 +330,54 @@ pub fn uneven_shares_match_one_rank(
 
     // The exchange runs attention kernels of its own, so a method scheduled for the
     // blocks cannot run in it. A preferred method is reported as replaced for every
-    // block and the ranks run exact attention. A required one is refused before a rank
-    // starts, and the ranks then run the next pass.
+    // block and the ranks run exact attention.
     let cond = prompt(7);
     let whole = predict(None, &latent, shape, &cond)?;
-    let mut scheduled = |require: bool| -> Result<(Arc<AttentionSchedule>, Result<Vec<f32>>)> {
-        let json = format!(r#"{{"dense": "sage2++", "require": {require}}}"#);
-        let schedule = Arc::new(AttentionSchedule::parse(&json)?);
-        let mut step = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
-        step.schedule = Some(schedule.clone());
-        let _step = step.install();
-        Ok((schedule, predict(Some(config), &latent, shape, &cond)))
+    let mut at = |step: Option<(&Arc<AttentionSchedule>, usize)>, config: Usp2dConfig| {
+        let _installed = step.map(|(schedule, step)| {
+            let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, step, 4);
+            context.schedule = Some(schedule.clone());
+            context.install()
+        });
+        predict(Some(config), &latent, shape, &cond)
     };
-    let (preferred, prediction) = scheduled(false)?;
-    assert_eq!(prediction?, whole, "a preferred method changed the split prediction");
-    let report: serde_json::Value = serde_json::from_str(&preferred.report()?)?;
-    let replaced: Vec<_> = (0..blocks)
-        .map(|block| {
-            serde_json::json!({
-                "step": 1, "block": block, "requested": "sage_int8_fp8", "actual": "ulysses",
-                "reason": "Sequence exchange requires its own attention kernel",
-            })
+    let row = |step: usize, block: usize, requested: &str, actual: &str, reason: Option<&str>| {
+        serde_json::json!({
+            "step": step, "block": block, "requested": requested, "actual": actual, "reason": reason,
         })
-        .collect();
-    assert_eq!(report, serde_json::Value::Array(replaced));
-    let (required, refused) = scheduled(true)?;
-    let words = format!("{:#}", refused.unwrap_err());
-    assert!(words.contains("cannot run with ulysses at step 1, block 0"), "{words}");
-    assert_eq!(required.report()?, "[]");
-    assert_eq!(predict(Some(config), &latent, shape, &cond)?, whole);
+    };
+    let rows = |schedule: &AttentionSchedule| -> Result<Vec<serde_json::Value>> {
+        Ok(serde_json::from_str(&schedule.report()?)?)
+    };
+    let preferred = Arc::new(AttentionSchedule::parse(r#"{"dense": "sage2++", "require": false}"#)?);
+    let prediction = at(Some((&preferred, 1)), config)?;
+    assert_eq!(prediction, whole, "a preferred method changed the split prediction");
+    let reason = Some("Sequence exchange requires its own attention kernel");
+    let replaced: Vec<_> =
+        (0..blocks).map(|block| row(1, block, "sage_int8_fp8", "ulysses", reason)).collect();
+    assert_eq!(rows(&preferred)?, replaced);
+
+    // A method required for the last block alone, in the second half of the sample. The
+    // second of four steps runs and is recorded. The third is refused before a rank
+    // starts: no block of its pass joins the report, the earlier step stays in it, and
+    // the ranks then run the next pass.
+    let last = blocks - 1;
+    let json = format!(
+        r#"{{"dense": "auto_exact", "require": true, "intervals": [
+            {{"start": 500, "end": 1000, "blocks": [{last}], "method": "sage2++"}}]}}"#
+    );
+    for (config, exchange) in [(config, "ulysses"), (Usp2dConfig::new(1, 2, false)?, "ring")] {
+        let required = Arc::new(AttentionSchedule::parse(&json)?);
+        let ran = at(Some((&required, 1)), config)?;
+        assert!(difference(&ran, &whole) < 0.02, "{exchange} under a schedule");
+        let recorded: Vec<_> =
+            (0..blocks).map(|block| row(1, block, "auto_exact", exchange, None)).collect();
+        assert_eq!(rows(&required)?, recorded);
+        let words = format!("{:#}", at(Some((&required, 2)), config).unwrap_err());
+        let refusal = format!("cannot run with {exchange} at step 2, block {last}");
+        assert!(words.contains(&refusal), "{words}");
+        assert_eq!(rows(&required)?, recorded, "a refused {exchange} pass was recorded");
+        assert_eq!(at(None, config)?, ran, "{exchange} after a refused pass");
+    }
     Ok(())
 }
