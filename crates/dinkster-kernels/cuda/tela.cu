@@ -177,15 +177,17 @@ __device__ __forceinline__ void finish(TelaW4A8 p, int row, int col, half sum[4]
 #endif
 }
 
-// A 64x64 output tile shares each activation across two warps and each packed
-// weight across two warps and two row fragments. Stage 64 inputs at a time.
+// Each warp owns 32x32 outputs. Wider blocks reuse the same 64 rows of
+// activation codes across four warps without increasing per-thread work.
+template<int N>
 __global__ void multiply_tiled(TelaW4A8 p) {
 #if __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) uint8_t tile[4][64 * 64 + 64 * 32];
+    constexpr int warps_per_row = N / 32;
+    __shared__ __align__(16) uint8_t tile[4][64 * 64 + N * 32];
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     // Adjacent blocks reuse the same columns of the packed matrix in L2.
-    int row = blockIdx.x * 64, col = blockIdx.y * 64;
-    int wr = warp / 2 * 32, wc = warp % 2 * 32;
+    int row = blockIdx.x * 64, col = blockIdx.y * N;
+    int wr = warp / warps_per_row * 32, wc = warp % warps_per_row * 32;
     // Swizzle 16-byte chunks so the eight rows of a fragment use different banks.
     auto codes = [&](int slot, int r, int part) {
         return tile[slot] + r * 64 + (part ^ (r / 2 % 4)) * 16;
@@ -195,8 +197,8 @@ __global__ void multiply_tiled(TelaW4A8 p) {
     };
     auto stage = [&](int j, int slot) {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int r = tid / 4 + i * 32, part = tid % 4;
+        for (int i = 0; i < 128 / N; ++i) {
+            int r = tid / 4 + i * (N / 2), part = tid % 4;
             auto dst = __cvta_generic_to_shared(codes(slot, r, part));
             auto src = p.codes + size_t(min(row + r, p.m - 1)) * p.k + j + part * 16;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(unsigned(dst)), "l"(src) : "memory");
@@ -279,9 +281,13 @@ extern "C" int dk_tela_w4a8(const TelaW4A8 *p, cudaStream_t stream) {
         default: return cudaErrorInvalidValue;
     }
     if (p->group == 256 && p->n % 64 == 0 && p->n / 64 <= 65535 && p->m >= 32 &&
-        (uintptr_t(p->weights) | uintptr_t(p->codes)) % 16 == 0)
-        multiply_tiled<<<dim3((p->m + 63) / 64, p->n / 64), 128, 0, stream>>>(*p);
-    else
+        (uintptr_t(p->weights) | uintptr_t(p->codes)) % 16 == 0) {
+        int rows = (p->m + 63) / 64;
+        if (p->n % 128 == 0)
+            multiply_tiled<128><<<dim3(rows, p->n / 128), 256, 0, stream>>>(*p);
+        else
+            multiply_tiled<64><<<dim3(rows, p->n / 64), 128, 0, stream>>>(*p);
+    } else
         multiply<<<dim3((p->n + 127) / 128, (p->m + 15) / 16), 128, 0, stream>>>(*p);
     return cudaGetLastError();
 }
