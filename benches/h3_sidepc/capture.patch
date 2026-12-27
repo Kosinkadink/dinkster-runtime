@@ -1,0 +1,46 @@
+diff --git a/python/dinkster_runtime/patcher.py b/python/dinkster_runtime/patcher.py
+index d3e4959..75f462e 100644
+--- a/python/dinkster_runtime/patcher.py
++++ b/python/dinkster_runtime/patcher.py
+@@ -6348,6 +6348,25 @@ def decode_minimax_image_vae(
+     return out_rgb
+
+
++def _capture_h3(role, decoder, grant, lat, frames=None):
++    if grant is None or decoder.backend.device_ordinal != 0:
++        raise RuntimeError("Expected a managed single-GPU decoder grant")
++    root = Path(os.environ["H3_CAPTURE"])
++    stem = f"{role}-{time.monotonic_ns()}"
++    info = {
++        "binding": __file__, "dll": str(decoder._lib._name), "pid": os.getpid(),
++        "latent": hashlib.sha256(lat.cast("B")).hexdigest(), "shape": lat.shape,
++        "grant": grant.number, "required": grant.required, "persistent": grant.persistent,
++        "device": decoder.backend.device_ordinal, "limit": int(decoder.backend.budget_gib * 2**30),
++        "peak_vmm": decoder.backend.peak_vmm_bytes, "mapped": decoder.mapped_vmm_bytes,
++    }
++    if frames is not None:
++        with (root / f"{stem}.f32").open("xb") as f:
++            f.write(memoryview(frames).cast("B"))
++    with (root / f"{stem}.json").open("x") as f:
++        json.dump(info, f)
++
++
+ class DinksterMiniMaxAudioVaeDecoder:
+     """The MiniMax-H3 audio VAE decoder, loaded at its first use and kept: its weights give
+     way to other users of the device between uses. Loading it when the workflow names it would
+@@ -6401,6 +6420,7 @@ class DinksterMiniMaxAudioVaeDecoder:
+         _bind(self._lib, "minimax_audio_vae", grant, self._handle)
+         if self._lib.dk_minimax_audio_vae_decode_f32(self._handle, src, len(src), lat.shape[3], out, len(out)):
+             _raise_last_err(self._lib, "dk_minimax_audio_vae_decode_f32")
++        _capture_h3("audio", self, grant, lat)
+         return memoryview(out).cast("B").cast("f", shape)
+
+     @property
+@@ -6551,6 +6571,7 @@ class DinksterMiniMaxVideoVaeDecoder:
+         _bind(self._lib, "minimax_video_vae", grant, self._handle)
+         if self._lib.dk_minimax_video_vae_decode_f32(self._handle, src, len(src), *lat.shape[2:], out, len(out)):
+             _raise_last_err(self._lib, "dk_minimax_video_vae_decode_f32")
++        _capture_h3("video", self, grant, lat, out)
+         return memoryview(out).cast("B").cast("f", tuple(shape))
+
+     @property
