@@ -245,6 +245,8 @@ struct State {
     /// Calls running under the grant now.
     running: usize,
     devices: Vec<Arc<CudaBackend>>,
+    /// What each of `devices` may map for the call, once whoever assigned it has set it.
+    limits: Vec<Option<usize>>,
     /// Keeps loads without a grant out of the whole process until the grant has ended.
     call: Option<ManagedCall>,
     /// The grant was closed, every call under it has returned and its devices take no
@@ -261,6 +263,7 @@ impl State {
         for backend in self.devices.drain(..) {
             backend.close_managed_grant();
         }
+        self.limits.clear();
         self.call = None;
         self.ended = true;
     }
@@ -335,6 +338,7 @@ impl ManagedGrant {
                 live: true,
                 running: 0,
                 devices: Vec::new(),
+                limits: Vec::new(),
                 call: Some(ManagedCall::open()),
                 ended: false,
             }),
@@ -414,7 +418,29 @@ impl ManagedGrant {
             backend.device_ordinal()
         );
         state.devices.push(Arc::clone(backend));
+        state.limits.push(None);
         Ok(())
+    }
+
+    /// Records the limit `backend`, a device of the call, has now as what the call may
+    /// map on it. Whoever assigned the device calls this once it has set the limit. A
+    /// limit is the device's: every live grant that is assigned the device sets it
+    /// again, so a call reads its own with `device_limit`, not from the device.
+    pub fn keep_device_limit(&self, backend: &Arc<CudaBackend>) {
+        let mut state = self.state.lock().unwrap();
+        let held = state.devices.iter().position(|held| held.shares_grants_with(backend));
+        if let Some(place) = held {
+            state.limits[place] = Some(backend.vram_budget_bytes());
+        }
+    }
+
+    /// What the call may map on `backend`: the limit kept for it, and never more than
+    /// the device honors now, which is all a device without a kept limit has.
+    pub fn device_limit(&self, backend: &Arc<CudaBackend>) -> usize {
+        let state = self.state.lock().unwrap();
+        let held = state.devices.iter().position(|held| held.shares_grants_with(backend));
+        let honored = backend.vram_budget_bytes();
+        held.and_then(|place| state.limits[place]).map_or(honored, |kept| kept.min(honored))
     }
 
     /// Closes the grant. Nothing is authorized by it from now on. Calls already running
