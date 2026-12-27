@@ -3085,7 +3085,7 @@ bool dk_w4a8_mma_gemm(
 
 #ifdef COMFY_HAVE_CUTLASS
 bool dk_grouped_bf16_tile(const int8_t*, const int8_t*, const float*, const float*, const float*,
-                          void*, int, int, int, int, cudaStream_t);
+                          void*, int, int, int, int, bool, cudaStream_t);
 void dk_cutlass_workspace_probe_begin();
 size_t dk_cutlass_workspace_probe_end();
 #endif
@@ -3100,7 +3100,8 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
         || (bits == 3 && !lut)) return false;
     if (m <= 0 || n <= 0 || k <= 0) return true;
 #ifdef COMFY_HAVE_CUTLASS
-    if (scratch && dtype == 2 && !epilogue && !residual && !gate && !segments &&
+    const bool add = epilogue == 5 && residual == out;
+    if (scratch && dtype == 2 && (add || (!epilogue && !residual)) && !gate && !segments &&
         (bits == 3 || bits == 5 || bits == 6) && m >= 512 && n >= 512 && n % 128 == 0 &&
         k >= 256 && k <= 28672 && k % 64 == 0 && m <= INT32_MAX / n &&
         m <= INT32_MAX / k && n <= INT32_MAX / k &&
@@ -3118,7 +3119,7 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
             auto cuda_stream = static_cast<cudaStream_t>(stream);
             auto gemm = [&](int first, int count) {
                 return dk_grouped_bf16_tile(a, scratch, rows, channels + first, bias ? bias + first : nullptr,
-                    static_cast<__nv_bfloat16*>(out) + first, m, count, k, n, cuda_stream);
+                    static_cast<__nv_bfloat16*>(out) + first, m, count, k, n, add, cuda_stream);
             };
             // Both shapes must run without any implicit allocation before we write the first tile.
             dk_cutlass_workspace_probe_begin();

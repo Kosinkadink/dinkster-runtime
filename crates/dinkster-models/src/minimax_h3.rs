@@ -25,7 +25,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterFactorLayout, AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    exec_linear, exec_usp2d_attention_bf16,
+    exec_linear, exec_linear_with_workspace, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
     p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
     prewarm_linear_exec,
@@ -41,7 +41,7 @@ use dinkster_nn::{
     },
     computed_store::{ComputedPlan, ComputedRow, ComputedStore},
     BlobBuilder, BlobSink, BlockSpan, BlockStreamer, CarriedBuf, ExecutionContext, GpuLoraMerger,
-    LinearScratch,
+    LinearScratch, LinearWorkspace,
     LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
     WindowBlobSink,
 };
@@ -4254,6 +4254,12 @@ impl MiniMaxH3Model {
         };
         let (qkv_proj_scratch, out_proj_scratch) = wsl.seq_scratch(ws, s_len);
 
+        // Sequence scratch can redirect act_buf into QKV. Only the layout bounds the product span.
+        let available_bytes = wsl.off_act - wsl.off_ci32;
+        let mlp_workspace = LinearWorkspace {
+            scratch: &scratch,
+            available_bytes,
+        };
         let block_mod_stride = 6 * num_mod_segs * HIDDEN_SIZE;
         let blk_mods = step_mods_base.add(global_bi * block_mod_stride);
         let p_stride = num_mod_segs * HIDDEN_SIZE;
@@ -4294,7 +4300,7 @@ impl MiniMaxH3Model {
             )?,
             None => EpilogueMode::None,
         };
-        exec_linear(
+        exec_linear_with_workspace(
             be,
             &sp.qkv_proj,
             blob_ptr,
@@ -4309,7 +4315,10 @@ impl MiniMaxH3Model {
             std::ptr::null(),
             std::ptr::null(),
             qkv_ptr,
-            &qkv_proj_scratch,
+            &LinearWorkspace {
+                scratch: &qkv_proj_scratch,
+                available_bytes,
+            },
         )?;
 
         let q_ptr = qkv_ptr;
@@ -4483,7 +4492,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 false,
             )?;
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.out_proj,
                 blob_ptr,
@@ -4498,7 +4507,10 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
-                &out_proj_scratch,
+                &LinearWorkspace {
+                    scratch: &out_proj_scratch,
+                    available_bytes,
+                },
             )?;
             dk_gated_residual_segmented_bf16(
                 h_ptr,
@@ -4567,7 +4579,7 @@ impl MiniMaxH3Model {
                 )?,
                 None => EpilogueMode::None,
             };
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.fc1,
                 blob_ptr,
@@ -4582,7 +4594,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
-                &scratch,
+                &mlp_workspace,
             )?;
 
             if let (true, Some(rt)) = (fc2_hooked, hook_rt) {
@@ -4604,7 +4616,7 @@ impl MiniMaxH3Model {
                     std::ptr::null(),
                     false,
                 )?;
-                exec_linear(
+                exec_linear_with_workspace(
                     be,
                     &sp.fc2,
                     blob_ptr,
@@ -4619,7 +4631,7 @@ impl MiniMaxH3Model {
                     std::ptr::null(),
                     std::ptr::null(),
                     mlp_out_ptr,
-                    &scratch,
+                    &mlp_workspace,
                 )?;
                 dk_gated_residual_segmented_bf16(
                     h_tile,
