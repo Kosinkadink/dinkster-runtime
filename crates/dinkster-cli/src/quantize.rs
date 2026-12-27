@@ -300,8 +300,9 @@ pub fn run_quantize_cli(
         Some(raw) => serde_json::from_str(raw).context("Invalid _quantization_metadata")?,
         None => json!({"format_version": "1.0", "layers": {}}),
     };
-    let quant_layers_meta = quant_metadata["layers"]
-        .as_object_mut()
+    let quant_layers_meta = quant_metadata
+        .get_mut("layers")
+        .and_then(Value::as_object_mut)
         .context("Expected a layer map in _quantization_metadata")?;
     let mut max_n = 256usize;
     let mut max_k = 256usize;
@@ -533,7 +534,9 @@ pub fn run_quantize_cli(
                 Value::from((cur_offset + e.byte_len) as u64),
             ]),
         );
-        header_map.insert(e.name.clone(), Value::Object(t_obj));
+        if header_map.insert(e.name.clone(), Value::Object(t_obj)).is_some() {
+            bail!("Quantization would overwrite existing tensor {}", e.name);
+        }
         cur_offset += e.byte_len;
     }
     let total_payload_bytes = cur_offset;
