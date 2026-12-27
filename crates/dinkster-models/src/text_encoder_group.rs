@@ -1011,9 +1011,11 @@ mod tests {
         let layer = whole.largest;
         assert!(layer > 0 && whole.streamed == 4 * layer && whole.total == whole.streamed + read_ahead);
         // Two ranks, each with its share of every layer in a mapping of its own. Between
-        // them they hold no less than the whole encoder: the norms are in both.
+        // them they hold no less than the whole encoder: the norms are in both. A rank's
+        // layer is not compared with a whole one: of layers this small it is counted
+        // the larger, for the room each of its linear layers is given beside its share.
         let split = declared(Some(2)).demand(None).unwrap();
-        assert!(split.largest > 0 && split.largest <= layer);
+        assert!(split.largest > 0);
         assert_eq!(split.streamed, 2 * 4 * split.largest);
         assert_eq!(split.total, split.streamed + read_ahead);
         assert!(split.streamed >= whole.streamed);
