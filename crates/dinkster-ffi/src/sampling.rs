@@ -438,7 +438,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
     let request = RankRequest {
         requested: SamplingStrategy::parse(sample.strategy)?,
         sequence_heads: traits.sequence_heads,
-        rounds_by_share: traits.rounds_by_share,
+        share_rounding: traits.share_rounding,
         steps,
         cfg,
         has_negative: runs_negative(cfg),
@@ -555,7 +555,7 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
                 family,
                 media,
                 sequence_heads,
-                rounds_by_share: false,
+                share_rounding: None,
                 controlled,
             },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),

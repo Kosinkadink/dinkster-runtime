@@ -120,6 +120,20 @@ fn sequence_heads_of(st: &SafetensorsFile, pfx: &str) -> Result<Option<usize>> {
 /// Wan 2.1 T2V and Wan 2.2 TI2V 5B do: the latent it reads has the channels of the latent
 /// it predicts, and it has no module for an image, VACE, camera, audio or motion input.
 pub fn samples_from_text_alone(ckpt_path: impl AsRef<Path>) -> Result<bool> {
+    text_alone(&SafetensorsFile::open(ckpt_path.as_ref())?)
+}
+
+/// Whether the checkpoint has the 14B text-to-video network that Wan 2.1 publishes: it
+/// samples from text alone and is 5120 wide. Wan 2.2's 14B text-to-video checkpoints hold
+/// the same tensors, so a header does not tell them from Wan 2.1's.
+pub(crate) fn is_text_to_video_14b(st: &SafetensorsFile) -> Result<bool> {
+    let Ok(pfx) = detect_wan_prefix(st) else {
+        return Ok(false);
+    };
+    Ok(text_alone(st)? && st.meta(&format!("{pfx}patch_embedding.weight"))?.shape[0] == 5120)
+}
+
+fn text_alone(st: &SafetensorsFile) -> Result<bool> {
     const CONDITIONED: &[&str] = &[
         "img_emb.",
         "vace_",
@@ -134,8 +148,7 @@ pub fn samples_from_text_alone(ckpt_path: impl AsRef<Path>) -> Result<bool> {
         "face_encoder.",
         "face_adapter.",
     ];
-    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-    let Ok(pfx) = detect_wan_prefix(&st) else {
+    let Ok(pfx) = detect_wan_prefix(st) else {
         return Ok(false);
     };
     let conditioned = st
@@ -615,14 +628,16 @@ impl WanEngine {
     }
 
     /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
-    /// from one opening of it: `host_weight_capacity`, `sequence_heads`, and whether the
-    /// ranks of a sequence split round by the rows each holds
-    /// (`dinkster_nn::rounds_activations_by_call`).
-    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>, bool)> {
+    /// from one opening of it: `host_weight_capacity`, `sequence_heads`, and what a
+    /// sequence split does if its ranks round by the rows each holds.
+    pub fn host_plan(
+        path: &Path,
+    ) -> Result<((usize, usize, usize), Option<usize>, Option<crate::unified::ShareRounding>)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_wan_prefix(&st)?;
-        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
-        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?, by_share))
+        let family = crate::unified::DiffusionFamilyKind::Wan;
+        let rounding = crate::unified::ShareRounding::of(&st, family)?;
+        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?, rounding))
     }
 
     fn capacity_of(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize, usize)> {

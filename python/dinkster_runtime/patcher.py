@@ -5542,7 +5542,9 @@ class RankPlan(NamedTuple):
     """The devices a sample runs on and its split. `devices` are their places among the
     devices the sample was offered, in rank order, and `ranks` how many there are.
     `reason` says why the requested split or some offered devices are not used, and is
-    empty when they all are."""
+    empty when they all are. It also says when a head split runs a checkpoint whose FP8
+    layers each GPU scales by the tokens it holds, since the output can then differ from
+    the one-GPU output."""
 
     ranks: int
     split: str
