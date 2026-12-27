@@ -1422,8 +1422,42 @@ __global__ void __launch_bounds__(256) w4a8_unpack_i8_tile_kernel(
         *reinterpret_cast<const int4*>(out4);
 }
 
-// On-the-fly W4A8 -> smem INT8 + SM80 `m16n8k32.s32.s8.s8.s32` Tensor Core GEMM (optimal for M = 2..64)
-template <typename OutT>
+// Decode 16 adjacent columns from the two independently packed planes in each Comfy row.
+template <int Bits>
+__device__ __forceinline__ int4 grouped_int8_fragment(const uint8_t* row, int64_t k,
+                                                      int64_t block, const float* lut, float scale) {
+    constexpr int low = Bits == 3 ? 2 : 4;
+    constexpr int high = Bits - low;
+    using Low = std::conditional_t<low == 4, uint64_t, uint32_t>;
+    using High = std::conditional_t<high == 2, uint32_t, uint16_t>;
+    const Low a = reinterpret_cast<const Low*>(row)[block];
+    const High b = reinterpret_cast<const High*>(row + k * low / 8)[block];
+    int4 result;
+    auto* bytes = reinterpret_cast<int8_t*>(&result);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int code = ((a >> (low * j)) & ((1 << low) - 1)) |
+                   (((b >> (high * j)) & ((1 << high) - 1)) << low);
+        float level = Bits == 3 ? lut[code] : float(code - (1 << (Bits - 1)));
+        bytes[j] = float_to_i8_rn_sat(fmaxf(-127.f, level * scale));
+    }
+    return result;
+}
+
+#ifdef COMFY_HAVE_CUTLASS
+template <int Bits>
+__global__ void grouped_int8_unpack(const uint8_t* weight, const uint8_t* scales, const float* lut,
+                                    int4* tile, int columns, int k, int group_size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= columns * (k / 16)) return;
+    int row = i / (k / 16);
+    tile[i] = grouped_int8_fragment<Bits>(weight + row * (k * Bits / 8), k, i % (k / 16),
+        lut, ue4m3_byte_to_f32(scales[i * 16 / group_size]));
+}
+#endif
+
+// Decode only the current MMA tile. A full INT8 projection can exceed the managed scratch.
+template <typename OutT, int Bits = 4>
 __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
     const int8_t* __restrict__ A_i8,        // [M, K]
     const float* __restrict__ row_scales,   // [M]
@@ -1439,7 +1473,8 @@ __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
     int64_t M,
     int64_t N,
     int64_t K,
-    int epilogue_mode
+    int epilogue_mode,
+    int group_size = 16
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     __shared__ __align__(16) int8_t smem_A[64][80];
@@ -1449,7 +1484,9 @@ __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    if (tid < 16) s_lut[tid] = codebook16[tid];
+    if constexpr (Bits <= 4) {
+        if (tid < (1 << Bits)) s_lut[tid] = codebook16[tid];
+    }
 
     const int warp_m = (warp_id >> 1) * 32;
     const int warp_n = (warp_id & 1) * 32;
@@ -1494,6 +1531,16 @@ __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
             int32_t out4[4] = {0, 0, 0, 0};
             int64_t gn = n_cta + r;
             int64_t gk_blk = (k_off >> 4) + g_sub;
+            if constexpr (Bits != 4) {
+                int4 fragment = make_int4(0, 0, 0, 0);
+                if (gn < N && gk_blk < k_blks) {
+                    int64_t group = (gn * K + gk_blk * 16) / group_size;
+                    fragment = grouped_int8_fragment<Bits>(B_q4 + gn * (K * Bits / 8), K,
+                        gk_blk, s_lut, ue4m3_byte_to_f32(s_rel_e4m3[group]));
+                }
+                *reinterpret_cast<int4*>(&smem_B[r][g_sub * 16]) = fragment;
+                continue;
+            }
             if (gn < N && gk_blk < k_blks) {
                 float sr = ue4m3_byte_to_f32(s_rel_e4m3[gn * k_blks + gk_blk]);
                 uint64_t raw8 = *reinterpret_cast<const uint64_t*>(B_q4 + gn * k_half + (gk_blk << 3));
@@ -3034,6 +3081,87 @@ bool dk_w4a8_mma_gemm(
         return true;
     }
     return false;
+}
+
+#ifdef COMFY_HAVE_CUTLASS
+bool dk_grouped_bf16_tile(const int8_t*, const int8_t*, const float*, const float*, const float*,
+                          void*, int, int, int, int, cudaStream_t);
+void dk_cutlass_workspace_probe_begin();
+size_t dk_cutlass_workspace_probe_end();
+#endif
+
+// 1: direct, 2: tiled, 0: failed. Never replay a partially submitted projection.
+int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weight,
+    const uint8_t* scales, const float* channels, const float* lut, const float* bias,
+    const void* residual, const float* gate, const int32_t* segments, void* out,
+    int dtype, int64_t m, int64_t n, int64_t k, int group_size, int bits, int epilogue,
+    int8_t* scratch, size_t available, void* stream) {
+    if (group_size < 16 || group_size % 16 || k % group_size || k % (bits == 6 ? 32 : 64)
+        || (bits == 3 && !lut)) return false;
+    if (m <= 0 || n <= 0 || k <= 0) return true;
+#ifdef COMFY_HAVE_CUTLASS
+    if (scratch && dtype == 2 && !epilogue && !residual && !gate && !segments &&
+        (bits == 3 || bits == 5 || bits == 6) && m >= 512 && n >= 512 && n % 128 == 0 &&
+        k >= 256 && k <= 28672 && k % 64 == 0 && m <= INT32_MAX / n &&
+        m <= INT32_MAX / k && n <= INT32_MAX / k &&
+        !((uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out) | uintptr_t(bias) |
+           uintptr_t(channels) | uintptr_t(weight)) & 15)) {
+        const int tile = std::min<int64_t>(n, (24 << 20) / k / 128 * 128);
+        const size_t required = tile * k;
+        auto overlaps = [&](const void* ptr, size_t bytes) {
+            return ptr && uintptr_t(ptr) < uintptr_t(scratch) + required &&
+                   uintptr_t(scratch) < uintptr_t(ptr) + bytes;
+        };
+        if (available >= required && !overlaps(a, m*k) && !overlaps(rows, m*4) &&
+            !overlaps(weight, n*k*bits/8) && !overlaps(scales, n*k/group_size) &&
+            !overlaps(channels, n*4) && !overlaps(lut, 32) && !overlaps(bias, n*4) && !overlaps(out, m*n*2)) {
+            auto cuda_stream = static_cast<cudaStream_t>(stream);
+            auto gemm = [&](int first, int count) {
+                return dk_grouped_bf16_tile(a, scratch, rows, channels + first, bias ? bias + first : nullptr,
+                    static_cast<__nv_bfloat16*>(out) + first, m, count, k, n, cuda_stream);
+            };
+            // Both shapes must run without any implicit allocation before we write the first tile.
+            dk_cutlass_workspace_probe_begin();
+            bool ready = gemm(0, tile) && (n % tile == 0 || gemm(n - n % tile, n % tile));
+            if (dk_cutlass_workspace_probe_end() == 0 && ready) {
+                for (int first = 0; first < n; first += tile) {
+                    int count = std::min<int64_t>(tile, n - first);
+                    auto unpack = [&](auto width) {
+                        grouped_int8_unpack<decltype(width)::value><<<(count * (k/16) + 255) / 256, 256, 0, cuda_stream>>>(
+                            weight + first*k*bits/8, scales + first*k/group_size, lut,
+                            reinterpret_cast<int4*>(scratch), count, k, group_size);
+                    };
+                    if (bits == 6) unpack(std::integral_constant<int, 6>{});
+                    else if (bits == 5) unpack(std::integral_constant<int, 5>{});
+                    else unpack(std::integral_constant<int, 3>{});
+                    if (cudaPeekAtLastError() != cudaSuccess || !gemm(first, count) ||
+                        cudaPeekAtLastError() != cudaSuccess) return 0;
+                }
+                return 2;
+            }
+        }
+    }
+#endif
+    dim3 grid((n + 63) / 64, (m + 63) / 64);
+    auto launch = [&](auto value, auto width) {
+        using T = decltype(value);
+        w4a8_mma_gemm_kernel<T, decltype(width)::value><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            a, rows, weight, scales, channels, lut, bias, static_cast<const T*>(residual),
+            gate, segments, static_cast<T*>(out), m, n, k, epilogue, group_size);
+    };
+    auto run = [&](auto width) {
+        if (dtype == 2) launch(__nv_bfloat16{}, width);
+        else if (dtype == 1) launch(__half{}, width);
+        else if (dtype == 0) launch(float{}, width);
+        else return false;
+        return cudaPeekAtLastError() == cudaSuccess;
+    };
+    switch (bits) {
+        case 6: return run(std::integral_constant<int, 6>{});
+        case 3: return run(std::integral_constant<int, 3>{});
+        case 5: return run(std::integral_constant<int, 5>{});
+        default: return false;
+    }
 }
 
 void dk_svd_residual_m1_bf16(

@@ -5602,6 +5602,8 @@ mod tests {
     /// ended. When the system has no memory for a buffer to read ahead into, the pass
     /// reads on through one buffer; a read or a wait for the device that fails stops it.
     /// Blocks of several sizes are read through two buffers made for the largest.
+    /// The pass of a rank that others wait for in kernels reads every block before its
+    /// first.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_pass_reads_the_blocks_of_a_model_placed_for_it_as_it_asks_for_them() {
@@ -5731,6 +5733,24 @@ mod tests {
         let before = 3 + ahead;
         assert!(given(&seen[..3], &[before; 3]) && given(&seen[3..], &[before + 1, before + 2, before + 3]), "{seen:?}");
         assert_eq!((seen[2], copied() - start, resident(&model)), (before * len, weights + ahead * len, (blocks, blocks, false)));
+
+        // A rank that others wait for in kernels has read every block, and let go of the
+        // buffers it read them through, before it asks for the first: a buffer it let go
+        // of later could wait for a peer that waits for the rank.
+        model.park_to_pinned_host().unwrap();
+        let start = copied();
+        {
+            use dinkster_hal::multigpu::{MultiGpuCommClique, RankPassGuard, RankRendezvous};
+            let clique = MultiGpuCommClique::new(vec![be.clone()], 1 << 10, 1 << 20).unwrap();
+            let meet = RankRendezvous::new(1);
+            let held = pool.held_bytes();
+            let rank = RankPassGuard::new(&clique, &meet, 0);
+            let mut seen = Vec::new();
+            let whole = pass(&model, &mut ctx, &mut |_| seen.push((copied() - start, pool.held_bytes())));
+            rank.finish();
+            assert_eq!((whole.unwrap(), seen), (false, vec![(weights, held); blocks]));
+        }
+        assert_eq!((resident(&model), pool.held_bytes()), ((blocks, blocks, false), host_held));
 
         // With room in the pool for less than a second staging buffer, no block is read
         // ahead, and one buffer is held at a time.
