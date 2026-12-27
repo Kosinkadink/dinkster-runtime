@@ -37,7 +37,10 @@ pub(super) fn pack(
             return Ok(builder.push_aligned(src));
         }
         builder.push_filled(n * (k / divisor), |dst| {
-            for (from, to) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(k / divisor)) {
+            for (from, to) in src
+                .chunks_exact(stride)
+                .zip(dst.chunks_exact_mut(k / divisor))
+            {
                 to.copy_from_slice(&from[cols.start / divisor..cols.end / divisor]);
             }
             Ok(())
@@ -45,38 +48,54 @@ pub(super) fn pack(
     };
     let w_q4_off = matrix("q_weight", 2)?;
     let scales_off = matrix("w_scale", group_size / 2)?;
-    let smooth = bf16_vec_from_le_bytes(&bytes("smooth_scale")?[cols.start * 2..cols.end * 2]);
-    if smooth.iter().any(|x| !x.is_finite() || x.to_f32() <= 0.0) {
-        bail!("Invalid Tela smoothing factor at {prefix}");
-    }
-    let smooth_off = Some(builder.push_pod(&smooth));
-    // The correction consumes the original activation. Fold the inverse smoothing
-    // into its down matrix once, before the BF16 rounding used by Tela.
-    let mut down = Vec::with_capacity(rank * k);
-    for row in bytes("lora_down")?.chunks_exact(width * 2) {
-        for (v, s) in row[cols.start * 2..cols.end * 2].chunks_exact(2).zip(&smooth) {
-            let d = bf16::from_le_bytes([v[0], v[1]]);
-            down.push(bf16::from_f32(d.to_f32() / s.to_f32()));
-        }
-    }
+    let smooth = &bytes("smooth_scale")?[cols.start * 2..cols.end * 2];
+    let smooth_off = Some(builder.push_aligned(smooth));
     let up = &bytes("lora_up")?[rows.start * rank * 2..rows.end * rank * 2];
-    let (rank, up_bf16_off) = if let Some((pair, strength)) = adapter {
+    let (extra, up_bf16_off) = if let Some((pair, strength)) = adapter {
         if pair.in_features != k || pair.out_features != n {
             bail!("Incompatible Tela adapter at {prefix}");
         }
         // Append the user's branch without smoothing it or requantizing the base.
         let (a, b) = pair.to_bf16_ab_alpha_folded(false)?;
-        down.extend(a.into_iter().map(|v| bf16::from_f32(v.to_f32() * strength)));
         let mut joined = Vec::with_capacity(n * (rank + pair.rank));
         for (base, extra) in up.chunks_exact(rank * 2).zip(b.chunks_exact(pair.rank)) {
             joined.extend_from_slice(base);
             joined.extend_from_slice(bytemuck::cast_slice(extra));
         }
-        (rank + pair.rank, builder.push_aligned(&joined))
+        (Some((a, strength)), builder.push_aligned(&joined))
     } else {
-        (rank, builder.push_aligned(up))
+        (None, builder.push_aligned(up))
     };
-    let down_bf16_off = builder.push_pod(&down);
+    let rank = rank + adapter.map_or(0, |(pair, _)| pair.rank);
+    // Capacity probes and windows outside the correction need no factor reads.
+    let down_bf16_off = builder.push_filled(rank * k * 2, |dst| {
+        let smooth = bf16_vec_from_le_bytes(smooth);
+        if smooth.iter().any(|x| !x.is_finite() || x.to_f32() <= 0.0) {
+            bail!("Invalid Tela smoothing factor at {prefix}");
+        }
+        let mut down = dst.chunks_exact_mut(2);
+        // The correction consumes the original activation. Fold inverse smoothing
+        // into the checkpoint down matrix before the BF16 rounding used by Tela.
+        for row in bytes("lora_down")?.chunks_exact(width * 2) {
+            for (v, s) in row[cols.start * 2..cols.end * 2]
+                .chunks_exact(2)
+                .zip(&smooth)
+            {
+                let d = bf16::from_le_bytes([v[0], v[1]]);
+                down.next()
+                    .unwrap()
+                    .copy_from_slice(&bf16::from_f32(d.to_f32() / s.to_f32()).to_le_bytes());
+            }
+        }
+        if let Some((a, strength)) = extra {
+            for v in a {
+                down.next()
+                    .unwrap()
+                    .copy_from_slice(&bf16::from_f32(v.to_f32() * strength).to_le_bytes());
+            }
+        }
+        Ok(())
+    })?;
     let bias = format!("{prefix}.bias");
     let bias_off = if cols.start == 0 && st.contains(&bias) {
         let values = st.read_f32_vec(&bias)?;
@@ -88,8 +107,16 @@ pub(super) fn pack(
         in_features: k,
         out_features: n,
         encoding: LinearEncoding::TelaW4A8 {
-            group_size, w_q4_off, scales_off, bias_off,
-            svd: SvdResidualSpec { rank, down_bf16_off, up_bf16_off, smooth_off },
+            group_size,
+            w_q4_off,
+            scales_off,
+            bias_off,
+            svd: SvdResidualSpec {
+                rank,
+                down_bf16_off,
+                up_bf16_off,
+                smooth_off,
+            },
         },
     })
 }

@@ -167,9 +167,29 @@ fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
         let mut builder = BlobBuilder::with_capacity(0);
         let spec = pack_linear(&st, "p", DType::BF16, lora, &mut builder).unwrap();
         let blob = builder.finish_vec();
+        let mut measure = WindowBlobSink::measure();
+        pack_linear(&st, "p", DType::BF16, lora, &mut measure).unwrap();
+        assert_eq!(measure.next_offset(), blob.len());
         let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
         weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
         assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 128), expected);
+    }
+    for rank in 0..2 {
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = pack_linear_row_sharded(&st, "p", rank, 2, DType::BF16, &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        let input = &x[rank * 64..(rank + 1) * 64];
+        // Only the first shard contributes the bias and the nonzero down column.
+        assert_eq!(run_spec_m(&be, &spec, &weights, input, 1, 64), [[8.5, -2.], [10., 0.]][rank]);
+
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = pack_combined_linears_col_sharded(&st, &["p"], rank, 2, DType::BF16, &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 128), [[18.5], [-2.]][rank]);
     }
     drop((st, adapter));
     std::fs::remove_file(path).unwrap();
