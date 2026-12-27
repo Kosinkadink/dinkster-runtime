@@ -296,7 +296,13 @@ pub fn run_quantize_cli(
     // Pass 1: Plan every output tensor & exact byte offsets without allocating tensor buffers!
     let mut plans = Vec::with_capacity(names.len());
     let mut entries = Vec::with_capacity(names.len() * 4);
-    let mut quant_layers_meta = serde_json::Map::new();
+    let mut quant_metadata = match st.metadata_str("_quantization_metadata") {
+        Some(raw) => serde_json::from_str(raw).context("Invalid _quantization_metadata")?,
+        None => json!({"format_version": "1.0", "layers": {}}),
+    };
+    let quant_layers_meta = quant_metadata["layers"]
+        .as_object_mut()
+        .context("Expected a layer map in _quantization_metadata")?;
     let mut max_n = 256usize;
     let mut max_k = 256usize;
     let mut num_quantized = 0usize;
@@ -306,21 +312,14 @@ pub fn run_quantize_cli(
     for name in &names {
         let meta = st.meta(name)?;
         let raw_len = meta.data_end - meta.data_start;
-        if let Some((prefix, n, k)) = should_quantize_weight(name, &meta.shape, fmt) {
-            // Skip if input checkpoint was already sub-byte quantized on this layer
-            if meta.dtype == DType::U8 || st.contains(&format!("{prefix}.comfy_quant")) {
-                entries.push(PlannedOutEntry {
-                    name: name.clone(),
-                    dtype: passthrough_dtype_str(meta.dtype, raw_len, &meta.shape),
-                    shape: meta.shape.clone(),
-                    byte_len: raw_len,
-                });
-                plans.push(TensorPlan::Passthrough {
-                    src_name: name.clone(),
-                    expected_bytes: raw_len,
-                });
-                continue;
-            }
+        // Packed codes and scaled weights are not standalone floating-point values.
+        if let Some((prefix, n, k)) = should_quantize_weight(name, &meta.shape, fmt).filter(|(prefix, _, _)| {
+            matches!(meta.dtype, DType::F32 | DType::F16 | DType::BF16)
+                && !quant_layers_meta.contains_key(prefix)
+                && !st.contains(&format!("{prefix}.comfy_quant"))
+                && !st.contains(&format!("{prefix}.weight_scale"))
+                && !st.contains(&format!("{prefix}.scale_weight"))
+        }) {
             max_n = max_n.max(n);
             max_k = max_k.max(k);
             num_quantized += 1;
@@ -402,7 +401,7 @@ pub fn run_quantize_cli(
                     let cb_bytes = 16 * 4;
                     entries.push(PlannedOutEntry {
                         name: format!("{prefix}.weight"),
-                        dtype: "U8",
+                        dtype: "I8",
                         shape: vec![n, k / 2],
                         byte_len: w_bytes,
                     });
@@ -506,10 +505,7 @@ pub fn run_quantize_cli(
             meta_obj.insert(mk.to_string(), Value::String(mv.to_string()));
         }
     }
-    let qm_json = serde_json::to_string(&json!({
-        "format_version": "1.0",
-        "layers": quant_layers_meta,
-    }))?;
+    let qm_json = serde_json::to_string(&quant_metadata)?;
     meta_obj.insert("_quantization_metadata".to_string(), Value::String(qm_json));
     meta_obj.insert(
         "dinkster_quantizer".to_string(),

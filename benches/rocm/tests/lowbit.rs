@@ -1756,23 +1756,26 @@ fn quantize_f32_to_w4a8_convrot256_matches_host() {
                 let gw = &rr[b * 16..b * 16 + 16];
                 let (gs, _) = host_als(gw);
                 let s = ue4m3(gs * inv);
-                wsr[r * kb + b] = s;
-                let grid: Vec<f32> = CODEBOOK
-                    .iter()
-                    .map(|&l| i8_rn_sat(l * e4m3_dec(s)) as f32)
-                    .collect();
-                let nearest = |t: f32| {
-                    let mut best = 0;
-                    for c in 1..16 {
-                        if (t - grid[c]).abs() < (t - grid[best]).abs() {
-                            best = c;
-                        }
+                let mut best_error = f32::INFINITY;
+                for scale in [s, s.saturating_sub(1), s + 1] {
+                    if scale > 0x7e || (scale != s && CODEBOOK[0] * e4m3_dec(scale) <= -127.5) {
+                        continue;
                     }
-                    best as u8
-                };
-                for j in 0..8 {
-                    wq[r * k / 2 + b * 8 + j] =
-                        nearest(gw[2 * j] * inv) | (nearest(gw[2 * j + 1] * inv) << 4);
+                    let grid = CODEBOOK.map(|l| i8_rn_sat(l * e4m3_dec(scale)) as f32);
+                    let mut packed = [0u8; 8];
+                    let mut error = 0.0;
+                    for (i, &value) in gw.iter().enumerate() {
+                        let distance = |c: usize| (value * inv - grid[c]).abs();
+                        let code = (0..16).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap();
+                        packed[i / 2] |= (code as u8) << (4 * (i % 2));
+                        error = distance(code).mul_add(distance(code), error);
+                    }
+                    if error < best_error {
+                        best_error = error;
+                        wsr[r * kb + b] = scale;
+                        let start = r * k / 2 + b * 8;
+                        wq[start..start + 8].copy_from_slice(&packed);
+                    }
                 }
             }
         }
