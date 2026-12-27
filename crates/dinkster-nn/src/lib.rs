@@ -13,6 +13,7 @@ pub mod runtime_ext;
 pub mod computed_store;
 pub mod shared_host;
 pub mod static_lora;
+mod tela_nvfp4;
 pub mod window_plan;
 pub use exec_ctx::ExecutionContext;
 
@@ -3321,6 +3322,12 @@ fn pack_linear_pieces(
                 },
             })
         }
+        QuantSpec::NvFp4 { .. } if tela_nvfp4::matches(st) => {
+            if lora_pair.is_some() {
+                bail!("Tela NVFP4 adapters require bypass execution at {prefix}");
+            }
+            tela_nvfp4::pack(st, prefix, 0..out_features, 0..in_features, compute_dtype, builder)
+        }
         QuantSpec::NvFp4 { full_precision_mm } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let w_fp4_off = builder.push_filled(raw_q.len(), |dst_q| {
@@ -3660,7 +3667,7 @@ fn pack_combined_linear_pieces<S: BlobSink>(
 
     match first_spec {
         QuantSpec::NvFp4 { full_precision_mm }
-            if same_pqs
+            if !tela_nvfp4::matches(st) && same_pqs
                 && prefixes
                     .iter()
                     .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::NvFp4 { .. }))) =>
@@ -4172,6 +4179,30 @@ fn pack_combined_linears_col_sharded_pieces(
     };
 
     match first_spec {
+        QuantSpec::NvFp4 { .. } if tela_nvfp4::matches(st) => {
+            // Each projection has its own input divisor and correction factors.
+            let mut parts = Vec::with_capacity(prefixes.len());
+            let mut col_offset = 0;
+            for &p in prefixes {
+                let (n, k) = st.linear_logical_shape(p)?;
+                if n % world_size != 0 || k != in_features {
+                    bail!("Invalid Tela NVFP4 column shard at {p}");
+                }
+                let local = n / world_size;
+                let rows = rank * local..(rank + 1) * local;
+                let spec = tela_nvfp4::pack(st, p, rows, 0..k, compute_dtype, builder)?;
+                if prefixes.len() == 1 {
+                    return Ok(spec);
+                }
+                parts.push(MixedSiblingPart { col_offset, spec });
+                col_offset += local;
+            }
+            Ok(LinearSpec {
+                in_features,
+                out_features: col_offset,
+                encoding: LinearEncoding::MixedSiblings { parts },
+            })
+        }
         QuantSpec::NvFp4 { full_precision_mm }
             if same_pqs
                 && prefixes
@@ -4521,6 +4552,9 @@ fn pack_linear_row_sharded_pieces(
     let has_bias = rank == 0 && st.contains(&bias_key);
 
     match st.module_quant_spec(prefix)? {
+        QuantSpec::NvFp4 { .. } if tela_nvfp4::matches(st) => {
+            tela_nvfp4::pack(st, prefix, 0..out_features, k_start..k_start + local_k, compute_dtype, builder)
+        }
         QuantSpec::NvFp4 { full_precision_mm } => {
             if local_k % 64 != 0 {
                 bail!("TP row shard: `{prefix}` NVFP4 local_k={local_k} must be divisible by 64");
