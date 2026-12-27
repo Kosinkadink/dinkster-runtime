@@ -46,8 +46,11 @@
 // turn and keeps it while it has work there, and work that waits holds back all work
 // behind it in its queue, whichever stream that is from. A kernel that has started
 // holds nothing back. A copy to or from host memory is held back even when it waits
-// for no event itself. --other-device has not been run: whether two devices share the
-// queues is not measured.
+// for no event itself.
+//
+// With --other-device on two RTX PRO 6000 Blackwell with a direct link, driver
+// 595.99.02: none held back, for kernel kernel with --others-wait and for to-host
+// to-host, with either card as device 0. Two devices do not share the queues.
 //
 // The ranks of a Ring queue each step's transfer of keys and values behind an event,
 // and the meeting kernel after it behind another. Ranks that share a device and queue
@@ -171,7 +174,9 @@ int main(int argc, char** argv) {
         runs.push_back(other_device ? lane_on(1) : waits.back());
     }
 
-    // Every kernel and every kind of copy has run once on every stream.
+    // Every kernel and every kind of copy has run once on every stream. The gate and
+    // early streams are device 0's, and the lanes left the other device current.
+    OK(cudaSetDevice(0));
     *flag = 1;
     *early_flag = 1;
     spin<<<1, 1, 0, gate_stream>>>(flag);
