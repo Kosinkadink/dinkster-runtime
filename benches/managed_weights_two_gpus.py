@@ -4,9 +4,11 @@ For MiniMax-H3, Flux.1, Wan and Qwen-Image, one sampler is loaded under a grant 
 samples on one device with room for the whole model. Later calls, each under a grant of
 its own that assigns each device a byte limit, sample with the `weights` strategy over
 both devices: by room, by requested shares, with the devices in either order, with
-limits too small for any cut, and again with another split. Required shares have to run
-their own cut or fail, and preferred shares have to say when the devices' memory moved
-it. Every output is compared with the one-device output.
+limits too small for any cut, and again with another split. A preference for `weights`
+under limits too small for any cut has to run the split its plan chose instead, which
+`sampling_ranks` names from those limits. Required shares have to run their own cut or
+fail, and preferred shares have to say when the devices' memory moved it. Every output
+is compared with the one-device output.
 
 Each call prints one JSON line: what the runtime reported it ran, the blocks each device
 ran (`weight_ranges`), what each rank maps on its device, what the host holds of the
@@ -54,6 +56,8 @@ LIMITS_GIB = {
 # What the runtime says of shares whose cut the devices' memory moved, and of required
 # shares a device cannot hold.
 MOVED = "the shares ask for"
+# A call that has to run the split `sampling_ranks` plans from its devices' limits.
+PLANNED = object()
 UNHELD = "required share of the weights"
 
 
@@ -203,7 +207,7 @@ def main() -> None:
             ("weights, shares 3:1, small first", both, (small, large), "weights:3,1", "weights",
              False),
             ("weights required, too little", both, (short, short), "require:weights", None, False),
-            ("weights preferred, too little", both, (short, short), "weights", "single", False),
+            ("weights preferred, too little", both, (short, short), "weights", PLANNED, False),
             ("split CFG after weights", both, (capacity, capacity), "auto", "guidance", False),
             ("one device, whole again", (first,), (capacity,), "auto", "single", False),
         )
@@ -211,6 +215,12 @@ def main() -> None:
         reference: np.ndarray | None = None
         try:
             for label, assigned, limits, strategy, expected, keeps in calls:
+                if expected is PLANNED:
+                    shapes = list(latent.values()) if isinstance(latent, dict) else [latent]
+                    expected = runtime.sampling_ranks(
+                        weights, list(limits), schedule[0], conditioning["cfg"], shapes,
+                        strategy=strategy,
+                    ).split
                 if engine is not None and not keeps:
                     # A rank at rest holds nothing a later call's smaller limit refuses.
                     for rank in range(len(engine.backends)):
