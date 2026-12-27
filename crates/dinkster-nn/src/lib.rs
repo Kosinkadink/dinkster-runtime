@@ -1177,6 +1177,23 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
         ("weight_s_rel", "U8", vec![o, k / 16], noise(o * k / 16)),
         ("weight_s_channel", "F32", vec![o], floats(o, 0.25)),
     ]);
+    for (name, bits) in [("w6a8", 6), ("w3a8", 3), ("w5a8", 5)] {
+        add(name, &mut |o| {
+            let cfg = format!(r#"{{"format":"{name}_int8","group_size":32,"convrot":true}}"#);
+            let width = 512 * bits / 8;
+            let mut layer = vec![
+                ("comfy_quant", "U8", vec![cfg.len()], cfg.into_bytes()),
+                ("weight", "I8", vec![o, width], noise(o * width)),
+                ("weight_s_rel", "F8_E4M3", vec![o, 16], noise(o * 16)),
+                ("weight_s_channel", "F32", vec![o], floats(o, 0.25)),
+                ("bias", "F32", vec![o], floats(o, -0.75)),
+            ];
+            if bits == 3 {
+                layer.push(("weight_codebook", "F32", vec![8], floats(8, -0.5)));
+            }
+            layer
+        });
+    }
     add("bf16", &mut |o| vec![
         ("weight", "BF16", vec![o, k], noise(o * k * 2)),
         ("bias", "BF16", vec![o], noise(o * 2)),
@@ -1340,8 +1357,29 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
             // A tensor parallel rank packs its rows of each sibling: one run of each
             // weight's bytes, which are the file's own when the file holds the weight as
             // it is packed. Such a pack is BF16, and packs these formats.
-            let by_rows = ["int8", "fp8", "bf16", "f32", "f16"].iter().any(|name| format.starts_with(name));
+            let by_rows = ["int8", "fp8", "bf16", "f32", "f16", "w6a8", "w3a8", "w5a8"].iter().any(|name| format.starts_with(name));
             for rank in 0..if by_rows && compute == DType::BF16 { 2 } else { 0 } {
+                if let LinearEncoding::W4A8ConvRot { bits, .. } = specs[1].encoding {
+                    let mut blob = BlobBuilder::with_capacity(0);
+                    let part = pack_linear_row_sharded(&st, "v", rank, 2, compute, &mut blob)?;
+                    let LinearEncoding::W4A8ConvRot { w_q4_off, s_rel_e4m3_off, bias_f32_off, .. } = part.encoding else {
+                        panic!("{format} input split did not retain the packed weight");
+                    };
+                    assert_eq!(bias_f32_off.is_some(), rank == 0);
+                    let low = if bits == 3 { 64 } else { 128 };
+                    let high = if bits == 6 { 64 } else { 32 };
+                    let stride = low + high;
+                    let bytes = blob.finish_vec();
+                    for (i, row) in st.bytes("v.weight")?.chunks_exact(2 * stride).enumerate() {
+                        let at = w_q4_off + i * stride;
+                        let upper = 2 * low + rank * high;
+                        assert_eq!(&bytes[at..at + low], &row[rank * low..(rank + 1) * low]);
+                        assert_eq!(&bytes[at + low..at + stride], &row[upper..upper + high]);
+                        let scale = s_rel_e4m3_off + i * 8;
+                        let src = i * 16 + rank * 8;
+                        assert_eq!(&bytes[scale..scale + 8], &st.bytes("v.weight_s_rel")?[src..src + 8]);
+                    }
+                }
                 let pack = |sw: &mut SliceBlobWriter<'_>| {
                     pack_combined_linears_col_sharded(&st, &["q", "k", "v"], rank, 2, compute, sw)
                 };
@@ -1355,6 +1393,7 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
                     LinearEncoding::Dense { dtype: DType::BF16, w_off, .. } => (w_off, "BF16"),
                     LinearEncoding::Fp8E4M3 { w_off, .. } => (w_off, "F8_E4M3"),
                     LinearEncoding::Int8ConvRot { w_off, .. } => (w_off, "I8"),
+                    LinearEncoding::W4A8ConvRot { w_q4_off, .. } => (w_q4_off, "I8"),
                     _ => panic!("{format}: rank {rank} packed as another kind of weight"),
                 };
                 let weights: Vec<(&str, &[u8])> = named
@@ -4149,6 +4188,94 @@ fn rank_rows<'a>(weights: &[&'a [u8]], rank: usize, world_size: usize) -> Vec<&'
     weights.iter().map(rows).collect()
 }
 
+// An output split takes whole rows. An input split takes the same column range
+// from both bit planes and the matching scale groups, without expanding the codes.
+fn pack_grouped_shard(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    rank: usize,
+    world_size: usize,
+    split_inputs: bool,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    let first = prefixes[0];
+    let QuantSpec::AsymW4A8Int8 { bits, group_size, convrot_groupsize } = st.module_quant_spec(first)? else {
+        bail!("Cannot combine mixed grouped shards at {first}");
+    };
+    let (_, k) = st.linear_logical_shape(first)?;
+    let local_k = if split_inputs { k / world_size } else { k };
+    let alignment = if bits == 6 { 32 } else { 64 };
+    if local_k % alignment != 0 || local_k % group_size != 0 || local_k % convrot_groupsize != 0 {
+        bail!("W{bits}A8 input shard at {first} splits a plane, scale or rotation group");
+    }
+    let mut weights = Vec::new();
+    let mut scales = Vec::new();
+    let mut channels = Vec::new();
+    let mut biases = Vec::new();
+    let has_bias = (!split_inputs || rank == 0) && prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
+    for &p in prefixes {
+        let (n, cols) = st.linear_logical_shape(p)?;
+        if cols != k || (!split_inputs && n % world_size != 0)
+            || !matches!(st.module_quant_spec(p)?, QuantSpec::AsymW4A8Int8 {
+                bits: b, group_size: g, convrot_groupsize: r
+            } if (b, g, r) == (bits, group_size, convrot_groupsize))
+            || (bits == 3 && st.read_f32_vec(&format!("{p}.weight_codebook"))? != st.read_f32_vec(&format!("{first}.weight_codebook"))?)
+            || ["svd_down", "proj_down", "lora_down"].iter().any(|key| st.contains(&format!("{p}.{key}")))
+        {
+            bail!("Incompatible grouped tensor shard at {p}");
+        }
+        let rows = if split_inputs { 0..n } else { rank * (n / world_size)..(rank + 1) * (n / world_size) };
+        channels.extend_from_slice(&st.read_f32_vec(&format!("{p}.weight_s_channel"))?[rows.clone()]);
+        if has_bias {
+            let key = format!("{p}.bias");
+            if st.contains(&key) {
+                biases.extend_from_slice(&st.read_f32_vec(&key)?[rows]);
+            } else {
+                biases.resize(channels.len(), 0.0);
+            }
+        }
+        weights.push(st.bytes(&format!("{p}.weight"))?);
+        scales.push(st.bytes(&format!("{p}.weight_s_rel"))?);
+    }
+    let n = channels.len();
+    let row = local_k * bits / 8;
+    let groups = local_k / group_size;
+    let (w_q4_off, s_rel_e4m3_off) = if split_inputs {
+        let low = local_k * (if bits == 3 { 2 } else { 4 }) / 8;
+        let high = row - low;
+        let upper = world_size * low + rank * high;
+        let weight = builder.push_filled(n * row, |dst| {
+            for (out, src) in dst.chunks_exact_mut(row).zip(weights[0].chunks_exact(row * world_size)) {
+                out[..low].copy_from_slice(&src[rank * low..(rank + 1) * low]);
+                out[low..].copy_from_slice(&src[upper..upper + high]);
+            }
+            Ok(())
+        })?;
+        let scale = builder.push_filled(n * groups, |dst| {
+            for (out, src) in dst.chunks_exact_mut(groups).zip(scales[0].chunks_exact(groups * world_size)) {
+                out.copy_from_slice(&src[rank * groups..(rank + 1) * groups]);
+            }
+            Ok(())
+        })?;
+        (weight, scale)
+    } else {
+        (builder.push_joined(n * row, &rank_rows(&weights, rank, world_size)),
+         builder.push_joined(n * groups, &rank_rows(&scales, rank, world_size)))
+    };
+    Ok(LinearSpec {
+        out_features: n,
+        in_features: local_k,
+        encoding: LinearEncoding::W4A8ConvRot {
+            bits, group_size, convrot_groupsize, w_q4_off, s_rel_e4m3_off,
+            s_channel_f32_off: builder.push_pod(&channels),
+            codebook_f32_off: pack_grouped_codebook(st, first, bits, builder)?,
+            bias_f32_off: has_bias.then(|| builder.push_pod(&biases)),
+            bias_out_off: None,
+            svd: None,
+        },
+    })
+}
+
 fn pack_combined_linears_col_sharded_pieces(
     st: &SafetensorsFile,
     prefixes: &[&str],
@@ -4164,6 +4291,9 @@ fn pack_combined_linears_col_sharded_pieces(
     let sibling_weights = || -> Result<Vec<&[u8]>> {
         prefixes.iter().map(|p| st.bytes(&format!("{p}.weight"))).collect()
     };
+    if prefixes.iter().any(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::AsymW4A8Int8 { bits: 3 | 5 | 6, .. }))) {
+        return pack_grouped_shard(st, prefixes, rank, world_size, false, builder);
+    }
 
     let same_pqs = {
         let p0_key = format!("{}.pre_quant_scale", prefixes[0]);
@@ -4530,6 +4660,9 @@ fn pack_linear_row_sharded_pieces(
     let has_bias = rank == 0 && st.contains(&bias_key);
 
     match st.module_quant_spec(prefix)? {
+        QuantSpec::AsymW4A8Int8 { bits: 3 | 5 | 6, .. } => {
+            pack_grouped_shard(st, &[prefix], rank, world_size, true, builder)
+        }
         QuantSpec::NvFp4 { full_precision_mm } => {
             if local_k % 64 != 0 {
                 bail!("TP row shard: `{prefix}` NVFP4 local_k={local_k} must be divisible by 64");

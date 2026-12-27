@@ -950,6 +950,10 @@ impl SafetensorsFile {
         if bits != 4 {
             let channel = self.meta(&format!("{prefix}.weight_s_channel"))?;
             let alignment = if bits == 6 { 32 } else { 64 };
+            let bias = format!("{prefix}.bias");
+            if self.contains(&bias) && self.meta(&bias)?.shape != [*n] {
+                bail!("Expected one bias per W{bits}A8 output at {prefix}");
+            }
             if k % alignment != 0 || group_size % 16 != 0 || !convrot_groupsize.is_power_of_two()
                 || k % convrot_groupsize != 0 || weight.dtype != DType::I8
                 || scales.dtype != DType::F8E4M3 || channel.shape != [*n]
@@ -1077,7 +1081,7 @@ impl SafetensorsFile {
     /// automatically expanding packed sub-byte formats (`NVFP4`, `AsymW4A8Int8`) or cropped `MXFP8`.
     pub fn linear_logical_shape(&self, prefix: &str) -> Result<(usize, usize)> {
         let w_meta = self.meta(&format!("{prefix}.weight"))?;
-        let mut out_features = w_meta.shape[0];
+        let mut out_features = *w_meta.shape.first().context("Expected non-scalar linear weight")?;
         let in_features = match self.module_quant_spec(prefix)? {
             QuantSpec::MxFp8 {
                 orig_shape: Some([orig_out, orig_in]),
