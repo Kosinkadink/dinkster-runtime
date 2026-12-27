@@ -1,0 +1,117 @@
+diff --git a/crates/dinkster-nn/src/lib.rs b/crates/dinkster-nn/src/lib.rs
+index ae0322d..7512b98 100644
+--- a/crates/dinkster-nn/src/lib.rs
++++ b/crates/dinkster-nn/src/lib.rs
+@@ -1123,3 +1123,6 @@
+ }
+
++#[cfg(test)]
++mod scale_probe;
++
+ /// The linear packers pack any part of a block as they pack the whole of it, and leave
+diff --git a/crates/dinkster-nn/src/scale_probe.rs b/crates/dinkster-nn/src/scale_probe.rs
+new file mode 100644
+index 0000000..4437b1d
+--- /dev/null
++++ b/crates/dinkster-nn/src/scale_probe.rs
+@@ -0,0 +1,93 @@
++use super::*;
++use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
++
++#[test]
++fn padded_scale_spans() -> Result<()> {
++    let _guard = dinkster_hal::device_test_guard();
++    let path = std::env::temp_dir().join(format!("scale-{}.safetensors", std::process::id()));
++    let mut tensors = Vec::new();
++    let mut expected = Vec::new();
++    for (p, rows, salt) in [("q", 131, 11), ("k", 37, 67)] {
++        let dense: Vec<u8> = (0..rows * 7).map(|i| (i * 29 + salt) as u8).collect();
++        let (blocked, shape) = dinkster_safetensors::swizzle_nvfp4_block_scales(&dense, rows, 7);
++        assert_eq!(shape, [rows.next_multiple_of(128), 8]);
++        expected.extend(dense);
++        tensors.push((
++            format!("{p}.weight"),
++            "U8",
++            vec![rows, 56],
++            vec![0x31; rows * 56],
++        ));
++        tensors.push((
++            format!("{p}.weight_scale"),
++            "U8",
++            vec![blocked.len()],
++            blocked,
++        ));
++        tensors.push((
++            format!("{p}.weight_scale_2"),
++            "F32",
++            vec![1],
++            0.5f32.to_le_bytes().to_vec(),
++        ));
++    }
++    let entries: Vec<_> = tensors
++        .iter()
++        .map(|(name, dtype, shape, data)| RawSafetensorEntry {
++            name,
++            dtype,
++            shape,
++            data,
++        })
++        .collect();
++    write_raw_safetensors(&path, &[], &entries)?;
++    let st = SafetensorsFile::open(&path)?;
++    for (names, rows) in [(&["q"][..], 131usize), (&["q", "k"][..], 168)] {
++        let pack = |w: &mut SliceBlobWriter<'_>| -> Result<()> {
++            let spec = pack_combined_linears(&st, names, DType::BF16, w)?;
++            let LinearEncoding::NvFp4 { sfb_ue4m3_off, .. } = spec.encoding else {
++                panic!()
++            };
++            assert_eq!(sfb_ue4m3_off, (rows * 56).next_multiple_of(256));
++            Ok(())
++        };
++        let mut whole = vec![0xa5; 16384];
++        let start = (rows * 56).next_multiple_of(256);
++        let end = start + rows * 7;
++        eprintln!("rows={rows} whole");
++        pack(&mut SliceBlobWriter::new(&mut whole))?;
++        assert_eq!(&whole[start..end], &expected[..rows * 7]);
++        assert!(whole[rows * 56..start].iter().all(|v| *v == 0));
++        for span in [
++            start - 1..start,
++            start..end,
++            start + 1..start + 3,
++            start + 912..end - 1,
++            end..end + 1,
++            start - 3..end + 3,
++        ] {
++            for full in [false, true] {
++                eprintln!("rows={rows} {span:?} full={full}");
++                let base = if full { 0 } else { span.start };
++                let mut buf = vec![0xcc; if full { whole.len() } else { span.len() }];
++                let mut w = SliceBlobWriter::for_part(&mut buf, base, span.clone(), vec![]);
++                pack(&mut w)?;
++                let scratch = w.part.as_ref().unwrap().scratch.capacity();
++                eprintln!("retained={scratch}");
++                assert_eq!(
++                    scratch,
++                    if !full && rows == 168 && span.start > start && span.start < end {
++                        1176
++                    } else {
++                        0
++                    }
++                );
++                assert!(range_is_covered(&w.finish_part().wrote, &span));
++                assert_eq!(buf[span.start - base..span.end - base], whole[span.clone()]);
++            }
++        }
++    }
++    drop(st);
++    std::fs::remove_file(path)?;
++    Ok(())
++}
+diff --git a/crates/dinkster-safetensors/src/lib.rs b/crates/dinkster-safetensors/src/lib.rs
+index 305bd42..fbe0c74 100644
+--- a/crates/dinkster-safetensors/src/lib.rs
++++ b/crates/dinkster-safetensors/src/lib.rs
+@@ -1756,1 +1756,2 @@
+     let mut out = vec![0u8; num_rows * num_cols];
++    eprintln!("temporary={}", out.capacity());

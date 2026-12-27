@@ -1,0 +1,86 @@
+diff --git a/crates/dinkster-nn/src/lib.rs b/crates/dinkster-nn/src/lib.rs
+index ae0322d..a4e49db 100644
+--- a/crates/dinkster-nn/src/lib.rs
++++ b/crates/dinkster-nn/src/lib.rs
+@@ -109,6 +109,11 @@ pub trait BlobSink {
+     /// The offset the next `alloc_aligned_slice` returns.
+     fn next_offset(&self) -> usize;
+
++    /// Whether filling this reservation requires retaining extra scratch.
++    fn spills(&self, _len: usize) -> bool {
++        false
++    }
++
+     /// Says that bytes `start..end` were written for one operation, whose executor announces
+     /// them with `weights_in_use` before it reads them. A sink whose blob goes into a weight
+     /// arena keeps the ranges; the arena may then hold those bytes off the device until they
+@@ -737,6 +742,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
+         self.len()
+     }
+
++    fn spills(&self, len: usize) -> bool {
++        self.part.is_some() && self.part_in_place(self.next_offset(), len).is_none()
++    }
++
+     fn note_op(&mut self, start: usize, end: usize) {
+         if start < end {
+             self.ops.push((start, end, false));
+@@ -3478,9 +3487,16 @@ fn pack_linear_pieces(
+             })?;
+
+             let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
+-            let sfb_ue4m3_off = builder.push_made(out_features * (in_features / 16), || {
+-                Ok(unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16))
+-            })?;
++            let cols = in_features / 16;
++            let len = out_features * cols;
++            let sfb_ue4m3_off = if builder.spills(len) {
++                builder.push_made(len, || Ok(unswizzle_nvfp4_block_scales(raw_bs, out_features, cols)))?
++            } else {
++                builder.push_filled(len, |dst| {
++                    dinkster_safetensors::unswizzle_nvfp4_into(raw_bs, cols, dst);
++                    Ok(())
++                })?
++            };
+
+             let ts2 = st.read_f32_vec(&format!("{prefix}.weight_scale_2"))?[0];
+             let w_scale2_vec = vec![ts2; out_features];
+@@ -3871,8 +3887,8 @@ fn pack_combined_linear_pieces<S: BlobSink>(
+                 for &p in prefixes {
+                     let (out_n, _) = st.linear_logical_shape(p)?;
+                     let raw_bs = st.bytes(&format!("{p}.weight_scale"))?;
+-                    let unsw = unswizzle_nvfp4_block_scales(raw_bs, out_n, k_blks);
+-                    par_copy_bytes(&mut dst_sf[cur_row * k_blks..(cur_row + out_n) * k_blks], &unsw);
++                    let dst = &mut dst_sf[cur_row * k_blks..(cur_row + out_n) * k_blks];
++                    dinkster_safetensors::unswizzle_nvfp4_into(raw_bs, k_blks, dst);
+                     cur_row += out_n;
+                 }
+                 Ok(())
+diff --git a/crates/dinkster-safetensors/src/lib.rs b/crates/dinkster-safetensors/src/lib.rs
+index 305bd42..914f472 100644
+--- a/crates/dinkster-safetensors/src/lib.rs
++++ b/crates/dinkster-safetensors/src/lib.rs
+@@ -1752,8 +1752,14 @@ impl LoraArchive {
+ /// Unswizzles cuBLAS `SWIZZLE_32_4_4` (`to_blocked`) block scales `[RoundUp(N, 128), RoundUp(K_blocks, 4)]`
+ /// back to dense row-major `[N, K_blocks]` (`1 byte` `UE4M3` per 16 weights).
+ pub fn unswizzle_nvfp4_block_scales(blocked: &[u8], num_rows: usize, num_cols: usize) -> Vec<u8> {
+-    let n_col_blocks = (num_cols + 3) / 4;
+     let mut out = vec![0u8; num_rows * num_cols];
++    unswizzle_nvfp4_into(blocked, num_cols, &mut out);
++    out
++}
++
++/// Converts padded block scales into dense rows in the destination reservation.
++pub fn unswizzle_nvfp4_into(blocked: &[u8], num_cols: usize, out: &mut [u8]) {
++    let n_col_blocks = (num_cols + 3) / 4;
+     out.par_chunks_mut(num_cols)
+         .enumerate()
+         .for_each(|(r, dst_row)| {
+@@ -1768,7 +1774,6 @@ pub fn unswizzle_nvfp4_block_scales(blocked: &[u8], num_rows: usize, num_cols: u
+                 dst_row[c] = blocked[sw_off];
+             }
+         });
+-    out
+ }
+
+ /// Swizzles dense row-major `[num_rows, num_cols]` block scales into cuBLAS `SWIZZLE_32_4_4`

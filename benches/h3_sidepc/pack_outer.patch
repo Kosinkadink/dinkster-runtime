@@ -1,0 +1,57 @@
+diff --git a/crates/dinkster-models/examples/pack_replay.rs b/crates/dinkster-models/examples/pack_replay.rs
+new file mode 100644
+index 0000000..3b6ede6
+--- /dev/null
++++ b/crates/dinkster-models/examples/pack_replay.rs
+@@ -0,0 +1,3 @@
++fn main() -> anyhow::Result<()> {
++    dinkster_models::qwen3_vl::pack_replay(std::path::Path::new(&std::env::args().nth(1).unwrap()))
++}
+diff --git a/crates/dinkster-models/src/qwen3_vl.rs b/crates/dinkster-models/src/qwen3_vl.rs
+index 11975f0..c40b85c 100644
+--- a/crates/dinkster-models/src/qwen3_vl.rs
++++ b/crates/dinkster-models/src/qwen3_vl.rs
+@@ -567,6 +567,30 @@ fn estimate_qwen_block_caps(st: &SafetensorsFile, arch: &QwenEncoderArch) -> Res
+     estimate_qwen_block_caps_sharded(st, arch, 1)
+ }
+
++pub fn pack_replay(path: &Path) -> Result<()> {
++    use std::hash::{DefaultHasher, Hasher};
++    let st = SafetensorsFile::open(path)?;
++    let arch = QwenEncoderArch::detect(&st)?;
++    let caps = estimate_qwen_block_caps(&st, &arch)?;
++    assert_eq!(caps.len(), 50);
++    let mut dst = vec![0_u8; *caps.iter().max().unwrap()];
++    std::hint::black_box(&mut dst).fill(0);
++    let _ = rayon::current_num_threads();
++    for i in 0..caps.len() {
++        let t = std::time::Instant::now();
++        let mut writer = dinkster_nn::SliceBlobWriter::new(&mut dst);
++        writer.reads_from(st.mapped_addresses(), st.fast_storage() == Some(true));
++        std::hint::black_box(pack_qwen_block(&st, &arch, i, &mut writer)?);
++        let n = writer.len();
++        drop(writer);
++        println!("{}", t.elapsed().as_nanos());
++        let mut hash = DefaultHasher::new();
++        hash.write(&dst[..n]);
++        eprintln!("{i},{n},{}", hash.finish());
++    }
++    Ok(())
++}
++
+ /// Tokens a linear layer of a pass with FP32 activations reads at once.
+ const F32_TOKEN_CHUNK: usize = 256;
+
+diff --git a/crates/dinkster-nn/src/lib.rs b/crates/dinkster-nn/src/lib.rs
+index b01067b..ae0322d 100644
+--- a/crates/dinkster-nn/src/lib.rs
++++ b/crates/dinkster-nn/src/lib.rs
+@@ -541,7 +541,7 @@ impl<'a> SliceBlobWriter<'a> {
+     /// With `read_again`, the file is one to read again instead of keeping its bytes on
+     /// the host (`shared_host::is_read_again`), and what is pushed from it is recorded as
+     /// the file's.
+-    pub(crate) fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
++    pub fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
+         if read_again {
+             self.trace.file = dinkster_safetensors::FileCachePages::at(mapped.start);
+         }
