@@ -22,10 +22,11 @@ device's keys by themselves and joins the parts, so it is another rounding of IN
 attention: the bench records how near it is and fails only below `RING_COSINE`, which
 catches a wrong exchange and is not a measure of quality.
 
-Without a direct link between the devices Ring passes keys and values through host
-memory and a head split is refused; a refused call is recorded with its reason and is
-not a failure. Say which link the devices have when you report a run: the runtime
-reports the split, not the link.
+Without a direct link between the devices the required Ring calls pass keys and values
+through host memory, which the sampler's dispatch reason says and each record keeps as
+`through_host`; a head split is refused, and a refused call is recorded with its reason
+and is not a failure. A method named without a schedule that gives way to exact
+attention in a split is named in the last dispatch reason of its call.
 
     CUDA_VISIBLE_DEVICES=<a>,<b> python sequence_attention_two_gpus.py \
         --models ~/Models --conditioning <dir> --only minimax_h3 --out attention.json
@@ -64,6 +65,7 @@ PREFERRED = json.dumps({"dense": "ck_int8"})
 ROUNDS_BY_SHARE = "FP8 layers round activations by the tokens a GPU holds"
 # What the planner says of a split it does not offer the devices.
 NO_LINK = "has no usable direct link"
+THROUGH_HOST = "passes keys and values through host memory"
 
 
 class Timed:
@@ -278,6 +280,9 @@ def main() -> None:
                     record |= timed.record()
                 ran = record["ran"][-1]["split"] if record["ran"] else None
                 said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
+                # A required Ring names the missing link too, and runs through host memory.
+                record["through_host"] = any(THROUGH_HOST in s for s in said)
+                said = [s for s in said if THROUGH_HOST not in s]
                 # The checkpoint gets no sequence split, or the devices have no link for
                 # the split asked for.
                 record["declined"] = next(
