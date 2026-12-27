@@ -137,6 +137,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
     status(dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         crate::sampling::forget_weight_ranges();
         let h = handle.as_mut().context("Null diffusion handle")?;
+        let _attention = h.attention_scope();
         let granted = crate::sampling::granted_ranks(ranks, rank_count)?;
         let name = cstr_to_str(sampler)?;
         let sampled = SampledLatent::Video { frames, height, width };

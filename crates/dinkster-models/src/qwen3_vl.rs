@@ -140,6 +140,23 @@ impl QwenEncoderArch {
             full_precision_fp8: false,
         })
     }
+
+    /// Checks that `ranks` tensor parallel ranks can each take an equal share of the
+    /// query heads, the key heads and the MLP width.
+    pub fn ensure_divides_among(&self, ranks: usize) -> Result<()> {
+        let divided = [self.num_q_heads, self.num_kv_heads, self.intermediate_size];
+        if divided.iter().any(|size| size % ranks != 0) {
+            bail!(
+                "Tensor parallel over {ranks} devices divides the encoder's {} query heads, \
+                 {} key heads and MLP width of {} by {ranks}, and one of them does not \
+                 divide. Give it a number of devices that divides all three, or ask for pp",
+                self.num_q_heads,
+                self.num_kv_heads,
+                self.intermediate_size
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1020,11 +1037,22 @@ impl Qwen3VlEncoder {
         self.streamer.host_weight_owners().map(|host| host as Arc<_>).collect()
     }
 
+    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
+    /// them in the layers, and the largest of those layers.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Self::host_weight_capacity_of_ranks(path, 1)
+    }
+
+    /// `host_weight_capacity` for an encoder loaded as `ranks` tensor parallel ranks,
+    /// which each pack their own share of every layer. One rank is the whole encoder,
+    /// and so are the stages of a pipeline together: each keeps the layers it runs.
+    pub fn host_weight_capacity_of_ranks(path: &Path, ranks: usize) -> Result<(usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let arch = QwenEncoderArch::detect(&st)?;
-        let caps = estimate_qwen_block_caps(&st, &arch)?;
-        let blocks = crate::host_layout::mapped_blocks(&caps);
+        TpShardConfig::new(0, ranks).context("Invalid tp_ranks")?;
+        arch.ensure_divides_among(ranks)?;
+        let caps = estimate_qwen_block_caps_sharded(&st, &arch, ranks)?;
+        let blocks = ranks * crate::host_layout::mapped_blocks(&caps);
         let largest = caps.into_iter().max().context("Empty Qwen encoder")?;
         Ok((blocks + dinkster_safetensors::OpenFileReadAhead::host_capacity(),
             blocks, crate::host_layout::mapped_blocks(&[largest])))
@@ -1092,25 +1120,25 @@ impl Qwen3VlEncoder {
         ckpt_path: impl AsRef<Path>,
         tp: TpShardConfig,
     ) -> Result<Self> {
+        Self::load_tp_with(backend, ckpt_path, tp, false)
+    }
+
+    /// `load_tp`, at full FP8 precision when asked for (`load_full_precision`).
+    pub(crate) fn load_tp_with(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        tp: TpShardConfig,
+        full_precision_fp8: bool,
+    ) -> Result<Self> {
         if !tp.is_sharded() {
-            return Self::load(backend, ckpt_path);
+            return Self::load_with(backend, ckpt_path, full_precision_fp8);
         }
         backend.bind_thread();
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_buf)?;
-        let arch = QwenEncoderArch::detect(&st)?;
-        if arch.num_q_heads % tp.world_size != 0
-            || arch.num_kv_heads % tp.world_size != 0
-            || arch.intermediate_size % tp.world_size != 0
-        {
-            bail!(
-                "Qwen3VlEncoder::load_tp: arch (q_heads={}, kv_heads={}, inter={}) not divisible by world_size={}",
-                arch.num_q_heads,
-                arch.num_kv_heads,
-                arch.intermediate_size,
-                tp.world_size
-            );
-        }
+        let mut arch = QwenEncoderArch::detect(&st)?;
+        arch.full_precision_fp8 = full_precision_fp8;
+        arch.ensure_divides_among(tp.world_size)?;
         let num_layers = arch.num_layers;
         let block_caps = estimate_qwen_block_caps_sharded(&st, &arch, tp.world_size)?;
         let arch_for_pack = arch.clone();
@@ -1148,10 +1176,22 @@ impl Qwen3VlEncoder {
         start_layer: usize,
         end_layer: usize,
     ) -> Result<Self> {
+        Self::load_block_range_with(backend, ckpt_path, start_layer, end_layer, false)
+    }
+
+    /// `load_block_range`, at full FP8 precision when asked for (`load_full_precision`).
+    pub(crate) fn load_block_range_with(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        start_layer: usize,
+        end_layer: usize,
+        full_precision_fp8: bool,
+    ) -> Result<Self> {
         backend.bind_thread();
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_buf)?;
-        let arch = QwenEncoderArch::detect(&st)?;
+        let mut arch = QwenEncoderArch::detect(&st)?;
+        arch.full_precision_fp8 = full_precision_fp8;
         let block_caps = estimate_qwen_block_caps(&st, &arch)?;
         let arch_for_pack = arch.clone();
         let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
@@ -1185,6 +1225,11 @@ impl Qwen3VlEncoder {
         })
     }
 
+    /// Whether a pass keeps its activations in FP32 (`keeps_f32_activations`).
+    pub fn keeps_f32_activations(&self) -> bool {
+        self.f32_acts
+    }
+
     /// Forces BF16 activations for precision comparisons.
     pub fn round_activations_to_bf16(&mut self) {
         self.f32_acts = false;
@@ -1202,6 +1247,10 @@ impl Qwen3VlEncoder {
 
     pub fn arch(&self) -> &QwenEncoderArch {
         &self.arch
+    }
+
+    pub fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
     }
 
     pub fn num_resident_layers(&self) -> usize {

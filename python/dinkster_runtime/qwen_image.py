@@ -8,6 +8,7 @@ runtime has no load of either stage for a caller without a grant.
 from __future__ import annotations
 
 import ctypes
+import json
 import weakref
 from collections.abc import Callable, Sequence
 from functools import cache
@@ -54,7 +55,13 @@ def _ffi() -> ctypes.CDLL:
              _FLOATS, size, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH],
             ctypes.c_int32,
         ),
-        "dk_managed_qwen_image_text_encoder_create": ([grant, handle, path], handle),
+        "dk_managed_qwen_image_text_encoder_create_on_backends": (
+            [grant, ctypes.POINTER(handle), size, path, path], handle
+        ),
+        "dk_qwen_image_text_encoder_dispatch": ([handle], path),
+        "dk_qwen_image_text_encoder_mapped_bytes_by_device": (
+            [handle, ctypes.POINTER(size), size], size
+        ),
         "dk_managed_qwen_image_text_encoder_bind": ([grant, handle], ctypes.c_int32),
         "dk_qwen_image_text_encoder_destroy": ([handle], None),
         "dk_qwen_image_text_width": ([], size),
@@ -80,14 +87,19 @@ def qwen_image_route_supports(checkpoint: str | Path) -> bool:
     return bool(supported)
 
 
-def _load_under_grant(stage: str, export: str, grant: ManagedGrant | None, *args: Any) -> int:
-    """Load `stage` through `export`, which the runtime has only under a grant. A caller
-    without one is refused here by the stage's name, before the library is read."""
+def _require_grant(stage: str, grant: ManagedGrant | None) -> None:
+    """Refuse a caller without a grant by the stage's name, before the library or the
+    caller's backends are read."""
     if grant is None:
         raise RuntimeError(
             f"{stage} loads only under a managed grant. Pass the grant of the call "
             "that declared its checkpoint."
         )
+
+
+def _load_under_grant(stage: str, export: str, grant: ManagedGrant | None, *args: Any) -> int:
+    """Load `stage` through `export`, which the runtime has only under a grant."""
+    _require_grant(stage, grant)
     lib = _ffi()
     handle = getattr(lib, export)(grant.number, *args)
     if not handle:
@@ -96,18 +108,34 @@ def _load_under_grant(stage: str, export: str, grant: ManagedGrant | None, *args
 
 
 class DinksterQwenImageTextEncoder:
-    """The Qwen2.5-VL language model of a Qwen-Image prompt, tokenizer included."""
+    """The Qwen2.5-VL language model of a Qwen-Image prompt, tokenizer included.
+
+    `backend` is the device of the whole model, or a sequence of the devices of a split
+    one, with `method` as `text_encoder_ranks` chose it: `pp` for a pipeline with a stage
+    on each device, in their order, or `tp` for a tensor parallel rank on each, which the
+    grant has to have declared with `tp_ranks` of that many. A load the runtime cannot
+    make as asked raises, and nothing stands in for it."""
 
     def __init__(
-        self, backend: DinksterBackend, checkpoint_path: str | Path, *, grant: ManagedGrant
+        self, backend: DinksterBackend | Sequence[DinksterBackend], checkpoint_path: str | Path,
+        *, grant: ManagedGrant, method: str = "single",
     ) -> None:
+        _require_grant("DinksterQwenImageTextEncoder", grant)
+        backends = (backend,) if isinstance(backend, DinksterBackend) else tuple(backend)
+        handles = (ctypes.c_void_p * len(backends))(*(be._handle for be in backends))
         self._handle = _load_under_grant(
-            "DinksterQwenImageTextEncoder", "dk_managed_qwen_image_text_encoder_create", grant,
-            backend._handle, str(checkpoint_path).encode(),
+            "DinksterQwenImageTextEncoder",
+            "dk_managed_qwen_image_text_encoder_create_on_backends", grant,
+            handles, len(handles), method.encode(), str(checkpoint_path).encode(),
         )
         self._lib = _ffi()
         self._lock = Lock()
-        self.backend = backend
+        self.backends = backends
+        self.backend = backends[0]
+        # What the model runs as, as `DinksterQwen3VlEncoder.dispatch` gives it.
+        self.dispatch: dict[str, Any] = json.loads(
+            self._lib.dk_qwen_image_text_encoder_dispatch(self._handle)
+        )
         self._weight_owners = self._lib.dk_qwen_image_text_encoder_weight_owners(self._handle)
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
@@ -127,6 +155,16 @@ class DinksterQwenImageTextEncoder:
             if not self._handle:
                 return 0
             return self._lib.dk_qwen_image_text_encoder_mapped_bytes(self._handle)
+
+    def mapped_bytes_by_rank(self) -> list[int]:
+        """Device bytes each part of the model holds now, in the order of `backends`."""
+        sizes = (ctypes.c_size_t * len(self.backends))()
+        with self._lock:
+            if self._handle:
+                self._lib.dk_qwen_image_text_encoder_mapped_bytes_by_device(
+                    self._handle, sizes, len(sizes)
+                )
+        return list(sizes)
 
     def rows(self, prompt: str) -> int:
         """Rows of text states `prompt` encodes to. This runs the tokenizer alone."""
@@ -209,6 +247,8 @@ class DinksterQwenImageSampler(_DiffusionRanks):
         granted_devices: int | None = None,
         backends: Sequence[DinksterBackend] | None = None,
         strategy: str = "auto",
+        attention_schedule: str | None = None,
+        attention_report: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
         dispatch: Callable[[RankPlan], None] | None = None,
@@ -239,7 +279,7 @@ class DinksterQwenImageSampler(_DiffusionRanks):
         neg = prompt(negative) if negative is not None and cfg != 1 else None
         latent = (ctypes.c_float * (self.LATENT_CHANNELS * height * width))()
         events = _SampleEvents(cancelled, progress, dispatch)
-        with self._lock:
+        with self._lock, self._attention(attention_schedule, attention_report):
             ranks = self._granted_ranks(granted_devices, backends)
             _bind(self._lib, "diffusion", grant, self._handle)
             rc = self._lib.dk_qwen_image_sample_f32(

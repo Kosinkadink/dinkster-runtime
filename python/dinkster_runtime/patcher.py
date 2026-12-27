@@ -248,6 +248,13 @@ def _get_ffi() -> ctypes.CDLL:
             "h3_sampler_create": ([grant, ctypes.POINTER(handle), size, path, path], handle),
             "diffusion_add_replica": ([grant, handle, handle], ctypes.c_int32),
             "flux_text_encoder_create": ([grant, handle, path, path], handle),
+            "qwen3vl_encoder_create_on_backends": (
+                [grant, ctypes.POINTER(handle), size, path, path], handle
+            ),
+            "llm_engine_create_on_backends": (
+                [grant, ctypes.POINTER(handle), size, path, path, size, size, ctypes.c_float],
+                handle,
+            ),
         }
         for stage in ("vae_engine", "qwen3vl_encoder", "h3_frame_encoder",
                       "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder",
@@ -255,7 +262,7 @@ def _get_ffi() -> ctypes.CDLL:
             signatures[f"{stage}_create"] = ([grant, handle, path], handle)
         for stage in ("diffusion", "flux_text_encoder", "vae_engine", "qwen3vl_encoder",
                       "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder",
-                      "wan_video_vae"):
+                      "wan_video_vae", "llm_engine"):
             signatures[f"{stage}_bind"] = ([grant, handle], ctypes.c_int32)
         for name, (argtypes, restype) in signatures.items():
             function = getattr(lib, f"dk_managed_{name}")
@@ -570,6 +577,16 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
+    lib.dk_llm_engine_dispatch.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_dispatch.restype = ctypes.c_char_p
+    lib.dk_llm_engine_mapped_bytes_by_device.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t
+    ]
+    lib.dk_llm_engine_mapped_bytes_by_device.restype = ctypes.c_size_t
+    lib.dk_llm_engine_weight_owners.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_weight_owners.restype = ctypes.c_void_p
+    lib.dk_llm_engine_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_llm_engine_park_to_host.restype = ctypes.c_int32
 
     lib.dk_llm_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_destroy.restype = None
@@ -859,6 +876,8 @@ def _get_ffi() -> ctypes.CDLL:
     sizes = ctypes.POINTER(ctypes.c_size_t)
     lib.dk_diffusion_weight_ranges.argtypes = [ctypes.c_void_p, sizes, sizes, sizes, ctypes.c_size_t]
     lib.dk_diffusion_weight_ranges.restype = ctypes.c_size_t
+    lib.dk_text_encoder_devices.argtypes = lib.dk_diffusion_sampling_devices.argtypes
+    lib.dk_text_encoder_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
     lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
@@ -872,6 +891,10 @@ def _get_ffi() -> ctypes.CDLL:
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH,
     ]
     lib.dk_sample_conditioned_av_f32_with_events_v11.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_events_v12.argtypes = [
+        *lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes, floats, ctypes.c_size_t,
+    ]
+    lib.dk_sample_conditioned_av_f32_with_events_v12.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1017,6 +1040,16 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_minimax_video_vae_park_to_host.restype = ctypes.c_int32
     lib.dk_qwen3vl_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.dk_qwen3vl_encoder_create.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_encoder_create_on_backends.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p
+    ]
+    lib.dk_qwen3vl_encoder_create_on_backends.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_encoder_dispatch.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen3vl_encoder_dispatch.restype = ctypes.c_char_p
+    lib.dk_qwen3vl_mapped_bytes_by_device.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t
+    ]
+    lib.dk_qwen3vl_mapped_bytes_by_device.restype = ctypes.c_size_t
     lib.dk_qwen3vl_encoder_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_qwen3vl_encoder_destroy.restype = None
     lib.dk_qwen3vl_encoder_hidden_size.argtypes = [ctypes.c_void_p]
@@ -2600,7 +2633,16 @@ class DinksterLtx2Engine:
 
 
 class DinksterLlmEngine:
-    """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'."""
+    """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'.
+
+    An engine loaded with `grant=` belongs to managed execution: the grant has to have
+    declared the checkpoint as `qwen3_llm.generation`, and each generation runs under the
+    `grant=` that call passes. Its devices are the grant's, and `mode` is the method
+    `text_encoder_ranks` chose for those weights: `single` for the whole model on one
+    device, `pp` for a pipeline with a stage on each device, in their order and of any
+    kind, or `tp` for a tensor parallel rank on each GPU, which the grant has to have
+    declared with `tp_ranks` of that many. A load the runtime cannot make as asked
+    raises, and nothing stands in for it."""
 
     @staticmethod
     def estimate_generation(
@@ -2649,23 +2691,29 @@ class DinksterLlmEngine:
         rope_theta_override: float = 0.0,
         *,
         mode: str | None = None,
+        grant: ManagedGrant | None = None,
     ) -> None:
         # Encoders with different tokenizers can share this decoder's KV cache and scratch.
         self._lock = Lock()
         self._lib = _get_ffi()
-        self.backends = backend if isinstance(backend, tuple) else (backend,)
+        self.backends = (backend,) if isinstance(backend, DinksterBackend) else tuple(backend)
         handles = (ctypes.c_void_p * len(self.backends))(*(be._handle for be in self.backends))
-        self._handle = self._lib.dk_llm_engine_create_on_backends(
-            handles,
-            len(handles),
-            mode.encode("utf-8") if mode is not None else None,
-            str(checkpoint_path).encode("utf-8"),
-            int(max_seq_len),
-            int(max_prefill_len),
-            float(rope_theta_override),
+        if grant is None:
+            # The whole model on one backend is loaded with no mode.
+            split = mode.encode("utf-8") if mode not in (None, "single") else None
+        else:
+            split = (mode or "single").encode("utf-8")
+        self._handle = _load(
+            self._lib, "llm_engine", grant, handles, len(handles), split,
+            str(checkpoint_path).encode("utf-8"), int(max_seq_len), int(max_prefill_len),
+            float(rope_theta_override), suffix="_on_backends",
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_llm_engine_create_on_backends")
+        # What the model runs as: its `method`, its `parts` in the order of `backends`
+        # with the `device`, `backend` kind, `layers` and `rank` of each, the `handoff`
+        # between them and the `activations` a generation keeps.
+        self.dispatch: dict[str, Any] = json.loads(self._lib.dk_llm_engine_dispatch(self._handle))
+        self._weight_owners = self._lib.dk_llm_engine_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     @property
     def backend(self) -> DinksterBackend:
@@ -2677,6 +2725,25 @@ class DinksterLlmEngine:
     def resident_ram_bytes(self) -> int:
         with self._lock:
             return self._lib.dk_llm_engine_resident_ram_bytes(self._handle)
+
+    def mapped_bytes_by_rank(self) -> list[int]:
+        """Device bytes each part of the model holds now, in the order of `backends`."""
+        sizes = (ctypes.c_size_t * len(self.backends))()
+        with self._lock:
+            if self._handle:
+                self._lib.dk_llm_engine_mapped_bytes_by_device(self._handle, sizes, len(sizes))
+        return list(sizes)
+
+    def park_to_host(self) -> int:
+        """Take the model's weights off its devices and let go of its KV caches and
+        workspaces. Returns the device bytes freed. The next generation brings the
+        weights back."""
+        freed = ctypes.c_size_t(0)
+        with self._lock:
+            rc = self._lib.dk_llm_engine_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_llm_engine_park_to_host")
+        return int(freed.value)
 
     def close(self) -> None:
         with self._lock:
@@ -2700,12 +2767,14 @@ class DinksterLlmEngine:
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
+        grant: ManagedGrant | None = None,
     ) -> tuple[list[int], dict[str, Any]]:
         p_len = len(prompt_ids)
         p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
         out_arr = (ctypes.c_int32 * max_new_tokens)()
         m_arr = (ctypes.c_double * 8)()
         with self._lock:
+            _bind(self._lib, "llm_engine", grant, self._handle)
             rc = self._lib.dk_llm_generate_with_penalties(
                 self._handle,
                 ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
@@ -5526,6 +5595,46 @@ def sampling_ranks(
     return RankPlan(*chosen[0], tuple(devices[:count]))
 
 
+def text_encoder_ranks(
+    weights: Sequence[dict[str, Any]], budgets: Sequence[int], *, strategy: str = "auto",
+    ordinals: Sequence[int] | None = None,
+) -> RankPlan:
+    """Choose a text encoder's layout and devices before opening a backend or reading a
+    weight.
+
+    `weights` names what the encoder runs, as for `host_demand`; `budgets` are the bytes
+    each offered device may map; `ordinals` are the CUDA ordinals of the offered devices
+    when they are not their places in `budgets`, and the reason names devices by them.
+    `strategy` is asked in the words of a sampler's: `auto`, `pp` (a pipeline with a
+    stage on each device) or `tp` (a tensor parallel rank on each), `require:` before a
+    split that must not fall back, and `exact:N:` before either for a device count that
+    must be met, so `exact:1:auto` is the whole encoder on one device.
+
+    The plan's `split` is the method to load the encoder with, `single`, `pp` or `tp`,
+    and its `devices` are the device of a whole encoder or those of the stages or ranks
+    in order. `auto` keeps the encoder whole on a device that holds it and otherwise
+    makes a pipeline of the fewest devices that hold it together. A preferred split that
+    cannot run falls back to the whole encoder and `reason` says why. A required split
+    or an exact count that cannot run raises, and so does a split asked of an encoder
+    that has none in the runtime.
+    """
+    lib = _get_ffi()
+    chosen: list[tuple[int, str, str]] = []
+
+    def report(ranks: int, method: bytes, reason: bytes) -> bool:
+        chosen.append((ranks, method.decode(), reason.decode()))
+        return True
+
+    spec = _host_spec(
+        weights, budgets=list(budgets), strategy=strategy, ordinals=list(ordinals or ())
+    )
+    devices = (ctypes.c_size_t * len(budgets))()
+    count = lib.dk_text_encoder_devices(spec, devices, _DISPATCH(report))
+    if not count:
+        _raise_last_err(lib, "dk_text_encoder_devices")
+    return RankPlan(*chosen[0], tuple(devices[:count]))
+
+
 class _SampleEvents:
     """The callbacks of one sampling call. ctypes cannot propagate an exception across
     the callback boundary: the first one a callback raises stops the call and is kept
@@ -5571,6 +5680,28 @@ class _DiffusionRanks:
     _lock: Any
     _handle: int | None
     backends: tuple[DinksterBackend, ...]
+
+    @contextmanager
+    def _attention(
+        self, schedule: str | None, report: Callable[[str], None] | None
+    ) -> Iterator[None]:
+        """Scope the selection to a single sample under the resident handle's lock."""
+        if schedule is None:
+            yield
+            return
+        messages: list[bytes] = []
+        receive = ctypes.CFUNCTYPE(None, ctypes.c_char_p)(messages.append)
+        handle = ctypes.c_void_p(self._handle)
+        take = self._lib.dk_diffusion_take_attention_report
+        if self._lib.dk_diffusion_set_attention(handle, schedule.encode()):
+            _raise_last_err(self._lib, "dk_diffusion_set_attention")
+        try:
+            yield
+        finally:
+            if take(handle, receive):
+                _raise_last_err(self._lib, "dk_diffusion_take_attention_report")
+        if report is not None:
+            report(messages[0].decode())
 
     def mapped_bytes_by_rank(self) -> tuple[int, ...]:
         with self._lock:
@@ -5820,14 +5951,17 @@ def managed_grant(
         lib.dk_managed_grant_close(number)
 
 
-def _load(lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any) -> int:
+def _load(
+    lib: ctypes.CDLL, stage: str, grant: ManagedGrant | None, *args: Any, suffix: str = ""
+) -> int:
     """Load a stage through `dk_<stage>_create`, or under `grant` through its managed
-    counterpart, and return the handle."""
+    counterpart, and return the handle. `suffix` names another load of the stage, such
+    as `_on_backends`."""
     if grant is None:
-        name = f"dk_{stage}_create"
+        name = f"dk_{stage}_create{suffix}"
         handle = getattr(lib, name)(*args)
     else:
-        name = f"dk_managed_{stage}_create"
+        name = f"dk_managed_{stage}_create{suffix}"
         handle = getattr(lib, name)(grant.number, *args)
     if not handle:
         _raise_last_err(lib, name)
@@ -5890,9 +6024,12 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         self, positive: memoryview, negative: memoryview | None, *,
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
+        sigmas: Sequence[float] | None = None,
         granted_devices: int | None = None,
         backends: Sequence[DinksterBackend] | None = None,
         attention: str | None = None,
+        attention_schedule: str | None = None,
+        attention_report: Callable[[str], None] | None = None,
         strategy: str = "auto",
         windows: dict[str, Any] | None = None,
         keyframes: tuple[tuple[int, memoryview], ...] = (),
@@ -5907,7 +6044,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         dispatch: Callable[[RankPlan], None] | None = None,
         grant: ManagedGrant | None = None,
     ) -> tuple[memoryview, memoryview]:
-        """Return owned float32 video and audio buffers using the simple schedule.
+        """Return owned float32 video and audio buffers. The default schedule is simple.
+
+        Euler also accepts `steps + 1` explicit sigmas strictly decreasing from 1 to 0.
 
         The sample may run on the ranks loaded on `backends`, the first of them as its
         rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
@@ -5916,6 +6055,13 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
+        entry = "dk_sample_conditioned_av_f32_with_events_v11"
+        schedule: tuple[Any, ...] = ()
+        if sigmas is not None:
+            if not 1 <= steps <= 1000 or len(sigmas) != steps + 1:
+                raise ValueError("Expected one more MiniMax sigma than steps (1 to 1000)")
+            entry = "dk_sample_conditioned_av_f32_with_events_v12"
+            schedule = ((ctypes.c_float * len(sigmas))(*sigmas), len(sigmas))
 
         def prompt(view: memoryview, tags: bytes, images: tuple[memoryview, ...],
                    clips: tuple[memoryview, ...], prune_ratio: float) -> _H3Prompt:
@@ -5984,22 +6130,22 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
             vp = (ctypes.c_float * (v.nbytes // 4)).from_buffer_copy(v)
             ap = (ctypes.c_float * (a.nbytes // 4)).from_buffer_copy(a)
         events = _SampleEvents(cancelled, progress, dispatch)
-        with self._lock:
+        with self._lock, self._attention(attention_schedule, attention_report):
             ranks = self._granted_ranks(granted_devices, backends)
             _bind(self._lib, "diffusion", grant, self._handle)
-            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(
+            rc = getattr(self._lib, entry)(
                 self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
                 pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
-                events.cancelled, events.progress, events.dispatch,
+                events.cancelled, events.progress, events.dispatch, *schedule,
             )
             if events.error is not None:
                 raise events.error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v11")
+                _raise_last_err(self._lib, entry)
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
@@ -6436,17 +6582,36 @@ class DinksterQwen3VlEncoder:
 
     An encoder loaded with `grant=` runs each call under the `grant=` that call passes.
     Its vision tower loads with the first prompt that has images, under a grant that
-    declared it."""
+    declared it.
 
-    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path, *,
-                 grant: ManagedGrant | None = None) -> None:
+    `backend` is the device of a whole encoder, or a sequence of the devices of a split
+    one, with `method` as `text_encoder_ranks` chose it: `pp` for a pipeline with a stage
+    on each device, in their order, or `tp` for a tensor parallel rank on each, which a
+    grant has to have declared with `tp_ranks` of that many. A split encoder encodes
+    text. Prompts with images and cached prefixes run on a whole encoder only and are
+    refused on a split one. A load the runtime cannot make as asked raises, and nothing
+    stands in for it."""
+
+    def __init__(self, backend: DinksterBackend | Sequence[DinksterBackend],
+                 checkpoint_path: str | Path, *, grant: ManagedGrant | None = None,
+                 method: str = "single") -> None:
         self._lib = _get_ffi()
-        self.backend = backend
+        self.backends = (backend,) if isinstance(backend, DinksterBackend) else tuple(backend)
+        if not self.backends:
+            raise ValueError("Expected at least one backend")
+        self.backend = self.backends[0]
+        handles = (ctypes.c_void_p * len(self.backends))(*(be._handle for be in self.backends))
         self._handle = _load(
-            self._lib, "qwen3vl_encoder", grant, backend._handle,
-            str(checkpoint_path).encode("utf-8"),
+            self._lib, "qwen3vl_encoder", grant, handles, len(handles), method.encode(),
+            str(checkpoint_path).encode("utf-8"), suffix="_on_backends",
         )
         self.hidden_size = int(self._lib.dk_qwen3vl_encoder_hidden_size(self._handle))
+        # What the encoder runs as: its `method`, its `parts` in the order of
+        # `backends` with the `device`, `backend` kind, `layers` and `rank` of each, the
+        # `handoff` between them and the `activations` a pass keeps.
+        self.dispatch: dict[str, Any] = json.loads(
+            self._lib.dk_qwen3vl_encoder_dispatch(self._handle)
+        )
         self._weight_owners = self._lib.dk_qwen3vl_weight_owners(self._handle)
         self._vision_owners = None
         weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
@@ -6621,6 +6786,13 @@ class DinksterQwen3VlEncoder:
     @property
     def mapped_vmm_bytes(self) -> int:
         return self._lib.dk_qwen3vl_mapped_vmm_bytes(self._handle) if self._handle else 0
+
+    def mapped_bytes_by_rank(self) -> list[int]:
+        """Device bytes each part of the encoder holds now, in the order of `backends`."""
+        sizes = (ctypes.c_size_t * len(self.backends))()
+        if self._handle:
+            self._lib.dk_qwen3vl_mapped_bytes_by_device(self._handle, sizes, len(sizes))
+        return list(sizes)
 
     def park_to_host(self) -> int:
         freed = ctypes.c_size_t(0)

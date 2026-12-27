@@ -5,11 +5,10 @@
 //! This adds what Qwen-Image asks of them: the template around the prompt, the final norm
 //! over the last layer, and the removal of the template's rows from the result.
 
-use crate::qwen3_vl::Qwen3VlEncoder;
+use crate::text_encoder_group::{EncoderDispatch, EncoderMethod, QwenEncoderGroup};
 use crate::text_encoders::discover_tokenizer_dir;
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{CudaBackend, HostWeightOwner};
-use dinkster_nn::orchestrator::ParkableStage;
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
 use std::path::Path;
@@ -141,19 +140,23 @@ fn template_rows(ids: &[i64]) -> usize {
 
 /// The Qwen2.5-VL language model as Qwen-Image's text encoder.
 pub struct QwenImageTextEncoder {
-    encoder: Qwen3VlEncoder,
+    encoder: QwenEncoderGroup,
     /// Weight of the RMS norm over the last layer's states.
     final_norm: Vec<f32>,
 }
 
 impl QwenImageTextEncoder {
-    /// Host bytes of the checkpoint's packed weights with none on a device, the part of
-    /// them in the decoder layers, and the largest of those layers.
-    pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
-        Qwen3VlEncoder::host_weight_capacity(path)
+    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_on(std::slice::from_ref(backend), EncoderMethod::Whole, ckpt_path)
     }
 
-    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+    /// Loads the language model on `backends` by `method`: whole on one, or as the
+    /// stages of a pipeline or the ranks of a tensor parallel workgroup on several.
+    pub fn load_on(
+        backends: &[Arc<CudaBackend>],
+        method: EncoderMethod,
+        ckpt_path: impl AsRef<Path>,
+    ) -> Result<Self> {
         let path = ckpt_path.as_ref();
         let final_norm = {
             let st = SafetensorsFile::open(path)?;
@@ -176,7 +179,7 @@ impl QwenImageTextEncoder {
             "Expected a final norm of {QWEN_IMAGE_TEXT_WIDTH} weights"
         );
         Ok(Self {
-            encoder: Qwen3VlEncoder::load_full_precision(backend, path)?,
+            encoder: QwenEncoderGroup::load(backends, method, path, true)?,
             final_norm,
         })
     }
@@ -187,6 +190,16 @@ impl QwenImageTextEncoder {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.encoder.mapped_vmm_bytes()
+    }
+
+    /// Device bytes each of the model's parts holds, in the order of its devices.
+    pub fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        self.encoder.mapped_bytes_by_part()
+    }
+
+    /// What the model runs as.
+    pub fn dispatch(&self) -> EncoderDispatch {
+        self.encoder.dispatch()
     }
 
     pub fn is_parked(&self) -> bool {

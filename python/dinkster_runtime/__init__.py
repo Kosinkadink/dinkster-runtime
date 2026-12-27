@@ -53,6 +53,7 @@ from .patcher import (
     managed_grant,
     patch_dinkster_model,
     sampling_ranks,
+    text_encoder_ranks,
 )
 from .qwen_image import (
     DinksterQwenImageSampler,
@@ -122,5 +123,6 @@ __all__ = [
     "qwen_image_route_supports",
     "sampling_ranks",
     "spawn_dinkster_daemon",
+    "text_encoder_ranks",
     "wan_route_supports",
 ]

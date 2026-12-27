@@ -272,6 +272,7 @@ pub struct KernelVtable {
     pub dk_prewarm_fa_tma_ws: unsafe fn(),
     pub dk_fa_tma_ws_fwd: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool,
     pub dk_prewarm_sage3_nvfp4: unsafe fn(),
+    pub dk_sage_int8_fp8: Option<unsafe extern "C" fn(q: *const c_void, qs: i32, k: *const c_void, ks: i32, v: *const c_void, vs: i32, out: *mut c_void, os: i32, n: i32, heads: i32, scratch: *mut c_void, capacity: usize, stream: *mut c_void) -> i32>,
     pub dk_has_sage3_nvfp4: unsafe fn() -> bool,
     pub dk_sage3_nvfp4_scratch_bytes: unsafe fn(b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, per_block_mean: i32) -> usize,
     pub dk_sage3_nvfp4_attn_fwd: unsafe fn(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, scratch: *mut c_void, scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, per_block_mean: i32, stream: *mut c_void) -> bool,
@@ -1923,6 +1924,7 @@ pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     dk_prewarm_fa_tma_ws: cpu_stubs::dk_prewarm_fa_tma_ws,
     dk_fa_tma_ws_fwd: cpu_stubs::dk_fa_tma_ws_fwd,
     dk_prewarm_sage3_nvfp4: cpu_stubs::dk_prewarm_sage3_nvfp4,
+    dk_sage_int8_fp8: None,
     dk_has_sage3_nvfp4: cpu_stubs::dk_has_sage3_nvfp4,
     dk_sage3_nvfp4_scratch_bytes: cpu_stubs::dk_sage3_nvfp4_scratch_bytes,
     dk_sage3_nvfp4_attn_fwd: cpu_stubs::dk_sage3_nvfp4_attn_fwd,
@@ -2170,6 +2172,7 @@ mod cuda_ffi {
         fn dk_prewarm_fa_tma_ws();
         fn dk_fa_tma_ws_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool;
         fn dk_prewarm_sage3_nvfp4();
+        fn dk_sage_int8_fp8(q: *const c_void, qs: i32, k: *const c_void, ks: i32, v: *const c_void, vs: i32, out: *mut c_void, os: i32, n: i32, heads: i32, scratch: *mut c_void, capacity: usize, stream: *mut c_void) -> i32;
         fn dk_has_sage3_nvfp4() -> bool;
         fn dk_sage3_nvfp4_scratch_bytes(b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, per_block_mean: i32) -> usize;
         fn dk_sage3_nvfp4_attn_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, scratch: *mut c_void, scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, per_block_mean: i32, stream: *mut c_void) -> bool;
@@ -3315,6 +3318,7 @@ mod cuda_ffi {
         dk_prewarm_fa_tma_ws: w_dk_prewarm_fa_tma_ws,
         dk_fa_tma_ws_fwd: w_dk_fa_tma_ws_fwd,
         dk_prewarm_sage3_nvfp4: w_dk_prewarm_sage3_nvfp4,
+        dk_sage_int8_fp8: Some(dk_sage_int8_fp8),
         dk_has_sage3_nvfp4: w_dk_has_sage3_nvfp4,
         dk_sage3_nvfp4_scratch_bytes: w_dk_sage3_nvfp4_scratch_bytes,
         dk_sage3_nvfp4_attn_fwd: w_dk_sage3_nvfp4_attn_fwd,

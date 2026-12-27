@@ -6,19 +6,19 @@
 use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::MiniMaxH3FunControlEngine;
 use crate::flux::FluxEngine;
+use crate::llm::Qwen3LlmWorkgroup;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::minimax_h3::MiniMaxH3Model;
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
 use crate::minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder;
 use crate::qwen3_vl::Qwen3VlEncoder;
 use crate::qwen_image::QwenImageEngine;
-use crate::qwen_image_text::QwenImageTextEncoder;
 use crate::qwen3_vl_vision::Qwen3VlVisionTower;
 use crate::text_encoders::{ClipTextEngine, T5EncoderEngine};
 use crate::unified::DiffusionFamilyKind;
 use crate::wan::WanEngine;
 use crate::wan_vae::WanVaeEngine;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use dinkster_nn::shared_host::DiskSourceStamp;
 use dinkster_nn::window_plan::FamilyMediaDescriptor;
 use serde::Deserialize;
@@ -158,8 +158,12 @@ pub enum WeightSpec {
     H3VideoDecoder { path: PathBuf, latent: [usize; 3] },
     #[serde(rename = "minimax_h3.audio_decoder")]
     H3AudioDecoder { path: PathBuf, steps: usize },
+    /// A Qwen3-VL language model that encodes text. `tp_ranks` is how many tensor
+    /// parallel ranks the call loads it as, each of which packs its own share of every
+    /// layer; without it the call loads the encoder whole or as the stages of a pipeline,
+    /// which between them keep each layer once.
     #[serde(rename = "qwen3_vl.text")]
-    Qwen3VlText { path: PathBuf },
+    Qwen3VlText { path: PathBuf, tp_ranks: Option<usize> },
     #[serde(rename = "qwen3_vl.vision")]
     Qwen3VlVision { path: PathBuf },
     #[serde(rename = "clip.text")]
@@ -172,8 +176,14 @@ pub enum WeightSpec {
     Flux1Diffusion { path: PathBuf },
     #[serde(rename = "qwen_image.diffusion")]
     QwenImageDiffusion { path: PathBuf },
+    /// The Qwen2.5-VL language model of Qwen-Image, with `tp_ranks` as for
+    /// `qwen3_vl.text`.
     #[serde(rename = "qwen25_vl.text")]
-    Qwen25VlText { path: PathBuf },
+    Qwen25VlText { path: PathBuf, tp_ranks: Option<usize> },
+    /// A Qwen3 language model that generates text, with `tp_ranks` as for
+    /// `qwen3_vl.text`.
+    #[serde(rename = "qwen3_llm.generation")]
+    Qwen3LlmGeneration { path: PathBuf, tp_ranks: Option<usize> },
     #[serde(rename = "wan.diffusion")]
     WanDiffusion { path: PathBuf },
     /// A Wan VAE that decodes a latent of `latent` frames, height and width.
@@ -216,8 +226,16 @@ impl WeightSpec {
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
             Self::H3AudioDecoder { path, steps } => MiniMaxAudioVaeDecoder::host_demand(path, *steps)?,
-            Self::Qwen3VlText { path } => {
-                let (total, streamed, largest) = Qwen3VlEncoder::host_weight_capacity(path)?;
+            Self::Qwen3VlText { path, tp_ranks } | Self::Qwen25VlText { path, tp_ranks } => {
+                ensure!(*tp_ranks != Some(1), "tp_ranks names two tensor parallel ranks or more");
+                let (total, streamed, largest) =
+                    Qwen3VlEncoder::host_weight_capacity_of_ranks(path, tp_ranks.unwrap_or(1))?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::Qwen3LlmGeneration { path, tp_ranks } => {
+                ensure!(*tp_ranks != Some(1), "tp_ranks names two tensor parallel ranks or more");
+                let (total, streamed, largest) =
+                    Qwen3LlmWorkgroup::host_weight_capacity_of_ranks(path, tp_ranks.unwrap_or(1))?;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::Qwen3VlVision { path } => {
@@ -249,10 +267,6 @@ impl WeightSpec {
                 let (total, streamed, largest) = QwenImageEngine::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
-            Self::Qwen25VlText { path } => {
-                let (total, streamed, largest) = QwenImageTextEncoder::host_weight_capacity(path)?;
-                HostDemand { total, streamed, largest, ..Default::default() }
-            }
             Self::WanDiffusion { path } => {
                 let (total, streamed, largest) = WanEngine::host_weight_capacity(path)?;
                 HostDemand { total, streamed, largest, ..Default::default() }
@@ -274,6 +288,17 @@ pub struct SamplingTraits {
 }
 
 impl WeightSpec {
+    /// How many tensor parallel ranks the call declared a language model for, or `None`
+    /// for one declared whole and for weights that are not split this way.
+    pub fn tp_ranks(&self) -> Option<usize> {
+        match self {
+            Self::Qwen3VlText { tp_ranks, .. }
+            | Self::Qwen25VlText { tp_ranks, .. }
+            | Self::Qwen3LlmGeneration { tp_ranks, .. } => *tp_ranks,
+            _ => None,
+        }
+    }
+
     /// The traits of the diffusion model these weights sample with, or `None` for
     /// weights that do not sample.
     pub fn sampling(&self) -> Option<SamplingTraits> {

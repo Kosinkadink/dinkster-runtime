@@ -4,6 +4,10 @@
 //! Each generation holds its KV cache and scratch space until the last token. To reuse
 //! a prefix across calls, capture a `LlmPrefixKvSnapshot` before releasing that state.
 
+use crate::text_encoder_group::{
+    ensure_one_device, ensure_split_devices, stage_layers, EncoderDispatch, EncoderMethod,
+    EncoderPart,
+};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
     multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, CudaGraph,
@@ -36,6 +40,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod admission;
+#[cfg(test)]
+mod tests;
 pub use admission::{estimate_generation, GenerationEstimate, RankEstimate};
 use admission::{kv_capacity, ShardPlan};
 
@@ -2035,6 +2041,8 @@ pub struct Qwen3LlmModel {
     /// Recorded behind what the shard queues for a token, for the pipeline stage that runs
     /// next to wait on.
     step_done_ev: GpuEvent,
+    /// Whether the shard gave its device memory back and no call has brought it back.
+    parked: bool,
     load_s: f64,
 }
 
@@ -2126,6 +2134,7 @@ impl Qwen3LlmModel {
             streamer,
             cached_decode_graph: None,
             step_done_ev: GpuEvent::new_on(backend)?,
+            parked: false,
             load_s: 0.0,
         };
         if whole {
@@ -2158,11 +2167,15 @@ impl Qwen3LlmModel {
         Ok(())
     }
 
-    /// Maps the KV cache and the workspace for a call. Idle between calls, they go to whoever
-    /// asks for device memory; a call finds them as it left them or maps them again, zeroed,
-    /// with the rotary tables written anew. No call reads what an earlier call left in the
-    /// KV cache.
+    /// Brings back weights the shard parked, and maps the KV cache and the workspace for a
+    /// call. Idle between calls, they go to whoever asks for device memory; a call finds
+    /// them as it left them or maps them again, zeroed, with the rotary tables written
+    /// anew. No call reads what an earlier call left in the KV cache.
     fn take_scratch(&mut self) -> Result<()> {
+        if self.parked {
+            self.streamer.resume_from_pinned_host(0)?;
+            self.parked = false;
+        }
         let stream = self.backend.compute_stream();
         let core = &mut self.core;
         let kv_bytes = kv_capacity(core.specs.len(), core.layer_kv_stride_elems);
@@ -3292,6 +3305,45 @@ impl Qwen3LlmWorkgroup {
         })
     }
 
+    /// Loads the model on `backends` by `method`: whole on one, as a pipeline with a stage
+    /// on each, in their order, each taking as equal a share of the layers as there is, or
+    /// as a tensor parallel rank on each. A model that cannot be loaded this way is
+    /// refused and nothing stands in for it.
+    pub fn load_as(
+        backends: &[Arc<CudaBackend>],
+        method: EncoderMethod,
+        ckpt_path: &Path,
+        opts: &LlmLoadOptions,
+    ) -> Result<Self> {
+        match method {
+            EncoderMethod::Whole => {
+                ensure_one_device("A whole language model", backends.len())?;
+                Self::load_on_backends(backends.to_vec(), LlmParallelMode::PipelineParallel, ckpt_path, opts)
+            }
+            EncoderMethod::Pipeline => {
+                ensure_split_devices("language model", method, backends)?;
+                let cfg = detect_llm_arch(&SafetensorsFile::open(ckpt_path)?, opts)?;
+                let stages: Vec<_> = stage_layers(cfg.num_layers, backends.len())?
+                    .into_iter()
+                    .zip(backends)
+                    .map(|(layers, backend)| (Arc::clone(backend), layers.len()))
+                    .collect();
+                Self::load_pipeline(&stages, ckpt_path, opts)
+            }
+            EncoderMethod::TensorParallel => {
+                ensure_split_devices("language model", method, backends)?;
+                if !crate::distinct_gpus(backends) {
+                    bail!(
+                        "Tensor parallel ranks run at the same time, each on a GPU of its own, \
+                         and the devices given are not distinct GPUs of one kind. Give it one \
+                         backend for each GPU, or ask for pp, whose stages run in turn"
+                    );
+                }
+                Self::load_on_backends(backends.to_vec(), LlmParallelMode::TensorParallel, ckpt_path, opts)
+            }
+        }
+    }
+
     /// The clique of `backends`, with rings for one row of hidden states and buffers for
     /// the rows of the longest prefill.
     fn clique_for(
@@ -3355,9 +3407,100 @@ impl Qwen3LlmWorkgroup {
         self.shards.len()
     }
 
+    /// The method the model runs by: whole when it is one shard.
+    pub fn method(&self) -> EncoderMethod {
+        match (self.shards.len(), self.mode) {
+            (1, _) => EncoderMethod::Whole,
+            (_, LlmParallelMode::PipelineParallel) => EncoderMethod::Pipeline,
+            (_, LlmParallelMode::TensorParallel) => EncoderMethod::TensorParallel,
+        }
+    }
+
+    /// What the model runs as. Stages without a clique hand over through host memory,
+    /// wherever they are.
+    pub fn dispatch(&self) -> EncoderDispatch {
+        let handoff = match &self.clique {
+            _ if self.shards.len() == 1 => "none",
+            Some(clique) if clique.has_direct_p2p() => "peer",
+            _ => "host",
+        };
+        let parts = self
+            .shards
+            .iter()
+            .map(|shard| EncoderPart {
+                device: shard.backend.device_ordinal(),
+                backend: shard.backend.kind().as_str(),
+                layers: [shard.layers.start, shard.layers.end],
+                rank: shard.core.tp.is_sharded().then_some(shard.core.tp.rank),
+            })
+            .collect();
+        let f32 = self.shards.iter().all(|shard| shard.core.f32_acts);
+        EncoderDispatch {
+            method: self.method().as_str(),
+            parts,
+            handoff,
+            activations: if f32 { "f32" } else { "bf16" },
+        }
+    }
+
+    /// Device memory each shard holds, in the backends' order: its weights, its KV cache
+    /// and workspace, and its share of what connects the shards.
+    pub fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        let linked = |part: usize| self.clique.as_ref().map_or(0, |clique| clique.mapped_bytes(part));
+        self.shards
+            .iter()
+            .enumerate()
+            .map(|(part, shard)| {
+                let core = &shard.core;
+                shard.streamer.mapped_vmm_bytes()
+                    + core.ws.mapped_bytes()
+                    + core.kv_cache_gpu.mapped_bytes()
+                    + linked(part)
+            })
+            .collect()
+    }
+
+    /// The host copies of the shards' weights, each once: the first and the last stage
+    /// of a pipeline share the token embedding when it is also the output head.
+    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        let mut seen = std::collections::HashSet::new();
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.streamer.host_weight_owners())
+            .filter(|host| seen.insert(Arc::as_ptr(host)))
+            .map(|host| host as Arc<_>)
+            .collect()
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.shards.iter().all(|shard| shard.parked)
+    }
+
+    /// Takes every shard's weights off its device and lets go of the KV caches and the
+    /// workspaces. Returns the device bytes freed. What connects the shards' devices
+    /// stays, and the next call brings the weights back.
+    pub fn park_to_host(&mut self) -> Result<usize> {
+        let mut freed = 0;
+        for shard in &mut self.shards {
+            shard.backend.bind_thread();
+            freed += shard.core.kv_cache_gpu.release()?;
+            freed += shard.core.ws.release()?;
+            freed += shard.streamer.park_to_pinned_host()?;
+            // A decode graph holds the addresses it was captured with.
+            shard.cached_decode_graph = None;
+            shard.parked = true;
+        }
+        Ok(freed)
+    }
+
+    /// Host bytes the shards on a backend that computes in host memory compute in.
+    pub fn host_workspace_bytes(&self) -> usize {
+        self.shards.iter().map(Qwen3LlmModel::host_workspace_bytes).sum()
+    }
+
     pub fn resident_ram_bytes(&self) -> usize {
         BlockStreamer::held_checkpoint_bytes_for(self.shards.iter().map(|s| &s.streamer))
-            + self.shards.iter().map(Qwen3LlmModel::host_workspace_bytes).sum::<usize>()
+            + self.host_workspace_bytes()
     }
 
     pub fn load_seconds(&self) -> f64 {

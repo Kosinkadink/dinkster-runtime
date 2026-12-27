@@ -219,8 +219,8 @@ impl AttentionConfig {
     /// Installs a thread-local `AttentionStepGuard` for direct CLI/FFI callers that pass a non-default
     /// `AttentionConfig` when no universal workflow `AttentionStepGuard` is already active on the thread.
     pub fn install_fallback_guard_if_unset(&self) -> Option<dinkster_kernels::AttentionStepGuard> {
-        if dinkster_kernels::current_attention_step_context().options
-            != dinkster_kernels::AttentionOptions::default()
+        let ctx = dinkster_kernels::current_attention_step_context();
+        if ctx.schedule.is_some() || ctx.options != dinkster_kernels::AttentionOptions::default()
         {
             return None;
         }

@@ -4206,6 +4206,7 @@ impl MiniMaxH3Model {
         batched_lane_spans: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         let sp = &specs[local_bi];
+        let _attention_block = dinkster_nn::AttentionBlockGuard::new(global_bi);
         let s_ptr = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
         let norm_ptr = ws.ptr_offset(wsl.off_norm);
@@ -6792,7 +6793,11 @@ impl MiniMaxH3Model {
         // The rank threads meet twice on the host: before any of them waits in a kernel, and
         // after the part of the pass they run together.
         let rendezvous = RankRendezvous::new(p);
-        let attention_step = dinkster_nn::current_attention_step_context();
+        let attention_step = dinkster_nn::current_attention_step_context().for_exchange(
+            NUM_LAYERS,
+            seq_len,
+            if usp_cfg.ring_degree > 1 { "ring" } else { "ulysses" },
+        )?;
         let rank_results: Vec<Result<Option<(Vec<f32>, Vec<f32>)>>> = std::thread::scope(|s| {
             let geo_ref = &geo;
             let unique_t_ref = &unique_t;
@@ -6806,6 +6811,7 @@ impl MiniMaxH3Model {
             for (rank, (m_ref, ctx_ref)) in ranks_and_ctxs.iter_mut().enumerate() {
                 let m_cur = *m_ref;
                 let ctx_cur: &mut ExecutionContext = *ctx_ref;
+                let attention_step = attention_step.clone();
                 let run_rank = move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
                     let pass_guard = RankPassGuard::new(clique, rendezvous_ref, rank);
                     let _attention = attention_step.install();

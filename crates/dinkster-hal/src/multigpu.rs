@@ -182,6 +182,16 @@ impl MultiGpuCommClique {
         self.all_p2p
     }
 
+    /// Device memory the clique holds on the backend of `rank`: its sequence counters, and
+    /// its ring and large buffer where peers map them. Buffers the ranks share through host
+    /// memory are not on a device.
+    pub fn mapped_bytes(&self, rank: usize) -> usize {
+        let of = |held: &Option<Vec<VmmAllocation>>| {
+            held.as_ref().map_or(0, |vmms| vmms[rank].mapped_bytes())
+        };
+        self.rank_seq_vmms[rank].mapped_bytes() + of(&self.p2p_rings) + of(&self.large_p2p_vmms)
+    }
+
     #[inline]
     pub fn backend(&self, rank: usize) -> &Arc<CudaBackend> {
         &self.backends[rank]

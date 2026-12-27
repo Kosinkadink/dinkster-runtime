@@ -45,6 +45,7 @@
 use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::{MiniMaxH3FunControlEngine, H3_CONTROL_CHANNELS};
 use crate::host_demand::{H3ControlSpec, HostDemand, WeightSpec};
+use crate::llm::Qwen3LlmWorkgroup;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::qwen_image_text::QwenImageTextEncoder;
 use crate::unified::{
@@ -128,6 +129,7 @@ pub fn diffusion_family(weights: &WeightSpec) -> Option<DiffusionFamilyKind> {
         | WeightSpec::ClipText { .. }
         | WeightSpec::T5Text { .. }
         | WeightSpec::Qwen25VlText { .. }
+        | WeightSpec::Qwen3LlmGeneration { .. }
         | WeightSpec::AutoencoderKlDecoder { .. } => None,
     }
 }
@@ -150,11 +152,12 @@ fn checkpoint(weights: &WeightSpec) -> &Path {
         | WeightSpec::H3FrameEncoder { path }
         | WeightSpec::H3VideoDecoder { path, .. }
         | WeightSpec::H3AudioDecoder { path, .. }
-        | WeightSpec::Qwen3VlText { path }
+        | WeightSpec::Qwen3VlText { path, .. }
         | WeightSpec::Qwen3VlVision { path }
         | WeightSpec::ClipText { path }
         | WeightSpec::T5Text { path }
-        | WeightSpec::Qwen25VlText { path }
+        | WeightSpec::Qwen25VlText { path, .. }
+        | WeightSpec::Qwen3LlmGeneration { path, .. }
         | WeightSpec::AutoencoderKlDecoder { path, .. }
         | WeightSpec::Flux1Diffusion { path }
         | WeightSpec::QwenImageDiffusion { path }
@@ -887,12 +890,23 @@ pub trait AtRest {
     /// Device bytes the model holds now.
     fn mapped_bytes(&self) -> usize;
 
+    /// `mapped_bytes` for each device the model is loaded on, in their order.
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        vec![self.mapped_bytes()]
+    }
+
     /// The host copies of the weights every call on the model uses.
     fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>>;
 
     /// The host copies of the weights of a part only some calls use, once it has loaded.
     fn part_weight_owners(&self) -> Option<Vec<Arc<dyn HostWeightOwner>>> {
         None
+    }
+
+    /// Host bytes the model computes in, beside the host copies of its weights, on a
+    /// backend that computes in host memory.
+    fn host_workspace_bytes(&self) -> usize {
+        0
     }
 
     /// Whether every part of the model that has loaded is parked.
@@ -956,9 +970,39 @@ impl AtRest for MiniMaxAudioVaeDecoder {
     }
 }
 
+impl AtRest for Qwen3LlmWorkgroup {
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes_by_part().into_iter().sum()
+    }
+
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        self.mapped_bytes_by_part()
+    }
+
+    fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
+        self.host_weight_owners()
+    }
+
+    fn host_workspace_bytes(&self) -> usize {
+        self.host_workspace_bytes()
+    }
+
+    fn is_parked(&self) -> bool {
+        self.is_parked()
+    }
+
+    fn park(&mut self) -> Result<usize> {
+        self.park_to_host()
+    }
+}
+
 impl AtRest for QwenImageTextEncoder {
     fn mapped_bytes(&self) -> usize {
         self.mapped_vmm_bytes()
+    }
+
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        self.mapped_bytes_by_part()
     }
 
     fn host_weight_owners(&self) -> Vec<Arc<dyn HostWeightOwner>> {
