@@ -7129,6 +7129,7 @@ impl MiniMaxH3Model {
                     m_cur.streamer.run_all_in_context_pass(
                         &guard,
                         ctx_cur,
+                        // No graph of a block: a replayed one would leave out the meeting.
                         None,
                         |bi, blob_ptr, be| unsafe {
                             if !met {
