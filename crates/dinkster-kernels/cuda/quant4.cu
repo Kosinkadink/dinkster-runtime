@@ -3074,6 +3074,7 @@ bool dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weig
     auto run = [&](auto width) {
         if (dtype == 2) launch(__nv_bfloat16{}, width);
         else if (dtype == 1) launch(__half{}, width);
+        else if (dtype == 0) launch(float{}, width);
         else return false;
         return cudaPeekAtLastError() == cudaSuccess;
     };
