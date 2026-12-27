@@ -2433,6 +2433,7 @@ pub struct VmmSpanRange {
     spans: Vec<(usize, usize, u64)>,
     /// Offset and length of each ring page mapped into the range by `map_ring_pages`.
     ring_pages: Vec<(usize, usize)>,
+    retain_on_drop: bool,
 }
 
 unsafe impl Send for VmmSpanRange {}
@@ -2450,7 +2451,15 @@ impl VmmSpanRange {
             len,
             spans: Vec::new(),
             ring_pages: Vec::new(),
+            retain_on_drop: false,
         })
+    }
+
+    /// A final stream wait failed. Keep the address, its backing pages and any
+    /// aliased ring alive for the process rather than freeing memory still in use.
+    pub fn retain_after_failed_wait(&mut self, ring: Option<VmmRing>) {
+        self.retain_on_drop = true;
+        std::mem::forget(ring);
     }
 
     #[inline]
@@ -2644,6 +2653,10 @@ impl VmmSpanRange {
 
 impl Drop for VmmSpanRange {
     fn drop(&mut self) {
+        if self.retain_on_drop {
+            std::mem::forget(Arc::clone(&self.backend));
+            return;
+        }
         self.unmap_ring_pages();
         self.unmap_all();
         self.backend.pool.free_range(&self.backend, self.base, self.len);

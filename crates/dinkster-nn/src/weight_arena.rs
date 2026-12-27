@@ -2838,7 +2838,7 @@ impl WeightArena {
         {
             return Ok(0);
         }
-        self.backend.sync_all()?;
+        wait_for_weights(&self.backend)?;
         // Blocks awaited by a pass that has not read them hold nothing, and the checkpoint
         // gives the others again: the model leaves whole, with nothing to copy or read.
         if self.awaits_blocks() && self.host.can_park_without_copy() {
@@ -2901,7 +2901,7 @@ impl WeightArena {
         {
             return Ok(0);
         }
-        self.backend.sync_all()?;
+        wait_for_weights(&self.backend)?;
         let mut freed = if self.backend.requires_host_grants() {
             if !self.host.can_park_without_copy() {
                 return Ok(0);
@@ -4707,6 +4707,19 @@ impl Drop for ReadAhead {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WEIGHT_WAIT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn wait_for_weights(backend: &CudaBackend) -> Result<()> {
+    #[cfg(test)]
+    if WEIGHT_WAIT_FAILS.get() {
+        bail!("queued weight work did not finish");
+    }
+    backend.sync_all()
+}
+
 impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
@@ -4715,13 +4728,79 @@ impl Drop for WeightArena {
         // of the buffers it kept for this backend's streams; after a wait that failed it
         // keeps them.
         self.read_ahead = None;
-        if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
-            let _ = self.backend.sync_all();
+        let needs_wait = !self.parked
+            || self.pass_open
+            || self.prefetched
+            || self.ring.is_some()
+            || self.range.mapped_bytes() != 0;
+        if needs_wait && wait_for_weights(&self.backend).is_err() {
+            self.range.retain_after_failed_wait(self.ring.take());
+            std::mem::forget(self.static_lora.take());
+            std::mem::forget(self.staged.get_mut().unwrap().take());
+            self.host.note_arena_detach();
+            return;
         }
         self.host.release_sources_run_on(&self.backend);
         self.host.note_arena_detach();
         self.clear_ring();
     }
+}
+
+#[test]
+fn unresolved_weight_wait_keeps_mappings_through_drop() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count_for(dinkster_hal::BackendKind::Cuda) == 0 {
+        return Ok(());
+    }
+    // The failed teardown intentionally keeps memory until process exit. Isolate it
+    // so other tests on this device start with their normal pool and budget.
+    const CHILD: &str = "DK_TEST_UNRESOLVED_WEIGHT_WAIT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("unresolved_weight_wait_keeps_mappings_through_drop")
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cuda, 0, 1 << 30)?;
+    let gran = be.vmm_granularity();
+    for persistent in [false, true] {
+        let before = be.allocated_vram_bytes();
+        let weights = ResidentWeights::alloc(&be, gran)?;
+        let mut arena = WeightArena::reserve(&be, &[2 * gran], &[2 * gran])?;
+        arena.range.map(0, gran)?;
+        let ring = VmmRing::alloc(&be, gran, gran)?;
+        arena.range.map_ring_pages(gran, &ring, 0, 1)?;
+        arena.ring = Some(ring);
+        arena.parked = false;
+        let mapped = be.allocated_vram_bytes();
+        assert_eq!(mapped, before + 3 * gran);
+        WEIGHT_WAIT_FAILS.set(true);
+        assert!(weights.park().is_err());
+        assert!(arena.reclaim(gran, false).is_err());
+        assert!(arena.give_way().is_err());
+        assert_eq!(be.allocated_vram_bytes(), mapped);
+        let calls = be.pool().stats().driver_calls;
+        WEIGHT_WAIT_FAILS.set(persistent);
+        drop(weights);
+        assert_eq!(
+            be.allocated_vram_bytes(),
+            if persistent { mapped } else { mapped - gran }
+        );
+        drop(arena);
+        if persistent {
+            // Aliases have no byte charge; unmapping one still calls the driver.
+            assert_eq!(be.pool().stats().driver_calls, calls);
+            assert_eq!(be.allocated_vram_bytes(), mapped);
+        } else {
+            assert_eq!(be.allocated_vram_bytes(), before);
+        }
+    }
+    let weak = Arc::downgrade(&be);
+    drop(be);
+    assert!(weak.upgrade().is_some());
+    Ok(())
 }
 
 #[test]

@@ -49,12 +49,25 @@ struct State {
     /// Set once the model first uses or parks the weights. Until then the caller is still
     /// filling them, and they hold nothing worth copying to the host.
     filled: bool,
+    failed_wait: bool,
 }
 
 struct Shared {
     backend: Arc<CudaBackend>,
     len: usize,
     state: Mutex<State>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if st.failed_wait && crate::weight_arena::wait_for_weights(&self.backend).is_err() {
+            if let Place::Device(range) = &mut st.place {
+                range.retain_after_failed_wait(None);
+            }
+            std::mem::forget(st.host.take());
+        }
+    }
 }
 
 impl Shared {
@@ -67,7 +80,9 @@ impl Shared {
         if range.mapped_bytes() == 0 {
             return Ok(0);
         }
-        self.backend.sync_all()?;
+        st.failed_wait = true;
+        crate::weight_arena::wait_for_weights(&self.backend)?;
+        st.failed_wait = false;
         if st.host.is_none() {
             if host_copy_is_uncounted(&self.backend) {
                 return Err(UncountedHostCopy { bytes: self.len }.into());
@@ -84,6 +99,7 @@ impl Shared {
                 pinned,
             )?;
             if let Err(e) = self.backend.sync_dma() {
+                st.failed_wait = true;
                 // The device can still be writing the destination. Do not publish it
                 // as a valid host copy or free it while the transfer may be in flight.
                 std::mem::forget(buf);
@@ -163,6 +179,7 @@ impl ResidentWeights {
                 host: None,
                 pins: 0,
                 filled: false,
+                failed_wait: false,
             }),
         });
         let weak: std::sync::Weak<dyn VramReclaimer> = Arc::downgrade(&shared) as _;
