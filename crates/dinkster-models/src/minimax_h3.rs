@@ -25,7 +25,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterFactorLayout, AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    exec_linear, exec_usp2d_attention_bf16,
+    exec_linear, exec_linear_with_workspace, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
     p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
     prewarm_linear_exec,
@@ -41,7 +41,7 @@ use dinkster_nn::{
     },
     computed_store::{ComputedPlan, ComputedRow, ComputedStore},
     BlobBuilder, BlobSink, BlockSpan, BlockStreamer, CarriedBuf, ExecutionContext, GpuLoraMerger,
-    LinearScratch,
+    LinearScratch, LinearWorkspace,
     LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
     WindowBlobSink,
 };
@@ -2965,16 +2965,23 @@ fn pack_block(
     Ok(DitBlockSpec { norm1_off, norm2_off, q_norm_off, k_norm_off, qkv_proj, out_proj, fc1, fc2 })
 }
 
-fn block_layout(st: &SafetensorsFile) -> impl Iterator<Item = Result<(usize, DitBlockSpec)>> + '_ {
-    (0..NUM_LAYERS).map(|i| {
+/// A pack-time adapter can change the stored layout. Arena adapters are applied later.
+fn block_layout<'a>(
+    st: &'a SafetensorsFile,
+    lora: Option<(&'a LoraArchive, &'a GpuLoraMerger)>,
+) -> impl Iterator<Item = Result<(usize, DitBlockSpec)>> + 'a {
+    (0..NUM_LAYERS).map(move |i| {
         let mut layout = WindowBlobSink::measure();
-        let block = pack_block(st, i, None, &mut layout)?;
+        let block = pack_block(st, i, lora, &mut layout)?;
         Ok((layout.next_offset(), block))
     })
 }
 
-fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
-    block_layout(st).map(|entry| entry.map(|(bytes, _)| bytes)).collect()
+fn block_capacities(
+    st: &SafetensorsFile,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+) -> Result<Vec<usize>> {
+    block_layout(st, lora).map(|entry| entry.map(|(bytes, _)| bytes)).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -3040,7 +3047,7 @@ impl MiniMaxH3Model {
         };
         let mut denoiser = AdapterFactorLayout::default();
         let mut caps = Vec::with_capacity(NUM_LAYERS + 2);
-        for (i, entry) in block_layout(&st).enumerate() {
+        for (i, entry) in block_layout(&st, None).enumerate() {
             let (bytes, block) = entry?;
             caps.push(bytes);
             if !archives.is_empty() {
@@ -3200,8 +3207,6 @@ impl MiniMaxH3Model {
         // hand; the capacities given at load are only a first layout.
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(st)?;
-
         // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
         // a different packed layout when a LoRA is attached (notably GGUF).
         let arena_lora = lora_ckpt.filter(|_| {
@@ -3223,6 +3228,7 @@ impl MiniMaxH3Model {
             .map(|_| GpuLoraMerger::new(backend, 1024 << 20))
             .transpose()?;
         let lora_opt = lora_archive.as_ref().zip(merger.as_ref());
+        let block_caps = block_capacities(st, lora_opt)?;
         let (specs, mut streamer) = if lora_opt.is_none() {
             BlockStreamer::build_streaming_from_checkpoint(
                 backend,
@@ -3434,7 +3440,7 @@ impl MiniMaxH3Model {
         );
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(&st)?;
+        let block_caps = block_capacities(&st, None)?;
 
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,
@@ -4252,6 +4258,16 @@ impl MiniMaxH3Model {
         };
         let (qkv_proj_scratch, out_proj_scratch) = wsl.seq_scratch(ws, s_len);
 
+        // Sequence scratch can redirect act_buf into QKV. Only the layout bounds the product span.
+        let available_bytes = wsl.off_act - wsl.off_ci32;
+        let out_workspace = LinearWorkspace {
+            scratch: &out_proj_scratch,
+            available_bytes,
+        };
+        let mlp_workspace = LinearWorkspace {
+            scratch: &scratch,
+            available_bytes,
+        };
         let block_mod_stride = 6 * num_mod_segs * HIDDEN_SIZE;
         let blk_mods = step_mods_base.add(global_bi * block_mod_stride);
         let p_stride = num_mod_segs * HIDDEN_SIZE;
@@ -4292,7 +4308,7 @@ impl MiniMaxH3Model {
             )?,
             None => EpilogueMode::None,
         };
-        exec_linear(
+        exec_linear_with_workspace(
             be,
             &sp.qkv_proj,
             blob_ptr,
@@ -4307,7 +4323,10 @@ impl MiniMaxH3Model {
             std::ptr::null(),
             std::ptr::null(),
             qkv_ptr,
-            &qkv_proj_scratch,
+            &LinearWorkspace {
+                scratch: &qkv_proj_scratch,
+                available_bytes,
+            },
         )?;
 
         let q_ptr = qkv_ptr;
@@ -4481,7 +4500,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 false,
             )?;
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.out_proj,
                 blob_ptr,
@@ -4496,7 +4515,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
-                &out_proj_scratch,
+                &out_workspace,
             )?;
             dk_gated_residual_segmented_bf16(
                 h_ptr,
@@ -4508,7 +4527,7 @@ impl MiniMaxH3Model {
                 s_ptr,
             );
         } else {
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.out_proj,
                 blob_ptr,
@@ -4523,7 +4542,7 @@ impl MiniMaxH3Model {
                 gate_msa,
                 seg_ptr,
                 h_ptr,
-                &out_proj_scratch,
+                &out_workspace,
             )?;
         }
 
@@ -4565,7 +4584,7 @@ impl MiniMaxH3Model {
                 )?,
                 None => EpilogueMode::None,
             };
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.fc1,
                 blob_ptr,
@@ -4580,7 +4599,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
-                &scratch,
+                &mlp_workspace,
             )?;
 
             if let (true, Some(rt)) = (fc2_hooked, hook_rt) {
@@ -4602,7 +4621,7 @@ impl MiniMaxH3Model {
                     std::ptr::null(),
                     false,
                 )?;
-                exec_linear(
+                exec_linear_with_workspace(
                     be,
                     &sp.fc2,
                     blob_ptr,
@@ -4617,7 +4636,7 @@ impl MiniMaxH3Model {
                     std::ptr::null(),
                     std::ptr::null(),
                     mlp_out_ptr,
-                    &scratch,
+                    &mlp_workspace,
                 )?;
                 dk_gated_residual_segmented_bf16(
                     h_tile,
@@ -4629,7 +4648,7 @@ impl MiniMaxH3Model {
                     s_ptr,
                 );
             } else {
-                exec_linear(
+                exec_linear_with_workspace(
                     be,
                     &sp.fc2,
                     blob_ptr,
@@ -4644,7 +4663,7 @@ impl MiniMaxH3Model {
                     gate_mlp,
                     seg_tile,
                     h_tile,
-                    &scratch,
+                    &mlp_workspace,
                 )?;
             }
 
@@ -7070,44 +7089,56 @@ impl MiniMaxH3Model {
                 // stream on the same physical GPU is spinning in `dk_mgpu_system_barrier`.
                 let ws_base = ctx_cur.ws.ptr_offset(0) as *mut u8;
                 let usp_ctx = pass_guard.attention(&be_lane, ws_base, &usp_scratch)?;
-                pass_guard.meet()?;
-
-                unsafe {
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        p as i32,
-                        stream,
-                    );
-                    if rank > 0 {
-                        dinkster_hal::d2d_copy_async(
-                            ctx_cur.ws.ptr_offset(wsl.off_h),
-                            clique.large_rank_ptr(rank) as *const c_void,
-                            slice_bytes,
+                let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
+                // The ranks meet at the first block the pass runs: beginning the pass can
+                // bring the weights back to the device and read them, which lets go of
+                // page-locked memory, and that call does not return while a peer's kernel
+                // waits for this rank ahead of a copy between the devices.
+                let meet = || -> Result<()> {
+                    pass_guard.meet()?;
+                    unsafe {
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
                             stream,
-                        )?;
+                        );
+                        if rank > 0 {
+                            dinkster_hal::d2d_copy_async(
+                                (*ws_ptr_raw).ptr_offset(wsl.off_h),
+                                clique.large_rank_ptr(rank) as *const c_void,
+                                slice_bytes,
+                                stream,
+                            )?;
+                        }
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
+                            stream,
+                        );
                     }
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        p as i32,
-                        stream,
-                    );
-                }
+                    Ok(())
+                };
+                let mut met = false;
 
                 // 2. Run all 50 DiT blocks on `s_local` tokens with `exec_usp2d_attention_bf16`.
                 let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
                 let num_mod_segs = 3 * unique_t_ref.len();
                 let specs_ref = &m_cur.specs;
                 let layout_ref = &geo_ref.layout;
-                let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
                 m_cur.streamer.run_all_in_context_pass(
                     &guard,
                     ctx_cur,
+                    // No graph of a block: a replayed one would leave out the meeting.
                     None,
                     |bi, blob_ptr, be| unsafe {
+                        if !met {
+                            meet()?;
+                            met = true;
+                        }
                         let ws_ref = &*ws_ptr_raw;
                         Self::exec_one_block_on_state_ext(
                             specs_ref,
@@ -7134,6 +7165,10 @@ impl MiniMaxH3Model {
                         )
                     },
                 )?;
+                if !met {
+                    // Every block was skipped.
+                    meet()?;
+                }
 
                 // 3. Gather `[s_local, HIDDEN_SIZE]` slices back to Rank 0's `off_h_full`.
                 let valid_rows = pass_guard.valid();

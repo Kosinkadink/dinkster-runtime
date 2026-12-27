@@ -14,7 +14,7 @@ use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
     estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp, prewarm_linear_row_tp,
     linear_f32_acts_scratch_bytes, linear_runs_over_f32_activations, p2p_handoff_bf16_activation,
-    pack_combined_linears, pack_combined_linears_sharded, pack_linear_sharded, prewarm_linear,
+    pack_linear_sharded, prewarm_linear, ProjectionGroup,
     BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearShardMode, LinearSpec,
     TpShardConfig,
 };
@@ -80,6 +80,14 @@ pub struct QwenEncoderArch {
     pub full_precision_fp8: bool,
 }
 
+fn block_projections(st: &SafetensorsFile, pfx: &str, hidden: usize) -> Result<(ProjectionGroup, ProjectionGroup)> {
+    let qkv = ProjectionGroup::resolve(st, &format!("{pfx}.self_attn"), "qkv_proj",
+        &["q_proj", "k_proj", "v_proj"], "o_proj", hidden)?;
+    let gate_up = ProjectionGroup::resolve(st, &format!("{pfx}.mlp"), "gate_up_proj",
+        &["gate_proj", "up_proj"], "down_proj", hidden)?;
+    Ok((qkv, gate_up))
+}
+
 impl QwenEncoderArch {
     pub fn detect(st: &SafetensorsFile) -> Result<Self> {
         let key_prefix = if st.contains("model.embed_tokens.weight") {
@@ -96,28 +104,29 @@ impl QwenEncoderArch {
         };
         let (vocab_size, hidden_size) =
             st.linear_logical_shape(&format!("{key_prefix}embed_tokens"))?;
-        let mut num_layers = 0usize;
-        while st.contains(&format!(
-            "{key_prefix}layers.{num_layers}.self_attn.q_proj.weight"
-        )) {
-            num_layers += 1;
+        let layers = format!("{key_prefix}layers.");
+        let num_layers = st.tensor_names().filter_map(|key| {
+            key.strip_prefix(&layers)?.split_once('.')?.0.parse::<usize>().ok()
+        }).max().and_then(|i| i.checked_add(1)).context("No encoder layers")?;
+        let (qkv, gate_up) = block_projections(st, &format!("{layers}0"), hidden_size)?;
+        let (q_dim, kv_dim) = (qkv.widths()[0], qkv.widths()[1]);
+        let intermediate_size = gate_up.widths()[0];
+        for i in 1..num_layers {
+            let (attn, mlp) = block_projections(st, &format!("{layers}{i}"), hidden_size)?;
+            if attn.widths() != qkv.widths() || mlp.widths() != gate_up.widths() {
+                bail!("Inconsistent encoder dimensions at {layers}{i}");
+            }
         }
-        if num_layers == 0 {
-            bail!("Found 0 layers under `{key_prefix}layers.*`");
-        }
-        let (q_dim, _) =
-            st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.q_proj"))?;
-        let (kv_dim, _) =
-            st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.k_proj"))?;
-        let (intermediate_size, _) =
-            st.linear_logical_shape(&format!("{key_prefix}layers.0.mlp.gate_proj"))?;
         let qn_key = format!("{key_prefix}layers.0.self_attn.q_norm.weight");
         let has_qk_norm = st.contains(&qn_key);
         let head_dim = if has_qk_norm {
-            st.meta(&qn_key)?.shape[0]
+            *st.meta(&qn_key)?.shape.first().context("Missing query head width")?
         } else {
             128
         };
+        if head_dim == 0 || kv_dim % head_dim != 0 || q_dim % kv_dim != 0 {
+            bail!("Invalid attention widths: query {q_dim}, key/value {kv_dim}, head {head_dim}");
+        }
         let num_q_heads = q_dim / head_dim;
         let num_kv_heads = kv_dim / head_dim;
         let has_visual = st.contains("model.visual.patch_embed.proj.weight")
@@ -486,14 +495,8 @@ fn pack_qwen_block_sharded(
         None
     };
 
-    let q_k = format!("{pfx}.self_attn.q_proj");
-    let k_k = format!("{pfx}.self_attn.k_proj");
-    let v_k = format!("{pfx}.self_attn.v_proj");
-    let qkv = if tp.is_sharded() {
-        pack_combined_linears_sharded(st, &[&q_k, &k_k, &v_k], DType::BF16, tp, b)?
-    } else {
-        pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, b)?
-    };
+    let (qkv, gate_up) = block_projections(st, &pfx, arch.hidden_size)?;
+    let qkv = qkv.pack(st, DType::BF16, tp, b)?;
     let o_proj = pack_linear_sharded(
         st,
         &format!("{pfx}.self_attn.o_proj"),
@@ -503,13 +506,7 @@ fn pack_qwen_block_sharded(
         b,
     )?;
 
-    let g_k = format!("{pfx}.mlp.gate_proj");
-    let u_k = format!("{pfx}.mlp.up_proj");
-    let gate_up = if tp.is_sharded() {
-        pack_combined_linears_sharded(st, &[&g_k, &u_k], DType::BF16, tp, b)?
-    } else {
-        pack_combined_linears(st, &[&g_k, &u_k], DType::BF16, b)?
-    };
+    let gate_up = gate_up.pack(st, DType::BF16, tp, b)?;
     let down_proj = pack_linear_sharded(
         st,
         &format!("{pfx}.mlp.down_proj"),
@@ -554,49 +551,13 @@ fn estimate_qwen_block_caps_sharded(
     let mut caps = Vec::with_capacity(arch.num_layers);
     for i in 0..arch.num_layers {
         let pfx = format!("{}layers.{i}", arch.key_prefix);
-        let lb = estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.self_attn.q_proj"),
-            DType::BF16,
-            LinearShardMode::ColShard,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.self_attn.k_proj"),
-            DType::BF16,
-            LinearShardMode::ColShard,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.self_attn.v_proj"),
-            DType::BF16,
-            LinearShardMode::ColShard,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.self_attn.o_proj"),
-            DType::BF16,
-            LinearShardMode::RowShardAllReduce,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.mlp.gate_proj"),
-            DType::BF16,
-            LinearShardMode::ColShard,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.mlp.up_proj"),
-            DType::BF16,
-            LinearShardMode::ColShard,
-            world_size,
-        )? + estimate_sharded_linear_bytes(
-            st,
-            &format!("{pfx}.mlp.down_proj"),
-            DType::BF16,
-            LinearShardMode::RowShardAllReduce,
-            world_size,
-        )?;
+        let (qkv, gate_up) = block_projections(st, &pfx, arch.hidden_size)?;
+        let row_bytes = |suffix: &str| estimate_sharded_linear_bytes(
+            st, &format!("{pfx}.{suffix}"), DType::BF16, LinearShardMode::RowShardAllReduce, world_size,
+        );
+        let lb = qkv.estimated_bytes(st, DType::BF16, world_size)?
+            + gate_up.estimated_bytes(st, DType::BF16, world_size)?
+            + row_bytes("self_attn.o_proj")? + row_bytes("mlp.down_proj")?;
         caps.push(lb + (2 << 20));
     }
     Ok(caps)
@@ -3169,6 +3130,42 @@ pub fn encode_qwen3vl_tokens(
 #[cfg(test)]
 mod tests {
     use super::{mrope_positions, VisionSpan};
+
+    #[test]
+    fn fused_and_separate_projections_agree_on_grouped_query_widths() {
+        use super::{QwenEncoderArch, SafetensorsFile};
+        use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
+        let path = std::env::temp_dir().join(format!("qwen_groups_{}.safetensors", std::process::id()));
+        let common = [
+            ("embed_tokens", [3, 8]), ("layers.0.self_attn.q_norm", [2, 1]),
+            ("layers.0.self_attn.o_proj", [8, 16]), ("layers.0.mlp.down_proj", [8, 12]),
+        ];
+        let separate = [
+            ("layers.0.self_attn.q_proj", [16, 8]), ("layers.0.self_attn.k_proj", [4, 8]),
+            ("layers.0.self_attn.v_proj", [4, 8]), ("layers.0.mlp.gate_proj", [12, 8]),
+            ("layers.0.mlp.up_proj", [12, 8]),
+        ];
+        let mut fused = [("layers.0.self_attn.qkv_proj", [24, 8]), ("layers.0.mlp.gate_up_proj", [24, 8])];
+        let detect = |parts: &[(&str, [usize; 2])]| {
+            let tensors: Vec<_> = common.iter().chain(parts).map(|(name, shape)| {
+                (format!("{name}.weight"), shape, vec![0; shape[0] * shape[1] * 2])
+            }).collect();
+            let entries: Vec<_> = tensors.iter().map(|(name, shape, data)| RawSafetensorEntry {
+                name, dtype: "BF16", shape: *shape, data,
+            }).collect();
+            write_raw_safetensors(&path, &[], &entries).unwrap();
+            QwenEncoderArch::detect(&SafetensorsFile::open(&path).unwrap())
+        };
+        for parts in [&separate[..], &fused[..]] {
+            let arch = detect(parts).unwrap();
+            assert_eq!((arch.num_q_heads, arch.num_kv_heads, arch.intermediate_size), (8, 2, 12));
+        }
+        assert!(detect(&[fused[0], fused[1], separate[1]]).is_err());
+        assert!(detect(&[fused[0], fused[1], separate[4]]).is_err());
+        fused[0].1[0] = 23;
+        assert!(detect(&fused).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// A prompt of 15 tokens with an image of 2 rows by 3 columns at token 2 and one of
     /// 3 rows by 1 column at token 10: the positions `qwen2vl_mrope_position_ids` of

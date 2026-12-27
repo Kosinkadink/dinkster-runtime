@@ -246,6 +246,12 @@ pub struct LinearScratch {
     pub act_buf: *mut c_void, // [max_M, max_K] for dense fallback input_act
 }
 
+/// Only the allocator can certify unused bytes starting at `scratch.c_i32` on the compute stream.
+pub struct LinearWorkspace<'a> {
+    pub scratch: &'a LinearScratch,
+    pub available_bytes: usize,
+}
+
 /// A full projection writes directly to its destination. A partial projection
 /// also needs the packed output after the aligned weights, before the next activation.
 fn dequant_columns(m: usize, k: usize, n: usize) -> Result<usize> {
@@ -280,6 +286,15 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         Ok(())
     };
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { group_size, svd, .. } => {
+            let tile = tela::tile_rows(spec.in_features, *group_size, svd.rank)?;
+            for rows in [m.min(tile), m % tile] {
+                if rows != 0 {
+                    backend.prewarm_gemm(rows, svd.rank, spec.in_features, DType::BF16.gemm_code(), false)?;
+                }
+            }
+            Ok(())
+        }
         LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
         }
@@ -864,6 +879,7 @@ pub fn reserve_linear_kernel_scratch_for_epilogue(
     let needs_f32_beta = epilogue == EpilogueMode::AddBeforeRound;
     let (n, k) = (spec.out_features, spec.in_features);
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { .. } => {}
         LinearEncoding::Int8ConvRot { .. } => {
             let out_code = act_dtype.gemm_code();
             // Never read: a probed launch returns before it touches its arguments.
@@ -1730,6 +1746,52 @@ unsafe fn exec_linear_f32_acts(
     let stream = backend.compute_stream();
     let n = spec.out_features;
     let k = spec.in_features;
+    let act_mode = match input_act {
+        InputAct::None => 0,
+        InputAct::GeluTanh => 1,
+        InputAct::SwiGlu => 2,
+        InputAct::RmsNorm => 3,
+    };
+    if let LinearEncoding::W4A8ConvRot {
+        bits: bits @ (3 | 5 | 6), group_size, convrot_groupsize: 256,
+        w_q4_off, s_rel_e4m3_off, s_channel_f32_off, codebook_f32_off,
+        bias_f32_off, svd: None, ..
+    } = spec.encoding {
+        if k > 16384 || (input_act == InputAct::RmsNorm && rms_w_ptr.is_null()) {
+            bail!("Unsupported FP32 ConvRot input for W{bits}A8 at K={k}");
+        }
+        let residual = match epilogue {
+            EpilogueMode::None => std::ptr::null(),
+            EpilogueMode::AddResidual | EpilogueMode::AddBeforeRound => residual_in_out.cast_const(),
+            other => bail!("a layer over FP32 activations has no {other:?} epilogue"),
+        };
+        let weight = base_u8.add(w_q4_off);
+        crate::weights_in_use(weight.cast(), stream)?;
+        // FP32 callers reserve a product tile, not necessarily a whole sequence of INT8 rows.
+        // Keep the quantized rows and their scales together inside that tile.
+        let tile = F32_ACTS_TILE_BYTES / (k + 4);
+        let codes = scratch.c_i32.cast::<i8>();
+        let scales = codes.add(tile.min(m) * k).cast::<f32>();
+        let stride = if input_act == InputAct::SwiGlu { 2 * k } else { k };
+        for start in (0..m).step_by(tile) {
+            let count = tile.min(m - start) as i64;
+            launch_quantize_int8_rowwise_convrot64_kernel(
+                x.cast::<f32>().add(start * stride).cast(), codes.cast(), scales.cast(),
+                count, k as i64, 256, DType::F32.gemm_code(), false, act_mode, 0,
+                rms_w_ptr, rms_eps, stream,
+            );
+            dinkster_kernels::dk_grouped_int8_mma(
+                codes, scales, weight, base_u8.add(s_rel_e4m3_off), base_u8.add(s_channel_f32_off).cast(),
+                codebook_f32_off.map_or(std::ptr::null(), |o| base_u8.add(o).cast()),
+                bias_f32_off.map_or(std::ptr::null(), |o| base_u8.add(o).cast()),
+                if residual.is_null() { residual } else { residual.cast::<f32>().add(start * n).cast() },
+                std::ptr::null(), std::ptr::null(), out.cast::<f32>().add(start * n).cast(),
+                DType::F32.gemm_code(), count, n as i64, k as i64, group_size as i32, bits as i32,
+                epilogue as i32, std::ptr::null_mut(), 0, stream,
+            )?;
+        }
+        return Ok(());
+    }
     // An AWQ checkpoint scales each input column before its 4-bit product.
     let col_scale = match &spec.encoding {
         LinearEncoding::NvFp4 {
@@ -1755,12 +1817,6 @@ unsafe fn exec_linear_f32_acts(
             bail!("sibling layers with a scale per input column of their own do not run over FP32 activations")
         }
         _ => std::ptr::null(),
-    };
-    let act_mode = match input_act {
-        InputAct::None => 0,
-        InputAct::GeluTanh => 1,
-        InputAct::SwiGlu => 2,
-        InputAct::RmsNorm => 3,
     };
     let x = x as *const f32;
     let input_bytes = (m * k * 4 + 255) & !255;
@@ -1949,6 +2005,31 @@ pub unsafe fn exec_linear(
     out: *mut c_void,
     scratch: &LinearScratch,
 ) -> Result<()> {
+    exec_linear_with_workspace(
+        backend, spec, blob_gpu_base, x, m, act_dtype, input_act, rms_w_ptr, rms_eps, epilogue,
+        residual_in_out, gate_or_scale, seg_ids, out, &LinearWorkspace { scratch, available_bytes: 0 },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_with_workspace(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    gate_or_scale: *const f32,
+    seg_ids: *const i32,
+    out: *mut c_void,
+    workspace: &LinearWorkspace<'_>,
+) -> Result<()> {
+    let scratch = workspace.scratch;
     let stream = backend.compute_stream();
     let n = spec.out_features;
     let k = spec.in_features;
@@ -3790,13 +3871,52 @@ pub unsafe fn exec_linear(
                 stream,
             )
         }
+        LinearEncoding::TelaW4A8 { group_size, w_q4_off, scales_off, bias_off, svd } => {
+            if act_dtype != DType::BF16 || scratch.c_i32.is_null() {
+                bail!("Tela W4A8 requires BF16 input and dequantization scratch");
+            }
+            let (xa, _) = eval_dense_input_act_into(
+                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+            )?;
+            let tile = tela::tile_rows(k, *group_size, svd.rank)?;
+            for start in (0..m).step_by(tile) {
+                let rows = tile.min(m - start);
+                let input = xa.byte_add(start * k * 2);
+                let codes = scratch.c_i32.cast::<i8>();
+                let mid = codes.add(rows * k).cast::<c_void>();
+                backend.gemm_float_raw(
+                    input, base_u8.add(svd.down_bf16_off).cast(), std::ptr::null(), mid,
+                    rows, svd.rank, k, DType::BF16, 1.0, 0.0,
+                )?;
+                let args = dinkster_kernels::vtable::TelaW4A8 {
+                    x: input,
+                    smooth: base_u8.add(svd.smooth_off.unwrap()).cast(),
+                    weights: base_u8.add(*w_q4_off),
+                    scales: base_u8.add(*scales_off).cast(),
+                    mid,
+                    up: base_u8.add(svd.up_bf16_off).cast(),
+                    bias: bias_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast()),
+                    residual: residual_in_out.wrapping_byte_add(start * n * 2),
+                    gate: gate_or_scale,
+                    segments: if seg_ids.is_null() { seg_ids } else { seg_ids.add(start) },
+                    out: out.byte_add(start * n * 2),
+                    codes,
+                    act_scales: mid.byte_add(rows * svd.rank * 2),
+                    m: rows.try_into()?, n: n.try_into()?, k: k.try_into()?,
+                    rank: svd.rank.try_into()?, group: *group_size as i32, epilogue: epilogue as i32,
+                };
+                dinkster_kernels::dk_tela_w4a8(&args, stream)?;
+            }
+            Ok(())
+        }
         LinearEncoding::W4A8ConvRot {
+            bits,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off,
             bias_f32_off,
             bias_out_off,
             svd,
@@ -3896,7 +4016,7 @@ pub unsafe fn exec_linear(
             let w_q4_ptr = base_u8.add(*w_q4_off);
             let s_rel_ptr = base_u8.add(*s_rel_e4m3_off);
             let s_chan_ptr = base_u8.add(*s_channel_f32_off) as *const f32;
-            let cb_ptr = base_u8.add(*codebook16_f32_off) as *const f32;
+            let cb_ptr = codebook_f32_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast::<f32>());
             let b_f32_ptr = bias_f32_off
                 .map(|o| base_u8.add(o) as *const f32)
                 .unwrap_or(std::ptr::null());
@@ -3904,8 +4024,24 @@ pub unsafe fn exec_linear(
                 .map(|o| base_u8.add(o) as *const c_void)
                 .unwrap_or(std::ptr::null());
 
-            // Fast path 1 (M <= 128 or large N*K): on-the-fly W4 -> smem INT8 + m16n8k32.s32.s8.s8.s32 Tensor Core MMA!
-            if (m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0 {
+            // Multi-plane rows must never reach the nibble unpacker or its full-matrix scratch.
+            if *bits != 4 || ((m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0) {
+                let run_mma = |residual, gate, segments, dst, mode| -> Result<bool> {
+                    if *bits == 4 {
+                        return Ok(dk_w4a8_mma_gemm(
+                            scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                            cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                            m as i64, n as i64, k as i64, *group_size as i32, mode, stream,
+                        ));
+                    }
+                    dinkster_kernels::dk_grouped_int8_mma(
+                        scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                        cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                        m as i64, n as i64, k as i64, *group_size as i32, *bits as i32, mode,
+                        scratch.c_i32.cast(), if svd.is_none() { workspace.available_bytes } else { 0 }, stream,
+                    )?;
+                    Ok(true)
+                };
                 if let Some(sv) = svd {
                     let (epi_dst, beta, post) = gemm_target(
                         epilogue,
@@ -3915,30 +4051,17 @@ pub unsafe fn exec_linear(
                         m * n * act_dtype.byte_size(),
                         stream,
                     )?;
-                    if dk_w4a8_mma_gemm(
-                        scratch.q_act_i8,
-                        scratch.row_scales,
-                        w_q4_ptr,
-                        s_rel_ptr,
-                        s_chan_ptr,
-                        cb_ptr,
-                        b_f32_ptr,
-                        std::ptr::null(),
+                    if run_mma(
+                        if beta != 0.0 { epi_dst.cast_const() } else { std::ptr::null() },
                         std::ptr::null(),
                         std::ptr::null(),
                         epi_dst,
-                        act_dtype.gemm_code(),
-                        m as i64,
-                        n as i64,
-                        k as i64,
-                        *group_size as i32,
                         if beta != 0.0 {
                             EpilogueMode::AddBeforeRound as i32
                         } else {
                             EpilogueMode::None as i32
                         },
-                        stream,
-                    ) {
+                    )? {
                         accumulate_svd_residual_gemm(
                             backend,
                             sv,
@@ -3964,26 +4087,13 @@ pub unsafe fn exec_linear(
                             stream,
                         );
                     }
-                } else if dk_w4a8_mma_gemm(
-                    scratch.q_act_i8,
-                    scratch.row_scales,
-                    w_q4_ptr,
-                    s_rel_ptr,
-                    s_chan_ptr,
-                    cb_ptr,
-                    b_f32_ptr,
+                } else if run_mma(
                     residual_in_out as *const c_void,
                     gate_or_scale,
                     seg_ids,
                     out,
-                    act_dtype.gemm_code(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
-                    *group_size as i32,
                     epilogue as i32,
-                    stream,
-                ) {
+                )? {
                     return Ok(());
                 }
             }
@@ -4381,12 +4491,13 @@ pub unsafe fn exec_linear_gemv_m1(
             )
         }
         LinearEncoding::W4A8ConvRot {
+            bits: 4,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off: Some(codebook_f32_off),
             bias_out_off,
             svd,
             ..
@@ -4421,7 +4532,7 @@ pub unsafe fn exec_linear_gemv_m1(
                 base_u8.add(*w_q4_off),
                 base_u8.add(*s_rel_e4m3_off),
                 base_u8.add(*s_channel_f32_off) as *const f32,
-                base_u8.add(*codebook16_f32_off) as *const f32,
+                base_u8.add(*codebook_f32_off) as *const f32,
                 b_ptr,
                 residual_bf16 as *const c_void,
                 out_bf16,
@@ -4621,6 +4732,83 @@ pub unsafe fn exec_linear_gemv_m1_f32(
 mod tests {
     use super::*;
     use half::bf16;
+
+    #[test]
+    fn grouped_projection_preserves_live_rows_and_fp32_bias() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(4 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        // One full 4608-column tile and a 128-column tail with the original row stride.
+        let (m, n, k) = (516, 4736, 5376);
+        let rows = m * k;
+        let weight = rows + m * 4;
+        let scales = weight + n * k * 6 / 8;
+        let channels = scales + n * k / 32;
+        let bias = channels + n * 4;
+        let out = bias + n * 4;
+        let gate = out + m * n * 2;
+        let segments = gate + 2 * n * 4;
+        let tile = segments + m * 4;
+        let capacity = 4608 * k;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, tile + capacity + 256)?;
+        let stream = be.compute_stream();
+        // Every W6 code is 33 (+1). The product is -1, so rounding the bias to BF16 loses the result.
+        let mut packed = vec![0x11u8; n * k * 6 / 8];
+        for row in packed.chunks_exact_mut(k * 6 / 8) {
+            row[k / 2..].fill(0xaa);
+        }
+        ws.upload_slice(0, &vec![-1i8; m * k], stream)?;
+        ws.upload_slice(rows, &vec![1.0f32 / k as f32; m], stream)?;
+        ws.upload_slice(weight, &packed, stream)?;
+        ws.upload_slice(scales, &vec![0x38u8; n * k / 32], stream)?;
+        ws.upload_slice(channels, &vec![1.0f32; n], stream)?;
+        ws.upload_slice(bias, &vec![0.999f32; n], stream)?;
+        ws.upload_slice(gate, &vec![1.001f32; n], stream)?;
+        ws.upload_slice(gate + n * 4, &vec![-1.0f32; n], stream)?;
+        ws.upload_slice(segments, &(0..m as i32).map(|i| i % 2).collect::<Vec<_>>(), stream)?;
+        // The residual cancels the rounded product, but not the FP32 sum.
+        let adapter = bf16::from_f32(0.001);
+        for (start, bytes, mode) in [
+            (tile, capacity, EpilogueMode::None),
+            (tile, capacity - 1, EpilogueMode::AddBeforeRound),
+            (0, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::SegmentedGate),
+        ] {
+            let gated = mode == EpilogueMode::SegmentedGate;
+            ws.upload_slice(out, &vec![adapter; m * n], stream)?;
+            ws.upload_slice(tile + bytes, &[0x5au8; 16], stream)?;
+            unsafe {
+                dinkster_kernels::dk_grouped_int8_mma(
+                    ws.ptr_offset(0).cast(), ws.ptr_offset(rows).cast(), ws.ptr_offset(weight).cast(),
+                    ws.ptr_offset(scales).cast(), ws.ptr_offset(channels).cast(), std::ptr::null(),
+                    ws.ptr_offset(bias).cast(), ws.ptr_offset(out),
+                    if gated { ws.ptr_offset(gate).cast() } else { std::ptr::null() },
+                    if gated { ws.ptr_offset(segments).cast() } else { std::ptr::null() },
+                    ws.ptr_offset(out), DType::BF16.gemm_code(), m as i64, n as i64, k as i64,
+                    32, 6, mode as i32, ws.ptr_offset(start).cast(), bytes, stream,
+                )?;
+            }
+            be.sync_compute()?;
+            assert_eq!(ws.download_vec::<u8>(tile + bytes, 16)?, [0x5a; 16]);
+            for (i, row) in ws.download_vec::<bf16>(out, m * n)?.chunks_exact(n).enumerate() {
+                let expected = match mode {
+                    EpilogueMode::None => bf16::from_f32(0.999 - 1.0),
+                    EpilogueMode::AddBeforeRound => bf16::from_f32((0.999 - 1.0) + adapter.to_f32()),
+                    EpilogueMode::SegmentedGate if i % 2 == 0 => bf16::ZERO,
+                    EpilogueMode::SegmentedGate => bf16::from_f32(2.0 * adapter.to_f32()),
+                    _ => unreachable!(),
+                };
+                assert!(row.iter().all(|&v| v == expected));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fp8_column_tiles_leave_the_next_activation_intact() -> Result<()> {
