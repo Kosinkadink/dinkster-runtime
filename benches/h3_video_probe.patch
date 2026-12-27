@@ -1,5 +1,5 @@
 diff --git a/crates/dinkster-models/src/minimax_video_vae.rs b/crates/dinkster-models/src/minimax_video_vae.rs
-index b4d69a6..d0f56de 100644
+index b4d69a6..29d5760 100644
 --- a/crates/dinkster-models/src/minimax_video_vae.rs
 +++ b/crates/dinkster-models/src/minimax_video_vae.rs
 @@ -268,6 +268,9 @@ fn clip_tokens(image: bool, t: usize) -> usize {
@@ -31,15 +31,81 @@ index b4d69a6..d0f56de 100644
          {
              let up = pinned_upload.as_mut_slice();
              let put = |up: &mut [u8], abs_off: usize, src: &[u8]| {
-@@ -1250,6 +1256,7 @@ impl MiniMaxVideoVaeDecoder {
+@@ -1250,6 +1256,18 @@ impl MiniMaxVideoVaeDecoder {
          }
 
          let stream = backend.compute_stream();
++        let probe_ck = std::env::var_os("H3_PROBE_CK").is_some();
++        if probe_ck {
++            let need = dinkster_kernels::ck_int8_sdpa_scratch_bytes(
++                max_tile_batch, arch.heads, max_s_tok, arch.heads, max_s_tok, VIT_HEAD_DIM,
++            );
++            if is_image_vae || !needs_q_scratch || !dinkster_kernels::active_kernel_vtable().supports_ck_int8_sdpa
++                || need > off_qi8 - off_act || arch.dim != arch.heads * VIT_HEAD_DIM {
++                bail!("Unsupported H3 CK probe");
++            }
++            unsafe { dinkster_kernels::dk_prewarm_ck_int8() };
++        }
 +        let issue_us = start_probe.elapsed().as_micros();
          ws.copy_from_host_async(
              off_z_latent,
              &pinned_upload.as_slice()[..upload_blob_bytes],
-@@ -1595,7 +1602,9 @@ impl MiniMaxVideoVaeDecoder {
+@@ -1353,6 +1371,7 @@ impl MiniMaxVideoVaeDecoder {
+
+                 let graph_sig = (cur_ws_ptr as u64)
+                     .wrapping_mul(0x9e3779b97f4a7c15)
++                    ^ u64::from(probe_ck)
+                     ^ (b_tiles as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+                     ^ (s_tok as u64).wrapping_mul(0x94d049bb133111eb);
+
+@@ -1405,26 +1424,26 @@ impl MiniMaxVideoVaeDecoder {
+                         s_ptr,
+                     );
+
+-                    flash_attn_f16_checked(
+-                        q_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        k_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        v_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        attn_ptr,
+-                        b_tiles,
+-                        s_tok,
+-                        s_tok,
+-                        vit_heads,
+-                        vit_heads,
+-                        VIT_HEAD_DIM,
+-                        false,
+-                        s_ptr,
+-                    )?;
++                    if probe_ck {
++                        // Same stream: QKV projection has finished using the activation buffer.
++                        let stride = s_tok * vit_qkv_dim;
++                        dinkster_kernels::ck_int8_sdpa_strided(
++                            q_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                            k_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                            v_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                            attn_ptr, s_tok * vit_dim, vit_dim, VIT_HEAD_DIM,
++                            ws.ptr_offset(off_act).cast(), b_tiles, s_tok, s_tok,
++                            vit_heads, vit_heads, VIT_HEAD_DIM, 1, s_ptr,
++                        );
++                    } else {
++                        flash_attn_f16_checked(
++                            q_ptr, s_tok * vit_qkv_dim, vit_qkv_dim,
++                            k_ptr, s_tok * vit_qkv_dim, vit_qkv_dim,
++                            v_ptr, s_tok * vit_qkv_dim, vit_qkv_dim,
++                            attn_ptr, b_tiles, s_tok, s_tok, vit_heads, vit_heads,
++                            VIT_HEAD_DIM, false, s_ptr,
++                        )?;
++                    }
+
+                     exec_linear(
+                         be,
+@@ -1595,7 +1614,9 @@ impl MiniMaxVideoVaeDecoder {
          }
 
          // Wait once for the entire multi-chunk GPU submission before unparking or leaving idle.
@@ -49,7 +115,7 @@ index b4d69a6..d0f56de 100644
          let num_resident_blocks = streamer.num_resident();
 
          let total_out_bytes = total_out_elems * 4;
-@@ -1605,7 +1614,11 @@ impl MiniMaxVideoVaeDecoder {
+@@ -1605,7 +1626,11 @@ impl MiniMaxVideoVaeDecoder {
                  &pinned_out.as_slice()[..total_out_bytes],
              );
          }
