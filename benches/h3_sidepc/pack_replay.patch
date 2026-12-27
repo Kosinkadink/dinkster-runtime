@@ -1,0 +1,181 @@
+diff --git a/crates/dinkster-models/examples/pack_replay.rs b/crates/dinkster-models/examples/pack_replay.rs
+new file mode 100644
+index 0000000..3b6ede6
+--- /dev/null
++++ b/crates/dinkster-models/examples/pack_replay.rs
+@@ -0,0 +1,3 @@
++fn main() -> anyhow::Result<()> {
++    dinkster_models::qwen3_vl::pack_replay(std::path::Path::new(&std::env::args().nth(1).unwrap()))
++}
+diff --git a/crates/dinkster-models/src/qwen3_vl.rs b/crates/dinkster-models/src/qwen3_vl.rs
+index 11975f0..c055d7b 100644
+--- a/crates/dinkster-models/src/qwen3_vl.rs
++++ b/crates/dinkster-models/src/qwen3_vl.rs
+@@ -567,6 +567,45 @@ fn estimate_qwen_block_caps(st: &SafetensorsFile, arch: &QwenEncoderArch) -> Res
+     estimate_qwen_block_caps_sharded(st, arch, 1)
+ }
+
++pub fn pack_replay(path: &Path) -> Result<()> {
++    use dinkster_safetensors::PackClock;
++    use std::hash::{DefaultHasher, Hasher};
++    let st = SafetensorsFile::open(path)?;
++    let arch = QwenEncoderArch::detect(&st)?;
++    let caps = estimate_qwen_block_caps(&st, &arch)?;
++    assert_eq!(caps.len(), 50);
++    let mut dst = vec![0_u8; *caps.iter().max().unwrap()];
++    std::hint::black_box(&mut dst).fill(0);
++    let touch = std::env::var_os("TOUCH").is_some();
++    let _ = rayon::current_num_threads();
++    for i in 0..caps.len() {
++        if touch {
++            let t = PackClock::now();
++            let mut bytes = 0;
++            for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
++                         "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
++                let scale = st.bytes(&format!("{}layers.{i}.{name}.weight_scale", arch.key_prefix))?;
++                bytes += scale.len();
++                for value in scale.iter().step_by(4096).chain(scale.last()) {
++                    std::hint::black_box(*value);
++                }
++            }
++            PackClock::end(Some(t), "touch", bytes);
++        }
++        let t = PackClock::now();
++        let mut writer = dinkster_nn::SliceBlobWriter::new(&mut dst);
++        writer.reads_from(st.mapped_addresses(), st.fast_storage() == Some(true));
++        std::hint::black_box(pack_qwen_block(&st, &arch, i, &mut writer)?);
++        let n = writer.len();
++        drop(writer);
++        PackClock::end(Some(t), "block", n);
++        let mut hash = DefaultHasher::new();
++        hash.write(&dst[..n]);
++        eprintln!("{i},{n},{}", hash.finish());
++    }
++    Ok(())
++}
++
+ /// Tokens a linear layer of a pass with FP32 activations reads at once.
+ const F32_TOKEN_CHUNK: usize = 256;
+
+diff --git a/crates/dinkster-nn/src/lib.rs b/crates/dinkster-nn/src/lib.rs
+index b01067b..94ee1ec 100644
+--- a/crates/dinkster-nn/src/lib.rs
++++ b/crates/dinkster-nn/src/lib.rs
+@@ -541,7 +541,7 @@ impl<'a> SliceBlobWriter<'a> {
+     /// With `read_again`, the file is one to read again instead of keeping its bytes on
+     /// the host (`shared_host::is_read_again`), and what is pushed from it is recorded as
+     /// the file's.
+-    pub(crate) fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
++    pub fn reads_from(&mut self, mapped: std::ops::Range<usize>, read_again: bool) {
+         if read_again {
+             self.trace.file = dinkster_safetensors::FileCachePages::at(mapped.start);
+         }
+@@ -824,7 +824,10 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
+         if self.part.is_none() {
+             let (off, dst) = self.alloc_aligned_slice(len);
+             if !dst.is_empty() {
+-                dst.copy_from_slice(make()?.as_ref());
++                let made = make()?;
++                let copy = dinkster_safetensors::PackClock::start();
++                dst.copy_from_slice(made.as_ref());
++                dinkster_safetensors::PackClock::end(copy, "copy_single", len);
+             }
+             return Ok(off);
+         }
+@@ -3872,7 +3875,9 @@ fn pack_combined_linear_pieces<S: BlobSink>(
+                     let (out_n, _) = st.linear_logical_shape(p)?;
+                     let raw_bs = st.bytes(&format!("{p}.weight_scale"))?;
+                     let unsw = unswizzle_nvfp4_block_scales(raw_bs, out_n, k_blks);
++                    let copy = dinkster_safetensors::PackClock::start();
+                     par_copy_bytes(&mut dst_sf[cur_row * k_blks..(cur_row + out_n) * k_blks], &unsw);
++                    dinkster_safetensors::PackClock::end(copy, "copy_joined", unsw.len());
+                     cur_row += out_n;
+                 }
+                 Ok(())
+diff --git a/crates/dinkster-safetensors/src/lib.rs b/crates/dinkster-safetensors/src/lib.rs
+index 305bd42..aa301d9 100644
+--- a/crates/dinkster-safetensors/src/lib.rs
++++ b/crates/dinkster-safetensors/src/lib.rs
+@@ -1749,11 +1749,47 @@ impl LoraArchive {
+     }
+ }
+
++// Linux x86_64 only. Process rusage includes Rayon workers. Leaf intervals
++// are serial on the caller; never add their CPU time to elapsed time.
++pub struct PackClock(std::time::Instant, [i64; 18]);
++
++impl PackClock {
++    fn usage() -> [i64; 18] {
++        unsafe extern "C" { fn getrusage(who: i32, usage: *mut i64) -> i32; }
++        let mut r = [0; 18];
++        assert_eq!(unsafe { getrusage(0, r.as_mut_ptr()) }, 0);
++        r
++    }
++
++    pub fn start() -> Option<Self> {
++        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        PROFILE.get_or_init(|| std::env::var_os("PROFILE").is_some()).then(Self::now)
++    }
++
++    pub fn now() -> Self {
++        let r = Self::usage();
++        Self(std::time::Instant::now(), r)
++    }
++
++    pub fn end(clock: Option<Self>, name: &str, bytes: usize) {
++        if let Some(Self(t, r)) = clock {
++            let ns = t.elapsed().as_nanos();
++            let s = Self::usage();
++            let d = |i: usize| s[i] - r[i];
++            println!("{name},{bytes},{ns},{},{},{},{},{},{},{}", d(0)*1000000+d(1),
++                d(2)*1000000+d(3), d(8), d(9), d(11)*512, d(16), d(17));
++        }
++    }
++}
++
+ /// Unswizzles cuBLAS `SWIZZLE_32_4_4` (`to_blocked`) block scales `[RoundUp(N, 128), RoundUp(K_blocks, 4)]`
+ /// back to dense row-major `[N, K_blocks]` (`1 byte` `UE4M3` per 16 weights).
+ pub fn unswizzle_nvfp4_block_scales(blocked: &[u8], num_rows: usize, num_cols: usize) -> Vec<u8> {
+     let n_col_blocks = (num_cols + 3) / 4;
++    let alloc = PackClock::start();
+     let mut out = vec![0u8; num_rows * num_cols];
++    PackClock::end(alloc, "alloc", out.len());
++    let layout = PackClock::start();
+     out.par_chunks_mut(num_cols)
+         .enumerate()
+         .for_each(|(r, dst_row)| {
+@@ -1768,6 +1804,7 @@ pub fn unswizzle_nvfp4_block_scales(blocked: &[u8], num_rows: usize, num_cols: u
+                 dst_row[c] = blocked[sw_off];
+             }
+         });
++    PackClock::end(layout, "layout", out.len());
+     out
+ }
+
+@@ -1800,12 +1837,17 @@ pub fn swap_nibbles_into(src: &[u8], dst: &mut [u8]) {
+     assert_eq!(src.len(), dst.len());
+     // Bytes of a weight file that are not in memory yet are read straight from the disk into
+     // `dst` and swapped there.
+-    if read_mapped_bytes_direct(dst, src) {
++    let read = PackClock::start();
++    let direct = read_mapped_bytes_direct(dst, src);
++    PackClock::end(read, if direct { "read" } else { "miss" }, src.len());
++    let swap = PackClock::start();
++    if direct {
+         dst.par_chunks_mut(262144).for_each(|d| {
+             for b in d.iter_mut() {
+                 *b = (*b << 4) | (*b >> 4);
+             }
+         });
++        PackClock::end(swap, "swap", src.len());
+         return;
+     }
+     if src.len() >= (512 << 10) {
+@@ -1821,6 +1863,7 @@ pub fn swap_nibbles_into(src: &[u8], dst: &mut [u8]) {
+             *o = (b << 4) | (b >> 4);
+         }
+     }
++    PackClock::end(swap, "mapped_swap", src.len());
+ }
+
+ pub struct RawSafetensorEntry<'a> {
