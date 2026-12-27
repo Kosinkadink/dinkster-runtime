@@ -176,15 +176,19 @@ pub enum ShareRounding {
     /// No sequence split runs.
     Refused,
     /// A head split runs on request and reports `ROUNDS_BY_SHARE`; Ring does not run.
-    /// Decoded samples of the model show its head split as far from the full precision
-    /// checkpoint as one device is.
     HeadSplitReported,
 }
 
 impl ShareRounding {
-    /// What the checkpoint `st` of `family` gets. A head split runs for the models with
-    /// decoded samples of it: Qwen-Image and the 14B text-to-video Wan
-    /// (comfy-vibe-station#2374, comment 8114270433).
+    /// What the checkpoint `st` of `family` gets. A head split runs for Qwen-Image and
+    /// for the 14B text-to-video Wan network.
+    ///
+    /// The evidence is decoded 20-step samples of Qwen-Image and of Wan 2.1 T2V 14B, one
+    /// prompt and seed each, whose head split is as far from the full precision
+    /// checkpoint as FP8 on one device is (comfy-vibe-station#2374, comment 8114270433).
+    /// Wan 2.2's 14B text-to-video checkpoints hold the same tensors, so they are
+    /// eligible by their architecture; no sample of them was decoded and nothing is
+    /// claimed of their quality. Ring and every other model have no such sample.
     pub fn of(st: &SafetensorsFile, family: DiffusionFamilyKind) -> Result<Option<Self>> {
         if !dinkster_nn::rounds_activations_by_call(st)? {
             return Ok(None);
