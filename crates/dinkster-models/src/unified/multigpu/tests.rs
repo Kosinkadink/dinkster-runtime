@@ -101,24 +101,23 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
 
-    // A checkpoint whose ranks would each round on a scale of their own says so of the
-    // sequence split that runs, beside what limits it, and of no other split.
+    // A checkpoint whose ranks would each round on a scale of their own gets no sequence
+    // split, whatever the devices: a preference runs what the sample otherwise would and
+    // says why, and a requirement fails. Its other splits are as any checkpoint's.
     let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
+    let rounds = "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
+                  which a sequence split would change";
     assert_eq!(
-        chosen(&rounding("sequence", 1.0), 2, all).2,
-        "the checkpoint's FP8 layers round activations by the tokens each GPU holds, \
-         so the output can differ from the one-GPU output"
+        chosen(&rounding("sequence", 1.0), 2, all),
+        ("single", 1, format!("{rounds}; each step needs one prediction"))
     );
-    assert_eq!(chosen(&rounding("ring", 1.0), 3, all), ("ring", 3, ROUNDS_BY_SHARE.into()));
-    assert_eq!(
-        chosen(&rounding("sequence", 1.0), 3, all).2,
-        format!("56 attention heads do not divide among 3 GPUs; {ROUNDS_BY_SHARE}")
-    );
-    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
     assert_eq!(
         chosen(&rounding("ring", 2.0), 4, unlinked),
-        ("guidance", 2, "GPU 1 has no usable direct link to the GPUs before it; split CFG uses two GPUs".into())
+        ("guidance", 2, format!("{rounds}; split CFG uses two GPUs"))
     );
+    let required = select_ranks(&rounding("require:sequence", 1.0), 2, None, all).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy sequence: {rounds}"));
+    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
     assert_eq!(

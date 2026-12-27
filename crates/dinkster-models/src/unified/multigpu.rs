@@ -156,8 +156,8 @@ pub struct RankRequest<'a> {
     pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
-    /// The ranks of a sequence split round by the rows each holds
-    /// (`dinkster_nn::rounds_activations_by_call`).
+    /// The ranks of a sequence split would round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
     pub rounds_by_share: bool,
     pub steps: usize,
     pub cfg: f32,
@@ -180,6 +180,9 @@ pub enum RankReason {
     NoWindows,
     Controls,
     NoSequenceSplit,
+    /// The checkpoint's layers round by the rows of a call, so ranks that each hold a
+    /// share of the tokens would not compute what one device computes.
+    RoundsByShare,
     PeerAccess { rank: usize },
     Heads { heads: usize, ranks: usize },
     Budget { rank: usize },
@@ -213,6 +216,11 @@ impl std::fmt::Display for RankReason {
             Self::NoWindows => write!(f, "no context windows are set"),
             Self::Controls => write!(f, "sequence splitting does not support control latents"),
             Self::NoSequenceSplit => write!(f, "this model has no sequence split"),
+            Self::RoundsByShare => write!(
+                f,
+                "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
+                 which a sequence split would change"
+            ),
             Self::PeerAccess { rank } => {
                 write!(f, "GPU {rank} has no usable direct link to the GPUs before it")
             }
@@ -247,16 +255,7 @@ pub struct RankSelection {
     pub declined: Option<RankReason>,
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
-    /// The sequence split that runs is not held to the one-device sample: its ranks
-    /// round by the rows each holds.
-    pub rounds_by_share: bool,
 }
-
-/// What a sample reports of a sequence split whose ranks round by the rows each holds.
-/// A device that multiplies FP8 layers at full precision does not, so the output is said
-/// to be able to differ, as it does wherever a rank multiplies them as FP8.
-pub const ROUNDS_BY_SHARE: &str = "the checkpoint's FP8 layers round activations by the tokens \
-    each GPU holds, so the output can differ from the one-GPU output";
 
 impl RankSelection {
     pub fn ranks(&self) -> usize {
@@ -272,8 +271,7 @@ impl RankSelection {
         }
     }
 
-    /// Empty when the requested split runs on every offered device as one device would
-    /// run the sample.
+    /// Empty when the requested split runs on every offered device.
     pub fn reason(&self) -> String {
         self.reason_naming(|place| place)
     }
@@ -282,9 +280,8 @@ impl RankSelection {
     pub fn reason_naming(&self, name: impl Fn(usize) -> usize) -> String {
         // One cause can both decline the request and limit what runs in its place.
         let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
-        let mut parts: Vec<_> =
+        let parts: Vec<_> =
             self.declined.iter().chain(&limit).map(|r| r.naming(&name).to_string()).collect();
-        parts.extend(self.rounds_by_share.then(|| ROUNDS_BY_SHARE.to_string()));
         parts.join("; ")
     }
 }
@@ -400,6 +397,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     ) -> std::result::Result<(Vec<usize>, Option<RankReason>), RankReason> {
         use RankReason as Reason;
         let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
+        if request.rounds_by_share {
+            return Err(Reason::RoundsByShare);
+        }
         if request.windows.is_some() {
             return Err(Reason::WindowsFirst);
         }
@@ -512,15 +512,13 @@ fn choose_split(
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
         mode @ MultiGpuDiffusionMode::Blocks => match offer.blocks(request, offered)? {
             Ok((devices, limit)) => {
-                let rounds_by_share = false;
-                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share })
+                return Ok(RankSelection { mode, devices, declined: None, limit })
             }
             Err(reason) => Some(reason),
         },
         mode => match offer.sequence(request, offered) {
             Ok((devices, limit)) => {
-                let rounds_by_share = request.rounds_by_share;
-                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share })
+                return Ok(RankSelection { mode, devices, declined: None, limit })
             }
             Err(reason) => Some(reason),
         },
@@ -556,8 +554,7 @@ fn choose_split(
         None if wanted <= lanes => cause,
         None => offer.outside(),
     });
-    let mode = MultiGpuDiffusionMode::Auto;
-    Ok(RankSelection { mode, devices, declined, limit, rounds_by_share: false })
+    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -734,7 +731,7 @@ pub struct UniversalMultiGpuEngine {
     family_kind: DiffusionFamilyKind,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     sequence_heads: Option<usize>,
-    /// The ranks of a sequence split round by the rows each holds.
+    /// The ranks of a sequence split would round by the rows each holds.
     rounds_by_share: bool,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,

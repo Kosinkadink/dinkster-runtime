@@ -322,8 +322,8 @@ pub struct SamplingTraits {
     pub media: FamilyMediaDescriptor,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
-    /// The ranks of a sequence split round by the rows each holds, so the split is not
-    /// the one-device sample (`dinkster_nn::rounds_activations_by_call`).
+    /// The ranks of a sequence split would round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
     pub rounds_by_share: bool,
     /// The call attaches controls to the model.
     pub controlled: bool,
