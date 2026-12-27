@@ -26,9 +26,11 @@ rounding of INT8 attention: the bench records how near it is and fails only belo
 `RING_COSINE`, which catches a wrong exchange and is not a measure of quality.
 
 Without a direct link between the devices the required Ring calls pass keys and values
-through host memory, which the sampler's dispatch reason says and each record keeps as
-`through_host`; a head split is refused, and a refused call is recorded with its reason
-and is not a failure. A split says what it ran for a method named without a schedule
+through host memory, which the sampler's dispatch reason says with a warning that it is
+slow; each record keeps that as `through_host`, and a call that goes through host
+memory without the warning fails. A head split is refused there, and a refused call is
+recorded with its reason and is not a failure. On such a pair start with the smallest
+work, `--only flux1 --steps 2`, and read its step times before running a larger model. A split says what it ran for a method named without a schedule
 in the last dispatch reason of its call, which each record keeps as `named`: that the
 method ran, that exact attention replaced it and why, or how many calls did each. A
 Ring call that names the method and says none of these fails.
@@ -71,6 +73,7 @@ ROUNDS_BY_SHARE = "FP8 layers round activations by the tokens a GPU holds"
 # What the planner says of a split it does not offer the devices.
 NO_LINK = "has no usable direct link"
 THROUGH_HOST = "passes keys and values through host memory"
+WARNING = "Warning: this is slower than a direct link"
 # How a split begins what it says it ran for a method named without a schedule.
 NAMED = "ck_int8 attention "
 
@@ -289,6 +292,8 @@ def main() -> None:
                 said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
                 # A required Ring names the missing link too, and runs through host memory.
                 record["through_host"] = any(THROUGH_HOST in s for s in said)
+                if any(THROUGH_HOST in s and WARNING not in s for s in said):
+                    failures.append(f"{name}: {label} went through host memory without a warning")
                 said = [s for s in said if THROUGH_HOST not in s]
                 last = record["ran"][-1]["reason"] if record["ran"] else ""
                 record["named"] = [part for part in last.split("; ") if part.startswith(NAMED)]
