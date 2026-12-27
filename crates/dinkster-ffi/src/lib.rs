@@ -1956,10 +1956,8 @@ pub unsafe extern "C" fn dk_qwen3vl_mapped_vmm_bytes(h: &DkQwen3VlEncoderHandle)
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_diffusion_factor_owners(h: &mut DkDiffusionHandle, rank: usize) -> *mut DkWeightOwners {
-    match h.execution.resting().factor_owner(rank) {
-        Ok(owner) => Box::into_raw(Box::new(DkWeightOwners(
-            owner.iter().map(Arc::downgrade).collect(),
-        ))),
+    match h.execution.resting().factor_owners(rank) {
+        Ok(owners) => weight_owners(owners),
         Err(error) => {
             set_err(&error);
             std::ptr::null_mut()
