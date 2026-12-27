@@ -1305,10 +1305,10 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
     }
 
     /// The adapter factors this rank declares. A port states them in `ManagedResources`.
-    fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        match self.managed()?.adapter_factors() {
-            Declared::Present(owner) => owner,
-            Declared::Absent(_) => None,
+    fn factor_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        match self.managed().map(ManagedResources::adapter_factors) {
+            Some(Declared::Present(owners)) => owners,
+            _ => Vec::new(),
         }
     }
 

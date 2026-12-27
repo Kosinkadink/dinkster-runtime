@@ -872,7 +872,7 @@ impl ManagedResources for Port {
     fn host_weights(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>> {
         (self.declares.as_ref().unwrap().host_weights)(self)
     }
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn HostWeightOwner>>> {
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>> {
         Declared::Absent("this port loads no adapters")
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
@@ -1083,7 +1083,7 @@ fn a_loaded_model_has_to_hold_what_its_family_stated() {
     let owners = owning.host_weight_owners();
     let declared: Arc<dyn HostWeightOwner> = owning.declares.as_ref().unwrap().owner.clone();
     assert!(owners.len() == 1 && Arc::ptr_eq(&owners[0], &declared));
-    assert!(owning.factor_owner().is_none());
+    assert!(owning.factor_owners().is_empty());
     DiffusionModel::leave_workspace_idle(&mut owning);
     assert_eq!(owning.left_idle, 1);
 }

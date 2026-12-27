@@ -446,8 +446,8 @@ impl ManagedResources for Rank {
     fn host_weights(&self) -> Declared<HostWeights> {
         (self.states.unwrap())(self)
     }
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
-        Declared::Present(None)
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(Vec::new())
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
         Declared::Present(())
