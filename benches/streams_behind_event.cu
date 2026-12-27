@@ -16,6 +16,8 @@
 //                   20 ms after they queued their work.
 //   --other-device  the other streams and their memory are on device 1, the waiting
 //                   stream on device 0.
+//   --waiting-runs  implies --others-wait. The waiting stream's event happens with the
+//                   others', and its work is a kernel that runs until the turn ends.
 //
 // Measured on one RTX 4070 Ti, driver 595.99.02, CUDA 13.2, Linux 7.0, with 1 MiB and
 // 12 streams unless said otherwise. "The nth" is the nth stream to queue after the
@@ -35,20 +37,25 @@
 //   to-host to-host, from-host from-host   the 4th and the 8th, also at 9216 B
 //   to-host from-host, and kernel with to-host or from-host either way   none
 //
+// With --waiting-runs, the waiting stream's work being a kernel that has started:
+//   kernel with kernel, device, to-host or from-host   none, also with 8 and 9 streams
+//
 // So work that waits for another stream's event goes through queues that every stream
 // of the device shares: eight for kernels and copies within the device, four for
 // copies to host memory and four for copies from it. A stream takes the next queue in
 // turn and keeps it while it has work there, and work that waits holds back all work
-// behind it in its queue, whichever stream that is from. A copy to or from host memory
-// is held back there even when it waits for no event itself. --other-device has not
-// been run: whether two devices share the queues is not measured.
+// behind it in its queue, whichever stream that is from. A kernel that has started
+// holds nothing back. A copy to or from host memory is held back even when it waits
+// for no event itself. --other-device has not been run: whether two devices share the
+// queues is not measured.
 //
 // The ranks of a Ring queue each step's transfer of keys and values behind an event,
 // and the meeting kernel after it behind another. Ranks that share a device and queue
 // their pass ahead can therefore stop each other: a later step's transfer, which waits
 // for a meeting, holds back a peer's transfer for the current step, which that meeting
-// waits for. Ranks that pass keys and values through host memory wait on the host for
-// each meeting before they queue what follows it (`Usp2dAttentionContext::met`).
+// waits for. Ranks that share a device, and ranks that pass keys and values through
+// host memory, wait on the host for each meeting before they queue what follows it
+// (`Usp2dAttentionContext::met`).
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
@@ -107,9 +114,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> names;
     bool other_device = false;
     bool others_wait = false;
+    bool waiting_runs = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--other-device") other_device = true;
         else if (std::string(argv[i]) == "--others-wait") others_wait = true;
+        else if (std::string(argv[i]) == "--waiting-runs") others_wait = waiting_runs = true;
         else names.push_back(argv[i]);
     }
     if (names.size() < 2) {
@@ -181,16 +190,24 @@ int main(int argc, char** argv) {
     for (int turn = 0; turn < streams; ++turn) {
         OK(cudaSetDevice(0));
         *flag = 0;
-        spin<<<1, 1, 0, gate_stream>>>(flag);
-        OK(cudaGetLastError());
-        OK(cudaEventRecord(gate, gate_stream));
-        OK(cudaStreamWaitEvent(waits[turn].stream, gate, 0));
-        queue_copy(waits[turn], waiting, bytes);
         if (others_wait) {
             *early_flag = 0;
             spin<<<1, 1, 0, early_stream>>>(early_flag);
             OK(cudaGetLastError());
             OK(cudaEventRecord(early, early_stream));
+        }
+        if (waiting_runs) {
+            // The waiting stream's event happens with the others', and its work is a
+            // kernel that then runs until the end of the turn.
+            OK(cudaStreamWaitEvent(waits[turn].stream, early, 0));
+            spin<<<1, 1, 0, waits[turn].stream>>>(flag);
+            OK(cudaGetLastError());
+        } else {
+            spin<<<1, 1, 0, gate_stream>>>(flag);
+            OK(cudaGetLastError());
+            OK(cudaEventRecord(gate, gate_stream));
+            OK(cudaStreamWaitEvent(waits[turn].stream, gate, 0));
+            queue_copy(waits[turn], waiting, bytes);
         }
         for (int i = 0; i < streams; ++i) {
             if (i == turn) continue;
