@@ -21,6 +21,7 @@ use dinkster_models::{
         QWEN_IMAGE_LATENT_STD,
     },
     qwen_image_text::{QwenImageTextEncoder, QwenImageTokenizer, QWEN_IMAGE_TEXT_WIDTH},
+    text_encoder_group::EncoderMethod,
     unified::{
         ConditioningBuffer, DiffusionConditioning, DiffusionFamilyKind, DiffusionTensorShape,
         SamplingStrategy,
@@ -30,7 +31,7 @@ use dinkster_samplers::{
     torch_cpu_rng::prepare_multistream_seed_noise_f32, CFGGuider,
     SamplerKind,
 };
-use std::ffi::c_char;
+use std::ffi::{c_char, CString};
 use std::sync::Arc;
 
 fn status(result: Result<()>) -> i32 {
@@ -241,18 +242,39 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
 
 pub struct DkQwenImageTextEncoderHandle {
     tokenizer: QwenImageTokenizer,
+    /// What the model runs as (`dk_qwen_image_text_encoder_dispatch`).
+    dispatch: CString,
     pub(crate) execution: Execution<QwenImageTextEncoder>,
 }
 
 pub(crate) fn load_qwen_image_text_encoder(
-    backend: &Arc<CudaBackend>,
+    backends: &[Arc<CudaBackend>],
+    method: EncoderMethod,
     checkpoint: &str,
     keep: Keep,
 ) -> Result<DkQwenImageTextEncoderHandle> {
-    Ok(DkQwenImageTextEncoderHandle {
-        tokenizer: QwenImageTokenizer::auto_discover()?,
-        execution: keep.hold(QwenImageTextEncoder::load(backend, checkpoint)?),
-    })
+    let tokenizer = QwenImageTokenizer::auto_discover()?;
+    let encoder = QwenImageTextEncoder::load_on(backends, method, checkpoint)?;
+    let dispatch = crate::text_encoder::dispatch_json(&encoder.dispatch())?;
+    Ok(DkQwenImageTextEncoderHandle { tokenizer, dispatch, execution: keep.hold(encoder) })
+}
+
+/// What the model runs as, as `dk_qwen3vl_encoder_dispatch` gives it for its encoder.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_text_encoder_dispatch(
+    h: *const DkQwenImageTextEncoderHandle,
+) -> *const c_char {
+    h.as_ref().map_or(std::ptr::null(), |handle| handle.dispatch.as_ptr())
+}
+
+/// `dk_qwen3vl_mapped_bytes_by_device` for the model.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_text_encoder_mapped_bytes_by_device(
+    h: &DkQwenImageTextEncoderHandle,
+    out: *mut usize,
+    room: usize,
+) -> usize {
+    crate::text_encoder::write_parts(&h.execution.at_rest().mapped_bytes_by_part(), out, room)
 }
 
 #[no_mangle]
