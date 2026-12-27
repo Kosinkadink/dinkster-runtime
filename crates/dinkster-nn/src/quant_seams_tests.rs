@@ -196,6 +196,49 @@ fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
 }
 
 #[test]
+fn tela_fused_shards_take_their_own_queries_keys_and_values() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_fused_{}.safetensors", std::process::id()));
+    let mut codes = [0u8; 8 * 32];
+    let mut up = [bf16::ZERO; 8 * 8];
+    let mut down = [bf16::ZERO; 8 * 64];
+    down[0] = bf16::ONE;
+    for i in 0..8 {
+        codes[i * 32] = i as u8;
+        up[i * 8] = bf16::from_f32(i as f32);
+    }
+    let scales = [1., 2., 3., 4., 5., 6., 7., 8.].map(half::f16::from_f32);
+    write_safetensors(&path, &[
+        ("a.qkv.q_weight", "U8", &[8, 32], &codes),
+        ("a.qkv.w_scale", "F16", &[8, 1], bytemuck::cast_slice(&scales)),
+        ("a.qkv.smooth_scale", "BF16", &[64], bytemuck::cast_slice(&[bf16::ONE; 64])),
+        ("a.qkv.lora_down", "BF16", &[8, 64], bytemuck::cast_slice(&down)),
+        ("a.qkv.lora_up", "BF16", &[8, 8], bytemuck::cast_slice(&up)),
+        ("a.o.weight", "BF16", &[64, 4], &[0; 512]),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let group = ProjectionGroup::resolve(&st, "a", "qkv", &["q", "k", "v"], "o", 64).unwrap();
+    let mut x = [bf16::ZERO; 64];
+    x[0] = bf16::from_f32(8.);
+    // Channel i contributes i*(i+1) from the Walsh impulse and 8*i from the correction.
+    for (rank, expected) in [[0., 10., 52., 90.], [22., 36., 70., 112.]].into_iter().enumerate() {
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = group.pack(&st, DType::BF16, TpShardConfig::new(rank, 2).unwrap(), &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        assert_eq!(blob.len(), group.estimated_bytes(&st, DType::BF16, 2).unwrap());
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 64), expected);
+    }
+    drop(st);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn test_mxfp8_fp8svd_gguf_and_mixed_siblings_gpu_parity() {
     let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {

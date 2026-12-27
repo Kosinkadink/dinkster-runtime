@@ -2996,7 +2996,7 @@ fn pack_linear_pieces(
 
     match st.module_quant_spec(prefix)? {
         QuantSpec::TelaW4A8 { .. } => tela::pack(
-            st, prefix, 0..out_features, 0..in_features,
+            st, prefix, &[0..out_features], 0..in_features,
             lora_pair.as_ref().zip(lora.map(|(archive, _)| archive.strength())), builder,
         ),
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
@@ -4205,7 +4205,7 @@ fn pack_combined_linears_col_sharded_pieces(
                 }
                 let width = n / world_size;
                 let start = builder.next_offset();
-                let spec = tela::pack(st, p, rank * width..(rank + 1) * width, 0..k, None, builder)?;
+                let spec = tela::pack(st, p, &[rank * width..(rank + 1) * width], 0..k, None, builder)?;
                 if prefixes.len() == 1 {
                     return Ok(spec);
                 }
@@ -4565,7 +4565,7 @@ fn pack_linear_row_sharded_pieces(
 
     match st.module_quant_spec(prefix)? {
         QuantSpec::TelaW4A8 { .. } => tela::pack(
-            st, prefix, 0..out_features, k_start..k_start + local_k, None, builder,
+            st, prefix, &[0..out_features], k_start..k_start + local_k, None, builder,
         ),
         QuantSpec::NvFp4 { full_precision_mm } => {
             if local_k % 64 != 0 {

@@ -965,6 +965,10 @@ impl SafetensorsFile {
             .collect())
     }
 
+    pub fn has_linear(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.weight")) || self.contains(&format!("{prefix}.q_weight"))
+    }
+
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
         let w_key = format!("{prefix}.weight");
         if let Some(q) = self.tensors.get(&format!("{prefix}.q_weight")) {

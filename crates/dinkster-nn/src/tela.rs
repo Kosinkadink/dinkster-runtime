@@ -15,7 +15,7 @@ pub(super) fn tile_rows(k: usize, group: usize, rank: usize) -> Result<usize> {
 pub(super) fn pack(
     st: &SafetensorsFile,
     prefix: &str,
-    rows: Range<usize>,
+    rows: &[Range<usize>],
     cols: Range<usize>,
     adapter: Option<(&LoraPair<'_>, f32)>,
     builder: &mut impl BlobSink,
@@ -23,7 +23,7 @@ pub(super) fn pack(
     let QuantSpec::TelaW4A8 { group_size, rank } = st.module_quant_spec(prefix)? else {
         bail!("Expected a Tela W4A8 projection at {prefix}");
     };
-    let (n, k) = (rows.len(), cols.len());
+    let (n, k) = (rows.iter().map(Range::len).sum::<usize>(), cols.len());
     let width = st.meta(&format!("{prefix}.smooth_scale"))?.shape[0];
     if cols.start % group_size != 0 || k % group_size != 0 {
         bail!("Tela shard at {prefix} splits a Walsh group of {group_size} inputs");
@@ -32,10 +32,17 @@ pub(super) fn pack(
     let mut matrix = |suffix: &str, divisor: usize| -> Result<usize> {
         let src = bytes(suffix)?;
         let stride = width / divisor;
-        let src = &src[rows.start * stride..rows.end * stride];
         if k == width {
-            return Ok(builder.push_aligned(src));
+            let pieces: Vec<_> = rows
+                .iter()
+                .map(|r| &src[r.start * stride..r.end * stride])
+                .collect();
+            return Ok(builder.push_joined(n * stride, &pieces));
         }
+        let [r] = rows else {
+            bail!("Cannot split both dimensions of {prefix}")
+        };
+        let src = &src[r.start * stride..r.end * stride];
         builder.push_filled(n * (k / divisor), |dst| {
             for (from, to) in src
                 .chunks_exact(stride)
@@ -50,7 +57,7 @@ pub(super) fn pack(
     let scales_off = matrix("w_scale", group_size / 2)?;
     let smooth = &bytes("smooth_scale")?[cols.start * 2..cols.end * 2];
     let smooth_off = Some(builder.push_aligned(smooth));
-    let up = &bytes("lora_up")?[rows.start * rank * 2..rows.end * rank * 2];
+    let up = bytes("lora_up")?;
     let (extra, up_bf16_off) = if let Some((pair, strength)) = adapter {
         if pair.in_features != k || pair.out_features != n {
             bail!("Incompatible Tela adapter at {prefix}");
@@ -64,7 +71,11 @@ pub(super) fn pack(
         }
         (Some((a, strength)), builder.push_aligned(&joined))
     } else {
-        (None, builder.push_aligned(up))
+        let pieces: Vec<_> = rows
+            .iter()
+            .map(|r| &up[r.start * rank * 2..r.end * rank * 2])
+            .collect();
+        (None, builder.push_joined(n * rank * 2, &pieces))
     };
     let rank = rank + adapter.map_or(0, |(pair, _)| pair.rank);
     // Capacity probes and windows outside the correction need no factor reads.
@@ -99,7 +110,16 @@ pub(super) fn pack(
     let bias = format!("{prefix}.bias");
     let bias_off = if cols.start == 0 && st.contains(&bias) {
         let values = st.read_f32_vec(&bias)?;
-        Some(builder.push_pod(values.get(rows).context("Invalid Tela bias length")?))
+        let pieces = rows
+            .iter()
+            .map(|r| {
+                values
+                    .get(r.clone())
+                    .map(bytemuck::cast_slice)
+                    .context("Invalid Tela bias length")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Some(builder.push_joined(n * 4, &pieces))
     } else {
         None
     };
