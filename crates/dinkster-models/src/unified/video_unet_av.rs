@@ -45,12 +45,94 @@ enum WanLoadedSlot {
     },
 }
 
+/// `x_host`, a latent of `channels` channels, with the channels `runner` joins to it at
+/// the step `step` names. A prompt that runs alone as the unconditional one takes the
+/// strengths of the second lane.
+#[allow(clippy::too_many_arguments)]
+fn joined_latent(
+    runner: &WanStructuralConcatRunner,
+    x_host: &[f32],
+    b_lanes: usize,
+    channels: usize,
+    shape: DiffusionTensorShape,
+    percent: f32,
+    step_ss: &ActiveStepState,
+    uncond_lane: bool,
+) -> Result<Vec<f32>> {
+    if b_lanes == 1 && uncond_lane {
+        let default_t: Vec<usize>;
+        let ts: &[usize] = match step_ss.active_t_indices.as_deref() {
+            Some(s) if s.len() == shape.f => s,
+            _ => {
+                default_t = (0..shape.f).collect();
+                &default_t
+            }
+        };
+        let (lf2, bw, _) = runner.envelope.evaluate_step_grid(
+            percent,
+            2,
+            runner.latent_dims().0,
+            ts,
+            1,
+            None,
+        );
+        let mut tmp_r = runner.clone();
+        // Map uncond lane 1 frame multipliers onto lane 0 for single-lane uncond evaluation
+        let mut lkf = std::collections::BTreeMap::new();
+        for (fi, &g_t) in ts.iter().enumerate() {
+            lkf.insert(g_t as i32, lf2[shape.f + fi] * bw[0]);
+        }
+        tmp_r.envelope.strength = 1.0;
+        tmp_r.envelope.start_percent = 0.0;
+        tmp_r.envelope.end_percent = 1.0;
+        tmp_r.envelope.timestep_keyframes = None;
+        tmp_r.envelope.latent_keyframes =
+            Some(dinkster_nn::control_slots::ControlLatentKeyframeGroup {
+                index_strengths: lkf,
+                default_strength: 0.0,
+            });
+        tmp_r.concat_with_noisy_x(
+            x_host,
+            b_lanes,
+            channels,
+            shape.f,
+            shape.h,
+            shape.w,
+            percent,
+            step_ss.active_t_indices.as_deref(),
+            step_ss.y_norm,
+            step_ss.x_norm,
+        )
+    } else {
+        runner.concat_with_noisy_x(
+            x_host,
+            b_lanes,
+            channels,
+            shape.f,
+            shape.h,
+            shape.w,
+            percent,
+            step_ss.active_t_indices.as_deref(),
+            step_ss.y_norm,
+            step_ss.x_norm,
+        )
+    }
+}
+
+/// The controls that state an image for the video by joining channels to the latent every
+/// token reads: the first frame, the first and last, or the frames to keep. A sequence
+/// split runs with them, since they change nothing the ranks divide.
+const IMAGE_CONDITIONING: &[&str] =
+    &["structural_concat", "wan_structural_concat", "wan_i2v", "wan_flf2v", "wan_inpaint"];
+
 pub struct UnifiedWanModel {
     backend: Arc<CudaBackend>,
     pub engine: WanEngine,
     cond_cache: CondDeviceCache,
     host_io: ReusableHostIo,
     control_slots: Vec<WanLoadedSlot>,
+    /// The kind of an attached control that a sequence split does not run with.
+    stops_sequence_split: Option<String>,
     step_state: ActiveStepState,
 }
 
@@ -62,8 +144,24 @@ impl UnifiedWanModel {
             cond_cache: CondDeviceCache::default(),
             host_io: ReusableHostIo::default(),
             control_slots: Vec::new(),
+            stops_sequence_split: None,
             step_state: ActiveStepState::new(),
         }
+    }
+
+    /// The kind of control `spec` attaches to this model.
+    fn control_kind(&self, spec: &ControlSlotSpec) -> Result<String> {
+        let extra_ch = self.engine.in_dim().saturating_sub(self.engine.out_dim());
+        Ok(if let Some(ref k) = spec.kind_override {
+            k.to_ascii_lowercase()
+        } else if let Some(ref p) = spec.ckpt_path {
+            let st = SafetensorsFile::open(p)?;
+            detect_control_archive_kind(&st)?.as_str().to_string()
+        } else if self.engine.has_vace() && extra_ch == 0 {
+            "wan_vace".to_string()
+        } else {
+            "structural_concat".to_string()
+        })
     }
 }
 
@@ -138,12 +236,30 @@ impl UnifiedWanModel {
         if shape.b != 1 || cond.b_ctx > 1 {
             bail!("Wan sequence splitting runs one latent with one prompt at a time");
         }
-        if ranks.iter().any(|rank| !rank.control_slots.is_empty()) || cond.vace_context_f32.is_some()
-        {
-            bail!("Wan sequence splitting does not support controls");
+        if let Some(kind) = ranks.iter().find_map(|rank| rank.stops_sequence_split.as_ref()) {
+            bail!("Wan sequence splitting does not support the control {kind}");
+        }
+        if cond.vace_context_f32.is_some() {
+            bail!("Wan sequence splitting does not support VACE");
         }
         let (f, h, w) = (shape.f, shape.h, shape.w);
         let tokens = ranks[0].engine.sequence_tokens(f, h, w);
+        // An image for the video is channels joined to the latent, the same for every
+        // rank. The first rank's controls state them for this step.
+        let first = &*ranks[0];
+        let percent = first.step_state.effective_percent(DiffusionFamilyKind::Wan, timesteps);
+        let (mut joined, mut channels) = (None::<Vec<f32>>, shape.c);
+        for slot in &first.control_slots {
+            let WanLoadedSlot::StructuralConcat { runner, .. } = slot else { continue };
+            if channels < first.engine.in_dim() {
+                let x = joined.as_deref().unwrap_or(x_f32);
+                let uncond = cond.is_uncond_lane;
+                joined =
+                    Some(joined_latent(runner, x, 1, channels, shape, percent, &first.step_state, uncond)?);
+                channels += runner.extra_channels();
+            }
+        }
+        let x_f32 = joined.as_deref().unwrap_or(x_f32);
         let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedWanModel| {
             let x_dev = model.host_io.input(&model.backend, x_f32)?;
@@ -210,6 +326,10 @@ impl DiffusionModel for UnifiedWanModel {
         self.engine.sequence_heads()
     }
 
+    fn sequence_split_takes(&self, control: &ControlSlotSpec) -> bool {
+        self.control_kind(control).is_ok_and(|kind| IMAGE_CONDITIONING.contains(&kind.as_str()))
+    }
+
     fn sequence_velocity<'a>(
         &'a mut self,
         peers: &'a mut [&mut dyn DiffusionModel],
@@ -229,6 +349,10 @@ impl DiffusionModel for UnifiedWanModel {
         })?;
         let SequenceRanks { mut models, clique, config, .. } = group;
         Ok(Box::new(move |video, _audio, sigma, cond| {
+            // Wan reads how far a sample has come from the timestep, so the largest
+            // sigma of the schedule is not needed here.
+            let frames = Some(shape.f.max(1));
+            models[0].update_control_step(sigma, 1.0, None, frames, None, (0., 1.), (0., 1.))?;
             // The timestep `eval_velocity_host_f32` gives a Wan model.
             let timestep = if sigma <= 1.0001 { sigma * 1000.0 } else { sigma };
             let out =
@@ -317,16 +441,10 @@ impl DiffusionModel for UnifiedWanModel {
         let lat_dim = self.engine.out_dim();
         let extra_ch = self.engine.in_dim().saturating_sub(lat_dim);
         for spec in slots {
-            let kind_str = if let Some(ref k) = spec.kind_override {
-                k.to_ascii_lowercase()
-            } else if let Some(ref p) = spec.ckpt_path {
-                let st = SafetensorsFile::open(p)?;
-                detect_control_archive_kind(&st)?.as_str().to_string()
-            } else if self.engine.has_vace() && extra_ch == 0 {
-                "wan_vace".to_string()
-            } else {
-                "structural_concat".to_string()
-            };
+            let kind_str = self.control_kind(&spec)?;
+            if !IMAGE_CONDITIONING.contains(&kind_str.as_str()) {
+                self.stops_sequence_split.get_or_insert_with(|| kind_str.clone());
+            }
 
             match kind_str.as_str() {
                 "wan_uni3c" | "uni3c" => {
@@ -475,11 +593,7 @@ impl DiffusionModel for UnifiedWanModel {
                         concat_vmm: None,
                     });
                 }
-                "structural_concat"
-                | "wan_structural_concat"
-                | "wan_i2v"
-                | "wan_flf2v"
-                | "wan_inpaint" => {
+                kind if IMAGE_CONDITIONING.contains(&kind) => {
                     if extra_ch == 0 {
                         bail!("Wan model in_dim == out_dim (no structural_concat extra channels)");
                     }
@@ -713,6 +827,7 @@ impl DiffusionModel for UnifiedWanModel {
             self.engine.set_vace_schedule_tables(Vec::new());
         }
         self.control_slots.clear();
+        self.stops_sequence_split = None;
     }
     fn update_control_step(
         &mut self,
@@ -793,64 +908,16 @@ impl DiffusionModel for UnifiedWanModel {
                             eff_x_dtype,
                             b_lanes * eff_c * shape.f * shape.h * shape.w,
                         )?;
-                        let cat_f32 = if b_lanes == 1 && cond.is_uncond_lane {
-                            let default_t: Vec<usize>;
-                            let ts: &[usize] = match step_ss.active_t_indices.as_deref() {
-                                Some(s) if s.len() == shape.f => s,
-                                _ => {
-                                    default_t = (0..shape.f).collect();
-                                    &default_t
-                                }
-                            };
-                            let (lf2, bw, _) = runner.envelope.evaluate_step_grid(
-                                percent,
-                                2,
-                                runner.latent_dims().0,
-                                ts,
-                                1,
-                                None,
-                            );
-                            let mut tmp_r = runner.clone();
-                            // Map uncond lane 1 frame multipliers onto lane 0 for single-lane uncond evaluation
-                            let mut lkf = std::collections::BTreeMap::new();
-                            for (fi, &g_t) in ts.iter().enumerate() {
-                                lkf.insert(g_t as i32, lf2[shape.f + fi] * bw[0]);
-                            }
-                            tmp_r.envelope.strength = 1.0;
-                            tmp_r.envelope.start_percent = 0.0;
-                            tmp_r.envelope.end_percent = 1.0;
-                            tmp_r.envelope.timestep_keyframes = None;
-                            tmp_r.envelope.latent_keyframes =
-                                Some(dinkster_nn::control_slots::ControlLatentKeyframeGroup {
-                                    index_strengths: lkf,
-                                    default_strength: 0.0,
-                                });
-                            tmp_r.concat_with_noisy_x(
-                                &x_host,
-                                b_lanes,
-                                eff_c,
-                                shape.f,
-                                shape.h,
-                                shape.w,
-                                percent,
-                                step_ss.active_t_indices.as_deref(),
-                                step_ss.y_norm,
-                                step_ss.x_norm,
-                            )?
-                        } else {
-                            runner.concat_with_noisy_x(
-                                &x_host,
-                                b_lanes,
-                                eff_c,
-                                shape.f,
-                                shape.h,
-                                shape.w,
-                                percent,
-                                step_ss.active_t_indices.as_deref(),
-                                step_ss.y_norm,
-                                step_ss.x_norm,
-                            )?
-                        };
+                        let cat_f32 = joined_latent(
+                            runner,
+                            &x_host,
+                            b_lanes,
+                            eff_c,
+                            shape,
+                            percent,
+                            &step_ss,
+                            cond.is_uncond_lane,
+                        )?;
                         let cv =
                             concat_vmm.get_or_insert_with(|| ManagedWorkspace::new(&self.backend));
                         cv.fit((cat_f32.len() * 4).max(256))?;

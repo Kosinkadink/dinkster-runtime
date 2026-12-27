@@ -1115,6 +1115,9 @@ impl UniversalMultiGpuEngine {
         };
         let mut result = self.workgroup.with_active_ranks(granted, |ranks| {
             let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
+            // Only a control the model's sequence split does not run with stops one.
+            let stops = |control| !ranks[0].model.sequence_split_takes(control);
+            let request = RankRequest { controlled: controls.iter().any(stops), ..request };
             // The caller's grant already reflects each device's budget.
             let select = |linked: bool| {
                 select_ranks(&request, ranks.len(), None, |a, b| {

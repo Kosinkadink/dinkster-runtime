@@ -91,6 +91,15 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
     let split_frames = divided(&mut ranks[..2], config, &input, shapes[0], &frames, &cond)?;
     assert_eq!(split_frames, whole_frames, "A rank read another rank's timesteps");
 
+    // The planner refuses a count that does not divide the heads, and so do the ranks.
+    let config = Usp2dConfig::new(3, 1, false)?;
+    let refused = run(&mut ranks[..3], config, shapes[0]).unwrap_err();
+    assert!(refused.to_string().contains("2 attention heads do not divide among 3 ranks"));
+    // Five tokens leave the fourth rank none.
+    let short = DiffusionTensorShape::bcfhw(1, LATENT_CHANNELS, 1, 2, 10);
+    let refused = run(&mut ranks, Usp2dConfig::new(1, 4, false)?, short).unwrap_err();
+    assert!(refused.to_string().contains("5 tokens leave one of 4 ranks without a token"));
+
     // A rank that cannot run its part ends the pass for all of them with its own reason,
     // and the same ranks run the next pass.
     ranks[1].engine.set_pv_skip_eps(Some(0.01))?;

@@ -212,14 +212,6 @@ struct FluxSequence<'a> {
     fixed_clique: bool,
 }
 
-/// `FluxEngine::num_heads` of the checkpoint at `ckpt_path`, without loading it: the
-/// heads a sequence split divides among ranks. Every Flux variant has heads of 128.
-pub fn sequence_heads(ckpt_path: impl AsRef<Path>) -> Result<usize> {
-    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-    let pfx = detect_flux_prefix(&st)?;
-    Ok(st.meta(&format!("{pfx}img_in.weight"))?.shape[0] / 128)
-}
-
 fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
     for cand in ["model.diffusion_model.", "diffusion_model.", ""] {
         if st.contains(&format!("{cand}img_in.weight"))
@@ -764,8 +756,16 @@ impl FluxEngine {
     /// Host bytes of the checkpoint's packed weights with none on a device, the part of
     /// them in the double and single blocks, and the largest of those blocks.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Ok(Self::host_plan(path)?.0)
+    }
+
+    /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
+    /// from one opening of it: `host_weight_capacity` and `num_heads`, the heads a
+    /// sequence split divides among ranks. Every Flux variant has heads of 128.
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), usize)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_flux_prefix(&st)?;
+        let heads = st.meta(&format!("{pfx}img_in.weight"))?.shape[0] / 128;
         let no_block_mod = st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"))
             || st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight"));
         let yak_mlp = st.contains(&format!("{pfx}double_blocks.0.img_mlp.gate_proj.weight"));
@@ -773,7 +773,7 @@ impl FluxEngine {
         let caps = block_capacities(&st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
         let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
         let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
-        Ok((stem + total, streamed, largest))
+        Ok(((stem + total, streamed, largest), heads))
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {

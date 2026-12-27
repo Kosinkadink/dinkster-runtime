@@ -358,20 +358,17 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
 }
 
 fn sampling_devices(spec: RankSpec) -> Result<Planned> {
-    let mut sampled = Vec::new();
+    // What a rank maps does not depend on the schedule: rows computed for one stay on
+    // the host.
+    let (mut whole, mut sampled) = (0, Vec::new());
     for weights in &spec.weights {
-        sampled.extend(weights.sampling()?);
+        let (demand, traits) = weights.planned(None)?;
+        whole += demand.streamed + demand.factors;
+        sampled.extend(traits);
     }
     let (Some(traits), None) = (sampled.pop(), sampled.pop()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
-    // What a rank maps does not depend on the schedule: rows computed for one stay on
-    // the host.
-    let mut whole = 0;
-    for weights in &spec.weights {
-        let demand = weights.demand(None)?;
-        whole += demand.streamed + demand.factors;
-    }
     let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
     let shape = match spec.shapes.first().filter(positive).map(Vec::as_slice) {
         Some(&[b, c, h, w]) => DiffusionTensorShape::bchw(b, c, h, w),

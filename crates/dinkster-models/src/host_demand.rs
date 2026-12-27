@@ -185,7 +185,18 @@ impl WeightSpec {
     /// The host layout of the weights, and the rows they compute for a call that samples
     /// `schedule`.
     pub fn demand(&self, schedule: Option<SampleSchedule>) -> Result<HostDemand> {
-        Ok(match self {
+        Ok(self.planned(schedule)?.0)
+    }
+
+    /// `demand`, with the traits of the diffusion model the weights sample with, or
+    /// `None` for weights that do not sample. Both are read from one opening of the
+    /// checkpoint: Flux and Wan state the attention heads of their sequence splits there.
+    pub fn planned(
+        &self,
+        schedule: Option<SampleSchedule>,
+    ) -> Result<(HostDemand, Option<SamplingTraits>)> {
+        let mut sequence_heads = None;
+        let demand = match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
                 let mut demand = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
                 // The sampler copies the hint of every control once. A rank keeps the rows
@@ -237,7 +248,8 @@ impl WeightSpec {
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
             Self::Flux1Diffusion { path } => {
-                let (total, streamed, largest) = FluxEngine::host_weight_capacity(path)?;
+                let ((total, streamed, largest), heads) = FluxEngine::host_plan(path)?;
+                sequence_heads = Some(heads);
                 HostDemand {
                     total,
                     streamed,
@@ -254,14 +266,33 @@ impl WeightSpec {
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanDiffusion { path } => {
-                let (total, streamed, largest) = WanEngine::host_weight_capacity(path)?;
+                let ((total, streamed, largest), heads) = WanEngine::host_plan(path)?;
+                sequence_heads = heads;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanVideoDecoder { path, latent } => {
                 let (total, streamed, largest, transient) = WanVaeEngine::host_weight_capacity(path, *latent)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
-        })
+        };
+        let (family, media, controlled) = match self {
+            Self::H3Diffusion { controls, .. } => {
+                sequence_heads = Some(crate::minimax_h3::NUM_HEADS);
+                let media = FamilyMediaDescriptor::minimax_h3_av();
+                (DiffusionFamilyKind::MiniMaxH3, media, !controls.is_empty())
+            }
+            Self::Flux1Diffusion { .. } => {
+                (DiffusionFamilyKind::Flux1, FamilyMediaDescriptor::flux_mmdit(), false)
+            }
+            Self::QwenImageDiffusion { .. } => {
+                (DiffusionFamilyKind::QwenImage, FamilyMediaDescriptor::qwen_image_mmdit(), false)
+            }
+            Self::WanDiffusion { .. } => {
+                (DiffusionFamilyKind::Wan, FamilyMediaDescriptor::wan_video_dit(), false)
+            }
+            _ => return Ok((demand, None)),
+        };
+        Ok((demand, Some(SamplingTraits { family, media, sequence_heads, controlled })))
     }
 }
 
@@ -273,42 +304,6 @@ pub struct SamplingTraits {
     pub sequence_heads: Option<usize>,
     /// The call attaches controls to the model.
     pub controlled: bool,
-}
-
-impl WeightSpec {
-    /// The traits of the diffusion model these weights sample with, or `None` for
-    /// weights that do not sample. Flux and Wan state their attention heads in their
-    /// checkpoints, whose headers this reads.
-    pub fn sampling(&self) -> Result<Option<SamplingTraits>> {
-        let (family, media, sequence_heads, controlled) = match self {
-            Self::H3Diffusion { controls, .. } => (
-                DiffusionFamilyKind::MiniMaxH3,
-                FamilyMediaDescriptor::minimax_h3_av(),
-                Some(crate::minimax_h3::NUM_HEADS),
-                !controls.is_empty(),
-            ),
-            Self::Flux1Diffusion { path } => (
-                DiffusionFamilyKind::Flux1,
-                FamilyMediaDescriptor::flux_mmdit(),
-                Some(crate::flux::sequence_heads(path)?),
-                false,
-            ),
-            Self::QwenImageDiffusion { .. } => (
-                DiffusionFamilyKind::QwenImage,
-                FamilyMediaDescriptor::qwen_image_mmdit(),
-                None,
-                false,
-            ),
-            Self::WanDiffusion { path } => (
-                DiffusionFamilyKind::Wan,
-                FamilyMediaDescriptor::wan_video_dit(),
-                crate::wan::sequence_heads(path)?,
-                false,
-            ),
-            _ => return Ok(None),
-        };
-        Ok(Some(SamplingTraits { family, media, sequence_heads, controlled }))
-    }
 }
 
 #[cfg(test)]
