@@ -1,6 +1,7 @@
-//! INT8 attention inside a Ring whose heads are 256 wide. Its kernels need more shared
-//! memory than a device gives a kernel unasked, and the ranks ask for it at the same
-//! time, from threads of their own, the first time each kernel is launched.
+//! INT8 attention inside a head split and a Ring whose heads are 256 wide. Its kernels
+//! need more shared memory than a device gives a kernel unasked, and the ranks ask for
+//! it at the same time, from threads of their own, the first time each kernel is
+//! launched.
 //!
 //! The ranks share one device, so this file is a process of its own with one test.
 #![cfg(feature = "cuda")]
@@ -30,6 +31,19 @@ fn ranks_that_first_launch_wide_int8_attention_together_run_it() -> Result<()> {
         .map(|_| CudaBackend::new_on_device(0, 1 << 30))
         .collect::<Result<Vec<_>>>()?;
     const REQUIRED: &str = r#"{"dense":"ck_int8","require":true}"#;
+
+    // The two ranks of a head split each run whole attention for one head, over 360 keys
+    // in tiles of 64 and over 2304 in tiles of 128, before one rank has launched either
+    // kernel. The result is that of one rank.
+    for tokens in [360, 2304] {
+        let rows = Rows::new(tokens);
+        let config = Usp2dConfig::new(2, 1, false)?;
+        let (split, report) = scheduled(REQUIRED, || divided(&backends, config, &rows))?;
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert_eq!((&report[0]["actual"], &report[0]["kernel"]), (&"ulysses".into(), &"ck_int8".into()));
+        let (int8, _) = scheduled(REQUIRED, || one_rank(&backends[0], &rows))?;
+        assert_eq!(split, int8, "two ranks of whole heads, {tokens} tokens");
+    }
 
     // A rank attends over 180 keys at a ring step in tiles of 64 keys, and over 1152 in
     // tiles of 128: another kernel, which asks for its memory by itself. Ring runs
