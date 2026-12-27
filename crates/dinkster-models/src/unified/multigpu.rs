@@ -91,7 +91,10 @@ impl SamplingStrategy {
     /// `strategy`, `require:strategy` to reject fallback, and an outer `exact:N:` to
     /// require N devices. `weights` takes the relative share of each device's blocks
     /// after a colon, such as `weights:2,1`: the shares name the devices of the split in
-    /// stage order, so there are as many as devices and none is zero.
+    /// stage order, so there are as many as devices and none is zero. A required split
+    /// runs the cut its shares name, each device ending at the block nearest its share,
+    /// or fails when a device cannot hold its blocks. A preference lets the devices'
+    /// memory move that cut and gives the cut that ran as a reason.
     pub fn parse(value: &str) -> Result<Self> {
         let max = dinkster_hal::multigpu::MAX_WORKGROUP_RANKS;
         let (exact, value) = if let Some(rest) = value.strip_prefix("exact:") {
@@ -1281,12 +1284,24 @@ impl UniversalMultiGpuEngine {
             let must = strategy.required || strategy.exact.is_some_and(|count| count > 1);
             let blocks = match weights {
                 true => Some(BlockRun {
+                    // Required shares are the cut to run. A preference for them, and a
+                    // cut by room, give way to what the devices hold.
+                    exact: strategy.required && shares.is_some(),
                     shares,
                     keep: last_cut.as_ref() == Some(&key),
-                    settled: Box::new(|ran: std::result::Result<&[usize], BlockSplitRefused>| {
-                        cut = ran.ok().map(<[usize]>::to_vec);
+                    settled: Box::new(|ran: std::result::Result<BlockCut<'_>, BlockSplitRefused>| {
+                        cut = ran.as_ref().ok().map(|ran| ran.bounds.to_vec());
                         match (ran, dispatch.take()) {
-                            (Ok(_), Some(dispatch)) => dispatch(stages, mode.as_str(), &reason),
+                            (Ok(ran), Some(dispatch)) => {
+                                // The cut the shares ask for is not the one that ran.
+                                let moved = ran.asked.map(|asked| {
+                                    let (ran, asked) = (&ran.bounds[1..stages], &asked[1..stages]);
+                                    format!("the GPUs' memory holds the weights cut at blocks {ran:?}, not at the {asked:?} the shares ask for")
+                                });
+                                let reasons: Vec<&str> =
+                                    [reason.as_str(), moved.as_deref().unwrap_or("")].into_iter().filter(|r| !r.is_empty()).collect();
+                                dispatch(stages, mode.as_str(), &reasons.join("; "))
+                            }
                             (Ok(_), None) => Ok(()),
                             (Err(refused), _) if strategy.required => {
                                 bail!("Cannot run required GPU strategy {}: {refused}", mode.as_str())
