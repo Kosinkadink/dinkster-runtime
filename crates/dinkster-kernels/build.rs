@@ -726,15 +726,22 @@ fn main() {
     let launcher = compiler_launcher();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cutlass_inc = find_cutlass_include();
+    let configured = std::env::var_os("CUTLASS_INCLUDE_DIR").map(PathBuf::from);
+    if let Some(dir) = cutlass_inc.as_ref().or(configured.as_ref()) {
+        let marker = dir.join("cutlass/version.h");
+        println!("cargo:rerun-if-changed={}", marker.display());
+    }
     let fatbin = std::env::var("DK_CUDA_FATBIN").as_deref() == Ok("1");
     let default_arch = if caps.has_sm120f { "sm_120f" } else { "sm_120" };
     let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| default_arch.to_string());
+    // A local object can seed the shared cache, so both must agree on COMFY_HAVE_CUTLASS.
     let desired_stamp = format!(
-        "cuda={};fatbin={fatbin};arch={arch};120f={};100f={};cmp={};target={target_os}-{target_arch}",
+        "cuda={};fatbin={fatbin};arch={arch};120f={};100f={};cmp={};target={target_os}-{target_arch};cutlass={}",
         cuda_root.display(),
         caps.has_sm120f,
         caps.has_sm100f,
-        caps.has_compress_size
+        caps.has_compress_size,
+        cutlass_inc.is_some()
     );
 
     let sources: &[(&str, &str)] = &[
@@ -908,12 +915,11 @@ fn main() {
                         if let (Some(_), Some(hdigs)) = (obj_cache_ref, header_digests_ref) {
                             let hdig = hdigs.for_source(src);
                             let mut h = Sha256::new();
-                            h.update(b"dk-cuda-obj-v2:");
+                            // v2 could contain a stub under a real kernel's key or vice versa.
+                            h.update(b"dk-cuda-obj-v3:");
                             h.update(hdig.as_bytes());
                             h.update(b";stamp=");
                             h.update(desired_stamp.as_bytes());
-                            h.update(b";cutlass=");
-                            h.update(if cutlass_inc_ref.is_some() { b"1" } else { b"0" });
                             h.update(b";stem=");
                             h.update(stem.as_bytes());
                             h.update(b";src=");
