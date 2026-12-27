@@ -313,6 +313,9 @@ struct Blocks {
     window: Option<std::ops::Range<usize>>,
     device: usize,
     pass: usize,
+    /// What a pass of the unconditional prediction needs beside the blocks, when that is
+    /// not what the conditional one needs.
+    unconditional_pass: Option<usize>,
     parked: bool,
     /// The blocks of every pass the rank ran, and how often its window was set.
     ran: Vec<std::ops::Range<usize>>,
@@ -327,6 +330,7 @@ impl Blocks {
             window: None,
             device,
             pass,
+            unconditional_pass: None,
             parked: false,
             ran: Vec::new(),
             windows_set: 0,
@@ -346,13 +350,18 @@ impl Blocks {
         }
     }
 
-    fn refused(&self, window: &std::ops::Range<usize>) -> Option<dinkster_nn::BlockWindowDoesNotFit> {
+    fn refused(
+        &self,
+        window: &std::ops::Range<usize>,
+        cond: &DiffusionConditioning,
+    ) -> Option<dinkster_nn::BlockWindowDoesNotFit> {
         let needed_bytes: usize = self.bytes[window.clone()].iter().sum();
-        (needed_bytes + self.pass > self.device).then(|| dinkster_nn::BlockWindowDoesNotFit {
+        let pass = self.unconditional_pass.filter(|_| cond.is_uncond_lane).unwrap_or(self.pass);
+        (needed_bytes + pass > self.device).then(|| dinkster_nn::BlockWindowDoesNotFit {
             start: window.start,
             end: window.end,
             needed_bytes,
-            available_bytes: self.device - self.pass,
+            available_bytes: self.device - pass,
         })
     }
 }
@@ -401,7 +410,7 @@ impl BlockRanks for RankStages<'_> {
         let blocks = rank.blocks.as_mut().unwrap();
         assert!(!blocks.parked, "a parked rank ran a pass");
         let window = blocks.window.clone().context("a stage ran without a window")?;
-        if let Some(refused) = blocks.refused(&window) {
+        if let Some(refused) = blocks.refused(&window, cond) {
             return Err(refused.into());
         }
         let dinkster_nn::BlockSpan { receive, hand_on } = span;
@@ -467,7 +476,8 @@ impl ParkableStage for Rank {
     fn resume_on_gpu(&mut self, _: usize) -> Result<usize> {
         let blocks = self.blocks.as_mut().unwrap();
         let all = 0..blocks.bytes.len();
-        if let Some(refused) = blocks.refused(&blocks.window.clone().unwrap_or(all)) {
+        let conditional = DiffusionConditioning::default();
+        if let Some(refused) = blocks.refused(&blocks.window.clone().unwrap_or(all), &conditional) {
             return Err(refused.into());
         }
         blocks.parked = false;
@@ -984,6 +994,9 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::parse(name)?)?;
         assert_eq!(first.mesh, Some((1, 2, fp8)));
     }
+    // Borrowed models have no engine that gives them their other blocks back.
+    let refused = run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
     assert_eq!(result.final_video_latent, expected.final_video_latent);
     assert_eq!(result.final_audio_latent, expected.final_audio_latent);
     Ok(())
@@ -1611,6 +1624,79 @@ fn required_shares_run_their_own_cut_or_fail() -> Result<()> {
     let (split, told, ranges) = block_sample(&mut group, "require:weights", &[]);
     assert_eq!(split?, whole);
     assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 5, 8])));
+    Ok(())
+}
+
+#[test]
+fn a_weights_split_says_what_a_later_prediction_makes_of_it() -> Result<()> {
+    let whole = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]).0?;
+    // The unconditional prediction needs 30 bytes on the first device beside its blocks
+    // where the conditional one, which runs first, needs 10: halves fit the first
+    // prediction and not the second, which leaves the first device three blocks.
+    let group = |second: usize| -> Result<UniversalMultiGpuEngine> {
+        let mut group = block_group(&[(60, 10), (second, 10)])?;
+        group.workgroup.with_ranks(|ranks| {
+            let model: &mut dyn std::any::Any = &mut *ranks[0].model;
+            model.downcast_mut::<Rank>().unwrap().blocks.as_mut().unwrap().unconditional_pass = Some(30);
+            Ok(())
+        })?;
+        Ok(group)
+    };
+    let halves = reported(2, "weights", "");
+
+    // Shares whose cut moved are reported again with the cut that ran. A cut by room
+    // that moved has nothing new to say.
+    let (split, told, ranges) = block_sample(&mut group(60)?, "weights:1,1", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!(told, [halves.clone(), reported(2, "weights", &moved(&[3], &[4]))].concat());
+    assert_eq!(ranges, Some(vec![0, 3, 8]));
+    let (split, told, ranges) = block_sample(&mut group(60)?, "weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (halves.clone(), Some(vec![0, 3, 8])));
+
+    // A second device that holds four blocks beside a pass cannot take a fifth: a
+    // preference goes on on the first rank and says so, a required split and an exact
+    // count fail.
+    let refused = BlockSplitRefused::Memory { stage: Some(1) }.to_string();
+    let (single, told, ranges) = block_sample(&mut group(50)?, "weights:1,1", &[]);
+    assert_eq!(single?, whole);
+    assert_eq!(told, [halves.clone(), reported(1, "single", &refused)].concat());
+    assert_eq!(ranges, None);
+    for strategy in ["require:weights", "exact:2:weights"] {
+        let (failed, told, ranges) = block_sample(&mut group(50)?, strategy, &[]);
+        assert!(format!("{:#}", failed.unwrap_err()).contains(&refused), "{strategy}");
+        assert_eq!((told, ranges), (halves.clone(), None), "{strategy}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ranks_that_split_their_blocks_run_whole_in_the_step_calls_after() -> Result<()> {
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
+    let cond = DiffusionConditioning::default();
+    let step = |group: &UniversalMultiGpuEngine, mode| {
+        group.eval_dual_step_f32(
+            mode,
+            &[0.4; 24],
+            &[-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            0.5,
+            StepInput::Sigma { max_sigma: 1.0 },
+            0,
+            &cond,
+            Some(&cond),
+            2.0,
+            &[],
+        )
+    };
+    // One step is no weights split. Each rank of a split CFG step runs every block.
+    let refused = step(&group, MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
+    step(&group, MultiGpuDiffusionMode::Guidance)?;
+    let ranks = block_ranks_of(&mut group);
+    assert!(ranks.iter().all(|rank| rank.0.is_none() && rank.2.last() == Some(&(0..8))));
     Ok(())
 }
 

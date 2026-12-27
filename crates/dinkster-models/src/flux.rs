@@ -4634,9 +4634,11 @@ impl FluxEngine {
     }
 
     /// `forward_device` of one tile over this engine's block window, as one stage of a
-    /// forward split over devices (`dinkster_nn::run_block_pipeline`): see
-    /// `forward_span_host_f32` for what a stage reads and returns. A stage that takes
-    /// hidden state reads neither `x_dev` nor the text, and only the last writes `out_dev`.
+    /// forward split over devices (`dinkster_nn::run_block_pipeline`). The first stage
+    /// embeds the inputs; a later one takes the hidden state from `span.receive` and reads
+    /// neither `x_dev` nor the text. All but the last give theirs to `span.hand_on`; only
+    /// the last applies the final layer and writes `out_dev`. Every stage computes its own
+    /// step constants from the timestep, guidance and pooled vector.
     ///
     /// # Safety
     ///
@@ -4691,11 +4693,6 @@ impl FluxEngine {
         self.streamer.block_room_bytes()
     }
 
-    /// The backend this engine's weights and passes are on.
-    pub fn backend(&self) -> &Arc<CudaBackend> {
-        &self.backend
-    }
-
     /// The blocks this engine is limited to, when it is.
     pub fn block_window(&self) -> Option<std::ops::Range<usize>> {
         self.streamer.block_window()
@@ -4724,87 +4721,6 @@ impl FluxEngine {
             bail!("a block window does not support context windows; run the model on one device");
         }
         Ok(())
-    }
-
-    /// `forward_host_f32` over this engine's block window, as one stage of a forward split
-    /// over devices (`dinkster_nn::run_block_pipeline`). The first stage embeds the inputs;
-    /// a later one takes the hidden state from `span.receive`. All but the last give
-    /// theirs to `span.hand_on` and return `None`; the last applies the final layer and
-    /// returns the prediction. Every stage computes its own step constants from the
-    /// timestep, guidance and pooled vector. With the default span and no window this is
-    /// the whole forward of one tile.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_span_host_f32(
-        &mut self,
-        x_nchw: &[f32],
-        timesteps: &[f32],
-        context_f32: &[f32],
-        s_txt: usize,
-        y_f32: Option<&[f32]>,
-        guidance: Option<&[f32]>,
-        b: usize,
-        h_orig: usize,
-        w_orig: usize,
-        span: BlockSpan<'_>,
-    ) -> Result<Option<Vec<f32>>> {
-        if !self.window_layers.is_empty() {
-            bail!("a forward over a span of blocks does not support context windows");
-        }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
-        let (first, last) = (span.is_first(), span.is_last());
-        let stream = self.backend.compute_stream();
-        let y_bf16: Option<Vec<bf16>> =
-            y_f32.map(|ys| ys.iter().map(|&v| bf16::from_f32(v)).collect());
-        let out_elems = b * self.out_channels * h_orig * w_orig;
-
-        // Input, text, pooled vector and output share one workspace for the call. A stage
-        // that takes hidden state reads neither the input nor the text.
-        let align = |v: usize| (v + 255) & !255;
-        let off_ctx = align(x_nchw.len() * 4);
-        let off_y = off_ctx + align(context_f32.len() * 2);
-        let off_out = off_y + align(y_bf16.as_ref().map_or(0, |y| y.len() * 2));
-        let io = ManagedWorkspace::with_bytes(&self.backend, off_out + (out_elems * 4).max(256))?;
-        if first {
-            let ctx_bf16: Vec<bf16> = context_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-            io.copy_from_host_async(0, bytemuck::cast_slice(x_nchw), stream)?;
-            io.copy_from_host_async(off_ctx, bytemuck::cast_slice(&ctx_bf16), stream)?;
-        }
-        let y_ptr = if let Some(yb) = &y_bf16 {
-            io.copy_from_host_async(off_y, bytemuck::cast_slice(yb), stream)?;
-            io.ptr_offset(off_y) as *const c_void
-        } else {
-            std::ptr::null()
-        };
-
-        unsafe {
-            self.forward_tile(
-                io.as_ptr(),
-                DType::F32,
-                timesteps,
-                io.ptr_offset(off_ctx),
-                s_txt,
-                y_ptr,
-                guidance,
-                io.ptr_offset(off_out),
-                DType::F32,
-                b,
-                h_orig,
-                w_orig,
-                0.0,
-                0.0,
-                None,
-                span,
-            )?;
-        }
-        if !last {
-            return Ok(None);
-        }
-        let mut out = vec![0.0f32; out_elems];
-        io.copy_to_host_async(off_out, bytemuck::cast_slice_mut(&mut out), stream)?;
-        self.backend.sync_compute()?;
-        Ok(Some(out))
     }
 
     /// Host convenience method for CLI / Rust tests.

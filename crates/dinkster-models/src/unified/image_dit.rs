@@ -343,7 +343,7 @@ impl DiffusionModel for UnifiedFluxModel {
         }))
     }
     fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
-        // Only Flux.1 has been run over a span of blocks.
+        // Flux.2 and Chroma have no forward over a span of blocks.
         match self.kind.splits_blocks() {
             true => Some(self),
             false => None,

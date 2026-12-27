@@ -3025,7 +3025,7 @@ impl MiniMaxH3Model {
         self.streamer.factor_owner()
     }
 
-    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+    pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
         let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.host_owner()];
         for host in self.streamer.host_weight_owners() {
             owners.push(host);
@@ -3483,7 +3483,7 @@ impl MiniMaxH3Model {
         self.a_patch_spec.is_none()
     }
 
-    pub fn sequence_capacity(
+    pub(crate) fn sequence_capacity(
         &self,
         cfg: Usp2dConfig,
         text_len: usize,
@@ -4389,6 +4389,32 @@ impl MiniMaxH3Model {
                 seq_layout.sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
             let _sink_hint =
                 dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
+            // Both projections run on this stream. Between them CK can pack more
+            // heads into their idle scratch without growing the model's grant.
+            struct RestoreWorkspace(*mut c_void, usize);
+            impl Drop for RestoreWorkspace {
+                fn drop(&mut self) {
+                    unsafe { dinkster_kernels::dk_set_attention_workspace(self.0, self.1) };
+                }
+            }
+            let mut _restore = None;
+            // A per-block override can still select a different kernel at dispatch.
+            let ctx = dinkster_kernels::current_attention_step_context();
+            if ctx.schedule.is_none()
+                && ctx.effective_options().dense_blocks_mask == 0
+                && ctx.resolve_effective_policy() == dinkster_kernels::AttentionPrecisionPolicy::CkInt8
+            {
+                let (mut ptr, mut bytes) = (std::ptr::null_mut(), 0);
+                dinkster_kernels::dk_get_attention_workspace(&mut ptr, &mut bytes);
+                let available = wsl.off_hook_mid - wsl.off_qi8;
+                if !ptr.is_null() && available > bytes {
+                    _restore = Some(RestoreWorkspace(ptr, bytes));
+                    dinkster_kernels::dk_set_attention_workspace(
+                        ws.ptr_offset(wsl.off_qi8),
+                        available,
+                    );
+                }
+            }
             dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
                 q_ptr,
                 s_len * QKV_DIM,

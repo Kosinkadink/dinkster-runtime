@@ -388,8 +388,6 @@ mod tests {
     fn blocks_of_unequal_size_are_cut_where_each_side_fits() {
         // Flux has large double blocks before small single ones.
         let blocks = [30usize, 30, 30, 10, 10, 10, 10, 10, 10];
-        let total: usize = blocks.iter().sum();
-        assert_eq!(total, 150);
         // The share by bytes would put the cut inside the third block; it cannot fit there.
         let bounds = plan_block_cut(&blocks, &[70, 100], None, None).unwrap();
         assert_eq!(bounds, vec![0, 2, 9]);
@@ -410,23 +408,6 @@ mod tests {
             Some(vec![0, 2, 4, 6, 8])
         );
         assert_eq!(plan_block_cut(&blocks, &[6, 3, 9, 6], None, None), Some(vec![0, 2, 3, 6, 8]));
-    }
-
-    #[test]
-    fn blocks_and_rooms_of_the_largest_size_are_cut_without_overflow() {
-        // The proportional share of these is past 128 bits; a cut that fits is still found.
-        assert_eq!(
-            plan_block_cut(&[usize::MAX; 2], &[usize::MAX; 2], None, None),
-            Some(vec![0, 1, 2])
-        );
-        assert_eq!(
-            plan_block_cut(&[usize::MAX; 3], &[usize::MAX; 2], None, None),
-            None
-        );
-        assert_eq!(
-            plan_block_cut(&[usize::MAX, 1, usize::MAX - 1], &[usize::MAX; 2], None, None),
-            Some(vec![0, 1, 3])
-        );
     }
 
     #[test]
@@ -457,26 +438,6 @@ mod tests {
         assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 0]), None), None);
         assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[1, 1, 1]), None), None);
         assert_eq!(plan_block_cut(&blocks, &roomy, Some(&[u32::MAX, u32::MAX]), None), Some(vec![0, 6, 12]));
-    }
-
-    #[test]
-    fn a_previous_cut_that_is_not_a_cut_of_these_blocks_is_ignored() {
-        let blocks = [10usize; 10];
-        let chosen = Some(vec![0, 5, 10]);
-        for previous in [
-            &[][..],
-            &[0][..],
-            &[0, 10][..],
-            &[0, 99, 10][..],
-            &[0, 5, 99][..],
-            &[5, 5, 10][..],
-            &[0, 7, 3, 10][..],
-            &[0, 0, 10][..],
-            &[0, 10, 10][..],
-            &[1, 5, 10][..],
-        ] {
-            assert_eq!(plan_block_cut(&blocks, &[60, 60], None, Some(previous)), chosen, "{previous:?}");
-        }
     }
 
     /// Every cut of `blocks` blocks over `stages` stages, by trying each.

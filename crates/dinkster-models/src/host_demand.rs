@@ -6,6 +6,7 @@
 use crate::autoencoder_kl::AutoencoderKlEngine;
 use crate::dit_control::MiniMaxH3FunControlEngine;
 use crate::flux::FluxEngine;
+use crate::llm::Qwen3LlmWorkgroup;
 use crate::minimax_audio_vae::MiniMaxAudioVaeDecoder;
 use crate::minimax_h3::MiniMaxH3Model;
 use crate::minimax_video_vae::MiniMaxVideoVaeDecoder;
@@ -179,6 +180,10 @@ pub enum WeightSpec {
     /// `qwen3_vl.text`.
     #[serde(rename = "qwen25_vl.text")]
     Qwen25VlText { path: PathBuf, tp_ranks: Option<usize> },
+    /// A Qwen3 language model that generates text, with `tp_ranks` as for
+    /// `qwen3_vl.text`.
+    #[serde(rename = "qwen3_llm.generation")]
+    Qwen3LlmGeneration { path: PathBuf, tp_ranks: Option<usize> },
     #[serde(rename = "wan.diffusion")]
     WanDiffusion { path: PathBuf },
     /// A Wan VAE that decodes a latent of `latent` frames, height and width.
@@ -237,6 +242,12 @@ impl WeightSpec {
                 ensure!(*tp_ranks != Some(1), "tp_ranks names two tensor parallel ranks or more");
                 let (total, streamed, largest) =
                     Qwen3VlEncoder::host_weight_capacity_of_ranks(path, tp_ranks.unwrap_or(1))?;
+                HostDemand { total, streamed, largest, ..Default::default() }
+            }
+            Self::Qwen3LlmGeneration { path, tp_ranks } => {
+                ensure!(*tp_ranks != Some(1), "tp_ranks names two tensor parallel ranks or more");
+                let (total, streamed, largest) =
+                    Qwen3LlmWorkgroup::host_weight_capacity_of_ranks(path, tp_ranks.unwrap_or(1))?;
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::Qwen3VlVision { path } => {
@@ -312,11 +323,13 @@ pub struct SamplingTraits {
 }
 
 impl WeightSpec {
-    /// How many tensor parallel ranks the call declared a text encoder for, or `None` for
-    /// an encoder declared whole and for weights that are not split this way.
+    /// How many tensor parallel ranks the call declared a language model for, or `None`
+    /// for one declared whole and for weights that are not split this way.
     pub fn tp_ranks(&self) -> Option<usize> {
         match self {
-            Self::Qwen3VlText { tp_ranks, .. } | Self::Qwen25VlText { tp_ranks, .. } => *tp_ranks,
+            Self::Qwen3VlText { tp_ranks, .. }
+            | Self::Qwen25VlText { tp_ranks, .. }
+            | Self::Qwen3LlmGeneration { tp_ranks, .. } => *tp_ranks,
             _ => None,
         }
     }

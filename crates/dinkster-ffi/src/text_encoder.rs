@@ -6,6 +6,7 @@ use crate::{cstr_to_str, set_err};
 use anyhow::{bail, ensure, Result};
 use dinkster_hal::{BackendKind, BackendRegistry};
 use dinkster_models::host_demand::WeightSpec;
+use dinkster_models::llm::Qwen3LlmWorkgroup;
 use dinkster_models::text_encoder_group::{
     select_encoder, EncoderDispatch, EncoderSelection, EncoderStrategy, EncoderTraits,
 };
@@ -30,12 +31,15 @@ struct EncoderSpec {
 }
 
 /// What choosing the devices of the encoder that runs `weights` reads of it. A Qwen
-/// language model on its own has the split paths. One that runs with its vision tower,
-/// and the CLIP, T5 and UMT5 encoders, have only the whole path.
+/// language model on its own has the split paths, whether it encodes text or generates
+/// it. One that runs with its vision tower, and the CLIP, T5 and UMT5 encoders, have
+/// only the whole path.
 fn encoder_traits(weights: &[WeightSpec]) -> Result<EncoderTraits> {
     use WeightSpec as W;
     let count = |kind: fn(&W) -> bool| weights.iter().filter(|weights| kind(weights)).count();
-    let qwen = count(|w| matches!(w, W::Qwen3VlText { .. } | W::Qwen25VlText { .. }));
+    let qwen = count(|w| {
+        matches!(w, W::Qwen3VlText { .. } | W::Qwen25VlText { .. } | W::Qwen3LlmGeneration { .. })
+    });
     let vision = count(|w| matches!(w, W::Qwen3VlVision { .. }));
     let clip = count(|w| matches!(w, W::ClipText { .. }));
     let t5 = count(|w| matches!(w, W::T5Text { .. }));
@@ -47,6 +51,7 @@ fn encoder_traits(weights: &[WeightSpec]) -> Result<EncoderTraits> {
         (1, 0, 0, 0) => match &weights[0] {
             W::Qwen3VlText { path, .. } => return EncoderTraits::qwen("A Qwen3-VL text encoder", path),
             W::Qwen25VlText { path, .. } => return EncoderTraits::qwen("A Qwen2.5-VL text encoder", path),
+            W::Qwen3LlmGeneration { path, .. } => return Qwen3LlmWorkgroup::traits(path),
             _ => bail!("Expected the weights of a text encoder"),
         },
         (1, 1, 0, 0) => "A Qwen3-VL text encoder with its vision tower",
@@ -199,6 +204,20 @@ mod tests {
             "Requested exactly 2 GPUs, but only 1 have memory available"
         );
         assert!(ask("single", &roomy).unwrap_err().contains("expected auto, pp or tp"));
+        // The same file declared to generate also keeps its embedding, which is its
+        // output head, on a device. It stays whole where no two devices hold half of it
+        // each, is a pipeline on two that do, and is whole on a device that holds it all.
+        let generates = |budgets: &[usize]| {
+            chosen(&format!(
+                r#"{{"weights": [{{"kind": "qwen3_llm.generation", "path": {path:?}}}], "budgets": {budgets:?}}}"#
+            ))
+        };
+        let generation = WeightSpec::Qwen3LlmGeneration { path: path.clone(), tp_ranks: None };
+        let whole = generation.demand(None).unwrap().streamed;
+        let (half, small) = (whole.div_ceil(2), whole / 5);
+        assert_eq!(generates(&[half - 1, small, half - 1]), told(&[0], "single", ""));
+        assert_eq!(generates(&[half, small, half]), told(&[0, 2], "pp", ""));
+        assert_eq!(generates(&[half, small, whole]), told(&[2], "single", ""));
         std::fs::remove_file(&path).unwrap();
     }
 
