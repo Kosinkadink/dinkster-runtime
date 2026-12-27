@@ -5500,7 +5500,10 @@ def sampling_ranks(
     `exact:N:` before that to fail unless N devices run. `weights` splits the model's
     blocks over every device that was granted memory, in the order they are offered, and
     takes the relative share of each after a colon, as in `weights:2,1`: one share for
-    each device of the split.
+    each device of the split. Required shares run the cut they name, each device ending at
+    the block nearest its share, or the sample fails when a device cannot hold its blocks.
+    Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
+    then names the cut that ran and the one the shares ask for.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []

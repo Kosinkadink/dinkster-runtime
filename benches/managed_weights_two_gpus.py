@@ -4,8 +4,9 @@ For MiniMax-H3, Flux.1, Wan and Qwen-Image, one sampler is loaded under a grant 
 samples on one device with room for the whole model. Later calls, each under a grant of
 its own that assigns each device a byte limit, sample with the `weights` strategy over
 both devices: by room, by requested shares, with the devices in either order, with
-limits too small for any cut, and again with another split. Every output is compared
-with the one-device output.
+limits too small for any cut, and again with another split. Required shares have to run
+their own cut or fail, and preferred shares have to say when the devices' memory moved
+it. Every output is compared with the one-device output.
 
 Each call prints one JSON line: what the runtime reported it ran, the blocks each device
 ran (`weight_ranges`), what each rank maps on its device, what the host holds of the
@@ -50,6 +51,10 @@ LIMITS_GIB = {
     "wan": (12.0, 9.0, 15.0, 4.0),
     "qwen_image": (12.0, 9.0, 15.0, 5.0),
 }
+# What the runtime says of shares whose cut the devices' memory moved, and of required
+# shares a device cannot hold.
+MOVED = "the shares ask for"
+UNHELD = "required share of the weights"
 
 
 class Timed:
@@ -179,7 +184,8 @@ def main() -> None:
         second = runtime.DinksterBackend(device_ordinal=1, budget_gib=capacity / GIB)
         both, turned = (first, second), (second, first)
         # label, devices in rank order, their limits, strategy, what has to run, and
-        # whether the ranks keep their devices from the call before.
+        # whether the ranks keep their devices from the call before. Three fifths of the
+        # blocks fit the larger limit, and three quarters do not fit the smaller.
         calls = (
             ("one device, whole", (first,), (capacity,), "auto", "single", False),
             ("one device, limited", (first,), (limit,), "auto", "single", False),
@@ -190,6 +196,12 @@ def main() -> None:
             ("weights, second device first", turned, (limit, limit), "require:weights", "weights",
              False),
             ("weights, small first", both, (small, large), "require:weights", "weights", False),
+            ("weights, required shares 3:2", both, (large, large), "require:weights:3,2", "weights",
+             False),
+            ("weights, required shares 3:1, small first", both, (small, large),
+             "require:weights:3,1", None, False),
+            ("weights, shares 3:1, small first", both, (small, large), "weights:3,1", "weights",
+             False),
             ("weights required, too little", both, (short, short), "require:weights", None, False),
             ("weights preferred, too little", both, (short, short), "weights", "single", False),
             ("split CFG after weights", both, (capacity, capacity), "auto", "guidance", False),
@@ -248,6 +260,14 @@ def main() -> None:
                     failures.append(f"{name}: {label} left ranges {record['weight_ranges']}")
                 if expected != "weights" and record["weight_ranges"]:
                     failures.append(f"{name}: {label} left ranges of a split it did not run")
+                # Required shares run their own cut or fail; a preference for shares that
+                # do not fit says that its cut moved.
+                moved = any(MOVED in plan["reason"] for plan in record["ran"])
+                unfit = label == "weights, shares 3:1, small first"
+                if (moved and "require:" in strategy) or (unfit and not moved):
+                    failures.append(f"{name}: {label} reported {record['ran']}")
+                if strategy == "require:weights:3,1" and UNHELD not in record.get("error", ""):
+                    failures.append(f"{name}: {label} failed with {record.get('error')}")
         finally:
             if engine is not None:
                 engine.close()

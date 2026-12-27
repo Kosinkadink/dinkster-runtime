@@ -1426,6 +1426,12 @@ fn reported(ranks: usize, split: &str, reason: &str) -> Vec<(usize, String, Stri
     vec![(ranks, split.to_string(), reason.to_string())]
 }
 
+/// The reason a weights split gives when the devices' memory moved the cut its shares
+/// ask for: the blocks each stage but the last ends at, as run and as asked.
+fn moved(ran: &[usize], asked: &[usize]) -> String {
+    format!("the GPUs' memory holds the weights cut at blocks {ran:?}, not at the {asked:?} the shares ask for")
+}
+
 #[test]
 fn a_weights_request_names_its_shares_and_devices() {
     let parse = |value: &str| SamplingStrategy::parse(value).map_err(|error| error.to_string());
@@ -1531,10 +1537,12 @@ fn a_weights_split_samples_what_one_rank_samples_and_says_which_blocks_ran_where
     assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 4, 8])));
     assert_eq!(block_ranks_of(&mut group).iter().map(|rank| rank.3).collect::<Vec<_>>(), [1, 1]);
 
-    // Shares move the cut, and the ranges say where it is.
+    // Shares move the cut, and the ranges say where it is. Three quarters of the bytes
+    // end at block 6; the first device holds five blocks beside a pass, and a
+    // preference says that its memory moved the cut.
     let (shared, told, ranges) = block_sample(&mut group, "weights:3,1", &[]);
     assert_eq!(shared?, whole);
-    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 5, 8])));
+    assert_eq!((told, ranges), (reported(2, "weights", &moved(&[5], &[6])), Some(vec![0, 5, 8])));
     let roomy = &mut block_group(&[(1000, 0), (1000, 0), (1000, 0)])?;
     let (three, told, ranges) = block_sample(roomy, "weights:1,2,1", &[]);
     assert_eq!(three?, whole);
@@ -1545,6 +1553,59 @@ fn a_weights_split_samples_what_one_rank_samples_and_says_which_blocks_ran_where
     assert_eq!(guided?, whole);
     assert_eq!((told, ranges), (reported(2, "guidance", ""), None));
     assert!(block_ranks_of(&mut group).iter().all(|rank| rank.0.is_none() && !rank.1));
+    Ok(())
+}
+
+#[test]
+fn required_shares_run_their_own_cut_or_fail() -> Result<()> {
+    let whole = block_sample(&mut block_group(&[(1000, 0)])?, "auto", &[]).0?;
+    let unheld = |stage| BlockSplitRefused::Shares { stage }.to_string();
+
+    // Halves run as asked on devices whose room would cut the blocks at 5 and at 3.
+    for devices in [[(100, 0), (50, 0)], [(50, 0), (100, 0)]] {
+        let mut group = block_group(&devices)?;
+        let (split, told, ranges) = block_sample(&mut group, "require:weights:1,1", &[]);
+        assert_eq!(split?, whole);
+        assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 4, 8])));
+    }
+
+    // Three quarters end at block 6. The first device holds five blocks beside a pass,
+    // which its first pass shows: nothing is reported, no block moves to the other
+    // device, and no prediction runs.
+    for strategy in ["require:weights:3,1", "exact:2:require:weights:3,1"] {
+        let mut group = block_group(&[(60, 10), (60, 10)])?;
+        let (failed, told, ranges) = block_sample(&mut group, strategy, &[]);
+        let error = format!("{:#}", failed.unwrap_err());
+        assert!(error.starts_with("Cannot run required GPU strategy weights: "), "{error}");
+        assert!(error.contains(&unheld(0)), "{error}");
+        assert_eq!((told, ranges), (Vec::new(), None), "{strategy}");
+        let ranks = block_ranks_of(&mut group);
+        assert_eq!((ranks[0].0.clone(), ranks[1].0.clone()), (Some(0..6), Some(6..8)));
+        assert!(ranks.iter().all(|rank| rank.2.is_empty()), "{strategy}");
+    }
+
+    // The later device is the one that cannot hold its share.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    let error = format!("{:#}", block_sample(&mut group, "require:weights:1,3", &[]).0.unwrap_err());
+    assert!(error.contains(&unheld(1)), "{error}");
+
+    // A preference for the same shares runs the cut the memory holds and says so, also
+    // with an exact count. The required shares then do not run the cut it left.
+    let mut group = block_group(&[(60, 10), (60, 10)])?;
+    for strategy in ["weights:3,1", "exact:2:weights:3,1"] {
+        let (split, told, ranges) = block_sample(&mut group, strategy, &[]);
+        assert_eq!(split?, whole, "{strategy}");
+        assert_eq!((told, ranges), (reported(2, "weights", &moved(&[5], &[6])), Some(vec![0, 5, 8])));
+    }
+    let (failed, told, ranges) = block_sample(&mut group, "require:weights:3,1", &[]);
+    assert!(format!("{:#}", failed.unwrap_err()).contains(&unheld(0)));
+    assert_eq!((told, ranges), (Vec::new(), None));
+
+    // A required split without shares still cuts by room and moves its cut.
+    let mut group = block_group(&[(80, 10), (60, 30)])?;
+    let (split, told, ranges) = block_sample(&mut group, "require:weights", &[]);
+    assert_eq!(split?, whole);
+    assert_eq!((told, ranges), (reported(2, "weights", ""), Some(vec![0, 5, 8])));
     Ok(())
 }
 
@@ -1565,7 +1626,8 @@ fn a_weights_split_moves_its_cut_when_a_device_refuses_and_runs_on_one_when_none
 
     // Ranks at rest come back with the blocks of the cut they are given, not of the one
     // they held: a later call gives the first device less than its four blocks need.
-    for (strategy, cut) in [("weights:1,1", vec![0, 3, 8]), ("weights", vec![0, 1, 8])] {
+    let halves = moved(&[3], &[4]);
+    for (strategy, cut, reason) in [("weights:1,1", vec![0, 3, 8], halves.as_str()), ("weights", vec![0, 1, 8], "")] {
         let mut group = block_group(&[(100, 10), (100, 10)])?;
         assert_eq!(block_sample(&mut group, "weights", &[]).2, Some(vec![0, 4, 8]));
         group.workgroup.with_ranks(|ranks| {
@@ -1578,7 +1640,7 @@ fn a_weights_split_moves_its_cut_when_a_device_refuses_and_runs_on_one_when_none
         })?;
         let (split, told, ranges) = block_sample(&mut group, strategy, &[]);
         assert_eq!(split?, whole, "{strategy}");
-        assert_eq!((told, ranges), (reported(2, "weights", ""), Some(cut)), "{strategy}");
+        assert_eq!((told, ranges), (reported(2, "weights", reason), Some(cut)), "{strategy}");
     }
 
     // No cut leaves both devices their blocks beside a pass. A preference runs on the

@@ -452,7 +452,9 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
 /// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
 /// require N devices, e.g. `exact:2:require:ring`; `weights` takes the relative share
-/// of each device's blocks after a colon, e.g. `weights:2,1`); `windows`, the window
+/// of each device's blocks after a colon, e.g. `weights:2,1`: required shares run the
+/// cut they name or the sample fails, and preferred shares may run a cut the devices'
+/// memory moved, which the sample's dispatch reason then names); `windows`, the window
 /// plan; `budgets`, the bytes each offered device may map;
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///

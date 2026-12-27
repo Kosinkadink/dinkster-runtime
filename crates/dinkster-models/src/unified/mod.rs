@@ -2494,6 +2494,7 @@ fn sample_with_ranks(
     } else if mode == MultiGpuDiffusionMode::Blocks {
         let run = blocks.unwrap_or_else(|| BlockRun {
             shares: None,
+            exact: false,
             keep: false,
             settled: Box::new(|_| Ok(())),
         });
@@ -2563,7 +2564,7 @@ mod video_unet_av;
 
 pub use audio_3d::*;
 pub use block_split::{BlockRanks, BlockSplitRefused, BlockStage};
-use block_split::{block_velocity, predict_on_one_rank, BlockRun};
+use block_split::{block_velocity, predict_on_one_rank, BlockCut, BlockRun};
 pub use image_dit::*;
 pub use multigpu::*;
 pub use video_unet_av::*;

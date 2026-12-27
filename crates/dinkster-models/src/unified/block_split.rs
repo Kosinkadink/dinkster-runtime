@@ -31,6 +31,9 @@ pub enum BlockSplitRefused {
     /// the device, by its place among the stages, that was last refused memory, if one
     /// was: none is when the devices' room together is less than the blocks.
     Memory { stage: Option<usize> },
+    /// A required split names shares, and the device at place `stage` among the stages
+    /// was refused memory for the blocks its share gives it. The cut is not moved.
+    Shares { stage: usize },
 }
 
 impl std::fmt::Display for BlockSplitRefused {
@@ -55,6 +58,10 @@ impl std::fmt::Display for BlockSplitRefused {
             Self::Memory { stage: Some(stage) } => write!(
                 f,
                 "the GPUs' memory cannot hold the model's weights split among them (GPU at place {stage} was refused)"
+            ),
+            Self::Shares { stage } => write!(
+                f,
+                "the GPU at place {stage} cannot hold the blocks its required share of the weights gives it"
             ),
         }
     }
@@ -260,14 +267,24 @@ pub(super) struct BlockRun<'a> {
     /// Relative shares of the block bytes for the stages in order, or none to share
     /// them by the room each device has.
     pub shares: Option<Vec<u32>>,
+    /// Run the shares' own cut or none: a device that is refused memory for the blocks
+    /// its share gives it ends the split instead of giving blocks to the others.
+    pub exact: bool,
     /// Run the cut the stages hold, when they hold one: the request is the one that cut
     /// last ran for.
     pub keep: bool,
-    /// Told what runs: the bounds of a cut once a prediction has run over it, again
-    /// when a later cut replaces it, or why the split does not run. An error from it
-    /// ends the sample; after a refusal it accepts, the sample runs on the first rank.
+    /// Told what runs: a cut once a prediction has run over it, again when a later cut
+    /// replaces it, or why the split does not run. An error from it ends the sample;
+    /// after a refusal it accepts, the sample runs on the first rank.
     #[allow(clippy::type_complexity)]
-    pub settled: Box<dyn FnMut(std::result::Result<&[usize], BlockSplitRefused>) -> Result<()> + 'a>,
+    pub settled: Box<dyn FnMut(std::result::Result<BlockCut<'_>, BlockSplitRefused>) -> Result<()> + 'a>,
+}
+
+/// The cut a prediction ran over.
+pub(super) struct BlockCut<'a> {
+    pub bounds: &'a [usize],
+    /// The cut the requested shares name, when the devices' memory moved it.
+    pub asked: Option<&'a [usize]>,
 }
 
 /// One sample's block split: its stages, the cut they hold and the link between them.
@@ -277,6 +294,9 @@ pub(super) struct BlockSplit<'a> {
     link: StageLink,
     block_bytes: Vec<usize>,
     shares: Option<Vec<u32>>,
+    /// The cut the shares name: each stage ends at the block nearest its share.
+    asked: Option<Vec<usize>>,
+    exact: bool,
     /// The most each stage's blocks may take: lowered when the stage is refused memory.
     cap: Vec<usize>,
     /// The most a stage held on its device beside its blocks after its part of a pass.
@@ -289,7 +309,12 @@ pub(super) struct BlockSplit<'a> {
 
 impl<'a> BlockSplit<'a> {
     /// The split of `ranks`, which `block_split_refused` has passed, with no cut yet.
-    pub(super) fn new(mut ranks: Box<dyn BlockRanks + 'a>, shares: Option<Vec<u32>>) -> Result<Self> {
+    /// `exact` runs the shares' own cut or fails with `BlockSplitRefused::Shares`.
+    pub(super) fn new(
+        mut ranks: Box<dyn BlockRanks + 'a>,
+        shares: Option<Vec<u32>>,
+        exact: bool,
+    ) -> Result<Self> {
         let stages = ranks.stages();
         let mut backends = Vec::with_capacity(stages);
         let mut block_bytes = Vec::new();
@@ -310,12 +335,17 @@ impl<'a> BlockSplit<'a> {
             Some(Ok(clique)) if clique.has_direct_p2p() => StageLink::Clique(clique),
             _ => StageLink::Host,
         };
+        let shares_named = shares.is_some();
+        let unbounded = vec![usize::MAX; stages];
+        let asked = shares.as_deref().and_then(|shares| plan_block_cut(&block_bytes, &unbounded, Some(shares), None));
         Ok(Self {
             ranks,
             backends,
             link,
             block_bytes,
             shares,
+            asked,
+            exact: exact && shares_named,
             cap: vec![usize::MAX; stages],
             beside: 0,
             refused: None,
@@ -327,6 +357,13 @@ impl<'a> BlockSplit<'a> {
     /// run before and is not measured again, or one chosen for what the devices have.
     /// Fails with `BlockSplitRefused::Memory` in the error when no cut can be placed.
     pub(super) fn start(&mut self, keep: bool) -> Result<()> {
+        if self.exact {
+            // The cut the stages hold may be one their memory moved for a preference.
+            let asked = self.asked.clone().ok_or(BlockSplitRefused::Memory { stage: None })?;
+            self.bounds = asked;
+            trace(|| format!("cut {:?} for required shares {:?}", self.bounds, self.shares));
+            return self.place().map_err(|(stage, error)| self.unheld(stage, error));
+        }
         let mut held = keep.then(|| vec![0]);
         for s in 0..self.backends.len() {
             let window = self.ranks.model(s).block_stage().and_then(|stage| stage.block_window());
@@ -350,8 +387,20 @@ impl<'a> BlockSplit<'a> {
         }
     }
 
-    pub(super) fn bounds(&self) -> &[usize] {
-        &self.bounds
+    /// The cut the stages hold, and the cut the shares name when it is another.
+    pub(super) fn ran(&self) -> BlockCut<'_> {
+        let asked = self.asked.as_deref().filter(|asked| *asked != self.bounds);
+        BlockCut { bounds: &self.bounds, asked }
+    }
+
+    /// `error` from `stage` of a split that runs its shares' own cut: a refusal of
+    /// memory ends the split.
+    fn unheld(&self, stage: usize, error: anyhow::Error) -> anyhow::Error {
+        if !refuses_memory(&error) {
+            return error;
+        }
+        trace(|| format!("stage {stage} was refused memory for its required share: {error:#}"));
+        error.context(BlockSplitRefused::Shares { stage })
     }
 
     /// Tells the stages after the first, which the sample has not prepared, its
@@ -509,7 +558,9 @@ impl<'a> BlockSplit<'a> {
 
     /// One prediction. A stage that is refused memory gives blocks to the others and the
     /// pass starts again from its inputs; the passes before it count for nothing. Fails
-    /// with `BlockSplitRefused::Memory` in the error when no cut is left.
+    /// with `BlockSplitRefused::Memory` in the error when no cut is left, or with
+    /// `BlockSplitRefused::Shares` at the first refusal of a split that runs its shares'
+    /// own cut.
     pub(super) fn predict(
         &mut self,
         primary: &[f32],
@@ -521,6 +572,7 @@ impl<'a> BlockSplit<'a> {
         loop {
             match self.pass(primary, secondary, sigma, cond, begin) {
                 Ok(out) => return Ok(out),
+                Err((stage, error)) if self.exact => return Err(self.unheld(stage, error)),
                 Err((stage, error)) => {
                     let error = self.lower(stage, error)?;
                     self.cut().map_err(|refused| because(refused, error))?;
@@ -594,7 +646,7 @@ pub(super) fn block_velocity<'a>(
     sigmas: &[f32],
     substeps: &[f32],
 ) -> Result<Box<SequenceVelocity<'a>>> {
-    let BlockRun { shares, keep, mut settled } = run;
+    let BlockRun { shares, exact, keep, mut settled } = run;
     let max_sigma = sigmas[0];
     let refused = {
         let mut ranks: Vec<&mut dyn DiffusionModel> =
@@ -620,7 +672,7 @@ pub(super) fn block_velocity<'a>(
         Whole(Box<dyn BlockRanks + 'a>),
         Stopped,
     }
-    let mut split = BlockSplit::new(model.block_ranks(peers, shape, aud_t)?, shares)?;
+    let mut split = BlockSplit::new(model.block_ranks(peers, shape, aud_t)?, shares, exact)?;
     let mut runs = match split.start(keep) {
         Ok(()) => {
             split.begin_sample(sigmas, substeps);
@@ -641,9 +693,10 @@ pub(super) fn block_velocity<'a>(
             let begin = |model: &mut dyn DiffusionModel| begin_prediction(model, sigma, max_sigma, shape, cond);
             match split.predict(primary, secondary, sigma, cond, &begin) {
                 Ok(out) => {
-                    if told != split.bounds() {
-                        told = split.bounds().to_vec();
-                        settled(Ok(&told))?;
+                    let ran = split.ran();
+                    if told != ran.bounds {
+                        told = ran.bounds.to_vec();
+                        settled(Ok(ran))?;
                     }
                     return Ok(out);
                 }
