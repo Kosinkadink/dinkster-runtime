@@ -969,6 +969,73 @@ impl SafetensorsFile {
         self.contains(&format!("{prefix}.weight")) || self.contains(&format!("{prefix}.q_weight"))
     }
 
+    fn grouped_int8_spec(
+        &self,
+        prefix: &str,
+        group_size: usize,
+        convrot_groupsize: usize,
+        declared: Option<usize>,
+    ) -> Result<QuantSpec> {
+        let weight = self.meta(&format!("{prefix}.weight"))?;
+        let scales = self.meta(&format!("{prefix}.weight_s_rel"))?;
+        let ([n, row], [rows, groups]) = (weight.shape.as_slice(), scales.shape.as_slice()) else {
+            bail!("Expected matrix weight and relative scales at {prefix}");
+        };
+        let k = groups.checked_mul(group_size).context("Grouped input width overflow")?;
+        let row_bits = row.checked_mul(8).context("Packed row width overflow")?;
+        if *n == 0 || n != rows || k == 0 || row_bits % k != 0 {
+            bail!("Invalid grouped weight or scale dimensions at {prefix}");
+        }
+        let bits = row_bits / k;
+        if !(3..=6).contains(&bits) || declared.is_some_and(|width| width != bits) {
+            bail!("Packed row does not match grouped format at {prefix}: {bits} bits");
+        }
+        if bits != 4 {
+            let channel = self.meta(&format!("{prefix}.weight_s_channel"))?;
+            let check_bytes = |meta: &TensorMeta| -> Result<()> {
+                let expected = meta.shape.iter().copied().try_fold(meta.dtype.byte_size(), usize::checked_mul);
+                if expected != Some(meta.byte_len()) {
+                    bail!("Invalid byte length for {}", meta.name);
+                }
+                Ok(())
+            };
+            for meta in [weight, scales, channel] {
+                check_bytes(meta)?;
+            }
+            if self.contains(&format!("{prefix}.weight_correction")) {
+                bail!("Unsupported W{bits}A8 correction at {prefix}");
+            }
+            let bias = format!("{prefix}.bias");
+            if self.contains(&bias) {
+                let meta = self.meta(&bias)?;
+                check_bytes(meta)?;
+                if meta.shape != [*n] || !matches!(meta.dtype, DType::F32 | DType::BF16 | DType::F16) {
+                    bail!("Expected one floating bias per W{bits}A8 output at {prefix}");
+                }
+            }
+            // The rowwise fallback rotates only 64-wide groups beyond the warp kernel limit.
+            if !matches!(convrot_groupsize, 64 | 256) || (convrot_groupsize == 256 && k > 28672)
+                || group_size % 16 != 0
+                || k % convrot_groupsize != 0 || weight.dtype != DType::I8
+                || scales.dtype != DType::F8E4M3 || channel.shape != [*n]
+                || !matches!(channel.dtype, DType::F32 | DType::BF16 | DType::F16)
+            {
+                bail!("Invalid W{bits}A8 planes, rotation or scales at {prefix}");
+            }
+            let cb = format!("{prefix}.weight_codebook");
+            if bits == 3 {
+                let table = self.meta(&cb)?;
+                check_bytes(table)?;
+                if table.shape != [8] || !matches!(table.dtype, DType::F32 | DType::BF16 | DType::F16) {
+                    bail!("Expected eight W3A8 codebook levels at {prefix}");
+                }
+            } else if self.contains(&cb) {
+                bail!("Uniform W{bits}A8 cannot use a codebook at {prefix}");
+            }
+        }
+        Ok(QuantSpec::AsymW4A8Int8 { group_size, convrot_groupsize, bits })
+    }
+
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
         let w_key = format!("{prefix}.weight");
         if let Some(q) = self.tensors.get(&format!("{prefix}.q_weight")) {
@@ -1044,19 +1111,14 @@ impl SafetensorsFile {
                     full_precision_mm: cfg.full_precision_matrix_mult,
                 }),
                 "asym_w4a8_int8" | "w4a8_int8" | "w6a8_int8" | "w5a8_int8" | "w3a8_int8" => {
-                    let w_meta = self.meta(&w_key)?;
-                    let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
-                    let k = s_rel_meta.shape[1] * cfg.group_size;
-                    let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
-                    Ok(QuantSpec::AsymW4A8Int8 {
-                        group_size: cfg.group_size,
-                        convrot_groupsize: if cfg.convrot || cfg.convrot_groupsize > 0 {
-                            cfg.convrot_groupsize.max(256)
-                        } else {
-                            256
-                        },
-                        bits,
-                    })
+                    let bits = match cfg.format.as_str() {
+                        "w6a8_int8" => 6,
+                        "w5a8_int8" => 5,
+                        "w3a8_int8" => 3,
+                        _ => 4,
+                    };
+                    let rotation = if bits == 4 { cfg.convrot_groupsize.max(256) } else { cfg.convrot_groupsize };
+                    self.grouped_int8_spec(prefix, cfg.group_size, rotation, Some(bits))
                 }
                 other => bail!("Unsupported comfy_quant format '{other}' at {prefix}"),
             };
@@ -1070,14 +1132,7 @@ impl SafetensorsFile {
             });
         }
         if self.contains(&format!("{prefix}.weight_s_rel")) && self.contains(&format!("{prefix}.weight_s_channel")) {
-            let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
-            let k = s_rel_meta.shape[1] * 16;
-            let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
-            return Ok(QuantSpec::AsymW4A8Int8 {
-                group_size: 16,
-                convrot_groupsize: 256,
-                bits,
-            });
+            return self.grouped_int8_spec(prefix, 16, 256, None);
         }
         if w_meta.dtype == DType::F8E4M3 {
             if let Ok(ws_meta) = self.meta(&format!("{prefix}.weight_scale")) {
@@ -1119,7 +1174,7 @@ impl SafetensorsFile {
             return Ok((w.shape[0], w.shape[1] * 2));
         }
         let w_meta = self.meta(&format!("{prefix}.weight"))?;
-        let mut out_features = w_meta.shape[0];
+        let mut out_features = *w_meta.shape.first().context("Expected non-scalar linear weight")?;
         let in_features = match spec {
             QuantSpec::MxFp8 {
                 orig_shape: Some([orig_out, orig_in]),
@@ -2237,6 +2292,15 @@ mod tests {
         trunc_gguf.extend_from_slice(&4u64.to_le_bytes());
         trunc_gguf.extend_from_slice(b"blk0");
         check_err("truncated.gguf", &trunc_gguf);
+
+        // The scale range fits the file but omits the last group of a 256-column W6 row.
+        let path = dir.join("short_scales.safetensors");
+        write_raw_safetensors(&path, &[], &[
+            RawSafetensorEntry { name: "x.weight", dtype: "I8", shape: &[1, 192], data: &[0; 192] },
+            RawSafetensorEntry { name: "x.weight_s_rel", dtype: "F8_E4M3", shape: &[1, 16], data: &[0; 15] },
+            RawSafetensorEntry { name: "x.weight_s_channel", dtype: "F32", shape: &[1], data: &[0; 4] },
+        ]).unwrap();
+        assert!(SafetensorsFile::open(&path).and_then(|st| st.module_quant_spec("x")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
