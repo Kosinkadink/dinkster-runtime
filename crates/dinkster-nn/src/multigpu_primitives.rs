@@ -1490,12 +1490,12 @@ impl<'a> Usp2dAttentionContext<'a> {
     /// whose transfer for the current step came behind that one could not finish the
     /// step the meeting waits for.
     ///
-    /// The first cuBLASLt product on a device does not return while a kernel on that
-    /// device waits for a peer, and until it returns no thread can queue a copy between
-    /// the two devices (`benches/plan_query_during_spin.cu`). A rank that had queued its
-    /// pass ahead and went on to a product new to its device, as a model's first pass
-    /// does, would be in the driver until a meeting whose transfer the peer could no
-    /// longer queue.
+    /// The first cuBLASLt product on a device, and the plan query of some products,
+    /// do not return while a kernel on that device waits for a peer, and until they
+    /// return no thread can queue a copy between the two devices
+    /// (`benches/plan_query_during_spin.cu`). A rank that had queued its pass ahead and
+    /// went on to such a call, as a model's first pass does, would be in the driver
+    /// until a meeting whose transfer the peer could no longer queue.
     ///
     /// The ranks of a head split queue ahead. Their meetings wait for a peer's kernels
     /// and for no copy that the peer queues, and neither of these holds a kernel back.

@@ -1,8 +1,8 @@
-//! A Ring on two devices where one rank is at every meeting a second before the other
-//! and goes on from its attention to a cuBLASLt product its device has not run before,
-//! as a block's linear layers follow its attention the first time a model runs. That
-//! product does not return while a kernel on the caller's device waits for a peer, and
-//! until it returns the peer cannot queue a copy between the devices
+//! A Ring on two devices where one rank starts a second after the other, and the other
+//! goes on from its attention to a cuBLASLt product its device has not run before, as a
+//! model's linear layers follow its attention the first time it runs. That product does
+//! not return while a kernel on the caller's device waits for a peer, and until it
+//! returns the peer cannot queue a copy between the devices
 //! (`benches/plan_query_during_spin.cu`).
 //!
 //! The product must be the first on its device, so this file is a process of its own
@@ -78,6 +78,8 @@ fn a_ring_ends_when_the_rank_ahead_goes_on_to_its_first_product() -> Result<()> 
             let (q, k, v) = (held(&rows.q)?, held(&rows.k)?, held(&rows.v)?);
             let out = VmmAllocation::alloc(backend, local * ROW * 2)?;
             let scratch = VmmAllocation::alloc(backend, layout.total_bytes.max(256))?;
+            // Dropped before the memory above: a rank that fails drains its device first.
+            let rank = rank;
             let (kernel_scratch, capacity) = backend.workspace_ptr_and_cap();
             let exchange = rank.attention(backend, scratch.as_mut_ptr().cast(), &layout)?;
             rank.meet()?;

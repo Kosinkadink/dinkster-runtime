@@ -24,6 +24,8 @@
 //   occupancy             cudaOccupancyMaxActiveBlocksPerMultiprocessor of a kernel never launched
 //   launch-first          the first launch of a kernel never launched
 //   malloc                cudaMalloc, which returns at once in every setup
+//   sync                  cudaStreamSynchronize of the spinning device's stream, which
+//                         waits for the kernel by its nature; run for its witness
 // <setup>: where the caller is and what is queued, with peer access between the devices:
 //   same                  the caller is on the spinning device
 //   other                 the caller is on the other device
@@ -44,42 +46,47 @@
 //
 // Measured on two RTX PRO 6000 Blackwell with a direct link, driver 595.99.02, CUDA
 // 13.2, Linux 7.0, each cell three times unless said otherwise. "Waits" means the call
-// returned only once the kernel had ended; every other call returned within 0.5 ms, the
-// first heuristic of a process within 120 ms and a first product that does not wait
-// within 2 ms.
+// returned only once the kernel had ended; every other call returned within 2 ms, the
+// first heuristic of a process within 120 ms. heuristic-* stands for heuristic-first
+// and heuristic-new-shape, which plan 128 x 12288 x 3072 BF16 without a bias.
+// heuristic-plan was run with --plan=2048,64,3072,9,1, the last layer of Qwen-Image as a
+// rank of two plans it for a latent of 128 x 128.
 //
-//   setup                 heuristic-*   matmul-first   occupancy     launch-first   malloc
-//   same                  -             waits          -             -              -
-//   same-peer-copy        -             waits          -             -              -
-//   same-peer-copy-out    -             waits          -             -              -
-//   other                 -             -              -             -              -
-//   other-peer-copy       -             waits          once of four  once of four   -
-//   other-peer-copy-out   -             -              -             -              -
+//   setup                 heuristic-*   heuristic-plan   matmul-first   occupancy     launch-first   malloc
+//   same                  -             waits            waits          -             -              -
+//   same-peer-copy        -             waits            waits          -             -              -
+//   same-peer-copy-out    -             waits            waits          -             -              -
+//   other                 -             -                -              -             -              -
+//   other-peer-copy       -             waits            waits          once of four  once of four   -
+//   other-peer-copy-out   -             -                -              -             -              -
 //
-// heuristic-same-shape ran once, in the four setups whose name does not end in -out,
-// and heuristic-plan has not been run. With --no-kernel, run in setup same, no call
-// takes longer than it does where the table has a dash. With CUDA_MODULE_LOADING=EAGER,
-// run once in those four setups, heuristic-first and matmul-first wait in all four and
+// heuristic-plan with --plan=9,3072,12288,9,1 returned at once in setups same and
+// same-peer-copy-out, run once: whether a plan query waits depends on the product.
+// With --no-kernel, run in setup same, no call takes longer than it does where the
+// table has a dash. With CUDA_MODULE_LOADING=EAGER, run once in the four setups whose
+// name does not end in -out, heuristic-first and matmul-first wait in all four and
 // occupancy and launch-first in none.
 //
-// What the witness could do while matmul-first waited:
-//   setup same:             peer and peer-back waited for the kernel too; launch, memcpy
-//                           and malloc returned at once
-//   setup other-peer-copy:  the caller is on the witness's device, and every witness
-//                           waited
+// What the witness could do while the call waited:
+//   matmul-first, setup same:             peer and peer-back waited for the kernel too;
+//                                         launch, memcpy and malloc returned at once
+//   matmul-first, setup other-peer-copy:  the caller is on the witness's device, and
+//                                         every witness waited
+//   heuristic-plan, where it waited:      peer waited for the kernel too
+//   sync, the three same setups:          peer, peer-back and launch returned at once,
+//                                         twice each
 // While malloc was the call, peer and launch returned at once.
 //
-// So the first cuBLASLt product on a device where a kernel waits for a peer does not
-// return until that kernel ends, and until it returns no thread can queue a peer copy
-// to or from that device. A rank that queued its pass ahead and went on to a product it
-// had not run before would be in the driver until its meeting, while the peer could not
-// queue the transfer that meeting waits for. Every rank of a Ring therefore waits on the
-// host for each meeting before it queues what follows (`Usp2dAttentionContext::met`),
-// and `crates/dinkster-nn/tests/exchange_late_peer.rs` runs ranks that would otherwise
-// stop each other. A head split's meetings wait for kernels alone, which the witness
-// could launch throughout. In the sample that led here the rank
-// ahead was in a plan query, inside the library's occupancy request, a call that waited
-// here once in four runs in one setup.
+// So the first cuBLASLt product on a device where a kernel waits for a peer, and the
+// plan query of some products there, do not return until that kernel ends, and until
+// they return no thread can queue a peer copy to or from that device. A rank that
+// queued its pass ahead and went on to such a call would be in the driver until its
+// meeting, while the peer could not queue the transfer that meeting waits for. A thread
+// that waits for the kernel in cudaStreamSynchronize keeps nothing out. Every rank of a
+// Ring therefore waits on the host for each meeting before it queues what follows
+// (`Usp2dAttentionContext::met`), and `crates/dinkster-nn/tests/exchange_late_peer.rs`
+// runs ranks that would otherwise stop each other. A head split's meetings wait for
+// kernels alone, which the witness could launch throughout.
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -254,6 +261,8 @@ int main(int argc, char** argv) {
         run = [&] { never_launched<<<16, 256, 0, stream>>>((float*)x, 4096); OK(cudaGetLastError()); };
     } else if (call == "malloc") {
         run = [&] { OK(cudaMalloc(&x, 1 << 20)); };
+    } else if (call == "sync") {
+        run = [&] { OK(cudaStreamSynchronize(spin_stream)); };
     } else {
         fprintf(stderr, "unknown call %s\n", call.c_str()); return 2;
     }

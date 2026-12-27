@@ -620,10 +620,9 @@ thread_local! {
 /// it holds a `RankPassGuard`.
 ///
 /// Such a thread must not give memory back to the driver between meeting its peers and
-/// the end of the pass. A peer queues its whole pass without waiting for this thread, and
-/// that can include a copy from or to this rank's device (`cuMemcpyPeerAsync`: Ring's key
-/// and value transfers, the gather of the ranks' results) behind a kernel that waits for
-/// work this thread has yet to queue. While such a copy is queued, `cudaHostUnregister`,
+/// the end of the pass. A peer can queue ahead of this thread, and that can include a
+/// copy from or to this rank's device (`cuMemcpyPeerAsync`: the gather of the ranks'
+/// results) behind a kernel that waits for work this thread has yet to queue. While such a copy is queued, `cudaHostUnregister`,
 /// `cudaFreeHost` and `cudaFree` on this rank's device wait for it, so the thread waits
 /// for the peer and the peer for the thread, and neither returns
 /// (`benches/driver_calls_during_spin.cu` measures the calls). So the ranks meet inside
