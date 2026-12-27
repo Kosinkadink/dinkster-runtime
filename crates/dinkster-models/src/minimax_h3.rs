@@ -3025,7 +3025,7 @@ impl MiniMaxH3Model {
         self.streamer.factor_owner()
     }
 
-    pub fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+    pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
         let mut owners: Vec<Arc<dyn dinkster_hal::HostWeightOwner>> = vec![self.adaln.host_owner()];
         for host in self.streamer.host_weight_owners() {
             owners.push(host);
@@ -3483,7 +3483,7 @@ impl MiniMaxH3Model {
         self.a_patch_spec.is_none()
     }
 
-    pub fn sequence_capacity(
+    pub(crate) fn sequence_capacity(
         &self,
         cfg: Usp2dConfig,
         text_len: usize,

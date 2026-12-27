@@ -256,6 +256,8 @@ def main() -> None:
                 ran = record["ran"][-1]["split"] if record["ran"] else None
                 if ran != expected or (out is None) != (expected is None):
                     failures.append(f"{name}: {label} ran {ran}, expected {expected}")
+                if out is not None and not record["equals_one_device"]:
+                    failures.append(f"{name}: {label} differs from one device")
                 if expected == "weights" and len(record["weight_ranges"]) != len(assigned):
                     failures.append(f"{name}: {label} left ranges {record['weight_ranges']}")
                 if expected != "weights" and record["weight_ranges"]:
