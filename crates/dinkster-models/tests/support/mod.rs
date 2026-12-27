@@ -299,7 +299,7 @@ pub fn uneven_shares_match_one_rank(
         }
         // Ring joins the parts of each sum in another order, and FP8 rounds what it
         // sends to three bits. One BF16 step at the largest value is 0.0044 of it: Ring
-        // lands within 0.011 of one rank on an RTX 4070 Ti and FP8 within 0.035.
+        // lands within 0.011 of one rank on an RTX 4070 Ti and FP8 within 0.036.
         for (heads, ring) in [(1, 2), (1, 3), (1, 4), (2, 2), (2, 1), (3, 1)] {
             let exact = run(heads, ring, false)?;
             assert!(difference(&exact, &whole) < 0.02, "{}", case(heads, ring));
