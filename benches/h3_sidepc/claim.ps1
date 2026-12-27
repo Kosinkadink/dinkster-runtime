@@ -43,19 +43,36 @@ function Sample {
     $rate=($out-$prev[1])/($now-$prev[0]);$inputRate=($reads-$prev[2])/($now-$prev[0])
     $prev=@($now,$out,$reads)
     if($used -ge 95 -or ($used -ge 90 -and ($rate -ge 256 -or $inputRate -ge 4096))){if($null -eq $since){$since=$now}}else{$since=$null}
-    Add-Content "$Tag-pressure.csv" "$(Get-Date -Format o),$used,$commit,$out,$rolling,$rate,$inputRate"
-    if($used -ge 98 -or $commit -ge 95 -or $rolling -ge 16384 -or ($null -ne $since -and $now-$since -ge 5)){throw 'Pressure stop'}
+    Add-Content "$Tag-pressure.csv" "$(Get-Date -Format o),$used,$commit,$out,$rolling,$rate,$inputRate,$($r.AvailableMBytes)"
+    if($r.AvailableMBytes -lt 2048 -or $used -ge 98 -or $commit -ge 95 -or $rolling -ge 16384 -or ($null -ne $since -and $now-$since -ge 5)){throw 'Pressure stop'}
 }
 $boundary=$PriorPages
 $locks = @()
 $uuid = 'GPU-720010eb-edb5-6aa2-0c88-7b4db07d47b7'
+function CheckGpu {
+    $report = nvidia-smi -q -x
+    if ($LASTEXITCODE -ne 0) { throw 'GPU query failed' }
+    $xml = [xml]($report -join "`n")
+    $cards = $xml.SelectNodes('/nvidia_smi_log/gpu')
+    if ($cards.Count -ne 1 -or $cards[0].uuid -ne $uuid -or $xml.nvidia_smi_log.driver_version -ne '610.88') {
+        throw 'Unexpected GPU or driver'
+    }
+    $card = $cards[0]
+    if ($card.fb_memory_usage.used -notmatch '^(\d+) MiB$' -or [long]$Matches[1] -ge 1024) { throw 'GPU memory admission failed' }
+    if ($card.utilization.gpu_util -notmatch '^(\d+)\s*%$' -or [long]$Matches[1] -ge 10) { throw 'GPU utilization admission failed' }
+    $processes = $card.SelectSingleNode('processes')
+    if ($null -eq $processes -or $processes.SelectNodes('./text()[normalize-space()]').Count) { throw 'Missing GPU process data' }
+    foreach ($entry in $processes.SelectNodes('*')) {
+        if ($entry.LocalName -ne 'process_info' -or $entry.type -notin @('G','C+G')) { throw 'Competing compute or invalid GPU process data' }
+    }
+}
 try {
     foreach ($path in @('C:\gpu-claims\gpu0.lock','C:\Users\kosin\gpu-claims\gpu0.lock')) {
         $locks += [IO.File]::Open($path,'Open','ReadWrite','None')
     }
-    if ((nvidia-smi --query-gpu=uuid --format=csv,noheader).Trim() -ne $uuid) {throw 'Wrong card'}
+    CheckGpu
     . Sample
-    if($used -ge 90 -or $commit -ge 90 -or (Get-PSDrive C).Free -lt 100GB){throw 'Admission failed'}
+    if($r.AvailableMBytes -lt 32768 -or $used -ge 90 -or $commit -ge 90 -or (Get-PSDrive C).Free -lt 200GB){throw 'Admission failed'}
     $line = "$(Get-Date -Format o) T-01a2b5c0-b51e-705d-b42c-c2d6a397fee6 SM86 H3 $uuid $Tag"
     Add-Content C:\Users\kosin\gpu-claims\gpu0.claims $line
     foreach ($f in $locks) {
