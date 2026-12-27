@@ -27,8 +27,9 @@ use dinkster_nn::window_plan::{
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, SequenceRank, StreamShare,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, AddressLease,
+    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, SequenceRank,
+    StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -223,6 +224,8 @@ struct FluxShare<'a> {
     text: usize,
     /// Receives the final layer's BF16 rows for the image tokens the rank holds.
     rows: &'a mut Vec<u8>,
+    /// Receives the hold on the blocks' addresses once the pass has its scratch.
+    blocks: &'a mut Option<AddressLease>,
 }
 
 fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
@@ -2438,8 +2441,11 @@ impl FluxEngine {
         }
         // A rank that fails drains its device before others may take its weights: until
         // its peers learn of it, queued work can wait on them and reads these addresses.
+        // So the rank, which drains when it is dropped unfinished, is dropped first. The
+        // blocks are held once the pass has its scratch, which they give way to.
         let _stem = self.stem_head.hold_all()?;
-        let _blocks = self.streamer.hold_addresses();
+        let mut blocks = None;
+        let rank = rank;
         let mut rows = Vec::new();
         let s_txt = held.first.len();
         self.forward_tile(
@@ -2462,7 +2468,13 @@ impl FluxEngine {
                 rank: rank.rank,
                 config: rank.config,
                 fixed_clique: false,
-                share: Some(FluxShare { rank: &rank, held, text, rows: &mut rows }),
+                share: Some(FluxShare {
+                    rank: &rank,
+                    held,
+                    text,
+                    rows: &mut rows,
+                    blocks: &mut blocks,
+                }),
             }),
             BlockSpan::whole(),
         )?;
@@ -2489,7 +2501,7 @@ impl FluxEngine {
         w_orig: usize,
         y_patch_off: f32,
         x_patch_off: f32,
-        sequence: Option<FluxSequence<'_>>,
+        mut sequence: Option<FluxSequence<'_>>,
         span: BlockSpan<'_>,
     ) -> Result<()> {
         let window = self.streamer.block_window();
@@ -2691,6 +2703,9 @@ impl FluxEngine {
         });
 
         let s_base = self.ensure_scratch(cur)?;
+        if let Some(share) = sequence.as_mut().and_then(|sequence| sequence.share.as_mut()) {
+            *share.blocks = self.streamer.hold_addresses();
+        }
         let usp = match (&sequence, &usp_layout) {
             (Some(sequence), Some((layout, global_tokens))) => Some(match &sequence.share {
                 Some(share) => {

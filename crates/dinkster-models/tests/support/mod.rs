@@ -6,9 +6,9 @@
 
 use anyhow::Result;
 use dinkster_hal::multigpu::MultiGpuCommClique;
-use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend};
+use dinkster_hal::{BackendKind, BackendRegistry, ComputeBackend, CudaBackend};
 use dinkster_kernels::{AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext};
-use dinkster_models::unified::{DiffusionConditioning, DiffusionTensorShape};
+use dinkster_models::unified::{DiffusionConditioning, DiffusionModel, DiffusionTensorShape};
 use dinkster_nn::Usp2dConfig;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -420,5 +420,31 @@ pub fn uneven_shares_match_one_rank(
         assert_eq!(rows(&required)?, recorded, "a refused {exchange} pass was recorded");
         assert_eq!(at(None, config)?, ran, "{exchange} after a refused pass");
     }
+    Ok(())
+}
+
+/// Checks that ranks whose weights fill their devices give a split its scratch. Parking
+/// a rank gives up its scratch, and its device is then left no memory beyond what the
+/// rank holds once its weights are back. `split` predicts over the ranks through a group
+/// made before this is called, and must return what it returns with room to spare.
+pub fn a_split_takes_its_scratch_from_weights<M: DiffusionModel>(
+    ranks: &mut [M],
+    mut split: impl FnMut(&mut [M]) -> Result<Vec<f32>>,
+) -> Result<()> {
+    let roomy = split(ranks)?;
+    let mut budgets = Vec::new();
+    for rank in ranks.iter_mut() {
+        let backend = rank.backend().clone();
+        backend.bind_thread();
+        rank.park_to_host()?;
+        rank.resume_on_gpu(0)?;
+        budgets.push(backend.vram_budget_bytes());
+        backend.set_budget_bytes(backend.allocated_vram_bytes());
+    }
+    let filled = split(ranks);
+    for (rank, budget) in ranks.iter().zip(budgets) {
+        rank.backend().set_budget_bytes(budget);
+    }
+    assert_eq!(filled?, roomy, "a split of ranks whose weights fill their devices");
     Ok(())
 }
