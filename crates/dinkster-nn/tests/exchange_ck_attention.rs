@@ -301,6 +301,12 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
         let rounding = apart(&int8, &exact);
         assert!(rounding > 0.002 && rounding < 0.08, "INT8 on one rank is {rounding} from exact");
 
+        let named = |config| {
+            let step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
+            let _installed = step.install();
+            divided(&backends, config, &rows)
+        };
+
         // Each rank of a head split runs whole attention for its heads over the keys
         // one rank holds, in their order. INT8 rounds per head and padding takes no
         // part, so the result is that of one rank.
@@ -309,6 +315,8 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             let (split, report) = scheduled(REQUIRED, || divided(&backends, config, &rows))?;
             ran(&report, "ulysses");
             assert_eq!(split, int8, "{heads} ranks of whole heads, {tokens} tokens");
+            // A sample that names the method without a schedule gets the same.
+            assert_eq!(named(config)?, int8, "{heads} ranks, the method named without a schedule");
         }
 
         // Ring joins what each rank found over part of the keys. It rounds each part by
@@ -326,14 +334,7 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             // The exact exchange of the same ranks is nearer still: INT8 ran.
             let bf16 = divided(&backends, config, &rows)?;
             assert!(apart(&bf16, &exact) < 0.5 * from_exact, "{heads} by {ring} ranks");
-            // A sample that names the method without a schedule gets it in Ring as it
-            // does on one rank.
-            let named = {
-                let step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
-                let _installed = step.install();
-                divided(&backends, config, &rows)?
-            };
-            assert_eq!(named, split, "{heads} by {ring} ranks, the method named without a schedule");
+            assert_eq!(named(config)?, split, "{heads} by {ring} ranks, the method named without a schedule");
             // Ranks without peer access pass keys and values through host memory and
             // attend over the same rows.
             if heads == 1 {

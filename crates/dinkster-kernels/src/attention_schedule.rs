@@ -286,8 +286,9 @@ impl AttentionStepContext {
     /// pass, in the exchange or in a call a rank makes by itself, refuses the pass before
     /// a block is recorded, so the report never lists blocks of a pass that did not run.
     ///
-    /// Without a schedule nothing is reported, and Ring follows the sample's one method
-    /// where every rank can run it, as a whole-head call does by itself.
+    /// Without a schedule nothing is reported, and the exchange follows the sample's one
+    /// method where every rank can run it. Where one cannot, Ring runs exact attention
+    /// and a whole-head call is dispatched as a call outside an exchange is.
     pub fn for_exchange(
         mut self,
         blocks: usize,
@@ -353,19 +354,23 @@ impl AttentionStepContext {
             self.site = AttentionSite::Exchange;
             self.policy = Method::AutoExact;
             self.options = AttentionOptions::from_policy(self.policy);
-        } else if calls.iter().any(|call| call.partial) {
-            let dense = self.effective_options().dense_blocks_mask;
+        } else {
+            let options = self.effective_options();
             let kept_dense = self.is_step_in_active_window();
+            // The sample's own least length for a quantized method, where it sets one.
+            let long_enough = tokens >= options.min_tokens as usize;
             let methods = (0..blocks)
                 .map(|block| {
-                    match kept_dense && block < 64 && (dense >> block) & 1 != 0 {
+                    match kept_dense && block < 64 && (options.dense_blocks_mask >> block) & 1 != 0 {
                         true => self.resolve_fallback_policy(),
                         false => self.resolve_effective_policy(),
                     }
                 })
-                .map(|method| match exchange_runs(method) && declined(method, true).is_none() {
-                    true => method,
-                    false => Method::AutoExact,
+                .map(|method| {
+                    match long_enough && exchange_runs(method) && declined(method, true).is_none() {
+                        true => method,
+                        false => Method::AutoExact,
+                    }
                 })
                 .collect();
             self.exchange = Some(Arc::new(ExchangePlan { methods }));
