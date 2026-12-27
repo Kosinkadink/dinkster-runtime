@@ -1475,10 +1475,10 @@ impl<'a> Usp2dAttentionContext<'a> {
         }
     }
 
-    /// Called once this rank has queued a meeting. The rank waits here, on the host, until
-    /// the meeting has happened, so that it queues nothing and calls nothing in the driver
-    /// while a kernel of its own waits for a peer. A rank that queued its pass ahead
-    /// could stop the group in two ways.
+    /// Called once this rank has queued a meeting. A rank of a Ring waits here, on the
+    /// host, until the meeting has happened, so that it queues nothing and calls nothing in
+    /// the driver while a kernel of its own waits for a peer. A rank of a Ring that queued
+    /// its pass ahead could stop the group in two ways.
     ///
     /// The driver runs work that waits for another stream's event through a few queues
     /// that every stream of a device shares: four for copies to host memory, four for
@@ -1496,8 +1496,14 @@ impl<'a> Usp2dAttentionContext<'a> {
     /// pass ahead and went on to a product new to its device, as a model's first pass
     /// does, would be in the driver until a meeting whose transfer the peer could no
     /// longer queue.
+    ///
+    /// The ranks of a head split queue ahead. Their meetings wait for a peer's kernels
+    /// and for no copy that the peer queues, and neither of these holds a kernel back.
     fn met(&self) -> Result<()> {
-        self.lane_backend.sync_compute()
+        if self.cfg.ring_degree > 1 {
+            self.lane_backend.sync_compute()?;
+        }
+        Ok(())
     }
 }
 

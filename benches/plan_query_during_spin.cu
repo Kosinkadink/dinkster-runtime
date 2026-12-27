@@ -73,10 +73,11 @@
 // return until that kernel ends, and until it returns no thread can queue a peer copy
 // to or from that device. A rank that queued its pass ahead and went on to a product it
 // had not run before would be in the driver until its meeting, while the peer could not
-// queue the transfer that meeting waits for. Every rank of a sequence exchange therefore
-// waits on the host for each meeting before it queues what follows
-// (`Usp2dAttentionContext::met`), and `crates/dinkster-nn/tests/exchange_late_peer.rs`
-// runs ranks that would otherwise stop each other. In the sample that led here the rank
+// queue the transfer that meeting waits for. Every rank of a Ring therefore waits on the
+// host for each meeting before it queues what follows (`Usp2dAttentionContext::met`),
+// and `crates/dinkster-nn/tests/exchange_late_peer.rs` runs ranks that would otherwise
+// stop each other. A head split's meetings wait for kernels alone, which the witness
+// could launch throughout. In the sample that led here the rank
 // ahead was in a plan query, inside the library's occupancy request, a call that waited
 // here once in four runs in one setup.
 #include <cublasLt.h>

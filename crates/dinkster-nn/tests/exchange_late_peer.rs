@@ -1,7 +1,7 @@
 //! A Ring on two devices where one rank is at every meeting a second before the other
 //! and goes on from its attention to a cuBLASLt product its device has not run before,
 //! as a block's linear layers follow its attention the first time a model runs. That
-//! product does not return while a kernel on the caller's stream waits for a peer, and
+//! product does not return while a kernel on the caller's device waits for a peer, and
 //! until it returns the peer cannot queue a copy between the devices
 //! (`benches/plan_query_during_spin.cu`).
 //!
