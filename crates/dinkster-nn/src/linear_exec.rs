@@ -238,6 +238,24 @@ pub unsafe fn exec_attention_bf16(
     )
 }
 
+/// Diagnostic: with `DK_MXFP8_DISPATCH` set, prints to stderr the first time an MXFP8
+/// layer of a shape multiplies natively or decoded, and every thousandth time after.
+fn note_mxfp8_dispatch(path: &'static str, m: usize, n: usize, k: usize) {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SEEN: Mutex<BTreeMap<(&'static str, usize, usize, usize), u64>> = Mutex::new(BTreeMap::new());
+    if !*ON.get_or_init(|| std::env::var_os("DK_MXFP8_DISPATCH").is_some()) {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap();
+    let count = seen.entry((path, m, n, k)).or_insert(0);
+    *count += 1;
+    if *count == 1 || *count % 1000 == 0 {
+        eprintln!("mxfp8 dispatch: {path} rows={m} outputs={n} inputs={k} calls={count}");
+    }
+}
+
 /// Scratch workspace required by `exec_linear` when running INT8 or unfused input activations.
 pub struct LinearScratch {
     pub q_act_i8: *mut i8,    // [max_M, max_K]
@@ -3083,6 +3101,7 @@ pub unsafe fn exec_linear_with_workspace(
                     )
                     .is_ok()
                 {
+                    note_mxfp8_dispatch("native", m, n, k);
                     return apply_post_gemm_epilogue(
                         epi_dst as *const c_void,
                         m,
@@ -3177,10 +3196,12 @@ pub unsafe fn exec_linear_with_workspace(
                     .is_ok()
                 {
                     ran_hw_mxfp8 = true;
+                    note_mxfp8_dispatch("native", m, n, k);
                 }
             }
 
             if !ran_hw_mxfp8 {
+                note_mxfp8_dispatch("decoded", m, n, k);
                 let tile_n = dequant_columns(m, k, n)?;
                 if tile_n == n {
                     dk_mxfp8_dequant_tile(
