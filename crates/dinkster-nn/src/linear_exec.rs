@@ -773,11 +773,25 @@ unsafe fn accumulate_svd_residual_gemm(
     mid_scratch: *mut c_void,
     y_inout: *mut c_void,
 ) -> Result<()> {
+    svd_down(backend, svd, base_u8, x_act, m, k, act_dtype, mid_scratch)?;
+    svd_up(backend, svd, base_u8, mid_scratch, m, n, y_inout)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn svd_down(
+    backend: &CudaBackend,
+    svd: &SvdResidualSpec,
+    base_u8: *const u8,
+    x_act: *const c_void,
+    m: usize,
+    k: usize,
+    act_dtype: DType,
+    mid_scratch: *mut c_void,
+) -> Result<()> {
     if act_dtype != DType::BF16 {
         bail!("SVDQuant residual GEMM requires BF16 activations, got {act_dtype:?}");
     }
     let down_ptr = base_u8.add(svd.down_bf16_off) as *const c_void;
-    let up_ptr = base_u8.add(svd.up_bf16_off) as *const c_void;
     backend.gemm_float_raw(
         x_act,
         down_ptr,
@@ -789,9 +803,21 @@ unsafe fn accumulate_svd_residual_gemm(
         DType::BF16,
         1.0,
         0.0,
-    )?;
+    )
+}
+
+unsafe fn svd_up(
+    backend: &CudaBackend,
+    svd: &SvdResidualSpec,
+    base_u8: *const u8,
+    mid_scratch: *const c_void,
+    m: usize,
+    n: usize,
+    y_inout: *mut c_void,
+) -> Result<()> {
+    let up_ptr = base_u8.add(svd.up_bf16_off) as *const c_void;
     backend.gemm_float_raw(
-        mid_scratch as *const c_void,
+        mid_scratch,
         up_ptr,
         std::ptr::null(),
         y_inout,
@@ -3644,6 +3670,19 @@ pub unsafe fn exec_linear(
             } else {
                 x_raw_act
             };
+            // A fused activation and a caller-provided activation can both live in
+            // act_buf. Preserve the narrow projection before smoothing that buffer
+            // in place. The weight-only path leaves the M x K byte input arena free.
+            let projected = svd.as_ref().filter(|_| {
+                !smooth_ptr.is_null() && x_for_svd == scratch.act_buf.cast_const()
+            });
+            if let Some(sv) = projected {
+                if sv.rank > k / 2 || scratch.q_act_i8.is_null() || scratch.q_act_i8.cast() == scratch.act_buf {
+                    bail!("NVFP4 smoothing needs separate scratch for the rank-{} projection", sv.rank);
+                }
+                svd_down(backend, sv, base_u8, x_for_svd, m, k, act_dtype, scratch.q_act_i8.cast())?;
+                act_used = 0;
+            }
             let x_for_main = if !smooth_ptr.is_null() {
                 let sm_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut c_void;
                 act_used += (m * k * elem_sz + 255) & !255;
@@ -3773,7 +3812,9 @@ pub unsafe fn exec_linear(
                 }
             }
 
-            if let Some(sv) = svd {
+            if let Some(sv) = projected {
+                svd_up(backend, sv, base_u8, scratch.q_act_i8.cast(), m, n, epi_dst)?;
+            } else if let Some(sv) = svd {
                 accumulate_svd_residual_gemm(
                     backend,
                     sv,

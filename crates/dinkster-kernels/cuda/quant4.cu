@@ -843,10 +843,10 @@ __global__ void __launch_bounds__(128, 3) nvfp4_w4a16_mma_gemm_kernel(
 
 template <typename T>
 __global__ void __launch_bounds__(256) apply_prequant_or_smooth_kernel(
-    const T* __restrict__ x_in,
+    const T* x_in,
     const T* __restrict__ pre_quant_scale,
     const T* __restrict__ smooth_scale,
-    T* __restrict__ x_out,
+    T* x_out,
     int64_t rows,
     int64_t k
 ) {
