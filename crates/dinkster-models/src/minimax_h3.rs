@@ -6901,7 +6901,7 @@ impl MiniMaxH3Model {
                 );
                 let usp_scratch = Usp2dScratchLayout::plan(
                     wsl.total_ws,
-                    usp_cfg,
+                    pass_guard.config,
                     1,
                     seq_len,
                     NUM_HEADS,
@@ -7287,7 +7287,15 @@ impl MiniMaxH3Model {
                     Ok(None)
                 }
             };
-            dinkster_nn::run_sequence_ranks(clique, usp_cfg, seq_len, NUM_LAYERS, lanes, run_rank)?
+            let attention = dinkster_nn::SequenceAttention {
+                heads: NUM_HEADS,
+                key_heads: NUM_HEADS,
+                head_dim: HEAD_DIM,
+                local: &[],
+            };
+            dinkster_nn::run_sequence_ranks(
+                clique, usp_cfg, seq_len, NUM_LAYERS, attention, lanes, run_rank,
+            )?
         };
 
         ExecutionContext::finish_rank_pass(ranks_and_ctxs, clique, rank_results)?
