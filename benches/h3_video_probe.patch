@@ -1,0 +1,63 @@
+diff --git a/crates/dinkster-models/src/minimax_video_vae.rs b/crates/dinkster-models/src/minimax_video_vae.rs
+index b4d69a6..d0f56de 100644
+--- a/crates/dinkster-models/src/minimax_video_vae.rs
++++ b/crates/dinkster-models/src/minimax_video_vae.rs
+@@ -268,6 +268,9 @@ fn clip_tokens(image: bool, t: usize) -> usize {
+ }
+
+ fn tile_batch(image: bool, quantized: bool, tiles: usize) -> usize {
++    if !image && quantized && std::env::var_os("H3_PROBE_FOUR").is_some() {
++        return tiles.min(4);
++    }
+     tiles.min(if image { 16 } else if quantized { 2 } else { 7 })
+ }
+
+@@ -787,6 +790,7 @@ impl MiniMaxVideoVaeDecoder {
+         w_lat: usize,
+         out_frames_f32: &mut [f32],
+     ) -> Result<usize> {
++        let start_probe = std::time::Instant::now();
+         self.backend.bind_thread();
+         if t_lat == 0 || h_lat == 0 || w_lat == 0 {
+             bail!("Invalid latent dimensions [{t_lat}, {h_lat}, {w_lat}]");
+@@ -1193,8 +1197,10 @@ impl MiniMaxVideoVaeDecoder {
+
+         // The host pool counts the staging while this call holds it. It ends with the
+         // call, even on a failed decode, as the decoder's transient host demand says.
++        let stem_us = start_probe.elapsed().as_micros();
+         let pinned_upload = AccountedHostBuffer::ensure_pinned(&mut staging.0, upload_blob_bytes)?;
+         let pinned_out = AccountedHostBuffer::ensure_pinned(&mut staging.1, total_out_elems * 4)?;
++        let pin_us = start_probe.elapsed().as_micros();
+         {
+             let up = pinned_upload.as_mut_slice();
+             let put = |up: &mut [u8], abs_off: usize, src: &[u8]| {
+@@ -1250,6 +1256,7 @@ impl MiniMaxVideoVaeDecoder {
+         }
+
+         let stream = backend.compute_stream();
++        let issue_us = start_probe.elapsed().as_micros();
+         ws.copy_from_host_async(
+             off_z_latent,
+             &pinned_upload.as_slice()[..upload_blob_bytes],
+@@ -1595,7 +1602,9 @@ impl MiniMaxVideoVaeDecoder {
+         }
+
+         // Wait once for the entire multi-chunk GPU submission before unparking or leaving idle.
++        let queued_us = start_probe.elapsed().as_micros();
+         submission.finish()?;
++        let drained_us = start_probe.elapsed().as_micros();
+         let num_resident_blocks = streamer.num_resident();
+
+         let total_out_bytes = total_out_elems * 4;
+@@ -1605,7 +1614,11 @@ impl MiniMaxVideoVaeDecoder {
+                 &pinned_out.as_slice()[..total_out_bytes],
+             );
+         }
++        let copied_us = start_probe.elapsed().as_micros();
+         drop(head_held);
++        drop(staging);
++        let released_us = start_probe.elapsed().as_micros();
++        eprintln!("H3 probe batch={max_tile_batch} workspace={total_ws} resident={num_resident_blocks} cumulative_us={stem_us},{pin_us},{issue_us},{queued_us},{drained_us},{copied_us},{released_us}");
+
+         Ok(num_resident_blocks)
+     }
