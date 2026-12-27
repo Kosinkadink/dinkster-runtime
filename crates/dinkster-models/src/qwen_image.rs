@@ -28,9 +28,9 @@ use dinkster_nn::window_plan::{
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs, SequenceRank,
-    StreamShare,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, AddressLease,
+    BlobSink, BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs,
+    SequenceRank, StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -378,6 +378,8 @@ struct QwenImageShare<'a> {
     text: usize,
     /// Receives the final layer's BF16 rows for the image tokens the rank holds.
     rows: &'a mut Vec<u8>,
+    /// Receives the hold on the blocks' addresses once the pass has its scratch.
+    blocks: &'a mut Option<AddressLease>,
 }
 
 pub struct QwenImageEngine {
@@ -1389,7 +1391,7 @@ impl QwenImageEngine {
         y_patch_off: f32,
         x_patch_off: f32,
         span: BlockSpan<'_>,
-        share: Option<QwenImageShare<'_>>,
+        mut share: Option<QwenImageShare<'_>>,
     ) -> Result<()> {
         let window = self.streamer.block_window();
         span.blocks(window.clone(), self.num_layers)?;
@@ -1511,6 +1513,9 @@ impl QwenImageEngine {
         });
 
         let s_base = self.ensure_scratch(cur)?;
+        if let Some(share) = share.as_mut() {
+            *share.blocks = self.streamer.hold_addresses();
+        }
         let usp = match (&share, &usp_layout) {
             (Some(share), Some(layout)) => {
                 Some(share.rank.stream_attention(&self.backend, s_base, layout, share.text)?)
@@ -2672,8 +2677,11 @@ impl QwenImageEngine {
         }
         // A rank that fails drains its device before others may take its weights: until
         // its peers learn of it, queued work can wait on them and reads these addresses.
+        // So the rank, which drains when it is dropped unfinished, is dropped first. The
+        // blocks are held once the pass has its scratch, which they give way to.
         let _stem = self.stem_head.hold_all()?;
-        let _blocks = self.streamer.hold_addresses();
+        let mut blocks = None;
+        let rank = rank;
         let mut rows = Vec::new();
         let s_txt = held.first.len();
         self.forward_tile(
@@ -2692,7 +2700,13 @@ impl QwenImageEngine {
             0.0,
             0.0,
             BlockSpan::whole(),
-            Some(QwenImageShare { rank: &rank, held, text, rows: &mut rows }),
+            Some(QwenImageShare {
+                rank: &rank,
+                held,
+                text,
+                rows: &mut rows,
+                blocks: &mut blocks,
+            }),
         )?;
         // A request can arrive while the last queued blocks run on the device.
         self.backend.check_cancelled()?;

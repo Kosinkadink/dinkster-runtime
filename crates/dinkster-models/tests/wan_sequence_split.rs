@@ -203,6 +203,18 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
         assert_eq!(required.report()?, "[]");
     }
 
+    // Ranks that were parked take their scratch from weights that fill their devices.
+    let config = Usp2dConfig::new(1, 2, false)?;
+    let backends = ranks[..2].iter().map(|rank| rank.backend().clone()).collect();
+    let clique = support::clique(backends, config, 45, HEADS)?;
+    let input = latent(shapes[0]);
+    support::a_split_takes_its_scratch_from_weights(&mut ranks[..2], |ranks| {
+        let mut ranks: Vec<&mut UnifiedWanModel> = ranks.iter_mut().collect();
+        UnifiedWanModel::forward_sequence_f32(
+            &mut ranks, &clique, config, &input, shapes[0], &timestep, &cond,
+        )
+    })?;
+
     std::fs::remove_file(path)?;
     Ok(())
 }
