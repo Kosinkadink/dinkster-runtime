@@ -4961,12 +4961,13 @@ mod tests {
         Ok(())
     }
 
-    /// A BF16 layer rounds once, after its whole dot product, with dense weights and with FP8
-    /// weights decoded whole to BF16. Every input row holds 4096 and 1 in its first half and
-    /// 1, -4096 and 1 in its second, and the weights are ones, so every product is 3; a
-    /// half's sum rounded to BF16 on its own loses its ones, and the type's default plan sums
-    /// the halves apart at this size. Written, and added to a residual after and before
-    /// rounding, without and with a bias.
+    /// A BF16 layer rounds once, after its whole dot product, with dense weights and with
+    /// FP8, MXFP8, NVFP4 and GGUF weights decoded whole to BF16. Every input row holds 4096
+    /// and 1 in its first half and 1, -4096 and 1 in its second, and the weights are ones, so
+    /// every product is 3; a half's sum rounded to BF16 on its own loses its ones, and the
+    /// type's default plan sums the halves apart at this size. Written, and added to a
+    /// residual after and before rounding, without and with a bias. MXFP8 runs a row count
+    /// that no GPU multiplies natively.
     #[test]
     fn a_bf16_layer_rounds_after_its_whole_dot_product() {
         let _device = dinkster_hal::device_test_guard();
@@ -4989,7 +4990,12 @@ mod tests {
         let o_act = o_out + m * n * 2;
         let o_fp8 = o_act + m * n * 2;
         let o_scale = o_fp8 + n * k;
-        let o_decoded = o_scale + 256;
+        let o_e8m0 = o_scale + 256;
+        let o_fp4 = o_e8m0 + n * k / 32;
+        let o_ue4m3 = o_fp4 + n * k / 2;
+        let o_scale2 = o_ue4m3 + n * k / 16;
+        let o_q8 = o_scale2 + n * 4;
+        let o_decoded = o_q8 + n * k / 32 * 34;
         let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_decoded + n * k * 2).unwrap();
         let s = be.compute_stream();
         ws.upload_slice(0, &row.repeat(m), s).unwrap();
@@ -4998,6 +5004,16 @@ mod tests {
         // 0x38 is one in FP8 E4M3.
         ws.upload_slice(o_fp8, &vec![0x38u8; n * k], s).unwrap();
         ws.upload_slice(o_scale, &[1.0f32], s).unwrap();
+        // MXFP8 reads the FP8 ones with a scale of two to the power zero for every 32.
+        ws.upload_slice(o_e8m0, &vec![127u8; n * k / 32], s).unwrap();
+        // NVFP4: two ones a byte, a scale of one in UE4M3 for every 16 and one for every output.
+        ws.upload_slice(o_fp4, &vec![0x22u8; n * k / 2], s).unwrap();
+        ws.upload_slice(o_ue4m3, &vec![0x38u8; n * k / 16], s).unwrap();
+        ws.upload_slice(o_scale2, &vec![1.0f32; n], s).unwrap();
+        // GGUF Q8_0: for every 32 weights an FP16 scale of one, then 32 int8 ones.
+        let mut q8 = half::f16::ONE.to_le_bytes().to_vec();
+        q8.extend([1u8; 32]);
+        ws.upload_slice(o_q8, &q8.repeat(n * k / 32), s).unwrap();
         let scratch = LinearScratch {
             q_act_i8: std::ptr::null_mut(),
             row_scales: std::ptr::null_mut(),
@@ -5005,20 +5021,17 @@ mod tests {
             act_buf: ws.ptr_offset(o_act),
         };
         let mut wrong = Vec::new();
-        for (weights, bias_off, bias) in [
-            ("dense", None, 0.0),
-            ("dense", Some(o_b), 1.0),
-            ("FP8", None, 0.0),
-            ("FP8", Some(o_b), 1.0),
-        ] {
-            let encoding = if weights == "dense" {
-                LinearEncoding::Dense {
+        for (weights, bias_off, bias) in ["dense", "FP8", "MXFP8", "NVFP4", "GGUF"]
+            .into_iter()
+            .flat_map(|weights| [(weights, None, 0.0), (weights, Some(o_b), 1.0)])
+        {
+            let encoding = match weights {
+                "dense" => LinearEncoding::Dense {
                     dtype: DType::BF16,
                     w_off: o_w,
                     bias_off,
-                }
-            } else {
-                LinearEncoding::Fp8E4M3 {
+                },
+                "FP8" => LinearEncoding::Fp8E4M3 {
                     w_off: o_fp8,
                     w_scale_f32_off: o_scale,
                     w_scale_is_scalar: true,
@@ -5027,8 +5040,34 @@ mod tests {
                     bias_out_off: bias_off,
                     full_precision_mm: true,
                     svd: None,
-                }
+                },
+                "MXFP8" => LinearEncoding::MxFp8 {
+                    w_e4m3_off: o_fp8,
+                    scale_e8m0_off: o_e8m0,
+                    swizzled_scale_off: o_e8m0,
+                    bias_f32_off: None,
+                    bias_out_off: bias_off,
+                    svd: None,
+                },
+                "NVFP4" => LinearEncoding::NvFp4 {
+                    w_fp4_off: o_fp4,
+                    sfb_ue4m3_off: o_ue4m3,
+                    w_scale2_f32_off: o_scale2,
+                    pre_quant_scale_off: None,
+                    bias_f32_off: None,
+                    bias_out_off: bias_off,
+                    full_precision_mm: true,
+                    svd: None,
+                },
+                _ => LinearEncoding::Gguf {
+                    ggml_type: dinkster_safetensors::gguf::GGML_TYPE_Q8_0,
+                    w_blocks_off: o_q8,
+                    bias_f32_off: None,
+                    bias_out_off: bias_off,
+                },
             };
+            // A GPU that multiplies MXFP8 natively does so for rows in whole thirty-twos.
+            let m = if weights == "MXFP8" { m - 4 } else { m };
             let spec = LinearSpec {
                 out_features: n,
                 in_features: k,
