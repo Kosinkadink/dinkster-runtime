@@ -1444,12 +1444,12 @@ impl UniversalMultiGpuEngine {
                 }
                 Ok(())
             });
-            // A sequence split notes here each method the sample names without a
-            // schedule that it replaced with exact attention.
-            let replaced = mode.is_sequence().then(Arc::<dinkster_kernels::ExchangeRecord>::default);
-            let noting = replaced.as_ref().map(|replaced| {
+            // A sequence split notes here what its exchanges ran for a method the
+            // sample names without a schedule: the method, or exact attention instead.
+            let exchanged = mode.is_sequence().then(Arc::<dinkster_kernels::ExchangeRecord>::default);
+            let noting = exchanged.as_ref().map(|exchanged| {
                 let mut attention = dinkster_nn::current_attention_step_context();
-                attention.replaced = Some(replaced.clone());
+                attention.exchanged = Some(exchanged.clone());
                 attention.install()
             });
             let output = loaded.and_then(|()| sample_gang(
@@ -1467,16 +1467,18 @@ impl UniversalMultiGpuEngine {
                 window_layers,
             ));
             drop(noting);
-            let replaced = replaced.map(|replaced| replaced.replaced()).unwrap_or_default();
+            let exchanged = exchanged.map(|exchanged| exchanged.said()).unwrap_or_default();
             if !controls.is_empty() {
                 for model in models {
                     model.backend().bind_thread();
                     model.clear_control_slots();
                 }
             }
-            if output.is_ok() && !replaced.is_empty() {
+            // Only the passes know what attention ran, so a sample that names a method
+            // reports its dispatch once more when they have run.
+            if output.is_ok() && !exchanged.is_empty() {
                 let said = std::iter::once(reason.clone()).filter(|reason| !reason.is_empty());
-                let reasons: Vec<String> = said.chain(replaced).collect();
+                let reasons: Vec<String> = said.chain(exchanged).collect();
                 dispatch(stages, selection.split(plan.is_some()), reasons.join("; "))?;
             }
             let ordinals = backends[..stages].iter().map(|backend| backend.device_ordinal());

@@ -305,12 +305,15 @@ pub(crate) fn runs_negative(cfg: f32) -> bool {
 /// when the ranks of a required Ring split pass keys and values through host memory for
 /// want of a direct link. A sample calls it once, and again when a `weights` split it
 /// reported runs another cut than its shares ask for or gives way to one rank. A
-/// sequence split calls it again when the sample has run if, in the split, exact
-/// attention replaced a method the sample names without an attention schedule: the
-/// reason is then the first report's with the method and why after it, which the plan
-/// made before the sample cannot say. Without that second report every pass of the
-/// split ran the named method inside its exchange. Under a schedule the attention
-/// report says for each block what ran.
+/// sequence split calls it again when the sample has run if the sample names an
+/// attention method without an attention schedule and the split's exchange has a
+/// kernel for it or is Ring. The reason is then the first report's and after it what
+/// the passes ran, which the plan made before the sample cannot say: "ck_int8
+/// attention ran in ring" when every exchange ran the method, "ck_int8 attention gave
+/// way to exact attention in ring: " and why when none did, and otherwise in how many
+/// of its attention calls the exchange ran it and why not in the others. Exact
+/// attention by request adds nothing. Under a schedule the attention report says for
+/// each block what ran.
 pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
 
 pub(crate) fn report_dispatch(
