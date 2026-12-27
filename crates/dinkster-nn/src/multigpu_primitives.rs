@@ -86,7 +86,6 @@ pub enum LinearShardMode {
 pub struct ProjectionGroup {
     names: Vec<String>,
     widths: Vec<usize>,
-    input: usize,
 }
 
 impl ProjectionGroup {
@@ -127,7 +126,7 @@ impl ProjectionGroup {
             || (parts.len() == 2 && widths[1] != first) {
             bail!("Incompatible sibling widths at {base}: {widths:?}");
         }
-        Ok(Self { names, widths, input })
+        Ok(Self { names, widths })
     }
 
     pub fn widths(&self) -> &[usize] {
@@ -145,20 +144,10 @@ impl ProjectionGroup {
             let names: Vec<_> = self.names.iter().map(String::as_str).collect();
             return pack_combined_linears_sharded(st, &names, dtype, tp, b);
         }
-        let name = &self.names[0];
-        let mut rows = Vec::new();
-        let mut offset = 0;
-        for &width in &self.widths {
-            if width % tp.world_size != 0 || tp.rank >= tp.world_size {
-                bail!("Cannot shard {name} with {tp:?}");
-            }
-            let local = width / tp.world_size;
-            let start = offset + tp.rank * local;
-            rows.push(start..start + local);
-            offset += width;
-        }
         let start = b.next_offset();
-        let spec = crate::tela::pack(st, name, &rows, 0..self.input, None, b)?;
+        let spec = crate::pack_combined_linears_col_sharded_pieces(
+            st, &[&self.names[0]], &self.widths, tp.rank, tp.world_size, dtype, b,
+        )?;
         crate::note_linear_op(b, start, &spec);
         Ok(spec)
     }

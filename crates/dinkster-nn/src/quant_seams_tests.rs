@@ -252,6 +252,10 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
         up[i * 8] = bf16::from_f32(i as f32);
     }
     let scales = [1., 2., 3., 4., 5., 6., 7., 8.].map(half::f16::from_f32);
+    let mut dense = [bf16::ZERO; 8 * 64];
+    for i in 0..8 {
+        dense[i * 64] = bf16::from_f32(i as f32 + 1.);
+    }
     write_safetensors(&path, &[
         ("a.qkv.q_weight", "U8", &[8, 32], &codes),
         ("a.qkv.w_scale", "F16", &[8, 1], bytemuck::cast_slice(&scales)),
@@ -259,6 +263,8 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
         ("a.qkv.lora_down", "BF16", &[8, 64], bytemuck::cast_slice(&down)),
         ("a.qkv.lora_up", "BF16", &[8, 8], bytemuck::cast_slice(&up)),
         ("a.o.weight", "BF16", &[64, 4], &[0; 512]),
+        ("b.qkv.weight", "BF16", &[8, 64], bytemuck::cast_slice(&dense)),
+        ("b.o.weight", "BF16", &[64, 4], &[0; 512]),
     ]);
     let st = SafetensorsFile::open(&path).unwrap();
     let group = ProjectionGroup::resolve(&st, "a", "qkv", &["q", "k", "v"], "o", 64).unwrap();
@@ -274,6 +280,16 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
         weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
         assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 64), expected);
     }
+    let dense_group = ProjectionGroup::resolve(&st, "b", "qkv", &["q", "k", "v"], "o", 64).unwrap();
+    let tp = TpShardConfig::new(1, 2).unwrap();
+    let mut b = BlobBuilder::with_capacity(0);
+    let fused = dense_group.pack(&st, DType::BF16, tp, &mut b).unwrap();
+    let mixed = pack_combined_linears_col_sharded(&st, &["a.qkv", "b.qkv"], 1, 2, DType::BF16, &mut b).unwrap();
+    let blob = b.finish_vec();
+    let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+    weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+    assert_eq!(run_spec_m(&be, &fused, &weights, &x, 1, 64), [24., 32., 48., 64.]);
+    assert_eq!(run_spec_m(&be, &mixed, &weights, &x, 1, 64), [52., 70., 90., 112., 40., 48., 56., 64.]);
     drop(st);
     std::fs::remove_file(path).unwrap();
 }

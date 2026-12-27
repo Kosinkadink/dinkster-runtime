@@ -4162,35 +4162,70 @@ pub fn pack_combined_linears_col_sharded(
     }
     let start = builder.next_offset();
     let spec =
-        pack_combined_linears_col_sharded_pieces(st, prefixes, rank, world_size, compute_dtype, builder)?;
+        pack_combined_linears_col_sharded_pieces(st, prefixes, &[], rank, world_size, compute_dtype, builder)?;
     note_linear_op(builder, start, &spec);
     Ok(spec)
-}
-
-/// Rank `rank`'s rows of each of `weights`, whose rows divide evenly among `world_size`
-/// ranks: one run of each weight's bytes.
-fn rank_rows<'a>(weights: &[&'a [u8]], rank: usize, world_size: usize) -> Vec<&'a [u8]> {
-    let rows = |w: &&'a [u8]| {
-        let local = w.len() / world_size;
-        &w[rank * local..(rank + 1) * local]
-    };
-    weights.iter().map(rows).collect()
 }
 
 fn pack_combined_linears_col_sharded_pieces(
     st: &SafetensorsFile,
     prefixes: &[&str],
+    fused_widths: &[usize],
     rank: usize,
     world_size: usize,
     compute_dtype: DType,
     builder: &mut impl BlobSink,
 ) -> Result<LinearSpec> {
-    assert!(!prefixes.is_empty() && rank < world_size);
+    use anyhow::Context;
+
+    if prefixes.is_empty() || rank >= world_size {
+        bail!("Invalid projection shard {rank} of {world_size}");
+    }
     let first_spec = st.module_quant_spec(prefixes[0])?;
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
+    // A Tela projection has its own smoothing and correction, even when its
+    // siblings share a different encoding. Pack each with its own metadata.
+    if prefixes.len() > 1 && prefixes.iter().any(|p| st.contains(&format!("{p}.q_weight"))) {
+        let mut parts = Vec::new();
+        let mut col_offset = 0;
+        for &p in prefixes {
+            let spec = pack_combined_linears_col_sharded(st, &[p], rank, world_size, compute_dtype, builder)?;
+            if spec.in_features != in_features {
+                bail!("Incompatible input width at {p}");
+            }
+            let width = spec.out_features;
+            parts.push(MixedSiblingPart { col_offset, spec });
+            col_offset += width;
+        }
+        return Ok(LinearSpec { in_features, out_features: col_offset, encoding: LinearEncoding::MixedSiblings { parts } });
+    }
+    // Each sibling contributes its own rank-local run, including when all
+    // siblings occupy a single stored matrix. Scales and biases follow it.
+    let mut runs = Vec::new();
+    let mut total_local_out = 0;
+    for &p in prefixes {
+        let (out_n, k) = st.linear_logical_shape(p)?;
+        let widths = if fused_widths.is_empty() { std::slice::from_ref(&out_n) } else { fused_widths };
+        if k != in_features || widths.iter().sum::<usize>() != out_n {
+            bail!("Incompatible projection shape at {p}");
+        }
+        let mut offset = 0;
+        for &width in widths {
+            if width % world_size != 0 {
+                bail!("TP column shard: `{p}` width={width} not divisible by world_size={world_size}");
+            }
+            let local = width / world_size;
+            runs.push((p, offset + rank * local, local));
+            total_local_out += local;
+            offset += width;
+        }
+    }
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
-    let sibling_weights = || -> Result<Vec<&[u8]>> {
-        prefixes.iter().map(|p| st.bytes(&format!("{p}.weight"))).collect()
+    let sibling_weights = |stride: usize| -> Result<Vec<&[u8]>> {
+        runs.iter().map(|&(p, start, len)| {
+            let w = st.bytes(&format!("{p}.weight"))?;
+            w.get(start * stride..(start + len) * stride).with_context(|| format!("Short weight at {p}"))
+        }).collect()
     };
 
     let same_pqs = {
@@ -4210,24 +4245,8 @@ fn pack_combined_linears_col_sharded_pieces(
 
     match first_spec {
         QuantSpec::TelaW4A8 { .. } => {
-            let mut parts = Vec::new();
-            let mut col_offset = 0;
-            for &p in prefixes {
-                let (n, k) = st.linear_logical_shape(p)?;
-                if k != in_features || n % world_size != 0 {
-                    bail!("Incompatible Tela column shard at {p}");
-                }
-                let width = n / world_size;
-                let start = builder.next_offset();
-                let spec = tela::pack(st, p, &[rank * width..(rank + 1) * width], 0..k, None, builder)?;
-                if prefixes.len() == 1 {
-                    return Ok(spec);
-                }
-                note_linear_op(builder, start, &spec);
-                parts.push(MixedSiblingPart { col_offset, spec });
-                col_offset += width;
-            }
-            Ok(LinearSpec { in_features, out_features: col_offset, encoding: LinearEncoding::MixedSiblings { parts } })
+            let rows: Vec<_> = runs.iter().map(|&(_, start, len)| start..start + len).collect();
+            tela::pack(st, prefixes[0], &rows, 0..in_features, None, builder)
         }
         QuantSpec::NvFp4 { full_precision_mm }
             if same_pqs
@@ -4235,23 +4254,12 @@ fn pack_combined_linears_col_sharded_pieces(
                     .iter()
                     .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::NvFp4 { .. }))) =>
         {
-            let mut total_local_out = 0usize;
-            for &p in prefixes {
-                let (out_n, _) = st.linear_logical_shape(p)?;
-                if out_n % world_size != 0 {
-                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
-                }
-                total_local_out += out_n / world_size;
-            }
             let k_half = in_features / 2;
             let k_blks = in_features / 16;
             let w_fp4_off = {
                 let (off, dst_w) = builder.alloc_aligned_slice(total_local_out * k_half);
                 let mut cur_row = 0usize;
-                for &p in prefixes {
-                    let (out_n, _) = st.linear_logical_shape(p)?;
-                    let local_n = out_n / world_size;
-                    let row_start = rank * local_n;
+                for &(p, row_start, local_n) in &runs {
                     let raw_q = &st.bytes(&format!("{p}.weight"))?
                         [row_start * k_half..(row_start + local_n) * k_half];
                     swap_nibbles_into(
@@ -4267,10 +4275,8 @@ fn pack_combined_linears_col_sharded_pieces(
             let sfb_ue4m3_off = {
                 let (off, dst_sf) = builder.alloc_aligned_slice(total_local_out * k_blks);
                 let mut cur_row = 0usize;
-                for &p in prefixes {
+                for &(p, row_start, local_n) in &runs {
                     let (out_n, _) = st.linear_logical_shape(p)?;
-                    let local_n = out_n / world_size;
-                    let row_start = rank * local_n;
                     let unsw = unswizzle_nvfp4_block_scales(
                         st.bytes(&format!("{p}.weight_scale"))?,
                         out_n,
@@ -4329,28 +4335,19 @@ fn pack_combined_linears_col_sharded_pieces(
                 .iter()
                 .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::Float8E4M3 { .. }))) =>
         {
-            let mut total_local_out = 0usize;
             let mut full_prec = full_precision_mm;
             for &p in prefixes {
-                let (out_n, _) = st.linear_logical_shape(p)?;
-                if out_n % world_size != 0 {
-                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
-                }
-                total_local_out += out_n / world_size;
                 if let QuantSpec::Float8E4M3 { full_precision_mm: fp } = st.module_quant_spec(p)? {
                     full_prec |= fp;
                 }
             }
             let w_off = builder.push_joined(
                 total_local_out * in_features,
-                &rank_rows(&sibling_weights()?, rank, world_size),
+                &sibling_weights(in_features)?,
             );
             let mut all_sc = Vec::with_capacity(total_local_out);
             let mut all_bias = Vec::new();
-            for &p in prefixes {
-                let (out_n, _) = st.linear_logical_shape(p)?;
-                let local_n = out_n / world_size;
-                let row_start = rank * local_n;
+            for &(p, row_start, local_n) in &runs {
                 let sc = read_fp8_weight_scale_vec(st, p)?;
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(local_n));
@@ -4408,26 +4405,14 @@ fn pack_combined_linears_col_sharded_pieces(
             })
         }
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
-            let mut total_local_out = 0usize;
-            for &p in prefixes {
-                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
-                if out_n % world_size != 0 {
-                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
-                }
-                total_local_out += out_n / world_size;
-            }
             let w_off = builder.push_joined(
                 total_local_out * in_features,
-                &rank_rows(&sibling_weights()?, rank, world_size),
+                &sibling_weights(in_features)?,
             );
             let mut all_sc = Vec::with_capacity(total_local_out);
             let mut all_bias = Vec::new();
 
-            for &p in prefixes {
-                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
-                let local_n = out_n / world_size;
-                let row_start = rank * local_n;
-
+            for &(p, row_start, local_n) in &runs {
                 let w_sc_key = format!("{p}.weight_scale");
                 let sc = if st.contains(&w_sc_key) {
                     st.read_f32_vec(&w_sc_key)?
@@ -4476,14 +4461,6 @@ fn pack_combined_linears_col_sharded_pieces(
             })
         }
         _ => {
-            let mut total_local_out = 0usize;
-            for &p in prefixes {
-                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
-                if out_n % world_size != 0 {
-                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
-                }
-                total_local_out += out_n / world_size;
-            }
             // Siblings the file holds as BF16, every one, are pushed from the file: a
             // rank's rows of each are one run of its bytes. With one that is converted,
             // each is written into the reservation.
@@ -4493,24 +4470,22 @@ fn pack_combined_linears_col_sharded_pieces(
             let w_off = if all_stored {
                 builder.push_joined(
                     total_local_out * in_features * 2,
-                    &rank_rows(&sibling_weights()?, rank, world_size),
+                    &sibling_weights(in_features * 2)?,
                 )
             } else {
                 let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features * 2);
                 let mut cur_w = 0usize;
-                for &p in prefixes {
+                for &(p, start, len) in &runs {
                     let full_bf16 = st.read_bf16_bytes(&format!("{p}.weight"))?;
-                    let rows = rank_rows(&[&full_bf16[..]], rank, world_size)[0];
+                    let rows = full_bf16.get(start * in_features * 2..(start + len) * in_features * 2)
+                        .with_context(|| format!("Short weight at {p}"))?;
                     par_copy_bytes(&mut dst_w[cur_w..cur_w + rows.len()], rows);
                     cur_w += rows.len();
                 }
                 w_off
             };
             let mut all_b = Vec::new();
-            for &p in prefixes {
-                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
-                let local_n = out_n / world_size;
-                let row_start = rank * local_n;
+            for &(p, row_start, local_n) in &runs {
                 if any_bias {
                     let bk = format!("{p}.bias");
                     if st.contains(&bk) {
