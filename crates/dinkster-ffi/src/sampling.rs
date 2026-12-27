@@ -259,7 +259,9 @@ pub(crate) fn runs_negative(cfg: f32) -> bool {
 }
 
 /// Called with the ranks a sample runs on, its split, and why the requested split or
-/// some offered ranks are not used (empty when they all are).
+/// some offered ranks are not used (empty when they all are). A sample calls it once,
+/// and again when a `weights` split it reported runs another cut than its shares ask for
+/// or gives way to one rank.
 pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
 
 pub(crate) fn report_dispatch(
@@ -642,7 +644,7 @@ unsafe fn sample_conditioned_av(
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
-    dispatch: impl FnOnce(usize, &str, &str) -> Result<()>,
+    dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         forget_weight_ranges();

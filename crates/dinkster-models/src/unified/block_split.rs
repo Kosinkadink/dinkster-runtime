@@ -640,7 +640,6 @@ pub(super) fn block_velocity<'a>(
     peers: &'a mut [&mut dyn DiffusionModel],
     run: BlockRun<'a>,
     guider: &CFGGuider<'_>,
-    windowed: bool,
     shape: DiffusionTensorShape,
     aud_t: usize,
     sigmas: &[f32],
@@ -651,10 +650,7 @@ pub(super) fn block_velocity<'a>(
     let refused = {
         let mut ranks: Vec<&mut dyn DiffusionModel> =
             std::iter::once(&mut *model).chain(peers.iter_mut().map(|peer| &mut **peer)).collect();
-        let refused = match windowed {
-            true => Some(BlockSplitRefused::Windows),
-            false => block_split_refused(&mut ranks, guider),
-        };
+        let refused = block_split_refused(&mut ranks, guider);
         if refused.is_some() {
             lift_block_windows(&mut ranks, 1)?;
         }

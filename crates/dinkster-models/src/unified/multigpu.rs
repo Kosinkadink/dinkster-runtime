@@ -604,6 +604,10 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
         out_primary: &mut [f32],
         out_secondary: &mut [f32],
     ) -> Result<()> {
+        // A rank that last ran its blocks of a weights split holds only those.
+        if let Some(stage) = self.model.block_stage().filter(|stage| stage.block_window().is_some()) {
+            stage.set_block_window(None)?;
+        }
         let b = cond.batch_size.max(1);
         let f_sub = geo.vid_f.max(1);
         let fhw = (f_sub * geo.vid_h * geo.vid_w).max(1);
@@ -1157,6 +1161,9 @@ impl UniversalMultiGpuEngine {
         if mode.is_sequence() {
             bail!("Sequence splitting requires an exclusive sample_f32 call");
         }
+        if mode == MultiGpuDiffusionMode::Blocks {
+            bail!("A weights split requires an exclusive sample_f32 call");
+        }
         let pos_rc = UniversalRankTaskCond::new(pos_cond, shape, input, false);
         let neg_rc = neg_cond.map(|nc| UniversalRankTaskCond::new(nc, shape, input, true));
         let geo = shape.to_dual_latent_geometry(self.out_channels, channels, spatial, aud_t);
@@ -1222,7 +1229,7 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
         controls: &[ControlSlotSpec],
-        on_dispatch: impl FnOnce(usize, &str, &str) -> Result<()>,
+        mut on_dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -1276,8 +1283,18 @@ impl UniversalMultiGpuEngine {
             let stages = models.len();
             let reason = selection.reason();
             // A weights split is reported once a prediction has run over its cut, or
-            // when it is given up: until then nothing says what the sample runs.
-            let mut dispatch = Some(on_dispatch);
+            // when it is given up: until then nothing says what the sample runs. It is
+            // reported again when that no longer holds: a later prediction moved the cut
+            // its shares ask for, or left a preference no cut.
+            let mut told: Option<(usize, &'static str, String)> = None;
+            let mut dispatch = |ranks: usize, split: &'static str, reason: String| -> Result<()> {
+                let saying = (ranks, split, reason);
+                if told.as_ref() != Some(&saying) {
+                    on_dispatch(saying.0, saying.1, &saying.2)?;
+                    told = Some(saying);
+                }
+                Ok(())
+            };
             let mut cut: Option<Vec<usize>> = None;
             let shares = strategy.shares().map(<[u32]>::to_vec);
             let key = (granted[..stages].to_vec(), shares.clone());
@@ -1291,8 +1308,8 @@ impl UniversalMultiGpuEngine {
                     keep: last_cut.as_ref() == Some(&key),
                     settled: Box::new(|ran: std::result::Result<BlockCut<'_>, BlockSplitRefused>| {
                         cut = ran.as_ref().ok().map(|ran| ran.bounds.to_vec());
-                        match (ran, dispatch.take()) {
-                            (Ok(ran), Some(dispatch)) => {
+                        match ran {
+                            Ok(ran) => {
                                 // The cut the shares ask for is not the one that ran.
                                 let moved = ran.asked.map(|asked| {
                                     let (ran, asked) = (&ran.bounds[1..stages], &asked[1..stages]);
@@ -1300,29 +1317,22 @@ impl UniversalMultiGpuEngine {
                                 });
                                 let reasons: Vec<&str> =
                                     [reason.as_str(), moved.as_deref().unwrap_or("")].into_iter().filter(|r| !r.is_empty()).collect();
-                                dispatch(stages, mode.as_str(), &reasons.join("; "))
+                                dispatch(stages, mode.as_str(), reasons.join("; "))
                             }
-                            (Ok(_), None) => Ok(()),
-                            (Err(refused), _) if strategy.required => {
+                            Err(refused) if strategy.required => {
                                 bail!("Cannot run required GPU strategy {}: {refused}", mode.as_str())
                             }
-                            (Err(refused), _) if must => bail!(
+                            Err(refused) if must => bail!(
                                 "Requested exactly {stages} GPUs, but {} cannot run: {refused}",
                                 mode.as_str()
                             ),
-                            (Err(refused), Some(dispatch)) => {
-                                dispatch(1, "single", &refused.to_string())
-                            }
-                            (Err(refused), None) => bail!(
-                                "The {} split stopped after it was reported: {refused}",
-                                mode.as_str()
-                            ),
+                            // The predictions so far are the ones one rank computes.
+                            Err(refused) => dispatch(1, "single", refused.to_string()),
                         }
                     }),
                 }),
                 false => {
-                    let dispatch = dispatch.take().expect("not yet reported");
-                    dispatch(stages, selection.split(plan.is_some()), &reason)?;
+                    dispatch(stages, selection.split(plan.is_some()), reason.clone())?;
                     None
                 }
             };
@@ -1389,6 +1399,11 @@ pub fn sample_diffusion_gang_borrowed_f32(
     neg_cond: Option<&DiffusionConditioning>,
     window_layers: &[WindowPlanLayer],
 ) -> Result<GuiderSampleResult> {
+    if mode == MultiGpuDiffusionMode::Blocks {
+        // The engine keeps a split's cut for its next sample and gives its ranks their
+        // other blocks back; borrowed models have no one to do that.
+        bail!("A weights split samples through UniversalMultiGpuEngine::sample_f32");
+    }
     sample_gang(
         ranks,
         mode,
@@ -1406,7 +1421,8 @@ pub fn sample_diffusion_gang_borrowed_f32(
 }
 
 /// `sample_diffusion_gang_borrowed_f32`. `blocks` is what a weights split is asked to
-/// run and whom it tells; without it the split shares the blocks by room and tells no one.
+/// run and whom it tells. Any other sample runs its ranks whole, also those that hold
+/// only their blocks of an earlier weights split.
 #[allow(clippy::too_many_arguments)]
 fn sample_gang(
     ranks: &mut [&mut dyn DiffusionModel],
@@ -1435,6 +1451,10 @@ fn sample_gang(
     }
     let sampling = SamplingRanks(ranks);
     let ranks = &mut *sampling.0;
+    if mode != MultiGpuDiffusionMode::Blocks {
+        let all = ranks.len();
+        block_split::lift_block_windows(ranks, all)?;
+    }
     let Some(negative) = split_guidance(
         mode,
         ranks.len(),

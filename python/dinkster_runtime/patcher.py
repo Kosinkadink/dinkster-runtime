@@ -5503,7 +5503,9 @@ def sampling_ranks(
     each device of the split. Required shares run the cut they name, each device ending at
     the block nearest its share, or the sample fails when a device cannot hold its blocks.
     Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
-    then names the cut that ran and the one the shares ask for.
+    then names the cut that ran and the one the shares ask for. A sample reports its
+    dispatch again when a later prediction moves that cut or leaves a preference no cut,
+    which then runs on one device.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []
