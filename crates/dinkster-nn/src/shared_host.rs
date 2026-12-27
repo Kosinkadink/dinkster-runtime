@@ -3644,7 +3644,9 @@ mod tests {
         assert!(read(Keep::Resident) == blocks[0]);
         assert_eq!(streamed.held_host_bytes(), produced);
         drop(passes.lock().unwrap().take());
-        let copy = len.next_multiple_of(2 << 20);
+        // A host copy counts as what the system maps for it, which is whole huge pages
+        // where the driver maps those.
+        let copy = AccountedHostBuffer::for_repack(len).unwrap().accounted_bytes();
         assert!(read(Keep::Streamed) == blocks[0]);
         assert_eq!(streamed.held_host_bytes(), copy);
         streamed.keep_produced(0, &blob, &trace);
