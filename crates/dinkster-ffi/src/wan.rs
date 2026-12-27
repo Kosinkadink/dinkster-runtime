@@ -5,7 +5,7 @@
 //! separate stage. Nothing here takes a memory figure from the caller or reports one for
 //! it to plan with.
 
-use crate::sampling::{report_dispatch, DkDispatch};
+use crate::sampling::{report_sample_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle,
     host_admission::ConditioningStream,
@@ -110,6 +110,8 @@ unsafe fn conditioning(prompt: &DkWanPrompt, width: usize) -> Result<DiffusionCo
 /// the `simple` schedule at the sampling shift `shift`, as KSampler runs it behind
 /// `ModelSamplingSD3`, on the `rank_count` ranks of the handle that `ranks` names, the
 /// first of them as its rank zero, or on the first of those that its split uses.
+/// Under a grant those are the ranks the grant's limits choose,
+/// which `dk_sampling_dispatched_ranks` names to the dispatch callback.
 /// `strategy` is the requested split. `latent` receives the result in the VAE's own
 /// space. The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
@@ -205,6 +207,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
             .context("Missing seeded noise")?;
         let out = call.engine.sample_f32(
             &granted,
+            crate::managed::GrantedBudgets::of(&call.budgets),
             mode,
             &guider,
             noise,
@@ -216,7 +219,7 @@ pub unsafe extern "C" fn dk_wan_sample_f32(
             neg.as_ref(),
             &[],
             &[],
-            |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+            |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
         )?;
         ensure!(out.final_video_latent.len() == latent_len, "Unexpected sampled latent shape");
         let result = std::slice::from_raw_parts_mut(latent, latent_len);

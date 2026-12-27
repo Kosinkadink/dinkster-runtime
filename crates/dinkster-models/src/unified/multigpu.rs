@@ -312,7 +312,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     /// Flux.1, was refused memory under Ring attention for MiniMax-H3, or could not
     /// load. A device that is granted nothing never has room.
     ///
-    /// Without budgets every offered device is taken to hold the model.
+    /// A `required` request, which a count of devices is too, takes every device that
+    /// was granted memory to have room. Without budgets every offered device is taken
+    /// to hold the model.
     fn new(offered: usize, budgets: Option<RankBudgets<'a>>, required: bool, access: A) -> Result<Self> {
         let mut roomy: Vec<usize> = (0..offered).collect();
         let mut granted = roomy.clone();
@@ -422,16 +424,18 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             None => self.outside(),
         };
         // No memory grant lets a split run without a link, so the link is the reason
-        // when a grant stands in the way as well. The sampler is given no budgets and
-        // names the link too.
+        // when a grant stands in the way as well. A sampler under no grant is given no
+        // budgets and names the link too.
         if linked < 2 && matches!(outside, Reason::PeerAccess { .. }) {
             return Err(outside);
         }
         // Ulysses saves less of a step than Ring and loses that to a rank that reads
-        // weights again: with one it measured slower than a single device. The devices
-        // with room are granted alike, so the whole model fits all of them or none.
+        // weights again: with one it measured slower than a single device. Without a
+        // count the devices with room are granted alike, so the whole model fits all of
+        // them or none. A count can take devices that are granted differently.
         if let Some(budgets) = self.budgets.filter(|b| {
-            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
+            let low = self.roomy.iter().any(|&device| b.granted[device] < b.whole);
+            !request.requested.required && !ring && low
         }) {
             let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
             return Err(Reason::Budget { rank: rank.unwrap_or(0) });
@@ -458,9 +462,10 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 ///
 /// `budgets` say what each of the `offered` devices may map. The devices chosen from
 /// them are the same whatever order they are offered in: only those with room for the
-/// model, as `Offer::new` tells them. Without budgets every offered device is taken to
-/// hold the model. `access` says whether one offered device can read another's memory
-/// directly.
+/// model, as `Offer::new` tells them. A count of devices (`exact`) is the exception: it
+/// takes the first that many that were granted memory, in the order offered. Without
+/// budgets every offered device is taken to hold the model. `access` says whether one
+/// offered device can read another's memory directly.
 ///
 /// Sequence and weights splits run only on request. A weights split takes every device
 /// that was granted memory, in the order offered, which is its stage order. Otherwise
@@ -1246,11 +1251,20 @@ impl UniversalMultiGpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Samples on the `granted` ranks, or on the first of them that the split uses.
-    /// The first rank named is the sample's rank zero.
+    /// Samples on the `granted` ranks, or on those of them the split uses, in the order
+    /// they are named: the first that runs is the sample's rank zero. `on_dispatch` is told
+    /// the places in `granted` of the ranks that run, in that order, their split, and why
+    /// the requested split or some ranks are not used, with each device called by its
+    /// ordinal, as `dk_diffusion_sampling_devices` calls it when it is given ordinals.
+    ///
+    /// `budgets` say what the device of each granted rank may map, in that order, for a
+    /// call whose devices were chosen from those budgets: the split and the ranks are
+    /// then the ones `select_ranks` chooses from them, as the caller's plan did. Without
+    /// budgets every granted rank is taken to hold the model.
     pub fn sample_f32(
         &mut self,
         granted: &[usize],
+        budgets: Option<RankBudgets<'_>>,
         mode: impl Into<SamplingStrategy>,
         guider: &CFGGuider<'_>,
         init_latent_f32: Vec<f32>,
@@ -1262,7 +1276,7 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
         controls: &[ControlSlotSpec],
-        mut on_dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
+        mut on_dispatch: impl FnMut(&[usize], &str, &str) -> Result<()>,
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -1293,9 +1307,8 @@ impl UniversalMultiGpuEngine {
                 true => RankRequest { controlled: controls.iter().any(stops), ..request },
                 false => request,
             };
-            // The caller's grant already reflects each device's budget.
             let select = |linked: bool| {
-                select_ranks(&request, ranks.len(), None, |a, b| {
+                select_ranks(&request, ranks.len(), budgets, |a, b| {
                     linked
                         && (backends[a].kind() != dinkster_hal::BackendKind::Cuda
                             || CudaBackend::can_access_peer(
@@ -1306,22 +1319,35 @@ impl UniversalMultiGpuEngine {
             };
             let mut selection = select(true)?;
             // Even when the driver advertises access, enabling it on these contexts can fail.
-            if selection.mode.is_sequence()
-                && !CudaBackend::enable_p2p_clique(&backends[..selection.ranks()])?
-            {
+            let chosen = |selection: &RankSelection| -> Vec<_> {
+                selection.devices.iter().map(|&place| backends[place].clone()).collect()
+            };
+            if selection.mode.is_sequence() && !CudaBackend::enable_p2p_clique(&chosen(&selection))? {
                 selection = select(false)?;
             }
             let mode = selection.mode;
             let weights = mode == MultiGpuDiffusionMode::Blocks;
-            let mut models: Vec<_> = ranks.iter_mut().map(|r| r.model.as_mut()).collect();
+            // The ranks the selection chose come first, in its order, which is the order
+            // they were granted in: budgets can leave out a rank before one that runs.
+            let left_out = (0..ranks.len()).filter(|place| !selection.devices.contains(place));
+            let order: Vec<usize> = selection.devices.iter().copied().chain(left_out).collect();
+            // A device is called what its plan calls it, its ordinal. The ranks of one
+            // host device share an ordinal and are told apart by their places.
+            let reason = selection.reason_naming(|place| match backends[place].kind() {
+                dinkster_hal::BackendKind::Cpu => place,
+                _ => backends[place].device_ordinal(),
+            });
+            let backends: Vec<_> = order.iter().map(|&place| backends[place].clone()).collect();
+            let granted: Vec<usize> = order.iter().map(|&place| granted[place]).collect();
+            let mut lent: Vec<_> = ranks.iter_mut().map(|r| Some(r.model.as_mut())).collect();
+            let mut models: Vec<_> =
+                order.iter().map(|&place| lent[place].take().expect("a place is named once")).collect();
             if !weights {
                 // The ranks of an earlier weights split hold only their own blocks.
                 block_split::lift_block_windows(&mut models, selection.ranks())?;
             }
-            // Every granted rank holds the model, so the selection takes the first of them.
             models.truncate(selection.ranks());
             let stages = models.len();
-            let reason = selection.reason();
             // A weights split is reported once a prediction has run over its cut, or
             // when it is given up: until then nothing says what the sample runs. It is
             // reported again when that no longer holds: a later prediction moved the cut
@@ -1330,7 +1356,7 @@ impl UniversalMultiGpuEngine {
             let mut dispatch = |ranks: usize, split: &'static str, reason: String| -> Result<()> {
                 let saying = (ranks, split, reason);
                 if told.as_ref() != Some(&saying) {
-                    on_dispatch(saying.0, saying.1, &saying.2)?;
+                    on_dispatch(&order[..saying.0], saying.1, &saying.2)?;
                     told = Some(saying);
                 }
                 Ok(())
