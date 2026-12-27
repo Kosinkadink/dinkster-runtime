@@ -5,6 +5,7 @@
 mod support;
 
 use anyhow::Result;
+use dinkster_kernels::{AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext};
 use dinkster_models::unified::{
     DiffusionConditioning, DiffusionModel, DiffusionTensorShape, UnifiedWanModel,
 };
@@ -108,6 +109,29 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
     ranks[1].engine.set_pv_skip_eps(None)?;
     let again = run(&mut ranks[..2], Usp2dConfig::new(2, 1, false)?, shapes[0])?;
     assert_eq!(again, whole[0]);
+
+    // Under an attention schedule the exchange runs kernels of its own for
+    // self-attention and reports the scheduled method as replaced in every block. A
+    // rank's attention over the text runs outside the exchange and keeps the schedule.
+    let schedule = std::sync::Arc::new(AttentionSchedule::parse(r#"{"dense": "sage2++"}"#)?);
+    let scheduled = {
+        let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
+        context.schedule = Some(schedule.clone());
+        let _installed = context.install();
+        run(&mut ranks[..2], Usp2dConfig::new(2, 1, false)?, shapes[0])?
+    };
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&schedule.report()?)?;
+    for block in 0..3 {
+        let at = |site: &str, field: &str| -> Vec<Option<&str>> {
+            let here = rows.iter().filter(|row| row["block"] == block && row["site"] == site);
+            here.map(|row| row[field].as_str()).collect()
+        };
+        assert_eq!(at("self", "actual"), [Some("ulysses")], "block {block}: {rows:?}");
+        let text = at("text_cross", "requested");
+        assert!(!text.is_empty() && text.iter().all(|&asked| asked == Some("sage_int8_fp8")), "{rows:?}");
+    }
+    // The method rounds the text attention where a device runs it, and nothing else.
+    assert!(difference(&scheduled, &whole[0]) < 0.02, "a split under a schedule");
 
     std::fs::remove_file(path)?;
     Ok(())

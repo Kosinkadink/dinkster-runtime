@@ -362,7 +362,8 @@ pub fn uneven_shares_match_one_rank(
     };
     let row = |step: usize, block: usize, requested: &str, actual: &str, reason: Option<&str>| {
         serde_json::json!({
-            "step": step, "block": block, "requested": requested, "actual": actual, "reason": reason,
+            "step": step, "block": block, "site": "self", "requested": requested, "actual": actual,
+            "reason": reason,
         })
     };
     let rows = |schedule: &AttentionSchedule| -> Result<Vec<serde_json::Value>> {
