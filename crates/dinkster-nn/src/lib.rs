@@ -2665,15 +2665,13 @@ pub(crate) fn read_fp8_weight_scale_vec(st: &SafetensorsFile, prefix: &str) -> R
 /// one rank computes for all of it. Read from the header alone: a layer an engine
 /// chooses to multiply at full precision counts as well.
 pub fn rounds_activations_by_call(st: &SafetensorsFile) -> Result<bool> {
-    let has = |module: &str, suffixes: [&str; 2]| {
-        suffixes.iter().any(|suffix| st.contains(&format!("{module}.{suffix}")))
-    };
     for name in st.tensor_names() {
         let Some(module) = name.strip_suffix(".weight") else { continue };
         let weight = st.meta(name)?;
         if weight.dtype != DType::F8E4M3 || weight.shape.len() != 2 {
             continue;
         }
+        let has = |suffix: &str| st.contains(&format!("{module}.{suffix}"));
         let multiplied_as_fp8 = matches!(
             st.module_quant_spec(module)?,
             QuantSpec::Float8E4M3 { full_precision_mm: false }
@@ -2682,9 +2680,11 @@ pub fn rounds_activations_by_call(st: &SafetensorsFile) -> Result<bool> {
             .iter()
             .filter_map(|suffix| st.meta(&format!("{module}.{suffix}")).ok())
             .all(|scale| scale.shape.iter().product::<usize>() <= 1);
-        let residual = (has(module, ["svd_down", "proj_down"]) && has(module, ["svd_up", "proj_up"]))
-            || has(module, ["input_scale", "scale_input"]);
-        if multiplied_as_fp8 && one_weight_scale && !residual {
+        let residual = [("svd_down", "svd_up"), ("proj_down", "proj_up"), ("lora_down", "lora_up")]
+            .iter()
+            .any(|(down, up)| has(down) && has(up));
+        let stored_scale = has("input_scale") || has("scale_input");
+        if multiplied_as_fp8 && one_weight_scale && !residual && !stored_scale {
             return Ok(true);
         }
     }
