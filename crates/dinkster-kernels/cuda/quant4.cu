@@ -2466,33 +2466,47 @@ __global__ void __launch_bounds__(256) quantize_f32_to_w4a8_convrot256_kernel(
             }
             gs = fmaxf(num / fmaxf(den, 1e-8f), 1e-8f);
         }
-        uint8_t sr_u8 = f32_to_ue4m3_byte(gs * inv_s_chan);
-        sr_row[blk] = sr_u8;
-        float sr_f = ue4m3_byte_to_f32(sr_u8);
-
-        float grid_lv[16];
-        #pragma unroll
-        for (int c = 0; c < 16; ++c) {
-            grid_lv[c] = static_cast<float>(float_to_i8_rn_sat(s_lut[c] * sr_f));
-        }
-
-        uint8_t packed[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float t0 = gw[2 * j] * inv_s_chan;
-            float t1 = gw[2 * j + 1] * inv_s_chan;
-            int c0 = 0, c1 = 0;
-            float d0 = fabsf(t0 - grid_lv[0]), d1 = fabsf(t1 - grid_lv[0]);
+        // Rounding both the scale and the decoded levels can move the optimum.
+        // Score the nearest E4M3 scale first so ties retain the original codes.
+        const int nearest = f32_to_ue4m3_byte(gs * inv_s_chan);
+        int best_scale = nearest;
+        float best_error = INFINITY;
+        uint64_t best_codes = 0;
+        #pragma unroll 1
+        for (int trial = 0; trial < 3; ++trial) {
+            const int scale = nearest + (trial == 0 ? 0 : trial == 1 ? -1 : 1);
+            if (scale < 0 || scale > 0x7e) continue;
+            const float sr = ue4m3_byte_to_f32(static_cast<uint8_t>(scale));
+            // Comfy clamps at -127 while native signed conversion allows -128.
+            if (trial && s_lut[0] * sr <= -127.5f) continue;
+            float grid_lv[16];
             #pragma unroll
-            for (int c = 1; c < 16; ++c) {
-                float e0 = fabsf(t0 - grid_lv[c]);
-                if (e0 < d0) { d0 = e0; c0 = c; }
-                float e1 = fabsf(t1 - grid_lv[c]);
-                if (e1 < d1) { d1 = e1; c1 = c; }
+            for (int c = 0; c < 16; ++c) {
+                grid_lv[c] = static_cast<float>(float_to_i8_rn_sat(s_lut[c] * sr));
             }
-            packed[j] = static_cast<uint8_t>((c0 & 0xF) | ((c1 & 0xF) << 4));
+            float error = 0.0f;
+            uint64_t codes = 0;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float target = gw[i] * inv_s_chan;
+                int code = 0;
+                float distance = fabsf(target - grid_lv[0]);
+                #pragma unroll
+                for (int c = 1; c < 16; ++c) {
+                    const float d = fabsf(target - grid_lv[c]);
+                    if (d < distance) { distance = d; code = c; }
+                }
+                error += distance * distance;
+                codes |= static_cast<uint64_t>(code) << (4 * i);
+            }
+            if (error < best_error) {
+                best_error = error;
+                best_scale = scale;
+                best_codes = codes;
+            }
         }
-        *reinterpret_cast<uint64_t*>(q_row + (blk << 3)) = *reinterpret_cast<const uint64_t*>(packed);
+        sr_row[blk] = static_cast<uint8_t>(best_scale);
+        *reinterpret_cast<uint64_t*>(q_row + (blk << 3)) = best_codes;
     }
 }
 
