@@ -655,6 +655,206 @@ fn a_loaded_model_runs_each_call_only_under_the_live_grant_bound_for_it() {
     support::remove(&path);
 }
 
+/// A text encoder loaded through the exports a worker calls, with the grant each encode
+/// binds for it.
+#[derive(Clone, Copy)]
+struct TextEncoder(*mut DkQwen3VlEncoderHandle);
+
+const TEXT_TOKENS: [i64; 7] = [3, 17, 40, 8, 25, 1, 47];
+
+impl TextEncoder {
+    /// Loads `checkpoint` on `backends` by `method` under `grant`, or says why not.
+    unsafe fn load(
+        grant: u64,
+        backends: &[*const DkBackendHandle],
+        method: &str,
+        checkpoint: &CString,
+    ) -> Result<Self, String> {
+        let method = CString::new(method).unwrap();
+        let handle = dk_managed_qwen3vl_encoder_create_on_backends(
+            grant,
+            backends.as_ptr(),
+            backends.len(),
+            method.as_ptr(),
+            checkpoint.as_ptr(),
+        );
+        if handle.is_null() { Err(last_error()) } else { Ok(Self(handle)) }
+    }
+
+    /// The hidden states of `TEXT_TOKENS` under `grant`.
+    unsafe fn encode(self, grant: u64) -> Result<Vec<f32>, String> {
+        if dk_managed_qwen3vl_encoder_bind(grant, self.0) != 0 {
+            return Err(last_error());
+        }
+        let mut states = vec![0f32; TEXT_TOKENS.len() * dk_qwen3vl_encoder_hidden_size(self.0)];
+        let tags = [1i64; TEXT_TOKENS.len()];
+        let status = dk_qwen3vl_encoder_encode(
+            self.0,
+            TEXT_TOKENS.as_ptr(),
+            tags.as_ptr(),
+            TEXT_TOKENS.len(),
+            states.as_mut_ptr(),
+            states.len(),
+        );
+        if status == 0 { Ok(states) } else { Err(last_error()) }
+    }
+
+    /// What the encoder says it runs as, and the device bytes of each of its parts.
+    unsafe fn layout(self) -> (serde_json::Value, Vec<usize>) {
+        let dispatch = CStr::from_ptr(dk_qwen3vl_encoder_dispatch(self.0)).to_str().unwrap();
+        let mut parts = [usize::MAX; 8];
+        let count = dk_qwen3vl_mapped_bytes_by_device(&*self.0, parts.as_mut_ptr(), parts.len());
+        (serde_json::from_str(dispatch).unwrap(), parts[..count].to_vec())
+    }
+}
+
+/// Opens a grant for a call that declares `weights` on `backends`, each once.
+unsafe fn open_on_all(weights: &str, backends: &[*const DkBackendHandle]) -> u64 {
+    let spec = format!(r#"{{"weights": {weights}, "ranks": {}}}"#, backends.len());
+    let spec = CString::new(spec).unwrap();
+    let none = std::ptr::null();
+    let grant = dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]);
+    assert_ne!(grant, 0, "{}", last_error());
+    for &backend in backends {
+        let limit = dk_managed_grant_assign_device(grant, backend, GRANTED);
+        assert!((1..=GRANTED).contains(&limit), "{}", last_error());
+    }
+    grant
+}
+
+fn tiny_text_encoder(name: &str) -> (std::path::PathBuf, CString) {
+    let file = format!("tiny-qwen-{name}-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(file);
+    dinkster_models::text_encoder_group::write_tiny_qwen(&path).unwrap();
+    let checkpoint = CString::new(path.to_str().unwrap()).unwrap();
+    (path, checkpoint)
+}
+
+/// A text encoder loads as the layout its call declared and no other: tensor parallel
+/// ranks only under a declaration of that many ranks, the whole encoder and a pipeline
+/// only under one without ranks, each part on a device of its own. A later call runs the
+/// encoder only when it declared the same layout. Nothing is read for a load that is
+/// refused.
+#[test]
+fn a_text_encoder_loads_as_the_layout_its_call_declared() {
+    let _device = dinkster_hal::device_test_guard();
+    let (path, checkpoint) = tiny_text_encoder("layout");
+    let declared = |ranks: &str| format!(r#"[{{"kind": "qwen3_vl.text", "path": {path:?}{ranks}}}]"#);
+    unsafe {
+        let backend = dk_backend_create(BUDGET) as *const DkBackendHandle;
+        let device = &(*backend).backend;
+        let unloaded = device.pool().stats().held_bytes();
+        let refused = |grant, backends: &[*const DkBackendHandle], method| {
+            let said = TextEncoder::load(grant, backends, method, &checkpoint).err().unwrap();
+            assert_eq!(device.pool().stats().held_bytes(), unloaded, "{said}");
+            said
+        };
+
+        let whole = open_on(&declared(""), backend);
+        let said = refused(whole, &[backend, backend], "tp");
+        assert!(said.contains("keeps each layer once and loads it as 2 tensor parallel ranks"), "{said}");
+        assert!(said.ends_with("Declare it with tp_ranks of 2"), "{said}");
+        let said = refused(whole, &[backend, backend], "pp");
+        assert!(said.contains("is given a device twice"), "{said}");
+        let said = refused(whole, &[backend], "pp");
+        assert!(said.contains("runs on 2 to 8 devices and was given 1"), "{said}");
+        let said = refused(whole, &[backend], "auto");
+        assert!(said.contains("expected single, pp or tp"), "{said}");
+
+        let ranks = open_on(&declared(r#", "tp_ranks": 2"#), backend);
+        let said = refused(ranks, &[backend], "single");
+        assert!(said.contains("for 2 tensor parallel ranks and loads it whole or as a pipeline"), "{said}");
+        let said = refused(ranks, &[backend, backend, backend, backend], "tp");
+        assert!(said.contains("for 2 tensor parallel ranks and loads it as 4"), "{said}");
+        let said = refused(ranks, &[backend, backend], "tp");
+        assert!(said.contains("is given a device twice"), "{said}");
+
+        // The whole encoder loads through the export for one device and through the one
+        // for several, and says what it runs as.
+        let encoder = TextEncoder::load(whole, &[backend], "single", &checkpoint).unwrap();
+        let states = encoder.encode(whole).unwrap();
+        assert!(states.iter().all(|v| v.is_finite()) && states.iter().any(|&v| v != states[0]));
+        let (dispatch, parts) = encoder.layout();
+        assert_eq!(dispatch["method"], "single");
+        assert_eq!(dispatch["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(dispatch["parts"][0]["layers"], serde_json::json!([0, 4]));
+        assert_eq!(parts, [dk_qwen3vl_mapped_vmm_bytes(&*encoder.0)]);
+        let single = TextEncoder(dk_managed_qwen3vl_encoder_create(whole, backend, checkpoint.as_ptr()));
+        assert!(!single.0.is_null(), "{}", last_error());
+        assert_eq!(single.encode(whole).unwrap(), states);
+        // A call that declared ranks did not declare this layout.
+        let other = encoder.encode(ranks).unwrap_err();
+        assert!(other.contains("did not declare"), "{other}");
+
+        dk_managed_grant_close(whole);
+        dk_managed_grant_close(ranks);
+        dk_qwen3vl_encoder_destroy(encoder.0);
+        dk_qwen3vl_encoder_destroy(single.0);
+        assert_eq!(device.pool().stats().held_bytes(), unloaded);
+        dk_backend_destroy(backend.cast_mut());
+    }
+    support::remove(&path);
+}
+
+/// A pipeline under a grant runs its stages on the two devices the grant was given and
+/// computes what the whole encoder computes: to the bit on devices of one kind, and
+/// within the rounding of their kernels on a CUDA device and the host. Each stage holds
+/// its layers on its own device. The machine needs two devices: a second CUDA device,
+/// or a CUDA device beside the host.
+#[test]
+fn a_managed_pipeline_runs_its_stages_on_the_devices_of_its_grant() {
+    use dinkster_hal::{BackendKind, CudaBackend};
+    let _device = dinkster_hal::device_test_guard();
+    let first = CudaBackend::new(BUDGET).unwrap();
+    if first.kind() != BackendKind::Cuda {
+        return;
+    }
+    let second = match CudaBackend::device_count() {
+        1 => CudaBackend::open_kind(BackendKind::Cpu, 0, BUDGET).unwrap(),
+        _ => CudaBackend::new_on_device(1, BUDGET).unwrap(),
+    };
+    let alike = second.kind() == BackendKind::Cuda;
+    let (path, checkpoint) = tiny_text_encoder("pipeline");
+    let declared = format!(r#"[{{"kind": "qwen3_vl.text", "path": {path:?}}}]"#);
+    unsafe {
+        let handle = |backend| Box::into_raw(Box::new(DkBackendHandle { backend })) as *const DkBackendHandle;
+        let backends = [handle(first), handle(second)];
+        let grant = open_on_all(&declared, &backends);
+        let whole = TextEncoder::load(grant, &backends[..1], "single", &checkpoint).unwrap();
+        let want = whole.encode(grant).unwrap();
+        let pipeline = TextEncoder::load(grant, &backends, "pp", &checkpoint).unwrap();
+        let got = pipeline.encode(grant).unwrap();
+        if alike {
+            assert_eq!(got, want);
+        } else {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum::<f64>();
+            let cosine = dot(&got, &want) / (dot(&got, &got) * dot(&want, &want)).sqrt();
+            assert!(got.len() == want.len() && cosine > 0.9999, "cosine {cosine}");
+        }
+        let (dispatch, parts) = pipeline.layout();
+        assert_eq!(dispatch["method"], "pp");
+        assert_eq!(dispatch["handoff"], if alike { dispatch["handoff"].clone() } else { "host".into() });
+        let stages = dispatch["parts"].as_array().unwrap();
+        assert_eq!(stages[0]["layers"], serde_json::json!([0, 2]));
+        assert_eq!(stages[1]["layers"], serde_json::json!([2, 4]));
+        assert_eq!(stages[1]["backend"], if alike { "cuda" } else { "cpu" });
+        assert!(parts.len() == 2 && parts[0] > 0, "{parts:?}");
+
+        // A call that was given one of the two devices does not run the pipeline.
+        let narrow = open_on(&declared, backends[0]);
+        let outside = pipeline.encode(narrow).unwrap_err();
+        assert!(outside.contains("was not assigned to this call"), "{outside}");
+        dk_managed_grant_close(narrow);
+        dk_managed_grant_close(grant);
+        dk_qwen3vl_encoder_destroy(whole.0);
+        dk_qwen3vl_encoder_destroy(pipeline.0);
+        for backend in backends {
+            dk_backend_destroy(backend.cast_mut());
+        }
+    }
+    support::remove(&path);
+}
+
 /// A decoder runs what the grant bound to it declared for it, and less when the layout
 /// of the smaller decode fits in the declared one. More in any dimension is refused
 /// before anything is taken, whatever the handle decoded under an earlier grant or for

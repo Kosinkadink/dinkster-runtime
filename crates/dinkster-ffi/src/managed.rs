@@ -54,6 +54,7 @@ use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::CudaBackend;
 use dinkster_models::flux::is_guidance_distilled_flux1;
 use dinkster_models::host_demand::WeightSpec;
+use dinkster_models::text_encoder_group::EncoderMethod;
 use dinkster_models::managed::{
     spawn_diffusion, AtRest, DeclaredLatent, DeclaredSample, GrantedLoad, LoadedFrom, Managed,
     ManagedGrant, Resting, Running, SampledLatent,
@@ -912,6 +913,58 @@ pub unsafe extern "C" fn dk_managed_flux_text_encoder_create(
     )
 }
 
+/// A Qwen language model that encodes text, on the devices a managed call gives it by
+/// the method the call names: checks the grant, then loads. The handle `load` returns
+/// keeps the model it read under the grant (`Keep::Managed`).
+///
+/// The call's grant has to have declared `checkpoint` as the layout the method loads:
+/// with `tp_ranks` of the number of devices for tensor parallel ranks, which each pack
+/// their own share of every layer, and without it for the whole encoder and for a
+/// pipeline, whose stages keep each layer once between them. The devices are the
+/// call's, which holds one backend of each. Every later call on the handle is held to
+/// the same declaration by the grant it runs under.
+unsafe fn text_encoder<T>(
+    grant: u64,
+    backends: Result<Vec<Arc<CudaBackend>>>,
+    method: Result<EncoderMethod>,
+    (role, checkpoint, kind): (&'static str, *const c_char, Kind),
+    load: impl FnOnce(&[Arc<CudaBackend>], EncoderMethod, &str, Keep) -> Result<T>,
+) -> *mut T {
+    into_handle((|| {
+        let running = run(grant)?;
+        let (backends, method, path) = (backends?, method?, cstr_to_str(checkpoint)?);
+        let declared = running.authorize(role, path.as_ref(), &backends, kind)?.tp_ranks();
+        let loads = (method == EncoderMethod::TensorParallel).then_some(backends.len());
+        ensure_declared_layout(path, declared, loads)?;
+        let layout = move |weights: &WeightSpec| kind(weights) && weights.tp_ranks() == loads;
+        let from = vec![LoadedFrom::new(role, path, layout)];
+        let granted = GrantedLoad::authorize(&running, from, backends.clone())?;
+        ensure_backing(&backends)?;
+        load(&backends, method, path, Keep::Managed(granted))
+    })())
+}
+
+/// Checks that a text encoder loads as the layout its call declared: `declared` and
+/// `loads` are the tensor parallel ranks of each, or `None` for an encoder that keeps
+/// each layer once.
+fn ensure_declared_layout(path: &str, declared: Option<usize>, loads: Option<usize>) -> Result<()> {
+    match (declared, loads) {
+        (None, Some(ranks)) => bail!(
+            "The call declared {path} as a text encoder that keeps each layer once and loads \
+             it as {ranks} tensor parallel ranks. Declare it with tp_ranks of {ranks}"
+        ),
+        (Some(declared), Some(ranks)) if declared != ranks => bail!(
+            "The call declared {path} for {declared} tensor parallel ranks and loads it as \
+             {ranks}"
+        ),
+        (Some(declared), None) => bail!(
+            "The call declared {path} for {declared} tensor parallel ranks and loads it \
+             whole or as a pipeline. Declare it without tp_ranks"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Opens the Qwen2.5-VL language model a Qwen-Image prompt is encoded with, under a
 /// grant that declared `checkpoint` as `qwen25_vl.text`.
 #[no_mangle]
@@ -920,11 +973,29 @@ pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkQwenImageTextEncoderHandle {
-    stage(
+    dk_managed_qwen_image_text_encoder_create_on_backends(grant, &backend, 1, c"single".as_ptr(), checkpoint)
+}
+
+/// `dk_managed_qwen_image_text_encoder_create` on the `count` devices of `handles` by
+/// `method`: `single` for the whole model on one device, `pp` for a pipeline with a
+/// stage on each, in their order, or `tp` for a tensor parallel rank on each, under a
+/// grant that declared `checkpoint` with `tp_ranks` of `count`
+/// (`dk_text_encoder_devices` chooses the method and the devices). A model that cannot
+/// be loaded this way is refused and nothing stands in for it.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen_image_text_encoder_create_on_backends(
+    grant: u64,
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    method: *const c_char,
+    checkpoint: *const c_char,
+) -> *mut DkQwenImageTextEncoderHandle {
+    text_encoder(
         grant,
-        backend,
-        vec![("a Qwen2.5-VL text encoder", checkpoint, is_qwen25vl_text as Kind)],
-        |backend, paths, keep| load_qwen_image_text_encoder(backend, paths[0], keep),
+        granted_backends(handles, count),
+        cstr_to_str(method).and_then(EncoderMethod::parse),
+        ("a Qwen2.5-VL text encoder", checkpoint, is_qwen25vl_text),
+        load_qwen_image_text_encoder,
     )
 }
 
@@ -953,11 +1024,26 @@ pub unsafe extern "C" fn dk_managed_qwen3vl_encoder_create(
     backend: *const DkBackendHandle,
     checkpoint: *const c_char,
 ) -> *mut DkQwen3VlEncoderHandle {
-    stage(
+    dk_managed_qwen3vl_encoder_create_on_backends(grant, &backend, 1, c"single".as_ptr(), checkpoint)
+}
+
+/// `dk_qwen3vl_encoder_create_on_backends` under a grant that declared `checkpoint` as
+/// `qwen3_vl.text`, with `tp_ranks` of `count` for the method `tp` and without it for
+/// `single` and `pp`, on devices assigned to the grant.
+#[no_mangle]
+pub unsafe extern "C" fn dk_managed_qwen3vl_encoder_create_on_backends(
+    grant: u64,
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    method: *const c_char,
+    checkpoint: *const c_char,
+) -> *mut DkQwen3VlEncoderHandle {
+    text_encoder(
         grant,
-        backend,
-        vec![("a Qwen3-VL text encoder", checkpoint, is_qwen3vl_text as Kind)],
-        |backend, paths, keep| load_qwen3vl(backend, paths[0], keep),
+        granted_backends(handles, count),
+        cstr_to_str(method).and_then(EncoderMethod::parse),
+        ("a Qwen3-VL text encoder", checkpoint, is_qwen3vl_text),
+        load_qwen3vl,
     )
 }
 
@@ -2049,7 +2135,7 @@ mod tests {
     fn a_part_only_some_calls_use_needs_a_grant_that_declares_it() {
         let _device = dinkster_hal::device_test_guard();
         let backend = CudaBackend::new(BUDGET).unwrap();
-        let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into() };
+        let text = || WeightSpec::Qwen3VlText { path: "qwen.safetensors".into(), tp_ranks: None };
         let grant = |weights| {
             let grant = Arc::new(ManagedGrant::new(weights, 1));
             grant.assign_device(&backend).unwrap();

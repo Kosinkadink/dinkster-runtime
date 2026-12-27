@@ -11,6 +11,7 @@ mod host_admission;
 pub mod managed;
 mod qwen_image;
 mod sampling;
+mod text_encoder;
 mod wan;
 mod wan_vae;
 
@@ -31,9 +32,10 @@ use dinkster_models::{
     minimax_video_vae::{decode_minimax_image_vae, DecodedShape, MiniMaxVideoVaeDecoder},
     minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder,
     nextdit::NextDiTEngine,
-    qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache, VisionSpan},
+    qwen3_vl::{Qwen3VlPrefixCache, VisionSpan},
     qwen3_vl_vision::Qwen3VlVisionTower,
     qwen_image::QwenImageEngine,
+    text_encoder_group::{EncoderMethod, QwenEncoderGroup},
     text_encoders::{ClipTextEngine, T5EncoderEngine},
     unet::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
@@ -3768,15 +3770,20 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
 
 /// A Qwen3-VL encoder with its vision tower.
 pub(crate) struct Qwen3Vl {
-    engine: Qwen3VlEncoder,
-    /// Loaded by the first prompt with images.
+    engine: QwenEncoderGroup,
+    /// Loaded by the first prompt with images, on the device of a whole encoder.
     vision: Option<Qwen3VlVisionTower>,
 }
 
 impl AtRest for Qwen3Vl {
     fn mapped_bytes(&self) -> usize {
-        self.engine.mapped_vmm_bytes()
-            + self.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes)
+        self.mapped_bytes_by_part().into_iter().sum()
+    }
+
+    fn mapped_bytes_by_part(&self) -> Vec<usize> {
+        let mut parts = self.engine.mapped_bytes_by_part();
+        parts[0] += self.vision.as_ref().map_or(0, Qwen3VlVisionTower::mapped_vmm_bytes);
+        parts
     }
 
     fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -3804,6 +3811,8 @@ pub struct DkQwen3VlEncoderHandle {
     backend: Arc<CudaBackend>,
     ckpt: String,
     hidden_size: usize,
+    /// What the encoder runs as (`dk_qwen3vl_encoder_dispatch`).
+    dispatch: CString,
     pub(crate) execution: managed::Execution<Qwen3Vl>,
 }
 
@@ -3816,24 +3825,69 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
 ) -> *mut DkQwen3VlEncoderHandle {
-    into_handle(
-        ungranted_backend(backend_h)
-            .and_then(|backend| load_qwen3vl(backend, cstr_to_str(ckpt_path)?, Keep::Ungranted)),
-    )
+    into_handle(ungranted_backend(backend_h).and_then(|backend| {
+        let backends = std::slice::from_ref(backend);
+        load_qwen3vl(backends, EncoderMethod::Whole, cstr_to_str(ckpt_path)?, Keep::Ungranted)
+    }))
+}
+
+/// `dk_qwen3vl_encoder_create` on the `count` backends of `handles` by `method`: `single`
+/// for the whole encoder on one backend, `pp` for a pipeline with a stage on each, in
+/// their order, or `tp` for a tensor parallel rank on each
+/// (`dk_text_encoder_devices` chooses both). An encoder that cannot be loaded this way
+/// is refused and nothing stands in for it.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_create_on_backends(
+    handles: *const *const DkBackendHandle,
+    count: usize,
+    method: *const c_char,
+    ckpt_path: *const c_char,
+) -> *mut DkQwen3VlEncoderHandle {
+    into_handle((|| {
+        let backends = assigned_backends(handles, count)?;
+        let method = EncoderMethod::parse(cstr_to_str(method)?)?;
+        load_qwen3vl(&backends, method, cstr_to_str(ckpt_path)?, Keep::Ungranted)
+    })())
 }
 
 fn load_qwen3vl(
-    backend: &Arc<CudaBackend>,
+    backends: &[Arc<CudaBackend>],
+    method: EncoderMethod,
     ckpt: &str,
     keep: Keep,
 ) -> Result<DkQwen3VlEncoderHandle> {
-    let engine = Qwen3VlEncoder::load(backend, ckpt)?;
+    let backend = backends.first().context("Expected at least one backend")?;
+    let engine = QwenEncoderGroup::load(backends, method, ckpt.as_ref(), false)?;
     Ok(DkQwen3VlEncoderHandle {
         backend: Arc::clone(backend),
         ckpt: ckpt.to_string(),
         hidden_size: engine.arch().hidden_size,
+        dispatch: text_encoder::dispatch_json(&engine.dispatch())?,
         execution: keep.hold(Qwen3Vl { engine, vision: None }),
     })
+}
+
+/// What the encoder runs as, as JSON that stays valid while the handle does: its
+/// `method` (`single`, `pp` or `tp`); its `parts` in order, each with the ordinal of its
+/// `device`, the kind of its `backend`, the `layers` it runs as first and one past the
+/// last, and its `rank` in a tensor parallel workgroup; the `handoff` between the parts
+/// (`none`, `device`, `peer` or `host`); and the `activations` a pass keeps (`f32` or
+/// `bf16`). Null for a null handle.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_dispatch(h: *const DkQwen3VlEncoderHandle) -> *const c_char {
+    h.as_ref().map_or(std::ptr::null(), |handle| handle.dispatch.as_ptr())
+}
+
+/// Writes the device bytes each part of the encoder holds now to `out`, which has room
+/// for `room` of them, in the order of the encoder's devices. Returns how many parts the
+/// encoder has.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_mapped_bytes_by_device(
+    h: &DkQwen3VlEncoderHandle,
+    out: *mut usize,
+    room: usize,
+) -> usize {
+    text_encoder::write_parts(&h.execution.at_rest().mapped_bytes_by_part(), out, room)
 }
 
 #[no_mangle]
@@ -3924,6 +3978,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
         let handle = &mut *h;
         let (_running, model) =
             handle.execution.run_vision_tower(&handle.ckpt, &handle.backend)?;
+        let engine = model.engine.whole_mut("a prompt with images")?;
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let index = std::slice::from_raw_parts(image_index_ptr, num_images);
@@ -3956,7 +4011,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
         if at != patches.len() {
             bail!("dk_qwen3vl_encoder_encode_images was given more patch values than its grids need");
         }
-        let enc = model.engine.encode_with_vision(ids, tags, &spans)?;
+        let enc = engine.encode_with_vision(ids, tags, &spans)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_images output len {} != expected {out_len}",
@@ -3989,7 +4044,7 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
         let ids = std::slice::from_raw_parts(prefix_ids_ptr, prefix_len);
         let tags = std::slice::from_raw_parts(prefix_tags_ptr, prefix_len);
         let (_running, model) = (*h).execution.run()?;
-        let cache = model.engine.cache_prefix(ids, tags)?;
+        let cache = model.engine.whole_mut("a cached prefix")?.cache_prefix(ids, tags)?;
         Ok(DkQwen3VlPrefixHandle { cache })
     })();
     match res {
@@ -4030,7 +4085,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
         let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
         let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
         let (_running, model) = (*h).execution.run()?;
-        let enc = model.engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
+        let engine = model.engine.whole_mut("a cached prefix")?;
+        let enc = engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_prefix output len {} != expected {out_len}",
@@ -5622,7 +5678,8 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
         let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
         let mut ctx = (*ctx_h).ctx.lock().unwrap();
         let (_running, model) = (*h).execution.run_shared()?;
-        let enc = model.engine.encode_with_context(&mut ctx, ids, tags)?;
+        let engine = model.engine.whole("a pass in a caller's context")?;
+        let enc = engine.encode_with_context(&mut ctx, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_ctx output len {} != expected {out_len}",
