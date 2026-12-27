@@ -3098,7 +3098,7 @@ bool dk_w4a8_mma_gemm(
 
 #ifdef COMFY_HAVE_CUTLASS
 bool dk_grouped_bf16_tile(const int8_t*, const int8_t*, const float*, const float*, const float*,
-                          void*, int, int, int, int, bool, cudaStream_t);
+                          void*, int, int, int, int, int, cudaStream_t);
 void dk_cutlass_workspace_probe_begin();
 size_t dk_cutlass_workspace_probe_end();
 #endif
@@ -3113,7 +3113,7 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
         || (bits == 3 && !lut)) return false;
     if (m <= 0 || n <= 0 || k <= 0) return true;
 #ifdef COMFY_HAVE_CUTLASS
-    const bool add = epilogue == 5 && residual == out;
+    const bool add = (epilogue == 3 || epilogue == 5) && residual == out;
     const bool gated = epilogue == 1 && residual == out && gate && segments;
     // A plain projection never reads residual, even when the caller passes its output there.
     if (scratch && dtype == 2 && (gated || ((!epilogue || add) && !gate && !segments)) &&
@@ -3139,7 +3139,7 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
             auto product = reinterpret_cast<__nv_bfloat16*>(scratch + tile * k);
             auto gemm = [&](int first, int count) {
                 return dk_grouped_bf16_tile(a, scratch, rows, channels + first, bias ? bias + first : nullptr,
-                    gated ? product : output + first, m, count, k, gated ? count : n, add, cuda_stream);
+                    gated ? product : output + first, m, count, k, gated ? count : n, gated ? 0 : epilogue, cuda_stream);
             };
             // Both shapes must run without any implicit allocation before we write the first tile.
             dk_cutlass_workspace_probe_begin();

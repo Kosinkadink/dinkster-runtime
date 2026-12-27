@@ -183,8 +183,11 @@ template <typename ElementOutput, int TBM, int TBN, int TBK, int WM, int WN, int
           typename ArchTag = cutlass::arch::Sm80,
           bool ScalarWeightScale = false, int AlignmentAB = 16,
           typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
-          bool Grouped = false, bool AddBeforeRound = false>
+          bool Grouped = false, int Epilogue = 0>
 struct FusedInt8Gemm {
+    // AddResidual (3) rounds the biased projection first. AddBeforeRound (5) keeps it in FP32.
+    static constexpr bool AddBeforeRound = Epilogue == 5;
+    static constexpr bool AddResidual = Epilogue == 3 || AddBeforeRound;
     using ElementA = int8_t; using ElementB = int8_t;
     using ElementC = ElementOutput;
     using ElementAcc = int32_t; using ElementCompute = float;
@@ -215,7 +218,7 @@ struct FusedInt8Gemm {
     using Add3 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, ElementOutput, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using Sum = cutlass::epilogue::threadblock::Sm80EVT<Add3, EVT2, Resid>;
     using StoreD = cutlass::epilogue::threadblock::VisitorAuxStore<ThreadMap, ElementOutput, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, _1, int64_t>>;
-    using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, std::conditional_t<AddBeforeRound, Sum, EVT2>>;
+    using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, std::conditional_t<AddResidual, Sum, EVT2>>;
 
     using GemmKernel = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
         ElementA, LayoutA, cutlass::ComplexTransform::kNone, AlignA,
@@ -238,9 +241,9 @@ struct FusedInt8Gemm {
         typename EVT2::Arguments product{
             { { first(), {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} }, last(), {} },
             {const_cast<BiasType*>(bias), BiasType(0), {_0{}, _1{}, N}}, {} };
-        // The adapter already occupies D. Load and store the same columns at the full row pitch.
+        // The residual already occupies D. Load and store the same columns at the full row pitch.
         auto result = [&]() {
-            if constexpr (AddBeforeRound) {
+            if constexpr (AddResidual) {
                 return typename Sum::Arguments{product, {D, ElementOutput(0), {output_stride, _1{}, M * output_stride}}, {}};
             } else {
                 return product;
@@ -484,14 +487,15 @@ bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, 
 extern "C" {
 // Identity swizzles only: Stream-K may allocate more workspace than the tile owns.
 bool dk_grouped_bf16_tile(const int8_t* a, const int8_t* b, const float* rows, const float* channels,
-                          const float* bias, void* out, int m, int n, int k, int stride, bool add, cudaStream_t stream) {
+                          const float* bias, void* out, int m, int n, int k, int stride, int epilogue, cudaStream_t stream) {
     using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
     auto select = [&](auto mode) {
         using Wide = FusedInt8Gemm<cutlass::bfloat16_t,128,256,64,64,64,64,3,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
         using Narrow = FusedInt8Gemm<cutlass::bfloat16_t,128,128,64,64,64,64,4,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
         return wave_guard(m, n, 0) == 0 ? Wide::run_strided : Narrow::run_strided;
     };
-    auto run = add ? select(std::true_type{}) : select(std::false_type{});
+    auto run = epilogue == 3 ? select(std::integral_constant<int, 3>{}) :
+               epilogue == 5 ? select(std::integral_constant<int, 5>{}) : select(std::integral_constant<int, 0>{});
     return run(a, b, rows, channels, bias, static_cast<cutlass::bfloat16_t*>(out), m, n, k, stride, stream);
 }
 
