@@ -25,7 +25,8 @@
 //   launch-first          the first launch of a kernel never launched
 //   malloc                cudaMalloc, which returns at once in every setup
 //   sync                  cudaStreamSynchronize of the spinning device's stream, which
-//                         waits for the kernel by its nature; run for its witness
+//                         waits for the kernel by its nature; run for its witness, and
+//                         only in the setups where the caller is on that device
 // <setup>: where the caller is and what is queued, with peer access between the devices:
 //   same                  the caller is on the spinning device
 //   other                 the caller is on the other device
@@ -85,8 +86,9 @@
 // that waits for the kernel in cudaStreamSynchronize keeps nothing out. Every rank of a
 // Ring therefore waits on the host for each meeting before it queues what follows
 // (`Usp2dAttentionContext::met`), and `crates/dinkster-nn/tests/exchange_late_peer.rs`
-// runs ranks that would otherwise stop each other. A head split's meetings wait for
-// kernels alone, which the witness could launch throughout.
+// runs ranks that would otherwise stop each other. A head split's meetings wait for a
+// peer's kernels and for no copy between the devices, and the witness could launch a
+// kernel while matmul-first waited in setup same.
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -262,6 +264,7 @@ int main(int argc, char** argv) {
     } else if (call == "malloc") {
         run = [&] { OK(cudaMalloc(&x, 1 << 20)); };
     } else if (call == "sync") {
+        if (!same) { fprintf(stderr, "sync needs the caller on the spinning device\n"); return 2; }
         run = [&] { OK(cudaStreamSynchronize(spin_stream)); };
     } else {
         fprintf(stderr, "unknown call %s\n", call.c_str()); return 2;

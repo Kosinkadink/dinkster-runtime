@@ -1497,8 +1497,8 @@ impl<'a> Usp2dAttentionContext<'a> {
     /// went on to such a call, as a model's first pass does, would be in the driver
     /// until a meeting whose transfer the peer could no longer queue.
     ///
-    /// The ranks of a head split queue ahead. Their meetings wait for a peer's kernels
-    /// and for no copy that the peer queues, and neither of these holds a kernel back.
+    /// The ranks of a head split queue ahead: their meetings wait for a peer's kernels
+    /// and for no copy between the devices, which is what a waiting driver call keeps out.
     fn met(&self) -> Result<()> {
         if self.cfg.ring_degree > 1 {
             self.lane_backend.sync_compute()?;
