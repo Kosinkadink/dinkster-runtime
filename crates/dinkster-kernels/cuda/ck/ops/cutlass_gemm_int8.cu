@@ -166,12 +166,24 @@ struct WeightScaleBroadcast<ThreadMap, true> {
     }
 };
 
+// Keep the product rounded before adding bias, as in the direct grouped MMA.
+template <class Fragment>
+struct RoundedProduct {
+    CUTLASS_DEVICE Fragment operator()(const Fragment& a, const Fragment& b) const {
+        Fragment result;
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < Fragment::kElements; ++i) result[i] = __fmul_rn(a[i], b[i]);
+        return result;
+    }
+};
+
 // One fused int8 GEMM, parameterized on output type AND tile/warp/stage config.
-// bias is read in ElementOutput (nullptr broadcasts 0).
+// Grouped rows keep the direct MMA's FP32 bias and multiply the two scales first.
 template <typename ElementOutput, int TBM, int TBN, int TBK, int WM, int WN, int WK, int NumStages,
           typename ArchTag = cutlass::arch::Sm80,
           bool ScalarWeightScale = false, int AlignmentAB = 16,
-          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>
+          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+          bool Grouped = false>
 struct FusedInt8Gemm {
     using ElementA = int8_t; using ElementB = int8_t;
     using ElementC = ElementOutput;
@@ -190,11 +202,13 @@ struct FusedInt8Gemm {
     using Accum  = cutlass::epilogue::threadblock::VisitorAccFetch;
     using XScale = cutlass::epilogue::threadblock::VisitorColBroadcast<ThreadMap, ElementCompute, cute::Stride<_1, _0, int32_t>>;
     using WScale = typename WeightScaleBroadcast<ThreadMap, ScalarWeightScale>::Type;
-    using Bias   = cutlass::epilogue::threadblock::VisitorRowBroadcast<ThreadMap, ElementOutput, cute::Stride<_0, _1, int32_t>>;
+    using BiasType = std::conditional_t<Grouped, float, ElementOutput>;
+    using Bias   = cutlass::epilogue::threadblock::VisitorRowBroadcast<ThreadMap, BiasType, cute::Stride<_0, _1, int32_t>>;
     using Mul0 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
-    using EVT0 = cutlass::epilogue::threadblock::Sm80EVT<Mul0, Accum, XScale>;
-    using Mul1 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
-    using EVT1 = cutlass::epilogue::threadblock::Sm80EVT<Mul1, EVT0, WScale>;
+    using EVT0 = cutlass::epilogue::threadblock::Sm80EVT<Mul0, std::conditional_t<Grouped, WScale, Accum>, XScale>;
+    using Mul1 = std::conditional_t<Grouped, cutlass::epilogue::threadblock::VisitorCompute<
+        RoundedProduct, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>, Mul0>;
+    using EVT1 = cutlass::epilogue::threadblock::Sm80EVT<Mul1, EVT0, std::conditional_t<Grouped, Accum, WScale>>;
     using Add2 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, ElementOutput, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using EVT2 = cutlass::epilogue::threadblock::Sm80EVT<Add2, EVT1, Bias>;
     using StoreD = cutlass::epilogue::threadblock::VisitorAuxStore<ThreadMap, ElementOutput, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, _1, int64_t>>;
@@ -212,13 +226,16 @@ struct FusedInt8Gemm {
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
 
     static bool run_strided(const int8_t* A, const int8_t* B, const float* xs, const float* ws,
-                            const ElementOutput* bias, ElementOutput* D, int M, int N, int K,
+                            const BiasType* bias, ElementOutput* D, int M, int N, int K,
                             int output_stride, cudaStream_t stream) {
         const auto weight_scale_args = WeightScaleBroadcast<ThreadMap, ScalarWeightScale>::arguments(ws, N);
+        typename Accum::Arguments accum{};
+        auto first = [&]() { if constexpr (Grouped) return weight_scale_args; else return accum; };
+        auto last = [&]() { if constexpr (Grouped) return accum; else return weight_scale_args; };
         typename EVTD::Arguments cb{
-            { {  { {}, {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} },
-                 weight_scale_args, {} },
-              {const_cast<ElementOutput*>(bias), ElementOutput(0), {_0{}, _1{}, N}}, {} },
+            { {  { first(), {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} },
+                 last(), {} },
+              {const_cast<BiasType*>(bias), BiasType(0), {_0{}, _1{}, N}}, {} },
             {D, {output_stride, _1{}, M * output_stride}} };
         return comfy_cutlass::launch_universal<Gemm>(
             A, B, cb, M, N, K, stream);
@@ -455,6 +472,16 @@ bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, 
 }  // namespace
 
 extern "C" {
+// Identity swizzles only: Stream-K may allocate more workspace than the tile owns.
+bool dk_grouped_bf16_tile(const int8_t* a, const int8_t* b, const float* rows, const float* channels,
+                          const float* bias, void* out, int m, int n, int k, int stride, cudaStream_t stream) {
+    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
+    using Wide = FusedInt8Gemm<cutlass::bfloat16_t,128,256,64,64,64,64,3,cutlass::arch::Sm80,false,16,Swizzle,true>;
+    using Narrow = FusedInt8Gemm<cutlass::bfloat16_t,128,128,64,64,64,64,4,cutlass::arch::Sm80,false,16,Swizzle,true>;
+    auto run = wave_guard(m, n, 0) == 0 ? Wide::run_strided : Narrow::run_strided;
+    return run(a, b, rows, channels, bias, static_cast<cutlass::bfloat16_t*>(out), m, n, k, stride, stream);
+}
+
 void dk_set_cutlass_workspace(void* ptr, size_t cap) {
     comfy_cutlass::g_dk_cutlass_ws = ptr;
     comfy_cutlass::g_dk_cutlass_ws_cap = cap;
