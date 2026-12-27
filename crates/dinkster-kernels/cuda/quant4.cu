@@ -312,8 +312,13 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm_sm120_kernel(
     const int warp_m = (warp_id >> 1) * 32;
     const int warp_n = (warp_id & 1) * 32;
 
-    const int64_t m_cta = static_cast<int64_t>(blockIdx.y) * 64;
-    const int64_t n_cta = static_cast<int64_t>(blockIdx.x) * 64;
+    // Schedule eight activation tiles against the same weight tile before
+    // advancing across N. Leave the short final group in row-major order.
+    const unsigned group = blockIdx.y & ~7u;
+    const unsigned tile = (blockIdx.y & 7u) * gridDim.x + blockIdx.x;
+    const bool full = group + 8 <= gridDim.y;
+    const int64_t m_cta = static_cast<int64_t>(full ? group + (tile & 7u) : blockIdx.y) * 64;
+    const int64_t n_cta = static_cast<int64_t>(full ? tile >> 3 : blockIdx.x) * 64;
     const int64_t k_half = K >> 1;
     const int64_t k_blks = K >> 4;
     const int num_steps = static_cast<int>((K + 127) >> 7);
@@ -351,30 +356,14 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm_sm120_kernel(
             }
             *reinterpret_cast<uint4*>(&smem_B[stage][r][c16]) = bw;
         }
-        // Load SFA (threads 0..63) & SFB (threads 64..127)
-        if (tid < 64) {
-            int r = tid;
-            uint64_t sv = 0ULL;
-            if (m_cta + r < M_pad && sf_off < k_blks) {
-                if (sf_off + 8 <= k_blks) {
-                    sv = *reinterpret_cast<const uint64_t*>(SFA + (m_cta + r) * k_blks + sf_off);
-                } else {
-                    sv = static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(SFA + (m_cta + r) * k_blks + sf_off));
-                }
-            }
-            *reinterpret_cast<uint64_t*>(&smem_SFA[stage][r][0]) = sv;
-        } else {
-            int r = tid - 64;
-            uint64_t sv = 0ULL;
-            if (n_cta + r < N && sf_off < k_blks) {
-                if (sf_off + 8 <= k_blks) {
-                    sv = *reinterpret_cast<const uint64_t*>(SFB + (n_cta + r) * k_blks + sf_off);
-                } else {
-                    sv = static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(SFB + (n_cta + r) * k_blks + sf_off));
-                }
-            }
-            *reinterpret_cast<uint64_t*>(&smem_SFB[stage][r][0]) = sv;
-        }
+        // A final half tile leaves every other scale row only four-byte aligned.
+        const int r = tid >> 1;
+        const int col = (tid & 1) * 4;
+        const bool valid = sf_off + col < k_blks;
+        *reinterpret_cast<uint32_t*>(&smem_SFA[stage][r][col]) = valid && m_cta + r < M_pad
+            ? *reinterpret_cast<const uint32_t*>(SFA + (m_cta + r) * k_blks + sf_off + col) : 0;
+        *reinterpret_cast<uint32_t*>(&smem_SFB[stage][r][col]) = valid && n_cta + r < N
+            ? *reinterpret_cast<const uint32_t*>(SFB + (n_cta + r) * k_blks + sf_off + col) : 0;
     };
 
     const int t0 = lane & 3;
