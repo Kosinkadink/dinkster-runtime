@@ -4190,10 +4190,12 @@ fn pack_combined_linears_col_sharded_pieces(
                 }
                 let local = n / world_size;
                 let rows = rank * local..(rank + 1) * local;
+                let start = builder.next_offset();
                 let spec = tela_nvfp4::pack(st, p, rows, 0..k, compute_dtype, builder)?;
                 if prefixes.len() == 1 {
                     return Ok(spec);
                 }
+                note_linear_op(builder, start, &spec);
                 parts.push(MixedSiblingPart { col_offset, spec });
                 col_offset += local;
             }
