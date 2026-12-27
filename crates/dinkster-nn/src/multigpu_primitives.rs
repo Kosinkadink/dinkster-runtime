@@ -94,6 +94,18 @@ pub fn estimate_sharded_linear_bytes(
     if world_size <= 1 || mode == LinearShardMode::Replicated {
         return Ok(full);
     }
+    if let dinkster_safetensors::QuantSpec::AsymW4A8Int8 { bits: bits @ (3 | 5 | 6), group_size, .. } = st.module_quant_spec(prefix)? {
+        let (mut n, mut k) = st.linear_logical_shape(prefix)?;
+        if mode == LinearShardMode::ColShard {
+            n /= world_size;
+        } else {
+            k /= world_size;
+        }
+        // Input splits replicate the full channel vector and rank zero keeps the bias.
+        let bias = if st.contains(&format!("{prefix}.bias")) { align256(n * 4) } else { 0 };
+        return Ok(align256(n * (k * bits / 8)) + align256(n * (k / group_size)) + align256(n * 4)
+            + bias + if bits == 3 { 256 } else { 0 });
+    }
     // Add 64 KiB slack for replicated per-output-channel scales/biases on `RowShardAllReduce`
     // and 256-byte sub-blob alignment.
     Ok((full / world_size) + (64 << 10))
