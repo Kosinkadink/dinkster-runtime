@@ -1232,6 +1232,7 @@ impl DaemonState {
                     "cudnn_bf16",
                     "ck_int8",
                     "sage2_fp8",
+                    "sage_int8_fp8",
                     "sage3_nvfp4",
                     "hybrid_lossless",
                     "sol_sparse",

@@ -1908,7 +1908,7 @@ pub enum AttentionPrecisionPolicy {
     BuiltinFa2Bf16 = 2,
     /// Dynamic `libcudnn.so.9` / `cudnn64_9.dll` C-Graph SDPA (falls back cleanly if absent).
     CudnnBf16 = 3,
-    /// `SageAttention2++` (`FP8 E4M3` `QK^T` + `FP8` `PV` with online softmax tile skip) on `>= 256` tokens.
+    /// Legacy FP8 QK and FP8 PV with online softmax tile skip, distinct from SageAttention2++.
     Sage2Fp8 = 4,
     /// Blackwell (`sm_120a`) `SageAttention3` Microscaling `NVFP4` (`E2M1` + `UE4M3` two-level block scaling
     /// + read-only `Q/K/V` mean-subtraction & `delta_s` synthesis) on `>= 256` tokens.
@@ -1925,6 +1925,9 @@ pub enum AttentionPrecisionPolicy {
     /// `Spark-Attn` (`arXiv:2611.24256`) `Spark-Reblock` (`INT8` MMA covariance tree token regrouping)
     /// + `Spark-Reweight` (anchor-query softmax mass-calibrated virtual summary keys) sparse `INT8` attention.
     SparkSparse = 9,
+    /// SageAttention2++: INT8 QK, E4M3 PV with FP16 partials
+    /// and FP32 running sums. No tile skipping. Unsupported calls use exact attention.
+    SageInt8Fp8 = 10,
 }
 
 impl Default for AttentionPrecisionPolicy {
@@ -1941,6 +1944,7 @@ impl AttentionPrecisionPolicy {
             "fa2" | "flash_attn2" | "builtin_fa2" | "builtin_fa2_bf16" => Ok(Self::BuiltinFa2Bf16),
             "cudnn" | "cudnn9" | "cudnn_bf16" | "cudnn_sdpa" => Ok(Self::CudnnBf16),
             "sage2" | "sage2_fp8" | "fp8" | "sage_fp8" => Ok(Self::Sage2Fp8),
+            "sage_int8_fp8" | "sage2++" | "sageattention2++" => Ok(Self::SageInt8Fp8),
             "sage3" | "sage3_nvfp4" | "nvfp4" | "fp4" | "sage_nvfp4" => Ok(Self::Sage3NvFp4),
             "hybrid" | "hybrid_lossless" | "sage3_hybrid" | "lossless_hybrid" => {
                 Ok(Self::HybridLossless)
@@ -1953,7 +1957,7 @@ impl AttentionPrecisionPolicy {
             "spark" | "spark_sparse" | "spark_attn" | "spark_tau1" | "spark_top50"
             | "spark_top25" | "spark_top12" => Ok(Self::SparkSparse),
             other => bail!(
-                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, ck_int8, sage2_fp8, sage3_nvfp4, hybrid_lossless, sol_sparse, or spark_sparse)"
+                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, ck_int8, sage2_fp8, sage_int8_fp8, sage3_nvfp4, hybrid_lossless, sol_sparse, or spark_sparse)"
             ),
         }
     }
@@ -1966,6 +1970,7 @@ impl AttentionPrecisionPolicy {
             Self::BuiltinFa2Bf16 => "builtin_fa2_bf16",
             Self::CudnnBf16 => "cudnn_bf16",
             Self::Sage2Fp8 => "sage2_fp8",
+            Self::SageInt8Fp8 => "sage_int8_fp8",
             Self::Sage3NvFp4 => "sage3_nvfp4",
             Self::HybridLossless => "hybrid_lossless",
             Self::CkInt8 => "ck_int8",
@@ -1986,6 +1991,7 @@ impl AttentionPrecisionPolicy {
             7 => Self::CkInt8,
             8 => Self::SolSparse,
             9 => Self::SparkSparse,
+            10 => Self::SageInt8Fp8,
             _ => Self::AutoExact,
         }
     }
@@ -2381,7 +2387,9 @@ pub fn current_step_may_use_cudnn() -> bool {
     let opts = ctx.effective_options();
     let eff_cudnn = matches!(
         eff,
-        AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+        AttentionPrecisionPolicy::AutoExact
+            | AttentionPrecisionPolicy::CudnnBf16
+            | AttentionPrecisionPolicy::SageInt8Fp8
     );
     let fb_cudnn = (opts.dense_blocks_mask != 0
         || matches!(
@@ -2394,7 +2402,9 @@ pub fn current_step_may_use_cudnn() -> bool {
         ))
         && matches!(
             fb,
-            AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+            AttentionPrecisionPolicy::AutoExact
+                | AttentionPrecisionPolicy::CudnnBf16
+                | AttentionPrecisionPolicy::SageInt8Fp8
         );
     (eff_cudnn || fb_cudnn) && unsafe { dk_has_cudnn_sdpa() }
 }
@@ -3273,6 +3283,7 @@ unsafe fn flash_attn_strided_out_dispatch(
     if matches!(
         eff_policy,
         AttentionPrecisionPolicy::Sage3NvFp4
+            | AttentionPrecisionPolicy::SageInt8Fp8
             | AttentionPrecisionPolicy::Sage2Fp8
             | AttentionPrecisionPolicy::CkInt8
             | AttentionPrecisionPolicy::SolSparse
@@ -3299,6 +3310,7 @@ unsafe fn flash_attn_strided_out_dispatch(
                 eff_policy,
                 AttentionPrecisionPolicy::Sage3NvFp4
                     | AttentionPrecisionPolicy::Sage2Fp8
+                    | AttentionPrecisionPolicy::SageInt8Fp8
                     | AttentionPrecisionPolicy::CkInt8
             )
         {
@@ -3311,6 +3323,38 @@ unsafe fn flash_attn_strided_out_dispatch(
     } else {
         LOWBIT_ATTN_MIN_SEQ
     };
+
+    if eff_policy == AttentionPrecisionPolicy::SageInt8Fp8 {
+        // The packed kernel uses signed 32-bit row offsets and vector stores.
+        let strides = [q_stride_s, k_stride_s, v_stride_s, o_stride_s];
+        if is_bf16
+            && !is_causal
+            && b == 1
+            && head_dim == 128
+            && hq == hkv
+            && (1..=16383).contains(&hq)
+            && sq == skv
+            && (quant_min..=i32::MAX as usize / 128).contains(&sq)
+            && strides.iter().all(|&s| {
+                s >= hq * 128 && s <= i32::MAX as usize / sq.next_multiple_of(128)
+            })
+        {
+            if let Some(launch) = active_kernel_vtable().dk_sage_int8_fp8 {
+                match launch(
+                    q, q_stride_s as i32, k, k_stride_s as i32, v, v_stride_s as i32, out,
+                    o_stride_s as i32, sq as i32, hq as i32, ws_ptr, ws_cap, stream,
+                ) {
+                    1 => {
+                        crate::trace::note("dk_sage_int8_fp8");
+                        return Ok(());
+                    }
+                    0 => {}
+                    _ => bail!("sage_int8_fp8 CUDA launch failed"),
+                }
+            }
+        }
+        eff_policy = AttentionPrecisionPolicy::AutoExact;
+    }
 
     if matches!(
         eff_policy,
@@ -4045,6 +4089,10 @@ mod tests {
             AttentionPrecisionPolicy::from_name("sage2_fp8").unwrap(),
             AttentionPrecisionPolicy::Sage2Fp8
         );
+        let mixed = AttentionPrecisionPolicy::from_name("sage_int8_fp8").unwrap();
+        assert_eq!(mixed, AttentionPrecisionPolicy::SageInt8Fp8);
+        assert_eq!(AttentionPrecisionPolicy::from_u8(mixed as u8), mixed);
+        assert_eq!(mixed.as_str(), "sage_int8_fp8");
         assert_eq!(
             AttentionPrecisionPolicy::from_name("sage3_nvfp4").unwrap(),
             AttentionPrecisionPolicy::Sage3NvFp4
