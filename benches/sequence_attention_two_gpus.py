@@ -17,17 +17,22 @@ with the same split running exact attention: its cosine, relative L2 distance an
 whether the bytes are equal.
 
 A head split with INT8 runs whole attention for half the heads on each device, and INT8
-rounds per head, so it is expected to equal one device running INT8 where the model
-gives each device its rows in the order one device holds them. Ring rounds each
-device's keys by themselves and joins the parts, so it is another rounding of INT8
-attention: the bench records how near it is and fails only below `RING_COSINE`, which
-catches a wrong exchange and is not a measure of quality.
+rounds per head, so its self-attention equals one device running INT8 where the model
+gives each device its rows in the order one device holds them. INT8 also rounds queries
+in blocks of 32 rows, and a device's own attention, such as Wan's over its text, has
+only that device's rows as queries: its blocks start at the device's first row, so the
+whole sample equals one device only when every device holds a multiple of 32 rows.
+Ring rounds each device's keys by themselves and joins the parts, so it is another
+rounding of INT8 attention: the bench records how near it is and fails only below
+`RING_COSINE`, which catches a wrong exchange and is not a measure of quality.
 
 Without a direct link between the devices the required Ring calls pass keys and values
 through host memory, which the sampler's dispatch reason says and each record keeps as
 `through_host`; a head split is refused, and a refused call is recorded with its reason
-and is not a failure. A method named without a schedule that gives way to exact
-attention in a split is named in the last dispatch reason of its call.
+and is not a failure. A split says what it ran for a method named without a schedule
+in the last dispatch reason of its call, which each record keeps as `named`: that the
+method ran, that exact attention replaced it and why, or how many calls did each. A
+Ring call that names the method and says none of these fails.
 
     CUDA_VISIBLE_DEVICES=<a>,<b> python sequence_attention_two_gpus.py \
         --models ~/Models --conditioning <dir> --only minimax_h3 --out attention.json
@@ -70,6 +75,8 @@ ROUNDS_BY_SHARE = "FP8 layers round activations by the tokens a GPU holds"
 # What the planner says of a split it does not offer the devices.
 NO_LINK = "has no usable direct link"
 THROUGH_HOST = "passes keys and values through host memory"
+# How a split begins what it says it ran for a method named without a schedule.
+NAMED = "ck_int8 attention "
 
 
 class Timed:
@@ -299,6 +306,8 @@ def main() -> None:
                 # A required Ring names the missing link too, and runs through host memory.
                 record["through_host"] = any(THROUGH_HOST in s for s in said)
                 said = [s for s in said if THROUGH_HOST not in s]
+                last = record["ran"][-1]["reason"] if record["ran"] else ""
+                record["named"] = [part for part in last.split("; ") if part.startswith(NAMED)]
                 # The checkpoint gets no sequence split, or the devices have no link for
                 # the split asked for.
                 record["declined"] = next(
@@ -328,6 +337,8 @@ def main() -> None:
                     failures.append(f"{name}: {label} is not finite")
                 elif int8 and not ran_int8:
                     failures.append(f"{name}: {label} did not run INT8 in every self-attention")
+                elif "attention" in asked and ran == "ring" and not record["named"]:
+                    failures.append(f"{name}: {label} does not say what ran for the named method")
                 elif ran != expected and record["declined"] is None:
                     failures.append(f"{name}: {label} ran {ran}, expected {expected}")
                 elif (near := record.get("against one device, INT8")) and near["cosine"] < RING_COSINE:

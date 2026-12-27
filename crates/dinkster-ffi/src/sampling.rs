@@ -302,12 +302,18 @@ pub(crate) fn runs_negative(cfg: f32) -> bool {
 
 /// Called with the ranks a sample runs on, its split, and why the requested split or
 /// some offered ranks are not used (empty when they all are). The reason also says
-/// when a required Ring split passes keys and values through host memory for want of a
-/// direct link. A sample calls it once, and again when a `weights` split it reported
-/// runs another cut than its shares ask for or gives way to one rank. A sequence split
-/// calls it again when the sample has run if, in the split, exact attention replaced a
-/// method the sample names without an attention schedule: the reason then names the
-/// method and why. Under a schedule the attention report says the same for each block.
+/// when the ranks of a required Ring split pass keys and values through host memory for
+/// want of a direct link. A sample calls it once, and again when a `weights` split it
+/// reported runs another cut than its shares ask for or gives way to one rank. A
+/// sequence split calls it again when the sample has run if the sample names an
+/// attention method without an attention schedule and the split's exchange has a
+/// kernel for it or is Ring. The reason is then the first report's and after it what
+/// the passes ran, which the plan made before the sample cannot say: "ck_int8
+/// attention ran in ring" when every exchange ran the method, "ck_int8 attention gave
+/// way to exact attention in ring: " and why when none did, and otherwise in how many
+/// of its attention calls the exchange ran it and why not in the others. Exact
+/// attention by request adds nothing. Under a schedule the attention report says for
+/// each block what ran.
 pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
 
 pub(crate) fn report_dispatch(
@@ -321,6 +327,45 @@ pub(crate) fn report_dispatch(
         ensure!(callback(ranks, split.as_ptr(), reason.as_ptr()), "Sampling dispatch callback failed");
     }
     Ok(())
+}
+
+thread_local! {
+    /// The places a sample's latest dispatch report on this thread names.
+    static DISPATCHED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reports a sample's dispatch: `places` are the places, among the ranks the sample was
+/// handed, of the ranks that run, in rank order. The callback is told how many there
+/// are and reads which with `dk_sampling_dispatched_ranks`.
+pub(crate) fn report_sample_dispatch(
+    dispatch: Option<DkDispatch>,
+    places: &[usize],
+    split: &str,
+    reason: &str,
+) -> Result<()> {
+    DISPATCHED.with(|kept| kept.replace(places.to_vec()));
+    report_dispatch(dispatch, places.len(), split, reason)
+}
+
+/// The ranks that the dispatch report being made on the calling thread names: their
+/// places among the ranks the sample was handed, in rank order. `places` has room for
+/// `capacity` entries, and at most that many are written. Returns how many ranks there
+/// are. A sample that is handed a rank whose grant keeps too little of the model on it
+/// runs on the others, which need not be the first it was handed. Outside a sample's
+/// dispatch callback this gives the places of the last such report on the thread.
+///
+/// # Safety
+///
+/// `places` is null or has room for `capacity` entries.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sampling_dispatched_ranks(places: *mut usize, capacity: usize) -> usize {
+    DISPATCHED.with(|kept| {
+        let kept = kept.borrow();
+        if !places.is_null() {
+            std::ptr::copy_nonoverlapping(kept.as_ptr(), places, kept.len().min(capacity));
+        }
+        kept.len()
+    })
 }
 
 thread_local! {
@@ -461,14 +506,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
 }
 
 fn sampling_devices(spec: RankSpec) -> Result<Planned> {
-    // What a rank maps does not depend on the schedule: rows computed for one stay on
-    // the host.
-    let (mut whole, mut sampled) = (0, Vec::new());
-    for weights in &spec.weights {
-        let (demand, traits) = weights.planned(None)?;
-        whole += demand.streamed + demand.factors;
-        sampled.extend(traits);
-    }
+    let (whole, mut sampled) = dinkster_models::host_demand::whole_on_device(&spec.weights)?;
     let (Some(traits), None) = (sampled.pop(), sampled.pop()) else {
         anyhow::bail!("Expected the weights of one diffusion model");
     };
@@ -510,7 +548,9 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// and `ordinals`, the device ordinal of each when it is not its place in `budgets`.
 ///
 /// The devices that run the sample are the same whatever order they are offered in. A
-/// `weights` split runs its blocks over them in the order they are offered.
+/// `weights` split runs its blocks over them in the order they are offered. A sample
+/// under a grant makes this choice again from the limit its grant assigned each device
+/// it is handed, so it runs the split and the devices chosen here from those limits.
 /// Their places in `budgets` are written to `devices`, which has room for one place
 /// for each budget, in rank order. Returns how many there are and reports the decision
 /// to `dispatch`, or returns `0` with the error set.
@@ -714,7 +754,7 @@ unsafe fn sample_conditioned_av(
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
-    dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
+    dispatch: impl FnMut(&[usize], &str, &str) -> Result<()>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         forget_weight_ranges();
@@ -873,6 +913,7 @@ unsafe fn sample_conditioned_av(
         let mut noise = noise.into_iter();
         let out = call.engine.sample_f32(
             &granted,
+            crate::managed::GrantedBudgets::of(&call.budgets),
             mode,
             &guider,
             noise.next().unwrap(),
@@ -1260,6 +1301,8 @@ mod conditioning_tests {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The sample runs on the `rank_count` ranks of the handle that `ranks` names, the
 /// first of them as its rank zero, or on the first of those that its split uses.
+/// Under a grant those are the ranks the grant's limits choose,
+/// which `dk_sampling_dispatched_ranks` names to the dispatch callback.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
@@ -1326,7 +1369,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
         audio_len,
         cancelled,
         progress,
-        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+        |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
     )
 }
 
@@ -1373,7 +1416,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v12(
         cfg, sampler, attention, strategy, windows, positive, negative, guides, guide_count,
         controls, control_count, video_prefix, video_prefix_len, audio_prefix, audio_prefix_len,
         frames, height, width, audio_frames, video, video_len, audio, audio_len, cancelled, progress,
-        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+        |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
     )
 }
 
@@ -1447,6 +1490,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         |ranks, split, _| {
             // This callback takes no reason, so a report that differs only in its
             // reason would repeat the one before it.
+            DISPATCHED.with(|kept| kept.replace(ranks.to_vec()));
+            let ranks = ranks.len();
             if told == Some((ranks, split.to_owned())) {
                 return Ok(());
             }

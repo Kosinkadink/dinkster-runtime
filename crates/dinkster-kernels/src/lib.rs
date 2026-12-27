@@ -2132,9 +2132,9 @@ pub struct AttentionStepContext {
     pub schedule: Option<std::sync::Arc<AttentionSchedule>>,
     /// Set by `for_exchange` for the ranks of a sequence exchange.
     pub exchange: Option<std::sync::Arc<ExchangePlan>>,
-    /// Where sequence exchanges note a method named without a schedule that they
-    /// replaced with exact attention.
-    pub replaced: Option<std::sync::Arc<ExchangeRecord>>,
+    /// Where sequence exchanges note what they ran for a method named without a
+    /// schedule: the method, or exact attention in its place.
+    pub exchanged: Option<std::sync::Arc<ExchangeRecord>>,
     pub site: AttentionSite,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
@@ -2148,7 +2148,7 @@ impl Default for AttentionStepContext {
         Self {
             schedule: None,
             exchange: None,
-            replaced: None,
+            exchanged: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
@@ -2170,7 +2170,7 @@ impl AttentionStepContext {
         Self {
             schedule: None,
             exchange: None,
-            replaced: None,
+            exchanged: None,
             site: AttentionSite::SelfAttention,
             active: true,
             policy: options.policy,
@@ -2257,7 +2257,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(AttentionStepContext {
             schedule: None,
             exchange: None,
-            replaced: None,
+            exchanged: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
