@@ -1,0 +1,95 @@
+use super::*;
+use anyhow::Context;
+use std::ops::Range;
+
+// The shared dequantization tile holds codes, one half per group and the BF16
+// correction intermediate. It does not alias the caller's input activation buffer.
+pub(super) fn tile_rows(k: usize, group: usize, rank: usize) -> Result<usize> {
+    let rows = (32 << 20) / (k + 2 * (k / group + rank));
+    if rows == 0 {
+        bail!("Tela input row exceeds the dequantization tile");
+    }
+    Ok(rows.min(65535 * 16))
+}
+
+pub(super) fn pack(
+    st: &SafetensorsFile,
+    prefix: &str,
+    rows: Range<usize>,
+    cols: Range<usize>,
+    adapter: Option<(&LoraPair<'_>, f32)>,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    let QuantSpec::TelaW4A8 { group_size, rank } = st.module_quant_spec(prefix)? else {
+        bail!("Expected a Tela W4A8 projection at {prefix}");
+    };
+    let (n, k) = (rows.len(), cols.len());
+    let width = st.meta(&format!("{prefix}.smooth_scale"))?.shape[0];
+    if cols.start % group_size != 0 || k % group_size != 0 {
+        bail!("Tela shard at {prefix} splits a Walsh group of {group_size} inputs");
+    }
+    let bytes = |suffix: &str| st.bytes(&format!("{prefix}.{suffix}"));
+    let mut matrix = |suffix: &str, divisor: usize| -> Result<usize> {
+        let src = bytes(suffix)?;
+        let stride = width / divisor;
+        let src = &src[rows.start * stride..rows.end * stride];
+        if k == width {
+            return Ok(builder.push_aligned(src));
+        }
+        builder.push_filled(n * (k / divisor), |dst| {
+            for (from, to) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(k / divisor)) {
+                to.copy_from_slice(&from[cols.start / divisor..cols.end / divisor]);
+            }
+            Ok(())
+        })
+    };
+    let w_q4_off = matrix("q_weight", 2)?;
+    let scales_off = matrix("w_scale", group_size / 2)?;
+    let smooth = bf16_vec_from_le_bytes(&bytes("smooth_scale")?[cols.start * 2..cols.end * 2]);
+    if smooth.iter().any(|x| !x.is_finite() || x.to_f32() <= 0.0) {
+        bail!("Invalid Tela smoothing factor at {prefix}");
+    }
+    let smooth_off = Some(builder.push_pod(&smooth));
+    // The correction consumes the original activation. Fold the inverse smoothing
+    // into its down matrix once, before the BF16 rounding used by Tela.
+    let mut down = Vec::with_capacity(rank * k);
+    for row in bytes("lora_down")?.chunks_exact(width * 2) {
+        for (v, s) in row[cols.start * 2..cols.end * 2].chunks_exact(2).zip(&smooth) {
+            let d = bf16::from_le_bytes([v[0], v[1]]);
+            down.push(bf16::from_f32(d.to_f32() / s.to_f32()));
+        }
+    }
+    let up = &bytes("lora_up")?[rows.start * rank * 2..rows.end * rank * 2];
+    let (rank, up_bf16_off) = if let Some((pair, strength)) = adapter {
+        if pair.in_features != k || pair.out_features != n {
+            bail!("Incompatible Tela adapter at {prefix}");
+        }
+        // Append the user's branch without smoothing it or requantizing the base.
+        let (a, b) = pair.to_bf16_ab_alpha_folded(false)?;
+        down.extend(a.into_iter().map(|v| bf16::from_f32(v.to_f32() * strength)));
+        let mut joined = Vec::with_capacity(n * (rank + pair.rank));
+        for (base, extra) in up.chunks_exact(rank * 2).zip(b.chunks_exact(pair.rank)) {
+            joined.extend_from_slice(base);
+            joined.extend_from_slice(bytemuck::cast_slice(extra));
+        }
+        (rank + pair.rank, builder.push_aligned(&joined))
+    } else {
+        (rank, builder.push_aligned(up))
+    };
+    let down_bf16_off = builder.push_pod(&down);
+    let bias = format!("{prefix}.bias");
+    let bias_off = if cols.start == 0 && st.contains(&bias) {
+        let values = st.read_f32_vec(&bias)?;
+        Some(builder.push_pod(values.get(rows).context("Invalid Tela bias length")?))
+    } else {
+        None
+    };
+    Ok(LinearSpec {
+        in_features: k,
+        out_features: n,
+        encoding: LinearEncoding::TelaW4A8 {
+            group_size, w_q4_off, scales_off, bias_off,
+            svd: SvdResidualSpec { rank, down_bf16_off, up_bf16_off, smooth_off },
+        },
+    })
+}
