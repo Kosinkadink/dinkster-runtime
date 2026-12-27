@@ -399,5 +399,41 @@ pub fn uneven_shares_match_one_rank(
         assert_eq!(rows(&required)?, recorded, "a refused {exchange} pass was recorded");
         assert_eq!(at(None, config)?, ran, "{exchange} after a refused pass");
     }
+
+    // INT8 attention is a method the exchange runs itself, and each rank reports it for
+    // every block. 181 tokens are enough for it. A head split hands a head its keys as
+    // one rank holds them but keeps the queries in the order of the ranks, and INT8
+    // scales small groups of query rows together, so a split rounds another way than
+    // one rank does and lands as near to exact attention.
+    let (cond, shape) = (prompt(38), DiffusionTensorShape::bchw(1, LATENT_CHANNELS, 26, 22));
+    let latent = values(shape.c * shape.h * shape.w, 3);
+    let exact = predict(None, &latent, shape, &cond)?;
+    let mut int8 = |config: Option<Usp2dConfig>| -> Result<_> {
+        let schedule = Arc::new(AttentionSchedule::parse(r#"{"dense": "ck_int8", "require": true}"#)?);
+        let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
+        context.schedule = Some(schedule.clone());
+        let _installed = context.install();
+        let prediction = predict(config, &latent, shape, &cond)?;
+        Ok((prediction, rows(&schedule)?))
+    };
+    let (one_rank, ran) = int8(None)?;
+    assert!(ran.len() == blocks && ran.iter().all(|row| row["actual"] == "ck_int8"), "{ran:?}");
+    let rounding = difference(&one_rank, &exact);
+    assert!(rounding > 0.0, "INT8 attention left the prediction as it was");
+    for (heads, ring) in [(2, 1), (3, 1), (1, 2), (1, 3), (2, 2)] {
+        let exchange = if ring > 1 { "ring" } else { "ulysses" };
+        let (split, ran) = int8(Some(Usp2dConfig::new(heads, ring, false)?))?;
+        let expected: Vec<_> = (0..blocks)
+            .map(|block| {
+                serde_json::json!({
+                    "step": 1, "block": block, "site": "self", "requested": "ck_int8",
+                    "actual": exchange, "kernel": "ck_int8", "reason": null,
+                })
+            })
+            .collect();
+        assert_eq!(ran, expected, "{heads} by {ring} ranks");
+        let apart = difference(&split, &exact);
+        assert!(apart < 2.0 * rounding.max(0.01), "{heads} by {ring} ranks: {apart}, one rank {rounding}");
+    }
     Ok(())
 }

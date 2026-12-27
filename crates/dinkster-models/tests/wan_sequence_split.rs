@@ -133,6 +133,54 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
     // The method rounds the text attention where a device runs it, and nothing else.
     assert!(difference(&scheduled, &whole[0]) < 0.02, "a split under a schedule");
 
+    // INT8 attention is a method the exchange runs itself: a head split runs it over
+    // whole heads, as one rank does, and Ring over part of the keys at a time. 150
+    // tokens are enough for it; the seven of the text are not, on one rank or many.
+    let long = DiffusionTensorShape::bcfhw(1, LATENT_CHANNELS, 3, 10, 20);
+    ranks[0].backend().bind_thread();
+    let exact =
+        ranks[0].forward_raw_host_f32(&latent(long), long, &timestep, &cond, (0., 0.), None)?;
+    let mut under = |required: bool, config: Option<Usp2dConfig>| -> Result<_> {
+        let schedule = format!(r#"{{"dense": "ck_int8", "require": {required}}}"#);
+        let schedule = std::sync::Arc::new(AttentionSchedule::parse(&schedule)?);
+        let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
+        context.schedule = Some(schedule.clone());
+        let _installed = context.install();
+        let input = latent(long);
+        let out = match config {
+            Some(config) => run(&mut ranks[..config.world_size()], config, long)?,
+            None => {
+                ranks[0].backend().bind_thread();
+                ranks[0].forward_raw_host_f32(&input, long, &timestep, &cond, (0., 0.), None)?
+            }
+        };
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&schedule.report()?)?;
+        let ran: Vec<_> = rows
+            .iter()
+            .filter(|row| row["site"] == "self")
+            .map(|row| [&row["actual"], &row["kernel"]].map(|field| field.as_str().map(str::to_owned)))
+            .collect();
+        Ok((out, ran))
+    };
+    let named = |actual: &str, kernel: Option<&str>| {
+        vec![[Some(actual.to_owned()), kernel.map(str::to_owned)]; 3]
+    };
+    let (int8, ran) = under(false, None)?;
+    assert_eq!(ran, named("ck_int8", None));
+    assert_ne!(int8, exact, "INT8 attention left the prediction as it was");
+    let (heads, ran) = under(false, Some(Usp2dConfig::new(2, 1, false)?))?;
+    assert_eq!(ran, named("ulysses", Some("ck_int8")));
+    assert_eq!(heads, int8, "INT8 attention over whole heads");
+    let (ring, ran) = under(false, Some(Usp2dConfig::new(1, 2, false)?))?;
+    assert_eq!(ran, named("ring", Some("ck_int8")));
+    assert_ne!(ring, int8);
+    assert!(difference(&ring, &int8) < 0.03, "INT8 attention in Ring: {}", difference(&ring, &int8));
+    // Required INT8 cannot run for the text, so the pass ends there on one rank and many.
+    for config in [None, Some(Usp2dConfig::new(1, 2, false)?)] {
+        let refused = under(true, config).unwrap_err().to_string();
+        assert!(refused.contains("Required ck_int8 unavailable"), "{refused}");
+    }
+
     std::fs::remove_file(path)?;
     Ok(())
 }
