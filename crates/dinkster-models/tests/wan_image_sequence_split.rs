@@ -54,7 +54,7 @@ fn a_split_prediction_reads_the_image_one_rank_reads() -> Result<()> {
             let mut ranks: Vec<&mut UnifiedWanModel> = ranks[..count].iter_mut().collect();
             let backends = ranks.iter().map(|rank| rank.backend().clone()).collect();
             let tokens = ranks[0].engine.sequence_tokens(shape.f, shape.h, shape.w);
-            let clique = support::clique(backends, config, tokens)?;
+            let clique = support::clique(backends, config, tokens, support::HEADS)?;
             UnifiedWanModel::forward_sequence_f32(&mut ranks, &clique, config, &latent, shape, &timestep, &cond)
         };
         let ulysses = divided(2, Usp2dConfig::new(2, 1, false)?)?;
@@ -75,7 +75,7 @@ fn a_split_prediction_reads_the_image_one_rank_reads() -> Result<()> {
     let mut pair: Vec<&mut UnifiedWanModel> = ranks[..2].iter_mut().collect();
     let config = Usp2dConfig::new(2, 1, false)?;
     let backends = pair.iter().map(|rank| rank.backend().clone()).collect();
-    let clique = support::clique(backends, config, 45)?;
+    let clique = support::clique(backends, config, 45, support::HEADS)?;
     let refused =
         UnifiedWanModel::forward_sequence_f32(&mut pair, &clique, config, &latent, shape, &timestep, &cond)
             .unwrap_err();

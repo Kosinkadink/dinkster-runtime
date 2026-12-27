@@ -39,7 +39,7 @@ fn a_checkpoint_states_the_heads_its_sequence_split_divides() -> Result<()> {
     let animate = write_tiny_wan("animate", &["face_adapter.fuser_blocks.0.linear1_kv.weight"]);
     assert_eq!(stated(&animate)?, None);
 
-    let flux = write_tiny_flux("flux-heads");
+    let flux = write_tiny_flux("flux-heads", HEADS);
     let loaded = UnifiedFluxModel::new(backend.clone(), FluxEngine::load(&backend, &flux)?);
     assert_eq!(loaded.sequence_heads(), Some(HEADS));
     assert_eq!(heads(WeightSpec::Flux1Diffusion { path: flux.clone() })?, Some(HEADS));

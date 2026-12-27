@@ -1,5 +1,5 @@
-//! Transformers small enough to load anywhere, with two attention heads of 128, and what
-//! the tests of their sequence splits share.
+//! Transformers small enough to load anywhere, with attention heads of 128, and what the
+//! tests of their sequence splits share.
 
 // Each test file uses part of this.
 #![allow(dead_code)]
@@ -135,39 +135,42 @@ fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> T
     tensors
 }
 
-/// Writes a Flux.1 transformer of about 7 million weights, with guidance: patches of 2 by
-/// 2, two double blocks and two single blocks.
-pub fn write_tiny_flux(name: &str) -> PathBuf {
-    const MLP: usize = 4 * DIM;
+/// Writes a Flux.1 transformer with `heads` attention heads of 128 and guidance: patches
+/// of 2 by 2, two double blocks and two single blocks. Two heads make about 7 million
+/// weights and six about 60 million.
+pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
+    const TIMESTEP: usize = 256;
+    let dim = heads * 128;
+    let mlp = 4 * dim;
     let mut tensors = Tensors::default();
-    tensors.linear("img_in", DIM, PATCH);
-    tensors.linear("txt_in", DIM, TEXT_DIM);
-    for (embedder, input) in [("time_in", 256), ("vector_in", POOLED_DIM), ("guidance_in", 256)] {
-        tensors.linear(&format!("{embedder}.in_layer"), DIM, input);
-        tensors.linear(&format!("{embedder}.out_layer"), DIM, DIM);
+    tensors.linear("img_in", dim, PATCH);
+    tensors.linear("txt_in", dim, TEXT_DIM);
+    for (embedder, input) in [("time_in", TIMESTEP), ("vector_in", POOLED_DIM), ("guidance_in", TIMESTEP)] {
+        tensors.linear(&format!("{embedder}.in_layer"), dim, input);
+        tensors.linear(&format!("{embedder}.out_layer"), dim, dim);
     }
     for block in 0..2 {
         for stream in ["img", "txt"] {
             let block = format!("double_blocks.{block}.{stream}");
-            tensors.linear(&format!("{block}_mod.lin"), 6 * DIM, DIM);
-            tensors.linear(&format!("{block}_attn.qkv"), 3 * DIM, DIM);
+            tensors.linear(&format!("{block}_mod.lin"), 6 * dim, dim);
+            tensors.linear(&format!("{block}_attn.qkv"), 3 * dim, dim);
             tensors.tensor(&format!("{block}_attn.norm.query_norm.scale"), &[128]);
             tensors.tensor(&format!("{block}_attn.norm.key_norm.scale"), &[128]);
-            tensors.linear(&format!("{block}_attn.proj"), DIM, DIM);
-            tensors.linear(&format!("{block}_mlp.0"), MLP, DIM);
-            tensors.linear(&format!("{block}_mlp.2"), DIM, MLP);
+            tensors.linear(&format!("{block}_attn.proj"), dim, dim);
+            tensors.linear(&format!("{block}_mlp.0"), mlp, dim);
+            tensors.linear(&format!("{block}_mlp.2"), dim, mlp);
         }
     }
     for block in 0..2 {
         let block = format!("single_blocks.{block}");
-        tensors.linear(&format!("{block}.modulation.lin"), 3 * DIM, DIM);
-        tensors.linear(&format!("{block}.linear1"), 3 * DIM + MLP, DIM);
-        tensors.linear(&format!("{block}.linear2"), DIM, DIM + MLP);
+        tensors.linear(&format!("{block}.modulation.lin"), 3 * dim, dim);
+        tensors.linear(&format!("{block}.linear1"), 3 * dim + mlp, dim);
+        tensors.linear(&format!("{block}.linear2"), dim, dim + mlp);
         tensors.tensor(&format!("{block}.norm.query_norm.scale"), &[128]);
         tensors.tensor(&format!("{block}.norm.key_norm.scale"), &[128]);
     }
-    tensors.linear("final_layer.adaLN_modulation.1", 2 * DIM, DIM);
-    tensors.linear("final_layer.linear", PATCH, DIM);
+    tensors.linear("final_layer.adaLN_modulation.1", 2 * dim, dim);
+    tensors.linear("final_layer.linear", PATCH, dim);
     tensors.write(name, true)
 }
 
@@ -203,12 +206,14 @@ pub fn rank_device() -> Result<Arc<CudaBackend>> {
     Ok(backend)
 }
 
-/// What the ranks on `backends` exchange the attention of `tokens` tokens through.
+/// What the ranks on `backends` exchange the attention of `tokens` tokens and `heads`
+/// heads through.
 pub fn clique(
     backends: Vec<Arc<CudaBackend>>,
     config: Usp2dConfig,
     tokens: usize,
+    heads: usize,
 ) -> Result<Arc<MultiGpuCommClique>> {
-    let bytes = config.required_large_cap_bytes(1, tokens, HEADS, HEADS, 128);
+    let bytes = config.required_large_cap_bytes(1, tokens, heads, heads, 128);
     MultiGpuCommClique::new(backends, 16384, bytes)
 }

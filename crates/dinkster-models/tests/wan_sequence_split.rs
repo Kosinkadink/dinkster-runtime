@@ -24,7 +24,7 @@ fn divided(
     let mut ranks: Vec<&mut UnifiedWanModel> = ranks.iter_mut().collect();
     let backends = ranks.iter().map(|rank| rank.backend().clone()).collect();
     let tokens = ranks[0].engine.sequence_tokens(shape.f, shape.h, shape.w);
-    let clique = support::clique(backends, config, tokens)?;
+    let clique = support::clique(backends, config, tokens, HEADS)?;
     UnifiedWanModel::forward_sequence_f32(&mut ranks, &clique, config, latent, shape, timestep, cond)
 }
 

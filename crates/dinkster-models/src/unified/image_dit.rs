@@ -151,10 +151,10 @@ impl ParkableStage for UnifiedFluxModel {
 impl UnifiedFluxModel {
     const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
 
-    /// One prediction for the latent `x_f32` with its text tokens and its rows divided
-    /// among `ranks`: the same checkpoint on each device of `clique`, in rank order.
-    /// Every rank holds a slice of the text and a band of the latent, the same number of
-    /// tokens and rows as the others, and the ranks exchange attention alone.
+    /// One prediction for the latent `x_f32` with its text and image tokens divided among
+    /// `ranks`: the same checkpoint on each device of `clique`, in rank order. Every rank
+    /// holds part of the text and part of the image, as many tokens as the others, and
+    /// the ranks exchange attention alone. The first rank puts the result together.
     pub fn forward_sequence_f32(
         ranks: &mut [&mut UnifiedFluxModel],
         clique: &dinkster_hal::multigpu::MultiGpuCommClique,
@@ -179,30 +179,13 @@ impl UnifiedFluxModel {
             bail!("Flux sequence splitting does not support controls");
         }
         let (height, width) = (shape.h, shape.w);
-        let patch = ranks[0].engine.patch_size();
-        let (patch_rows, patch_columns) = ((height + patch / 2) / patch, (width + patch / 2) / patch);
-        if height % count != 0 || patch_rows % count != 0 || cond.s_txt % count != 0 {
-            bail!(
-                "Flux sequence splitting needs {height} latent rows and {} text tokens to divide among {count} ranks",
-                cond.s_txt
-            );
-        }
-        let (rows, text) = (height / count, cond.s_txt / count);
-        let out_channels = ranks[0].engine.out_channels();
-        let band_elems = out_channels * rows * width;
-        let tokens = cond.s_txt + patch_rows * patch_columns;
+        let tokens = cond.s_txt + ranks[0].image_tokens(height, width);
         let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedFluxModel| {
-            let at = rank.rank;
-            let mut band = Vec::with_capacity(shape.c * rows * width);
-            for channel in 0..shape.c {
-                let start = (channel * height + at * rows) * width;
-                band.extend_from_slice(&x_f32[start..start + rows * width]);
-            }
-            let (x_dev, out_dev) = model.host_io.prepare(&model.backend, &band, band_elems)?;
-            let own = at * text..(at + 1) * text;
+            let held = rank.stream_share(cond.s_txt)?;
+            let x_dev = model.host_io.input(&model.backend, x_f32)?;
             let (text_dev, pooled_dev) =
-                model.cond_cache.ensure_text_tokens(&model.backend, cond, own)?;
+                model.cond_cache.ensure_text_tokens(&model.backend, cond, held.first.clone())?;
             let guidance = cond.guidance.map(|guidance| [guidance]);
             model.engine.clear_control_residual_slots();
             model.engine.clear_uso_post_txt_prefix();
@@ -210,34 +193,35 @@ impl UnifiedFluxModel {
             unsafe {
                 model.engine.forward_sequence_rank(
                     rank,
+                    held,
+                    cond.s_txt,
                     x_dev,
                     DType::F32,
                     timesteps,
                     text_dev,
-                    text,
                     pooled_dev,
                     guidance.as_ref().map(|guidance| guidance.as_slice()),
-                    out_dev,
-                    DType::F32,
-                    1,
-                    rows,
+                    height,
                     width,
-                    (at * (patch_rows / count)) as f32,
-                )?;
+                )
             }
-            model.host_io.finish(&model.backend, band_elems)
         };
         let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
-        let bands = dinkster_nn::settle_rank_pass(clique, results, || ())?;
-        let mut out = vec![0.0f32; out_channels * height * width];
-        for (at, band) in bands.iter().enumerate() {
-            for channel in 0..out_channels {
-                let start = (channel * height + at * rows) * width;
-                out[start..start + rows * width]
-                    .copy_from_slice(&band[channel * rows * width..(channel + 1) * rows * width]);
-            }
+        let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
+        let first = &mut *ranks[0];
+        first.backend.bind_thread();
+        let out_elems = first.engine.out_channels() * height * width;
+        let out_dev = first.host_io.output(&first.backend, out_elems)?;
+        unsafe {
+            first.engine.unpatchify_sequence_rows(&rows, out_dev, DType::F32, height, width)?;
         }
-        Ok(out)
+        first.host_io.finish(&first.backend, out_elems)
+    }
+
+    /// Image tokens of a latent of `height` by `width`.
+    fn image_tokens(&self, height: usize, width: usize) -> usize {
+        let patch = self.engine.patch_size();
+        ((height + patch / 2) / patch) * ((width + patch / 2) / patch)
     }
 }
 
@@ -344,8 +328,7 @@ impl DiffusionModel for UnifiedFluxModel {
             if ranks.iter().any(|rank| rank.engine.num_heads() != heads) {
                 bail!("Flux sequence splitting requires matching models");
             }
-            let patch = ranks[0].engine.patch_size();
-            let image = ((shape.h + patch / 2) / patch) * ((shape.w + patch / 2) / patch);
+            let image = ranks[0].image_tokens(shape.h, shape.w);
             let text = conditions.iter().map(|cond| cond.s_txt).max().unwrap_or(0);
             Ok(config.required_large_cap_bytes(shape.b, text + image, heads, heads, 128))
         })?;

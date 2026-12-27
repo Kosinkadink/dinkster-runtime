@@ -28,7 +28,7 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, SequenceRank,
+    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, SequenceRank, StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -201,8 +201,7 @@ enum FluxBlockSpec {
     Single(SingleBlockSpec),
 }
 
-/// One rank's place in a forward whose text and rows are divided among ranks.
-#[derive(Clone, Copy)]
+/// One rank's place in a forward whose text and image are divided among ranks.
 struct FluxSequence<'a> {
     clique: &'a MultiGpuCommClique,
     rank: usize,
@@ -210,6 +209,20 @@ struct FluxSequence<'a> {
     /// Whether the engine meets no other clique for as long as it lives, so the block
     /// graphs it records stay good for its later passes.
     fixed_clique: bool,
+    /// The tokens the rank runs when the ranks divide the tokens. Without it every rank
+    /// runs as many text tokens and a band of as many image rows as the others.
+    share: Option<FluxShare<'a>>,
+}
+
+/// One rank's share of the text and image tokens of a forward.
+struct FluxShare<'a> {
+    /// Where the rank meets the others before its first block.
+    rank: &'a SequenceRank<'a>,
+    held: StreamShare,
+    /// Text tokens of the whole prompt.
+    text: usize,
+    /// Receives the final layer's BF16 rows for the image tokens the rank holds.
+    rows: &'a mut Vec<u8>,
 }
 
 fn detect_flux_prefix(st: &SafetensorsFile) -> Result<&'static str> {
@@ -728,7 +741,7 @@ pub struct FluxEngine {
 
     // RoPE table on the device for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)`.
     pe: PassWorkspace,
-    pe_key: Option<(usize, usize, usize, u32, u32)>,
+    pe_key: Option<(usize, usize, usize, u32, u32, Option<(usize, usize, usize)>)>,
 
     scratch: PassWorkspace,
     warmed_sigs: HashSet<u64>,
@@ -1823,6 +1836,7 @@ impl FluxEngine {
         txt_t_off: usize,
         y_patch_off: f32,
         x_patch_off: f32,
+        held: Option<&StreamShare>,
     ) -> Result<*const f32> {
         let p = self.patch_size;
         let mut ref_hash = 0u64;
@@ -1840,6 +1854,7 @@ impl FluxEngine {
             s_txt ^ (txt_t_off << 20),
             y_patch_off.to_bits(),
             x_patch_off.to_bits(),
+            held.map(|held| (held.second.start, held.second.len(), held.padding)),
         );
         // Taken back before the key is trusted: a table that gave way while idle is gone.
         if !self.pe.mem.take_active() {
@@ -1849,7 +1864,12 @@ impl FluxEngine {
             return Ok(self.pe.mem.as_ptr() as *const f32);
         }
         let n_axes = self.axes_dim.len();
-        let s_img_target = h_len * w_len;
+        // The image tokens the table covers, in rows of `w_len`: all of them, or the ones
+        // a rank holds, whose padding is not rotated.
+        let (img_first, img_held, s_img_target) = match held {
+            Some(held) => (held.second.start, held.second.len(), held.second.len() + held.padding),
+            None => (0, h_len * w_len, h_len * w_len),
+        };
         let s_ref_total: usize = self
             .kontext_refs
             .iter()
@@ -1868,15 +1888,13 @@ impl FluxEngine {
             }
         }
         // 2. Target `img_ids`: axis 0 = 0, axis 1 = `y_patch_off + hp`, axis 2 = `x_patch_off + wp`
-        for hp in 0..h_len {
-            for wp in 0..w_len {
-                let row = s_txt + hp * w_len + wp;
-                if n_axes > 1 {
-                    ids[row * n_axes + 1] = y_patch_off + (hp as f32);
-                }
-                if n_axes > 2 {
-                    ids[row * n_axes + 2] = x_patch_off + (wp as f32);
-                }
+        for token in img_first..img_first + img_held {
+            let (hp, wp, row) = (token / w_len, token % w_len, s_txt + token - img_first);
+            if n_axes > 1 {
+                ids[row * n_axes + 1] = y_patch_off + (hp as f32);
+            }
+            if n_axes > 2 {
+                ids[row * n_axes + 2] = x_patch_off + (wp as f32);
             }
         }
         // 3. `Flux.1-Kontext` / `Flux.2` reference latent `kontext_ids` (`comfy/ldm/flux/model.py:340-390`):
@@ -2352,11 +2370,13 @@ impl FluxEngine {
         )
     }
 
-    /// One rank's part of a prediction whose text tokens and latent rows are divided
-    /// among the ranks of `rank.clique`, the same number of each on every rank and in
-    /// rank order: `s_txt` tokens of the text and a band of `h_orig` rows that starts at
-    /// patch row `y_patch_off`. Every block runs on them with attention exchanged
-    /// through `rank`. Writes the band's prediction to `out_dev` and waits for it.
+    /// One rank's part of a prediction for one image whose text and image tokens are
+    /// divided among the ranks of `rank.clique`. `held` is the rank's
+    /// `SequenceRank::stream_share` of a prompt of `text` tokens, and
+    /// `context_bf16_dev` holds the text tokens of that share. The rank embeds the
+    /// tokens it holds, runs every block on them with attention exchanged through
+    /// `rank`, and applies the final layer. Returns its BF16 rows for the image tokens
+    /// the rank holds, for `unpatchify_sequence_rows`.
     ///
     /// # Safety
     /// The pointers are on this engine's device and hold what the lengths say.
@@ -2364,22 +2384,24 @@ impl FluxEngine {
     pub unsafe fn forward_sequence_rank(
         &mut self,
         rank: SequenceRank<'_>,
+        held: StreamShare,
+        text: usize,
         x_dev: *const c_void,
         x_dtype: DType,
         timesteps_host: &[f32],
         context_bf16_dev: *const c_void,
-        s_txt: usize,
         y_bf16_dev: *const c_void,
         guidance_host: Option<&[f32]>,
-        out_dev: *mut c_void,
-        out_dtype: DType,
-        b: usize,
         h_orig: usize,
         w_orig: usize,
-        y_patch_off: f32,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         if !Arc::ptr_eq(&self.backend, rank.clique.backend(rank.rank)) {
             bail!("Flux rank {} does not run on its rank's device", rank.rank);
+        }
+        let p = self.patch_size;
+        let image = ((h_orig + p / 2) / p) * ((w_orig + p / 2) / p);
+        if rank.tokens != text + image {
+            bail!("The ranks divide {} tokens and the prompt and image have {}", rank.tokens, text + image);
         }
         if !self.num_heads.is_multiple_of(rank.config.ulysses_degree) {
             bail!(
@@ -2413,8 +2435,8 @@ impl FluxEngine {
         // its peers learn of it, queued work can wait on them and reads these addresses.
         let _stem = self.stem_head.hold_all()?;
         let _blocks = self.streamer.hold_addresses();
-        let rank = rank;
-        rank.meet()?;
+        let mut rows = Vec::new();
+        let s_txt = held.first.len();
         self.forward_tile(
             x_dev,
             x_dtype,
@@ -2423,26 +2445,26 @@ impl FluxEngine {
             s_txt,
             y_bf16_dev,
             guidance_host,
-            out_dev,
-            out_dtype,
-            b,
+            std::ptr::null_mut(),
+            DType::F32,
+            1,
             h_orig,
             w_orig,
-            y_patch_off,
+            0.0,
             0.0,
             Some(FluxSequence {
                 clique: rank.clique,
                 rank: rank.rank,
                 config: rank.config,
                 fixed_clique: false,
+                share: Some(FluxShare { rank: &rank, held, text, rows: &mut rows }),
             }),
             BlockSpan::whole(),
         )?;
-        self.backend.sync_compute()?;
         // A request can arrive while the last queued blocks run on the device.
         self.backend.check_cancelled()?;
         rank.finish();
-        Ok(())
+        Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2480,7 +2502,11 @@ impl FluxEngine {
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
-        let s_img_target = h_len * w_len;
+        // The image's tokens, and the ones this forward runs: all of them, or a rank's
+        // share with the padding that fills it up.
+        let s_img_all = h_len * w_len;
+        let held = sequence.as_ref().and_then(|sequence| sequence.share.as_ref()).map(|share| &share.held);
+        let s_img_target = held.map_or(s_img_all, |held| held.second.len() + held.padding);
         let s_ref_total: usize = self
             .kontext_refs
             .iter()
@@ -2494,9 +2520,21 @@ impl FluxEngine {
         let d = self.hidden_size;
         let rot_pairs = self.head_dim / 2;
 
-        let txt_offset = sequence.map_or(0, |sequence| sequence.rank * s_txt);
-        let pe_ptr =
-            self.ensure_pe_table(h_len, w_len, s_txt, txt_offset, y_patch_off, x_patch_off)?;
+        let txt_offset = match (&sequence, held) {
+            (_, Some(held)) => held.first.start,
+            (Some(sequence), None) => sequence.rank * s_txt,
+            (None, None) => 0,
+        };
+        let held = held.cloned();
+        let pe_ptr = self.ensure_pe_table(
+            h_len,
+            w_len,
+            s_txt,
+            txt_offset,
+            y_patch_off,
+            x_patch_off,
+            held.as_ref(),
+        )?;
         let align = |v: usize| (v + 255) & !255;
 
         let max_rows = b * s_tot;
@@ -2517,8 +2555,9 @@ impl FluxEngine {
         let off_img_sep = cur;
         cur += if b > 1 { align(b * s_img * d * 2) } else { 0 };
 
+        // Patches of the whole image, whichever of them this forward embeds.
         let off_patch_in = cur;
-        cur += align(b * s_img * self.img_in.in_features * 2);
+        cur += align(b * s_img.max(s_img_all) * self.img_in.in_features * 2);
         let off_vec = cur;
         cur += align(b * d * 2);
         let off_silu_vec = cur;
@@ -2623,10 +2662,14 @@ impl FluxEngine {
             .map(|h| h.scratch_bytes_for_rows(max_rows))
             .unwrap_or(4096);
 
-        // Every rank holds as many text tokens and image rows as the others, so the
-        // sequence the ranks share has no padding.
-        let usp_layout = sequence.map(|FluxSequence { config: cfg, .. }| {
-            let global_tokens = s_tot * cfg.world_size();
+        // Ranks that divide the tokens state how many there are. Ranks that divide bands
+        // hold as many text tokens and image rows as each other, without padding.
+        let usp_layout = sequence.as_ref().map(|sequence| {
+            let cfg = sequence.config;
+            let global_tokens = match &sequence.share {
+                Some(share) => share.text + s_img_all,
+                None => s_tot * cfg.world_size(),
+            };
             let plan = |base| {
                 Usp2dScratchLayout::plan(base, cfg, b, global_tokens, self.num_heads, self.head_dim)
             };
@@ -2643,36 +2686,30 @@ impl FluxEngine {
         });
 
         let s_base = self.ensure_scratch(cur)?;
-        let usp = match (sequence, &usp_layout) {
-            (
-                Some(FluxSequence { clique, rank, config: cfg, .. }),
-                Some((layout, global_tokens)),
-            ) => {
-                let context = Usp2dAttentionContext::new(
-                    clique,
+        let usp = match (&sequence, &usp_layout) {
+            (Some(sequence), Some((layout, global_tokens))) => Some(match &sequence.share {
+                Some(share) => {
+                    share.rank.stream_attention(&self.backend, s_base, layout, share.text)?
+                }
+                // Every rank holds as many text tokens as the others and then its band,
+                // and hands every head its keys in the order one rank holds them.
+                None => Usp2dAttentionContext::new(
+                    sequence.clique,
                     &self.backend,
-                    cfg,
-                    rank,
+                    sequence.config,
+                    sequence.rank,
                     *global_tokens,
                     s_base,
                     layout,
-                )?;
-                // Each rank holds a slice of the text and a band of the image. BF16
-                // Ulysses gives every head its keys in the order one rank holds them, so
-                // its sums are the sums of one rank. Ring and FP8 round differently from
-                // one rank whatever the order.
-                Some(if cfg.ring_degree == 1 && !cfg.p2p_fp8 {
-                    context.with_split_prefix(s_txt)?
-                } else {
-                    context
-                })
-            }
+                )?
+                .with_split_prefix(s_txt)?,
+            }),
             _ => None,
         };
         // A recorded graph holds the addresses of the clique it was recorded with. Ring
         // waits on events between its steps, which a replayed graph cannot, and FP8 packs
         // each transfer for the values it holds.
-        let replayable = sequence.is_none_or(|sequence| {
+        let replayable = sequence.as_ref().is_none_or(|sequence| {
             sequence.fixed_clique && sequence.config.ring_degree == 1 && !sequence.config.p2p_fp8
         });
         let stem_base = stem[0];
@@ -2819,12 +2856,26 @@ impl FluxEngine {
                 }
             }
 
+            // A rank embeds the image tokens it holds. Its padding is zeros, so what it
+            // computes for it is the same in every pass.
+            let (img_first, img_rows) = match &held {
+                Some(held) => (held.second.start, held.second.len()),
+                None => (0, b * s_img),
+            };
+            if img_rows < b * s_img {
+                dinkster_hal::memset_async(
+                    (img_buf as *mut u8).add(img_rows * d * 2) as *mut c_void,
+                    0,
+                    (b * s_img - img_rows) * d * 2,
+                    stream,
+                )?;
+            }
             exec_linear(
                 &self.backend,
                 &self.img_in,
                 stem_base,
-                s_base.add(off_patch_in) as *const c_void,
-                b * s_img,
+                s_base.add(off_patch_in + img_first * patch_feat * 2) as *const c_void,
+                img_rows,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -3187,8 +3238,16 @@ impl FluxEngine {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
+        let meets = sequence.as_ref().and_then(|sequence| sequence.share.as_ref()).map(|share| share.rank);
+        let mut met = false;
         self.streamer
             .run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
+                if let (false, Some(rank)) = (met, meets) {
+                    // Every rank has its memory, its weights and the events it exchanges
+                    // through before one waits in a kernel for another.
+                    rank.meet()?;
+                    met = true;
+                }
                 let b_stream = be.compute_stream();
                 let blk_u8 = blk_gpu_ptr as *const u8;
 
@@ -4298,14 +4357,37 @@ impl FluxEngine {
             )?;
         }
 
+        if let Some(FluxShare { held, rows, .. }) = sequence.and_then(|sequence| sequence.share) {
+            // The rows of the image tokens the rank holds, for the first rank to join.
+            rows.resize(held.second.len() * self.final_linear.out_features * 2, 0);
+            self.scratch.mem.copy_to_host_async(off_proj_out, rows.as_mut_slice(), stream)?;
+            return self.backend.sync_compute();
+        }
+        self.unpatchify_final_rows(proj_out_ptr, out_dev, out_dtype, b, h_orig, w_orig);
+        Ok(())
+    }
+
+    /// Writes the latent `[b, out_channels, h, w]` whose final layer rows are at
+    /// `rows_bf16_dev`.
+    unsafe fn unpatchify_final_rows(
+        &self,
+        rows_bf16_dev: *const c_void,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+    ) {
+        let p = self.patch_size;
+        let tokens = ((h_orig + p / 2) / p) * ((w_orig + p / 2) / p);
         let out_code = match out_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
             _ => 0,
         };
         dk_unpatchify_3d_from_bf16(
-            proj_out_ptr,
-            (s_img_target * self.final_linear.out_features) as i64,
+            rows_bf16_dev,
+            (tokens * self.final_linear.out_features) as i64,
             out_dev,
             b as i32,
             self.out_channels as i32,
@@ -4317,8 +4399,31 @@ impl FluxEngine {
             p as i32,
             0, // Flux `(c, ph, pw)` order
             out_code,
-            stream,
+            self.backend.compute_stream(),
         );
+    }
+
+    /// Writes the latent `[1, out_channels, h, w]` to `out_dev` from the rows the ranks
+    /// of a sequence-split forward returned, joined in rank order.
+    ///
+    /// # Safety
+    /// `out_dev` is on this engine's device and holds the latent in `out_dtype`.
+    pub unsafe fn unpatchify_sequence_rows(
+        &mut self,
+        rows_bf16: &[u8],
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        h_orig: usize,
+        w_orig: usize,
+    ) -> Result<()> {
+        let p = self.patch_size;
+        let tokens = ((h_orig + p / 2) / p) * ((w_orig + p / 2) / p);
+        if rows_bf16.len() != tokens * self.final_linear.out_features * 2 {
+            bail!("The ranks returned {} bytes of rows for {tokens} tokens", rows_bf16.len());
+        }
+        let rows_dev = self.ensure_scratch(rows_bf16.len())?;
+        self.scratch.mem.copy_from_host_async(0, rows_bf16, self.backend.compute_stream())?;
+        self.unpatchify_final_rows(rows_dev as *const c_void, out_dev, out_dtype, 1, h_orig, w_orig);
         Ok(())
     }
 
@@ -5290,6 +5395,7 @@ impl FluxMultiGpuEngine {
                                                 rank,
                                                 config: Usp2dConfig::new(cl.world_size(), 1, false)?,
                                                 fixed_clique: true,
+                                                share: None,
                                             }),
                                             BlockSpan::whole(),
                                         )?;
