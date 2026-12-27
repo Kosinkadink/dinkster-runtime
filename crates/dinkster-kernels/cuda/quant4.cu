@@ -1083,10 +1083,10 @@ __global__ void __launch_bounds__(256) fp8_absmax_reduce_kernel(
     }
 }
 
-__global__ void finalize_fp8_scale_kernel(const uint32_t* d_max_bits, float* d_scale_out) {
+__global__ void finalize_fp8_scale_kernel(const uint32_t* d_max_bits, float* d_scale_out, float widen) {
     if (threadIdx.x == 0) {
         float amax = __uint_as_float(*d_max_bits);
-        float sc = amax * (1.0f / 448.0f);
+        float sc = amax * widen * (1.0f / 448.0f);
         if (!(sc > 0.0f)) sc = 1e-12f;
         *d_scale_out = sc;
     }
@@ -2854,6 +2854,10 @@ void dk_fp8_quant_act(
         return;
     }
 
+    // Diagnostic only: DK_FP8_SCALE_PROBE widens the scale a call rounds its activations
+    // with, to tell what another rounding grid alone does to an output.
+    const char* probe = std::getenv("DK_FP8_SCALE_PROBE");
+    const float widen = probe != nullptr ? fmaxf(1.0f, std::strtof(probe, nullptr)) : 1.0f;
     uint32_t* d_max_bits = reinterpret_cast<uint32_t*>(d_scale_out + 1);
     reset_u32_and_set_one_kernel<<<1, 1, 0, cu_s>>>(d_max_bits, nullptr);
     const int64_t total = m * k;
@@ -2863,7 +2867,7 @@ void dk_fp8_quant_act(
             reinterpret_cast<const __nv_bfloat16*>(rms_w), rms_eps,
             reinterpret_cast<__nv_bfloat16*>(act_cache_scratch), d_max_bits, m, k
         );
-        finalize_fp8_scale_kernel<<<1, 1, 0, cu_s>>>(d_max_bits, d_scale_out);
+        finalize_fp8_scale_kernel<<<1, 1, 0, cu_s>>>(d_max_bits, d_scale_out, widen);
         fp8_quant_with_scale_kernel<__nv_bfloat16><<<static_cast<unsigned int>((total + 255) / 256), 256, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(act_cache_scratch), d_scale_out, q_fp8_out, total
         );
@@ -2873,7 +2877,7 @@ void dk_fp8_quant_act(
             reinterpret_cast<const __half*>(rms_w), rms_eps,
             reinterpret_cast<__half*>(act_cache_scratch), d_max_bits, m, k
         );
-        finalize_fp8_scale_kernel<<<1, 1, 0, cu_s>>>(d_max_bits, d_scale_out);
+        finalize_fp8_scale_kernel<<<1, 1, 0, cu_s>>>(d_max_bits, d_scale_out, widen);
         fp8_quant_with_scale_kernel<__half><<<static_cast<unsigned int>((total + 255) / 256), 256, 0, cu_s>>>(
             reinterpret_cast<const __half*>(act_cache_scratch), d_scale_out, q_fp8_out, total
         );
