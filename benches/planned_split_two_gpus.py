@@ -11,12 +11,12 @@ the two are handed over. The sampler has to report the places of the ranks that 
 among the devices it was handed and the reason its plan gave. Every output is compared
 with one device.
 
-A count (`exact:2:`) fixes the devices and not the split: a preferred head split at low
-grants, and a preferred weights split on grants that together hold less than the
-weights, have to run as split CFG on both devices with the plan's reason, also when one
-device is granted less than the other. With `require:` such a weights split has to be
-refused by the plan and by the sampler with the same reason, and nothing runs in its
-place.
+A count (`exact:2:`) fixes the number of devices and not the split: a preferred head
+split at low grants, and a preferred weights split on grants that together hold less
+than the weights, have to run as split CFG on both devices with the plan's reason, also
+when either device is granted less than the other. With `require:` such a weights split
+has to be refused by the plan and by the sampler with the same reason, and nothing runs
+in its place.
 
     CUDA_VISIBLE_DEVICES=<a>,<b> python planned_split_two_gpus.py \
         --models ~/Models --conditioning <dir> --out planned.json
@@ -158,6 +158,8 @@ def main() -> None:
              "guidance", None),
             ("head split preferred on exactly two, low then whole grant", (low, capacity),
              "exact:2:sequence", "guidance", None),
+            ("head split preferred on exactly two, whole then low grant", (capacity, low),
+             "exact:2:sequence", "guidance", None),
             ("head split required on exactly two, low equal grants", (low, low),
              "exact:2:require:sequence", "sequence", None),
             ("weights split preferred on exactly two, grants below the weights", (small, small),
@@ -255,6 +257,8 @@ def main() -> None:
                 for told in ("plan_refused", "sample_refused"):
                     if reason not in record.get(told, ""):
                         failures.append(f"{label}: expected {told} with '{reason}', got {record}")
+                if timed.plans or timed.marks:
+                    failures.append(f"{label}: reported {timed.plans} and ran {len(timed.marks)} steps")
         finally:
             if engine is not None:
                 engine.close()

@@ -616,8 +616,9 @@ pub unsafe extern "C" fn dk_managed_grant_loaded(
 /// limit with `resize`. Both are done as one call under the grant: a close that arrives
 /// in between waits for the limit to be set, so it is never set on a device the grant
 /// has let go, which another call may hold by then with a limit of its own. The grant
-/// keeps the limit the device was left at, which is the one its sampling calls choose
-/// their split from, whatever another live grant sets on the device later.
+/// keeps the limit `resize` set, which is the one its sampling calls choose their split
+/// from, also when another live grant raises the device's limit later. A limit that
+/// was refused leaves the grant the one it kept before.
 fn assign_device(
     grant: u64,
     backend: Result<&Arc<CudaBackend>>,
@@ -631,7 +632,9 @@ fn assign_device(
     // is refused keeps its budget and its memory.
     call.assign_device(backend)?;
     let limit = resize(backend, budget_bytes);
-    call.keep_device_limit(backend);
+    if limit > 0 {
+        call.keep_device_limit(backend, limit);
+    }
     Ok(limit)
 }
 
@@ -1965,9 +1968,14 @@ mod tests {
         let mut high = assigned(BUDGET);
         assert!(low.1 < high.1 && backend.vram_budget_bytes() == high.1);
         assert_eq!((limits(&mut low), limits(&mut high)), (vec![low.1], vec![high.1]));
+        // A limit the device's allocations do not fit leaves the device as it was, at
+        // the other grant's limit, and the call at the limit it kept.
+        assert_eq!(assign_device(low.0, Ok(&backend), BUDGET / 4, |_, _| 0).unwrap(), 0);
+        assert_eq!((limits(&mut low), limits(&mut high)), (vec![low.1], vec![high.1]));
         // Lowered under both since, the device honors neither limit.
-        let less = resize_budget(&backend, BUDGET / 4);
-        assert!(0 < less && less < low.1, "{less}");
+        let less = low.1 / 2;
+        backend.set_budget_bytes(less);
+        assert_eq!(backend.vram_budget_bytes(), less);
         assert_eq!((limits(&mut low), limits(&mut high)), (vec![less], vec![less]));
         dk_managed_grant_close(low.0);
         dk_managed_grant_close(high.0);

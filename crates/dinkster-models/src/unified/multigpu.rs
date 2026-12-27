@@ -312,7 +312,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     /// Flux.1, was refused memory under Ring attention for MiniMax-H3, or could not
     /// load. A device that is granted nothing never has room.
     ///
-    /// Without budgets every offered device is taken to hold the model.
+    /// A `required` request, which a count of devices is too, takes every device that
+    /// was granted memory to have room. Without budgets every offered device is taken
+    /// to hold the model.
     fn new(offered: usize, budgets: Option<RankBudgets<'a>>, required: bool, access: A) -> Result<Self> {
         let mut roomy: Vec<usize> = (0..offered).collect();
         let mut granted = roomy.clone();
@@ -428,10 +430,12 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             return Err(outside);
         }
         // Ulysses saves less of a step than Ring and loses that to a rank that reads
-        // weights again: with one it measured slower than a single device. The devices
-        // with room are granted alike, so the whole model fits all of them or none.
+        // weights again: with one it measured slower than a single device. Without a
+        // count the devices with room are granted alike, so the whole model fits all of
+        // them or none. A count can take devices that are granted differently.
         if let Some(budgets) = self.budgets.filter(|b| {
-            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
+            let low = self.roomy.iter().any(|&device| b.granted[device] < b.whole);
+            !request.requested.required && !ring && low
         }) {
             let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
             return Err(Reason::Budget { rank: rank.unwrap_or(0) });
@@ -458,9 +462,10 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 ///
 /// `budgets` say what each of the `offered` devices may map. The devices chosen from
 /// them are the same whatever order they are offered in: only those with room for the
-/// model, as `Offer::new` tells them. Without budgets every offered device is taken to
-/// hold the model. `access` says whether one offered device can read another's memory
-/// directly.
+/// model, as `Offer::new` tells them. A count of devices (`exact`) is the exception: it
+/// takes the first that many that were granted memory, in the order offered. Without
+/// budgets every offered device is taken to hold the model. `access` says whether one
+/// offered device can read another's memory directly.
 ///
 /// Sequence and weights splits run only on request. A weights split takes every device
 /// that was granted memory, in the order offered, which is its stage order. Otherwise

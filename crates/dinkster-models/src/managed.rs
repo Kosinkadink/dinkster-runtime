@@ -422,20 +422,23 @@ impl ManagedGrant {
         Ok(())
     }
 
-    /// Records the limit `backend`, a device of the call, has now as what the call may
-    /// map on it. Whoever assigned the device calls this once it has set the limit. A
-    /// limit is the device's: every live grant that is assigned the device sets it
-    /// again, so a call reads its own with `device_limit`, not from the device.
-    pub fn keep_device_limit(&self, backend: &Arc<CudaBackend>) {
+    /// Records `limit` as what the call may map on `backend`, a device of the call.
+    /// Whoever assigned the device calls this with the limit it set. A limit is the
+    /// device's: every live grant that is assigned the device sets it again, so a call
+    /// reads its own with `device_limit`, not from the device.
+    pub fn keep_device_limit(&self, backend: &Arc<CudaBackend>, limit: usize) {
         let mut state = self.state.lock().unwrap();
         let held = state.devices.iter().position(|held| held.shares_grants_with(backend));
         if let Some(place) = held {
-            state.limits[place] = Some(backend.vram_budget_bytes());
+            state.limits[place] = Some(limit);
         }
     }
 
-    /// What the call may map on `backend`: the limit kept for it, and never more than
-    /// the device honors now, which is all a device without a kept limit has.
+    /// What the call's split is chosen from on `backend`: the limit kept for it, and
+    /// never more than the device honors now, which is all a device without a kept
+    /// limit has. A limit raised on the device without assigning it again is not the
+    /// call's. This bounds the choice only: what a device takes is bounded by the
+    /// device's own limit, which all the grants that hold it share.
     pub fn device_limit(&self, backend: &Arc<CudaBackend>) -> usize {
         let state = self.state.lock().unwrap();
         let held = state.devices.iter().position(|held| held.shares_grants_with(backend));

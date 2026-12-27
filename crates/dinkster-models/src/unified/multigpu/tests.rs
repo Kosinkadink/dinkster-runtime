@@ -65,8 +65,9 @@ fn required_splits_allow_streaming_but_never_substitute_another_method() {
 }
 
 /// `exact:N` fixes how many devices a sample runs on, not its split. A preferred split
-/// that the grants rule out gives way to split CFG on that many devices and says why,
-/// the selection fails when that many cannot run, and a required split never gives way.
+/// that the grants rule out when the devices are chosen gives way to split CFG on that
+/// many devices and says why, the selection fails when that many cannot run, and a
+/// required split never gives way.
 #[test]
 fn an_exact_count_binds_the_devices_of_a_fallback_and_a_required_split_has_none() {
     let all = |_, _| true;
@@ -85,14 +86,27 @@ fn an_exact_count_binds_the_devices_of_a_fallback_and_a_required_split_has_none(
     // Granted alike less than the model, a head split gives way as it does without a
     // count. Granted unequally, the count keeps the device a plain preference leaves out.
     assert_eq!(placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[50, 50], all), ran(&[0, 1], &small(0)));
+    // The lesser device gives the split up at either place.
     assert_eq!(placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[50, 100], all), ran(&[0, 1], &small(0)));
+    assert_eq!(placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[100, 50], all), ran(&[0, 1], &small(1)));
     assert_eq!(
         placed(&request("sequence", H3_HEADS, 3.0), &[50, 100], all),
         ("single", vec![1], small(0))
     );
-    let (split, devices, reason) = placed(&request("exact:2:weights", H3_HEADS, 3.0), &[40, 50], all);
-    assert_eq!((split, devices), ("guidance", vec![0, 1]));
-    assert!(reason.starts_with(short), "{reason}");
+    for strategy in ["exact:2:weights", "exact:2:weights:2,1"] {
+        let (split, devices, reason) = placed(&request(strategy, H3_HEADS, 3.0), &[40, 50], all);
+        assert_eq!((split, devices), ("guidance", vec![0, 1]), "{strategy}");
+        assert!(reason.starts_with(short), "{reason}");
+    }
+
+    // Of more devices than the count, the first that were granted memory run, in the
+    // order offered, and a lesser one among them gives the head split up.
+    let (split, devices, _) = placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[100, 100, 50], all);
+    assert_eq!((split, devices), ("sequence", vec![0, 1]));
+    assert_eq!(
+        placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[100, 50, 100], all),
+        ran(&[0, 1], &small(1))
+    );
 
     // One prediction a step has nothing for a second device to run.
     for strategy in ["exact:2:sequence", "exact:2:weights"] {
@@ -1265,9 +1279,9 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
     assert_eq!(reported, told(&[0, 1], "guidance", unlinked));
     // An exact count is a number of devices: the head split gives way the same, and the
     // device a preference without a count would leave out for its grant runs too.
-    for granted in [[50, 50], [50, 100]] {
+    for (granted, less) in [([50, 50], 0), ([50, 100], 0), ([100, 50], 1)] {
         let (reported, ran) = sampled(&[0, 1], Some(&granted), "exact:2:sequence")?;
-        assert_eq!((reported, ran), (told(&[0, 1], "guidance", &small(0)), vec![1, 1]), "{granted:?}");
+        assert_eq!((reported, ran), (told(&[0, 1], "guidance", &small(less)), vec![1, 1]), "{granted:?}");
     }
     let (reported, ran) = sampled(&[0, 1], Some(&[50, 100]), "sequence")?;
     assert_eq!((reported, ran), (told(&[1], "single", &small(0)), vec![0, 2]));
