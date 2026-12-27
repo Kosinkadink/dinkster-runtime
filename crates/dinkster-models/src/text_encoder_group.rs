@@ -63,7 +63,7 @@ impl EncoderMethod {
         }
     }
 
-    fn split(self) -> &'static str {
+    pub(crate) fn split(self) -> &'static str {
         match self {
             Self::Whole => "whole",
             Self::Pipeline => "pipeline",
@@ -339,11 +339,37 @@ fn same_device(a: &CudaBackend, b: &CudaBackend) -> bool {
     a.kind() == b.kind() && a.device_ordinal() == b.device_ordinal()
 }
 
-fn ensure_one_device(encoder: &str, devices: usize) -> Result<()> {
+pub(crate) fn ensure_one_device(encoder: &str, devices: usize) -> Result<()> {
     if devices != 1 {
         bail!(
             "{encoder} runs whole on one device and was given {devices}. Give it one device, \
              or name a method that splits it"
+        );
+    }
+    Ok(())
+}
+
+/// Checks that `backends` are devices a split `model` can put its parts on: two to as many
+/// as a workgroup has ranks, each given once.
+pub(crate) fn ensure_split_devices(
+    model: &str,
+    method: EncoderMethod,
+    backends: &[Arc<CudaBackend>],
+) -> Result<()> {
+    let (split, count) = (method.split(), backends.len());
+    if !(2..=MAX_WORKGROUP_RANKS).contains(&count) {
+        bail!(
+            "A {split} {model} runs on 2 to {MAX_WORKGROUP_RANKS} devices and was given \
+             {count}. Give it more than one device, or ask for the method single"
+        );
+    }
+    let twice = |(at, backend): (usize, &Arc<CudaBackend>)| {
+        backends[..at].iter().any(|other| Arc::ptr_eq(other, backend))
+    };
+    if backends.iter().enumerate().any(twice) {
+        bail!(
+            "A {split} {model} puts each of its parts on a device of its own and is given \
+             a device twice. Give it each device once"
         );
     }
     Ok(())
@@ -374,12 +400,12 @@ pub struct EncoderPart {
     pub rank: Option<usize>,
 }
 
-/// The layers of each of `stages` pipeline stages of an encoder of `layers` layers, as
+/// The layers of each of `stages` pipeline stages of a model of `layers` layers, as
 /// equal a division as there is.
-fn stage_layers(layers: usize, stages: usize) -> Result<Vec<Range<usize>>> {
+pub(crate) fn stage_layers(layers: usize, stages: usize) -> Result<Vec<Range<usize>>> {
     if layers < stages {
         bail!(
-            "A pipeline of {stages} stages needs an encoder of at least {stages} layers; \
+            "A pipeline of {stages} stages needs a model of at least {stages} layers; \
              this one has {layers}. Give it at most {layers} devices"
         );
     }
@@ -418,22 +444,7 @@ impl QwenEncoderGroup {
             };
             return Ok(Self { method, parts: vec![whole], lanes: Vec::new(), clique: None });
         }
-        let split = method.split();
-        if !(2..=MAX_WORKGROUP_RANKS).contains(&count) {
-            bail!(
-                "A {split} text encoder runs on 2 to {MAX_WORKGROUP_RANKS} devices and was \
-                 given {count}. Give it more than one device, or ask for the method single"
-            );
-        }
-        let twice = |(at, backend): (usize, &Arc<CudaBackend>)| {
-            backends[..at].iter().any(|other| Arc::ptr_eq(other, backend))
-        };
-        if backends.iter().enumerate().any(twice) {
-            bail!(
-                "A {split} text encoder puts each of its parts on a device of its own and \
-                 is given a device twice. Give it each device once"
-            );
-        }
+        ensure_split_devices("text encoder", method, backends)?;
         let arch = QwenEncoderArch::detect(&SafetensorsFile::open(checkpoint)?)?;
         let mut parts = Vec::with_capacity(count);
         if method == EncoderMethod::Pipeline {
@@ -618,8 +629,9 @@ impl QwenEncoderGroup {
 }
 
 /// Writes a Qwen language model of 4 layers, 4 query heads and 2 key heads of 16, a
-/// width of 64, an MLP 128 wide and a vocabulary of 48, in BF16, for the tests of this
-/// crate and of the ones that load encoders through it.
+/// width of 64, an MLP 128 wide and a vocabulary of 48 whose embedding is also its
+/// output head, in BF16, for the tests of this crate and of the ones that load it as an
+/// encoder or to generate.
 #[doc(hidden)]
 pub fn write_tiny_qwen(path: &Path) -> Result<()> {
     use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
@@ -635,8 +647,10 @@ pub fn write_tiny_qwen(path: &Path) -> Result<()> {
         }
         bytes
     };
-    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> =
-        vec![("model.embed_tokens.weight".into(), vec![48, 64], values(48 * 64, 0.0, 1.0))];
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![48, 64], values(48 * 64, 0.0, 1.0)),
+        ("model.norm.weight".into(), vec![64], values(64, 1.0, 0.2)),
+    ];
     for layer in 0..4 {
         let at = |name: &str| format!("model.layers.{layer}.{name}.weight");
         for (name, rows, cols) in [
@@ -666,8 +680,45 @@ pub fn write_tiny_qwen(path: &Path) -> Result<()> {
     write_raw_safetensors(path, &[], &entries)
 }
 
+/// What the tests that load the tiny model share.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    pub(crate) fn tiny_qwen(test: &str) -> Scratch {
+        let name = format!("tiny-qwen-{test}-{}.safetensors", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        write_tiny_qwen(&path).unwrap();
+        Scratch(path)
+    }
+
+    /// A file a test wrote, removed when the test ends.
+    pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Two backends to split a model over: on two devices where the machine has them,
+    /// else both on the test device, or `None` where two cannot be opened on it. CUDA
+    /// loads the modules of a second context on one device only with
+    /// `CUDA_MODULE_LOADING=EAGER`.
+    pub(crate) fn two_backends() -> Option<[Arc<CudaBackend>; 2]> {
+        let open = |device| CudaBackend::new_on_device(device, 1 << 30).unwrap();
+        let first = open(0);
+        if first.kind() == BackendKind::Cuda && CudaBackend::device_count() > 1 {
+            return Some([first, open(1)]);
+        }
+        let eager = std::env::var("CUDA_MODULE_LOADING").is_ok_and(|mode| mode == "EAGER");
+        (first.kind() != BackendKind::Cuda || eager).then(|| [first, open(0)])
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{tiny_qwen, two_backends};
     use super::*;
 
     #[test]
@@ -872,36 +923,6 @@ mod tests {
         assert_eq!(stage_layers(3, 3).unwrap(), [0..1, 1..2, 2..3]);
         let refused = stage_layers(2, 3).unwrap_err().to_string();
         assert!(refused.contains("Give it at most 2 devices"), "{refused}");
-    }
-
-    fn tiny_qwen(test: &str) -> Scratch {
-        let name = format!("tiny-qwen-{test}-{}.safetensors", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        write_tiny_qwen(&path).unwrap();
-        Scratch(path)
-    }
-
-    /// A file a test wrote, removed when the test ends.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    /// Two backends to split an encoder over: on two devices where the machine has them,
-    /// else both on the test device, or `None` where two cannot be opened on it. CUDA
-    /// loads the modules of a second context on one device only with
-    /// `CUDA_MODULE_LOADING=EAGER`.
-    fn two_backends() -> Option<[Arc<CudaBackend>; 2]> {
-        let open = |device| CudaBackend::new_on_device(device, 1 << 30).unwrap();
-        let first = open(0);
-        if first.kind() == BackendKind::Cuda && CudaBackend::device_count() > 1 {
-            return Some([first, open(1)]);
-        }
-        let eager = std::env::var("CUDA_MODULE_LOADING").is_ok_and(|mode| mode == "EAGER");
-        (first.kind() != BackendKind::Cuda || eager).then(|| [first, open(0)])
     }
 
     const TOKENS: [i64; 9] = [3, 17, 40, 8, 8, 25, 1, 47, 12];
