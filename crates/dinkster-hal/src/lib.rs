@@ -1821,13 +1821,19 @@ impl CudaBackend {
         if rc != 0 || exec.is_null() {
             bail!("dk_graph_end_capture failed: {rc}");
         }
-        let graph = CudaGraph {
+        Ok(CudaGraph {
             hal: self.hal,
             cuda_ordinal: (self.kind == BackendKind::Cuda).then(|| self.device_ordinal() as i32),
             exec,
-        };
+        })
+    }
+
+    /// First launch of a block graph while the pass still holds all captured addresses.
+    /// Whole-step captures can outlive those holds and must not reclaim here.
+    pub fn launch_new_block_graph(&self, graph: &CudaGraph) -> Result<()> {
         #[cfg(dk_has_cuda_hal)]
         if self.kind == BackendKind::Cuda {
+            self.check_cancelled()?;
             extern "C" {
                 fn dk_cuda_graph_upload(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32;
             }
@@ -1836,14 +1842,19 @@ impl CudaBackend {
             // does not report the allocation size; ask for one pool page on refusal.
             let upload = || unsafe { dk_cuda_graph_upload(self.raw.as_ptr(), graph.exec) };
             let mut rc = upload();
-            if rc == -2 && self.pool.reclaim(self.pool.page_bytes(self), false, None) > 0 {
+            // Every communication clique holds an exportable sequence buffer on each
+            // rank. Reclaim may synchronize a stream waiting for another rank.
+            if rc == -2
+                && self.pool.stats().held_for(PoolUse::Exportable) == 0
+                && self.pool.reclaim(self.pool.page_bytes(self), false, None) > 0
+            {
                 rc = upload();
             }
             if rc != 0 {
                 bail!("dk_cuda_graph_upload failed: {rc}");
             }
         }
-        Ok(graph)
+        self.launch_graph(graph)
     }
 
     pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
